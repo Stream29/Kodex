@@ -42,7 +42,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonElement
-import kotlin.concurrent.Volatile
 import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -164,14 +163,9 @@ internal class ClientSubscriptionMultiplexer(
     private var closed: Boolean = false
     private var coalesceReconnect: Boolean = false
 
-    @Volatile
-    private var sharedReconnectJitter: Double = Random.nextDouble(0.8, 1.2)
-
     private val runnerJob: Job = muxScope.launch(start = CoroutineStart.LAZY) {
         runLoop()
     }
-
-    fun reconnectJitter(): Double = sharedReconnectJitter
 
     suspend fun closeAndJoin() {
         mutex.withLock {
@@ -418,7 +412,6 @@ internal class ClientSubscriptionMultiplexer(
         mutex.withLock {
             if (current !== generation) return
             generation = null
-            sharedReconnectJitter = Random.nextDouble(0.8, 1.2)
             coalesceReconnect = true
             for (sub in subs.values) {
                 sub.terminal = terminal
@@ -510,7 +503,10 @@ internal class ClientSubscriptionMultiplexer(
                     } catch (callFailure: BusinessCallException) {
                         val reported = callFailure.reportedError
                         if (reported != null &&
-                            reported.code in setOf(BusinessErrorCode.UNAUTHENTICATED, BusinessErrorCode.FORBIDDEN, BusinessErrorCode.BUSY)
+                            reported.code in setOf(
+                                BusinessErrorCode.UNAUTHENTICATED, BusinessErrorCode.FORBIDDEN,
+                                BusinessErrorCode.UPGRADE_REQUIRED, BusinessErrorCode.BUSY,
+                            )
                         ) {
                             throw RejectedReply(
                                 reported, transient = false, routeId = callFailure.routeId,

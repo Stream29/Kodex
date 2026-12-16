@@ -212,10 +212,10 @@ internal class RpcAgentViewModel(
             streaming = HistoryStreamingSource(
                 turnState,
                 reportFailure = {
-                    if (owner.isActive && !(it.isRetryableRpcRead() && !coreReady.value)) report(it)
+                    if (owner.isActive && !it.isRetryableRpcRead()) report(it)
                 },
                 isRetiredStreamFailure = {
-                    it.businessErrorCode == io.github.stream29.kodex.backend.http.BusinessErrorCode.STREAM_NOT_CURRENT
+                    it.businessErrorCode == BusinessErrorCode.STREAM_NOT_CURRENT
                 },
                 observe = binding::observeStreamingContent,
             ),

@@ -488,24 +488,24 @@ class BusinessHttpClientTest {
         assertEquals(BusinessEffect.NotApplied, report.effect)
     }
 
-    @Test fun immediatelyClosingSnapshotsPauseRatherThanLoopDespiteReceivingFirstValues() = runTest {
+    @Test fun sessionSnapshotEofIsReportedAfterExactlyOneObservation() = runTest {
         val script = Script { _, req -> reply(req, stateFrame, contentType = BusinessSseContentType, split = 1) }
         val values = mutableListOf<TimelineHead>()
         val failure = assertFailsWith<BusinessCallException> {
             script.http.snapshots(stateRoute, id, Unit).toList(values)
         }
-        assertEquals(BusinessCallFailure.Unconfirmed, failure.failure)
+        assertEquals(BusinessCallFailure.Transient, failure.failure)
         assertContains(failure.message.orEmpty(), "Unexpected EOF")
         assertContains(failure.message.orEmpty(), script.seen.last().requestId)
-        assertEquals(BusinessSseMaxConsecutiveFailures, values.size)
-        assertEquals(BusinessSseMaxConsecutiveFailures, script.seen.size)
+        assertEquals(listOf(state), values)
+        assertEquals(1, script.seen.size)
         assertTrue(script.replies.all { it.closed })
     }
 
     @Test fun firstSnapshotTimeoutAndCredentialTerminalDoNotLoopForever() = runTest {
         val quiet = Script { _, req -> reply(req, BusinessSseKeepalive, contentType = BusinessSseContentType, stall = true) }
         assertFailsWith<BusinessCallException> { quiet.http.snapshots(stateRoute, id, Unit).first() }
-        assertEquals(BusinessSseMaxConsecutiveFailures, quiet.seen.size)
+        assertEquals(1, quiet.seen.size)
         assertTrue(quiet.replies.all { it.closed })
 
         val revoked = Script { _, req ->
@@ -524,10 +524,11 @@ class BusinessHttpClientTest {
         val ref = AttemptRef("AAAAAAAAAAAAAAAAAAAAAA")
         val pending = BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, OAuthAttemptState.Processing)
         val script = Script { n, req ->
-            assertEquals("/api/oauth/attempts/${ref.value}" + if (n == 0) "/changes" else "", req.target)
+            assertEquals("/api/oauth/attempts/${ref.value}/changes", req.target)
             assertEquals("GET", req.method.name)
             if (n == 0) reply(req, pending, contentType = BusinessSseContentType)
-            else reply(req, GlobalBusinessRoutes.getOAuthAttempt.encodeValue(OAuthAttemptState.OutcomeUnknown))
+            else reply(req, BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, OAuthAttemptState.OutcomeUnknown),
+                contentType = BusinessSseContentType)
         }
         assertEquals(listOf(OAuthAttemptState.Processing, OAuthAttemptState.OutcomeUnknown), script.http.oauthAttemptStates(ref).toList())
         assertEquals(2, script.seen.size)

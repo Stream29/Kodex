@@ -21,15 +21,13 @@ public interface BusinessHttpClient {
     ): R
 
     /**
-     * Cold, per-object, bounded re-subscription. Each connection starts with a current value, even
-     * when equal to the previous value. On exhaustion/terminal rejection the flow throws; an
-     * explicit recollection by the still-current owner resumes. A [FiniteStream][io.github.stream29.kodex.rpc.contract.http.BusinessRecovery.FiniteStream]
-     * instead makes a single attempt and completes at clean EOF. A transient interruption of
-     * that attempt is reported to the caller without replaying the request.
+     * One cold observation per collection. Snapshot EOF is a failure; finite streams can end
+     * cleanly and their caller checks completion against its cursor. Only account usage streams
+     * (G98 and G116) reconnect here, with a bounded consecutive-failure budget.
      */
     public fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R>
 
-    /** Reads the same ref before re-subscribing after interruption. Stops on an actual terminal value. */
+    /** Each bounded retry receives the current state of the same ref. Stops on a terminal value. */
     public fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState>
 
     /**

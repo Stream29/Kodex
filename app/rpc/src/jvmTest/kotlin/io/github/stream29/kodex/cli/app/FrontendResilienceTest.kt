@@ -76,14 +76,14 @@ class FrontendResilienceTest {
         }
     }
 
-    @Test fun initialGetFailureNeverReachesRenderOrRetries() = runTest {
+    @Test fun initialSnapshotFailureNeverReachesRenderOrRetries() = runTest {
         val client = FixtureClient(failStartup = true)
         val failure = assertFailsWith<BusinessCallException> {
             withFrontendApplication(httpFrontendServices(client)) { error("must not render") }
         }
         assertContains(failure.message.orEmpty(), "503 UNAVAILABLE")
         assertEquals(1, client.settingsReads)
-        assertEquals(0, client.preferenceAttempts)
+        assertTrue(client.preferenceAttempts <= 1)
     }
 
     private class FixtureClient(private val failStartup: Boolean = false) : BusinessHttpClient {
@@ -98,18 +98,7 @@ class FrontendResilienceTest {
         override suspend fun <P, B, R> unary(
             route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
         ): R = when (route) {
-            Global.getFrontendSettings -> CliFrontendSettings()
-            Global.getSettings -> {
-                settingsReads++
-                if (failStartup) throw rejection(route.id, BusinessErrorCode.UNAVAILABLE, "initial")
-                BackendSettings(
-                    contextSources = AgentContextSourceSettings(),
-                    newSession = KodexNewSessionSettings(),
-                    sessionTitle = SessionTitleSettings(),
-                    mcpServers = emptyMap(),
-                )
-            }
-            Global.listProviders, Global.getProviderCatalogs, Global.listAcpClientConfigs, Global.getMcpServers, Global.getEnvironments -> emptyList<Nothing>()
+            Global.listAcpClientConfigs -> emptyList<Nothing>()
             Global.reportFrontendError -> { hookReports++; FrontendErrorAdmission.Admitted }
             else -> error("Unexpected fixture route ${route.id}")
         } as R
@@ -117,15 +106,32 @@ class FrontendResilienceTest {
         @Suppress("UNCHECKED_CAST")
         override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> = flow {
             when (route) {
+                Global.getSettingsFlow -> {
+                    settingsReads++
+                    if (failStartup) throw rejection(route.id, BusinessErrorCode.UNAVAILABLE, "initial")
+                    emit(BackendSettings(
+                        contextSources = AgentContextSourceSettings(),
+                        newSession = KodexNewSessionSettings(),
+                        sessionTitle = SessionTitleSettings(),
+                        mcpServers = emptyMap(),
+                    ) as R)
+                    awaitCancellation()
+                }
+                Global.getProvidersFlow, Global.getMcpServersFlow, Global.getEnvironmentsFlow -> {
+                    emit(emptyList<Nothing>() as R)
+                    awaitCancellation()
+                }
                 Global.getFrontendSettingsFlow -> {
                     val attempt = ++preferenceAttempts
-                    if (attempt <= 6) throw rejection(route.id, BusinessErrorCode.INTERNAL, "preferences-$attempt")
+                    if (attempt == 1) emit(CliFrontendSettings() as R)
+                    if (attempt <= 6) throw rejection(route.id, BusinessErrorCode.UNAVAILABLE, "preferences-$attempt")
                     emit(CliFrontendSettings(newLineKey = NewLineKey.Enter) as R)
                     try { awaitCancellation() } finally { preferencesClosed = true }
                 }
                 Global.getProviderCatalogsFlow -> {
                     val attempt = ++modelAttempts
-                    if (attempt <= 6) throw rejection(route.id, BusinessErrorCode.INTERNAL, "models-$attempt")
+                    if (attempt == 1) emit(emptyList<Nothing>() as R)
+                    if (attempt <= 6) throw rejection(route.id, BusinessErrorCode.UNAVAILABLE, "models-$attempt")
                     emit(emptyList<Nothing>() as R)
                     expire.await()
                     throw rejection(route.id, BusinessErrorCode.UNAUTHENTICATED, "expiry")

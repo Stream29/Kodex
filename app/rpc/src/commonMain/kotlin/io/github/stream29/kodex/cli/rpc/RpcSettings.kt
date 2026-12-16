@@ -31,6 +31,7 @@ import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -292,17 +293,18 @@ public actual class RpcGlobalSettings private constructor(
             val owner = SupervisorJob(scope.coroutineContext[Job])
             val local = CoroutineScope(scope.coroutineContext + owner)
             try {
-                val settings = async { local.resilientRpcStateIn("Settings", rpc::getSettings, rpc::getSettingsFlow, notifications) }
-                val providers = async { local.resilientRpcStateIn("Providers", rpc::listProviders, rpc::getProvidersFlow, notifications) }
+                val settings = async { local.resilientRpcStateIn("Settings", rpc::getSettingsFlow, notifications) }
+                val providers = async { local.resilientRpcStateIn("Providers", rpc::getProvidersFlow, notifications) }
                 val providerCatalogs = async { local.resilientRpcStateIn(
                     "Provider catalogs",
-                    rpc::getProviderCatalogs,
                     rpc::getProviderCatalogsFlow,
                     notifications,
                 ) }
-                val mcp = async { local.resilientRpcStateIn("MCP servers", rpc::getMcpServers, rpc::getMcpServersFlow, notifications) }
-                val environmentReads = async { local.resilientRpcStateIn("Environments", rpc::getEnvironments, rpc::getEnvironmentsFlow, notifications) }
+                val mcp = async { local.resilientRpcStateIn("MCP servers", rpc::getMcpServersFlow, notifications) }
+                val environmentReads = async { local.resilientRpcStateIn("Environments", rpc::getEnvironmentsFlow, notifications) }
                 val frontend = async { RpcFrontendSettings.open(rpc, local, notifications) }
+                // A stream can cancel independently while another has not produced its first value.
+                awaitAll(settings, providers, providerCatalogs, mcp, environmentReads, frontend)
                 val initialWidth = (applicationWidth / 4).toDouble()
                 val widths = MutableStateFlow(SidebarWidthRequests(initialWidth, initialWidth))
                 val environments = environmentReads.await()

@@ -344,7 +344,7 @@ internal val cloudBrowserApplicationTest by testSuite {
         }
     }
 
-    test("incompatible backend business protocol blocks workspace mount until retry matches v0.15") {
+    test("incompatible backend business protocol requires a page reload even on resume") {
         val host = HostFixture()
         host.protocol = "0.14.0"
         host.probe.complete(Unit)
@@ -357,9 +357,11 @@ internal val cloudBrowserApplicationTest by testSuite {
             assertTrue(host.lifecycle.isEmpty())
 
             host.protocol = TestBusinessProtocolVersion
-            scene.click("Retry")
-            scene.await { scene.has("Test workspace") }
-            assertEquals(listOf("open"), host.lifecycle)
+            assertNotNull(host.kotlinResumeHook).invoke()
+            scene.await { scene.has("Reload Kodex Web") }
+            assertFalse(scene.has("Retry"))
+            assertEquals(1, host.probeCalls)
+            assertTrue(host.lifecycle.isEmpty())
             assertTrue(host.sessionRevokedCalls >= 1)
         }
     }
@@ -481,7 +483,9 @@ internal val cloudBrowserApplicationTest by testSuite {
                 scene.assertNoWorkspace()
                 assertTrue(host.lifecycle.isEmpty())
                 assertTrue(host.sessionRevokedCalls >= 1)
-                assertNotNull(host.kotlinResumeHook)
+                assertNotNull(host.kotlinResumeHook).invoke()
+                assertEquals(1, scene.count("Reload Kodex Web"))
+                assertFalse(scene.has("Retry"))
             }
         }
     }

@@ -61,19 +61,19 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val release = CompletableDeferred<Unit>()
             val firstAcp = CompletableDeferred<Unit>()
             var acpAttempts = 0
-            suspend fun <T> held(name: String, read: suspend () -> T): T {
+            fun <T> held(name: String, read: () -> Flow<T>) = flow {
                 arrived.update { it + name }
                 release.await()
-                return read()
+                read().collect { emit(it) }
             }
             val delegate = services.global
             val rpc = object : GlobalRpc by delegate {
-                override suspend fun getSettings() = held("settings", delegate::getSettings)
-                override suspend fun listProviders() = held("providers", delegate::listProviders)
-                override suspend fun getProviderCatalogs() = held("catalogs", delegate::getProviderCatalogs)
-                override suspend fun getMcpServers() = held("mcp", delegate::getMcpServers)
-                override suspend fun getEnvironments() = held("environments", delegate::getEnvironments)
-                override suspend fun getFrontendSettings() = held("frontend", delegate::getFrontendSettings)
+                override fun getSettingsFlow() = held("settings", delegate::getSettingsFlow)
+                override fun getProvidersFlow() = held("providers", delegate::getProvidersFlow)
+                override fun getProviderCatalogsFlow() = held("catalogs", delegate::getProviderCatalogsFlow)
+                override fun getMcpServersFlow() = held("mcp", delegate::getMcpServersFlow)
+                override fun getEnvironmentsFlow() = held("environments", delegate::getEnvironmentsFlow)
+                override fun getFrontendSettingsFlow() = held("frontend", delegate::getFrontendSettingsFlow)
                 override suspend fun listAcpClientConfigs(): List<io.github.stream29.kodex.acp.contract.AcpClientConfig> {
                     if (++acpAttempts == 1) {
                         firstAcp.complete(Unit)
@@ -104,10 +104,11 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 val entered = CompletableDeferred<Unit>()
                 val proceed = CompletableDeferred<Unit>()
                 val ready = CompletableDeferred<RpcGlobalSettings>()
-                val error = IllegalStateException("controlled transport failure")
+                val error = io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable("controlled transport failure")
                 val reported = CompletableDeferred<Throwable>()
                 val rpc = object : GlobalRpc by services.global {
                     override fun getProviderCatalogsFlow(): Flow<List<ProviderCatalogEntry>> = flow {
+                        emit(emptyList())
                         entered.complete(Unit)
                         try { proceed.await() } finally { throw error }
                     }
@@ -293,12 +294,12 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             }
         }
     }
-    test("failed initial Get is not replaced with frontend defaults") {
+    test("failed initial snapshot is not replaced with frontend defaults") {
         val persistence = InMemorySettingsPersistence()
         frontend(settingsPersistence = persistence) {
             val before = persistence.current
             val rpc = object : GlobalRpc by services.global {
-                override suspend fun getSettings(): BackendSettings = error("unavailable")
+                override fun getSettingsFlow(): Flow<BackendSettings> = flow { error("unavailable") }
             }
             assertFailsWith<IllegalStateException> { RpcGlobalSettings.open(rpc, this, 120) }
             assertEquals(before, persistence.current)

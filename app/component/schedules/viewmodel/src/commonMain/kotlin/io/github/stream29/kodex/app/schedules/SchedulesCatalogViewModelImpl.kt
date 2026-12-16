@@ -11,16 +11,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -54,46 +51,15 @@ private class SchedulesCatalogViewModelImpl(
         }
     }
 
-    private suspend fun observeSchedules() = coroutineScope {
+    private suspend fun observeSchedules() {
         mutableState.update { it.copy(loading = true, loadError = null) }
-        var retryMillis = 1_000L
-        var loaded = false
-        var reportDisconnect: Job? = null
         try {
-            while (isActive) {
-                val failure = try {
-                    port.getSchedulesFlow().collect { entries ->
-                        reportDisconnect?.cancel()
-                        reportDisconnect = null
-                        port.onSubscriptionRecovered()
-                        loaded = true
-                        retryMillis = 1_000L
-                        publish(entries)
-                    }
-                    IllegalStateException("Schedules subscription ended unexpectedly (EOF).")
-                } catch (failure: CancellationException) {
-                    throw failure
-                } catch (failure: Exception) {
-                    failure
-                }
-                ensureActive()
-                val retry = port.onSubscriptionInterrupted(failure)
-                val detail = "Could not subscribe to schedule updates: ${failure.scheduleDiagnostic()}"
-                if (!loaded || !retry) {
-                    loadFailed(detail)
-                } else if (reportDisconnect == null) {
-                    reportDisconnect = launch {
-                        delay(5_000L)
-                        loadFailed(detail)
-                    }
-                }
-                if (!retry) break
-                delay(retryMillis)
-                retryMillis = (retryMillis * 2).coerceAtMost(8_000L)
-            }
-        } finally {
-            reportDisconnect?.cancel()
-            port.onSubscriptionRecovered()
+            port.getSchedulesFlow(::loadFailed).collect(::publish)
+            loadFailed(IllegalStateException("Schedules subscription ended unexpectedly (EOF)."))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            loadFailed(failure)
         }
     }
 
@@ -170,7 +136,8 @@ private class SchedulesCatalogViewModelImpl(
         }
     }
 
-    private fun loadFailed(message: String) {
+    private fun loadFailed(failure: Throwable) {
+        val message = "Could not subscribe to schedule updates: ${failure.scheduleDiagnostic()}"
         mutableState.update { it.copy(loading = false, loadError = message) }
     }
 

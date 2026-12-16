@@ -368,7 +368,7 @@ class BusinessRoutesGoldenTest {
             assertEquals(record, BusinessJson.decode(updateSchedule.responseSerializer, wire))
             val catalogWire = """[{"record":$wire}]"""
             val detailedWire = """[{"record":$wire,"sessionAwaitingEvent":true,"sessionHasError":true}]"""
-            for (route in listOf(listAllSchedules, getSchedule)) {
+            for (route in listOf(listAllSchedules, getSchedulesFlow)) {
                 assertEquals(listOf(ManagedScheduleEntry(record)), BusinessJson.decode(route.responseSerializer, catalogWire))
                 assertEquals(
                     listOf(ManagedScheduleEntry(record, sessionAwaitingEvent = true, sessionHasError = true)),
@@ -394,7 +394,7 @@ class BusinessRoutesGoldenTest {
     @Test
     fun globalSchedulesHaveStablePathsAndPartialEditWireFormat() {
         val list = GlobalBusinessRoutes.listAllSchedules
-        val changes = GlobalBusinessRoutes.getSchedule
+        val changes = GlobalBusinessRoutes.getSchedulesFlow
         val update = GlobalBusinessRoutes.updateSchedule
         assertEquals(listOf("G72", "G73", "G74"), listOf(list.id, changes.id, update.id))
         assertEquals("/schedules", list.relativePath)
@@ -473,7 +473,7 @@ class BusinessRoutesGoldenTest {
     fun sqlEncodingIsExplicitExceptionAndRetainsDomainError() {
         val route = GlobalBusinessRoutes.queryAgentSql
         val result = AgentSqlQueryResult(7, error = AgentSqlDiagnostic(AgentSqlError.TIMEOUT, "bounded read timed out"))
-        val golden = """{"elapsed_ms":7,"error":{"code":"TIMEOUT","message":"bounded read timed out"},"engine":"sqlite","query_model_version":2}"""
+        val golden = """{"elapsed_ms":7,"error":{"code":"TIMEOUT","message":"bounded read timed out"},"engine":"postgresql","query_model_version":2}"""
         assertEquals(200, route.response.status)
         assertEquals(golden, route.encodeValue(result))
         assertEquals(result, route.decodeValue(golden.encodeToByteArray()))

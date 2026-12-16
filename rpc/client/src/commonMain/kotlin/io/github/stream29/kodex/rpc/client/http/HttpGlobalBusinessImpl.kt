@@ -164,7 +164,7 @@ private class HttpGlobalBusiness(
     override suspend fun getAgentSqlSchema() = call(G.getAgentSqlSchema)
     override suspend fun deleteSchedule(scheduleId: Long) = call(G.deleteSchedule, B.DeleteSchedule(scheduleId))
     override suspend fun listAllSchedules() = call(G.listAllSchedules)
-    override fun getSchedulesFlow() = watch(G.getSchedule)
+    override fun getSchedulesFlow() = watch(G.getSchedulesFlow)
     override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) =
         call(G.updateSchedule, B.UpdateSchedule(scheduleId, trigger, description))
 

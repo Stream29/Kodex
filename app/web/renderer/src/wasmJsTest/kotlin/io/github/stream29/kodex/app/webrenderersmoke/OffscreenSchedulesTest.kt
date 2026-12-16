@@ -317,7 +317,7 @@ private class WebSchedulesPort(initial: List<ManagedScheduleEntry>) : SchedulesC
     }
     fun removeAll() { entries.value = emptyList() }
     override suspend fun listAllSchedules() = entries.value
-    override fun getSchedulesFlow() = entries
+    override fun getSchedulesFlow(onLoadError: (Throwable) -> Unit) = entries
     override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) {
         updates += WebScheduleUpdate(scheduleId, trigger, description)
         entries.value = entries.value.map { entry ->

@@ -1,6 +1,11 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -10,6 +15,23 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class FrontendApplicationInjectionTest {
+    @Test
+    fun upgradeDuringAssemblyCancelsTheWorkspaceAndPreservesTheFirstRejection() = runTest {
+        var closed = 0
+        val failure = assertFailsWith<BusinessCallException> {
+            withFrontendApplication(FrontendApplicationServices { context ->
+                context.onClose { closed++ }
+                for (request in listOf("first", "second")) {
+                    val rejection = BusinessError(BusinessErrorCode.UPGRADE_REQUIRED, request)
+                    context.reportUnhandledError(BusinessCallException(BusinessCallFailure.Reported(rejection)))
+                }
+                awaitCancellation()
+            }) { error("must not render") }
+        }
+        assertEquals("first", failure.reportedError?.requestId)
+        assertEquals(1, closed)
+    }
+
     @Test
     fun partiallyAssembledTypedGraphIsReleasedWithoutAnyConnection() = runTest {
         lateinit var scope: CoroutineScope

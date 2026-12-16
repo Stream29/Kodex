@@ -28,6 +28,8 @@ import io.github.stream29.kodex.app.ui.compose.FrontendToastOverlay
 import io.github.stream29.kodex.app.ui.compose.openBrowserExternalUrl
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.FrontendToast
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.cli.app.httpFrontendServices
 import io.github.stream29.kodex.cli.app.isRetryableFrontendReadFailure
@@ -68,6 +70,7 @@ private enum class CloudAuthPhase {
     Authenticated,
     BrowserSignIn,
     Unavailable,
+    ReloadRequired,
 }
 
 private sealed interface WorkspaceExitReason {
@@ -163,13 +166,11 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
         val result = takeBrowserHandoffSession() ?: fetchBrowserSession().await()
         lastSessionGeneration = result.generation
         if (result.releaseMismatch) {
-            revokeBrowserSessionUi()
             throw ReleaseMismatchSessionFailure(
                 result.failure ?: "A newer Kodex Web release is active on the server. Reload to continue.",
             )
         }
         if (result.protocolMismatch || result.httpStatus == 426) {
-            revokeBrowserSessionUi()
             throw ProtocolConflictSessionFailure(
                 result.failure ?: "Cloud backend protocol requires reloading Kodex Web.",
             )
@@ -327,7 +328,7 @@ internal fun CloudBrowserApplication(
                     message = protectBrowserDiagnostic(
                         "Cloud backend business protocol (${status.businessProtocol}) is incompatible with this Web client ($protocolVersion).",
                     )
-                    phase = CloudAuthPhase.Unavailable
+                    phase = CloudAuthPhase.ReloadRequired
                     break
                 }
                 if (!host.isSessionGenerationCurrent(sessionGeneration)) {
@@ -434,8 +435,17 @@ internal fun CloudBrowserApplication(
                     throw cancelled
                 } catch (failure: Throwable) {
                     currentCoroutineContext().ensureActive()
-                    transientUnavailable = failure is TemporaryBrowserSessionFailure || failure.isRetryableFrontendReadFailure()
-                    failure.browserDiagnostic()
+                    when ((failure as? BusinessCallException)?.reportedError?.code) {
+                        BusinessErrorCode.UPGRADE_REQUIRED -> throw failure
+                        BusinessErrorCode.UNAUTHENTICATED -> {
+                            exitReason = WorkspaceExitReason.Expired(failure.browserDiagnostic())
+                            null
+                        }
+                        else -> {
+                            transientUnavailable = failure is TemporaryBrowserSessionFailure || failure.isRetryableFrontendReadFailure()
+                            failure.browserDiagnostic()
+                        }
+                    }
                 } finally {
                     activeWorkspace = null
                     host.onWorkspaceActive(false, null, null)
@@ -499,12 +509,14 @@ internal fun CloudBrowserApplication(
         } catch (failure: Throwable) {
             currentCoroutineContext().ensureActive()
             tokenLabel = null
-            if (failure is ReleaseMismatchSessionFailure || failure is ProtocolConflictSessionFailure) {
+            val reload = failure is ReleaseMismatchSessionFailure || failure is ProtocolConflictSessionFailure ||
+                (failure as? BusinessCallException)?.reportedError?.code == BusinessErrorCode.UPGRADE_REQUIRED
+            if (reload) {
                 host.onSessionRevoked()
             }
             transientUnavailable = failure is TemporaryBrowserSessionFailure || failure.isRetryableFrontendReadFailure()
             message = listOfNotNull(workspaceFailure, failure.browserDiagnostic()).joinToString("\n")
-            phase = CloudAuthPhase.Unavailable
+            phase = if (reload) CloudAuthPhase.ReloadRequired else CloudAuthPhase.Unavailable
         }
     }
 
@@ -601,8 +613,13 @@ internal fun CloudBrowserApplication(
                                 UiText(title, UiTextRole.Title)
                                 message?.let { UiProse(it, UiTextRole.Error) }
                                 UiActions {
-                                    UiAction("Retry", onClick = { retryDelay = 1_000L; retry++ },
-                                        autoFocus = true, role = UiActionRole.Primary)
+                                    if (phase == CloudAuthPhase.ReloadRequired) {
+                                        UiAction("Reload Kodex Web", onClick = { window.location.reload() },
+                                            autoFocus = true, role = UiActionRole.Primary)
+                                    } else {
+                                        UiAction("Retry", onClick = { retryDelay = 1_000L; retry++ },
+                                            autoFocus = true, role = UiActionRole.Primary)
+                                    }
                                 }
                             }
                         }

@@ -117,9 +117,6 @@ val httpFrontendAcpTest by testSuite {
             override suspend fun <P, B, R> unary(
                 route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
             ): R = when (route) {
-                Global.getFrontendSettings -> CliFrontendSettings()
-                Global.getSettings -> testBackendSettings()
-                Global.listProviders, Global.getProviderCatalogs, Global.getMcpServers, Global.getEnvironments -> emptyList<Nothing>()
                 Global.listDirectories -> DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
                 Global.listSessionGroupHeads -> emptyList<Nothing>()
                 Global.listTaskSessions -> UnifiedTasksSnapshot(emptyList())
@@ -149,6 +146,12 @@ val httpFrontendAcpTest by testSuite {
 
             @Suppress("UNCHECKED_CAST")
             override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> = flow {
+                when (route.id) {
+                    Global.getFrontendSettingsFlow.id -> emit(CliFrontendSettings() as R)
+                    Global.getSettingsFlow.id -> emit(testBackendSettings() as R)
+                    Global.getProvidersFlow.id, Global.getProviderCatalogsFlow.id,
+                    Global.getMcpServersFlow.id, Global.getEnvironmentsFlow.id -> emit(emptyList<Nothing>() as R)
+                }
                 if (route === Global.unifiedSessionCatalogNonce) {
                     requests += "catalog changes"
                     emit(0L as R)
@@ -230,12 +233,6 @@ val httpFrontendAcpTest by testSuite {
             override suspend fun <P, B, R> unary(
                 route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
             ): R = when (route) {
-                Global.getFrontendSettings -> CliFrontendSettings()
-                Global.getSettings -> testBackendSettings().copy(
-                    newSession = KodexNewSessionSettings(defaultEnvironmentId = "desktop"),
-                )
-                Global.listProviders, Global.getProviderCatalogs, Global.getMcpServers -> emptyList<Nothing>()
-                Global.getEnvironments -> listOf(desktopEnv)
                 Global.listDirectories -> DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
                 Global.listSessionGroupHeads -> emptyList<Nothing>()
                 Global.listTaskSessions -> UnifiedTasksSnapshot(emptyList())
@@ -304,6 +301,11 @@ val httpFrontendAcpTest by testSuite {
             @Suppress("UNCHECKED_CAST")
             override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> = flow {
                 when (route) {
+                    Global.getFrontendSettingsFlow -> emit(CliFrontendSettings() as R)
+                    Global.getSettingsFlow -> emit(testBackendSettings().copy(
+                        newSession = KodexNewSessionSettings(defaultEnvironmentId = "desktop"),
+                    ) as R)
+                    Global.getProvidersFlow, Global.getProviderCatalogsFlow, Global.getMcpServersFlow -> emit(emptyList<Nothing>() as R)
                     Global.getEnvironmentsFlow -> emit(listOf(desktopEnv) as R)
                     Global.unifiedSessionCatalogNonce -> emit(0L as R)
                     else -> {}
@@ -649,9 +651,6 @@ private suspend fun withExecutionFixture(
         override suspend fun <P, B, R> unary(
             route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
         ): R = when (route.id) {
-            Global.getFrontendSettings.id -> CliFrontendSettings()
-            Global.getSettings.id -> testBackendSettings()
-            Global.listProviders.id, Global.getProviderCatalogs.id, Global.getMcpServers.id, Global.getEnvironments.id -> emptyList<Nothing>()
             Global.listDirectories.id -> DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
             Global.listSessionGroupHeads.id -> emptyList<Nothing>()
             Global.listTaskSessions.id -> UnifiedTasksSnapshot(emptyList())
@@ -721,6 +720,10 @@ private suspend fun withExecutionFixture(
         @Suppress("UNCHECKED_CAST")
         override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> = flow {
             when (route) {
+                Global.getFrontendSettingsFlow -> emit(CliFrontendSettings() as R)
+                Global.getSettingsFlow -> emit(testBackendSettings() as R)
+                Global.getProvidersFlow, Global.getProviderCatalogsFlow,
+                Global.getMcpServersFlow, Global.getEnvironmentsFlow -> emit(emptyList<Nothing>() as R)
                 Stateless.headChanges -> emitAll(fixture.head as Flow<R>)
                 Stateless.turnState -> emitAll(fixture.turnState as Flow<R>)
                 Stateless.controlsSnapshot -> emitAll(fixture.controls as Flow<R>)

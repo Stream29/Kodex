@@ -156,7 +156,7 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     // Schedules
     unary(G.deleteSchedule) { _, body -> global.deleteSchedule(body.scheduleId) }
     unary(G.listAllSchedules) { _, _ -> global.listAllSchedules() }
-    stream(G.getSchedule) { _, _ -> global.getSchedulesFlow() }
+    stream(G.getSchedulesFlow) { _, _ -> global.getSchedulesFlow() }
     unary(G.updateSchedule) { _, body -> global.updateSchedule(body.scheduleId, body.trigger, body.description) }
 
     // Agent SQL

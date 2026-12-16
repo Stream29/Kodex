@@ -61,13 +61,9 @@ public interface SchedulesCatalogPort {
     /**
      * The independent BusinessWire schedules subscription. Each collection starts with a fresh
      * complete snapshot; each subsequent emission replaces it, including an empty list.
-     * This is separate from the SessionCatalog subscription.
+     * The port owns reconnects and reports initial, sustained and permanent failures via [onLoadError].
      */
-    public fun getSchedulesFlow(): Flow<List<ManagedScheduleEntry>>
-    /** Observe an interrupted attempt and indicate whether automatic resubscription is appropriate. */
-    public fun onSubscriptionInterrupted(failure: Throwable): Boolean = true
-    /** Clears an interruption on fresh data, manual restart, or when the last viewer leaves. */
-    public fun onSubscriptionRecovered(): Unit = Unit
+    public fun getSchedulesFlow(onLoadError: (Throwable) -> Unit): Flow<List<ManagedScheduleEntry>>
     public suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?)
     public suspend fun deleteSchedule(scheduleId: Long)
 }

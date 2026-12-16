@@ -727,15 +727,7 @@ private class GatedSessionHttp(
         }
 
         val result: Any = when (route.id) {
-            G.getFrontendSettings.id -> CliFrontendSettings()
-            G.getSettings.id -> BackendSettings(
-                contextSources = AgentContextSourceSettings(),
-                newSession = KodexNewSessionSettings(),
-                sessionTitle = SessionTitleSettings(),
-                mcpServers = emptyMap(),
-            )
-            G.listProviders.id, G.getProviderCatalogs.id, G.listAcpClientConfigs.id, G.getMcpServers.id -> emptyList<Nothing>()
-            G.getEnvironments.id -> listOf(env)
+            G.listAcpClientConfigs.id -> emptyList<Nothing>()
             G.listSessionGroupHeads.id -> listOf(
                 UnifiedSessionGroupSummary(
                     environmentId = "local",
@@ -846,6 +838,15 @@ private class GatedSessionHttp(
                 failures[route.id]?.let { throw it }
             }
             when (route) {
+                G.getFrontendSettingsFlow -> emit(CliFrontendSettings() as R)
+                G.getSettingsFlow -> emit(BackendSettings(
+                    contextSources = AgentContextSourceSettings(),
+                    newSession = KodexNewSessionSettings(),
+                    sessionTitle = SessionTitleSettings(),
+                    mcpServers = emptyMap(),
+                ) as R)
+                G.getProvidersFlow, G.getProviderCatalogsFlow, G.getMcpServersFlow -> emit(emptyList<Nothing>() as R)
+                G.getEnvironmentsFlow -> emit(listOf(env) as R)
                 G.unifiedSessionCatalogNonce -> catalogNonce.collect { emit(it as R) }
                 S.headChanges -> {
                     val agentId = (parameters as BusinessParameters.Agent).agentId

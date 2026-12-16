@@ -183,15 +183,14 @@ class HttpOAuthTest {
     }
 
     @Test
-    fun nonTerminalStreamEndFallsBackToGetOnce() = runTest {
+    fun nonTerminalStreamEndIsNotSuccessAndDoesNotReadBack() = runTest {
         val fake = FakeOAuthAttemptBusiness(
             onStart = { OAuthAttemptStarted(ref, deviceCode) },
             onObserve = { flowOf(OAuthAttemptState.WaitingForCallback) },
-            onGet = { OAuthAttemptState.Committed },
         )
         val attempt = startHttpOAuth(fake, target, this)
-        attempt.awaitCompletion()
-        assertEquals(1, fake.gets)
+        assertFailsWith<IllegalStateException> { attempt.awaitCompletion() }
+        assertEquals(0, fake.gets)
     }
 
     private fun assertNoSecrets(failure: Throwable) {

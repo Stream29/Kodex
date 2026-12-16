@@ -109,7 +109,7 @@ class HttpOAuthAttemptBusinessTest {
     }
 
     @Test
-    fun observeOAuthAttemptReconnectsViaSameRefGetAndStopsOnTerminal() = runTest {
+    fun observeOAuthAttemptReconnectsToSameStreamAndStopsOnTerminal() = runTest {
         val route = GlobalBusinessRoutes.observeOAuthAttempt
         val waiting = BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, OAuthAttemptState.WaitingForCallback)
         val failed = BusinessSse.frame(
@@ -124,8 +124,9 @@ class HttpOAuthAttemptBusinessTest {
                     reply(req, waiting, contentType = BusinessSseContentType)
                 }
                 1 -> {
-                    assertEquals("/api/oauth/attempts/${ref.value}", req.target)
-                    reply(req, GlobalBusinessRoutes.getOAuthAttempt.encodeValue(OAuthAttemptState.Processing))
+                    assertEquals("/api/oauth/attempts/${ref.value}/changes", req.target)
+                    reply(req, BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, OAuthAttemptState.Processing),
+                        contentType = BusinessSseContentType)
                 }
                 else -> {
                     assertEquals("/api/oauth/attempts/${ref.value}/changes", req.target)

@@ -105,19 +105,25 @@ internal class HttpBusinessClient(
         require(route.response == BusinessHttpResponse.Snapshot && (finite || single || route.recovery == BusinessRecovery.RefreshSnapshot))
         return flow {
             val prepared = prepare(protocolVersion, route, parameters, body)
-            if (finite || single) {
+            if (route.id == GlobalBusinessRoutes.getProviderAccountUsageFlow.id ||
+                route.id == GlobalBusinessRoutes.getAcpClientAccountUsageFlow.id
+            ) {
+                recoverStream(route.id) { healthy -> stream(route, prepared, healthy) { deliver { emit(it) }; true } }
+            } else {
                 try {
-                    stream(route, prepared, {}) { emit(it); !single }
+                    stream(route, prepared, {}) { deliver { emit(it) }; !single }
+                } catch (failure: CallbackFailure) {
+                    throw failure.original
                 } catch (failure: BusinessTransportUnavailable) {
+                    currentCoroutineContext().ensureActive()
                     throw BusinessCallException(BusinessCallFailure.Transient, route.id, cause = failure)
                 } catch (failure: RejectedReply) {
+                    currentCoroutineContext().ensureActive()
                     if (failure.transient && failure.error == null) {
                         throw failure.publicFailure(BusinessCallFailure.Transient)
                     }
                     throw failure.publicFailure()
                 }
-            } else {
-                recoverStream(route.id, mux) { _, healthy -> stream(route, prepared, healthy) { deliver { emit(it) }; true } }
             }
         }
     }
@@ -126,14 +132,7 @@ internal class HttpBusinessClient(
         val route = GlobalBusinessRoutes.observeOAuthAttempt
         val p = BusinessParameters.Attempt(ref)
         val prepared = prepare(protocolVersion, route, p, Unit)
-        recoverStream(route.id, mux) { reconnect, healthy ->
-            if (reconnect) {
-                // Use a single GET inside the stream retry budget, not a second nested retry loop.
-                val read = GlobalBusinessRoutes.getOAuthAttempt
-                val current = send(read, prepare(protocolVersion, read, p, Unit))
-                deliver { emit(current) }
-                if (current is OAuthAttemptState.Terminal) return@recoverStream
-            }
+        recoverStream(route.id) { healthy ->
             stream(route, prepared, healthy) {
                 deliver { emit(it) }
                 it !is OAuthAttemptState.Terminal
@@ -268,15 +267,13 @@ private suspend inline fun <T> sessionAttempt(
 
 private suspend fun recoverStream(
     routeId: String,
-    mux: ClientSubscriptionMultiplexer?,
-    run: suspend (reconnect: Boolean, healthy: () -> Unit) -> Unit,
+    run: suspend (healthy: () -> Unit) -> Unit,
 ) {
     var failures = 0
-    var reconnect = false
     while (true) {
         val last = try {
             // Neither an immediate first snapshot nor a silent connection is evidence of recovery.
-            run(reconnect) { failures = 0 }
+            run { failures = 0 }
             return
         } catch (failure: CallbackFailure) {
             throw failure.original
@@ -288,8 +285,7 @@ private suspend fun recoverStream(
         }
         currentCoroutineContext().ensureActive()
         if (++failures >= BusinessSseMaxConsecutiveFailures) throw last
-        delay(backoff(failures, mux?.reconnectJitter() ?: Random.nextDouble(0.8, 1.2)))
-        reconnect = true
+        delay(backoff(failures))
     }
 }
 
@@ -420,6 +416,7 @@ private val CommandUnconfirmedCodes = setOf(
 
 internal val CommonErrors = setOf(
     BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.UNAUTHENTICATED, BusinessErrorCode.FORBIDDEN,
+    BusinessErrorCode.UPGRADE_REQUIRED,
     BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER, BusinessErrorCode.REQUEST_TOO_LARGE,
     BusinessErrorCode.UNSUPPORTED_MEDIA_TYPE, BusinessErrorCode.BUSY, BusinessErrorCode.INTERNAL,
     BusinessErrorCode.UNAVAILABLE, BusinessErrorCode.RESPONSE_LIMIT, BusinessErrorCode.DEADLINE_EXCEEDED,

@@ -220,6 +220,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
             val release = CompletableDeferred<Unit>()
             val rpc = object : GlobalRpc by services.global {
                 override fun getSettingsFlow(): Flow<BackendSettings> = flow {
+                    emit(services.global.getSettings())
                     release.await()
                     emitAll(services.global.getSettingsFlow())
                 }

@@ -108,19 +108,7 @@ class OneRttPhase0RpcTest {
                 body: B,
                 mayRetry: () -> Boolean,
             ): R = when (route) {
-                G.getFrontendSettings -> CliFrontendSettings()
-                G.getSettings -> {
-                    settingsEntered.complete(Unit)
-                    settingsRelease.await()
-                    BackendSettings(
-                        contextSources = AgentContextSourceSettings(),
-                        newSession = KodexNewSessionSettings(),
-                        sessionTitle = SessionTitleSettings(),
-                        mcpServers = emptyMap(),
-                    )
-                }
-                G.listProviders, G.getProviderCatalogs, G.getMcpServers, G.listAcpClientConfigs -> emptyList<Nothing>()
-                G.getEnvironments -> listOf(envOld, envRecent)
+                G.listAcpClientConfigs -> emptyList<Nothing>()
                 G.listSessionGroupHeads -> {
                     g84Calls++
                     g84Entered.complete(Unit)
@@ -170,6 +158,21 @@ class OneRttPhase0RpcTest {
                 body: B,
             ): Flow<R> = when (route) {
                 G.unifiedSessionCatalogNonce -> catalogNonces as Flow<R>
+                G.getFrontendSettingsFlow -> flow { emit(CliFrontendSettings() as R); awaitCancellation() }
+                G.getSettingsFlow -> flow {
+                    settingsEntered.complete(Unit)
+                    settingsRelease.await()
+                    emit(BackendSettings(
+                        contextSources = AgentContextSourceSettings(),
+                        newSession = KodexNewSessionSettings(),
+                        sessionTitle = SessionTitleSettings(),
+                        mcpServers = emptyMap(),
+                    ) as R)
+                    awaitCancellation()
+                }
+                G.getProvidersFlow, G.getProviderCatalogsFlow, G.getMcpServersFlow ->
+                    flow { emit(emptyList<Nothing>() as R); awaitCancellation() }
+                G.getEnvironmentsFlow -> flow { emit(listOf(envOld, envRecent) as R); awaitCancellation() }
                 else -> flow { awaitCancellation() }
             }
 
@@ -212,7 +215,7 @@ class OneRttPhase0RpcTest {
             }
         }
 
-        // Verify G84 starts concurrently BEFORE getSettings finishes!
+        // G84 starts concurrently before the first settings snapshot.
         runCurrent()
         assertTrue(settingsEntered.isCompleted, "Settings startup read must have started")
         assertTrue(g84Entered.isCompleted, "G84 must start concurrently with RpcGlobalSettings.open")
@@ -241,15 +244,7 @@ class OneRttPhase0RpcTest {
                 body: B,
                 mayRetry: () -> Boolean,
             ): R = when (route) {
-                G.getFrontendSettings -> CliFrontendSettings()
-                G.getSettings -> BackendSettings(
-                    contextSources = AgentContextSourceSettings(),
-                    newSession = KodexNewSessionSettings(),
-                    sessionTitle = SessionTitleSettings(),
-                    mcpServers = emptyMap(),
-                )
-                G.listProviders, G.getProviderCatalogs, G.getMcpServers, G.listAcpClientConfigs -> emptyList<Nothing>()
-                G.getEnvironments -> listOf(env)
+                G.listAcpClientConfigs -> emptyList<Nothing>()
                 G.listSessionGroupHeads -> {
                     g84Calls++
                     emptyList<UnifiedSessionGroupSummary>()
@@ -267,6 +262,19 @@ class OneRttPhase0RpcTest {
                 body: B,
             ): Flow<R> = when (route) {
                 G.unifiedSessionCatalogNonce -> nonces as Flow<R>
+                G.getFrontendSettingsFlow -> flow { emit(CliFrontendSettings() as R); awaitCancellation() }
+                G.getSettingsFlow -> flow {
+                    emit(BackendSettings(
+                        contextSources = AgentContextSourceSettings(),
+                        newSession = KodexNewSessionSettings(),
+                        sessionTitle = SessionTitleSettings(),
+                        mcpServers = emptyMap(),
+                    ) as R)
+                    awaitCancellation()
+                }
+                G.getProvidersFlow, G.getProviderCatalogsFlow, G.getMcpServersFlow ->
+                    flow { emit(emptyList<Nothing>() as R); awaitCancellation() }
+                G.getEnvironmentsFlow -> flow { emit(listOf(env) as R); awaitCancellation() }
                 else -> flow { awaitCancellation() }
             }
 

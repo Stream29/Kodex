@@ -29,6 +29,7 @@ internal fun typedStreamingKind(output: HistoryStreamingOutput): HistoryStreamin
 
 /** Resume the same flow at the first unapplied offset; never join payload from different flows. */
 internal suspend fun HistoryStreamingSource.collectOutput(
+    isRetryableFailure: (Throwable) -> Boolean,
     publish: suspend (HistoryStreamingOutput) -> Unit,
 ) {
     turnState.map { ((it as? TurnState.Active)?.phase as? TurnPhase.RequestLlm)?.stream }
@@ -55,6 +56,8 @@ internal suspend fun HistoryStreamingSource.collectOutput(
                             }
                             is StreamingContentFrame.Delta -> {
                                 if (position.offset < nextOffset) return@collect
+                                // Resume a forward gap only after progress. A repeated gap at the requested cursor is invalid.
+                                if (position.offset > nextOffset && nextOffset > requested.offset) throw ReplayGap()
                                 if (!greeted || position.offset != nextOffset) throw InvalidHistoryStreamFrame()
                                 val delta = frame.delta
                                 val index = delta.partIndex
@@ -108,7 +111,10 @@ internal suspend fun HistoryStreamingSource.collectOutput(
                     throw cancelled
                 } catch (failure: Exception) {
                     if (isRetiredStreamFailure(failure)) return@collectLatest
-                    // A gap, or a disconnected subscription, leaves the next unapplied cursor intact.
+                    if (failure !is ReplayGap && !isRetryableFailure(failure)) {
+                        reportFailure(failure)
+                        return@collectLatest
+                    }
                     val signature = failure.streamFailureSignature()
                     if (signature != lastReportedFailureSignature) {
                         lastReportedFailureSignature = signature
@@ -127,4 +133,5 @@ private const val MaxStreamRetryDelayMillis: Long = 15_000L
 private fun Throwable.streamFailureSignature(): String =
     "${this::class.simpleName}:${message.orEmpty()}"
 
+private class ReplayGap : Exception("History stream skipped an offset during replay.")
 private class InvalidHistoryStreamFrame : Exception("History stream returned an invalid frame for the current output cursor.")

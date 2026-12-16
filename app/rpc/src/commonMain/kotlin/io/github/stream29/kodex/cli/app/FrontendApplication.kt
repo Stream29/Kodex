@@ -3,19 +3,16 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
-import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.createSettingsViewModel
 import io.github.stream29.kodex.backend.http.BusinessCallException
-import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.newsession.NewSessionAcpClientsPort
@@ -28,7 +25,6 @@ import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.withFailureObserver
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
-import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.BufferOverflow
@@ -61,7 +57,11 @@ public actual fun httpFrontendServices(
         context.onlineWakeups = onlineWakeups
         val frontendScope = context.scope
         val observedClient = client.withFailureObserver { error ->
-            if (error.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) context.onAuthExpired(error)
+            when (error.businessErrorCode) {
+                BusinessErrorCode.UNAUTHENTICATED -> context.onAuthExpired(error)
+                BusinessErrorCode.UPGRADE_REQUIRED -> context.reportUnhandledError(error)
+                else -> Unit
+            }
         }
         val oauth = httpOAuthAttemptBusiness(observedClient)
         val global = httpGlobalBusiness(observedClient, oauth)
@@ -127,7 +127,7 @@ public actual fun httpFrontendServices(
             sidebarSettings = domains.sidebarSettings,
             recentEnvironment = domains.recentEnvironment,
             reportFrontendError = global::reportFrontendError,
-            schedules = RpcSchedulesCatalog(global, frontendScope, context.rpcReconnectNotifications()),
+            schedules = RpcSchedulesCatalog(global, context.rpcReconnectNotifications()),
             subagents = RpcSubagentsSidebar(
                 global::listSubagents, catalog::unifiedSessionCatalogNonce, context.rpcReconnectNotifications(), catalog.environments,
             ),
@@ -137,46 +137,6 @@ public actual fun httpFrontendServices(
             workspaceFilesPort = workspaceFiles?.invoke(global),
         )
     }
-
-@OptIn(ExperimentalCoroutinesApi::class)
-private class RpcSchedulesCatalog(
-    private val global: GlobalBusiness,
-    scope: CoroutineScope,
-    private val notifications: RpcReconnectNotifications,
-) : SchedulesCatalogPort {
-    private val route = GlobalBusinessRoutes.getSchedulesFlow
-    private val stream = "Schedules (${route.id} ${route.pathTemplate})"
-    private val outage = RpcOutage(scope, notifications)
-
-    override suspend fun listAllSchedules() = global.listAllSchedules()
-    override fun getSchedulesFlow() = notifications.authenticationExpired.transformLatest { expired ->
-        if (expired != null) {
-            outage.recovered()
-            awaitCancellation()
-        }
-        emitAll(global.getSchedulesFlow().onCompletion { failure ->
-            if (failure == null) {
-                throw BusinessCallException(BusinessCallFailure.Transient, route.id, "$stream subscription ended unexpectedly (EOF).")
-            }
-        })
-    }.catch { failure ->
-        throw IllegalStateException("$stream interrupted: ${failure.frontendDiagnostic()}", failure)
-    }
-    override fun onSubscriptionInterrupted(failure: Throwable): Boolean {
-        val reason = failure.cause ?: failure
-        if (reason.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) notifications.onAuthExpired(reason)
-        if (notifications.authenticationExpired.value != null || !reason.isRetryableRpcRead()) return false
-        outage.interrupted(stream, reason)
-        return true
-    }
-    override fun onSubscriptionRecovered() = outage.recovered()
-    override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) {
-        global.updateSchedule(scheduleId, trigger, description)
-    }
-    override suspend fun deleteSchedule(scheduleId: Long) {
-        global.deleteSchedule(scheduleId)
-    }
-}
 
 private fun frontendSettingsFactory(
     settings: RpcGlobalSettings,
@@ -260,15 +220,18 @@ private suspend fun <R> assembleFrontendApplication(
     val toasts = FrontendToastHost(frontendScope)
     val unhandledErrors = MutableSharedFlow<String?>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     val reportUnhandledError: (Throwable) -> Unit = { error ->
-        if (error !is CancellationException) {
+        if (error.businessErrorCode == BusinessErrorCode.UPGRADE_REQUIRED) {
+            // Fail the shared owner once, including during bootstrap. Both hosts unwind before prompting.
+            owner.completeExceptionally(error)
+        } else if (error.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) {
+            onAuthExpired(error)
+        } else if (error !is CancellationException && authenticationExpired.value == null && owner.isActive) {
             ApplicationLogger.error(error) { "Application operation failed." }
-            if (error.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) onAuthExpired(error)
-            else if (error !is AgentTimelineControlRejected) {
+            if (error !is AgentTimelineControlRejected) {
                 val detail = error.diagnostic()
                 toasts.show(detail, FrontendToastSeverity.Error, key = "operation:$detail")
+                unhandledErrors.tryEmit(detail)
             }
-            // Typed live rejections are presented by ApplicationViewModel's exact-Agent observer.
-            if (error !is AgentTimelineControlRejected) unhandledErrors.tryEmit(error.diagnostic())
         }
     }
     val supervisedScope = CoroutineScope(frontendScope.coroutineContext + CoroutineExceptionHandler { _, error ->

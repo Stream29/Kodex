@@ -74,10 +74,11 @@ public actual class TerminalOutputReader public actual constructor(private val t
                     }
                     !drained
                 }.collect {}
-                check(state.value.phase != TerminalOutputPhase.Reading) {
-                    "Terminal output ended before a drained terminal frame (cursor=$cursor, total=$total)."
-                }
-                return
+                if (state.value.phase != TerminalOutputPhase.Reading) return
+                throw BusinessCallException(
+                    BusinessCallFailure.Transient, "G67",
+                    "Terminal output ended before a drained terminal frame (cursor=$cursor, total=$total).",
+                )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -102,13 +103,9 @@ public actual class TerminalOutputReader public actual constructor(private val t
     }
 }
 
-private val retryableFailures = setOf(
-    BusinessCallFailure.Transient, BusinessCallFailure.Unconfirmed, BusinessCallFailure.NotSent,
-)
-
 private fun BusinessCallException.isRetryableTerminalStream(): Boolean = when (reportedError?.code) {
     BusinessErrorCode.BUSY, BusinessErrorCode.UNAVAILABLE, BusinessErrorCode.DEADLINE_EXCEEDED -> true
-    null -> failure in retryableFailures
+    null -> failure == BusinessCallFailure.Transient
     else -> false
 }
 

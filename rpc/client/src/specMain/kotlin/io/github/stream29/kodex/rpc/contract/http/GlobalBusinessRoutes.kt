@@ -272,10 +272,9 @@ public object GlobalBusinessRoutes {
         g("G72", GlobalBusiness::listAllSchedules, "/schedules", Global)
         .get(ListSerializer(ManagedScheduleEntry.serializer()), Q)
     /** Full catalog snapshots, rather than a lookup by schedule ID. */
-    public val getSchedule: BusinessHttpRoute<Unit, Unit, List<ManagedScheduleEntry>> =
+    public val getSchedulesFlow: BusinessHttpRoute<Unit, Unit, List<ManagedScheduleEntry>> =
         g("G73", GlobalBusiness::getSchedulesFlow, "/schedules/changes", Global)
         .watch(noUrl, ListSerializer(ManagedScheduleEntry.serializer()))
-    public val getSchedulesFlow: BusinessHttpRoute<Unit, Unit, List<ManagedScheduleEntry>> get() = getSchedule
     public val updateSchedule: BusinessHttpRoute<Unit, BusinessRequests.UpdateSchedule, ScheduleRecord> =
         g("G74", GlobalBusiness::updateSchedule, "/schedules/update", BusinessScope.ScheduleRecord,
         errors = arrayOf(SCHEDULE_NOT_FOUND, INVALID_SCHEDULE))
@@ -387,7 +386,7 @@ public object GlobalBusinessRoutes {
         forkAgentHistory, deleteSession, archiveSession, unarchiveSession,
         spawnEnvironmentTerminal, listEnvironmentTerminals, getEnvironmentTerminalDetails, readEnvironmentTerminalOutput,
         followEnvironmentTerminalOutput, writeEnvironmentTerminal, killEnvironmentTerminal, listEnvironmentTerminalsFlow,
-        listAllSchedules, getSchedule, updateSchedule,
+        listAllSchedules, getSchedulesFlow, updateSchedule,
         openSubscriptionStream, updateSubscriptionStream,
         listSessionGroupHeads, listUnifiedSessionsInGroup, listTaskSessions, unifiedSessionCatalogNonce, listSubagents,
         listWorkspaceEntries, readWorkspaceFile, openWorkspaceFileLocally,

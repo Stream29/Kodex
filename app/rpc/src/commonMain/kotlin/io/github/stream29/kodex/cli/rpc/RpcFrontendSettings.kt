@@ -35,7 +35,7 @@ internal class RpcFrontendSettings private constructor(
     companion object {
         suspend fun open(rpc: GlobalBusiness, scope: CoroutineScope, notifications: RpcReconnectNotifications): RpcFrontendSettings =
             RpcFrontendSettings(rpc, scope.resilientRpcStateIn(
-                "Frontend preferences", rpc::getFrontendSettings, rpc::getFrontendSettingsFlow, notifications,
+                "Frontend preferences", rpc::getFrontendSettingsFlow, notifications,
             ))
     }
 }

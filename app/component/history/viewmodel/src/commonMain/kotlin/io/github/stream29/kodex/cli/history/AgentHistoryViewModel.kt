@@ -255,7 +255,9 @@ internal class AgentHistoryViewModelImpl(
                 typedSource.turnState.collect { sendCommand(HistoryCommand.TurnChanged) }
             }
             scope.launch {
-                typedSource.collectOutput { output -> sendCommand(HistoryCommand.StreamOutput(output)) }
+                typedSource.collectOutput(agentState.isRetryableFailure) { output ->
+                    sendCommand(HistoryCommand.StreamOutput(output))
+                }
             }
         }
         scope.launch {

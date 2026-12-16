@@ -2,6 +2,8 @@ package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.application.contract.SubagentsCatalogEvent
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.rpc.models.SubagentsQuery
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
@@ -29,7 +31,7 @@ class RpcSubagentsSidebarTest {
                 if (++subscriptions == 1) {
                     emit(4L)
                     emit(5L)
-                    error("disconnected")
+                    throw BusinessCallException(BusinessCallFailure.Transient, "G87")
                 }
                 emit(5L)
                 awaitCancellation()

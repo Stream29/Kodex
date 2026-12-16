@@ -88,7 +88,7 @@ class SchedulesCatalogViewModelTest {
     }
 
     @Test
-    fun reconnectsAfterFailureAndUsesTheLatestLiveSnapshot() = runTest {
+    fun aTerminalPortFailureWaitsForManualRefreshAndUsesTheLatestLiveSnapshot() = runTest {
         val initial = entry(4)
         val port = RecordingPort().apply {
             snapshots.value = listOf(initial)
@@ -97,15 +97,16 @@ class SchedulesCatalogViewModelTest {
         val vm = createSchedulesCatalogViewModel(backgroundScope, port, RecordingSessionActions())
         backgroundScope.launch { vm.state.collect {} }
         runCurrent()
-        assertNull(vm.state.value.loadError, "A brief interruption after a complete snapshot is quiet.")
+        assertNotNull(vm.state.value.loadError)
         assertEquals(4L, vm.state.value.groups.single().directories.single().sessions.single().items.single().scheduleId)
 
         vm.submitScheduleMutation(initial.rootAgentId, 4, ScheduleMutation.Delete)
         port.snapshots.value = listOf(entry(7))
         runCurrent()
         assertEquals(listOf("delete:4"), port.actions)
-        assertEquals(1, port.subscriptions) // The mutation does not interrupt the scheduled reconnect.
-        advanceTimeBy(1_000)
+        advanceTimeBy(30_000)
+        assertEquals(1, port.subscriptions)
+        vm.refresh()
         runCurrent()
         assertNull(vm.state.value.loadError)
         assertFalse(vm.state.value.loading)
@@ -235,7 +236,7 @@ class SchedulesCatalogViewModelTest {
             return snapshots.value
         }
 
-        override fun getSchedulesFlow() = flow {
+        override fun getSchedulesFlow(onLoadError: (Throwable) -> Unit) = flow {
             subscriptions++
             if (disconnectAfterNextSnapshot) {
                 disconnectAfterNextSnapshot = false

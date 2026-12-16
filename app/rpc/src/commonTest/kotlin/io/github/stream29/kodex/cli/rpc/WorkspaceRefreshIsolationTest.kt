@@ -593,25 +593,6 @@ private class WorkspaceFaultHttpClient(
         val isChild = (parameters as? BusinessParameters.Agent)?.agentId == WorkspaceTestChildId
         val commits = if (isChild) childCommits.value else rootCommits.value
         val result: Any = when (route.id) {
-            G.getFrontendSettings.id -> CliFrontendSettings()
-            G.getSettings.id -> BackendSettings(
-                contextSources = AgentContextSourceSettings(),
-                newSession = defaults,
-                sessionTitle = SessionTitleSettings(),
-                mcpServers = emptyMap(),
-            )
-            G.listProviders.id, G.getMcpServers.id -> emptyList<Nothing>()
-            G.getProviderCatalogs.id -> listOf(ProviderCatalogEntry(
-                provider = ProviderSummary(
-                    id = "test-provider", label = "Test", protocol = ProviderProtocol.ChatGptOAuth,
-                    capabilities = setOf(ProviderCapability.Llm), compactionStrategy = ProviderCompactionStrategy.RemoteV2,
-                    updatedAt = kotlin.time.Instant.fromEpochSeconds(0),
-                ),
-                baseModels = io.github.stream29.kodex.openai.BuiltInModelCatalog,
-                catalogStatus = io.github.stream29.kodex.openai.ModelCatalogStatus(
-                    io.github.stream29.kodex.openai.ModelCatalogSource.BuiltIn, io.github.stream29.kodex.openai.BuiltInModelCatalog.size,
-                ),
-            ))
             G.listAcpClientConfigs.id -> (defaults.providerConfig as? AgentProviderConfig.Acp)?.let {
                 listOf(AcpClientConfig(
                     id = it.clientConfigId,
@@ -623,7 +604,6 @@ private class WorkspaceFaultHttpClient(
                     updatedAt = ts,
                 ))
             }.orEmpty()
-            G.getEnvironments.id -> listOf(localEnv, remoteEnv)
             "A66" -> io.github.stream29.kodex.rpc.models.AgentReopenReceipt(
                 (parameters as io.github.stream29.kodex.rpc.contract.http.BusinessParameters.Agent).agentId, true,
             )
@@ -807,6 +787,26 @@ private class WorkspaceFaultHttpClient(
             catalogChanges.collect { emit(it as R) }
         }
         when (route) {
+            G.getFrontendSettingsFlow -> emit(CliFrontendSettings() as R)
+            G.getSettingsFlow -> emit(BackendSettings(
+                contextSources = AgentContextSourceSettings(),
+                newSession = defaults,
+                sessionTitle = SessionTitleSettings(),
+                mcpServers = emptyMap(),
+            ) as R)
+            G.getProvidersFlow, G.getMcpServersFlow -> emit(emptyList<Nothing>() as R)
+            G.getEnvironmentsFlow -> emit(listOf(localEnv, remoteEnv) as R)
+            G.getProviderCatalogsFlow -> emit(listOf(ProviderCatalogEntry(
+                provider = ProviderSummary(
+                    id = "test-provider", label = "Test", protocol = ProviderProtocol.ChatGptOAuth,
+                    capabilities = setOf(ProviderCapability.Llm), compactionStrategy = ProviderCompactionStrategy.RemoteV2,
+                    updatedAt = kotlin.time.Instant.fromEpochSeconds(0),
+                ),
+                baseModels = io.github.stream29.kodex.openai.BuiltInModelCatalog,
+                catalogStatus = io.github.stream29.kodex.openai.ModelCatalogStatus(
+                    io.github.stream29.kodex.openai.ModelCatalogSource.BuiltIn, io.github.stream29.kodex.openai.BuiltInModelCatalog.size,
+                ),
+            )) as R)
             S.headChanges -> {
                 val isChild = (parameters as? BusinessParameters.Agent)?.agentId == WorkspaceTestChildId
                 combine(cacheNonceFlow, if (isChild) childTail else latestIndexFlow) { nonce, tail ->
@@ -822,6 +822,7 @@ private class WorkspaceFaultHttpClient(
             }
             else -> awaitCancellation()
         }
+        awaitCancellation()
     }
 
     override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()

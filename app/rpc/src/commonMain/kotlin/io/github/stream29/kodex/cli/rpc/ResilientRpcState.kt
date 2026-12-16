@@ -16,7 +16,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.emptyFlow
@@ -24,7 +23,6 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.merge
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -101,17 +99,6 @@ internal fun Throwable.isRetryableRpcRead(): Boolean = when (this) {
     else -> false
 }
 
-/** The GET runs in the caller. Only the subscription retries, under its caller's supervised owner. */
-internal suspend fun <T> CoroutineScope.resilientRpcStateIn(
-    name: String,
-    get: suspend () -> T,
-    getFlow: () -> Flow<T>,
-    notifications: RpcReconnectNotifications,
-): StateFlow<T> {
-    val initial = get()
-    return resilientRpcFlow(name, getFlow, notifications).stateIn(this, SharingStarted.Eagerly, initial)
-}
-
 @OptIn(ExperimentalCoroutinesApi::class)
 internal fun <T> resilientRpcFlow(
     name: String,
@@ -119,11 +106,15 @@ internal fun <T> resilientRpcFlow(
     notifications: RpcReconnectNotifications,
     jitter: () -> Double = { Random.nextDouble(0.8, 1.2) },
     route: BusinessHttpRoute<*, *, *>? = null,
-    retry: (Throwable) -> Boolean = { true },
+    retry: (Throwable) -> Boolean = Throwable::isRetryableRpcRead,
     onInterrupted: (Throwable, willRetry: Boolean) -> Unit = { _, _ -> },
     onSustained: ((Throwable) -> Unit)? = null,
+    onStopped: (Throwable) -> Unit = {},
 ): Flow<T> = notifications.authenticationExpired.transformLatest { expired ->
-    if (expired != null) return@transformLatest
+    if (expired != null) {
+        onStopped(IllegalStateException(expired))
+        return@transformLatest
+    }
     coroutineScope {
         val stream = if (route == null) name else "$name (${route.id} ${route.pathTemplate})"
         val outage = RpcOutage(this, notifications, onSustained)
@@ -146,6 +137,7 @@ internal fun <T> resilientRpcFlow(
                 }
                 currentCoroutineContext().ensureActive()
                 if (failure.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) {
+                    onStopped(failure)
                     notifications.onAuthExpired(failure)
                     break
                 }

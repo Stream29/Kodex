@@ -272,10 +272,10 @@ val schedulesTruthTableTest by testSuite {
         }
     }
 
-    test("EOF and failure reconnect backoff doubles up to 8s cap and resets on next live snapshot") {
+    test("the catalog reports port EOF and failure without starting a second retry loop") {
         runTest {
             val port = TruthSchedulesPort()
-            val streamBehavior = ArrayDeque<String>(listOf("eof", "err", "err", "err", "err", "ok"))
+            val streamBehavior = ArrayDeque<String>(listOf("eof", "err", "ok"))
             port.onSubscribe = {
                 when (streamBehavior.removeFirstOrNull()) {
                     "eof" -> Unit
@@ -290,36 +290,16 @@ val schedulesTruthTableTest by testSuite {
                 assertEquals(1, port.subscriptions)
                 assertEquals("Could not subscribe to schedule updates: Schedules subscription ended unexpectedly (EOF).", vm.state.value.loadError)
 
-                // Backoff 1s -> attempt 2 (err)
-                advanceTimeBy(999); runCurrent()
+                advanceTimeBy(30_000); runCurrent()
                 assertEquals(1, port.subscriptions)
-                advanceTimeBy(1); runCurrent()
+                vm.refresh(); runCurrent()
                 assertEquals(2, port.subscriptions)
                 assertEquals("Could not subscribe to schedule updates: broker unreachable", vm.state.value.loadError)
 
-                // Backoff 2s -> attempt 3 (err)
-                advanceTimeBy(1_999); runCurrent()
+                advanceTimeBy(30_000); runCurrent()
                 assertEquals(2, port.subscriptions)
-                advanceTimeBy(1); runCurrent()
+                vm.refresh(); runCurrent()
                 assertEquals(3, port.subscriptions)
-
-                // Backoff 4s -> attempt 4 (err)
-                advanceTimeBy(3_999); runCurrent()
-                assertEquals(3, port.subscriptions)
-                advanceTimeBy(1); runCurrent()
-                assertEquals(4, port.subscriptions)
-
-                // Backoff 8s -> attempt 5 (err)
-                advanceTimeBy(7_999); runCurrent()
-                assertEquals(4, port.subscriptions)
-                advanceTimeBy(1); runCurrent()
-                assertEquals(5, port.subscriptions)
-
-                // Capped at 8s -> attempt 6 (ok)
-                advanceTimeBy(7_999); runCurrent()
-                assertEquals(5, port.subscriptions)
-                advanceTimeBy(1); runCurrent()
-                assertEquals(6, port.subscriptions)
                 assertNull(vm.state.value.loadError)
                 assertFalse(vm.state.value.loading)
             } finally {
@@ -412,7 +392,7 @@ private class TruthSchedulesPort : SchedulesCatalogPort {
 
     override suspend fun listAllSchedules(): List<ManagedScheduleEntry> = snapshots.value
 
-    override fun getSchedulesFlow() = flow {
+    override fun getSchedulesFlow(onLoadError: (Throwable) -> Unit) = flow {
         subscriptions++
         val custom = onSubscribe
         if (custom != null) custom() else emitAll(snapshots)

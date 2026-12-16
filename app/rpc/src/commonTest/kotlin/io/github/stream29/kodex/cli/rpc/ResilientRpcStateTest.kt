@@ -18,6 +18,25 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class ResilientRpcStateTest {
+    @Test fun permanentRejectionsStopWithoutEnteringBackoffOrExpiringAuthentication() = runTest {
+        for (code in listOf(BusinessErrorCode.FORBIDDEN, BusinessErrorCode.UPGRADE_REQUIRED, BusinessErrorCode.INTERNAL)) {
+            var attempts = 0
+            val stopped = mutableListOf<BusinessErrorCode?>()
+            val stream = resilientRpcFlow<Int>("test", {
+                flow {
+                    attempts++
+                    throw BusinessCallException(BusinessCallFailure.Reported(BusinessError(code, "request")))
+                }
+            }, RpcReconnectNotifications(onAuthExpired = { error("Not an authentication rejection") }),
+                onInterrupted = { failure, retry -> if (!retry) stopped += failure.businessErrorCode },
+            )
+            backgroundScope.launch { stream.collect {} }
+            advanceTimeBy(60_000)
+            assertEquals(1, attempts)
+            assertEquals(listOf<BusinessErrorCode?>(code), stopped)
+        }
+    }
+
     @Test fun busyBackoffResetsOnHealthyDataAndStopsOnValidatedAuthRejection() = runTest {
         val auth = MutableStateFlow<String?>(null)
         val attempts = mutableListOf<Long>()

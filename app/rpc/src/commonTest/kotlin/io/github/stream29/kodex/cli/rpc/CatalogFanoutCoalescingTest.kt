@@ -128,10 +128,6 @@ class CatalogFanoutCoalescingTest {
                 body: B,
                 mayRetry: () -> Boolean,
             ): R = when (route) {
-                G.getFrontendSettings -> CliFrontendSettings()
-                G.getSettings -> emptyBackendSettings()
-                G.listProviders, G.getProviderCatalogs, G.getMcpServers -> emptyList<Nothing>()
-                G.getEnvironments -> envFlow.value
                 G.listAcpClientConfigs -> {
                     listCalls++
                     inFlight++
@@ -165,6 +161,10 @@ class CatalogFanoutCoalescingTest {
                 body: B,
             ): Flow<R> = when (route) {
                 G.getEnvironmentsFlow -> envFlow as Flow<R>
+                G.getFrontendSettingsFlow -> flow { emit(CliFrontendSettings() as R); awaitCancellation() }
+                G.getSettingsFlow -> flow { emit(emptyBackendSettings() as R); awaitCancellation() }
+                G.getProvidersFlow, G.getProviderCatalogsFlow, G.getMcpServersFlow ->
+                    flow { emit(emptyList<Nothing>() as R); awaitCancellation() }
                 else -> flow { awaitCancellation() }
             }
 

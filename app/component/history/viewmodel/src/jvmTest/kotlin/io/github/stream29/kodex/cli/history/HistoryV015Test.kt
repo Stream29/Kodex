@@ -443,12 +443,14 @@ val historyV015Test by testSuite {
                                 )
                                 throw IllegalStateException("stream broken")
                             }
-                            else -> throw IllegalStateException("stream broken again")
+                            else -> throw IllegalArgumentException("invalid stream")
                         }
                     }
                 },
             )
-            val job = backgroundScope.launch { source.collectOutput { published += it } }
+            val job = backgroundScope.launch {
+                source.collectOutput(isRetryableFailure = { it is IllegalStateException }) { published += it }
+            }
             runCurrent()
             assertEquals(1, attempts)
             assertEquals(listOf("stream broken"), reported)
@@ -475,12 +477,14 @@ val historyV015Test by testSuite {
             assertEquals(1, published.size)
             assertEquals(listOf("stream broken", "stream broken"), reported)
 
-            // Delay reset to 250ms -> attempt 5 with different message reports immediately
+            // Delay reset to 250ms -> permanent rejection stops this stream.
             advanceTimeBy(249); runCurrent()
             assertEquals(4, attempts)
             advanceTimeBy(1); runCurrent()
             assertEquals(5, attempts)
-            assertEquals(listOf("stream broken", "stream broken", "stream broken again"), reported)
+            assertEquals(listOf("stream broken", "stream broken", "invalid stream"), reported)
+            advanceTimeBy(60_000); runCurrent()
+            assertEquals(5, attempts)
 
             job.cancel()
         }

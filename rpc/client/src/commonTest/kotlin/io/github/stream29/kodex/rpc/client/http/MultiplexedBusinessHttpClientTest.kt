@@ -19,6 +19,7 @@ import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
 import io.github.stream29.kodex.backend.http.BusinessSseKeepaliveInterval
 import io.github.stream29.kodex.backend.http.BusinessSseMaxBackoff
 import io.github.stream29.kodex.backend.http.BusinessSseMaxConsecutiveFailures
+import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.rpc.contract.http.BusinessBudget
 import io.github.stream29.kodex.rpc.contract.http.BusinessFamily
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpResponse
@@ -51,6 +52,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.retry
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
@@ -423,7 +425,7 @@ class MultiplexedBusinessHttpClientTest {
                         GlobalBusinessRoutes.unifiedSessionCatalogNonce,
                         Unit,
                         Unit,
-                    ).collect { value ->
+                    ).retry(1) { (it as? BusinessCallException)?.failure == BusinessCallFailure.Transient }.collect { value ->
                         if (value == 10L) firstWaveReady[idx].complete(Unit)
                         if (value == 20L) secondWaveValues[idx].complete(value)
                     }
@@ -1037,7 +1039,8 @@ class MultiplexedBusinessHttpClientTest {
                 }
             }
             val state = launch {
-                http.snapshots(headChanges, BusinessParameters.Agent(agentId), Unit).collect {
+                http.snapshots(headChanges, BusinessParameters.Agent(agentId), Unit)
+                    .retry(1) { (it as? BusinessCallException)?.failure == BusinessCallFailure.Transient }.collect {
                     stateValues += it.revertClock.value
                 }
             }
@@ -1083,18 +1086,17 @@ class MultiplexedBusinessHttpClientTest {
     @Test
     fun shortLivedGenerationsDoNotResetConsecutiveFailures() = runTest {
         val transport = ControlledMux()
-        val values = mutableListOf<Long>()
+        val route = GlobalBusinessRoutes.getProviderAccountUsageFlow
+        val values = mutableListOf<SettingsAccountUsageState>()
         withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport, testScheduler.timeSource) { http ->
             val outcome = async {
                 assertFailsWith<BusinessCallException> {
-                    http.snapshots(headChanges, BusinessParameters.Agent(agentId), Unit).collect {
-                        values += it.revertClock.value
-                    }
+                    http.snapshots(route, BusinessParameters.Provider("p"), Unit).toList(values)
                 }
             }
             repeat(BusinessSseMaxConsecutiveFailures) { index ->
                 val stream = transport.nextOpen()
-                stream.head(stream.item(headChanges.id), index.toLong())
+                stream.usage(index)
                 runCurrent()
                 advanceTimeBy(BusinessSseKeepaliveInterval - 1.milliseconds)
                 stream.keepalive()
@@ -1104,7 +1106,7 @@ class MultiplexedBusinessHttpClientTest {
             }
             assertTrue(outcome.isCompleted, "Short-lived successes must not prevent retry exhaustion")
             assertContains(outcome.await().message.orEmpty(), "Unexpected EOF")
-            assertEquals(List(BusinessSseMaxConsecutiveFailures) { it.toLong() }, values)
+            assertEquals(List<SettingsAccountUsageState>(BusinessSseMaxConsecutiveFailures) { SettingsAccountUsageState.Failed("$it") }, values)
             assertEquals(BusinessSseMaxConsecutiveFailures, transport.streams.size)
             assertTrue(transport.streams.all { it.closed })
         }
@@ -1113,16 +1115,15 @@ class MultiplexedBusinessHttpClientTest {
     @Test
     fun quietEstablishedStateDoesNotExhaustRetriesAcrossNonconsecutiveFailures() = runTest {
         val transport = ControlledMux()
-        val values = mutableListOf<Long>()
+        val route = GlobalBusinessRoutes.getProviderAccountUsageFlow
+        val values = mutableListOf<SettingsAccountUsageState>()
         withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport, testScheduler.timeSource) { http ->
             val observed = launch {
-                http.snapshots(headChanges, BusinessParameters.Agent(agentId), Unit).collect {
-                    values += it.revertClock.value
-                }
+                http.snapshots(route, BusinessParameters.Provider("p"), Unit).toList(values)
             }
             repeat(BusinessSseMaxConsecutiveFailures + 1) { index ->
                 val stream = transport.nextOpen()
-                stream.head(stream.item(headChanges.id), index.toLong())
+                stream.usage(index)
                 runCurrent()
                 advanceTimeBy(BusinessSseKeepaliveInterval)
                 stream.keepalive()
@@ -1130,9 +1131,10 @@ class MultiplexedBusinessHttpClientTest {
                 stream.disconnect()
             }
             val recovered = transport.nextOpen()
-            recovered.head(recovered.item(headChanges.id), 99)
+            recovered.usage(99)
             runCurrent()
-            assertEquals(List(BusinessSseMaxConsecutiveFailures + 1) { it.toLong() } + 99L, values)
+            val expected = List<SettingsAccountUsageState>(BusinessSseMaxConsecutiveFailures + 1) { SettingsAccountUsageState.Failed("$it") }
+            assertEquals(expected + SettingsAccountUsageState.Failed("99"), values)
             assertTrue(observed.isActive)
             assertEquals(BusinessSseMaxConsecutiveFailures + 2, transport.streams.size)
             assertTrue(transport.updates.isEmpty())
@@ -1187,6 +1189,14 @@ class MultiplexedBusinessHttpClientTest {
         fun emit(value: SubscriptionStreamFrame) = raw(frame(value))
         fun keepalive() = raw(BusinessSseKeepalive)
         fun disconnect() { frames.close() }
+
+        fun usage(index: Int) {
+            val route = GlobalBusinessRoutes.getProviderAccountUsageFlow
+            emit(SubscriptionStreamFrame.Snapshot(
+                item(route.id).subId,
+                BusinessJson.encodeToElement(route.responseSerializer, SettingsAccountUsageState.Failed("$index")),
+            ))
+        }
 
         fun head(item: BusinessSubscriptionItem, value: Long) = emit(
             SubscriptionStreamFrame.Snapshot(

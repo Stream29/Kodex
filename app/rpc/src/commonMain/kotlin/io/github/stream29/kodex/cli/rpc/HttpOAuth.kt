@@ -39,7 +39,6 @@ internal suspend fun startHttpOAuth(
 ): KodexAuthLoginAttempt = startHttpOAuth(
     port = object : OAuthAttemptPort {
         override suspend fun start(target: OAuthTarget) = business.startOAuthAttempt(target)
-        override suspend fun get(ref: AttemptRef) = business.getOAuthAttempt(ref)
         override fun observe(ref: AttemptRef) = business.observeOAuthAttempt(ref)
         override suspend fun releasePending(ref: AttemptRef) = business.releasePendingOAuthAttempt(ref)
         override suspend fun cancel(ref: AttemptRef) = business.cancelOAuthAttempt(ref)
@@ -55,7 +54,6 @@ internal suspend fun startHttpOAuth(
 ): KodexAuthLoginAttempt = startHttpOAuth(
     port = object : OAuthAttemptPort {
         override suspend fun start(target: OAuthTarget) = oauth.startOAuthAttempt(target)
-        override suspend fun get(ref: AttemptRef) = oauth.getOAuthAttempt(ref)
         override fun observe(ref: AttemptRef) = oauth.observeOAuthAttempt(ref)
         override suspend fun releasePending(ref: AttemptRef) = oauth.releasePendingOAuthAttempt(ref)
         override suspend fun cancel(ref: AttemptRef) = oauth.cancelOAuthAttempt(ref)
@@ -66,7 +64,6 @@ internal suspend fun startHttpOAuth(
 
 private interface OAuthAttemptPort {
     suspend fun start(target: OAuthTarget): OAuthAttemptStarted
-    suspend fun get(ref: AttemptRef): OAuthAttemptState
     fun observe(ref: AttemptRef): Flow<OAuthAttemptState>
     suspend fun releasePending(ref: AttemptRef)
     suspend fun cancel(ref: AttemptRef)
@@ -140,7 +137,6 @@ private suspend fun startHttpOAuth(
                     }
                     try {
                         val observed = port.observe(started.ref).filterIsInstance<OAuthAttemptState.Terminal>().firstOrNull()
-                            ?: port.get(started.ref) as? OAuthAttemptState.Terminal
                         observed?.let {
                             terminalObserved.store(true)
                             settledTerminal.store(it)
@@ -157,7 +153,8 @@ private suspend fun startHttpOAuth(
                 val code = ((failure as? BusinessCallException)?.failure as? BusinessCallFailure.Reported)?.error?.code
                 if (code != BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE &&
                     code != BusinessErrorCode.UNAUTHENTICATED &&
-                    code != BusinessErrorCode.FORBIDDEN
+                    code != BusinessErrorCode.FORBIDDEN &&
+                    code != BusinessErrorCode.UPGRADE_REQUIRED
                 ) {
                     launchReleasePending()
                 }
