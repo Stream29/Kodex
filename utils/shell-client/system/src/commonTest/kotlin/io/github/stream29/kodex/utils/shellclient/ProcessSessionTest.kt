@@ -12,6 +12,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.CoroutineContext
@@ -136,17 +137,23 @@ val processSessionTest by testSuite(
         val shell = oneShotProcessCommand.shell
         val command = when (shell.type) {
             ShellType.PowerShell ->
-                "[Console]::Error.Write('e' * 1179648); [Console]::WriteLine('stderr-drain-ok')"
+                "[Console]::Error.Write('e' * 1179648); [void][Console]::ReadLine(); [Console]::WriteLine('stderr-drain-ok')"
             else ->
                 "chunk='eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'; " +
                     "i=0; while [ \$i -lt 10 ]; do chunk=\"\$chunk\$chunk\"; i=\$((i+1)); done; " +
                     "i=0; while [ \$i -lt 18 ]; do printf '%s' \"\$chunk\" >&2; i=\$((i+1)); done; " +
-                    "printf 'stderr-drain-ok\\n'"
+                    "IFS= read -r line; printf 'stderr-drain-ok\\n'"
         }
         val client = testShellClient()
         val session = client.startTestSession(TestShellCommand(command, shell))
         try {
-            val result = withTimeout(10.seconds) { session.readUntilCompleted() }
+            val result = withTimeout(10.seconds) {
+                // Independent pipe readers can otherwise put the stdout marker in the
+                // omitted middle of the merged stream while stderr is still draining.
+                session.stdout.totalByteCount.first { it >= 1_179_648uL }
+                session.writeStdin("drained\n")
+                session.readUntilCompleted()
+            }
             assertEquals(0, result.exitCode)
             assertTrue("stderr-drain-ok" in result.output)
             assertTrue(session.stdout.totalByteCount.value >= 1_048_576uL)
