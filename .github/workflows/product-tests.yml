@@ -178,7 +178,7 @@ jobs:
           path: build/distributions
       - run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
       - name: Run and audit cross-linked tests on ARM64
-        run: bash scripts/gradlew-retry-429.sh --no-configuration-cache --continue testNativeHost -PauditProductTests -PproductTestPython=python
+        run: bash scripts/gradlew-retry-429.sh --no-configuration-cache --continue testNativeHost -PauditProductTests -PproductTestPython=python -PkodexTestProgress=true
 
   platform:
     if: github.event_name == 'workflow_dispatch'
@@ -223,4 +223,4 @@ jobs:
           command -v google-chrome
           echo "CHROME_BIN=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - name: Run and audit platform tests
-        run: bash scripts/gradlew-retry-429.sh --no-configuration-cache --continue ${{ matrix.tasks }} -PauditProductTests -PproductTestPython=python
+        run: bash scripts/gradlew-retry-429.sh --no-configuration-cache --continue ${{ matrix.tasks }} -PauditProductTests -PproductTestPython=python -PkodexTestProgress=true
