@@ -140,7 +140,7 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
         ), requests)
     }
 
-    test("reconnect sends each typed resume cursor with unchanged identity and version, without tty or stdin") {
+    test("EOF resumes each cursor at its last checkpoint with unchanged identity and version, without tty or stdin") {
         val cases = listOf(
             listOf("event", "await", "--timeout", "60") to CliResumeCursor.EventAwait(42, 1),
             listOf("terminal", "read", "--follow", "ref") to CliResumeCursor.TerminalFollow("ref", 4096uL),
@@ -151,6 +151,7 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
         for ((args, cursor) in cases) {
             var requests = 0
             val chunks = mutableListOf<Pair<String, Boolean>>()
+            val checkpoint = if (cursor is CliResumeCursor.TerminalFollow) cursor.copy(offset = 9000uL) else cursor
             val client = mockCli(tty = true) { request ->
                 val invocation = checkedInvocation(request)
                 val frames = when (requests++) {
@@ -158,11 +159,21 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
                         assertTrue(invocation is CliInvocation.Command)
                         assertTrue(invocation.tty)
                         assertEquals("input\n".takeIf { "--stdin" in args }, invocation.stdin)
-                        listOf(CliStreamFrame.Stdout("first"), CliStreamFrame.Stderr("warning\n"), CliStreamFrame.Reconnect(cursor, 400))
+                        buildList {
+                            add(CliStreamFrame.Cursor(cursor))
+                            if (checkpoint is CliResumeCursor.TerminalFollow) {
+                                add(CliStreamFrame.TerminalOutput("first", checkpoint.offset))
+                            }
+                            add(CliStreamFrame.Stderr("warning\n"))
+                        }
                     }
                     1 -> {
-                        assertEquals(CliInvocation.Resume(cursor), invocation)
-                        listOf(CliStreamFrame.Stdout("second\n"), CliStreamFrame.Exit(27))
+                        assertEquals(CliInvocation.Resume(checkpoint), invocation)
+                        if (checkpoint is CliResumeCursor.TerminalFollow) {
+                            listOf(CliStreamFrame.Cursor(checkpoint), CliStreamFrame.Stdout("second\n"), CliStreamFrame.Exit(27))
+                        } else {
+                            listOf(CliStreamFrame.Cursor(checkpoint), CliStreamFrame.TerminalResult("", "failed\n", 27))
+                        }
                     }
                     else -> fail("Original invocation replayed")
                 }
@@ -170,34 +181,36 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
             }
             assertEquals(27, runRemote(args, client, read = { "input\n" }) { text, error -> chunks += text to error })
             assertEquals(2, requests)
-            val expected = if (cursor is CliResumeCursor.EventAwait) listOf("warning\n" to true)
-                else listOf("first" to false, "warning\n" to true, "second\n" to false)
+            val expected = if (cursor is CliResumeCursor.TerminalFollow) {
+                listOf("first" to false, "warning\n" to true, "second\n" to false)
+            } else listOf("warning\n" to true, "failed\n" to true)
             assertEquals(expected, chunks)
         }
     }
 
     test("two lost receipts resend only the same wait cursor and publish one confirmed JSON result") {
         val cursor = CliResumeCursor.EventAwait(9_007_199_254_740_993L, 1)
-        val next = cursor.copy(attachVersion = 2)
+        val receipt = sse(CliStreamFrame.TerminalResult("{\"ok\":true}\n", "", 0))
         var requests = 0
         val remote = mockCli {
             val invocation = checkedInvocation(it)
             val body = when (requests++) {
                 0 -> {
                     assertTrue(invocation is CliInvocation.Command)
-                    sse(CliStreamFrame.Stdout("discard"), CliStreamFrame.Reconnect(cursor, 10_000))
+                    sse(CliStreamFrame.Cursor(cursor))
                 }
                 1, 2 -> {
                     assertEquals(CliInvocation.Resume(cursor), invocation)
-                    sse(CliStreamFrame.Stdout("{")) + "event: reconnect\ndata: {"
+                    sse(CliStreamFrame.Cursor(cursor)) + receipt.dropLast(1)
                 }
                 3 -> {
                     assertEquals(CliInvocation.Resume(cursor), invocation)
-                    sse(CliStreamFrame.Reconnect(next, 8_000))
+                    return@mockCli respond("UNAVAILABLE", HttpStatusCode.ServiceUnavailable,
+                        headersOf(CliWireProtocol.ExitCodeHeader, "1"))
                 }
                 4 -> {
-                    assertEquals(CliInvocation.Resume(next), invocation)
-                    sse(CliStreamFrame.Stdout("{\"ok\":"), CliStreamFrame.Stdout("true}\n"), CliStreamFrame.Exit(0))
+                    assertEquals(CliInvocation.Resume(cursor), invocation)
+                    sse(CliStreamFrame.Cursor(cursor)) + receipt + receipt
                 }
                 else -> fail("Replayed after exit")
             }
@@ -216,17 +229,27 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
         val cursor = CliResumeCursor.EventAwait(1, 0)
         for (resume in listOf(false, true)) {
             var calls = 0
-            val remote = mockCli {
+            val clock = TestTimeSource()
+            val client = mockCliHttp {
                 val invocation = checkedInvocation(it)
                 if (calls++ == 0) {
                     assertTrue(invocation is CliInvocation.Command)
-                    if (resume) return@mockCli respond(sse(CliStreamFrame.Reconnect(cursor, null)), headers = sseHeaders)
+                    if (resume) return@mockCliHttp respond(sse(CliStreamFrame.Cursor(cursor)), headers = sseHeaders)
                 } else {
                     assertEquals(CliInvocation.Resume(cursor), invocation)
+                    clock += 3.seconds
                 }
                 throw kotlinx.io.IOException("connection reset")
             }
-            assertFailsWith<CliOutcomeUnknown> { runRemote(listOf("ask", "wait", "7"), remote) }
+            try {
+                assertFailsWith<CliOutcomeUnknown> {
+                    postCli(client, mockBackend, CliInvocation.Command(listOf("ask", "wait", "7"), false),
+                        CliContextHeaders(requestContext::get), TestCliProtocolVersion, output = { _, _ -> fail("Unexpected output") },
+                        clock = clock)
+                }
+            } finally {
+                client.close()
+            }
             assertEquals(if (resume) 5 else 1, calls)
         }
     }
@@ -235,7 +258,7 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
         var calls = 0
         val remote = mockCli {
             when (calls++) {
-                0 -> respond(sse(CliStreamFrame.Reconnect(CliResumeCursor.EventAwait(1, 1), null)), headers = sseHeaders)
+                0 -> respond(sse(CliStreamFrame.Cursor(CliResumeCursor.EventAwait(1, 1))), headers = sseHeaders)
                 1 -> respond("CURSOR_EXPIRED", HttpStatusCode.Gone, headersOf(CliWireProtocol.ExitCodeHeader, "23"))
                 else -> fail("Retried a rejected cursor")
             }
@@ -247,20 +270,17 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
         assertEquals(2, calls)
     }
 
-    test("later reconnect frames cannot extend an existing wait deadline") {
+    test("repeated cursors followed by EOF cannot extend the resume window") {
         val clock = TestTimeSource()
         var calls = 0
         val cursor = CliResumeCursor.EventAwait(42, 1)
         val client = mockCliHttp {
-            val frame = when (calls++) {
-                0 -> CliStreamFrame.Reconnect(cursor, 500)
-                1 -> {
-                    clock += 6.seconds
-                    CliStreamFrame.Reconnect(cursor, 50_000)
-                }
-                else -> fail("An expired wait was sent again")
+            when (calls++) {
+                0 -> Unit
+                1, 2 -> clock += 6.seconds
+                else -> fail("An expired resume was sent again")
             }
-            respond(sse(frame), headers = sseHeaders)
+            respond(sse(CliStreamFrame.Cursor(cursor)), headers = sseHeaders)
         }
         try {
             assertFailsWith<CliOutcomeUnknown> {
@@ -270,7 +290,7 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
         } finally {
             client.close()
         }
-        assertEquals(2, calls)
+        assertEquals(3, calls)
     }
 
     test("EOF or a 426 during resume cannot replay the original operation") {
@@ -280,9 +300,9 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
             val remote = mockCli {
                 when (requests++) {
                     0 -> {
-                        val output = sse(CliStreamFrame.Stdout("partial"))
-                        val tail = if (reconnect) sse(CliStreamFrame.Reconnect(cursor, null)) else "event: exit\ndata: {\"code\":0}\n"
-                        respond(output + tail, headers = sseHeaders)
+                        val prefix = if (reconnect) sse(CliStreamFrame.Cursor(cursor)) else ": keepalive\n\n"
+                        val partial = sse(CliStreamFrame.TerminalResult("partial", "", 0)).dropLast(1)
+                        respond(prefix + partial, headers = sseHeaders)
                     }
                     1 -> {
                         assertTrue(reconnect)

@@ -51,7 +51,6 @@ import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
-import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
@@ -73,7 +72,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -627,10 +625,8 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                     val syncWait = async {
                         HttpClient(CIO).use { http ->
                             val cli = TestCloudCliCommands(http, "http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken)
-                            val frames = cli.run("ask", "wait", "--agent", id.value.toString(), "--ask", sync.askId.value.toString())
-                                .successfulFrames()
-                            val stdout = assertIs<CliStreamFrame.Stdout>(frames.single())
-                            Json.decodeFromString(RequestUserInputResponse.serializer(), stdout.text)
+                            cli.run("ask", "wait", "--agent", id.value.toString(), "--ask", sync.askId.value.toString())
+                                .successfulAskAnswer()
                         }
                     }
 

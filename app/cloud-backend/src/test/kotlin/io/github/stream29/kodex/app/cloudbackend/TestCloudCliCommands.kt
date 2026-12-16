@@ -6,16 +6,19 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.backend.http.CliInvocation
+import io.github.stream29.kodex.backend.http.CliResumeCursor
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.ktor.client.HttpClient
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
@@ -29,6 +32,7 @@ import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -39,7 +43,7 @@ internal class TestCloudCliCommands(
     private val bearer: String,
     private val protocolVersion: String = TestBusinessProtocolVersion,
 ) {
-    suspend fun run(vararg args: String, source: SessionSpawnSource? = null): TestCloudCliReply {
+    suspend fun run(vararg args: String, source: SessionSpawnSource? = null, stdin: String? = null): TestCloudCliReply {
         val response = client.post(baseUrl + BusinessHttpPrefix + CliWireProtocol.Path) {
             bearerAuth(bearer)
             header(BusinessProtocolHeader, protocolVersion)
@@ -48,13 +52,9 @@ internal class TestCloudCliCommands(
                 header(CliWireProtocol.InvocationIdHeader, it.invocationId)
             }
             contentType(ContentType.Application.Json)
-            setBody(CliWireProtocol.encodeRequest(CliInvocation.Command(args.toList(), tty = false)))
+            setBody(CliWireProtocol.encodeRequest(CliInvocation.Command(args.toList(), tty = false, stdin = stdin)))
         }
-        return TestCloudCliReply(
-            response.status,
-            response.headers[CliWireProtocol.ExitCodeHeader]?.toInt(),
-            response.bodyAsText(),
-        )
+        return response.cliReply()
     }
 
     suspend fun mcpStatus(server: String): CliMcpServerDetail =
@@ -62,6 +62,18 @@ internal class TestCloudCliCommands(
 
     suspend fun callMcpTool(server: String, tool: String, arguments: JsonObject): CallToolResult =
         run(server, tool, "--json", arguments.toString()).decode(CallToolResult.serializer())
+}
+
+internal suspend fun HttpResponse.cliReply(): TestCloudCliReply =
+    TestCloudCliReply(status, headers[CliWireProtocol.ExitCodeHeader]?.toInt(), bodyAsText())
+
+internal fun List<CliStreamFrame>.successfulResult(cursor: CliResumeCursor): String {
+    assertEquals(2, size)
+    assertEquals(CliStreamFrame.Cursor(cursor), first())
+    val result = assertIs<CliStreamFrame.TerminalResult>(last())
+    assertEquals(0, result.exitCode, result.stderr)
+    assertEquals("", result.stderr)
+    return result.stdout
 }
 
 internal data class TestCloudCliReply(val status: HttpStatusCode, val exitCode: Int?, val body: String) {
@@ -107,17 +119,22 @@ internal data class TestCloudCliReply(val status: HttpStatusCode, val exitCode: 
         )
     }
 
-    fun successfulFrames(): List<CliStreamFrame> {
+    fun successfulAskAnswer(): RequestUserInputResponse {
+        val frames = streamFrames()
+        val cursor = assertIs<CliStreamFrame.Cursor>(frames.firstOrNull(), body)
+        val stdout = frames.successfulResult(assertIs<CliResumeCursor.EventAwait>(cursor.cursor))
+        return Json.decodeFromString(RequestUserInputResponse.serializer(), stdout)
+    }
+
+    fun streamFrames(): List<CliStreamFrame> {
         assertEquals(HttpStatusCode.OK, status, body)
         assertEquals(null, exitCode, body)
-        val frames = body.replace("\r\n", "\n").trimEnd().split("\n\n").mapNotNull { event ->
+        return body.replace("\r\n", "\n").trimEnd().split("\n\n").mapNotNull { event ->
             val lines = event.lineSequence().filter { it.isNotBlank() && !it.startsWith(':') }.toList()
             if (lines.isEmpty()) return@mapNotNull null
             val name = assertNotNull(lines.singleOrNull { it.startsWith("event:") }, event).substringAfter(':').trimStart()
             val data = assertNotNull(lines.singleOrNull { it.startsWith("data:") }, event).substringAfter(':').trimStart()
             CliWireProtocol.decodeSseEvent(name, data)
         }
-        assertEquals(CliStreamFrame.Exit(0), frames.lastOrNull(), body)
-        return frames.dropLast(1)
     }
 }

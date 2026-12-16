@@ -29,25 +29,17 @@ import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.buffer
-import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.firstOrNull
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.minutes
-import kotlin.time.Duration.Companion.seconds
 
 private const val McpOAuthCallbackSuffix: String = "/oauth/mcp/callback"
-
-internal val DefaultOAuthSegmentDuration: Duration = 5.minutes
-internal val DefaultOAuthKeepaliveInterval: Duration = 17.seconds
 
 /**
  * Decoupled server-side port backing streaming OAuth CLI commands (`provider login`,
@@ -82,17 +74,7 @@ internal data class CliMcpLoginOutput(
  * Registers streaming OAuth CLI handlers (`provider login`, `mcp add --oauth`, and `mcp login`)
  * onto [CliHandlers].
  */
-internal fun CliHandlers.registerCliOAuthCommands(
-    backend: CliOAuthBackend,
-    segmentDuration: Duration? = DefaultOAuthSegmentDuration,
-    keepaliveInterval: Duration? = DefaultOAuthKeepaliveInterval,
-) {
-    require(segmentDuration == null || (segmentDuration.isPositive() && segmentDuration.isFinite())) {
-        "segmentDuration must be null or positive and finite."
-    }
-    require(keepaliveInterval == null || (keepaliveInterval.isPositive() && keepaliveInterval.isFinite())) {
-        "keepaliveInterval must be null or positive and finite."
-    }
+internal fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend) {
     fun stream(target: CliOAuthResumeTarget, label: String? = null, existingRef: AttemptRef? = null): CliResult.Stream {
         val oauthTarget = when (target) {
             is CliOAuthResumeTarget.ProviderLogin -> OAuthTarget.OpenAi(
@@ -108,8 +90,6 @@ internal fun CliHandlers.registerCliOAuthCommands(
             existingRef = existingRef,
             subjectLabel = if (mcpName == null) "ChatGPT OAuth sign-in" else "MCP OAuth login for '$mcpName'",
             unconfirmedHint = if (mcpName == null) "check 'kodex provider list'" else "check 'kodex mcp status $mcpName'",
-            segmentDuration = segmentDuration,
-            keepaliveInterval = keepaliveInterval,
             resumeTarget = target,
             committedStdout = {
                 when (target) {
@@ -242,147 +222,62 @@ private fun streamOAuthAttempt(
     existingRef: AttemptRef?,
     subjectLabel: String,
     unconfirmedHint: String,
-    segmentDuration: Duration?,
-    keepaliveInterval: Duration?,
     resumeTarget: CliOAuthResumeTarget,
     committedStdout: () -> String,
 ): CliResult.Stream = CliResult.Stream(
-    channelFlow<CliStreamFrame?> {
-        val ref: AttemptRef = existingRef ?: try {
-            val started = backend.startOAuthAttempt(target)
-            try {
-                send(CliStreamFrame.Stderr(formatOAuthChallenge(started.challenge) + "\n"))
-            } catch (cancelled: CancellationException) {
-                releasePendingSafely(backend, started.ref)
-                throw cancelled
-            }
-            started.ref
+    flow {
+        fun failure(message: String) = CliStreamFrame.TerminalResult("", "$message\n", 1)
+
+        val started = if (existingRef != null) null else try {
+            backend.startOAuthAttempt(target)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (rejected: BusinessRejected) {
-            send(CliStreamFrame.Stderr(formatOAuthStartRejection(rejected.code, target) + "\n"))
-            send(CliStreamFrame.Exit(1))
-            return@channelFlow
+            emit(failure(formatOAuthStartRejection(rejected.code, target)))
+            return@flow
         } catch (_: Exception) {
-            send(CliStreamFrame.Stderr("Unable to prepare $subjectLabel.\n"))
-            send(CliStreamFrame.Exit(1))
-            return@channelFlow
+            emit(failure("Unable to prepare $subjectLabel."))
+            return@flow
         }
+        val ref = existingRef ?: checkNotNull(started).ref
+        emit(
+            CliStreamFrame.Cursor(
+                CliResumeCursor.OAuthAttempt(ref.value, resumeTarget),
+                stderr = started?.let { formatOAuthChallenge(it.challenge) + "\n" }.orEmpty(),
+            ),
+        )
 
-        var terminalObserved = false
-        var handedOffForReconnect = false
-
-        try {
-            val keepaliveJob = keepaliveInterval?.let { interval ->
-                launch {
-                    while (true) {
-                        delay(interval)
-                        send(null)
-                    }
-                }
-            }
-            val outcome = try {
-                awaitTerminalInSegment(backend, ref, segmentDuration)
-            } finally {
-                keepaliveJob?.cancel()
-            }
-            when (outcome) {
-                is OAuthSegmentOutcome.TimedOut -> {
-                    handedOffForReconnect = true
-                    send(CliStreamFrame.Reconnect(CliResumeCursor.OAuthAttempt(ref.value, resumeTarget), remainingMs = null))
-                    return@channelFlow
-                }
-                is OAuthSegmentOutcome.Settled -> {
-                    terminalObserved = true
-                    emitTerminalFrames(
-                        terminal = outcome.terminal,
-                        subjectLabel = subjectLabel,
-                        unconfirmedHint = unconfirmedHint,
-                        committedStdout = committedStdout,
-                        emitFrame = { send(it) },
-                    )
-                }
-                is OAuthSegmentOutcome.Unconfirmed -> {
-                    terminalObserved = true
-                    send(CliStreamFrame.Stderr("$subjectLabel outcome could not be confirmed; $unconfirmedHint.\n"))
-                    send(CliStreamFrame.Exit(1))
-                }
-            }
+        // Only an observer failure can release a pending attempt, never a disconnected writer.
+        val terminal = try {
+            backend.observeOAuthAttempt(ref).filterIsInstance<OAuthAttemptState.Terminal>().firstOrNull()
+                ?: backend.getOAuthAttempt(ref) as? OAuthAttemptState.Terminal
+                ?: return@flow // The observer stopped, but the attempt is still resumable.
         } catch (cancelled: CancellationException) {
-            if (!terminalObserved && !handedOffForReconnect) {
-                releasePendingSafely(backend, ref)
-            }
             throw cancelled
         } catch (rejected: BusinessRejected) {
-            if (!terminalObserved && !handedOffForReconnect && shouldReleaseOnFailure(rejected.code)) {
-                releasePendingSafely(backend, ref)
-            }
-            send(CliStreamFrame.Stderr("$subjectLabel outcome could not be confirmed (${rejected.code.name}); $unconfirmedHint.\n"))
-            send(CliStreamFrame.Exit(1))
+            if (shouldReleaseOnFailure(rejected.code)) releasePendingSafely(backend, ref)
+            emit(failure("$subjectLabel outcome could not be confirmed (${rejected.code.name}); $unconfirmedHint."))
+            return@flow
         } catch (_: Exception) {
-            if (!terminalObserved && !handedOffForReconnect) {
-                releasePendingSafely(backend, ref)
-            }
-            send(CliStreamFrame.Stderr("$subjectLabel failed; $unconfirmedHint.\n"))
-            send(CliStreamFrame.Exit(1))
+            releasePendingSafely(backend, ref)
+            emit(failure("$subjectLabel failed; $unconfirmedHint."))
+            return@flow
         }
-    }.buffer(Channel.RENDEZVOUS),
+        emit(
+            when (terminal) {
+                OAuthAttemptState.Committed -> CliStreamFrame.TerminalResult(committedStdout(), "", 0)
+                OAuthAttemptState.Cancelled -> failure("$subjectLabel was cancelled.")
+                OAuthAttemptState.Expired -> failure("$subjectLabel expired before completion.")
+                is OAuthAttemptState.Failed -> failure("$subjectLabel failed (${terminal.reason}).")
+                OAuthAttemptState.OutcomeUnknown ->
+                    failure("$subjectLabel outcome could not be confirmed; $unconfirmedHint.")
+            },
+        )
+    },
 )
 
-private sealed interface OAuthSegmentOutcome {
-    data object TimedOut : OAuthSegmentOutcome
-    data class Settled(val terminal: OAuthAttemptState.Terminal) : OAuthSegmentOutcome
-    data object Unconfirmed : OAuthSegmentOutcome
-}
-
-private suspend fun awaitTerminalInSegment(
-    backend: CliOAuthBackend,
-    ref: AttemptRef,
-    segmentDuration: Duration?,
-): OAuthSegmentOutcome {
-    suspend fun awaitTerminal(): OAuthSegmentOutcome {
-        val observed = backend.observeOAuthAttempt(ref)
-            .firstOrNull { it is OAuthAttemptState.Terminal } as? OAuthAttemptState.Terminal
-        if (observed != null) return OAuthSegmentOutcome.Settled(observed)
-        val fallback = backend.getOAuthAttempt(ref) as? OAuthAttemptState.Terminal
-        return if (fallback != null) OAuthSegmentOutcome.Settled(fallback) else OAuthSegmentOutcome.Unconfirmed
-    }
-    if (segmentDuration == null) return awaitTerminal()
-    return withTimeoutOrNull(segmentDuration) { awaitTerminal() } ?: OAuthSegmentOutcome.TimedOut
-}
-
-private suspend fun emitTerminalFrames(
-    terminal: OAuthAttemptState.Terminal,
-    subjectLabel: String,
-    unconfirmedHint: String,
-    committedStdout: () -> String,
-    emitFrame: suspend (CliStreamFrame) -> Unit,
-) {
-    when (terminal) {
-        OAuthAttemptState.Committed -> {
-            emitFrame(CliStreamFrame.Stdout(committedStdout()))
-            emitFrame(CliStreamFrame.Exit(0))
-        }
-        OAuthAttemptState.Cancelled -> {
-            emitFrame(CliStreamFrame.Stderr("$subjectLabel was cancelled.\n"))
-            emitFrame(CliStreamFrame.Exit(1))
-        }
-        OAuthAttemptState.Expired -> {
-            emitFrame(CliStreamFrame.Stderr("$subjectLabel expired before completion.\n"))
-            emitFrame(CliStreamFrame.Exit(1))
-        }
-        is OAuthAttemptState.Failed -> {
-            emitFrame(CliStreamFrame.Stderr("$subjectLabel failed (${terminal.reason}).\n"))
-            emitFrame(CliStreamFrame.Exit(1))
-        }
-        OAuthAttemptState.OutcomeUnknown -> {
-            emitFrame(CliStreamFrame.Stderr("$subjectLabel outcome could not be confirmed; $unconfirmedHint.\n"))
-            emitFrame(CliStreamFrame.Exit(1))
-        }
-    }
-}
-
 private suspend fun releasePendingSafely(backend: CliOAuthBackend, ref: AttemptRef) {
+    currentCoroutineContext().ensureActive()
     withContext(NonCancellable) {
         runCatching { backend.releasePendingOAuthAttempt(ref) }
     }

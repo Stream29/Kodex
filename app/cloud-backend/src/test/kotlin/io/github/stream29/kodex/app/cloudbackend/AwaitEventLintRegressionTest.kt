@@ -22,10 +22,10 @@ val awaitEventLintRegressionTest by testSuite {
             assertContains(result.body, "--timeout")
         }
     }
-    test("every registration and cursor rejection is a precise stderr line followed by exit 1") {
+    test("every registration and cursor rejection returns a precise stderr line and exit 1 atomically") {
         for (code in DynamicEventErrorCode.entries) {
-            val result = waitRequest { throw DynamicEventException(code, "private diagnostic") }
-            assertEquals(listOf<CliStreamFrame?>(CliStreamFrame.Stderr("${code.wireCode}\n"), CliStreamFrame.Exit(1)), result.frames.toList())
+            val result = assertIs<CliResult.Stream>(waitRequest { throw DynamicEventException(code, "private diagnostic") })
+            assertEquals(CliStreamFrame.TerminalResult("", "${code.wireCode}\n", 1), result.frames.toList().single())
         }
     }
 }

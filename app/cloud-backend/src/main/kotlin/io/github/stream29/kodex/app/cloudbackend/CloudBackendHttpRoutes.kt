@@ -84,6 +84,7 @@ internal fun Routing.installCloudHttpRoutes(
     checkRedisReady: suspend () -> Boolean,
     checkTurnWakeupWorkerReady: suspend () -> Boolean,
     webAssets: CloudWebAssetIndex = CloudWebAssetIndex.load(config),
+    isDraining: () -> Boolean = { false },
 ) {
     route("/healthz") {
         install(NoStoreHeadersPlugin)
@@ -111,7 +112,8 @@ internal fun Routing.installCloudHttpRoutes(
                 checkTurnWakeupWorker = checkTurnWakeupWorkerReady,
                 onFailure = { component, diagnostic -> failures[component] = diagnostic },
             )
-            val ready = pgOk && redisOk && wakeupWorkerOk
+            if (isDraining()) failures["backend"] = "Backend is draining."
+            val ready = failures.isEmpty()
             val status = if (ready) HttpStatusCode.OK else HttpStatusCode.ServiceUnavailable
             call.respond(
                 status,

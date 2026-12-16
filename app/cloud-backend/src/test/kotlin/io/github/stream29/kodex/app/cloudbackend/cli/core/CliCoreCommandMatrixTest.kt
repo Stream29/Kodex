@@ -69,6 +69,7 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessWireException
 import io.github.stream29.kodex.backend.http.CliInvocation
+import io.github.stream29.kodex.backend.http.CliResumeCursor
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
@@ -839,15 +840,16 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
     }
 
     test("terminal read selects the stream handler when --follow is present") {
+        val ref = FakeCliCoreBackend.SampleTerminalRef.value
+        val cursor = CliStreamFrame.Cursor(CliResumeCursor.TerminalFollow(ref, 0uL))
+        val result = CliStreamFrame.TerminalResult("chunk\n", "", 0)
         val engine = createCliCoreEngine(FakeCliCoreBackend()) {
-            followTerminal = {
-                CliResult.Stream(flowOf(CliStreamFrame.Stdout("chunk\n"), CliStreamFrame.Exit(0)))
-            }
+            followTerminal = { CliResult.Stream(flowOf(cursor, result)) }
         }
         val stream = assertIs<CliResult.Stream>(
-            engine.execute(operatorContext(listOf("terminal", "read", "-f", "--", FakeCliCoreBackend.SampleTerminalRef.value))),
+            engine.execute(operatorContext(listOf("terminal", "read", "-f", "--", ref))),
         )
-        assertEquals(listOf(CliStreamFrame.Stdout("chunk\n"), CliStreamFrame.Exit(0)), stream.frames.toList())
+        assertEquals(listOf(cursor, result), stream.frames.toList())
     }
 
     test("cliBusinessFailure keeps bare codes when diagnostic is absent, redacts credentials, and reports acp add --probe partial success") {

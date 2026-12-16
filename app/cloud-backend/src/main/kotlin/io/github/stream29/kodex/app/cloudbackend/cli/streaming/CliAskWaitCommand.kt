@@ -53,7 +53,7 @@ internal fun CliHandlers.registerCliAskWaitCommands(
                     )
                     result.entry to result
                 }
-                waits.segment(created.awaitRecord, created.ticket, ask = true)
+                waits.attached(created.awaitRecord, created.ticket, ask = true)
             }
         }
     }
@@ -67,14 +67,11 @@ internal fun CliHandlers.registerCliAskWaitCommands(
         waitRequest {
             val (entry, epoch) = backend.readAskUserAtCurrentEpoch(target, ask)
                 ?: rejectBusiness(BusinessErrorCode.ASK_NOT_FOUND)
-            val answer = entry.answer?.response
-            when {
-                answer != null -> cliJson(RequestUserInputResponse.serializer(), answer).stream()
-                entry.cancelled != null -> cliBusinessFailure(BusinessErrorCode.ASK_ALREADY_CANCELLED).stream()
-                else -> waits.external(waits.store.registerAskObserverWait(
-                    askObserverPrincipal, target, ask, epoch, homeEventReader, UUID.randomUUID().toString(),
-                ), ask = true)
-            }
+            // A settled entry may have survived a revert. Subscribe to its actual resolution epoch.
+            val resolvedEpoch = entry.answer?.resolvedEpoch ?: entry.cancelled?.resolvedEpoch ?: epoch
+            waits.external(waits.store.registerAskObserverWait(
+                askObserverPrincipal, target, ask, resolvedEpoch, homeEventReader, UUID.randomUUID().toString(),
+            ), ask = true)
         }
     }
 }

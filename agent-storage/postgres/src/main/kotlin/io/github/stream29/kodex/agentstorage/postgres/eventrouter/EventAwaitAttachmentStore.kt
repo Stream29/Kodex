@@ -62,14 +62,15 @@ public fun decodeAskCreatorHostBindingOrNull(json: String?): AskCreatorHostBindi
     }
 
 public data class WaitAttachmentPolicy(
-    public val heartbeatLease: Duration = 30.seconds,
+    // A killed instance cannot detach. Let a surviving client reclaim within its 12s retry window.
+    public val heartbeatLease: Duration = 6.seconds,
     public val reconnectGrace: Duration = 15.seconds,
     public val awaitRetention: Duration = DefaultAwaitResultRetention,
     public val eventRetention: Duration = DefaultOccurredEventRetention,
 )
 
 public sealed interface RegisterExternalWaitResult {
-    public data class ImmediateResult(public val awaitId: AwaitId, public val outcome: EventOutcome) : RegisterExternalWaitResult
+    public data class ImmediateResult(public val record: EventAwaitRecord, public val outcome: EventOutcome) : RegisterExternalWaitResult
     public data class Attached(
         public val record: EventAwaitRecord,
         public val ticket: AcpWaitTicket,
@@ -95,43 +96,15 @@ public data class CreatedAskWithCreatorWait(
 )
 
 public sealed interface ResumeEventAwaitResult {
-    public data class ReadOnlyResolved(
-        public val awaitId: AwaitId,
-        public val mode: EventWaitMode,
-        public val outcome: EventOutcome,
-    ) : ResumeEventAwaitResult
-
-    /** 仅当前版尚未认领、空 handle 且宽限内，前一版 cursor 纯取回，不写不续期。 */
-    public data class PureReconnect(
-        public val awaitId: AwaitId,
-        public val nextAttachVersion: Long,
-        public val remainingMs: Long?,
-    ) : ResumeEventAwaitResult
+    public data class ReadOnlyResolved(public val outcome: EventOutcome) : ResumeEventAwaitResult
 
     public data class Claimed(
         public val record: EventAwaitRecord,
         public val ticket: AcpWaitTicket,
         public val remainingActiveMs: Long,
-        public val previousVersion: Long,
-        public val previousSeq: Long,
     ) : ResumeEventAwaitResult
 
     public data object ActiveConflict : ResumeEventAwaitResult
-}
-
-public sealed interface SegmentHandoffResult {
-    public data class HandedOff(
-        public val awaitId: AwaitId,
-        public val nextAttachVersion: Long,
-        public val remainingMs: Long?,
-    ) : SegmentHandoffResult
-
-    public data class AlreadyResolved(
-        public val awaitId: AwaitId,
-        public val outcome: EventOutcome,
-    ) : SegmentHandoffResult
-
-    public data object TicketMismatch : SegmentHandoffResult
 }
 
 public data class WaitHeartbeatPgResult(
@@ -202,11 +175,12 @@ public class EventAwaitAttachmentStore(
             stmt.setString(9, lease)
             stmt.setObject(10, prompt)
             stmt.setObject(11, expires?.utc())
-            stmt.setString(12, handle)
-            stmt.setObject(13, active.utc())
-            stmt.setObject(14, (active + policy.reconnectGrace).utc())
+            val resolved = ready != null && mode.isExternalFamily
+            stmt.setString(12, handle.takeUnless { resolved })
+            stmt.setObject(13, if (resolved) null else active.utc())
+            stmt.setObject(14, if (resolved) null else (active + policy.reconnectGrace).utc())
             stmt.setString(15, ready?.let { DynamicEventJson.encodeToString(EventOutcome.serializer(), it) })
-            stmt.setObject(16, if (ready != null && mode.isExternalFamily) (now + policy.awaitRetention).utc() else null)
+            stmt.setObject(16, if (resolved) (now + policy.awaitRetention).utc() else null)
             stmt.executeQuery().use { check(it.next()); it.readEventAwaitRecord() }
         }
         if (ready == null) {
@@ -233,7 +207,7 @@ public class EventAwaitAttachmentStore(
         val (events, registrations) = validateAndLockDynamicEventTargetsInTx(rawEventIds, authorizer)
         val ready = registrations.firstReadyOrThrow()
         val row = insertAttached(EventWaitMode.External, principal, attachHandle, rawEventIds, events.keys, timeoutDuration, ready)
-        if (ready != null) RegisterExternalWaitResult.ImmediateResult(row.awaitId, ready)
+        if (ready != null) RegisterExternalWaitResult.ImmediateResult(row, ready)
         else RegisterExternalWaitResult.Attached(row, row.ticket(), remainingActive(row))
     }
 
@@ -311,31 +285,23 @@ public class EventAwaitAttachmentStore(
         cursorAttachVersion: Long,
         principal: String,
         newAttachHandle: String,
-        verifyAcpHost: (suspend (EventAwaitRecord, AcpHostBinding) -> Boolean)? = null,
+        verifyAcpHost: ((EventAwaitRecord, AcpHostBinding) -> Boolean)? = null,
     ): ResumeEventAwaitResult {
         require(newAttachHandle.isNotBlank())
-        val before = readWaitRecord(awaitId) ?: expired(awaitId)
-        if (before.principal != principal) throw DynamicEventException(DynamicEventErrorCode.Forbidden, "Wrong wait principal.")
-        if (before.consumedAt != null) expired(awaitId)
-        if (before.mode == EventWaitMode.Acp) {
-            val binding = decodeAcpHostBindingOrNull(before.hostBindingJson) ?: expired(awaitId)
-            if (verifyAcpHost?.invoke(before, binding) != true) expired(awaitId)
-        }
         return database.suspendTransaction {
             val row = lockEventAwaitsAscending(listOf(awaitId))[awaitId] ?: expired(awaitId)
+            if (row.principal != principal) throw DynamicEventException(DynamicEventErrorCode.Forbidden, "Wrong wait principal.")
+            if (row.consumedAt != null || cursorAttachVersion != row.attachVersion) expired(awaitId)
+            if (row.mode == EventWaitMode.Acp) {
+                val binding = decodeAcpHostBindingOrNull(row.hostBindingJson) ?: expired(awaitId)
+                if (verifyAcpHost?.invoke(row, binding) != true) expired(awaitId)
+            }
             val now = pgClockTimestamp()
-            if (!row.sameOwner(before) || row.consumedAt != null || cursorAttachVersion !in 0L..row.attachVersion) expired(awaitId)
             if (row.mode.isExternalFamily && row.resultJson != null) {
                 if (row.retainUntil == null || now >= row.retainUntil) expired(awaitId)
-                return@suspendTransaction ResumeEventAwaitResult.ReadOnlyResolved(
-                    awaitId, row.mode, checkNotNull(row.decodedOutcomeOrNull()),
-                )
+                return@suspendTransaction ResumeEventAwaitResult.ReadOnlyResolved(checkNotNull(row.decodedOutcomeOrNull()))
             }
             if (row.attachedUntil == null || now >= row.attachedUntil) expired(awaitId)
-            if (!row.attachClaimed && row.attachHandle == null && cursorAttachVersion == row.attachVersion - 1) {
-                return@suspendTransaction ResumeEventAwaitResult.PureReconnect(awaitId, row.attachVersion, row.remaining(now))
-            }
-            if (cursorAttachVersion != row.attachVersion) expired(awaitId)
             if (row.attachHandle != null && checkNotNull(row.activeUntil) > now) {
                 return@suspendTransaction ResumeEventAwaitResult.ActiveConflict
             }
@@ -350,7 +316,7 @@ public class EventAwaitAttachmentStore(
                 it.setLong(4, awaitId.value)
                 it.executeQuery().use { rs -> check(rs.next()); rs.readEventAwaitRecord() }
             }
-            ResumeEventAwaitResult.Claimed(claimed, claimed.ticket(), remainingActive(claimed), row.attachVersion, row.attachSeq)
+            ResumeEventAwaitResult.Claimed(claimed, claimed.ticket(), remainingActive(claimed))
         }
     }
 
@@ -358,8 +324,6 @@ public class EventAwaitAttachmentStore(
         mode == other.mode && principal == other.principal && hostBindingJson == other.hostBindingJson &&
             agentId == other.agentId && epoch == other.epoch && askId == other.askId && leaseId == other.leaseId &&
             turnClock == other.turnClock && promptSeq == other.promptSeq
-
-    private fun EventAwaitRecord.remaining(now: Instant): Long? = expiresAt?.let { (it - now).inWholeMilliseconds.coerceAtLeast(0) }
 
     private fun JdbcTransaction.updateTicket(
         id: AwaitId, ticket: AcpWaitTicket, fields: String, active: Instant?, attached: Instant,
@@ -378,6 +342,7 @@ public class EventAwaitAttachmentStore(
 
     public suspend fun heartbeatWait(awaitId: AwaitId, ticket: AcpWaitTicket): WaitHeartbeatPgResult = database.suspendTransaction {
         val row = lockEventAwaitsAscending(listOf(awaitId))[awaitId] ?: return@suspendTransaction WaitHeartbeatPgResult(false)
+        if (!row.matchesTicket(ticket)) return@suspendTransaction WaitHeartbeatPgResult(false)
         if (row.mode.isExternalFamily && row.resultJson != null) {
             return@suspendTransaction WaitHeartbeatPgResult(false, resolvedOutcome = row.decodedOutcomeOrNull())
         }
@@ -388,31 +353,23 @@ public class EventAwaitAttachmentStore(
         WaitHeartbeatPgResult(true, (active - pgClockTimestamp()).inWholeMilliseconds.coerceAtLeast(0))
     }
 
-    public suspend fun handoffSegment(awaitId: AwaitId, ticket: AcpWaitTicket): SegmentHandoffResult = database.suspendTransaction {
-        val row = lockEventAwaitsAscending(listOf(awaitId))[awaitId] ?: return@suspendTransaction SegmentHandoffResult.TicketMismatch
-        if (row.mode.isExternalFamily && row.resultJson != null) {
-            return@suspendTransaction SegmentHandoffResult.AlreadyResolved(awaitId, checkNotNull(row.decodedOutcomeOrNull()))
-        }
-        val now = pgClockTimestamp()
-        if (row.attachedUntil == null || row.attachedUntil <= now || !updateTicket(
-                awaitId, ticket, "attach_version = attach_version + 1, attach_claimed = FALSE, attach_handle = NULL,",
-                null, now + policy.reconnectGrace,
-            )) return@suspendTransaction SegmentHandoffResult.TicketMismatch
-        SegmentHandoffResult.HandedOff(awaitId, row.attachVersion + 1, row.remaining(now))
-    }
-
     public suspend fun disconnectAttachment(awaitId: AwaitId, ticket: AcpWaitTicket): Boolean = database.suspendTransaction {
         val row = lockEventAwaitsAscending(listOf(awaitId))[awaitId] ?: return@suspendTransaction false
         val now = pgClockTimestamp()
         if (row.mode.isExternalFamily && row.resultJson != null || row.attachedUntil == null || row.attachedUntil <= now) {
             return@suspendTransaction false
         }
-        updateTicket(awaitId, ticket, "attach_handle = NULL,", null, now + policy.reconnectGrace)
+        updateTicket(awaitId, ticket, "attach_handle = NULL,", null, minOf(row.attachedUntil, now + policy.reconnectGrace))
     }
 
-    public suspend fun inspectAndResolveExternalOrAskWait(awaitId: AwaitId): EventOutcome? = database.suspendTransaction {
-        val row = lockEventAwaitsAscending(listOf(awaitId))[awaitId] ?: return@suspendTransaction null
-        if (!row.mode.isExternalFamily) return@suspendTransaction null
+    // Resolution clears the handle but keeps the sequence of the last attachment.
+    private fun EventAwaitRecord.matchesTicket(ticket: AcpWaitTicket): Boolean =
+        attachVersion == ticket.attachVersion && attachSeq == ticket.attachSeq &&
+            (attachHandle == ticket.attachHandle || (mode.isExternalFamily && resultJson != null))
+
+    public suspend fun inspectAndResolveExternalOrAskWait(awaitId: AwaitId, ticket: AcpWaitTicket): EventOutcome? = database.suspendTransaction {
+        val row = lockEventAwaitsAscending(listOf(awaitId))[awaitId] ?: expired(awaitId)
+        if (!row.mode.isExternalFamily || !row.matchesTicket(ticket)) expired(awaitId)
         if (row.resultJson != null) return@suspendTransaction row.decodedOutcomeOrNull()
         resolveExternal(row)
     }
@@ -575,7 +532,8 @@ public class EventAwaitAttachmentStore(
                     val current = readWaitRow(id) ?: return@suspendTransaction null
                     current to (current.activeUntil?.let { remainingActive(current) } ?: 0L)
                 } ?: return false
-                if (current.sameOwner(row) && current.consumedAt == null && (current.attachSeq > row.attachSeq || current.attachVersion > row.attachVersion)) {
+                if (current.sameOwner(row) && current.consumedAt == null &&
+                    current.attachVersion == row.attachVersion && current.attachSeq > row.attachSeq) {
                     if (current.attachHandle != null && remaining > 0) {
                         turns.armOrResumeAcpWait(agent, scope, id, current.ticket(), remaining)
                     } else if (current.attachHandle == null) {

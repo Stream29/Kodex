@@ -15,9 +15,9 @@ import io.github.stream29.kodex.app.cloudbackend.cli.streaming.homeEventReader
 import io.github.stream29.kodex.backend.http.CliResumeCursor
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.single
+import kotlinx.coroutines.flow.toList
 import org.jetbrains.exposed.v1.jdbc.insert
 import java.io.IOException
 import java.sql.Connection
@@ -128,9 +128,9 @@ val acpAwaitRecoveryStorageTest by testSuite(compartment = { TestCompartment.Rea
                     throw IOException("pause reply lost")
                 }
             }
-            val stream = CliEventWaits(waits, lost, CompletableDeferred(), null, 30.seconds, null, { true })
-                .segment(wait.record, wait.ticket, ask = false, scope = prompt)
-            assertNotNull(stream.onDisconnect)(false)
+            val stream = CliEventWaits(waits, lost, CompletableDeferred(), null, WaitAttachmentPolicy().heartbeatLease, null, { true })
+                .attached(wait.record, wait.ticket, ask = false, scope = prompt)
+            stream.onDisconnect()
             assertEquals(wait.record, waits.readWaitRecord(id))
             assertEquals(0, waits.sweepAttachmentsAndRetention(turns))
             assertTrue(turns.inspectControlsAndAcpScope(agent, prompt).liveAwaitIds.isEmpty())
@@ -169,33 +169,32 @@ val acpAwaitRecoveryStorageTest by testSuite(compartment = { TestCompartment.Rea
         }
     }
 
-    test("two lost reconnect frames keep the cursor unclaimed; only a PG claim restores live before stale prompt recovery") {
+    test("disconnect pauses the exact ticket; only same-version PG resume restores live before stale prompt recovery") {
         withAcpRecovery(stack(), admin()) {
             val wait = attach()
             val id = wait.record.awaitId
-            val draining = CompletableDeferred<Unit>().apply { complete(Unit) }
-            val segment = CliEventWaits(waits, turns, draining, null, 30.seconds, null, { true })
-                .segment(wait.record, wait.ticket, ask = false, scope = prompt)
-            val cut = assertIs<CliStreamFrame.Reconnect>(segment.frames.filterNotNull().single())
-            assertEquals(CliResumeCursor.EventAwait(id.value, 1), cut.cursor)
-            assertNotNull(segment.onDisconnect)(false)
+            val stream = CliEventWaits(waits, turns, CompletableDeferred(), null, WaitAttachmentPolicy().heartbeatLease, null, { true })
+                .attached(wait.record, wait.ticket, ask = false, scope = prompt)
+            val cursor = CliStreamFrame.Cursor(CliResumeCursor.EventAwait(id.value, 0))
+            assertEquals(cursor, stream.frames.first())
+            stream.onDisconnect()
             val offline = assertNotNull(waits.readWaitRecord(id))
-            assertEquals(1L, offline.attachVersion)
+            assertEquals(0L, offline.attachVersion)
             assertEquals(wait.ticket.attachSeq, offline.attachSeq)
-            assertFalse(offline.attachClaimed)
+            assertEquals(wait.record.expiresAt, offline.expiresAt)
+            assertTrue(assertNotNull(offline.attachedUntil) < assertNotNull(wait.record.attachedUntil))
             assertNull(offline.attachHandle)
             assertNull(offline.activeUntil)
             repeat(2) {
-                val retry = assertIs<ResumeEventAwaitResult.PureReconnect>(resume(id, 0, "lost-$it"))
-                assertEquals(id, retry.awaitId)
-                assertEquals(1L, retry.nextAttachVersion)
-                assertTrue(assertNotNull(retry.remainingMs) in 1L..60_000L)
+                assertEquals(DynamicEventErrorCode.CursorExpired, assertFailsWith<DynamicEventException> {
+                    resume(id, 1, "invalid-$it")
+                }.code)
                 assertEquals(0, waits.sweepAttachmentsAndRetention(turns))
                 assertEquals(offline, waits.readWaitRecord(id))
                 assertTrue(turns.inspectControlsAndAcpScope(agent, prompt).liveAwaitIds.isEmpty())
             }
-            val claim = assertIs<ResumeEventAwaitResult.Claimed>(resume(id, 1, "new"))
-            assertEquals(AcpWaitTicket(1, 2, "new"), claim.ticket)
+            val claim = assertIs<ResumeEventAwaitResult.Claimed>(resume(id, 0, "new"))
+            assertEquals(AcpWaitTicket(0, 2, "new"), claim.ticket)
             assertFenced(id, wait.ticket)
             assertTrue(turns.inspectControlsAndAcpScope(agent, prompt).liveAwaitIds.isEmpty())
             val recovery = EventAwaitAttachmentStore(db)
@@ -214,14 +213,14 @@ val acpAwaitRecoveryStorageTest by testSuite(compartment = { TestCompartment.Rea
                     listening.complete(Unit)
                     emit(recovered.await())
                 }
-                val original = CliEventWaits(waits, turns, CompletableDeferred(), wakeups, 30.seconds, null, { true })
-                    .segment(claim.record, claim.ticket, ask = false, scope = prompt)
-                val exit = async { original.frames.filterNotNull().single() }
+                val original = CliEventWaits(waits, turns, CompletableDeferred(), wakeups, WaitAttachmentPolicy().heartbeatLease, null, { true })
+                    .attached(claim.record, claim.ticket, ask = false, scope = prompt)
+                val exit = async { original.frames.toList() }
                 listening.await()
                 releasePrompt()
                 assertEquals(1, recovery.sweepAttachmentsAndRetention(turns))
                 recovered.complete(Unit)
-                assertEquals(CliStreamFrame.Exit(0), exit.await())
+                assertEquals(listOf(cursor, CliStreamFrame.TerminalResult("", "", 0)), exit.await())
             }
             val closed = assertNotNull(recovery.readWaitRecord(id))
             assertNotNull(closed.consumedAt)
@@ -231,7 +230,7 @@ val acpAwaitRecoveryStorageTest by testSuite(compartment = { TestCompartment.Rea
             assertIs<AcpScopeArbitrationResult.SealedEmpty>(turns.arbitrateAcpPromptScope(
                 agent, AcpScopeArbitrationMode.RecoverStaleScope(prompt, setOf(id))))
             assertEquals(DynamicEventErrorCode.CursorExpired, assertFailsWith<DynamicEventException> {
-                resume(id, 1, "too-late")
+                resume(id, 0, "too-late")
             }.code)
         }
     }

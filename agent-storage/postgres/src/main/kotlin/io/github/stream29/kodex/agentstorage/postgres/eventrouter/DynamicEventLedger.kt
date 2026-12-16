@@ -84,7 +84,7 @@ public data class DynamicEventRow(
     public val isPlainPending: Boolean get() = occurredAt == null && deadline == null && payloadJson == null
 }
 
-internal const val WaitColumns = "await_id, mode, principal, host_binding::text, agent_id, epoch, ask_id, turn_clock, lease_id, prompt_seq, call_id, expires_at, attach_version, attach_seq, attach_claimed, attach_handle, active_until, attached_until, result_json, consumed_at, retain_until"
+internal const val WaitColumns = "await_id, mode, principal, host_binding::text, agent_id, epoch, ask_id, turn_clock, lease_id, prompt_seq, call_id, expires_at, attach_version, attach_seq, attach_handle, active_until, attached_until, result_json, consumed_at, retain_until"
 
 public data class EventAwaitRecord(
     public val awaitId: AwaitId,
@@ -101,7 +101,6 @@ public data class EventAwaitRecord(
     public val expiresAt: Instant?,
     public val attachVersion: Long,
     public val attachSeq: Long,
-    public val attachClaimed: Boolean,
     public val attachHandle: String?,
     public val activeUntil: Instant?,
     public val attachedUntil: Instant?,
@@ -1552,13 +1551,12 @@ internal fun java.sql.ResultSet.readEventAwaitRecord(): EventAwaitRecord = Event
     expiresAt = getObject(12, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
     attachVersion = getLong(13),
     attachSeq = getLong(14),
-    attachClaimed = getBoolean(15),
-    attachHandle = getString(16),
-    activeUntil = getObject(17, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
-    attachedUntil = getObject(18, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
-    resultJson = getString(19),
-    consumedAt = getObject(20, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
-    retainUntil = getObject(21, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
+    attachHandle = getString(15),
+    activeUntil = getObject(16, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
+    attachedUntil = getObject(17, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
+    resultJson = getString(18),
+    consumedAt = getObject(19, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
+    retainUntil = getObject(20, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
 )
 
 private data class WaitAgentHeader(val awaitId: AwaitId, val mode: EventWaitMode, val agentId: AgentId?)

@@ -31,6 +31,7 @@ import io.github.stream29.kodex.agentturn.core.TurnWakeupWorker
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
 import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliDrain
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliMediaGateway
 import io.github.stream29.kodex.app.cloudbackend.cli.core.DaemonCliMediaFiles
 import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
@@ -71,7 +72,6 @@ import io.ktor.server.websocket.WebSockets
 import io.ktor.server.websocket.timeout
 import io.ktor.server.websocket.webSocket
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -243,7 +243,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
     val persistence = lookupPostgresPersistence(services.sessionRepository)
     val sharedListenHub = listenHub ?: persistence?.listenHub
     val terminalOperations = CloudTerminalOperations(activeHub, environmentTerminalStore, database, sharedListenHub?.dynamicEventWakeups)
-    val cliDraining = CompletableDeferred<Unit>()
+    val cliDrain = CliDrain()
     val businessSubscriptions = CloudBusinessSubscriptions(backgroundScope, config)
     val businessAuthentication = CloudBusinessAuthentication(
         protocolVersion, config, trustedProxies, database, tokenStore, effectiveRegistry, activeHub, activeTurnStore,
@@ -261,12 +261,12 @@ internal suspend fun <R> withCloudBackendServerInternal(
     val cliMedia = CliMediaGateway(cliBackend, DaemonCliMediaFiles(activeHub))
     val cliEngine = createCliCoreEngine(cliBackend, media = cliMedia, configureStreaming = {
         val waits = CliEventWaits(
-            attachmentStore, activeTurnStore, cliDraining, sharedListenHub?.dynamicEventWakeups,
+            attachmentStore, activeTurnStore, cliDrain.draining, sharedListenHub?.dynamicEventWakeups,
             attachmentPolicy.heartbeatLease, acpBridges = acpBridges,
             isAcpRunner = { cliBackend.readAgentSnapshot(it).settings.runner is AgentRunnerSettings.Acp },
         )
         registerCliEventAwaitCommand(waits)
-        registerCliTerminalFollowCommand(environmentTerminalStore.asCliTerminalFollowBackend(draining = cliDraining))
+        registerCliTerminalFollowCommand(environmentTerminalStore.asCliTerminalFollowBackend())
         registerCliAskWaitCommands(cliBackend, services.agent, waits)
         registerCliOAuthCommands(cliBackend)
         registerCliImageCommand(cliMedia) { agentId, arguments ->
@@ -353,6 +353,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
                 checkRedisReady = checkRedisReady,
                 checkTurnWakeupWorkerReady = effectiveCheckTurnWakeupWorkerReady,
                 webAssets = webAssets,
+                isDraining = { cliDrain.draining.isCompleted },
             )
 
             installCloudEnvironmentConnectRoutes(
@@ -369,7 +370,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
                 registerEnvironmentTerminalDomains(terminalOperations)
                 registerSubscriptionMultiplexer(subscriptionMultiplexer)
             }
-            route(BusinessHttpPrefix) { installCloudCliRoute(businessAuthentication, cliEngine, protocolVersion = protocolVersion) }
+            route(BusinessHttpPrefix) { installCloudCliRoute(businessAuthentication, cliEngine, protocolVersion, cliDrain) }
 
             route("/rpc/v1") {
                 install(NoStoreHeadersPlugin)
@@ -528,7 +529,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
     } finally {
         try {
             withContext(NonCancellable) {
-                cliDraining.complete(Unit)
+                cliDrain.drain()
                 businessSubscriptions.stop()
                 try {
                     try {

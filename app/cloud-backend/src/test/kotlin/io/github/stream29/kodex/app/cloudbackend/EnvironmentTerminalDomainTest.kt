@@ -37,7 +37,6 @@ import io.ktor.client.request.setBody
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -299,7 +298,7 @@ val environmentTerminalStoreUnitTest by testSuite(
         }
     }
 
-    test("CLI terminal read --follow reuses Redis frames across Reconnect without splitting UTF-8") {
+    test("CLI terminal read --follow resumes from the last complete UTF-8 byte offset in Redis") {
         withTimeout(10.seconds) {
             withIsolatedRedisNamespaces(sharedRedis(), prefix = "env_term_cli") { redis, namespaces ->
                 EnvironmentTerminalStore(
@@ -311,40 +310,35 @@ val environmentTerminalStoreUnitTest by testSuite(
                     assertIs<TerminalHttpReportResult.Accepted>(
                         store.acceptHttpReport(terminal.ref, env, 0uL, "hi-".encodeToByteArray() + rune.copyOfRange(0, 2), null),
                     )
-                    val draining = CompletableDeferred<Unit>()
                     val firstEngine = createCliCoreEngine(FakeCliCoreBackend()) {
-                        registerCliTerminalFollowCommand(store.asCliTerminalFollowBackend(segmentLimit = 5.seconds, draining = draining))
+                        registerCliTerminalFollowCommand(store.asCliTerminalFollowBackend())
                     }
                     val initial = assertIs<CliResult.Stream>(
                         firstEngine.execute(operatorContext(listOf("terminal", "read", "--follow", "--", terminal.ref.value))),
                     )
-                    val firstFrames = buildList {
-                        initial.frames.collect { frame ->
-                            add(frame)
-                            if (frame is CliStreamFrame.Stdout) draining.complete(Unit)
-                        }
-                    }
-                    val prefix = Json.decodeFromString<CliTerminalFollowLine>(assertIs<CliStreamFrame.Stdout>(firstFrames.first()).text)
-                    val reconnect = assertIs<CliStreamFrame.Reconnect>(firstFrames.last())
+                    val firstFrames = initial.frames.take(2).toList()
+                    val start = CliResumeCursor.TerminalFollow(terminal.ref.value, 0uL)
+                    assertEquals(CliStreamFrame.Cursor(start), firstFrames.first())
+                    val output = assertIs<CliStreamFrame.TerminalOutput>(firstFrames.last())
+                    val prefix = Json.decodeFromString<CliTerminalFollowLine>(output.text)
                     assertEquals("hi-", prefix.text)
                     assertEquals(3uL, prefix.nextOffset)
                     assertEquals(5uL, prefix.totalByteCount)
-                    assertEquals(CliResumeCursor.TerminalFollow(terminal.ref.value, 3uL), reconnect.cursor)
-                    assertNull(reconnect.remainingMs)
+                    assertEquals(prefix.nextOffset, output.nextOffset)
+                    val cursor = start.copy(offset = output.nextOffset)
                     assertIs<TerminalHttpReportResult.Accepted>(
                         store.acceptHttpReport(terminal.ref, env, 5uL, byteArrayOf(rune.last()) + "🙂\n".encodeToByteArray(), 7),
                     )
                     val nextEngine = createCliCoreEngine(FakeCliCoreBackend()) {
-                        registerCliTerminalFollowCommand(store.asCliTerminalFollowBackend(segmentLimit = 5.seconds))
+                        registerCliTerminalFollowCommand(store.asCliTerminalFollowBackend())
                     }
-                    val resumed = assertIs<CliResult.Stream>(nextEngine.execute(operatorContext(CliInvocation.Resume(reconnect.cursor)))).frames.toList()
-                    val tail = Json.decodeFromString<CliTerminalFollowLine>(assertIs<CliStreamFrame.Stdout>(resumed.first()).text)
+                    val resumed = assertIs<CliResult.Stream>(nextEngine.execute(operatorContext(CliInvocation.Resume(cursor))))
+                    val tail = Json.decodeFromString<CliTerminalFollowLine>(resumed.frames.toList().successfulResult(cursor))
                     assertEquals("hi-界🙂\n", prefix.text + tail.text)
                     assertEquals(prefix.nextOffset, tail.offset)
                     assertEquals(11uL, tail.nextOffset)
                     assertEquals("exited", tail.status)
                     assertEquals(7, tail.exitCode)
-                    assertEquals(CliStreamFrame.Exit(0), resumed.last())
 
                     // The CLI forwards positional arguments after "--", including dash-prefixed base64url IDs.
                     val expiring = store.createPendingRunning(
@@ -354,7 +348,13 @@ val environmentTerminalStoreUnitTest by testSuite(
                     val expired = assertIs<CliResult.Stream>(
                         nextEngine.execute(operatorContext(listOf("terminal", "read", "--follow", "--", expiring.ref.value))),
                     ).frames.toList()
-                    assertEquals(listOf(CliStreamFrame.Stderr("SHELL_NOT_REGISTERED\n"), CliStreamFrame.Exit(1)), expired)
+                    assertEquals(
+                        listOf(
+                            CliStreamFrame.Cursor(CliResumeCursor.TerminalFollow(expiring.ref.value, 0uL)),
+                            CliStreamFrame.TerminalResult("", "SHELL_NOT_REGISTERED\n", 1),
+                        ),
+                        expired,
+                    )
                 }
             }
         }

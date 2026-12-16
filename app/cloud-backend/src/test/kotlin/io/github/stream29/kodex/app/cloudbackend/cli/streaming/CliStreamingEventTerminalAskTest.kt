@@ -16,9 +16,11 @@ import io.github.stream29.kodex.app.cloudbackend.cli.core.FakeCliCoreBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
 import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
 import io.github.stream29.kodex.app.cloudbackend.cli.core.operatorContext
+import io.github.stream29.kodex.app.cloudbackend.cliReply
 import io.github.stream29.kodex.app.cloudbackend.installCloudSessionCredentials
 import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
 import io.github.stream29.kodex.app.cloudbackend.resolveOptionalSessionPrincipal
+import io.github.stream29.kodex.app.cloudbackend.successfulResult
 import io.github.stream29.kodex.app.cloudbackend.terminalTestFrame
 import io.github.stream29.kodex.app.cloudbackend.validateTransportConfig
 import io.github.stream29.kodex.app.cloudbackend.withIsolatedRedisNamespaces
@@ -33,16 +35,13 @@ import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
-import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
-import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -52,8 +51,6 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Clock
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartment.RealTime }) {
@@ -88,7 +85,7 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
         val retained = StdoutSlice("0123456789".encodeToByteArray(), "abcdefghij".encodeToByteArray(), 40uL, 0uL, 60uL, 60uL)
 
         val engine = createCliCoreEngine(FakeCliCoreBackend()) {
-            registerCliTerminalFollowCommand(stubTerminalFollow(5.seconds, 60uL) { _, _ ->
+            registerCliTerminalFollowCommand(stubTerminalFollow(60uL) { _, _ ->
                 EnvironmentTerminalOutputFrame(ref, TerminalLifecycle.Exited(0), retained)
             })
         }
@@ -97,14 +94,14 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
             engine.execute(operatorContext(listOf("terminal", "read", "--follow", ref.value))),
         )
         val followFrames = withTimeout(5.seconds) { followRes.frames.toList() }
-        val emitted = followFrames.filterIsInstance<CliStreamFrame.Stdout>()
-            .map { Json.decodeFromString(CliTerminalFollowLine.serializer(), it.text) }
-        val text = emitted.joinToString("") { it.text }
+        val result = followFrames.successfulResult(CliResumeCursor.TerminalFollow(ref.value, 0uL))
+        val emitted = Json.decodeFromString<CliTerminalFollowLine>(result)
+        val text = emitted.text
         assertContains(text, "0123456789")
         assertContains(text, "40 bytes omitted")
         assertContains(text, "abcdefghij")
-        assertEquals(60uL, emitted.last().nextOffset)
-        assertEquals(CliStreamFrame.Exit(0), followFrames.last())
+        assertEquals(60uL, emitted.nextOffset)
+        assertEquals("exited", emitted.status)
 
         // Non-follow `terminal read` still returns CliResult.Text (T17a untouched)
         val nonFollow = assertIs<CliResult.Text>(
@@ -138,7 +135,7 @@ val cliTerminalFollowHttpTest by testSuite(compartment = { TestCompartment.RealT
         val clock = Clock.System
         val terminalRef = FakeCliCoreBackend.SampleTerminalRef
         val engine = createCliCoreEngine(coreFake) {
-            registerCliTerminalFollowCommand(stubTerminalFollow(100.milliseconds, 14uL) { ref, offset ->
+            registerCliTerminalFollowCommand(stubTerminalFollow(14uL) { ref, offset ->
                 if (offset == 0uL) terminalTestFrame(ref, TerminalLifecycle.Running, "line-1\n")
                 else terminalTestFrame(ref, TerminalLifecycle.Exited(0), "line-2\n", offset)
             })
@@ -178,26 +175,31 @@ val cliTerminalFollowHttpTest by testSuite(compartment = { TestCompartment.RealT
                     contentType(ContentType.Application.Json)
                     setBody(CliWireProtocol.encodeRequest(invocation))
                 }
-                assertEquals(HttpStatusCode.OK, resp.status)
                 assertEquals("no-store", resp.headers[HttpHeaders.CacheControl])
+                assertEquals("no", resp.headers["X-Accel-Buffering"])
                 assertTrue(resp.contentType()?.withoutParameters()?.match(ContentType.Text.EventStream) == true)
-                return parseSseFrames(resp.bodyAsText())
+                return resp.cliReply().streamFrames()
             }
 
-            suspend fun postSse(args: List<String>, stdin: String? = null) =
-                postSseInvocation(CliInvocation.Command(args, tty = false, stdin = stdin))
-
-            val termFrames1 = postSse(listOf("terminal", "read", "--follow", terminalRef.value))
-            val termReconnect = assertIs<CliStreamFrame.Reconnect>(termFrames1.last())
-            assertEquals(CliResumeCursor.TerminalFollow(FakeCliCoreBackend.SampleTerminalRef.value, 7uL), termReconnect.cursor)
-            val termFrames2 = postSseInvocation(CliInvocation.Resume(termReconnect.cursor))
-            assertEquals(CliStreamFrame.Exit(0), termFrames2.last())
-            val secondChunk = Json.decodeFromString(
-                CliTerminalFollowLine.serializer(),
-                assertIs<CliStreamFrame.Stdout>(termFrames2.first()).text,
+            // The first upstream flow ends while the terminal is still running. EOF is not an exit.
+            val initial = postSseInvocation(
+                CliInvocation.Command(listOf("terminal", "read", "--follow", terminalRef.value), tty = false),
             )
+            val start = CliResumeCursor.TerminalFollow(terminalRef.value, 0uL)
+            assertEquals(2, initial.size)
+            assertEquals(CliStreamFrame.Cursor(start), initial.first())
+            val output = assertIs<CliStreamFrame.TerminalOutput>(initial.last())
+            val firstChunk = Json.decodeFromString<CliTerminalFollowLine>(output.text)
+            assertEquals("line-1\n", firstChunk.text)
+            assertEquals(7uL, output.nextOffset)
+            assertEquals(firstChunk.nextOffset, output.nextOffset)
+            val cursor = start.copy(offset = output.nextOffset)
+            val resumed = postSseInvocation(CliInvocation.Resume(cursor))
+            val secondChunk = Json.decodeFromString<CliTerminalFollowLine>(resumed.successfulResult(cursor))
             assertEquals("line-2\n", secondChunk.text)
+            assertEquals(cursor.offset, secondChunk.offset)
             assertEquals(14uL, secondChunk.nextOffset)
+            assertEquals("exited", secondChunk.status)
         }
     }
 
@@ -209,45 +211,14 @@ val cliTerminalFollowHttpTest by testSuite(compartment = { TestCompartment.RealT
 }
 
 private fun stubTerminalFollow(
-    limit: Duration,
     totalBytes: ULong,
     frame: (EnvironmentTerminalRef, ULong) -> EnvironmentTerminalOutputFrame,
 ): CliTerminalFollowBackend = object : CliTerminalFollowBackend {
-    override val segmentLimit: Duration = limit
     override suspend fun validateFollow(ref: EnvironmentTerminalRef, offset: ULong) {
         if (ref != FakeCliCoreBackend.SampleTerminalRef) rejectBusiness(BusinessErrorCode.SHELL_NOT_REGISTERED)
         if (offset > totalBytes) rejectBusiness(BusinessErrorCode.OFFSET_OUT_OF_RANGE)
     }
 
-    override fun follow(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> = flow {
-        val next = frame(ref, offset)
-        emit(next)
-        if (next.lifecycle == TerminalLifecycle.Running) kotlinx.coroutines.awaitCancellation()
-    }
-}
-
-private fun parseSseFrames(body: String): List<CliStreamFrame> {
-    val frames = mutableListOf<CliStreamFrame>()
-    for (block in body.split("\n\n")) {
-        if (block.isBlank()) continue
-        var event = ""
-        val data = StringBuilder()
-        var hasData = false
-        for (line in block.lines()) {
-            val field = line.substringBefore(':')
-            val value = line.substringAfter(':', "").removePrefix(" ")
-            when (field) {
-                "event" -> event = value
-                "data" -> {
-                    if (hasData) data.append('\n')
-                    data.append(value)
-                    hasData = true
-                }
-            }
-        }
-        if (hasData) {
-            frames += CliWireProtocol.decodeSseEvent(event, data.toString())
-        }
-    }
-    return frames
+    override fun follow(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> =
+        flowOf(frame(ref, offset))
 }

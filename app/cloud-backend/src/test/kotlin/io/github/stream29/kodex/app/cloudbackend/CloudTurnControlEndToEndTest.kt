@@ -14,11 +14,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
-import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
-import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
-import io.github.stream29.kodex.backend.http.CliInvocation
-import io.github.stream29.kodex.backend.http.CliStreamFrame
-import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
@@ -794,17 +789,11 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                          "args":{"questions":[{"id":"native","question":"Is it ready?"}]}}
                     """).jsonObject)
                     val waiter = async {
-                        val response = http.post("http://127.0.0.1:${ctx.nodeB.handle.boundPort}$BusinessHttpPrefix${CliWireProtocol.Path}") {
-                            bearerAuth(ctx.operatorToken)
-                            header(BusinessProtocolHeader, TestBusinessProtocolVersion)
-                            contentType(ContentType.Application.Json)
-                            setBody(CliWireProtocol.encodeRequest(CliInvocation.Command(
-                                args = listOf("ask", "create", "--agent", id.value.toString(), "--stdin", "--wait"),
-                                tty = false,
-                                stdin = """{"questions":[{"id":"cli","header":"Fixture","question":"Pick a value"}]}""",
-                            )))
-                        }
-                        TestCloudCliReply(response.status, response.headers[CliWireProtocol.ExitCodeHeader]?.toInt(), response.bodyAsText())
+                        val cli = TestCloudCliCommands(http, "http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken)
+                        cli.run(
+                            "ask", "create", "--agent", id.value.toString(), "--stdin", "--wait",
+                            stdin = """{"questions":[{"id":"cli","header":"Fixture","question":"Pick a value"}]}""",
+                        )
                     }
                     try {
                         val asks = withTimeout(10.seconds) {
@@ -828,9 +817,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                         assertFalse(waiter.isCompleted)
                         val answer = RequestUserInputResponse(mapOf("cli" to RequestUserInputAnswer(listOf("blue"))))
                         ctx.nodeB.answer(id, cliAsk.askId, answer)
-                        val frames = withTimeout(8.seconds) { waiter.await() }.successfulFrames()
-                        val output = assertIs<CliStreamFrame.Stdout>(frames.single()).text
-                        assertEquals(answer, Json.decodeFromString<RequestUserInputResponse>(output))
+                        assertEquals(answer, withTimeout(8.seconds) { waiter.await() }.successfulAskAnswer())
                         peer.expectNoRequest()
                         peer.message(next, "Finished with an unanswered native ask")
                         peer.finish(next)

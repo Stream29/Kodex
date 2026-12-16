@@ -70,7 +70,7 @@ private suspend fun EventAwaitAttachmentStore.acp(ids: List<String>, handle: Str
 )
 
 val eventAwaitAttachmentStoreTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("external rejects whole batches, replays two lost handoffs and fences stale connections") {
+    test("external rejects whole batches, resumes the same cursor and fences stale connections") {
         withIsolatedPostgresDatabaseSuspend { db ->
             db.fixture()
             val store = EventAwaitAttachmentStore(db)
@@ -84,25 +84,43 @@ val eventAwaitAttachmentStoreTest by testSuite(compartment = { TestCompartment.R
             val start = assertIs<RegisterExternalWaitResult.Attached>(store.registerExternalWait("p", listOf(completed), 60.seconds, permit, "h"))
             val id = start.record.awaitId
             assertTrue(store.heartbeatWait(id, start.ticket).renewed)
-            assertIs<SegmentHandoffResult.HandedOff>(store.handoffSegment(id, start.ticket))
-            val offline = store.readWaitRecord(id)
+            assertTrue(store.disconnectAttachment(id, start.ticket))
+            val offline = assertNotNull(store.readWaitRecord(id))
+            assertEquals(0L, offline.attachVersion)
+            assertNull(offline.attachHandle)
+            assertEquals(1, db.countRows("event_awaits WHERE attach_claimed"))
             repeat(2) {
-                assertIs<ResumeEventAwaitResult.PureReconnect>(store.resumeOrClaimWait(id, 0, "p", "unused"))
+                assertEquals(DynamicEventErrorCode.CursorExpired, assertFailsWith<DynamicEventException> {
+                    store.resumeOrClaimWait(id, 1, "p", "unused")
+                }.code)
                 assertEquals(offline, store.readWaitRecord(id))
             }
-            val first = assertIs<ResumeEventAwaitResult.Claimed>(store.resumeOrClaimWait(id, 1, "p", "h1"))
-            assertIs<ResumeEventAwaitResult.ActiveConflict>(store.resumeOrClaimWait(id, 1, "p", "h2"))
-            assertTrue(store.disconnectAttachment(id, first.ticket))
-            val second = assertIs<ResumeEventAwaitResult.Claimed>(store.resumeOrClaimWait(id, 1, "p", "h2"))
-            assertEquals(3L, second.ticket.attachSeq)
+            val first = assertIs<ResumeEventAwaitResult.Claimed>(store.resumeOrClaimWait(id, 0, "p", "h1"))
+            assertIs<ResumeEventAwaitResult.ActiveConflict>(store.resumeOrClaimWait(id, 0, "p", "h2"))
+            // A crashed instance never calls disconnect. Advance only its active deadline, not grace.
+            db.transaction {
+                waitConnection.prepareStatement("UPDATE event_awaits SET active_until = statement_timestamp() WHERE await_id = ?").use {
+                    it.setLong(1, id.value)
+                    assertEquals(1, it.executeUpdate())
+                }
+            }
+            assertFalse(store.heartbeatWait(id, first.ticket).renewed)
+            val second = assertIs<ResumeEventAwaitResult.Claimed>(store.resumeOrClaimWait(id, 0, "p", "h2"))
+            assertEquals(AcpWaitTicket(0, 3, "h2"), second.ticket)
+            assertEquals(start.record.expiresAt, second.record.expiresAt)
             assertFalse(store.disconnectAttachment(id, first.ticket))
             assertFalse(store.heartbeatWait(id, first.ticket).renewed)
+            assertEquals(second.record, store.readWaitRecord(id))
             db.emitCompletion()
-            val result = assertIs<EventOutcome.Occurred>(store.inspectAndResolveExternalOrAskWait(id))
+            val result = assertIs<EventOutcome.Occurred>(store.inspectAndResolveExternalOrAskWait(id, second.ticket))
+            assertNull(store.heartbeatWait(id, first.ticket).resolvedOutcome)
+            assertEquals(DynamicEventErrorCode.CursorExpired, assertFailsWith<DynamicEventException> {
+                store.inspectAndResolveExternalOrAskWait(id, first.ticket)
+            }.code)
             assertEquals(result, assertIs<ResumeEventAwaitResult.ReadOnlyResolved>(store.resumeOrClaimWait(id, 0, "p", "h3")).outcome)
             assertEquals(result, assertIs<RegisterExternalWaitResult.ImmediateResult>(store.registerExternalWait("p", listOf(completed), null, permit, "h")).outcome)
             db.transaction { waitConnection.createStatement().use { it.executeUpdate("UPDATE event_awaits SET retain_until = statement_timestamp()") } }
-            assertEquals(DynamicEventErrorCode.CursorExpired, assertFailsWith<DynamicEventException> { store.resumeOrClaimWait(id, 1, "p", "h") }.code)
+            assertEquals(DynamicEventErrorCode.CursorExpired, assertFailsWith<DynamicEventException> { store.resumeOrClaimWait(id, 0, "p", "h") }.code)
             assertEquals(2, store.sweepAttachmentsAndRetention(null))
             assertNull(store.readWaitRecord(id))
         }
@@ -162,7 +180,7 @@ val eventAwaitAttachmentStoreTest by testSuite(compartment = { TestCompartment.R
             val pending = store.acp(emptyList(), "pending")
             storage.revertTo(created.revertClock, turn.turnClock, boundary, expectedLeaseId = "lease")
             assertEquals(EventOutcome.Occurred(target, checkNotNull(fact.occurredAt), checkNotNull(fact.payloadJson), null),
-                store.inspectAndResolveExternalOrAskWait(id))
+                store.inspectAndResolveExternalOrAskWait(id, created.ticket))
             assertNotNull(store.readWaitRecord(pending.record.awaitId)?.consumedAt)
             assertEquals(0, db.countRows("event_interests WHERE await_id IS NOT NULL"))
             assertEquals(0, db.countRows("scheduled_jobs"))
@@ -215,7 +233,7 @@ val eventAwaitAttachmentStoreTest by testSuite(compartment = { TestCompartment.R
             val turns = object : TurnStore by FakeRelayTurnStore() {
                 override suspend fun armOrResumeAcpWait(agentId: AgentId, scope: AcpPromptScope, awaitId: AwaitId,
                     ticket: AcpWaitTicket, remainingActiveMs: Long): AcpWaitArmResult {
-                    assertTrue(remainingActiveMs in 1L..30_000L)
+                    assertTrue(remainingActiveMs in 1L..WaitAttachmentPolicy().heartbeatLease.inWholeMilliseconds)
                     return if (armed.put(awaitId, ticket) == ticket) AcpWaitArmResult.AlreadyLiveSameTicket else AcpWaitArmResult.Armed
                 }
                 override suspend fun pauseAcpWait(agentId: AgentId, scope: AcpPromptScope, awaitId: AwaitId,
@@ -254,8 +272,18 @@ val eventAwaitAttachmentStoreTest by testSuite(compartment = { TestCompartment.R
             db.expireGrace(observer.record.awaitId)
             assertEquals(1, store.sweepAttachmentsAndRetention(null))
             assertTrue(db.transaction { latestAskUserEntries(100).single().isPending })
-            assertTrue(store.disconnectAttachment(created.awaitRecord.awaitId, created.ticket))
-            db.expireGrace(created.awaitRecord.awaitId)
+            val id = created.awaitRecord.awaitId
+            assertTrue(store.disconnectAttachment(id, created.ticket))
+            val restarted = EventAwaitAttachmentStore(db)
+            val claim = assertIs<ResumeEventAwaitResult.Claimed>(restarted.resumeOrClaimWait(id, 0, "p", "new"))
+            assertEquals(AcpWaitTicket(0, 2, "new"), claim.ticket)
+            assertFalse(store.disconnectAttachment(id, created.ticket))
+            assertEquals(claim.record, restarted.readWaitRecord(id))
+            assertTrue(restarted.disconnectAttachment(id, claim.ticket))
+            db.expireGrace(id)
+            assertEquals(DynamicEventErrorCode.CursorExpired, assertFailsWith<DynamicEventException> {
+                restarted.resumeOrClaimWait(id, 0, "p", "too-late")
+            }.code)
             var cancelled = false
             store.sweepAttachmentsAndRetention(null, { agent, _ ->
                 assertEquals(root, agent)

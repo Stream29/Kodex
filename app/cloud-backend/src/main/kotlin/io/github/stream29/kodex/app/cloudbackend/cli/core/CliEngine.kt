@@ -27,11 +27,9 @@ import kotlinx.serialization.json.JsonElement
 
 internal sealed interface CliResult {
     data class Text(val body: String, val exitCode: Int = 0, val status: HttpStatusCode = HttpStatusCode.OK) : CliResult
-    /** A null frame is an SSE keepalive comment, not a CLI protocol event. */
     data class Stream(
-        val frames: Flow<CliStreamFrame?>,
-        val onDisconnect: (suspend (reconnectFlushed: Boolean) -> Unit)? = null,
-        val onSettled: (suspend () -> Unit)? = null,
+        val frames: Flow<CliStreamFrame>,
+        val onDisconnect: suspend () -> Unit = {},
     ) : CliResult
 }
 

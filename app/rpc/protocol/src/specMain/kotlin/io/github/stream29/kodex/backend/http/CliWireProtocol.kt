@@ -27,7 +27,9 @@ public object CliWireProtocol {
 
     public const val StdoutEvent: String = "stdout"
     public const val StderrEvent: String = "stderr"
-    public const val ReconnectEvent: String = "reconnect"
+    public const val CursorEvent: String = "cursor"
+    public const val TerminalResultEvent: String = "terminal_result"
+    public const val TerminalOutputEvent: String = "terminal_output"
     public const val ExitEvent: String = "exit"
 
     /** Validates a constructed request without serializing it. Command-specific checks follow at dispatch. */
@@ -65,7 +67,9 @@ public object CliWireProtocol {
         val (event, data) = when (frame) {
             is CliStreamFrame.Stdout -> StdoutEvent to Json.encodeToString(CliStreamFrame.Stdout.serializer(), frame)
             is CliStreamFrame.Stderr -> StderrEvent to Json.encodeToString(CliStreamFrame.Stderr.serializer(), frame)
-            is CliStreamFrame.Reconnect -> ReconnectEvent to Json.encodeToString(CliStreamFrame.Reconnect.serializer(), frame)
+            is CliStreamFrame.Cursor -> CursorEvent to Json.encodeToString(CliStreamFrame.Cursor.serializer(), frame)
+            is CliStreamFrame.TerminalResult -> TerminalResultEvent to Json.encodeToString(CliStreamFrame.TerminalResult.serializer(), frame)
+            is CliStreamFrame.TerminalOutput -> TerminalOutputEvent to Json.encodeToString(CliStreamFrame.TerminalOutput.serializer(), frame)
             is CliStreamFrame.Exit -> ExitEvent to Json.encodeToString(CliStreamFrame.Exit.serializer(), frame)
         }
         return "event: $event\ndata: $data\n\n"
@@ -75,7 +79,9 @@ public object CliWireProtocol {
     public fun decodeSseEvent(event: String, data: String): CliStreamFrame = when (event) {
         StdoutEvent -> Json.decodeFromString(CliStreamFrame.Stdout.serializer(), data)
         StderrEvent -> Json.decodeFromString(CliStreamFrame.Stderr.serializer(), data)
-        ReconnectEvent -> Json.decodeFromString(CliStreamFrame.Reconnect.serializer(), data)
+        CursorEvent -> Json.decodeFromString(CliStreamFrame.Cursor.serializer(), data)
+        TerminalResultEvent -> Json.decodeFromString(CliStreamFrame.TerminalResult.serializer(), data)
+        TerminalOutputEvent -> Json.decodeFromString(CliStreamFrame.TerminalOutput.serializer(), data)
         ExitEvent -> Json.decodeFromString(CliStreamFrame.Exit.serializer(), data)
         else -> throw SerializationException("Unknown CLI SSE event.")
     }
@@ -116,7 +122,7 @@ public sealed interface CliResumeCursor {
         public val offset: ULong,
     ) : CliResumeCursor
 
-    /** Identifies an existing event or Ask wait and the attachment version to claim or recover. */
+    /** Identifies an existing event or Ask wait. Reattaching does not change its version. */
     @Serializable
     @SerialName("event_await")
     public data class EventAwait(
@@ -166,9 +172,8 @@ public data class CliDynamicCommand(
  * Stream frames for `event await`, `terminal read --follow`, `ask create --wait`, `ask wait`, and OAuth
  * `provider login` / `mcp add` / `mcp login`.
  *
- * A segment ends with either [Reconnect] or [Exit]. EOF without either is an interruption,
- * not success; only [Exit] supplies a business exit code. Never replay the original argv on EOF.
- * Event and Ask waits publish only the stdout of the segment ending with `Exit(0)`.
+ * Only [TerminalResult] or [Exit] ends a stream. On interruption resume from the last complete
+ * [Cursor] or [TerminalOutput], never from the original argv or stdin.
  */
 @Serializable
 public sealed interface CliStreamFrame {
@@ -182,22 +187,33 @@ public sealed interface CliStreamFrame {
     @SerialName(CliWireProtocol.StderrEvent)
     public data class Stderr(public val text: String) : CliStreamFrame
 
-    /**
-     * Reconnect with [CliInvocation.Resume] using [cursor], never with original argv or stdin.
-     * [remainingMs] is the remaining wait budget, or `null` if no budget applies.
-     */
+    /** Nonterminal checkpoint for [CliInvocation.Resume]. */
     @Serializable
-    @SerialName(CliWireProtocol.ReconnectEvent)
-    public data class Reconnect(
+    @SerialName(CliWireProtocol.CursorEvent)
+    public data class Cursor(
         public val cursor: CliResumeCursor,
-        @SerialName("remaining_ms") public val remainingMs: Long?,
-    ) : CliStreamFrame {
-        init {
-            require(remainingMs == null || remainingMs >= 0) { "CLI reconnect budget must not be negative." }
-        }
-    }
+        /** A one-time challenge travels with the first checkpoint, never in the Resume request. */
+        public val stderr: String = "",
+    ) : CliStreamFrame
 
-    /** The only authoritative business exit code for a stream. */
+    /** A single receipt: no part of the result is published until the whole event arrives. */
+    @Serializable
+    @SerialName(CliWireProtocol.TerminalResultEvent)
+    public data class TerminalResult(
+        public val stdout: String,
+        public val stderr: String,
+        @SerialName("exit_code") public val exitCode: Int,
+    ) : CliStreamFrame
+
+    /** Follow output and its logical byte offset, independent of rendered text length. */
+    @Serializable
+    @SerialName(CliWireProtocol.TerminalOutputEvent)
+    public data class TerminalOutput(
+        public val text: String,
+        @SerialName("next_offset") public val nextOffset: ULong,
+    ) : CliStreamFrame
+
+    /** Completes a stream without additional output. */
     @Serializable
     @SerialName(CliWireProtocol.ExitEvent)
     public data class Exit(public val code: Int) : CliStreamFrame

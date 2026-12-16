@@ -1,4 +1,4 @@
-@file:OptIn(kotlin.time.ExperimentalTime::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+@file:OptIn(kotlin.time.ExperimentalTime::class)
 
 package io.github.stream29.kodex.app.cloudbackend.cli.streaming
 
@@ -8,7 +8,6 @@ import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliJson
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
 import io.github.stream29.kodex.app.cloudbackend.cli.core.cliUsage
-import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
 import io.github.stream29.kodex.app.cloudbackend.requireChunk
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.CliResumeCursor
@@ -18,49 +17,24 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.produce
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.selects.onTimeout
-import kotlinx.coroutines.selects.select
 import kotlinx.serialization.Serializable
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.seconds
-import kotlin.time.TimeSource
 
-internal val DefaultCliTerminalFollowSegmentLimit: Duration = 90.seconds
-
-/**
- * Decoupled server-side port for `POST /cli` `terminal read --follow`.
- *
- * Streams logical byte offsets from a bounded head/tail terminal buffer, respecting UTF-8 code-point
- * boundaries and emitting [CliStreamFrame.Reconnect] with the latest committed `nextOffset` on
- * segment cut or graceful shutdown.
- */
+/** Server-side port for `POST /cli` `terminal read --follow`. */
 internal interface CliTerminalFollowBackend {
-    val segmentLimit: Duration get() = DefaultCliTerminalFollowSegmentLimit
-    val draining: Deferred<Unit>? get() = null
-    val timeSource: TimeSource get() = TimeSource.Monotonic
-
     /** Validates terminal existence and offset bounds before the HTTP SSE stream commits. */
     suspend fun validateFollow(ref: EnvironmentTerminalRef, offset: ULong)
 
-    /** Produces incremental UTF-8-safe chunks starting from logical byte [offset] until terminal exit. */
+    /** Produces incremental byte slices starting at logical [offset] until terminal exit. */
     fun follow(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame>
 }
 
 internal fun CliHandlers.registerCliTerminalFollowCommand(backend: CliTerminalFollowBackend) {
-    require(backend.segmentLimit.isFinite() && backend.segmentLimit.isPositive()) {
-        "Terminal follow segmentLimit must be finite and positive."
-    }
-
     suspend fun open(ref: EnvironmentTerminalRef, offset: ULong): CliResult.Stream {
-        if (backend.draining?.isCompleted == true) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
         backend.validateFollow(ref, offset)
-        return CliResult.Stream(flow { streamTerminalFollowSegment(backend, ref, offset) { emit(it) } })
+        return CliResult.Stream(backend.streamTerminalFollow(ref, offset))
     }
     resumeTerminal = { cursor -> open(parseStreamingTerminalRef(cursor.terminalId), cursor.offset) }
     followTerminal = { args ->
@@ -77,13 +51,6 @@ internal fun CliHandlers.registerCliTerminalFollowCommand(backend: CliTerminalFo
     }
 }
 
-private sealed interface TerminalFollowStep {
-    data class Chunk(val frame: EnvironmentTerminalOutputFrame) : TerminalFollowStep
-    data object Completed : TerminalFollowStep
-    data object Reconnect : TerminalFollowStep
-    data class Failed(val cause: Throwable) : TerminalFollowStep
-}
-
 /** Text projection for the existing CLI JSON-lines output (not the G67 wire model). */
 @Serializable
 internal data class CliTerminalFollowLine(
@@ -96,105 +63,51 @@ internal data class CliTerminalFollowLine(
     val text: String,
 )
 
-private suspend fun streamTerminalFollowSegment(
-    backend: CliTerminalFollowBackend,
+private fun CliTerminalFollowBackend.streamTerminalFollow(
     ref: EnvironmentTerminalRef,
     startOffset: ULong,
-    emit: suspend (CliStreamFrame) -> Unit,
-) {
-    coroutineScope {
-        // Rendezvous capacity ensures the producer never runs ahead of emitted SSE frames,
-        // keeping `cursor` exact if a segment cut or drain triggers Reconnect.
-        val chunks = produce(capacity = Channel.RENDEZVOUS) {
-            try {
-                backend.follow(ref, startOffset).collect { send(it) }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                close(failure)
+): Flow<CliStreamFrame> = flow<CliStreamFrame> {
+    emit(CliStreamFrame.Cursor(CliResumeCursor.TerminalFollow(ref.value, startOffset)))
+    // The store advances by raw bytes; the CLI cursor advances only through rendered code points.
+    var pending: ByteArray? = null
+    var checkpoint = startOffset
+    follow(ref, startOffset).collect { frame ->
+        val slice = pending?.let { prefix ->
+            frame.slice.copy(head = prefix + frame.slice.head, offset = frame.slice.offset - prefix.size.toULong())
+        } ?: frame.slice
+        val running = frame.lifecycle == TerminalLifecycle.Running
+        val rendered = renderUtf8SafeTerminalSlice(slice, running)
+        pending = rendered.pending
+        val done = !running && rendered.nextOffset >= slice.totalByteCount
+        if (rendered.text.isNotEmpty() || done) {
+            val line = CliTerminalFollowLine(
+                ref = frame.ref,
+                status = when (frame.lifecycle) {
+                    TerminalLifecycle.Running -> "running"
+                    is TerminalLifecycle.Exited -> "exited"
+                    TerminalLifecycle.Killed -> "killed"
+                },
+                exitCode = (frame.lifecycle as? TerminalLifecycle.Exited)?.exitCode,
+                offset = rendered.offset,
+                nextOffset = rendered.nextOffset,
+                totalByteCount = slice.totalByteCount,
+                text = rendered.text,
+            )
+            val text = CliJson.encodeToString(CliTerminalFollowLine.serializer(), line) + "\n"
+            if (done) {
+                emit(CliStreamFrame.TerminalResult(text, "", 0))
+            } else {
+                emit(CliStreamFrame.TerminalOutput(text, rendered.nextOffset))
             }
+        } else if (rendered.nextOffset > checkpoint) {
+            emit(CliStreamFrame.TerminalOutput("", rendered.nextOffset))
         }
-        val started = backend.timeSource.markNow()
-        var cursor = startOffset
-        try {
-            while (true) {
-                val remaining = backend.segmentLimit - started.elapsedNow()
-                val step = select<TerminalFollowStep> {
-                    chunks.onReceiveCatching { result ->
-                        when {
-                            result.isSuccess -> TerminalFollowStep.Chunk(result.getOrThrow())
-                            result.exceptionOrNull() != null -> TerminalFollowStep.Failed(result.exceptionOrNull()!!)
-                            else -> TerminalFollowStep.Completed
-                        }
-                    }
-                    backend.draining?.onAwait { TerminalFollowStep.Reconnect }
-                    onTimeout(remaining.coerceAtLeast(Duration.ZERO)) { TerminalFollowStep.Reconnect }
-                }
-                when (step) {
-                    is TerminalFollowStep.Chunk -> {
-                        val frame = step.frame
-                        val running = frame.lifecycle == TerminalLifecycle.Running
-                        val rendered = renderUtf8SafeTerminalSlice(frame.slice, running)
-                        val isTerminal = !running && rendered.nextOffset >= frame.slice.totalByteCount
-                        if (rendered.text.isNotEmpty() || isTerminal) {
-                            val line = CliTerminalFollowLine(
-                                ref = frame.ref,
-                                status = when (frame.lifecycle) {
-                                    TerminalLifecycle.Running -> "running"
-                                    is TerminalLifecycle.Exited -> "exited"
-                                    TerminalLifecycle.Killed -> "killed"
-                                },
-                                exitCode = (frame.lifecycle as? TerminalLifecycle.Exited)?.exitCode,
-                                offset = rendered.offset,
-                                nextOffset = rendered.nextOffset,
-                                totalByteCount = frame.slice.totalByteCount,
-                                text = rendered.text,
-                            )
-                            emit(
-                                CliStreamFrame.Stdout(
-                                    CliJson.encodeToString(CliTerminalFollowLine.serializer(), line) + "\n",
-                                ),
-                            )
-                        }
-                        cursor = maxOf(cursor, rendered.nextOffset)
-                        if (isTerminal) {
-                            emit(CliStreamFrame.Exit(0))
-                            break
-                        }
-                    }
-                    TerminalFollowStep.Completed -> {
-                        emit(CliStreamFrame.Exit(0))
-                        break
-                    }
-                    TerminalFollowStep.Reconnect -> {
-                        emit(
-                            CliStreamFrame.Reconnect(
-                                cursor = CliResumeCursor.TerminalFollow(ref.value, cursor),
-                                remainingMs = null,
-                            ),
-                        )
-                        break
-                    }
-                    is TerminalFollowStep.Failed -> {
-                        when (val cause = step.cause) {
-                            is CancellationException -> throw cause
-                            is BusinessRejected -> {
-                                emit(CliStreamFrame.Stderr("${cause.code.name}\n"))
-                                emit(CliStreamFrame.Exit(1))
-                            }
-                            else -> {
-                                emit(CliStreamFrame.Stderr("${BusinessErrorCode.INTERNAL.name}\n"))
-                                emit(CliStreamFrame.Exit(1))
-                            }
-                        }
-                        break
-                    }
-                }
-            }
-        } finally {
-            chunks.cancel()
-        }
+        checkpoint = rendered.nextOffset
     }
+}.catch { failure ->
+    if (failure is CancellationException || failure !is Exception) throw failure
+    val code = (failure as? BusinessRejected)?.code ?: BusinessErrorCode.INTERNAL
+    emit(CliStreamFrame.TerminalResult("", "${code.name}\n", 1))
 }
 
 internal data class RenderedTerminalSlice(
@@ -202,11 +115,12 @@ internal data class RenderedTerminalSlice(
     val nextOffset: ULong,
     val omittedByteCount: ULong,
     val text: String,
+    val pending: ByteArray? = null,
 )
 
 /**
  * Renders a [StdoutSlice] into valid UTF-8 text while preserving T08 head/tail omission gaps
- * and holding back incomplete trailing UTF-8 code points while the terminal is still running.
+ * and holding back incomplete trailing UTF-8 code points while more bytes can arrive.
  *
  * Byte conservation invariant:
  * `nextOffset - offset == emittedHeadBytes + omittedByteCount + emittedTailBytes`.
@@ -215,7 +129,7 @@ internal fun renderUtf8SafeTerminalSlice(
     slice: StdoutSlice,
     terminalRunning: Boolean,
 ): RenderedTerminalSlice {
-    val canHoldIncompleteTail = terminalRunning && slice.nextOffset == slice.totalByteCount
+    val canHoldIncompleteTail = terminalRunning || slice.nextOffset < slice.totalByteCount
     if (slice.omittedByteCount == 0uL) {
         val bytes = if (slice.tail.isEmpty()) slice.head else slice.head + slice.tail
         if (bytes.isEmpty()) {
@@ -239,6 +153,7 @@ internal fun renderUtf8SafeTerminalSlice(
             nextOffset = slice.nextOffset - tailHold.toULong(),
             omittedByteCount = 0uL,
             text = text,
+            pending = if (tailHold > 0) bytes.copyOfRange(validEnd, bytes.size) else null,
         )
     }
 
@@ -271,28 +186,18 @@ internal fun renderUtf8SafeTerminalSlice(
         nextOffset = slice.nextOffset - tailHold.toULong(),
         omittedByteCount = effectiveOmitted,
         text = rendered,
+        pending = if (tailHold > 0) slice.tail.copyOfRange(tailEnd, slice.tail.size) else null,
     )
 }
 
 /** Production adapter bridging [EnvironmentTerminalStore] to [CliTerminalFollowBackend] for T20 wiring. */
-internal fun EnvironmentTerminalStore.asCliTerminalFollowBackend(
-    segmentLimit: Duration = DefaultCliTerminalFollowSegmentLimit,
-    draining: Deferred<Unit>? = null,
-    timeSource: TimeSource = TimeSource.Monotonic,
-): CliTerminalFollowBackend = StoreCliTerminalFollowBackend(this, segmentLimit, draining, timeSource)
-
-private class StoreCliTerminalFollowBackend(
-    private val store: EnvironmentTerminalStore,
-    override val segmentLimit: Duration,
-    override val draining: Deferred<Unit>?,
-    override val timeSource: TimeSource,
-) : CliTerminalFollowBackend {
+internal fun EnvironmentTerminalStore.asCliTerminalFollowBackend(): CliTerminalFollowBackend = object : CliTerminalFollowBackend {
     override suspend fun validateFollow(ref: EnvironmentTerminalRef, offset: ULong) {
-        store.readOutput(ref, offset, 0u).requireChunk()
+        readOutput(ref, offset, 0u).requireChunk()
     }
 
     override fun follow(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> =
-        store.followOutput(ref, offset)
+        followOutput(ref, offset)
 }
 
 private fun parseStreamingTerminalRef(raw: String): EnvironmentTerminalRef =

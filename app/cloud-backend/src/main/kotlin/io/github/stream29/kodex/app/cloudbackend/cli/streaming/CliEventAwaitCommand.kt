@@ -47,13 +47,13 @@ internal fun CliHandlers.registerCliEventAwaitCommand(waits: CliEventWaits) {
     resumeEvent = { cursor -> waitRequest { waits.resume(this, cursor) } }
 }
 
-internal suspend fun waitRequest(open: suspend () -> CliResult.Stream): CliResult.Stream = try {
+internal suspend fun waitRequest(open: suspend () -> CliResult): CliResult = try {
     open()
 } catch (failure: CliUsageException) {
     throw failure
 } catch (failure: Exception) {
     currentCoroutineContext().ensureActive()
-    failure.waitFailure().stream()
+    CliResult.Stream(flowOf(failure.waitFailure().waitResult()))
 }
 
 private fun Exception.waitFailure(): CliResult.Text = cliBusinessFailure(when (this) {
@@ -69,14 +69,8 @@ private fun Exception.waitFailure(): CliResult.Text = cliBusinessFailure(when (t
     }
 })
 
-internal fun CliResult.Text.stream(): CliResult.Stream = CliResult.Stream(flow { sendResult(this@stream) })
-
-private suspend fun FlowCollector<CliStreamFrame?>.sendResult(result: CliResult.Text) {
-    if (result.body.isNotEmpty()) {
-        emit(if (result.exitCode == 0) CliStreamFrame.Stdout(result.body) else CliStreamFrame.Stderr(result.body))
-    }
-    emit(CliStreamFrame.Exit(result.exitCode))
-}
+private fun CliResult.Text.waitResult() = if (exitCode == 0) CliStreamFrame.TerminalResult(body, "", exitCode)
+    else CliStreamFrame.TerminalResult("", body, exitCode)
 
 internal fun EventOutcome.cliOutput(ask: Boolean): CliResult.Text {
     if (ask) return askOutput()
@@ -90,8 +84,10 @@ internal fun EventOutcome.cliOutput(ask: Boolean): CliResult.Text {
     return cliJson(JsonObject(encoded - "payload_json" + ("payload" to payload)))
 }
 
-private fun reconnect(id: AwaitId, version: Long, remaining: Long?) =
-    CliStreamFrame.Reconnect(CliResumeCursor.EventAwait(id.value, version), remaining)
+private fun EventAwaitRecord.cursor() = CliStreamFrame.Cursor(CliResumeCursor.EventAwait(awaitId.value, attachVersion))
+
+private fun EventAwaitRecord.resolved(outcome: EventOutcome, ask: Boolean) =
+    CliResult.Stream(flowOf(cursor(), outcome.cliOutput(ask).waitResult()))
 
 private fun EventAwaitRecord.matches(scope: AcpPromptScope): Boolean =
     leaseId == scope.leaseId.value && epoch == scope.epoch && turnClock == scope.turnClock && promptSeq == scope.promptSeq
@@ -104,7 +100,6 @@ internal class CliEventWaits(
     private val heartbeatLease: Duration,
     private val acpBridges: AcpBridgeRegistry?,
     private val isAcpRunner: suspend (AgentId) -> Boolean,
-    private val segmentLimit: Duration = 90.seconds,
 ) {
     private suspend fun prompt(host: AgentCliHostKey?): AcpPromptScope? {
         if (host == null || host.terminalId != null) return null
@@ -139,7 +134,7 @@ internal class CliEventWaits(
         return managed(wait.record, scope, wait.ticket, wait.remainingActiveMs)
     }
 
-    suspend fun resume(context: CliContext, cursor: CliResumeCursor.EventAwait): CliResult.Stream {
+    suspend fun resume(context: CliContext, cursor: CliResumeCursor.EventAwait): CliResult {
         val id = AwaitId(cursor.awaitId)
         val row = store.readWaitRecord(id) ?: rejectBusiness(BusinessErrorCode.CURSOR_EXPIRED)
         val observer = row.mode == EventWaitMode.External && row.principal == context.askObserverPrincipal
@@ -155,35 +150,33 @@ internal class CliEventWaits(
                 host.invocationId == scope.invocationId && host.attachmentGeneration == scope.attachmentGeneration
         }
         return when (result) {
-            is ResumeEventAwaitResult.ReadOnlyResolved -> result.outcome.cliOutput(ask).stream()
-            is ResumeEventAwaitResult.PureReconnect -> CliResult.Stream(flowOf(
-                reconnect(id, result.nextAttachVersion, result.remainingMs),
-            ))
-            is ResumeEventAwaitResult.Claimed -> if (scope == null) segment(result.record, result.ticket, ask)
+            is ResumeEventAwaitResult.ReadOnlyResolved -> row.resolved(result.outcome, ask)
+            is ResumeEventAwaitResult.Claimed -> if (scope == null) attached(result.record, result.ticket, ask)
                 else managed(result.record, scope, result.ticket, result.remainingActiveMs)
-            ResumeEventAwaitResult.ActiveConflict -> cliBusinessFailure(BusinessErrorCode.BUSY).stream()
+            // The previous request may still be detaching. A terminal frame would end the client's retry window.
+            ResumeEventAwaitResult.ActiveConflict -> cliBusinessFailure(BusinessErrorCode.UNAVAILABLE)
         }
     }
 
     fun external(result: RegisterExternalWaitResult, ask: Boolean = false): CliResult.Stream = when (result) {
-        is RegisterExternalWaitResult.ImmediateResult -> result.outcome.cliOutput(ask).stream()
-        is RegisterExternalWaitResult.Attached -> segment(result.record, result.ticket, ask)
+        is RegisterExternalWaitResult.ImmediateResult -> result.record.resolved(result.outcome, ask)
+        is RegisterExternalWaitResult.Attached -> attached(result.record, result.ticket, ask)
     }
 
     private suspend fun managed(
-        record: EventAwaitRecord, scope: AcpPromptScope, ticket: AcpWaitTicket, remainingMs: Long,
+        record: EventAwaitRecord, scope: AcpPromptScope, ticket: AcpWaitTicket, remainingActiveMs: Long,
     ): CliResult.Stream {
         val started = TimeSource.Monotonic.markNow()
         val agent = checkNotNull(record.agentId)
         suspend fun arm(ms: Long) = turns.armOrResumeAcpWait(agent, scope, record.awaitId, ticket, ms)
         val status = try {
-            arm(remainingMs)
+            arm(remainingActiveMs)
         } catch (lost: Exception) {
             currentCoroutineContext().ensureActive()
             // A lost Redis reply is ambiguous. Only retry this exact, still-active PG ticket;
             // Redis confirms a matching live ticket without extending it or reviving a pause.
             val current = store.readWaitRecord(record.awaitId)
-            val left = remainingMs - started.elapsedNow().inWholeMilliseconds
+            val left = remainingActiveMs - started.elapsedNow().inWholeMilliseconds
             if (current == null || current.consumedAt != null || current.attachVersion != ticket.attachVersion ||
                 current.attachSeq != ticket.attachSeq || current.attachHandle != ticket.attachHandle || left <= 0L
             ) rejectBusiness(BusinessErrorCode.CURSOR_EXPIRED)
@@ -193,10 +186,10 @@ internal class CliEventWaits(
             AcpWaitArmResult.Armed, AcpWaitArmResult.AlreadyLiveSameTicket -> Unit
             else -> rejectBusiness(BusinessErrorCode.CURSOR_EXPIRED)
         }
-        return segment(record, ticket, ask = false, scope = scope)
+        return attached(record, ticket, ask = false, scope = scope)
     }
 
-    fun segment(
+    fun attached(
         record: EventAwaitRecord, ticket: AcpWaitTicket, ask: Boolean, scope: AcpPromptScope? = null,
     ): CliResult.Stream {
         val id = record.awaitId
@@ -225,7 +218,7 @@ internal class CliEventWaits(
             }
         }
         suspend fun inspect(): CliResult.Text? {
-            if (scope == null) return store.inspectAndResolveExternalOrAskWait(id)?.cliOutput(ask)
+            if (scope == null) return store.inspectAndResolveExternalOrAskWait(id, ticket)?.cliOutput(ask)
             // A frozen ACP result still belongs to the prompt host, including during cancellation.
             val current = store.readWaitRecord(id)
             if (current == null || current.consumedAt != null) return CliResult.Text("")
@@ -263,51 +256,16 @@ internal class CliEventWaits(
             }
             try { done.await() } finally { renew.cancel(); read.cancel() }
         }
-        var cutResult: CliResult.Text? = null
-        val segment = eventWaitSegment(
-            timeoutAt = null, shutdown = draining, maxSegment = segmentLimit,
-            reconnectPayload = {
-                val handoff = withContext(NonCancellable) {
-                    gate.withLock {
-                        if (!pause()) return@withLock null
-                        store.handoffSegment(id, ticket).also { detached = true }
-                    }
-                }
-                when (handoff) {
-                    is SegmentHandoffResult.HandedOff -> CliJson.encodeToJsonElement(
-                        CliStreamFrame.Reconnect.serializer(), reconnect(id, handoff.nextAttachVersion, handoff.remainingMs),
-                    )
-                    is SegmentHandoffResult.AlreadyResolved -> {
-                        cutResult = handoff.outcome.cliOutput(ask)
-                        JsonNull
-                    }
-                    SegmentHandoffResult.TicketMismatch -> rejectBusiness(BusinessErrorCode.CURSOR_EXPIRED)
-                    null -> {
-                        // Winner: never clear PG or return a cursor. The host normally cancels this request.
-                        while (inspect() == null) delay(1.seconds)
-                        cutResult = CliResult.Text("")
-                        JsonNull
-                    }
-                }
-            },
-            awaitResult = { awaitResult() },
-        )
-        val frames = segment.transform<EventWaitFrame<CliResult.Text>, CliStreamFrame?> { frame ->
-            when (frame) {
-                EventWaitFrame.KeepAlive -> emit(null)
-                is EventWaitFrame.Result -> sendResult(frame.value)
-                is EventWaitFrame.Reconnect -> {
-                    val result = cutResult
-                    if (result != null) sendResult(result)
-                    else emit(CliJson.decodeFromJsonElement(CliStreamFrame.Reconnect.serializer(), frame.payload))
-                }
+        return CliResult.Stream(flow {
+            emit(record.cursor())
+            val result = try {
+                awaitResult()
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                disconnect()
+                failure.waitFailure()
             }
-        }.catch { failure ->
-            if (failure !is Exception) throw failure
-            currentCoroutineContext().ensureActive()
-            disconnect()
-            sendResult(failure.waitFailure())
-        }
-        return CliResult.Stream(frames, onDisconnect = { flushed -> if (!flushed) disconnect() })
+            emit(result.waitResult())
+        }, onDisconnect = ::disconnect)
     }
 }

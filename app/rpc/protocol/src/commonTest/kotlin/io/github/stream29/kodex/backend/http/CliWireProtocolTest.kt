@@ -42,15 +42,14 @@ class CliWireProtocolTest {
         )
         for ((cursor, wire) in cases) {
             assertRequest("""{"type":"resume","cursor":$wire}""", CliInvocation.Resume(cursor))
-            val reconnect = CliStreamFrame.Reconnect(cursor, remainingMs = null)
-            assertSse("reconnect", """{"cursor":$wire,"remaining_ms":null}""", reconnect)
+            assertSse("cursor", """{"cursor":$wire}""", CliStreamFrame.Cursor(cursor))
         }
         val cursor = CliResumeCursor.EventAwait(1, 0)
-        assertSse("reconnect", """{"cursor":{"type":"event_await","await_id":1,"attach_version":0},"remaining_ms":30}""",
-            CliStreamFrame.Reconnect(cursor, remainingMs = 30))
+        assertSse("cursor", """{"cursor":{"type":"event_await","await_id":1,"attach_version":0}}""",
+            CliStreamFrame.Cursor(cursor))
         assertFailsWith<IllegalArgumentException> { CliResumeCursor.EventAwait(0, 0) }
         assertFailsWith<IllegalArgumentException> { CliResumeCursor.EventAwait(1, -1) }
-        assertFailsWith<IllegalArgumentException> { CliStreamFrame.Reconnect(cursor, remainingMs = -1) }
+        assertFailsWith<SerializationException> { CliWireProtocol.decodeSseEvent("terminal_output", """{"text":"","next_offset":-1}""") }
     }
 
     @Test
@@ -72,9 +71,13 @@ class CliWireProtocolTest {
     }
 
     @Test
-    fun sseTextEscapesControlLinesAndExitRemainsAuthoritative() {
+    fun sseTextEscapesControlLinesAndReceiptsAreAtomic() {
         assertSse("stdout", """{"text":"中文\n🙂\nevent: exit"}""", CliStreamFrame.Stdout("中文\n🙂\nevent: exit"))
         assertSse("stderr", """{"text":"partial"}""", CliStreamFrame.Stderr("partial"))
+        assertSse("terminal_output", """{"text":"界\n","next_offset":18446744073709551615}""",
+            CliStreamFrame.TerminalOutput("界\n", ULong.MAX_VALUE))
+        assertSse("terminal_result", """{"stdout":"{}\n","stderr":"warning\n","exit_code":27}""",
+            CliStreamFrame.TerminalResult("{}\n", "warning\n", 27))
         assertSse("exit", """{"code":2}""", CliStreamFrame.Exit(2))
     }
 

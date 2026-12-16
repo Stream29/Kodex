@@ -51,7 +51,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
@@ -68,8 +68,6 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
 
 val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }) {
     // =========================================================================
@@ -95,17 +93,12 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         )
 
         val frames = mutableListOf<CliStreamFrame>()
-        coroutineScope {
-            val collector = launch {
-                result.frames.collect { frame ->
-                    frames += checkNotNull(frame)
-                    if (frame is CliStreamFrame.Stderr) {
-                        stateFlow.value = OAuthAttemptState.Processing
-                        stateFlow.value = OAuthAttemptState.Committed
-                    }
-                }
+        result.frames.collect { frame ->
+            frames += frame
+            if (frame is CliStreamFrame.Cursor) {
+                stateFlow.value = OAuthAttemptState.Processing
+                stateFlow.value = OAuthAttemptState.Committed
             }
-            collector.join()
         }
 
         assertEquals<List<OAuthTarget>>(
@@ -113,17 +106,13 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             oauth.startedTargets,
         )
         assertTrue(oauth.releasedRefs.isEmpty(), "Committed attempt must not call releasePendingOAuthAttempt")
-        assertEquals(3, frames.size)
-
-        val stderr = assertIs<CliStreamFrame.Stderr>(frames[0])
-        assertContains(stderr.text, "https://auth.openai.com/codex/device")
-        assertContains(stderr.text, "ABCD-1234")
-
-        val stdout = assertIs<CliStreamFrame.Stdout>(frames[1])
-        val json = Json.parseToJsonElement(stdout.text).jsonObject
+        assertEquals(2, frames.size)
+        val initial = assertIs<CliStreamFrame.Cursor>(frames[0])
+        assertEquals(oauthCursor(ref, CliOAuthResumeTarget.ProviderLogin()), initial.cursor)
+        assertContains(initial.stderr, "https://auth.openai.com/codex/device")
+        assertContains(initial.stderr, "ABCD-1234")
+        val json = committedJson(frames[1])
         assertEquals("committed", json["status"]?.jsonPrimitive?.content)
-
-        assertEquals(CliStreamFrame.Exit(0), frames[2])
     }
 
     test("provider login rejects conflicting --label and --relogin for both CLI credentials") {
@@ -138,7 +127,7 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         assertTrue(oauth.startedTargets.isEmpty())
     }
 
-    test("provider login immediately calls releasePendingOAuthAttempt when client disconnects early") {
+    test("provider login keeps the pending attempt resumable when the client disconnects early") {
         val oauth = FakeCliOAuthBackend()
         val ref = testAttemptRef(2)
         val stateFlow = MutableStateFlow<OAuthAttemptState>(OAuthAttemptState.WaitingForCallback)
@@ -154,24 +143,25 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         val engine = buildStreamingEngine(oauth = oauth)
         val result = assertIs<CliResult.Stream>(engine.execute(operatorCtx(listOf("provider", "login"))))
 
-        val challengeReceived = CompletableDeferred<CliStreamFrame.Stderr>()
+        val challengeReceived = CompletableDeferred<CliStreamFrame.Cursor>()
         coroutineScope {
             val clientJob = launch {
                 result.frames.collect { frame ->
-                    if (frame is CliStreamFrame.Stderr) {
+                    if (frame is CliStreamFrame.Cursor) {
                         challengeReceived.complete(frame)
                     }
                 }
             }
-            val stderr = challengeReceived.await()
-            assertContains(stderr.text, "DISC-9999")
+            assertContains(challengeReceived.await().stderr, "DISC-9999")
             assertTrue(oauth.releasedRefs.isEmpty())
 
             // Simulate early client disconnect (SSE stream cancelled by Ktor HttpRequestLifecycle)
             clientJob.cancelAndJoin()
         }
 
-        assertEquals(listOf(ref), oauth.releasedRefs, "Early client disconnect must immediately release pending attempt")
+        result.onDisconnect()
+        assertTrue(oauth.releasedRefs.isEmpty())
+        assertEquals(OAuthAttemptState.WaitingForCallback, stateFlow.value)
     }
 
     test("AgentCli can add an OAuth MCP server and log in again, alongside non-OAuth mcp add") {
@@ -189,7 +179,7 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         oauth.statesByRef[ref] = stateFlow
 
         val engine = createCliCoreEngine(core) {
-            registerCliOAuthCommands(oauth, segmentDuration = null)
+            registerCliOAuthCommands(oauth)
         }
 
         // 1. Non-OAuth `mcp add` still routes cleanly to T17a handler
@@ -216,15 +206,9 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         )
 
         val frames = mutableListOf<CliStreamFrame>()
-        coroutineScope {
-            launch {
-                streamResult.frames.collect { frame ->
-                    frames += checkNotNull(frame)
-                    if (frame is CliStreamFrame.Stderr) {
-                        stateFlow.value = OAuthAttemptState.Committed
-                    }
-                }
-            }.join()
+        streamResult.frames.collect { frame ->
+            frames += frame
+            if (frame is CliStreamFrame.Cursor) stateFlow.value = OAuthAttemptState.Committed
         }
 
         val saved = assertIs<McpServerConfiguration.StreamableHttp>(oauth.settings.mcpServers["secure-mcp"])
@@ -234,14 +218,14 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         assertEquals<List<OAuthTarget>>(listOf(OAuthTarget.Mcp("secure-mcp")), oauth.startedTargets)
         assertTrue(oauth.releasedRefs.isEmpty())
 
-        val stderr = assertIs<CliStreamFrame.Stderr>(frames[0])
-        assertContains(stderr.text, "https://idp.example.test/authorize?state=xyz")
-        val stdout = assertIs<CliStreamFrame.Stdout>(frames[1])
-        val json = Json.parseToJsonElement(stdout.text).jsonObject
+        assertEquals(2, frames.size)
+        val added = assertIs<CliStreamFrame.Cursor>(frames[0])
+        assertEquals(oauthCursor(ref, CliOAuthResumeTarget.McpAdd("secure-mcp")), added.cursor)
+        assertContains(added.stderr, "https://idp.example.test/authorize?state=xyz")
+        val json = committedJson(frames[1])
         assertEquals("secure-mcp", json["name"]?.jsonPrimitive?.content)
         assertEquals("streamable_http", json["transport"]?.jsonPrimitive?.content)
         assertEquals(true, json["oauth_enabled"]?.jsonPrimitive?.boolean)
-        assertEquals(CliStreamFrame.Exit(0), frames[2])
 
         val loginRef = testAttemptRef(9)
         val loginUrl = "https://idp.example.test/authorize?state=relogin"
@@ -250,18 +234,18 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         val login = assertIs<CliResult.Stream>(
             engine.execute(agentContext(FakeCliCoreBackend.SampleHost, listOf("mcp", "login", "secure-mcp"))),
         ).frames.toList()
-        assertEquals(3, login.size)
-        assertContains(assertIs<CliStreamFrame.Stderr>(login.first()).text, loginUrl)
-        val loginJson = Json.parseToJsonElement(assertIs<CliStreamFrame.Stdout>(login[1]).text).jsonObject
+        assertEquals(2, login.size)
+        val loggedIn = assertIs<CliStreamFrame.Cursor>(login[0])
+        assertEquals(oauthCursor(loginRef, CliOAuthResumeTarget.McpLogin("secure-mcp")), loggedIn.cursor)
+        assertContains(loggedIn.stderr, loginUrl)
+        val loginJson = committedJson(login[1])
         assertEquals("secure-mcp", loginJson["name"]?.jsonPrimitive?.content)
         assertEquals("committed", loginJson["status"]?.jsonPrimitive?.content)
-        assertEquals(CliStreamFrame.Exit(0), login.last())
         assertEquals<List<OAuthTarget>>(List(2) { OAuthTarget.Mcp("secure-mcp") }, oauth.startedTargets)
         assertTrue(oauth.releasedRefs.isEmpty())
     }
 
-    test("mcp add --oauth immediately calls releasePendingOAuthAttempt on early disconnect and supports zero-duplicate segment reconnect") {
-        // Part A: early disconnect releases pending attempt immediately
+    test("mcp add --oauth keeps pending attempts on disconnect and resumes without duplicate settings or login") {
         val oauthDisconnect = FakeCliOAuthBackend()
         val discRef = testAttemptRef(4)
         oauthDisconnect.nextStarted = OAuthAttemptStarted(
@@ -280,15 +264,17 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         coroutineScope {
             val job = launch {
                 discStream.frames.collect { frame ->
-                    if (frame is CliStreamFrame.Stderr) sawLink.complete(Unit)
+                    if (frame is CliStreamFrame.Cursor && frame.stderr.isNotEmpty()) sawLink.complete(Unit)
                 }
             }
             sawLink.await()
             job.cancelAndJoin()
         }
-        assertEquals(listOf(discRef), oauthDisconnect.releasedRefs)
+        discStream.onDisconnect()
+        assertTrue(oauthDisconnect.releasedRefs.isEmpty())
+        assertEquals(OAuthAttemptState.WaitingForCallback, oauthDisconnect.getOAuthAttempt(discRef))
 
-        // Part B: segment timeout emits Reconnect without releasing, and resume does not recreate settings or restart OAuth
+        // Disconnect immediately after receiving the cursor and challenge.
         val oauthReconnect = FakeCliOAuthBackend()
         val recRef = testAttemptRef(5)
         val recState = MutableStateFlow<OAuthAttemptState>(OAuthAttemptState.WaitingForCallback)
@@ -298,37 +284,34 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         )
         oauthReconnect.statesByRef[recRef] = recState
 
-        val reconnectEngine = buildStreamingEngine(oauth = oauthReconnect, oauthSegmentDuration = 40.milliseconds)
+        val reconnectEngine = buildStreamingEngine(oauth = oauthReconnect)
 
-        val seg1 = assertIs<CliResult.Stream>(
+        val initial = assertIs<CliResult.Stream>(
             reconnectEngine.execute(
                 operatorCtx(listOf("mcp", "add", "rec-mcp", "--url", "https://rec.example.test/mcp", "--oauth")),
             ),
         )
-        val seg1Frames = seg1.frames.toList()
-        assertEquals(2, seg1Frames.size)
-        assertIs<CliStreamFrame.Stderr>(seg1Frames[0])
-        val reconnect = assertIs<CliStreamFrame.Reconnect>(seg1Frames[1])
-        assertEquals(CliResumeCursor.OAuthAttempt(recRef.value, CliOAuthResumeTarget.McpAdd("rec-mcp")), reconnect.cursor)
-        assertTrue(oauthReconnect.releasedRefs.isEmpty(), "Segment reconnect must NOT release pending OAuth attempt")
+        val cursor = assertIs<CliStreamFrame.Cursor>(initial.frames.first())
+        initial.onDisconnect()
+        assertEquals(oauthCursor(recRef, CliOAuthResumeTarget.McpAdd("rec-mcp")), cursor.cursor)
+        assertContains(cursor.stderr, "https://idp.example.test/authorize?state=rec")
+        assertTrue(oauthReconnect.releasedRefs.isEmpty())
         assertEquals(1, oauthReconnect.settingsCasCount)
         assertEquals(1, oauthReconnect.startedTargets.size)
 
         // Complete the attempt and reconnect with the server-issued cursor.
         recState.value = OAuthAttemptState.Committed
-        val seg2 = assertIs<CliResult.Stream>(
-            reconnectEngine.execute(operatorContext(CliInvocation.Resume(reconnect.cursor))),
-        )
-        val seg2Frames = seg2.frames.toList()
-        assertEquals(2, seg2Frames.size)
-        val stdout = assertIs<CliStreamFrame.Stdout>(seg2Frames[0])
-        assertEquals("rec-mcp", Json.parseToJsonElement(stdout.text).jsonObject["name"]?.jsonPrimitive?.content)
-        assertEquals(CliStreamFrame.Exit(0), seg2Frames[1])
+        val resumed = assertIs<CliResult.Stream>(
+            reconnectEngine.execute(operatorContext(CliInvocation.Resume(cursor.cursor))),
+        ).frames.toList()
+        assertEquals(2, resumed.size)
+        assertEquals(cursor.copy(stderr = ""), resumed[0])
+        assertEquals("rec-mcp", committedJson(resumed[1])["name"]?.jsonPrimitive?.content)
         assertEquals(1, oauthReconnect.settingsCasCount, "Reconnect must not re-write BackendSettings")
         assertEquals(1, oauthReconnect.startedTargets.size, "Reconnect must not start a second OAuth attempt")
     }
 
-    test("OAuth SSE stream emits keepalive frames before segment reconnect so idle HTTP connections survive") {
+    test("idle OAuth login can resume from the first frame without releasing or restarting the attempt") {
         val oauth = FakeCliOAuthBackend()
         val ref = testAttemptRef(8)
         oauth.nextStarted = OAuthAttemptStarted(
@@ -337,16 +320,19 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         )
         oauth.statesByRef[ref] = MutableStateFlow<OAuthAttemptState>(OAuthAttemptState.WaitingForCallback)
 
-        val registry = CliHandlers()
-        registry.registerCliOAuthCommands(oauth, segmentDuration = 120.milliseconds, keepaliveInterval = 30.milliseconds)
-        val engine = CliEngine(registry)
-
-        val frames = assertIs<CliResult.Stream>(
+        val engine = buildStreamingEngine(oauth = oauth)
+        val initial = assertIs<CliResult.Stream>(
             engine.execute(operatorCtx(listOf("mcp", "login", "ka-mcp"))),
-        ).frames.toList()
-        assertIs<CliStreamFrame.Stderr>(frames.first())
-        assertTrue(frames.any { it == null }, "Expected at least one SSE keepalive frame before reconnect: $frames")
-        assertIs<CliStreamFrame.Reconnect>(frames.last())
+        )
+        val cursor = assertIs<CliStreamFrame.Cursor>(initial.frames.first())
+        initial.onDisconnect()
+        assertEquals(oauthCursor(ref, CliOAuthResumeTarget.McpLogin("ka-mcp")), cursor.cursor)
+        assertContains(cursor.stderr, "https://idp.example.test/authorize?state=ka")
+        val resumed = assertIs<CliResult.Stream>(engine.execute(operatorContext(CliInvocation.Resume(cursor.cursor))))
+        assertEquals(cursor.copy(stderr = ""), resumed.frames.first())
+        resumed.onDisconnect()
+        assertEquals(1, oauth.startedTargets.size)
+        assertEquals(OAuthAttemptState.WaitingForCallback, oauth.getOAuthAttempt(ref))
         assertTrue(oauth.releasedRefs.isEmpty())
     }
 
@@ -358,13 +344,21 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         oauth.nextStarted = OAuthAttemptStarted(refFail, OAuthChallenge.BrowserRedirect("https://idp.example.test/auth"))
         oauth.statesByRef[refFail] = MutableStateFlow(OAuthAttemptState.Failed(OAuthAttemptFailureReason.ProviderDenied))
         val failFrames = assertIs<CliResult.Stream>(engine.execute(operatorCtx(listOf("mcp", "login", "srv")))).frames.toList()
-        assertContains(assertIs<CliStreamFrame.Stderr>(failFrames[1]).text, "ProviderDenied")
-        assertEquals(CliStreamFrame.Exit(1), failFrames[2])
+        assertEquals(2, failFrames.size)
+        val started = assertIs<CliStreamFrame.Cursor>(failFrames[0])
+        assertEquals(oauthCursor(refFail, CliOAuthResumeTarget.McpLogin("srv")), started.cursor)
+        assertContains(started.stderr, "https://idp.example.test/auth")
+        val failed = assertIs<CliStreamFrame.TerminalResult>(failFrames[1])
+        assertEquals("", failed.stdout)
+        assertContains(failed.stderr, "ProviderDenied")
+        assertEquals(1, failed.exitCode)
 
         oauth.startRejection = BusinessErrorCode.OAUTH_BUSY
         val busyFrames = assertIs<CliResult.Stream>(engine.execute(operatorCtx(listOf("mcp", "login", "srv")))).frames.toList()
-        assertContains(assertIs<CliStreamFrame.Stderr>(busyFrames[0]).text, "already active")
-        assertEquals(CliStreamFrame.Exit(1), busyFrames[1])
+        val busy = assertIs<CliStreamFrame.TerminalResult>(busyFrames.single())
+        assertEquals("", busy.stdout)
+        assertContains(busy.stderr, "already active")
+        assertEquals(1, busy.exitCode)
     }
 
     // =========================================================================
@@ -526,7 +520,7 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         assertEquals(listOf(validQuery, validQuery, "SELECT * FROM sessions"), queries)
     }
 
-    test("provider login segment reconnect preserves --relogin and mcp add --oauth handles --disabled and rejects stdio") {
+    test("provider login resume preserves --relogin and mcp add --oauth handles --disabled and rejects stdio") {
         val oauth = FakeCliOAuthBackend()
         val ref = testAttemptRef(7)
         val state = MutableStateFlow<OAuthAttemptState>(OAuthAttemptState.WaitingForCallback)
@@ -536,25 +530,23 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         )
         oauth.statesByRef[ref] = state
 
-        val engine = buildStreamingEngine(oauth = oauth, oauthSegmentDuration = 40.milliseconds)
+        val engine = buildStreamingEngine(oauth = oauth)
 
-        // Segment 1 times out and emits a reconnect cursor targeting the existing provider.
-        val seg1Frames = assertIs<CliResult.Stream>(
+        val initial = assertIs<CliResult.Stream>(
             engine.execute(operatorCtx(listOf("provider", "login", "--relogin", "prov-42"))),
-        ).frames.toList()
-        assertEquals(2, seg1Frames.size)
-        assertContains(assertIs<CliStreamFrame.Stderr>(seg1Frames[0]).text, "RELG-5555")
-        val reconnect = assertIs<CliStreamFrame.Reconnect>(seg1Frames[1])
-        assertEquals(CliResumeCursor.OAuthAttempt(ref.value, CliOAuthResumeTarget.ProviderLogin("prov-42")), reconnect.cursor)
+        ).frames.first()
+        val cursor = assertIs<CliStreamFrame.Cursor>(initial)
+        assertEquals(oauthCursor(ref, CliOAuthResumeTarget.ProviderLogin("prov-42")), cursor.cursor)
+        assertContains(cursor.stderr, "RELG-5555")
         assertTrue(oauth.releasedRefs.isEmpty())
 
-        // Segment 2 resumes same attempt without restarting
         state.value = OAuthAttemptState.Committed
-        val seg2Frames = assertIs<CliResult.Stream>(engine.execute(operatorContext(CliInvocation.Resume(reconnect.cursor)))).frames.toList()
-        val stdoutJson = Json.parseToJsonElement(assertIs<CliStreamFrame.Stdout>(seg2Frames[0]).text).jsonObject
+        val resumed = assertIs<CliResult.Stream>(engine.execute(operatorContext(CliInvocation.Resume(cursor.cursor)))).frames.toList()
+        assertEquals(2, resumed.size)
+        assertEquals(cursor.copy(stderr = ""), resumed[0])
+        val stdoutJson = committedJson(resumed[1])
         assertEquals("committed", stdoutJson["status"]?.jsonPrimitive?.content)
         assertEquals("prov-42", stdoutJson["relogin_provider_id"]?.jsonPrimitive?.content)
-        assertEquals(CliStreamFrame.Exit(0), seg2Frames[1])
         assertEquals(1, oauth.startedTargets.size)
 
         // mcp add --oauth --disabled saves server disabled without starting OAuth attempt
@@ -595,11 +587,11 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
 
         // 1. OAuth SSE frames encode & decode cleanly via CliWireProtocol
         val oauthFrames = assertIs<CliResult.Stream>(engine.execute(operatorCtx(listOf("provider", "login")))).frames.toList()
-        val encodedOAuth = oauthFrames.map { CliWireProtocol.encodeSseFrame(checkNotNull(it)) }
-        assertContains(encodedOAuth[0], "event: stderr\n")
+        val encodedOAuth = oauthFrames.map(CliWireProtocol::encodeSseFrame)
+        assertEquals(2, encodedOAuth.size)
+        assertContains(encodedOAuth[0], "event: cursor\n")
         assertContains(encodedOAuth[0], "HTTP-7777")
-        assertContains(encodedOAuth[1], "event: stdout\n")
-        assertContains(encodedOAuth[2], "event: exit\n")
+        assertContains(encodedOAuth[1], "event: terminal_result\n")
         for ((index, raw) in encodedOAuth.withIndex()) {
             val lines = raw.trimEnd().lines()
             val event = lines[0].removePrefix("event: ")
@@ -632,14 +624,22 @@ private fun testAttemptRef(seed: Int): AttemptRef = AttemptRef(
     Base64.UrlSafe.withPadding(Base64.PaddingOption.ABSENT).encode(ByteArray(16) { seed.toByte() }),
 )
 
+private fun oauthCursor(ref: AttemptRef, target: CliOAuthResumeTarget) =
+    CliResumeCursor.OAuthAttempt(ref.value, target)
+
+private fun committedJson(frame: CliStreamFrame) = assertIs<CliStreamFrame.TerminalResult>(frame).let {
+    assertEquals("", it.stderr)
+    assertEquals(0, it.exitCode)
+    Json.parseToJsonElement(it.stdout).jsonObject
+}
+
 private fun buildStreamingEngine(
     oauth: CliOAuthBackend = FakeCliOAuthBackend(),
-    oauthSegmentDuration: Duration? = null,
     image: CliImageBackend = CliImageBackend { _, _ -> GeneratedImagePayload("AQID") },
     media: CliMediaGateway = CliMediaGateway(FakeCliCoreBackend(), RecordingCliMediaFiles()),
 ): CliEngine {
     val registry = CliHandlers()
-    registry.registerCliOAuthCommands(oauth, segmentDuration = oauthSegmentDuration)
+    registry.registerCliOAuthCommands(oauth)
     registry.registerCliImageCommand(media, image)
     registry.registerCliAgentSqlCommand(
         query = { AgentSqlQueryResult(0, error = AgentSqlDiagnostic(AgentSqlError.UNAVAILABLE, "Missing read-only pool.")) },
@@ -696,7 +696,7 @@ private class FakeCliOAuthBackend(
         statesByRef[ref]?.value ?: throw BusinessRejected(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE)
 
     override fun observeOAuthAttempt(ref: AttemptRef): Flow<OAuthAttemptState> =
-        statesByRef[ref]?.filterNotNull()
+        statesByRef[ref]
             ?: throw BusinessRejected(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE)
 
     override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) {
