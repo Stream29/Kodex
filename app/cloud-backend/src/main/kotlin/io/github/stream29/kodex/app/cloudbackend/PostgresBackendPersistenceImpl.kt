@@ -9,9 +9,10 @@ import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpClientConfigStore
 import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
 import io.github.stream29.kodex.acp.backend.PostgresAcpClientConfigStore
-import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
+import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreHandle
 import io.github.stream29.kodex.agenteventbus.postgresAskUserAnswerTransaction
-import io.github.stream29.kodex.agentruntime.impl.TurnStreamPublisher
+import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.FireScheduleJob
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
@@ -72,6 +73,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.seconds
@@ -158,6 +160,22 @@ public suspend fun createPostgresBackendPersistence(
             onDeleteInTransaction = { tx, _ ->
                 schedules.notifyChangesInTransaction(tx)
                 suspend { schedules.bumpChangesNonce() }
+            },
+            onTreeDeleted = { agentIds ->
+                for (agentId in agentIds) {
+                    try {
+                        withTimeout(2.seconds) {
+                            (effectiveDependencies.turnStore as? RedisTurnStoreHandle)?.clearDeletedAgentWork(agentId)
+                        }
+                    } catch (failure: Exception) {
+                        persistenceLogger.warn(failure) { "Watchdog must clear deleted Agent $agentId." }
+                    }
+                    try {
+                        withTimeout(2.seconds) { acpBridges.closeAgent(agentId) }
+                    } catch (failure: Exception) {
+                        persistenceLogger.warn(failure) { "Could not close bridge for deleted Agent $agentId." }
+                    }
+                }
             },
         )
     } catch (failure: Throwable) {
@@ -371,7 +389,7 @@ internal class PostgresBackendPersistence(
         currentHub = environmentBridge::currentHub,
     )
 
-    override fun startScheduleRunner(eventBus: AgentEventBus) {
+    override fun startScheduleRunner(controls: AgentControlSubmission) {
         synchronized(schedulerStartLock) {
             if (stopping || scheduleRunnerJob != null) return
             scheduleRunnerJob = persistenceScope.launch(CoroutineName("cloud-l0-scheduler")) {
@@ -398,7 +416,6 @@ internal class PostgresBackendPersistence(
             scheduleRunnerJob?.also { it.cancel() }
         }
         schedJob?.cancelJobAndJoin()
-        sessions.closeAllSessions()
     }
 
     override suspend fun closeAndDrain(): Unit = withContext(NonCancellable) {

@@ -32,6 +32,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
 import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
+import io.github.stream29.kodex.agentturn.test.toDequeueCandidate
 import io.github.stream29.kodex.openai.ContentItem
 import kotlin.time.Instant
 import kotlinx.coroutines.CompletableDeferred
@@ -136,7 +137,7 @@ val inMemoryTurnStoreTest by testSuite(
             assertTrue(store.wakeWatchdogWorkIfClaimed(store.claimExpiredWatchdog().single()))
             val newLease = TurnLeaseId("new")
             store.startTurn(agent, newLease)
-            val head = assertNotNull(store.claimHead(agent, newLease))
+            val head = assertNotNull(store.peekHeadEntry(agent, newLease)).toDequeueCandidate()
             assertEquals(p, head.sealedScope)
             assertEquals(proof.rawToken, head.rawToken)
             assertFalse(store.dequeueHead(agent, newLease, head))
@@ -380,7 +381,7 @@ val inMemoryTurnStoreTest by testSuite(
             assertTrue(store.wakeWatchdogWorkIfClaimed(queuedOnly))
 
             val cleanup = store.startTurn(agent, TurnLeaseId("cleanup")).leaseId
-            repeat(3) { assertTrue(store.dequeueHead(agent, cleanup, assertNotNull(store.claimHead(agent, cleanup)))) }
+            repeat(3) { assertTrue(store.dequeueHead(agent, cleanup, assertNotNull(store.peekHeadEntry(agent, cleanup)).toDequeueCandidate())) }
             assertTrue(store.finishTurnIfIdle(agent, cleanup))
             assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, command))
             assertEquals(5, wakes.size, "a deduplicated retry does not wake an empty queue")
@@ -418,7 +419,7 @@ val inMemoryTurnStoreTest by testSuite(
             assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, fail, ControlDeduplicationScope.System))
 
             val lease = store.startTurn(agent, TurnLeaseId("owner")).leaseId
-            val claim = assertNotNull(store.claimHead(agent, lease))
+            val claim = assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()
             assertEquals(fail, claim.control)
             // Non-FailTurn or wrong selection returns false without mutating phase or queue.
             assertFalse(store.dequeueFailTurn(agent, lease, ControlClaim(steer, claim.version, ControlSelection.Head)))
@@ -492,7 +493,7 @@ val inMemoryTurnStoreTest by testSuite(
             assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, awaitCmd, ControlDeduplicationScope.System))
             assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, resume))
             val lease = store.startTurn(agent, TurnLeaseId("bypass")).leaseId
-            val bypassed = assertNotNull(store.claimHead(agent, lease, ControlSelection.ResumeBehindSteers))
+            val bypassed = assertNotNull(store.peekHeadEntry(agent, lease, ControlSelection.ResumeBehindSteers)).toDequeueCandidate()
             assertEquals(resume, bypassed.control)
             assertTrue(store.dequeueHead(agent, lease, bypassed))
 
@@ -624,9 +625,9 @@ private suspend fun assertResumeBypassesMixedPrefix(awaitTimeoutFirst: Boolean) 
         val queue = prefix + resume
         for (control in queue) assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, control))
 
-        val head = assertNotNull(store.claimHead(agent, lease))
+        val head = assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()
         assertEquals(prefix.first(), head.control)
-        val bypass = assertNotNull(store.claimHead(agent, lease, ControlSelection.ResumeBehindSteers))
+        val bypass = assertNotNull(store.peekHeadEntry(agent, lease, ControlSelection.ResumeBehindSteers)).toDequeueCandidate()
         assertEquals(resume, bypass.control)
         assertEquals(queue, store.listControlsWithVersion(agent).commands)
         assertTrue(store.dequeueHead(agent, lease, bypass))

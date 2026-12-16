@@ -138,6 +138,7 @@ internal suspend fun cloudTestProviderRepository(): io.github.stream29.kodex.cli
 
 internal fun createTestBusinessHttpClient(
     trustCertFile: File? = null,
+    tlsReadTimeoutSeconds: Long = 10,
     configure: HttpClientConfig<*>.() -> Unit,
 ): HttpClient {
     if (trustCertFile == null) {
@@ -151,6 +152,7 @@ internal fun createTestBusinessHttpClient(
         engine {
             preconfigured = okhttp3.OkHttpClient.Builder()
                 .sslSocketFactory(sslContext.socketFactory, trustManager)
+                .readTimeout(tlsReadTimeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
                 .build()
         }
         configure()
@@ -162,12 +164,13 @@ internal suspend fun <R> withTestBearerBusiness(
     token: String,
     trustCertFile: File? = null,
     protocolVersion: String = TestBusinessProtocolVersion,
+    tlsReadTimeoutSeconds: Long = 10,
     block: suspend CoroutineScope.(TestBusinessPorts) -> R,
 ): R = withBearerBusinessHttpClient(
     baseUrl = origin,
     token = token,
     protocolVersion = protocolVersion,
-    createClient = { cfg -> createTestBusinessHttpClient(trustCertFile, cfg) },
+    createClient = { cfg -> createTestBusinessHttpClient(trustCertFile, tlsReadTimeoutSeconds, cfg) },
     allowInsecureLoopback = true,
 ) { client ->
     block(TestBusinessPorts(client))

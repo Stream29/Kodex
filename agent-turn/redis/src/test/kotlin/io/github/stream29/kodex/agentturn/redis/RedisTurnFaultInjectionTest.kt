@@ -23,6 +23,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
 import io.github.stream29.kodex.agentturn.contract.TurnRecoveryStatus
 import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.test.toDequeueCandidate
 import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
@@ -107,7 +108,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                     assertEquals(1L, raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
 
                     val lease1 = store.startTurn(agent, TurnLeaseId("owner-1")).leaseId
-                    val claimed = assertNotNull(store.claimHead(agent, lease1))
+                    val claimed = assertNotNull(store.peekHeadEntry(agent, lease1)).toDequeueCandidate()
                     assertEquals(first, claimed.control)
                     // Crash before dequeueHead: queue stays untouched and lease eventually expires.
                     assertEquals(listOf(first, second), store.listControlsWithVersion(agent).commands)
@@ -127,11 +128,11 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                     assertEquals(2L, raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
 
                     val lease2 = store.startTurn(agent, TurnLeaseId("owner-2")).leaseId
-                    val c1 = assertNotNull(store.claimHead(agent, lease2))
+                    val c1 = assertNotNull(store.peekHeadEntry(agent, lease2)).toDequeueCandidate()
                     assertEquals(first, c1.control)
                     assertTrue(store.dequeueHead(agent, lease2, c1))
 
-                    val c2 = assertNotNull(store.claimHead(agent, lease2))
+                    val c2 = assertNotNull(store.peekHeadEntry(agent, lease2)).toDequeueCandidate()
                     assertEquals(second, c2.control)
                     assertTrue(store.dequeueHead(agent, lease2, c2))
 
@@ -161,7 +162,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                 val running = TurnState.Active(lease1, TurnClock(1), TurnPhase.RequestLlm())
                 assertTrue(store.transitionTurnState(agent, TurnState.Active(lease1), running))
 
-                val claim = assertNotNull(store.claimHead(agent, lease1))
+                val claim = assertNotNull(store.peekHeadEntry(agent, lease1)).toDequeueCandidate()
                 assertTrue(store.dequeueHead(agent, lease1, claim))
                 assertEquals(emptyList(), store.listControlsWithVersion(agent).commands)
 
@@ -213,7 +214,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                 val lease1 = store.startTurn(agent, TurnLeaseId("owner-1")).leaseId
                 val committedPhase = TurnState.Active(lease1, TurnClock(5), TurnPhase.ExecuteTool)
                 assertTrue(store.transitionTurnState(agent, TurnState.Active(lease1), committedPhase))
-                val c1 = assertNotNull(store.claimHead(agent, lease1))
+                val c1 = assertNotNull(store.peekHeadEntry(agent, lease1)).toDequeueCandidate()
                 assertTrue(store.dequeueHead(agent, lease1, c1))
 
                 // Follow-up command arrives while owner-1 commits PG and then crashes before lease release.
@@ -251,10 +252,10 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                 assertFailsWith<TurnInvalidException> { store.releaseAndWake(agent, lease1) }
                 assertFailsWith<TurnInvalidException> { store.finishTurnIfIdle(agent, lease1) }
                 assertFalse(store.transitionTurnState(agent, committedPhase, committedPhase.copy(phase = TurnPhase.Running)))
-                assertFailsWith<TurnInvalidException> { store.claimHead(agent, lease1) }
+                assertFailsWith<TurnInvalidException> { store.peekHeadEntry(agent, lease1) }
 
                 // Owner-2 consumes only followUpCmd (never committedCmd) and finishes cleanly.
-                val c2 = assertNotNull(store.claimHead(agent, lease2))
+                val c2 = assertNotNull(store.peekHeadEntry(agent, lease2)).toDequeueCandidate()
                 assertEquals(followUpCmd, c2.control)
                 assertTrue(store.dequeueHead(agent, lease2, c2))
                 assertTrue(store.finishTurnIfIdle(agent, lease2))
@@ -353,7 +354,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                     }
 
                     val lease = store.startTurn(agent, TurnLeaseId("tool-owner")).leaseId
-                    val bypass = assertNotNull(store.claimHead(agent, lease, ControlSelection.ResumeBehindSteers))
+                    val bypass = assertNotNull(store.peekHeadEntry(agent, lease, ControlSelection.ResumeBehindSteers)).toDequeueCandidate()
                     assertEquals(r1, bypass.control)
                     assertTrue(store.dequeueHead(agent, lease, bypass))
                     assertEquals(listOf(s1, s2, s3, r2), store.listControlsWithVersion(agent).commands)
@@ -363,14 +364,14 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                     assertEquals(ControlAdmission.Accepted, store.enqueueControl(blockedAgent, TurnControl.Compact("bc1", null)))
                     assertEquals(ControlAdmission.Accepted, store.enqueueControl(blockedAgent, TurnControl.Resume("br1")))
                     val blockedLease = store.startTurn(blockedAgent, TurnLeaseId("blocked-owner")).leaseId
-                    assertNull(store.claimHead(blockedAgent, blockedLease, ControlSelection.ResumeBehindSteers))
+                    assertNull(store.peekHeadEntry(blockedAgent, blockedLease, ControlSelection.ResumeBehindSteers))
                     assertEquals(TurnReleasePhase.Active, store.releaseAndWake(blockedAgent, blockedLease))
 
-                    // Signal cancel preempts claims, dequeues, and finishTurnIfIdle immediately.
+                    // Signal cancel preempts peeks, dequeues, and finishTurnIfIdle immediately.
                     assertEquals(StopResult.Requested, store.signalCancel(agent, lease))
                     assertEquals(StopResult.AlreadyRequested, store.signalCancel(agent, lease))
-                    assertFailsWith<TurnCancellingException> { store.claimHead(agent, lease) }
-                    assertFailsWith<TurnCancellingException> { store.claimHead(agent, lease, ControlSelection.ResumeBehindSteers) }
+                    assertFailsWith<TurnCancellingException> { store.peekHeadEntry(agent, lease) }
+                    assertFailsWith<TurnCancellingException> { store.peekHeadEntry(agent, lease, ControlSelection.ResumeBehindSteers) }
                     assertFailsWith<TurnCancellingException> { store.finishTurnIfIdle(agent, lease) }
 
                     // Simulate crash while Cancelling (without releaseAndWake): Watchdog refuses Resume recovery,
@@ -416,7 +417,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                     while (runCatching { store.getTurnState(agent) }.isFailure) delay(15.milliseconds)
                 }
                 assertEquals(TurnState.Active(lease), store.getTurnState(agent))
-                val claim = assertNotNull(store.claimHead(agent, lease))
+                val claim = assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()
                 assertEquals(cmd, claim.control)
                 assertTrue(store.dequeueHead(agent, lease, claim))
                 assertTrue(store.finishTurnIfIdle(agent, lease))
@@ -475,7 +476,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                     assertTrue(store.wakeWatchdogWorkIfClaimed(current, clear))
                     assertEquals(1L, raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
                     val replacement = store.startTurn(agent, TurnLeaseId("cleanup-owner")).leaseId
-                    val cleanup = assertNotNull(store.claimHead(agent, replacement))
+                    val cleanup = assertNotNull(store.peekHeadEntry(agent, replacement)).toDequeueCandidate()
                     assertEquals(clear, cleanup.control)
                     // Non-destructive verification: dequeueFailTurn preserves the head element and keeps phase Running.
                     assertTrue(store.dequeueFailTurn(agent, replacement, cleanup))
@@ -539,7 +540,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                     val lease2 = store.startTurn(agent, TurnLeaseId("stopping-2")).leaseId
                     val extraFail = TurnControl.FailTurn("extra-fail", epoch, "Turn cancelled.")
                     assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, extraFail, ControlDeduplicationScope.System))
-                    val headClaim = assertNotNull(store.claimHead(agent, lease2))
+                    val headClaim = assertNotNull(store.peekHeadEntry(agent, lease2)).toDequeueCandidate()
                     assertEquals(extraFail, headClaim.control)
                     assertTrue(store.dequeueFailTurn(agent, lease2, headClaim))
                     assertEquals(TurnPhase.Running, (store.getTurnState(agent) as TurnState.Active).phase)
@@ -556,7 +557,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
 
                     // Watchdog wake(stopped, null) does not pop queued FailTurns; non-empty queue hands off & wakes.
                     val lease3 = store.startTurn(agent, TurnLeaseId("stopping-3")).leaseId
-                    val c = assertNotNull(store.claimHead(agent, lease3))
+                    val c = assertNotNull(store.peekHeadEntry(agent, lease3)).toDequeueCandidate()
                     assertTrue(store.dequeueHead(agent, lease3, c))
                     assertEquals(StopResult.Requested, store.signalCancel(agent, lease3))
                     val staleF1 = TurnControl.FailTurn("stale-f1", epoch, "old")

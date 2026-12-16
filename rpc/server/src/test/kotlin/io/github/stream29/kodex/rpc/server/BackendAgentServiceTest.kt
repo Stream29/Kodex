@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentturn.test.toDequeueCandidate
+
 import io.github.stream29.kodex.agentsession.contract.AgentCompletionResult
 import io.github.stream29.kodex.agentsession.contract.AgentReopenResult
 import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
@@ -18,7 +20,7 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
 import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
@@ -128,7 +130,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             val id = f.root
             val epoch = f.agent.getHead(id).revertClock
             val submit = TurnControlRequests.Submit("submit", listOf(ContentItem.InputText("hello")), epoch)
-            val workspace = ExecutionConfigurationIntent.Patch.Workspace(AgentCwd("other-env", "/work"))
+            val workspace = ExecutionConfigurationIntent.Workspace(AgentCwd("other-env", "/work"))
             val operations = listOf<Pair<String, suspend () -> TurnControlAccepted>>(
                 "submit" to { f.agent.submit(id, submit) },
                 "resume" to { f.agent.resume(id, TurnControlRequests.AtEpoch("resume", epoch)) },
@@ -148,7 +150,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             }.code)
             val lease = TurnLeaseId("lease")
             f.store.startTurn(id, lease)
-            val claimed = checkNotNull(f.store.claimHead(id, lease))
+            val claimed = checkNotNull(f.store.peekHeadEntry(id, lease)).toDequeueCandidate()
             assertTrue(f.store.dequeueHead(id, lease, claimed))
             assertEquals(TurnControlAccepted("submit"), f.agent.submit(id, submit))
             val remainder = f.store.listControlsWithVersion(id)
@@ -376,7 +378,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             val child = f.repository.spawnSubagent(f.root, f.repository.initial, StableUserMessage(emptyList())).agentId
             f.agent.completeAgent(child, BusinessRequests.CompleteAgent())
             val epoch = f.agent.getHead(child).revertClock
-            val workspace = ExecutionConfigurationIntent.Patch.Workspace(AgentCwd("other-env", "/work"))
+            val workspace = ExecutionConfigurationIntent.Workspace(AgentCwd("other-env", "/work"))
             val operations = listOf<suspend () -> TurnControlAccepted>(
                 { f.agent.clearPending(child, TurnControlRequests.AtEpoch("clear", epoch)) },
                 { f.agent.compact(child, TurnControlRequests.AtEpoch("compact", epoch)) },
@@ -657,7 +659,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             assertEquals(TurnState.NotActive, f.agent.observeTurnState(id).first())
             assertEquals(AgentStateSnapshot.Empty, f.agent.getStateAt(id, initial.revertClock, 0))
             val observed = async { f.agent.observeHead(id).first { it != initial } }
-            val error = async { f.bus.controlSubmission.observeTurnErrors().first() }
+            val error = async { f.bus.observeTurnErrors().first() }
             runCurrent()
             val frontier = f.repository.storage(id).currentMainTrackFrontier()
             val newIndex = f.repository.storage(id).commitIfAt(
@@ -994,12 +996,12 @@ private class AgentServicesFixture(
             if (it.deliveryMode == AskUserDeliveryMode.SteerTurn) continuations++
         }
     }
-    val bus = AgentEventBus(repository, store, transaction)
+    val bus = AgentControlSubmission(repository, store)
     private val invocations = AgentInvocationVerifier { id, value -> value == "live" && id in repository.records }
     private val creation = AgentCreationResolver()
     val sessions = BackendSessionManagement(repository, invocations, creation, { emptyList() }, flowOf(0L), {})
     val agent = BackendAgentService(
-        repository, store, bus.controlSubmission, transaction,
+        repository, store, bus, transaction,
         StreamingContentReader { _, cursor -> flowOf(StreamingContentFrame.Snapshot(cursor)) },
         invocations, acp, BackendSubagentSpawner(repository, invocations, creation, { emptyList() }, {}),
         {}, { notifications += it }, clock = object : Clock {

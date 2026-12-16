@@ -7,9 +7,7 @@ dependencies {
     api(project(":openai-models"))
     api(project(":rpc-models"))
     api(project(":openai-client"))
-    api(project(":utils-images"))
-    implementation(project(":tool-read-media"))
-    api(project(":utils-kotlinx-io-coroutines"))
+    implementation(project(":utils-images"))
     testImplementation(libs.kotlinx.coroutines.core)
     testImplementation(project(":openai-client-test"))
 }

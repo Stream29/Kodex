@@ -30,6 +30,7 @@ dependencies {
     implementation(project(":agent-turn-in-memory"))
     implementation(project(":app-rpc-protocol"))
     implementation(project(":rpc-in-memory"))
+    implementation(testFixtures(project(":rpc-server")))
     implementation(project(":utils-coroutines"))
     implementation(project(":utils-kotlinx-io-coroutines"))
     implementation(project(":utils-rpc-exception"))

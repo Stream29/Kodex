@@ -23,7 +23,7 @@ import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -223,7 +223,7 @@ val turnTerminalCompletionTest by testSuite {
                 ) { f ->
                     f.storage.append(UnstableSnapshot(listOf(awaited)))
                     val epoch = f.storage.currentHead().revertClock
-                    f.drain(TurnControl.ReconfigureExecution("reconf-$notifyOnExit", epoch, Patch.Model(OpenAiModelId("m-$notifyOnExit"))))
+                    f.drain(TurnControl.ReconfigureExecution("reconf-$notifyOnExit", epoch, ResponsesPatch(model = OpenAiModelId("m-$notifyOnExit"))))
                     assertEquals(1, turns.size)
                     assertEquals(ResumeReason.ExecutionReconfigured, turns.single().resumeReason)
                     assertEquals(ContinuationObligation.SettledWork, turns.single().continuationObligation)

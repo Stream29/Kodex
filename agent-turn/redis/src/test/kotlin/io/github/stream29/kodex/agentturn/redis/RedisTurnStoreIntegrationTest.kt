@@ -35,6 +35,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
+import io.github.stream29.kodex.agentturn.test.toDequeueCandidate
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTlsConfig
@@ -277,7 +278,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                     assertTrue(store.wakeWatchdogWorkIfClaimed(store.claimExpiredWatchdog().single()))
                     val replacement = TurnLeaseId("replacement")
                     store.startTurn(agent, replacement)
-                    val claim = assertNotNull(store.claimHead(agent, replacement))
+                    val claim = assertNotNull(store.peekHeadEntry(agent, replacement)).toDequeueCandidate()
                     assertEquals(proof.rawToken, claim.rawToken)
                     assertEquals(p, claim.sealedScope)
                     assertFalse(store.dequeueHead(agent, replacement, claim))
@@ -500,7 +501,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
             assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, other))
             assertEquals(ControlsSnapshot(2L, listOf(timeout, other)), store.listControlsWithVersion(agent))
             val lease = store.startTurn(agent, TurnLeaseId("owner")).leaseId
-            val claim = assertNotNull(store.claimHead(agent, lease))
+            val claim = assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()
             assertEquals(timeout, claim.control)
             assertTrue(store.dequeueHead(agent, lease, claim))
             assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, retry))
@@ -532,7 +533,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                 for (control in queued) assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, control))
 
                 // The runtime chooses ResumeBehindSteers in ToolPending; Redis doesn't store that durable state.
-                val claim = assertNotNull(store.claimHead(agent, lease, ControlSelection.ResumeBehindSteers))
+                val claim = assertNotNull(store.peekHeadEntry(agent, lease, ControlSelection.ResumeBehindSteers)).toDequeueCandidate()
                 assertEquals(resume, claim.control)
                 assertEquals(queued, store.listControlsWithVersion(agent).commands)
                 assertTrue(store.dequeueHead(agent, lease, claim))
@@ -550,11 +551,11 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
 
             // AwaitPending uses Head; neither a timeout nor a Resume may jump ahead.
             for (control in queued) {
-                val claim = assertNotNull(store.claimHead(agent, lease, ControlSelection.Head))
+                val claim = assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()
                 assertEquals(control, claim.control)
                 assertTrue(store.dequeueHead(agent, lease, claim))
             }
-            assertNull(store.claimHead(agent, lease))
+            assertNull(store.peekHeadEntry(agent, lease))
             assertTrue(store.finishTurnIfIdle(agent, lease))
         }
     }
@@ -625,7 +626,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         }
     }
 
-    test("malformed controls fail reads and pruning without dropping a queue record") {
+    test("malformed controls remain visible in peek and cannot be bypassed or pruned") {
         val keys = uniqueKeys()
         val agent = AgentId(97)
         val lease = TurnLeaseId("owner")
@@ -639,14 +640,13 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { store ->
                     try {
                         store.startTurn(agent, lease)
-                        assertNull(store.claimHead(agent, lease))
+                        assertNull(store.peekHeadEntry(agent, lease))
                         val rawQueue = listOf(malformed, encodeControl(valid))
                         commands.rpush(controlsKey, *rawQueue.toTypedArray()).awaitRedisCancellable()
                         assertStoredDecodeFailure(agent, controlsKey) { store.listControlsWithVersion(agent) }
-                        assertStoredDecodeFailure(agent, controlsKey) { store.claimHead(agent, lease) }
-                        assertStoredDecodeFailure(agent, controlsKey) {
-                            store.claimHead(agent, lease, ControlSelection.ResumeBehindSteers)
-                        }
+                        val head = assertNotNull(store.peekHeadEntry(agent, lease))
+                        assertEquals(malformed, assertIs<QueuedControlEntry.Corrupted>(head.entry).rawToken)
+                        assertNull(store.peekHeadEntry(agent, lease, ControlSelection.ResumeBehindSteers))
                         assertStoredDecodeFailure(agent, controlsKey) { store.pruneControls(agent, RevertClock(1)) }
                         assertEquals(rawQueue, commands.lrange(controlsKey, 0, -1).awaitRedisCancellable())
                         assertNull(commands.get(versionKey).awaitRedisCancellable())
@@ -687,7 +687,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                         val lease = store.startTurn(agent, TurnLeaseId("owner")).leaseId
                         assertNull(commands.get(keys.wakeupQueuedKey(agent)).awaitRedisCancellable())
                         assertTrue(contend { peer.finishTurnIfIdle(agent, lease) }.none { it })
-                        val claim = assertNotNull(store.claimHead(agent, lease))
+                        val claim = assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()
                         assertEquals(1, contend { (if (it % 2 == 0) store else peer).dequeueHead(agent, lease, claim) }.count { it })
                         assertEquals(2L, store.listControlsWithVersion(agent).version)
                         assertTrue(store.finishTurnIfIdle(agent, lease))

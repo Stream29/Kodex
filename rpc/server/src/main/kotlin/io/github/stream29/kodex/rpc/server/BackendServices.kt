@@ -5,7 +5,6 @@ package io.github.stream29.kodex.rpc.server
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
-import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
@@ -17,7 +16,6 @@ import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.cli.auth.BackendProviderStore
 import io.github.stream29.kodex.cli.auth.DefaultChatGptAccountBaseUrl
 import io.github.stream29.kodex.cli.auth.DefaultChatGptBaseUrl
-import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
 import io.github.stream29.kodex.cli.auth.ProviderRepository
 import io.github.stream29.kodex.cli.sessiontitle.BackendSessionTitleService
 import io.github.stream29.kodex.cli.sessiontitle.OpenAiSessionTitleGenerator
@@ -81,7 +79,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     clock: Clock = Clock.System,
     turnStore: TurnStore? = null,
     mcpRuntime: BackendMcpRuntime? = null,
-    providerRepository: ProviderRepository? = null,
+    providerRepository: ProviderRepository,
     executeFrontendErrorHook: (suspend (NotificationHook, String) -> Unit)? = null,
     answerTransaction: AskUserAnswerTransaction? = null,
     streamingContentReader: StreamingContentReader? = null,
@@ -127,7 +125,7 @@ internal suspend fun <R> withBackendServicesCore(
     clock: Clock = Clock.System,
     turnStore: TurnStore? = null,
     mcpRuntime: BackendMcpRuntime? = null,
-    providerRepository: ProviderRepository? = null,
+    providerRepository: ProviderRepository,
     executeFrontendErrorHook: (suspend (NotificationHook, String) -> Unit)? = null,
     answerTransaction: AskUserAnswerTransaction? = null,
     streamingContentReader: StreamingContentReader? = null,
@@ -152,10 +150,9 @@ internal suspend fun <R> withBackendServicesCore(
         val store = unified.backendStore
         val loginClient = createLoginClient().also { login = it }
         val api = createClient().also { client = it }
-        val activeRepository = providerRepository ?: InMemoryProviderRepository()
         val providerStore = BackendProviderStore(
             owner = owner,
-            repository = activeRepository,
+            repository = providerRepository,
             settingsStore = store,
             loginClient = loginClient,
             openAiClient = api,
@@ -236,10 +233,9 @@ internal suspend fun <R> withBackendServicesCore(
                     extraBufferCapacity = 64,
                     onBufferOverflow = BufferOverflow.DROP_OLDEST,
                 )
-                val eventBus = AgentEventBus(
+                val controls = AgentControlSubmission(
                     agents = activePersistence.sessionRepository,
-                    turnStore = resolvedTurnStore,
-                    answerTransaction = resolvedAnswerTransaction,
+                    store = resolvedTurnStore,
                     checkAdmission = activePersistence::ensureAdmission,
                 )
                 val titleGenerator = createTitleGenerator?.invoke(api, providerStore)
@@ -280,7 +276,7 @@ internal suspend fun <R> withBackendServicesCore(
                     sessions = activePersistence.sessionRepository,
                     environments = activePersistence::getEnvironments,
                     turnStore = resolvedTurnStore,
-                    controls = eventBus.controlSubmission,
+                    controls = controls,
                     answerTransaction = resolvedAnswerTransaction,
                     streaming = resolvedStreaming,
                     invocations = resolvedInvocations,
@@ -293,14 +289,14 @@ internal suspend fun <R> withBackendServicesCore(
                     client = api,
                     providerStore = providerStore,
                 )
-                activePersistence.startScheduleRunner(eventBus)
+                activePersistence.startScheduleRunner(controls)
                 val globalService = BackendGlobalService(
                     scope = owner,
                     settings = global,
                     account = account,
                     effects = effects,
                     sessions = management,
-                    turnErrors = eventBus.controlSubmission.observeTurnErrors(),
+                    turnErrors = controls.observeTurnErrors(),
                     persistence = activePersistence,
                     client = api,
                 )
@@ -311,7 +307,7 @@ internal suspend fun <R> withBackendServicesCore(
                     sessionTitles = sessionTitles,
                     providerTools = globalService,
                     providerStore = providerStore,
-                    eventBus = eventBus,
+                    controlSubmission = controls,
                     schedules = activePersistence.scheduleRepository,
                     settings = global,
                     notificationBus = notificationBus,
@@ -364,7 +360,7 @@ public class BackendServices internal constructor(
     public val sessionTitles: BackendSessionTitleService,
     public val providerTools: GlobalProviderTools,
     public val providerStore: BackendProviderStore,
-    public val eventBus: AgentEventBus,
+    public val controlSubmission: AgentControlSubmission,
     internal val schedules: ScheduleRepository,
     public val settings: BackendGlobalState,
     private val notificationBus: MutableSharedFlow<Notification>,
@@ -392,8 +388,6 @@ public class BackendServices internal constructor(
 
     public val sessionRepository: KodexSessionRepository
         get() = persistence.sessionRepository
-
-    public val controlSubmission: AgentControlSubmission get() = eventBus.controlSubmission
 
     /** Drains background runners and closes any persistence resources before network teardown. */
     public suspend fun shutdownSessions(): Unit = persistence.shutdownSessions()

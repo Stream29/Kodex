@@ -59,6 +59,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
         try {
             withBackendServicesWithPersistence(
                 settingsPersistence = InMemoryUnifiedSettingsPersistence(),
+                providerRepository = io.github.stream29.kodex.cli.auth.InMemoryProviderRepository(),
                 defaults = defaultBackendSettings().copy(
                     newSession = KodexNewSessionSettings(
                         providerConfig = FixtureProvider.toSelection().copy(providerId = null, model = OpenAiModelId("test-default")),
@@ -225,6 +226,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                 withBackendServicesWithPersistence(
                     settingsPersistence = InMemoryUnifiedSettingsPersistence(),
                     createLoginClient = { loginClient },
+                    providerRepository = io.github.stream29.kodex.cli.auth.InMemoryProviderRepository(),
                     createClient = {
                         mockOpenAiClient {
                             fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }

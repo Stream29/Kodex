@@ -63,6 +63,19 @@ public data class AskUserCancellation(
     public val resolvedEpoch: RevertClock? = null,
 )
 
+/** Provider identity for one logical ask, scoped to its owning Agent's timeline. */
+@Serializable
+public sealed interface AskUserSource {
+    @Serializable
+    @SerialName("acp_native")
+    public data class AcpNative(
+        @SerialName("external_session_id")
+        public val externalSessionId: String,
+        @SerialName("tool_call_id")
+        public val toolCallId: String,
+    ) : AskUserSource
+}
+
 /**
  * One agent-local `ask_user` interaction stored on the `ask_user` snapshot timeline in `agent_commits`.
  *
@@ -83,6 +96,9 @@ public data class AskUserEntry(
     @OptIn(ExperimentalSerializationApi::class)
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     public val cancelled: AskUserCancellation? = null,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val source: AskUserSource? = null,
 ) {
     init {
         require(answer == null || cancelled == null) { "ask_user #$askId cannot be both answered and cancelled." }

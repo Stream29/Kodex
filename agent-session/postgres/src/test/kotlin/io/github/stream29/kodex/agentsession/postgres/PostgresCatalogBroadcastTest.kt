@@ -57,13 +57,12 @@ val postgresCatalogBroadcastTest by testSuite(compartment = { TestCompartment.Re
                                         next { it.singleOrNull()?.name == "renamed" }
                                         val target = AgentCwd("daemon", "/moved")
                                         a.turnStore.enqueueControl(id, TurnControl.ReconfigureExecution(
-                                            "move", frontier.revertClock, ExecutionConfigurationIntent.Patch.Workspace(target),
+                                            "move", frontier.revertClock, ExecutionConfigurationIntent.Workspace(target),
                                         ))
                                         checkNotNull(a.newRuntime(id)).drainControls()
                                         next { it.singleOrNull()?.cwd == target }
                                         a.getEntry(id).archive()
                                         next { it.singleOrNull()?.lifecycle?.isArchived == true }
-                                        assertTrue(a.openSessions.value.isEmpty() && b.openSessions.value.isEmpty())
                                     } finally {
                                         watch.cancelAndJoin()
                                         snapshots.cancel()

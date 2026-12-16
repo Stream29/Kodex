@@ -47,9 +47,9 @@ class FrontendHttpModelGoldenTest {
         val serializer = TurnControlRequests.SwitchLlm.serializer()
         val epoch = RevertClock(7)
         for ((intent, intentWire) in listOf(
-            ExecutionConfigurationIntent.Patch.Workspace(AgentCwd("env-remote", "/repo")) to
-                """{"type":"workspace","cwd":{"environmentId":"env-remote","path":"/repo"}}""",
-            ExecutionConfigurationIntent.Patch.AcpOptions(mapOf("mode" to "plan", "model" to null)) to
+            ExecutionConfigurationIntent.Workspace(AgentCwd("env-remote", "/repo")) to
+                """{"type":"workspace","cwd":{"path":"/repo","environmentId":"env-remote"}}""",
+            ExecutionConfigurationIntent.RunnerPatch.AcpOptions(mapOf("mode" to "plan", "model" to null)) to
                 """{"type":"acp_options","overrides":{"mode":"plan","model":null}}""",
         )) {
             val request = TurnControlRequests.SwitchLlm("configure", epoch, intent)

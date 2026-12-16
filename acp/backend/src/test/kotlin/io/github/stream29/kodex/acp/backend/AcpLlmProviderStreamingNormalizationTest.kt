@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
@@ -74,6 +75,7 @@ class AcpLlmProviderStreamingNormalizationTest {
         val wire = ProviderWire(onPrompt = { prompt ->
             update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"ask","name":"ask_question","status":"in_progress"}""")
             update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"ask","status":"in_progress","args":{"questions":[{"id":"q1","question":"Ship now?","options":["yes","no"]}]}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"ask","name":"ask_question","status":"in_progress","args":{"questions":[{"id":"q1","question":"Ship now?","options":["yes","no"]}]}}""")
             update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"ask","status":"completed"}""")
             update(prompt.sid, """{"sessionUpdate":"assistant_message","content":{"text":"Ship now? \n"}}""")
             complete(prompt, "end_turn")
@@ -86,6 +88,20 @@ class AcpLlmProviderStreamingNormalizationTest {
             assertEquals(AskUserDeliveryMode.SteerTurn, ask.deliveryMode)
             assertTrue(commits.none { it is StableAcpToolCall || it is UnstableSnapshot })
             assertEquals(listOf(ContentItem.OutputText("Ship now? \n")), commits.filterIsInstance<StableAssistantMessage>().single().content)
+        }
+
+        val reconnect = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"ask","status":"completed"}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"ask","name":"ask_question","status":"pending","args":{"questions":[{"id":"q1","question":"Ship now?","options":["yes","no"]}]}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"new-ask","name":"ask_question","status":"pending","args":{"questions":[{"id":"q1","question":"Ship now?","options":["yes","no"]}]}}""")
+            answer(prompt, "Still waiting")
+        })
+        withProvider(host, { reconnect }) { provider ->
+            assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Continue"))))
+            val asks = host.storage.getAskUsersAt(host.storage.latestIndex())
+            assertEquals(listOf(AskUserSource.AcpNative("ext-live", "ask"), AskUserSource.AcpNative("ext-live", "new-ask")), asks.map { it.source })
+            assertEquals(asks.first().questions, asks.last().questions)
+            assertTrue(host.history().none { it is StableAcpToolCall || it is UnstableSnapshot })
         }
     }
 

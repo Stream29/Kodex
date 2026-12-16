@@ -1,11 +1,8 @@
 package io.github.stream29.kodex.agentsession.postgres
 
-import io.github.stream29.kodex.agenteventbus.postgresAskUserAnswerTransaction
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
-import io.github.stream29.kodex.agentsession.contract.DefaultKodexSessionRenewalInterval
-import io.github.stream29.kodex.agentsession.contract.DefaultKodexSessionTtl
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.SessionCatalogNotifier
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -20,8 +17,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
-import kotlin.time.Duration
-import kotlin.time.TimeSource
 
 public data class PostgresKodexSessionRepositoryDependencies(
     public val agent: KodexAgentDependencies,
@@ -32,24 +27,20 @@ public data class PostgresKodexSessionRepositoryDependencies(
 
 /**
  * Opens a [PostgresKodexSessionRepository] borrowing caller-owned [database] (whose schema must
- * already be initialized and verified); closing this repository drains all open sessions without
- * closing [database] or the supplied runtime services. The host owns the wakeup outbox worker.
+ * already be initialized and verified). The host owns the Turn execution and wakeup workers
+ * and stops them before closing this repository.
  */
 public suspend fun CoroutineScope.PostgresKodexSessionRepository(
     database: PostgresDatabase,
     dependencies: KodexAgentDependencies,
-    sessionTtl: Duration = DefaultKodexSessionTtl,
-    timeSource: TimeSource = TimeSource.Monotonic,
-    onTurnActiveRenewal: suspend () -> Unit = {},
-    turnRenewalInterval: () -> Duration = { DefaultKodexSessionRenewalInterval },
     dispatcher: CoroutineDispatcher = database.ioDispatcher,
     onDeleteInTransaction: (tx: JdbcTransaction, rootAgentId: AgentId) -> (suspend () -> Unit) = { _, _ -> {} },
+    onTreeDeleted: suspend (Set<AgentId>) -> Unit = {},
     catalogNotifier: SessionCatalogNotifier = SessionGroupNonces(),
     acpBridgeRegistry: AcpBridgeRegistry? = null,
     streamPublisher: TurnStreamPublisher? = null,
     executionReconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
 ): PostgresKodexSessionRepository {
-    require(sessionTtl.isPositive()) { "sessionTtl must be positive: $sessionTtl" }
     val turnStore = requireNotNull(dependencies.turnStore) {
         "PostgresKodexSessionRepository requires an explicit TurnStore in KodexAgentDependencies."
     }
@@ -67,15 +58,8 @@ public suspend fun CoroutineScope.PostgresKodexSessionRepository(
                 turnStore = turnStore,
                 dispatcher = dispatcher,
                 catalogNotifier = catalogNotifier,
-                answerAskUser = postgresAskUserAnswerTransaction(
-                    clock = dependencies.clock,
-                    onAfterCommit = turnStore::publishHead,
-                ),
-                sessionTtl = sessionTtl,
-                origin = timeSource.markNow(),
-                onTurnActiveRenewal = onTurnActiveRenewal,
-                turnRenewalInterval = turnRenewalInterval,
                 onDeleteInTransaction = onDeleteInTransaction,
+                onTreeDeleted = onTreeDeleted,
             )
         }
     }

@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -242,7 +243,11 @@ public interface ProviderHost {
     public suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int
 
     /** Records a provider-raised question using the host's normal ask persistence and delivery. */
-    public suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode): AskUserEntry
+    public suspend fun createAskUser(
+        questions: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode,
+        source: AskUserSource? = null,
+    ): AskUserEntry
 
     /**
      * Rolls back an unattempted ACP continuation or watermark write using durable storage as the

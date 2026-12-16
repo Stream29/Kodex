@@ -10,15 +10,13 @@ kotlin {
     sourceSets {
         named("specMain") {
             dependencies {
-                api(project(":tool-core"))
+                api(project(":openai-models"))
                 api(project(":utils-kotlinx-io-coroutines"))
                 api(project(":utils-patch"))
             }
         }
-        commonMain.dependencies {
-            implementation(libs.kotlinx.coroutines.core)
-        }
         commonTest.dependencies {
+            implementation(project(":agent-storage-clean-models"))
             implementation(project(":openai-json-codec"))
         }
     }

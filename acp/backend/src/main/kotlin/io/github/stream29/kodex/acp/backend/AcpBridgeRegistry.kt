@@ -342,7 +342,7 @@ public class DefaultAcpBridgeRegistry(
                     generation,
                     AcpBridgeHandle(
                         scope, key.agentId, configService, envProvider, injectKodexSystemPrompt,
-                        loadAgentPath = { loadAgentPath(key.agentId) }, registryManaged = true, expectedGeneration = generation,
+                        loadAgentPath = { loadAgentPath(key.agentId) }, expectedGeneration = generation,
                         monotonicTimeMs = monotonicTimeMs,
                         nextAttachmentGeneration = nextAttachmentGeneration,
                     ),

@@ -12,7 +12,7 @@ import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
-import io.github.stream29.kodex.agentstate.impl.KodexAgentState
+import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -32,7 +32,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.CompactionPhase
@@ -278,7 +278,7 @@ val turnSessionLifecycleTest by testSuite(compartment = { TestCompartment.RealTi
             fixture(provider) { f ->
                 val epoch = f.storage.currentHead().revertClock
                 enqueueAfterFirstSample = {
-                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("reconf-1", epoch, Patch.Model(OpenAiModelId("gpt-next"))))
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("reconf-1", epoch, ResponsesPatch(model = OpenAiModelId("gpt-next"))))
                     f.store.enqueueControl(testAgent, TurnControl.Compact("compact-1", epoch))
                     f.store.enqueueControl(testAgent, steer("msg-2"))
                 }
@@ -397,7 +397,8 @@ val turnSessionLifecycleTest by testSuite(compartment = { TestCompartment.RealTi
                     InMemoryTurnStore(leaseTtlMs = 10_000L).use { turnStore ->
                         updatePlanTool().use { planTool ->
                             fun buildRuntimeFor(agentId: AgentId, storage: InMemoryKodexAgentStorage) =
-                                KodexAgentState(storage, { _, _ -> error("No AskUser expected") }).buildMasterAgentRuntime(
+                                buildMasterAgentRuntime(
+                                    storage = storage,
                                     dependencies = KodexAgentDependencies(
                                         client = sharedClient,
                                         modelCatalog = catalog,

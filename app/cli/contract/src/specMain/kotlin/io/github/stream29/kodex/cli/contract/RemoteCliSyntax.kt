@@ -159,8 +159,14 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(AgentStatus, "Read UTC time, Agent state, and remaining context-window budget.", listOf(agent)),
     CliLeaf(AgentConfigGet, "Read the current execution workspace and runner configuration.", listOf(agentOrCaller)),
     CliLeaf(AgentConfigSet, "Validate and queue an execution configuration change.", listOf(agentOrCaller) +
-        spawn.filterNot { it.name == "--request-user-input-mode" } +
-        opt("unset-acp-config", "KEY", "Remove an ACP config override (repeatable).", repeat = true)),
+        spawn.filterNot { it.name in setOf("--request-user-input-mode", "--cwd") } +
+        opt("cwd", "ENV:DIR", "Set <env_name>:<path>, or resolve a path against the Agent's workspace when the change runs.") +
+        opt("unset-acp-config", "KEY", "Remove an ACP config override (repeatable).", repeat = true)) {
+        val responses = listOf("--provider", "--model", "--reasoning-effort", "--service-tier").any(::flag)
+        val acp = listOf("--acp-client", "--acp-config", "--unset-acp-config").any(::flag)
+        requireSyntax(!responses || !acp) { "Responses and ACP options are mutually exclusive." }
+        requireSyntax(flag("--cwd") || responses || acp) { "Provide at least one execution configuration change." }
+    },
     CliLeaf(AgentCommit, "Append a display-only progress note to the Agent's timeline.", listOf(
         agentOrCaller, message.copy(aliases = listOf("-m")), stdin,
     ), stdin = smallTextStdin) { either("--message", "--stdin") },

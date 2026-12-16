@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentsession.postgres
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
@@ -11,12 +10,10 @@ import io.github.stream29.kodex.agentsession.contract.AgentSnapshotReadScope
 import io.github.stream29.kodex.agentsession.contract.AgentCompletionResult
 import io.github.stream29.kodex.agentsession.contract.AgentReopenResult
 import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
-import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
 import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
-import io.github.stream29.kodex.agentsession.contract.SessionResidencyTable
 import io.github.stream29.kodex.agentsession.contract.SessionCatalogNotifier
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createChild
@@ -68,8 +65,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.utils.coroutines.CoroutineCloseable
-import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
-import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -77,7 +72,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin as cancelJobAndJoin
 import kotlinx.coroutines.currentCoroutineContext
@@ -85,12 +79,9 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.jetbrains.exposed.v1.core.eq
@@ -102,7 +93,6 @@ import org.jetbrains.exposed.v1.jdbc.select
 import java.sql.Connection
 import java.sql.SQLException
 import kotlin.time.Duration
-import kotlin.time.TimeMark
 
 private val RepositoryLogger = KotlinLogging.logger {}
 
@@ -113,24 +103,9 @@ public class PostgresKodexSessionRepository internal constructor(
     override val turnStore: TurnStore,
     private val dispatcher: CoroutineDispatcher,
     private val catalogNotifier: SessionCatalogNotifier,
-    private val answerAskUser: AskUserAnswerTransaction,
-    sessionTtl: Duration,
-    origin: TimeMark,
-    onTurnActiveRenewal: suspend () -> Unit,
-    turnRenewalInterval: () -> Duration,
     private val onDeleteInTransaction: (tx: JdbcTransaction, rootAgentId: AgentId) -> (suspend () -> Unit),
+    private val onTreeDeleted: suspend (Set<AgentId>) -> Unit,
 ) : KodexSessionRepository, CoroutineCloseable, CoroutineScope by scope {
-    private val lifecycleMutex = Mutex()
-    private val deletingRoots = mutableSetOf<AgentId>()
-    private val residency = SessionResidencyTable(
-        scope = this,
-        mutex = lifecycleMutex,
-        sessionTtl = sessionTtl,
-        origin = origin,
-        onTurnActiveRenewal = onTurnActiveRenewal,
-        turnRenewalInterval = turnRenewalInterval,
-        turnStore = turnStore,
-    )
     private val historyInvalidations = Channel<Unit>(Channel.CONFLATED)
     private val projections = PostgresSessionProjections(
         database = database,
@@ -142,7 +117,6 @@ public class PostgresKodexSessionRepository internal constructor(
         publish = ::publishCatalogChange,
     )
 
-    public override val openSessions: StateFlow<Map<AgentId, KodexAgentSession>> = residency.openSessions
     /** Invalidates root and child catalog metadata, committed history and running state. */
     public val sessionCatalogNonce: Flow<Long> = projections.catalogNonce
 
@@ -172,17 +146,10 @@ public class PostgresKodexSessionRepository internal constructor(
             awaitCancellation()
         } finally {
             val result = runCatching {
-                withContext(NonCancellable) { drainRepository() }
+                withContext(NonCancellable) { projections.markClosedLocked() }
             }
             cleanupResult.complete(result)
             result.getOrThrow()
-        }
-    }
-
-    private suspend fun drainRepository() = lifecycleMutex.withLock {
-        projections.markClosedLocked()
-        for (handle in residency.detachAllLocked()) {
-            residency.drainDetached(handle)
         }
     }
 
@@ -282,24 +249,15 @@ public class PostgresKodexSessionRepository internal constructor(
         parentAgentId: AgentId,
         cwd: AgentCwd,
         providerConfig: AgentProviderConfig,
-        expectedOwner: KodexAgentSession? = null,
     ): StoredAgent =
-        lifecycleMutex.withLock {
-            check(expectedOwner == null || residency.activeSessionOrNullLocked(parentAgentId) === expectedOwner) {
-                "Parent Agent $parentAgentId session owner changed."
-            }
-            dbTransaction { createChild(parentAgentId, cwd, providerConfig) }
-                .also { publishCatalogChange() }
-        }
+        dbTransaction { createChild(parentAgentId, cwd, providerConfig) }
+            .also { publishCatalogChange() }
 
     /** Deletes only an uninitialized child with no commits or children, after failed creation. */
-    public suspend fun discardUninitializedChild(agentId: AgentId): Boolean = lifecycleMutex.withLock {
+    internal suspend fun discardUninitializedChild(agentId: AgentId): Boolean {
         val removed = dbTransaction { discardUninitializedChild(agentId, schema = database.config.schema) != null }
-        if (removed) {
-            publishCatalogChange()
-            residency.closeLocked(agentId)
-        }
-        removed
+        if (removed) publishCatalogChange()
+        return removed
     }
 
     public override suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveResult? =
@@ -618,33 +576,13 @@ public class PostgresKodexSessionRepository internal constructor(
     }
 
     /** Compatibility for callers still passing their execution owner during the RPC migration. */
-    public suspend fun createAgentFork(
-        sourceAgentId: AgentId,
-        expectedOwner: KodexAgentSession?,
-        untilExclusive: Int?,
-        expectedCacheNonce: Long? = null,
-    ): AgentForkCopy? = lifecycleMutex.withLock {
-        check(residency.activeSessionOrNullLocked(sourceAgentId) === expectedOwner) { "Fork source owner changed." }
-        createAgentFork(sourceAgentId, untilExclusive, expectedCacheNonce?.let(::RevertClock))
-    }
-
-    public override suspend fun open(rootAgentId: AgentId): KodexAgentSession = lifecycleMutex.withLock {
-        check(rootAgentId !in deletingRoots) { "Session $rootAgentId is being deleted." }
-        val record = dbTransaction { requireRoot(rootAgentId) }
-        openLocked(record)
-    }
-
-    public override suspend fun openAgent(agentId: AgentId): KodexAgentSession? = lifecycleMutex.withLock {
-        val record = dbTransaction { get(agentId) } ?: return@withLock null
-        if (record.rootAgentId in deletingRoots) return@withLock null
-        openLocked(record)
-    }
-
-    /** Opens an uncached TurnRunner facade without taking or renewing session residency. */
-    public suspend fun newRuntime(agentId: AgentId): AgentRuntime? = lifecycleMutex.withLock {
-        val record = dbTransaction { get(agentId) } ?: return@withLock null
-        if (record.rootAgentId in deletingRoots) return@withLock null
-        runtimeFor(openStorage(record, ::requireOpen), record)
+    public override suspend fun newRuntime(agentId: AgentId): AgentRuntime? {
+        val record = getAgentRecord(agentId) ?: return null
+        return try {
+            runtimeFor(openStorage(record, ::requireOpen), record)
+        } catch (_: NoSuchElementException) {
+            null
+        }
     }
 
     private val runtimeDependencies = dependencies.agent.let { base ->
@@ -658,8 +596,8 @@ public class PostgresKodexSessionRepository internal constructor(
             toolSetFactory = base.toolSetFactory,
             remoteContextProvider = base.remoteContextProvider,
             additionalToolSpecs = base.additionalToolSpecs,
-            registeredEnvironmentNames = base.registeredEnvironmentNames,
             providerResolver = base.providerResolver,
+            resolveResponses = base.resolveResponses,
             modelResolver = base.modelResolver,
             acpProviderFactory = base.acpProviderFactory,
             loadAgentPath = base.loadAgentPath,
@@ -670,7 +608,6 @@ public class PostgresKodexSessionRepository internal constructor(
 
     private fun runtimeFor(storage: PostgresAgentStorage, record: StoredAgent): AgentRuntime = buildMasterAgentRuntime(
         storage = storage,
-        answerAskUser = { askId, response -> answerAskUser.answer(storage, askId, response) },
         dependencies = runtimeDependencies,
         turnStore = turnStore,
         recoverInterruptedTurns = true,
@@ -680,116 +617,45 @@ public class PostgresKodexSessionRepository internal constructor(
         isSubagent = record.parentAgentId != null,
     )
 
-    private suspend fun openLocked(record: StoredAgent): KodexAgentSession {
-        val agentId = record.agentId
-        residency.reuseOrCleanupLocked(agentId)?.let { return it }
-        val storageScope = CoroutineScope(coroutineContext.minusKey(Job) + SupervisorJob())
-        val sessionScope = supervisorChildScope()
-        return try {
-            val storage = openStorage(record) {
-                requireOpen()
-                check(storageScope.isActive) { "Session storage is closed" }
-            }
-            val session = PostgresSession(sessionScope, record.rootAgentId, storage, runtimeFor(storage, record))
-            residency.installLocked(agentId, session, storageScope)
-        } catch (failure: Throwable) {
-            withContext(NonCancellable) {
-                sessionScope.cancelAndJoin()
-                storageScope.cancelAndJoin()
-            }
-            throw failure
-        }
-    }
-
-    public suspend fun resync() {
-        lifecycleMutex.withLock {
-            for (agentId in openSessions.value.keys) refreshTimelineLocked(agentId)
-            publishCatalogChange()
-        }
-    }
-
-    private suspend fun refreshTimelineLocked(agentId: AgentId) {
-        val session = residency.activeSessionOrNullLocked(agentId) as? PostgresSession ?: return
-        try {
-            session.storage.refreshObservableState()
-        } catch (error: NoSuchElementException) {
-            val exists = database.suspendTransaction(dispatcher) { get(agentId) != null }
-            if (exists) throw error
-            residency.closeLocked(agentId)
-        }
-    }
-
-    public override suspend fun closeSession(rootAgentId: AgentId): Unit = lifecycleMutex.withLock {
-        val record = dbTransaction { get(rootAgentId) } ?: return@withLock
-        require(record.parentAgentId == null) { "Agent $rootAgentId is a child agent, not a root Session." }
-        residency.closeLocked(rootAgentId)
-    }
-
-    public override suspend fun closeAllSessions(): Unit = lifecycleMutex.withLock {
-        residency.closeAllLocked()
-    }
-
     public override suspend fun delete(rootAgentId: AgentId) {
-        // Phase 1: mark deleting and detach handles under admission lock.
-        val handles = lifecycleMutex.withLock {
-            val agentIds = dbTransaction {
-                requireRoot(rootAgentId)
-                idsInSession(rootAgentId)
-            }
-            if (projections.runningAgents(agentIds - rootAgentId).isNotEmpty()) {
-                throw RunningSubagentsPreventDeletion()
-            }
-            deletingRoots.add(rootAgentId)
-            val activeRoot = turnStore.getTurnState(rootAgentId) as? TurnState.Active
-            if (activeRoot != null) {
-                runCatching { turnStore.signalCancel(rootAgentId, activeRoot.leaseId) }
-            }
-            agentIds.mapNotNull(residency::detachLocked)
+        val observedAgents = dbTransaction {
+            requireRoot(rootAgentId)
+            idsInSession(rootAgentId)
         }
-        // Phase 2: drain detached sessions OUTSIDE all locks.
-        // Phase 3: finalize in fixed lock order (lifecycleMutex -> projections.mutex) and clean up Redis keys.
+        if (projections.runningAgents(observedAgents - rootAgentId).isNotEmpty()) {
+            throw RunningSubagentsPreventDeletion()
+        }
+        // The tree-lock transaction has no Redis dependency. Once it commits, even a
+        // concurrent lease holder cannot advance the deleted durable frontier.
         withContext(NonCancellable) {
-            try {
-                handles.forEach { residency.drainDetached(it) }
-                lifecycleMutex.withLock {
-                    projections.withLockOnDispatcher {
-                        requireOpen()
-                        val onSchedulesDeleted = database.suspendTransactionRetryingDrift(dispatcher) {
-                            requireOpen()
-                            val prePlan = collectTreeDeletionPlan(rootAgentId)
-                            val now = pgClockTimestamp()
-                            retireEventsInStrictOrder(
-                                schema = database.config.schema,
-                                retiringEventIds = prePlan.retiringEventIds,
-                                reason = "AGENT_DELETED",
-                                now = now,
-                                deletingRootAgentId = rootAgentId,
-                                deletingAgentIds = prePlan.agentIds,
-                                lockScheduleIds = prePlan.scheduleIds,
-                                extraLevel9JobCancels = prePlan.scheduleIds.map(::scheduleFireJobRef),
-                                verifyAfterLevel4 = { _, _ ->
-                                    val confirmedPlan = collectTreeDeletionPlan(rootAgentId)
-                                    if (confirmedPlan.agentIds != prePlan.agentIds ||
-                                        confirmedPlan.scheduleIds != prePlan.scheduleIds ||
-                                        confirmedPlan.retiringEventIds != prePlan.retiringEventIds
-                                    ) {
-                                        throw LockOrderDriftException("Session $rootAgentId tree state drifted before exclusive lock.")
-                                    }
-                                    true
-                                },
-                            )
-                            val onSchedulesDeleted = onDeleteInTransaction(this, rootAgentId)
-                            AgentsTable.deleteWhere { AgentsTable.agentId eq rootAgentId.value }
-                            onSchedulesDeleted
+            val (agentIds, notify) = dbTransaction {
+                requireRoot(rootAgentId)
+                val plan = collectTreeDeletionPlan(rootAgentId)
+                retireEventsInStrictOrder(
+                    schema = database.config.schema,
+                    retiringEventIds = plan.retiringEventIds,
+                    reason = "AGENT_DELETED",
+                    now = pgClockTimestamp(),
+                    deletingRootAgentId = rootAgentId,
+                    deletingAgentIds = plan.agentIds,
+                    lockScheduleIds = plan.scheduleIds,
+                    extraLevel9JobCancels = plan.scheduleIds.map(::scheduleFireJobRef),
+                    verifyAfterLevel4 = { _, _ ->
+                        if (collectTreeDeletionPlan(rootAgentId) != plan) {
+                            throw LockOrderDriftException("Session $rootAgentId tree state drifted before exclusive lock.")
                         }
-                        publishCatalogChange()
-                        onSchedulesDeleted()
-                    }
-                }
+                        true
+                    },
+                )
+                val notify = onDeleteInTransaction(this, rootAgentId)
+                check(AgentsTable.deleteWhere { AgentsTable.agentId eq rootAgentId.value } == 1)
+                plan.agentIds to notify
+            }
+            publishCatalogChange()
+            try {
+                onTreeDeleted(agentIds)
             } finally {
-                lifecycleMutex.withLock {
-                    deletingRoots.remove(rootAgentId)
-                }
+                notify()
             }
         }
     }
@@ -804,13 +670,6 @@ public class PostgresKodexSessionRepository internal constructor(
         }
     }
 }
-
-private class PostgresSession(
-    scope: CoroutineScope,
-    override val rootAgentId: AgentId,
-    override val storage: PostgresAgentStorage,
-    override val runtime: AgentRuntime,
-) : KodexAgentSession, CoroutineScope by scope
 
 internal data class TreeDeletionPlan(
     val agentIds: Set<AgentId>,

@@ -28,7 +28,7 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlClaim
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
@@ -167,7 +167,7 @@ val turnRunnerSafepointStateMachineTest by testSuite {
             }) { f ->
                 f.storage.append(UnstableSnapshot(listOf(pendingAwait("aw-r7"))))
                 val epoch = f.storage.currentHead().revertClock
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r1", epoch, Patch.Model(OpenAiModelId("m-new"))))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r1", epoch, ResponsesPatch(model = OpenAiModelId("m-new"))))
                 f.store.enqueueControl(testAgent, steer("after-r"))
                 f.runtime.drainControls()
                 assertEquals(1, turns.size)
@@ -197,8 +197,8 @@ val turnRunnerSafepointStateMachineTest by testSuite {
             }) { f ->
                 val epoch = f.storage.currentHead().revertClock
                 f.store.enqueueControl(testAgent, steer("before-r"))
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r1", epoch, Patch.Model(OpenAiModelId("m-1"))))
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r2", epoch, Patch.Model(OpenAiModelId("m-2"))))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r1", epoch, ResponsesPatch(model = OpenAiModelId("m-1"))))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r2", epoch, ResponsesPatch(model = OpenAiModelId("m-2"))))
                 f.runtime.drainControls()
                 assertEquals(1, turns.size)
                 assertEquals(ResumeReason.ExecutionReconfigured, turns.single().resumeReason)
@@ -215,7 +215,7 @@ val turnRunnerSafepointStateMachineTest by testSuite {
                 val frontier = f.storage.currentMainTrackFrontier()
                 val staleTimeout = TurnControl.AwaitTimeout("stale-to", frontier.revertClock, "missing-call")
                 val validClear = TurnControl.ClearPending("valid-clear", frontier.revertClock)
-                val reconf = TurnControl.ReconfigureExecution("r", frontier.revertClock, Patch.Model(OpenAiModelId("m-x")))
+                val reconf = TurnControl.ReconfigureExecution("r", frontier.revertClock, ResponsesPatch(model = OpenAiModelId("m-x")))
                 checks += "stale-timeout-penetrated" to f.storage.hasValidPreemptingHead(listOf(staleTimeout, reconf), frontier)
                 checks += "valid-barrier-kept" to f.storage.hasValidPreemptingHead(listOf(validClear, reconf), frontier)
                 assertEquals(listOf("stale-timeout-penetrated" to true, "valid-barrier-kept" to false), checks)
@@ -617,7 +617,7 @@ private class TurnRunnerSut(
             is TurnRunnerAction.EnqueueReconfigure -> {
                 rawStore.enqueueControl(
                     testAgent,
-                    TurnControl.ReconfigureExecution(action.id, null, Patch.Model(OpenAiModelId(action.model))),
+                    TurnControl.ReconfigureExecution(action.id, null, ResponsesPatch(model = OpenAiModelId(action.model))),
                 )
                 lastOutcome = StepOutcome.Ok
             }

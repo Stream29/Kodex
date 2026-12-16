@@ -681,14 +681,15 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
             withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = ControlledAcpPeer()) { ctx ->
                 val provider = checkNotNull(ctx.nodeA.services.providerStore.defaultLlmProviderId())
                 val original = AgentProviderConfig.Responses(provider, CloudTurnTestModel)
-                val id = createInitializedUnopenedRootAgent(ctx, runner = AgentRunnerSettings.Responses(original))
+                val originalRunner = AgentRunnerSettings.Responses(original, parallelToolCalls = true, promptCacheKey = "keep-me")
+                val id = createInitializedUnopenedRootAgent(ctx, runner = originalRunner)
                 val storage = PostgresAgentStorage(ctx.database, id)
                 val settings = storage.getSettingsAt(0)
                 storage.seedCommits(initialInput)
                 val epoch = storage.currentHead().revertClock
                 withTestBearerBusiness("http://127.0.0.1:${ctx.nodeA.handle.boundPort}", ctx.operatorToken) { api ->
                     val patch = TurnControlRequests.SwitchLlm(
-                        UUID.randomUUID().toString(), epoch, ExecutionConfigurationIntent.Patch.Model(OpenAiModelId("changed")),
+                        UUID.randomUUID().toString(), epoch, ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch(model = OpenAiModelId("changed")),
                     )
                     val target = TurnControlRequests.SwitchLlm(
                         UUID.randomUUID().toString(), epoch,
@@ -702,6 +703,18 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         storage.assertSwitchIndex(before, index, expectCheckpoint = true)
                         val runner = assertIs<AgentRunnerSettings.Responses>(storage.getSettingsAt(index).runner)
                         assertEquals(model, runner.providerConfig.model)
+                        if (request == patch) {
+                            assertTrue(runner.parallelToolCalls)
+                            assertEquals("keep-me", runner.promptCacheKey)
+                            assertEquals(request.commandId, api.agent.switchLlm(id, request).commandId)
+                            val conflict = kotlin.test.assertFailsWith<io.github.stream29.kodex.backend.http.BusinessCallException> {
+                                api.agent.switchLlm(id, request.copy(intent = ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch(
+                                    model = OpenAiModelId("changed"), parallelToolCalls = false,
+                                )))
+                            }
+                            assertEquals(io.github.stream29.kodex.backend.http.BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT, conflict.reportedError?.code)
+                            assertEquals(index, storage.latestIndex())
+                        }
                         val boundary = assertIs<io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction>(
                             storage.activeMessageWindowAt(index, epoch).single(),
                         )
@@ -731,7 +744,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         val before = storage.currentHead()
                         val command = TurnControlRequests.SwitchLlm(
                             UUID.randomUUID().toString(), before.revertClock,
-                            ExecutionConfigurationIntent.Patch.AcpOption("fixture-option", "live"),
+                            ExecutionConfigurationIntent.RunnerPatch.AcpOptions(mapOf("fixture-option" to "live")),
                         )
                         assertEquals(command.commandId, api.agent.switchLlm(id, command).commandId)
                         ctx.nodeB.turnStore.awaitQueueDrain(id)
@@ -777,7 +790,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         val head = storage.currentHead()
                         val command = TurnControlRequests.SwitchLlm(
                             UUID.randomUUID().toString(), head.revertClock,
-                            ExecutionConfigurationIntent.Patch.AcpOptions(
+                            ExecutionConfigurationIntent.RunnerPatch.AcpOptions(
                                 mapOf("fixture-option" to "first", "idle-only" to "second"),
                             ),
                         )
@@ -887,7 +900,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                     withTestBearerBusiness("http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken) { api ->
                         val rejected = TurnControlRequests.SwitchLlm(
                             UUID.randomUUID().toString(), before.revertClock,
-                            ExecutionConfigurationIntent.Patch.AcpOption("fixture-option", "rejected-first"),
+                            ExecutionConfigurationIntent.RunnerPatch.AcpOptions(mapOf("fixture-option" to "rejected-first")),
                         )
                         val failure = api.expectSwitchError(ctx.nodeB.turnStore, id, rejected)
                         ctx.nodeB.turnStore.awaitQueueDrain(id)
@@ -903,7 +916,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
 
                         val retried = TurnControlRequests.SwitchLlm(
                             UUID.randomUUID().toString(), before.revertClock,
-                            ExecutionConfigurationIntent.Patch.AcpOption("fixture-option", "applied-second"),
+                            ExecutionConfigurationIntent.RunnerPatch.AcpOptions(mapOf("fixture-option" to "applied-second")),
                         )
                         assertEquals(retried.commandId, api.agent.switchLlm(id, retried).commandId)
                         ctx.nodeB.turnStore.awaitQueueDrain(id)

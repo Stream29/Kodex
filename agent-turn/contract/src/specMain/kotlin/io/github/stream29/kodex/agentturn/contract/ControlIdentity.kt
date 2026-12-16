@@ -18,16 +18,14 @@ public fun TurnControl.canonicalIdentity(): String {
 
 private fun ExecutionConfigurationIntent.orderedIncludes(): ExecutionConfigurationIntent = when (this) {
     is ExecutionConfigurationIntent.Target -> copy(runner = runner.orderedIncludes())
-    is ExecutionConfigurationIntent.Patch.Runner -> copy(value = value.orderedIncludes())
-    is ExecutionConfigurationIntent.Patch.Includes -> copy(value = value.sortedBy { it.name }.toSet())
-    // Omitted selection fields and explicit defaults have different identities until dequeue.
-    is ExecutionConfigurationIntent.Patch.Responses -> this
-    else -> this
+    is ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch -> copy(include = include?.sortedBy { it.name }?.toSet())
+    is ExecutionConfigurationIntent.RunnerPatch.AcpOptions, is ExecutionConfigurationIntent.Workspace -> this
 }
 
-private fun ExecutionRunnerTarget.orderedIncludes(): ExecutionRunnerTarget = when (this) {
+private fun ExecutionRunnerChange.orderedIncludes(): ExecutionRunnerChange = when (this) {
     is ExecutionRunnerTarget.Responses -> copy(include = include.sortedBy { it.name }.toSet())
-    is ExecutionRunnerTarget.Acp -> this
+    is ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch -> copy(include = include?.sortedBy { it.name }?.toSet())
+    is ExecutionRunnerTarget.Acp, is ExecutionConfigurationIntent.RunnerPatch.AcpOptions -> this
 }
 
 private fun JsonElement.orderedObjects(): JsonElement = when (this) {

@@ -17,6 +17,8 @@ dependencies {
     testImplementation(project(":rpc-server"))
     testImplementation(project(":tool-image-generation"))
     testImplementation(project(":tool-read-media"))
+    testImplementation(project(":utils-images"))
+    testImplementation(project(":tool-core"))
     testImplementation(project(":utils-coroutines"))
     testImplementation(project(":utils-kotlinx-io-coroutines"))
     testImplementation(project(":utils-os-environment"))

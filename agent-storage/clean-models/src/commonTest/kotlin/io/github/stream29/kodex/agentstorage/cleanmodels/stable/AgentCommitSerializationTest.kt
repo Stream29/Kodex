@@ -62,8 +62,13 @@ val agentCommitSerializationTest by testSuite {
         for (entry in snapshot.entries) {
             val encoded = encodeDefaultsWithNulls.encodeToJsonElement(AskUserEntry.serializer(), entry).jsonObject
             assertFalse("cancelled" in encoded)
+            assertFalse("source" in encoded)
             assertFalse("isPending" in encoded)
         }
+        val source = AskUserSource.AcpNative("acp-session", "call\u0000raw")
+        val sourced = AskUserSnapshot(listOf(snapshot.entries.first().copy(source = source)))
+        val encoded = sourced.encodePayloadJson()
+        assertEquals(sourced, AgentCommitType.AskUserSnapshot.decodePayloadJson(encoded))
     }
 
     test("AskUser cancellation uses stable wire names and excludes an answer") {

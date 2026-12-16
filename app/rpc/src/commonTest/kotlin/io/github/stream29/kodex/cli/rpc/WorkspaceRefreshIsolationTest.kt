@@ -9,6 +9,9 @@ import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch
+import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
+import io.github.stream29.kodex.agentturn.contract.workspaceOrNull
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
@@ -360,13 +363,13 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
             assertEquals(RuntimeConfigurationResult.Applied,
                 runtime.select(RuntimeMenuSelection.AcpConfiguration("local-acp", mapOf("mode" to "code"))))
             assertEquals(1, http.count(S.switchLlm.id))
-            assertEquals(ExecutionConfigurationIntent.Patch.AcpOption("mode", "code"), http.lastExecutionControl?.intent)
+            assertEquals(RunnerPatch.AcpOptions(mapOf("mode" to "code")), http.lastExecutionControl?.intent)
             val multiple = mapOf("model" to "fast", "level" to "high")
             assertEquals(RuntimeConfigurationResult.Applied,
                 runtime.select(RuntimeMenuSelection.AcpConfiguration("local-acp", multiple)))
             assertEquals(2, http.count(S.switchLlm.id))
             assertEquals(
-                ExecutionConfigurationIntent.Patch.AcpOptions(multiple + ("mode" to null)),
+                RunnerPatch.AcpOptions(multiple + ("mode" to null)),
                 http.lastExecutionControl?.intent,
             )
 
@@ -512,7 +515,7 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
             assertTrue(picker.select(picker.picker, "/confirmed"))
             withTimeout(5.seconds) { agent.settings.first { it.cwd == AgentCwd("local", "/confirmed") } }
             assertEquals(AgentCwd("local", "/confirmed"), agent.settings.value.cwd)
-            assertEquals(ExecutionConfigurationIntent.Patch.Workspace(AgentCwd("local", "/confirmed")), http.lastExecutionControl?.intent)
+            assertEquals(ExecutionConfigurationIntent.Workspace(AgentCwd("local", "/confirmed")), http.lastExecutionControl?.intent)
             assertEquals(4, http.count(S.switchLlm.id))
         }
     }
@@ -537,7 +540,7 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
             withTimeout(5.seconds) { agent.settings.first { it.cwd == canonical } }
             assertEquals(canonical, agent.settings.value.cwd)
             assertEquals(runner, agent.settings.value.runner)
-            assertEquals(ExecutionConfigurationIntent.Patch.WorkingDirectory("../project"), http.lastExecutionControl?.intent)
+            assertEquals(ExecutionConfigurationIntent.Workspace(ExecutionWorkspace("../project")), http.lastExecutionControl?.intent)
             assertEquals(1, http.count(S.switchLlm.id))
         }
     }
@@ -803,21 +806,14 @@ private class WorkspaceFaultHttpClient(
                 val latestSettings = targetCommits.value.last { it.commit is KodexAgentSettings }.commit as KodexAgentSettings
                 lastExecutionControl = TurnControl.ReconfigureExecution(req.commandId, req.targetEpoch, req.intent)
                 when (val intent = req.intent) {
-                    is ExecutionConfigurationIntent.Patch.AcpOption, is ExecutionConfigurationIntent.Patch.AcpOptions -> {
+                    is RunnerPatch.AcpOptions -> {
                         val acp = latestSettings.runner as AgentRunnerSettings.Acp
-                        val overrides = acp.providerConfig.configOverrides.toMutableMap()
-                        requireNotNull(intent.acpOverrideChanges()).forEach { (id, value) ->
-                            if (value == null) overrides.remove(id) else overrides[id] = value
-                        }
-                        val updatedSettings = latestSettings.copy(
-                            runner = acp.copy(providerConfig = acp.providerConfig.copy(configOverrides = overrides)),
-                        )
+                        val updatedSettings = latestSettings.copy(runner = intent.applyTo(acp))
                         val nextIndex = targetTail.value + 1
                         targetCommits.update { it + IndexedAgentCommit(nextIndex, updatedSettings, ts) }
                         targetTail.value = nextIndex
                     }
-                    is ExecutionConfigurationIntent.Target, is ExecutionConfigurationIntent.Patch.Workspace,
-                    is ExecutionConfigurationIntent.Patch.WorkingDirectory -> {
+                    is ExecutionConfigurationIntent.Target, is ExecutionConfigurationIntent.Workspace -> {
                         val target = intent as? ExecutionConfigurationIntent.Target
                         val provider = when (val runner = target?.runner) {
                             is ExecutionRunnerTarget.Acp -> AgentProviderConfig.Acp(runner.clientConfigId, runner.configOverrides)
@@ -827,14 +823,12 @@ private class WorkspaceFaultHttpClient(
                                 reasoningEffort = runner.reasoning.effort,
                                 serviceTier = runner.serviceTier,
                             )
+                            is RunnerPatch.ResponsesPatch -> runner.applyTo(latestSettings.runner as AgentRunnerSettings.Responses).providerConfig
+                            is RunnerPatch.AcpOptions -> runner.applyTo(latestSettings.runner as AgentRunnerSettings.Acp).providerConfig
                             null -> latestSettings.runner.providerConfig
                         }
-                        val cwd = when (intent) {
-                            is ExecutionConfigurationIntent.Target -> intent.cwd
-                            is ExecutionConfigurationIntent.Patch.Workspace -> intent.cwd
-                            is ExecutionConfigurationIntent.Patch.WorkingDirectory -> latestSettings.cwd.copy(path = intent.value)
-                            else -> error("Expected a workspace intent.")
-                        }
+                        val cwd = intent.workspaceOrNull()?.let { AgentCwd(it.environmentId ?: latestSettings.cwd.environmentId, it.path) }
+                            ?: latestSettings.cwd
                         val compatReq = ReconfigureAgentExecutionRequest(
                             expectNonce = req.targetEpoch?.value?.toString(),
                             targetCwd = cwd,
@@ -866,9 +860,10 @@ private class WorkspaceFaultHttpClient(
                             }
                         }
                     }
-                    else -> {
+                    is RunnerPatch.ResponsesPatch -> {
+                        val updated = latestSettings.copy(runner = intent.applyTo(latestSettings.runner as AgentRunnerSettings.Responses))
                         val nextIndex = targetTail.value + 1
-                        targetCommits.update { it + IndexedAgentCommit(nextIndex, latestSettings, ts) }
+                        targetCommits.update { it + IndexedAgentCommit(nextIndex, updated, ts) }
                         targetTail.value = nextIndex
                     }
                 }

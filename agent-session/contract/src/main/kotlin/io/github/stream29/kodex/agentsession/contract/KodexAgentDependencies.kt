@@ -6,11 +6,11 @@ import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
-import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.openai.ModelInfo
@@ -36,15 +36,14 @@ public class KodexAgentDependencies(
     public val contextSettings: StateFlow<AgentContextSettings>,
     public val clock: Clock = Clock.System,
     public val turnStore: TurnStore? = null,
-    public val toolSetFactory: ((state: KodexAgentState, dependencies: KodexAgentDependencies, invocationId: String) -> Pair<List<Tool>, SpawnTerminalClient>?)? = null,
+    public val toolSetFactory: ((storage: KodexAgentStorage, dependencies: KodexAgentDependencies, invocationId: String) -> Pair<List<Tool>, SpawnTerminalClient>?)? = null,
     public val remoteContextProvider: (suspend (agentId: AgentId, cwd: AgentCwd, sources: AgentContextSourceSettings) -> RemoteContextScan?)? = null,
     public val additionalToolSpecs: List<ToolSpec> = emptyList(),
-    public val registeredEnvironmentNames: () -> Map<String, String> = { emptyMap() },
     public val providerResolver: (suspend (providerId: String) -> ProviderExecutionTarget?)? = null,
     /** Resolve only the supplied fields against the current provider catalog at the control safe point. */
     public val resolveResponses: (suspend (
         previous: AgentProviderConfig.Responses?,
-        patch: ExecutionConfigurationIntent.Patch.Responses,
+        patch: ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch,
     ) -> AgentProviderConfig.Responses?)? = null,
     public val modelResolver: ((providerId: String, model: OpenAiModelId) -> ModelInfo)? = null,
     /** Creates a resident ACP provider for a target binding, without attaching a remote session. */

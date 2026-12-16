@@ -7,7 +7,6 @@ import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
-import io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions
 import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
@@ -43,7 +42,9 @@ import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.PendingClearPartiallyCommittedCode
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Workspace
+import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -227,7 +228,7 @@ val turnToolDispatchTest by testSuite {
                         f.store.enqueueControl(testAgent, steer("start"))
                         val worker = async { f.runtime.drainControls() }
                         withTimeout(5_000) { entered.await() }
-                        f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg", null, Patch.WorkingDirectory("changed")))
+                        f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg", null, Workspace(ExecutionWorkspace("changed"))))
                         finish.complete(Unit)
                         withTimeout(5_000) { worker.await() }
                         assertEquals(2, samples)
@@ -265,7 +266,7 @@ val turnToolDispatchTest by testSuite {
                     override suspend fun validateAndNormalize(
                         agentId: AgentId, previous: KodexAgentSettings, targetCwd: AgentCwd,
                         targetConfig: AgentProviderConfig, continuation: ContinuationCursor?,
-                        explicit: ResponsesExplicitFields, responsesOptions: ResponsesExecutionOptions?,
+                        explicit: ResponsesExplicitFields, responsesOptions: AgentRunnerSettings.Responses?,
                     ) = if (mode == "reject") {
                         ExecutionReconfigureHooks.Validation.Rejected(SwitchLlmRejection.InvalidWorkspace, "rejected")
                     } else {
@@ -291,7 +292,7 @@ val turnToolDispatchTest by testSuite {
                         if (mode == "behind_steer") {
                             f.store.enqueueControl(testAgent, steer("prefix-steer"))
                         }
-                        f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-$mode", epoch, Patch.Model(OpenAiModelId("m-$mode"))))
+                        f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-$mode", epoch, ResponsesPatch(model = OpenAiModelId("m-$mode"))))
                         finishA.complete(Unit)
                         withTimeout(5_000) { worker.await() }
 

@@ -6,7 +6,6 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
-import io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions
 import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
@@ -585,16 +584,18 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
         val base = AgentProviderConfig.Responses("p-openai", OpenAiModelId("gpt-6.3-astra"), ReasoningEffort.Medium)
         val previous = KodexAgentSettings(cwd = cwd, runner = AgentRunnerSettings.fresh(base))
         val old = previous.runner as AgentRunnerSettings.Responses
-        val options = ResponsesExecutionOptions(
-            old.reasoningSummary, old.reasoningContext, old.toolChoice, true, old.include, old.text, "private",
-        )
+        val options = old.copy(parallelToolCalls = true, promptCacheKey = "private")
         val providerOnly = ResponsesExplicitFields(providerId = true, model = false, reasoningEffort = false, serviceTier = false)
         val switched = assertIs<ExecutionReconfigureHooks.Validation.Accepted>(
             validator.validate(previous, cwd, base.copy(providerId = "ds"), providerOnly, options),
         )
         val deepSeek = AgentProviderConfig.Responses("ds", OpenAiModelId("deepseek-flash"), ReasoningEffort.High)
         assertEquals(deepSeek, switched.normalizedConfig)
-        assertEquals(options.copy(parallelToolCalls = false, promptCacheKey = null), switched.normalizedResponsesOptions)
+        assertEquals(options.copy(providerConfig = deepSeek), switched.normalizedResponsesOptions)
+        val cleared = assertIs<ExecutionReconfigureHooks.Validation.Accepted>(
+            validator.validate(previous, cwd, base.copy(providerId = "ds"), providerOnly, options.copy(promptCacheKey = null)),
+        )
+        assertEquals(options.copy(providerConfig = deepSeek, promptCacheKey = null), cleared.normalizedResponsesOptions)
         assertIs<ExecutionReconfigureHooks.Validation.Rejected>(
             validator.validate(previous, cwd, deepSeek.copy(reasoningEffort = ReasoningEffort.Medium)),
         )
@@ -610,7 +611,7 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
                 validator.validate(previous, cwd, base.copy(reasoningEffort = effort), responsesOptions = options),
             )
             assertEquals(base.copy(reasoningEffort = effort), accepted.normalizedConfig)
-            assertEquals(options, accepted.normalizedResponsesOptions)
+            assertEquals(options.copy(providerConfig = base.copy(reasoningEffort = effort)), accepted.normalizedResponsesOptions)
         }
     }
 }

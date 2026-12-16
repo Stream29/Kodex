@@ -5,7 +5,6 @@ plugins {
 
 dependencies {
     api(project(":tool-read-media-contract"))
-    api(project(":tool-core"))
-    api(project(":utils-images"))
-    api(project(":utils-kotlinx-io-coroutines"))
+    api(project(":openai-models"))
+    testImplementation(libs.kotlinx.serialization.json)
 }

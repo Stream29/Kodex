@@ -2,10 +2,7 @@
 
 package io.github.stream29.kodex.tool.applypatch
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.openai.ToolSpec
-import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.utils.applypatch.Patch
 import io.github.stream29.kodex.utils.applypatch.PatchApplyResult
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
@@ -28,12 +25,4 @@ public object ApplyPatchTools {
 
 internal expect object ApplyPatchToolImplementation {
     val spec: ToolSpec
-}
-
-public expect class ApplyPatchTool(
-    client: ApplyPatchToolClient = ApplyPatchToolClient(),
-) : Tool {
-    public override val spec: ToolSpec
-    public override fun close()
-    public override suspend fun handle(pending: PendingToolCall): AgentCommit.CompletedTool
 }

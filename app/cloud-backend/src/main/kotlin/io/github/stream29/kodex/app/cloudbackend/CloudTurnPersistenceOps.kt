@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -161,18 +160,13 @@ internal suspend fun handleCloudTurnWakeup(
     turnStore: TurnStore,
     sessionRepository: KodexSessionRepository,
     turnScope: CoroutineScope,
-    configureControlExecutor: (KodexAgentSession) -> Unit = {},
 ) {
     try {
         turnStore.clearPendingWakeup(agentId)
         if (turnStore.getTurnState(agentId) != TurnState.NotActive) return
         // A wakeup is a notification, not an implicit Resume; inspect raw entries so corrupted heads still get isolated.
         if (turnStore.listRawControlsWithVersion(agentId).entries.isEmpty()) return
-        val runtime = if (sessionRepository is PostgresKodexSessionRepository) {
-            sessionRepository.newRuntime(agentId)
-        } else {
-            sessionRepository.openAgent(agentId)?.also(configureControlExecutor)?.runtime
-        } ?: return
+        val runtime = sessionRepository.newRuntime(agentId) ?: return
         val handoff = CompletableDeferred<Unit>()
         val turn = turnScope.async(CoroutineName("cloud-turn-agent-${agentId.value}")) {
             runtime.drainControls(onLeaseAcquired = { handoff.complete(Unit) })

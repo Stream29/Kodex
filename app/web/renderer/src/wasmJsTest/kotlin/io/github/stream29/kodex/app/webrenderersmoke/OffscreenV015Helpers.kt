@@ -12,6 +12,8 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
+import io.github.stream29.kodex.agentturn.contract.runnerChangeOrNull
+import io.github.stream29.kodex.agentturn.contract.workspaceOrNull
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -59,77 +61,22 @@ internal fun KodexAgentSettings.applyTestExecutionIntent(
     intent: ExecutionConfigurationIntent,
     catalogs: List<ProviderCatalogEntry> = emptyList(),
     defaultProviderId: String? = catalogs.firstOrNull { ProviderCapability.Llm in it.provider.capabilities }?.provider?.id,
-): KodexAgentSettings =
-    when (intent) {
-        is ExecutionConfigurationIntent.Target -> copy(
-            cwd = intent.cwd,
-            runner = AgentRunnerSettings.fresh(intent.runner.toProviderConfig(runner.providerConfig)),
-        )
-        is ExecutionConfigurationIntent.Patch.Responses -> {
+): KodexAgentSettings {
+    val workspace = intent.workspaceOrNull()?.let { cwd.copy(environmentId = it.environmentId ?: cwd.environmentId, path = it.path) } ?: cwd
+    val next = when (val change = intent.runnerChangeOrNull()) {
+        null -> runner
+        is ExecutionRunnerTarget -> AgentRunnerSettings.fresh(change.toProviderConfig(runner.providerConfig))
+        is ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch -> {
             val current = runner as? AgentRunnerSettings.Responses
             val old = current?.providerConfig
-            val id = requireNotNull(intent.providerId ?: old?.providerId ?: defaultProviderId) { "No Responses provider." }
+            val id = requireNotNull(change.providerId ?: old?.providerId ?: defaultProviderId) { "No Responses provider." }
             val entry = requireNotNull(catalogs.firstOrNull { it.provider.id == id }) { "Missing catalog for $id." }
             val selected = requireNotNull(entry.chooseResponses(
-                old?.toSelection(), intent.model, intent.reasoningEffort, intent.serviceTier,
+                old?.toSelection(), change.model, change.reasoningEffort, change.serviceTier,
             )) { "Unsupported Responses configuration for $id." }.bind(id)
-            val next = if (current != null && old?.providerId == id && old.model == selected.model) {
-                current.copy(providerConfig = selected)
-            } else AgentRunnerSettings.Responses(selected)
-            copy(cwd = intent.cwd ?: cwd, runner = next)
+            change.applyTo(current ?: AgentRunnerSettings.Responses(selected)).copy(providerConfig = selected)
         }
-        is ExecutionConfigurationIntent.Patch.Model -> {
-            val current = runner as AgentRunnerSettings.Responses
-            copy(runner = current.copy(providerConfig = current.providerConfig.copy(model = intent.value)))
-        }
-        is ExecutionConfigurationIntent.Patch.Provider -> {
-            val current = runner as AgentRunnerSettings.Responses
-            val nextProvider = intent.value ?: current.providerConfig.providerId
-            copy(runner = current.copy(providerConfig = current.providerConfig.copy(providerId = nextProvider)))
-        }
-        is ExecutionConfigurationIntent.Patch.ReasoningOptions -> {
-            val current = runner as AgentRunnerSettings.Responses
-            copy(runner = current.copy(
-                providerConfig = current.providerConfig.copy(reasoningEffort = intent.value.effort),
-            ))
-        }
-        is ExecutionConfigurationIntent.Patch.Tier -> {
-            val current = runner as AgentRunnerSettings.Responses
-            copy(runner = current.copy(providerConfig = current.providerConfig.copy(serviceTier = intent.value)))
-        }
-        is ExecutionConfigurationIntent.Patch.Tools -> {
-            val current = runner as AgentRunnerSettings.Responses
-            copy(runner = current.copy(toolChoice = intent.value))
-        }
-        is ExecutionConfigurationIntent.Patch.ParallelToolCalls -> {
-            val current = runner as AgentRunnerSettings.Responses
-            copy(runner = current.copy(parallelToolCalls = intent.value))
-        }
-        is ExecutionConfigurationIntent.Patch.Includes -> {
-            val current = runner as AgentRunnerSettings.Responses
-            copy(runner = current.copy(include = intent.value))
-        }
-        is ExecutionConfigurationIntent.Patch.Text -> {
-            val current = runner as AgentRunnerSettings.Responses
-            copy(runner = current.copy(text = intent.value))
-        }
-        is ExecutionConfigurationIntent.Patch.PromptCacheKey -> {
-            val current = runner as AgentRunnerSettings.Responses
-            copy(runner = current.copy(promptCacheKey = intent.value))
-        }
-        is ExecutionConfigurationIntent.Patch.AcpOption ->
-            applyTestExecutionIntent(ExecutionConfigurationIntent.Patch.AcpOptions(mapOf(intent.id to intent.value)))
-        is ExecutionConfigurationIntent.Patch.AcpOptions -> {
-            val current = runner as AgentRunnerSettings.Acp
-            val updatedOverrides = current.providerConfig.configOverrides.toMutableMap()
-            for ((id, value) in intent.overrides) {
-                if (value == null) updatedOverrides.remove(id) else updatedOverrides[id] = value
-            }
-            copy(runner = current.copy(providerConfig = current.providerConfig.copy(configOverrides = updatedOverrides)))
-        }
-        is ExecutionConfigurationIntent.Patch.Runner -> copy(
-            runner = AgentRunnerSettings.fresh(intent.value.toProviderConfig(runner.providerConfig)),
-        )
-        is ExecutionConfigurationIntent.Patch.Workspace -> copy(cwd = intent.cwd)
-        is ExecutionConfigurationIntent.Patch.WorkingDirectory -> copy(cwd = cwd.copy(path = intent.value))
+        is ExecutionConfigurationIntent.RunnerPatch.AcpOptions -> change.applyTo(runner as AgentRunnerSettings.Acp)
     }
+    return copy(cwd = workspace, runner = next)
+}

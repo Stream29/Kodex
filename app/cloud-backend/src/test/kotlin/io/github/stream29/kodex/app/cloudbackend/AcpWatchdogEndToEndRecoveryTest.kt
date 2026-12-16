@@ -16,13 +16,12 @@ import io.github.stream29.kodex.acp.backend.InMemoryAcpClientConfigStore
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
-import io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime
+import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.agentstate.contract.getStateAt
-import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -169,10 +168,6 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
             val turnStore = InMemoryTurnStore(leaseTtlMs = leaseTtlMs, nowMs = { testScheduler.currentTime })
             val client = mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }
             val modelCatalog = ownedProviderModelCatalog(client = client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token")))
-            val state = KodexAgentState(
-                storage = storage,
-                answerAskUser = { _, _ -> error("Unused in ACP recovery") },
-            )
             val bridges = DefaultAcpBridgeRegistry(
                 scope = backgroundScope,
                 configService = configService,
@@ -192,7 +187,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedSpawnTerminalClient() },
                 acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(id, bridges) },
             )
-            val runtime = state.buildMasterAgentRuntime(
+            val runtime = buildMasterAgentRuntime(
+                storage = storage,
                 dependencies = dependencies,
                 turnStore = turnStore,
                 recoverInterruptedTurns = true,
@@ -361,8 +357,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedSpawnTerminalClient() },
                 acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(id, bridges) },
             )
-            val runtime = KodexAgentState(storage = storage, answerAskUser = { _, _ -> error("Unused in alert recovery") })
-                .buildMasterAgentRuntime(
+            val runtime = buildMasterAgentRuntime(
+                    storage = storage,
                     dependencies = dependencies,
                     turnStore = turnStore,
                     recoverInterruptedTurns = true,
@@ -394,7 +390,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 turnStore.enqueueControl(agentId, TurnControl.ReconfigureExecution(
                     "switch-to-responses",
                     storage.currentHead().revertClock,
-                    ExecutionConfigurationIntent.Patch.Runner(ExecutionRunnerTarget.Responses(model, providerId = provider.providerId)),
+                    ExecutionConfigurationIntent.Target(runner = ExecutionRunnerTarget.Responses(model, providerId = provider.providerId)),
                 ))
                 runtime.drainControls()
                 assertEquals(AgentState.Error, currentState())
@@ -495,8 +491,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                     toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedSpawnTerminalClient() },
                     acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(id, bridges) },
                 )
-                val runtime = KodexAgentState(storage = storage, answerAskUser = { _, _ -> error("Unused") })
-                    .buildMasterAgentRuntime(
+                val runtime = buildMasterAgentRuntime(
+                        storage = storage,
                         dependencies = dependencies,
                         turnStore = turnStore,
                         recoverInterruptedTurns = true,
@@ -615,8 +611,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                     toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedSpawnTerminalClient() },
                     acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(id, bridges) },
                 )
-                val runtime = KodexAgentState(storage = storage, answerAskUser = { _, _ -> error("Unused") })
-                    .buildMasterAgentRuntime(
+                val runtime = buildMasterAgentRuntime(
+                        storage = storage,
                         dependencies = dependencies,
                         turnStore = turnStore,
                         recoverInterruptedTurns = true,
@@ -729,8 +725,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                     toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedSpawnTerminalClient() },
                     acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(id, bridges) },
                 )
-                val runtime = KodexAgentState(storage = storage, answerAskUser = { _, _ -> error("Unused") })
-                    .buildMasterAgentRuntime(
+                val runtime = buildMasterAgentRuntime(
+                        storage = storage,
                         dependencies = dependencies,
                         turnStore = turnStore,
                         recoverInterruptedTurns = true,
@@ -833,8 +829,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                     toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedSpawnTerminalClient() },
                     acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(id, bridges) },
                 )
-                val runtime = KodexAgentState(storage = storage, answerAskUser = { _, _ -> error("Unused") })
-                    .buildMasterAgentRuntime(
+                val runtime = buildMasterAgentRuntime(
+                        storage = storage,
                         dependencies = dependencies,
                         turnStore = turnStore,
                         recoverInterruptedTurns = true,
@@ -936,8 +932,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                     toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedSpawnTerminalClient() },
                     acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(id, bridges) },
                 )
-                val runtime = KodexAgentState(storage = storage, answerAskUser = { _, _ -> error("Unused") })
-                    .buildMasterAgentRuntime(
+                val runtime = buildMasterAgentRuntime(
+                        storage = storage,
                         dependencies = dependencies,
                         turnStore = turnStore,
                         recoverInterruptedTurns = true,
@@ -992,7 +988,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                         TurnControl.ReconfigureExecution(
                             "reconf-cwd",
                             storage.currentHead().revertClock,
-                            ExecutionConfigurationIntent.Patch.WorkingDirectory("/repo/Recovered"),
+                            ExecutionConfigurationIntent.Workspace(io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace("/repo/Recovered")),
                         ),
                     )
                     runtime.drainControls()
@@ -1084,8 +1080,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                     toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedSpawnTerminalClient() },
                     acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(id, bridges) },
                 )
-                val runtime = KodexAgentState(storage = storage, answerAskUser = { _, _ -> error("Unused") })
-                    .buildMasterAgentRuntime(
+                val runtime = buildMasterAgentRuntime(
+                        storage = storage,
                         dependencies = dependencies,
                         turnStore = turnStore,
                         recoverInterruptedTurns = true,

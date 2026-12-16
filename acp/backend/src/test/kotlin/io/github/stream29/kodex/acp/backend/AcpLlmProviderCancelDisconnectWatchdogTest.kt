@@ -239,7 +239,7 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
             firstWire.update(prompt.sid, """{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Starting the build"}}""")
             val reconfigure = TurnControl.ReconfigureExecution(
                 "change-directory", RevertClock(host.currentFrontier().revertClock.value + 1),
-                ExecutionConfigurationIntent.Patch.WorkingDirectory("/next"),
+                ExecutionConfigurationIntent.Workspace(io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace("/next")),
             )
             host.leadingReconfigure = reconfigure
             host.signalControl()
@@ -958,7 +958,7 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
                 host.leadingReconfigure = TurnControl.ReconfigureExecution(
                     "reconf-1",
                     host.currentFrontier().revertClock,
-                    ExecutionConfigurationIntent.Patch.WorkingDirectory("/other"),
+                    ExecutionConfigurationIntent.Workspace(io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace("/other")),
                 )
                 host.signalControl()
                 runCurrent()

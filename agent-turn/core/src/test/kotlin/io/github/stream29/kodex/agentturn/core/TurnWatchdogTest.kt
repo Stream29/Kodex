@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentturn.core
 
+import io.github.stream29.kodex.agentturn.test.toDequeueCandidate
+
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
@@ -186,7 +188,7 @@ val turnWatchdogTest by testSuite(
             with(fixture) {
                 val lease = startBoundTurn()
                 store.enqueueControl(agentId, TurnControl.Compact("already-dequeued", revertClock))
-                val claim = assertNotNull(store.claimHead(agentId, lease))
+                val claim = assertNotNull(store.peekHeadEntry(agentId, lease)).toDequeueCandidate()
                 assertTrue(store.dequeueHead(agentId, lease, claim))
                 val queued = TurnControl.Compact("still-queued", revertClock)
                 store.enqueueControl(agentId, queued)
@@ -433,7 +435,7 @@ val turnWatchdogTest by testSuite(
 
                 // When queue is empty and non-Cancelling Error expires, Watchdog disarms cleanly.
                 val lease2 = store.startTurn(agentId, TurnLeaseId("drain")).leaseId
-                assertTrue(store.dequeueHead(agentId, lease2, assertNotNull(store.claimHead(agentId, lease2))))
+                assertTrue(store.dequeueHead(agentId, lease2, assertNotNull(store.peekHeadEntry(agentId, lease2)).toDequeueCandidate()))
                 val active2 = assertIs<TurnState.Active>(store.getTurnState(agentId))
                 assertTrue(store.transitionTurnState(agentId, active2, active2.copy(turnClock = TurnClock(8L))))
                 nowMs += 501L

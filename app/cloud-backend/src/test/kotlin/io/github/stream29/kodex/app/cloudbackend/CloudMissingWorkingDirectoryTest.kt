@@ -120,11 +120,10 @@ val cloudMissingWorkingDirectoryTest by testSuite(compartment = { TestCompartmen
                                 assertContains(first, "original-project-rules")
                                 assertContains(first, "ancestor-project-rules")
 
-                                val session = node.services.sessionRepository.open(id)
                                 val exec = RemoteSpawnTerminalClient(
                                     targetProvider = {
                                         RemoteWorkspaceTarget(TurnControlDaemonId, storage.getWorkspace().path,
-                                            RemoteEnvironmentExecutionGateway(hub, TurnControlDaemonId, id, invocationId = session.runtime.invocationId))
+                                            RemoteEnvironmentExecutionGateway(hub, TurnControlDaemonId, id, invocationId = fixtureInvocation(id)))
                                     },
                                     terminalStoreProvider = { hub.terminalStore },
                                 )

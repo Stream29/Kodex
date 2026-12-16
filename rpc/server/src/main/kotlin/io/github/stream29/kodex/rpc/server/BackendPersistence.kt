@@ -2,7 +2,7 @@ package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
-import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
 import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
@@ -68,7 +68,7 @@ public interface BackendPersistence {
         get() = AgentInvocationVerifier { _, _ -> false }
 
     public fun ensureAdmission(): Unit
-    public fun startScheduleRunner(eventBus: AgentEventBus): Unit
+    public fun startScheduleRunner(controls: AgentControlSubmission): Unit
 
     public val unifiedSessionCatalogNonce: Flow<Long>
     public suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult

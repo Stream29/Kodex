@@ -10,5 +10,6 @@ dependencies {
     implementation(libs.kotlin.logging)
     runtimeOnly("org.slf4j:slf4j-api:${libs.versions.slf4j.get()}")
     testImplementation(project(":agent-turn-in-memory"))
+    testImplementation(project(":agent-turn-test"))
     testImplementation(libs.kotlinx.coroutines.test)
 }

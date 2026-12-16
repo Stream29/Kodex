@@ -411,7 +411,7 @@ class AcpBridgeHandleTest {
         )
         return AcpBridgeHandle(
             scope = scope,
-            agentId = null,
+            agentId = AgentId(1),
             configService = service,
             envProvider = provider,
             injectKodexSystemPrompt = false,
@@ -463,7 +463,6 @@ class AcpBridgeHandleTest {
             configService = service,
             envProvider = provider,
             injectKodexSystemPrompt = false,
-            registryManaged = true,
             expectedGeneration = 1L,
         )
         handle.use {
@@ -562,7 +561,6 @@ class AcpBridgeHandleTest {
             configService = service,
             envProvider = provider,
             injectKodexSystemPrompt = false,
-            registryManaged = true,
             expectedGeneration = 1L,
             monotonicTimeMs = { testScheduler.currentTime },
         )
@@ -645,7 +643,7 @@ class AcpBridgeHandleTest {
         )
         val handle = AcpBridgeHandle(
             scope = backgroundScope,
-            agentId = null,
+            agentId = AgentId(1),
             configService = service,
             envProvider = provider,
             injectKodexSystemPrompt = false,
@@ -803,7 +801,7 @@ class AcpBridgeHandleTest {
         )
         val handle = AcpBridgeHandle(
             scope = backgroundScope,
-            agentId = null,
+            agentId = AgentId(1),
             configService = service,
             envProvider = provider,
             injectKodexSystemPrompt = false,
@@ -920,7 +918,6 @@ class AcpBridgeHandleTest {
             configService = service,
             envProvider = provider,
             injectKodexSystemPrompt = false,
-            registryManaged = true,
             expectedGeneration = 1L,
             monotonicTimeMs = { testScheduler.currentTime },
         )

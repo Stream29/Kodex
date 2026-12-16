@@ -18,6 +18,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
@@ -965,16 +966,26 @@ internal class RuntimeProviderHost(
         }
     }
 
-    override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode) =
-        writes.withLock {
-            val current = ownedFrontier()
-            mutableStorage.createAskUser(questions, clock.now(), deliveryMode, current.revertClock).also { entry ->
-                publishHead()
-                notifyCallbacks("ask user notification") {
-                    onAskUserCreated(agentId, leaseId, current.revertClock, entry)
-                }
-            }
+    override suspend fun createAskUser(
+        questions: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode,
+        source: AskUserSource?,
+    ) = writes.withLock {
+        val current = ownedFrontier()
+        val timestamp = clock.now()
+        val entry = if (source == null) {
+            mutableStorage.createAskUser(questions, timestamp, deliveryMode, current.revertClock)
+        } else {
+            val creation = mutableStorage.createAskUser(questions, timestamp, deliveryMode, current.revertClock, source)
+            if (!creation.created) return@withLock creation.entry
+            creation.entry
         }
+        publishHead()
+        notifyCallbacks("ask user notification") {
+            onAskUserCreated(agentId, leaseId, current.revertClock, entry)
+        }
+        entry
+    }
 
     private inline fun notifyCallbacks(action: String, block: TurnNotificationCallbacks.() -> Unit) {
         val callbacks = turnNotificationCallbacks ?: return

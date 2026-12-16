@@ -160,7 +160,6 @@ val globalBusinessLiveTest by testSuite(
                             assertTrue(idle.online)
                             assertEquals(root, g.listSubagents(child).parent?.agentId)
                             assertNull(g.listSubagents(child).selectedSessionLifecycle)
-                            assertFalse(child in sessions.openSessions.value)
                             val storage = checkNotNull(sessions.openAgentStorage(child) {})
                             storage.initialize(rootSettings.copy(name = "child settings name"))
                             refreshed { it.children.single().name == "child settings name" }
@@ -203,12 +202,8 @@ val globalBusinessLiveTest by testSuite(
                                 assertFalse(running)
                                 assertEquals(TaskSessionStatus.Idle, status)
                             }
-                            sessions.closeAllSessions()
-                            val openBefore = sessions.openSessions.value
-                            assertTrue(openBefore.isEmpty())
                             assertEquals(child, g.listSubagents(grandchild).parent?.agentId)
                             assertEquals(listOf(child), g.listSubagents(root).children.map { it.agentId })
-                            assertEquals(openBefore, sessions.openSessions.value)
                             assertTrue(observations.any { it.operation == "G87" && it.stage == BusinessStage.FirstSse })
                         } finally {
                             nonces.cancel()
@@ -263,7 +258,6 @@ val globalBusinessLiveTest by testSuite(
                                 reported(BusinessErrorCode.FORBIDDEN) { cli.unifiedSessionCatalogNonce().first() }
                             }
 
-                            val openBefore = sessions.openSessions.value
                             val default = setOf(asking, waiting, errored, idle)
                             val head = g.catalogGroups().single()
                             assertEquals(A.value, head.environmentId)
@@ -310,7 +304,6 @@ val globalBusinessLiveTest by testSuite(
                                 assertFalse(awaitingEvent)
                                 assertEquals(TaskSessionStatus.Idle, taskStatus)
                             }
-                            assertEquals(openBefore, sessions.openSessions.value)
                             assertEquals(6, services.global.queryAgentSql("select root_agent_id from session_catalog_view").rows?.size)
                             val askSchedule = createDelaySchedule(asking, 3_600, "after reply")
                             val summary = g.getSchedulesFlow().first().single { it.record.scheduleId == askSchedule.scheduleId }
@@ -503,7 +496,6 @@ val globalBusinessLiveTest by testSuite(
                             assertTrue(g.catalogPage(groupA.copy(cwd = null)).entries.isEmpty())
                             assertEquals(setOf(rootA, rootB), sessionCatalogIds().toSet())
                             val before = checkNotNull(services.sessionRepository.getAgentStorage(rootA)).currentHead()
-                            assertFalse(rootA in services.sessionRepository.openSessions.value)
                             assertEquals(
                                 BusinessErrorCode.INVALID_REQUEST,
                                 assertFailsWith<AgentOperationRejected> {
@@ -521,7 +513,6 @@ val globalBusinessLiveTest by testSuite(
                                     services.agent.reopenAgent(rootA)
                                 }.code,
                             )
-                            assertFalse(rootA in services.sessionRepository.openSessions.value)
 
                             // The same value after EOF still invalidates the whole visible catalog.
                             eofCatalogChanges.set(true)
@@ -958,7 +949,7 @@ val globalBusinessLiveTest by testSuite(
 
                             // 3. AgentCli can list environments and issue connect commands, while destructive environment remove remains forbidden and `agent spawn` honors parent binding.
                             val cli = restricted(rootAgentId, A)
-                            val callerInvocation = services.sessionRepository.openSessions.value.getValue(rootAgentId).runtime.invocationId
+                            val callerInvocation = fixtureInvocation(rootAgentId)
                             services.sessionRepository.turnStore.startTurn(rootAgentId, parentLease)
                             leasedParent = rootAgentId
                             val cliEnv = mapOf(

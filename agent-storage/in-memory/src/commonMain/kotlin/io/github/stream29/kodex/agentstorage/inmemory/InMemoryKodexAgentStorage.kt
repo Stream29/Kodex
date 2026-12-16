@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellat
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -33,6 +34,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
+import io.github.stream29.kodex.agentstorage.contract.AskUserCreation
 import io.github.stream29.kodex.agentstorage.contract.AskUserDisabledException
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
@@ -669,17 +671,21 @@ public actual class InMemoryKodexAgentStorage private constructor(
         timestamp: Instant,
         deliveryMode: AskUserDeliveryMode,
         expectedRevertClock: RevertClock?,
-    ): AskUserEntry = access {
+        source: AskUserSource?,
+    ): AskUserCreation = access {
         requireRevertClock(expectedRevertClock)
+        val entries = askUsers()
+        if (source != null) {
+            entries.firstOrNull { it.source == source }?.let { return@access AskUserCreation(it, created = false) }
+        }
         if (latestSettings()?.requestUserInputMode != RequestUserInputMode.AskUser) {
             throw AskUserDisabledException(agentId)
         }
-        val entries = askUsers()
         val lastId = entries.maxOfOrNull { it.askId.value } ?: 0
         check(lastId < Int.MAX_VALUE) { "Agent storage AskId is exhausted." }
-        val created = AskUserEntry(AskId(lastId + 1), questions, createdAt = timestamp, deliveryMode = deliveryMode)
-        append(listOf(AskUserSnapshot(entries + created)), timestamp)
-        created
+        val entry = AskUserEntry(AskId(lastId + 1), questions, createdAt = timestamp, deliveryMode = deliveryMode, source = source)
+        append(listOf(AskUserSnapshot(entries + entry)), timestamp)
+        AskUserCreation(entry, created = true)
     }
 
     public actual override suspend fun answerAskUser(

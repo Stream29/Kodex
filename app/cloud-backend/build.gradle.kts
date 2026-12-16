@@ -515,6 +515,8 @@ dependencies {
     testImplementation(project(":agent-state-core"))
     testImplementation(project(":agent-state-test"))
     testImplementation(project(":agent-turn-in-memory"))
+    testImplementation(testFixtures(project(":acp-backend")))
+    testImplementation(testFixtures(project(":rpc-server")))
     testImplementation(project(":app-client-agent"))
     testImplementation(project(":app-rpc-test-support"))
     testImplementation(project(":openai-client-test"))

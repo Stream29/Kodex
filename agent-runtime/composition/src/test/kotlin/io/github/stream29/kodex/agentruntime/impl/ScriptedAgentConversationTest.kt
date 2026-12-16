@@ -272,7 +272,7 @@ val scriptedAgentConversationTest by testSuite {
                         TurnControl.ReconfigureExecution(
                             commandId = "cross-env-preflight",
                             targetEpoch = epoch,
-                            intent = ExecutionConfigurationIntent.Patch.Workspace(targetCwd),
+                            intent = ExecutionConfigurationIntent.Workspace(targetCwd),
                         ),
                     )
                     runtime.drainControls()

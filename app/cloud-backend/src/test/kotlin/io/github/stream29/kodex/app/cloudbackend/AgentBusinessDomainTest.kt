@@ -242,12 +242,11 @@ private class AgentHttpFixture(
             .copy(requestUserInputMode = askMode)
         val id = repo.create(settings.cwd, settings.runner.providerConfig)
         storage(id).initialize(settings)
-        if (active) repo.open(id)
         return id
     }
     private suspend fun cliHost(id: AgentId, invocation: String? = null, generation: ConnectionGeneration? = null) =
         AgentCliHostKey(
-            id, invocation ?: repo.openSessions.value.getValue(id).runtime.invocationId, testEnvironment,
+            id, invocation ?: fixtureInvocation(id), testEnvironment,
             generation ?: checkNotNull(hub.activeGeneration(testEnvironment)),
         )
     suspend fun cli(id: AgentId, invocation: String? = null, generation: ConnectionGeneration? = null): String =
@@ -374,11 +373,9 @@ private suspend fun withRealAgentHttp(
                     val hub = cloud.environmentHub
                     val registry = hub.agentCliRegistry
                     val auth = CloudBusinessAuthentication(TestBusinessProtocolVersion, cfg, validateTransportConfig(cfg), lease.database, tokens, registry) { host ->
-                        val owner = services.sessionRepository.openSessions.value[host.agentId]
-                        owner != null && owner.isActive && owner.runtime.invocationId == host.invocationId &&
+                        host.invocationId == fixtureInvocation(host.agentId) &&
                             hub.activeGeneration(host.environmentId) == host.connectionGeneration &&
-                            services.sessionRepository.getAgentCwd(host.agentId)?.environmentId == host.environmentId.value &&
-                            services.sessionRepository.openSessions.value[host.agentId] === owner && owner.isActive
+                            services.sessionRepository.getAgentCwd(host.agentId)?.environmentId == host.environmentId.value
                     }
                     val http = embeddedServer(Jetty, configure = {
                         configureCloudJetty(enableHttp2 = true)
@@ -693,7 +690,6 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 rejected(AGENT_NOT_FOUND, BusinessEffect.NotApplied) {
                     a.submit(id, first.copy(commandId = "stale-invocation", expectedInvocationId = "old-invocation"))
                 }
-                assertNull(f.repo.openSessions.value[id], "queries and shared submit must not open the Agent")
                 val fifo = a.observeControlsSnapshot(id).first().pendingMessages()
                 assertEquals(listOf("first", "second"), fifo.flatMap { it.content }.filterIsInstance<ContentItem.InputText>().map { it.text })
                 f.turns.actual.releaseAndWake(id, remoteLease)
@@ -903,21 +899,21 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 assertFailsWith<RevertClockMismatchException> { storage.countCommitsIn(0..before, types, epoch) }
                 val subdir = Files.createDirectory(f.fixture.root.resolve("subdir"))
                 val switch = TurnControlRequests.SwitchLlm(
-                    "switch-cwd", reverted.revertClock, ExecutionConfigurationIntent.Patch.WorkingDirectory(subdir.toRealPath().toString()),
+                    "switch-cwd", reverted.revertClock, ExecutionConfigurationIntent.Workspace(io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace(subdir.toRealPath().toString())),
                 )
                 assertEquals(switch.commandId, turns.switchLlm(id, switch).commandId)
                 val updated = turns.observeHead(id).first { it.headIndex > before }
                 val currentSettings = f.storage(id).getSettingsAt(updated.headIndex)
                 assertEquals(AgentCwd(testEnvironment.value, subdir.toRealPath().toString()), currentSettings.cwd)
                 val invalidSwitch = switch.copy(
-                    commandId = "switch-empty-cwd", intent = ExecutionConfigurationIntent.Patch.WorkingDirectory(" "),
+                    commandId = "switch-empty-cwd", intent = ExecutionConfigurationIntent.Workspace(io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace(" ")),
                 )
                 assertEquals("InvalidWorkspace", f.turnError(ports.global, id, invalidSwitch.commandId) {
                     assertEquals(invalidSwitch.commandId, turns.switchLlm(id, invalidSwitch).commandId)
                 }.code)
                 val unsupportedEffortSwitch = switch.copy(
                     commandId = "switch-unsupported-effort",
-                    intent = ExecutionConfigurationIntent.Patch.ReasoningOptions(Reasoning(effort = ReasoningEffort.Custom("future-mode"))),
+                    intent = ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch(reasoningEffort = ReasoningEffort.Custom("future-mode")),
                 )
                 assertEquals("Unsupported", f.turnError(ports.global, id, unsupportedEffortSwitch.commandId) {
                     assertEquals(unsupportedEffortSwitch.commandId, turns.switchLlm(id, unsupportedEffortSwitch).commandId)
@@ -964,10 +960,8 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                     f.business(invalid) { rejected(UNAUTHENTICATED) { it.agent.observeHead(id).first() } }
                 }
                 val otherHead = turns.observeHead(other).first()
-                f.repo.closeSession(other)
                 assertEquals(otherHead, turns.observeHead(other).first())
                 assertEquals(otherHead, turns.observeHead(other).first())
-                assertFalse(other in f.repo.openSessions.value)
             }
         }
     }
@@ -975,10 +969,10 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
     test("Shell uses real daemon registration, flush and EOF; retains buffer in Redis across disconnect") {
         withAgentHttp { f ->
             val id = f.root()
-            val runtime = f.repo.openSessions.value.getValue(id).runtime
+            val execClient = f.hub.fixtureTerminalClient(id, f.storage(id))
             val terminals = CloudTerminalOperations(f.hub, checkNotNull(f.hub.terminalStore))
             f.global(f.cli(id)) { g ->
-                val exec = runtime.spawnTerminalClient.spawnTerminal(
+                val exec = execClient.spawnTerminal(
                     SpawnTerminalArguments("cat", "Echo isolated input", timeout = 0, notifyOnExit = false),
                     EnvironmentTerminalRef.random(),
                     UUID.randomUUID().toString(),
@@ -1007,7 +1001,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 g.killEnvironmentTerminal(first.ref)
                 assertEquals("once\n", terminals.read(first.ref, 0uL, UInt.MAX_VALUE).head.decodeToString())
 
-                val second = runtime.spawnTerminalClient.spawnTerminal(
+                val second = execClient.spawnTerminal(
                     SpawnTerminalArguments("cat", "Echo second isolated input", timeout = 0, notifyOnExit = false),
                     EnvironmentTerminalRef.random(),
                     UUID.randomUUID().toString(),
@@ -1022,7 +1016,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 val bytes = terminals.read(secondSummary.ref, 0uL, UInt.MAX_VALUE)
                 assertEquals("flushed\u0004\n", bytes.head.decodeToString())
 
-                val third = runtime.spawnTerminalClient.spawnTerminal(
+                val third = execClient.spawnTerminal(
                     SpawnTerminalArguments("printf 'retained\\n'; cat", "Keep final isolated output", timeout = 0, notifyOnExit = false),
                     EnvironmentTerminalRef.random(),
                     UUID.randomUUID().toString(),
@@ -1103,7 +1097,6 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 entered.await()
                 f.turns.actual.releaseAndWake(parent, parentLease)
                 // Leave the parent non-resident so its notice uses the exact distributed enqueue.
-                f.repo.closeSession(parent)
                 val notice = CompletableDeferred<Unit>()
                 f.turns.onEnqueue = { target, control ->
                     if (target == parent && control is TurnControl.Steer &&
@@ -1112,7 +1105,6 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                         error("isolated notice delivery failure")
                     }
                 }
-                checkNotNull(f.repo.openAgent(child))
                 f.business(f.cli(child)) { own ->
                     rejected(AGENT_NOT_FOUND, BusinessEffect.NotApplied) {
                         own.agent.completeAgent(child, BusinessRequests.CompleteAgent("stale"))

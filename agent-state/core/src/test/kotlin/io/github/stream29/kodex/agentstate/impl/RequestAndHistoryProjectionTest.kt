@@ -119,8 +119,7 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
             }
         }.use { client ->
             val provider = testResponsesProvider(client)
-            val state = KodexAgentState(storage, { _, _ -> error("Unexpected AskUser answer") }, AgentStateExecution(provider, host))
-            val switched = assertIs<SwitchLlmResult.Applied>(state.switchLlm(SwitchLlmRequest(source.cwd, target), provider.switchCodec))
+            val switched = assertIs<SwitchLlmResult.Applied>(host.switchLlm(SwitchLlmRequest(source.cwd, target), provider.switchCodec))
             assertFalse(switched.continuationReused)
             val after = host.currentFrontier()
             assertEquals(AgentState.AssistantFinal, storage.getStateAt(after.revertClock, after.mainTrackIndex))

@@ -762,6 +762,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                 val tokenStore = PostgresDeviceTokenStore(lease.database)
                 val issued = tokenStore.createToken("proxy-test")
                 withBackendServicesWithPersistence(
+                    providerRepository = io.github.stream29.kodex.cli.auth.InMemoryProviderRepository(),
                     settingsPersistence = PostgresUnifiedSettingsPersistence(lease.database, lease.redis, lease.commandAdmissionNamespace),
                     createLoginClient = { StubOpenAiLoginClient },
                     turnStore = turns,

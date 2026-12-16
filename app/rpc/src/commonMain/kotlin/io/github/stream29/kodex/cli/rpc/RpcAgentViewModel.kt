@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
@@ -438,27 +439,16 @@ internal class RpcAgentViewModel(
                     previous.configOverrides[it] != configuration.configOverrides[it]
                 }.associateWith { configuration.configOverrides[it] }
                 if (changed.isEmpty()) return@withLock RuntimeConfigurationResult.Applied
-                val single = changed.entries.singleOrNull()
-                val patch = if (single?.value != null) {
-                    ExecutionConfigurationIntent.Patch.AcpOption(single.key, single.value)
-                } else ExecutionConfigurationIntent.Patch.AcpOptions(changed)
-                return@withLock applyExecutionPatch(patch, targetCwd)
+                return@withLock applyExecutionIntent(ExecutionConfigurationIntent.RunnerPatch.AcpOptions(changed), targetCwd)
             }
         }
         if (staged == null) {
             current.singleResponsesPatch(targetCwd, configuration, allowModelPatch)?.let {
-                return@withLock applyExecutionPatch(it, targetCwd)
+                return@withLock applyExecutionIntent(it, targetCwd)
             }
         }
-        when (val result = reconfigureExecutionResult(
-            targetCwd = targetCwd,
-            targetProviderConfig = configuration,
-        )) {
-            // The settings collector clears staging when the committed binding is published.
-            is ReconfigureAgentExecutionResult.Updated -> RuntimeConfigurationResult.Applied
-            is ReconfigureAgentExecutionResult.Rejected ->
-                RuntimeConfigurationResult.Rejected(result, rejectionMessage(result, targetCwd.environmentId, targetCwd.path))
-        }
+        // The settings collector clears staging when the committed binding is published.
+        applyExecutionIntent(current.executionTarget(staged?.target, configuration), targetCwd)
     }
 
     internal suspend fun selectAcpConfiguration(clientId: String, overrides: Map<String, String>): RuntimeConfigurationResult =
@@ -475,13 +465,13 @@ internal class RpcAgentViewModel(
                     ReconfigureAgentExecutionResult.Rejected(reason), reason.configurationMessage(),
                 )
             }
-            applyExecutionPatch(ExecutionConfigurationIntent.Patch.AcpOption(configId, value), current.cwd)
+            applyExecutionIntent(ExecutionConfigurationIntent.RunnerPatch.AcpOptions(mapOf(configId to value)), current.cwd)
         }
 
-    private suspend fun applyExecutionPatch(
-        patch: ExecutionConfigurationIntent.Patch,
+    private suspend fun applyExecutionIntent(
+        intent: ExecutionConfigurationIntent,
         cwd: AgentCwd,
-    ): RuntimeConfigurationResult = when (val result = binding.applyExecutionPatch(patch, checkOwner = owner::ensureActive)) {
+    ): RuntimeConfigurationResult = when (val result = binding.applyExecutionIntent(intent, checkOwner = owner::ensureActive)) {
         is ReconfigureAgentExecutionResult.Updated -> {
             owner.ensureActive()
             RuntimeConfigurationResult.Applied
@@ -499,7 +489,7 @@ internal class RpcAgentViewModel(
         val current = settings.value.cwd
         if (workingDirectory == current.path) return@withLock
         updateWorkspaceThroughControl(
-            ExecutionConfigurationIntent.Patch.WorkingDirectory(workingDirectory),
+            ExecutionConfigurationIntent.Workspace(ExecutionWorkspace(workingDirectory)),
             current.copy(path = workingDirectory),
         )
     }
@@ -589,14 +579,14 @@ internal class RpcAgentViewModel(
         }
         if (staged != null) pending.compareAndSet(staged, null)
         if (target == observed) return@withLock observed
-        updateWorkspaceThroughControl(ExecutionConfigurationIntent.Patch.Workspace(target), target)
+        updateWorkspaceThroughControl(ExecutionConfigurationIntent.Workspace(target), target)
     }
 
     private suspend fun updateWorkspaceThroughControl(
-        patch: ExecutionConfigurationIntent.Patch,
+        intent: ExecutionConfigurationIntent.Workspace,
         target: AgentCwd,
     ): AgentCwd = when (val result = checkedExecutionResult(
-        binding.applyExecutionPatch(patch, checkOwner = owner::ensureActive),
+        binding.applyExecutionIntent(intent, checkOwner = owner::ensureActive),
     )) {
         is ReconfigureAgentExecutionResult.Updated -> result.workspace
         is ReconfigureAgentExecutionResult.Rejected -> error(rejectionMessage(result, target.environmentId, target.path))

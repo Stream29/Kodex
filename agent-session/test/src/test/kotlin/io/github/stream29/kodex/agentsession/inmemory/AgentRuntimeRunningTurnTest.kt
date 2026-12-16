@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentsession.inmemory
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
@@ -84,7 +86,7 @@ val agentRuntimeRunningTurnTest by testSuite {
                 val repo = InMemoryKodexSessionRepository(dependencies)
                 val id = repo.createInitialized()
                 val storage = checkNotNull(repo.getAgentStorage(id))
-                val first = repo.newRuntime(id)
+                val first = checkNotNull(repo.newRuntime(id))
                 repo.enqueue(id, steer("first"))
                 first.drainControls()
                 val firstAt = storage.currentMainTrackFrontier()
@@ -92,8 +94,8 @@ val agentRuntimeRunningTurnTest by testSuite {
                 assertEquals(AgentState.AssistantFinal, storage.projectState())
                 assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
 
-                val second = repo.newRuntime(id)
-                assertNotEquals(first.invocationId, second.invocationId)
+                val second = checkNotNull(repo.newRuntime(id))
+                assertNotEquals(first, second)
                 repo.enqueue(id, steer("second"))
                 second.drainControls()
                 val secondAt = storage.currentMainTrackFrontier()
@@ -182,14 +184,11 @@ val agentRuntimeRunningTurnTest by testSuite {
                 val input = userMessage("Compact this.")
                 val originalIndex = storage.append(input)
                 val before = storage.getSettingsAt(originalIndex)
-                val queued = steer("keep-queued")
-                repo.enqueue(id, queued)
-                val turn = async { repo.newRuntime(id).manualCompact() }
+                val turn = async { repo.manualCompact(id) }
                 try {
                     entered.await()
                     val active = assertIs<TurnState.Active>(repo.turnStore.getTurnState(id))
                     assertEquals(TurnPhase.Compacting, active.phase)
-                    assertFailsWith<TurnAlreadyActiveException> { repo.newRuntime(id).manualCompact() }
                     assertFailsWith<TurnAlreadyActiveException> { repo.drainControls(id) }
                     assertEquals(active, repo.turnStore.getTurnState(id))
                     finish.complete(Unit)
@@ -206,7 +205,7 @@ val agentRuntimeRunningTurnTest by testSuite {
                     assertTrue(metadata.single().contains("\"trigger\":\"manual\""))
                     assertTrue(metadata.single().contains("\"reason\":\"user_requested\""))
                     assertTrue(metadata.single().contains("\"phase\":\"standalone_turn\""))
-                    assertEquals(listOf(queued), repo.turnStore.listControlsWithVersion(id).commands)
+                    assertTrue(repo.turnStore.listControlsWithVersion(id).commands.isEmpty())
                     assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
                 } finally {
                     finish.complete(Unit)
@@ -230,12 +229,15 @@ val agentRuntimeRunningTurnTest by testSuite {
                 val id = repo.createInitialized()
                 val storage = checkNotNull(repo.storageOrNull(id))
                 val before = storage.append(userMessage())
-                val actual = assertFailsWith<IllegalStateException> { repo.newRuntime(id).manualCompact() }
-                assertTrue(generateSequence<Throwable>(actual) { it.cause }.any { it === failure })
+                val actual = async(start = CoroutineStart.UNDISPATCHED) {
+                    repo.turnStore.subscribeTurnErrors().first { it.agentId == id }
+                }
+                repo.manualCompact(id)
+                assertTrue(actual.await().error.message.contains("test compaction failure"))
                 assertEquals(before, storage.latestIndex())
                 assertEquals(AgentState.UserMessage, storage.projectState())
                 assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
-                assertTrue(repo.newRuntime(id).manualCompact() > before)
+                assertTrue(repo.manualCompact(id) > before)
                 assertEquals(2, calls)
             }
         }
@@ -357,7 +359,7 @@ val agentRuntimeRunningTurnTest by testSuite {
                     entered.await()
                     val active = assertIs<TurnState.Active>(repo.turnStore.getTurnState(id))
                     assertIs<TurnPhase.RequestLlm>(active.phase)
-                    assertFailsWith<TurnAlreadyActiveException> { repo.newRuntime(id).manualCompact() }
+                    assertFailsWith<TurnAlreadyActiveException> { repo.drainControls(id) }
                     val queued = steer("unclaimed")
                     repo.enqueue(id, queued)
                     val before = repo.turnStore.listControlsWithVersion(id)
@@ -467,8 +469,12 @@ val agentRuntimeRunningTurnTest by testSuite {
 
 private fun steer(id: String, epoch: RevertClock? = null) = TurnControl.Steer(id, epoch, listOf(userMessage(id)))
 
-private suspend fun io.github.stream29.kodex.agentruntime.contract.AgentRuntime.manualCompact() =
-    compact(CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
+private suspend fun InMemoryKodexSessionRepository.manualCompact(agentId: AgentId): Int {
+    val storage = checkNotNull(storageOrNull(agentId))
+    enqueue(agentId, TurnControl.Compact(kotlin.uuid.Uuid.random().toString(), storage.currentHead().revertClock))
+    drainControls(agentId)
+    return storage.latestIndex()
+}
 
 private fun compactedResponse() = RemoteCompactionV2Response(
     compactionOutput = ResponseItem.Compaction(encryptedContent = "compacted"),

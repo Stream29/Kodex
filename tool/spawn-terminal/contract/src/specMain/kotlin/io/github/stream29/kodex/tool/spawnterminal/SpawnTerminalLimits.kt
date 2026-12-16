@@ -3,15 +3,6 @@ package io.github.stream29.kodex.tool.spawnterminal
 /** Default approximate output-token budget for each returned chunk. */
 public const val SpawnTerminalDefaultMaxOutputTokens: Long = 10_000L
 
-/** Minimum command yield in milliseconds on non-Windows hosts. */
-public const val SpawnTerminalMinimumYieldTimeMillis: Long = 250L
-
-/** Minimum command yield in milliseconds on Windows hosts. */
-public const val SpawnTerminalWindowsMinimumYieldTimeMillis: Long = 10_000L
-
-/** Maximum command yield in milliseconds (10 minutes). */
-public const val SpawnTerminalMaximumYieldTimeMillis: Long = 600_000L
-
 /** Maximum retained process-output byte budget; a truncation marker may add bytes. */
 public const val SpawnTerminalMaximumOutputByteCount: Int = 1_024 * 1_024
 

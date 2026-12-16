@@ -260,7 +260,28 @@ private class AskUserFixture(
         override suspend fun getAgentStorage(agentId: AgentId): KodexAgentStorage? =
             storage.takeIf { agentId == this@AskUserFixture.agentId }
     }
-    val bus = AgentEventBus(agents, turnStore, transaction)
+    val bus = AskOperations()
+
+    inner class AskOperations {
+        suspend fun createAskUser(
+            target: AgentId,
+            questions: RequestUserInputArgs,
+            mode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
+        ): AskUserEntry {
+            require(target == agentId)
+            return storage.createAskUser(questions, deliveryMode = mode)
+        }
+
+        suspend fun submitAskUserAnswer(
+            target: AgentId,
+            askId: AskId,
+            answer: RequestUserInputResponse,
+            expected: io.github.stream29.kodex.agentstorage.contract.RevertClock? = null,
+        ): AskUserEntry {
+            require(target == agentId)
+            return transaction.answer(storage, askId, answer, expected)
+        }
+    }
 
     suspend fun observeTurn() = TurnObservation(
         storage.currentMainTrackFrontier(), turnStore.getTurnState(agentId), turnStore.listControlsWithVersion(agentId),
