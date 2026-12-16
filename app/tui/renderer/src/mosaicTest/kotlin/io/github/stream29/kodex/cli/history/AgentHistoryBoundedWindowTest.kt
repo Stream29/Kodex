@@ -24,6 +24,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -216,7 +217,14 @@ private suspend fun TestMosaic<String>.awaitWindowProgress(
             navigationInput?.let { button ->
                 sendMouseEvent(MouseEvent(1, 1, MouseEvent.Type.Press, button))
             }
-            settleHistory()
+            // A wheel stroke needs one render, not a full idle interval after every
+            // three rows. At an edge the next frame may depend on a pending page.
+            try {
+                awaitSnapshot(100.milliseconds)
+            } catch (_: TimeoutCancellationException) {
+                kotlin.coroutines.coroutineContext.ensureActive()
+            }
+            yield()
             observe("$inputDescription after frames; input=$navigationInput")
         }
     }
