@@ -16,7 +16,6 @@ import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialStatu
 import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
@@ -31,7 +30,6 @@ import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OAuthAuthorization
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
-import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -62,7 +60,6 @@ val rpcWireSerializersTest by testSuite {
         checkLookup<OpenAiOAuthTarget>(OpenAiOAuthTarget.serializer())
         checkLookup<OAuthChallenge>(OAuthChallenge.serializer())
         checkLookup<OAuthAuthorization>(OAuthAuthorization.serializer())
-        checkLookup<FrontendErrorAdmission>(FrontendErrorAdmission.serializer())
         checkLookup<DirectoryQuery>(DirectoryQuery.serializer())
         checkLookup<DirectoryQueryFailure>(DirectoryQueryFailure.serializer())
         checkLookup<DirectoryValidationResult>(DirectoryValidationResult.serializer())
@@ -78,7 +75,6 @@ val rpcWireSerializersTest by testSuite {
         checkLookup<PendingRecord>(PendingRecord.serializer())
         checkLookup<CodexRateLimitResetOutcome>(CodexRateLimitResetOutcome.serializer())
         checkLookup<EnvironmentDescriptor>(EnvironmentDescriptor.serializer())
-        checkLookup<EnvironmentCapabilities>(EnvironmentCapabilities.serializer())
         checkLookup<EnvironmentStatus>(EnvironmentStatus.serializer())
         checkLookup<OsPlatform>(OsPlatform.serializer())
         checkLookup<SessionGroupSummary>(SessionGroupSummary.serializer())

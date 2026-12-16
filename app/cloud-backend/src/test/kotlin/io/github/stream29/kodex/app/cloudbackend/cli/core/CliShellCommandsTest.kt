@@ -5,7 +5,6 @@ package io.github.stream29.kodex.app.cloudbackend.cli.core
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -155,7 +154,6 @@ val cliShellCommandsTest by testSuite(compartment = { TestCompartment.RealTime }
             displayName = "mac-studio",
             osPlatform = OsPlatform.Macos,
             hostname = "mac-host",
-            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Online,
             connectionGeneration = ConnectionGeneration(1L),
         )

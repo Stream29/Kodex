@@ -32,7 +32,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-class HttpOAuthAttemptBusinessTest {
+class HttpGlobalOAuthTest {
     private val ref = AttemptRef("AAAAAAAAAAAAAAAAAAAAAA")
     private val target = OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew())
 
@@ -63,7 +63,7 @@ class HttpOAuthAttemptBusinessTest {
                 }
             }
         }
-        val oauth = httpOAuthAttemptBusiness(script.http)
+        val oauth = httpGlobalBusiness(script.http)
         assertEquals(started, oauth.startOAuthAttempt(target))
         oauth.releasePendingOAuthAttempt(ref)
         oauth.cancelOAuthAttempt(ref)
@@ -73,7 +73,7 @@ class HttpOAuthAttemptBusinessTest {
         assertEquals(
             BusinessCallFailure.Unconfirmed,
             assertFailsWith<BusinessCallException> {
-                httpOAuthAttemptBusiness(unconfirmed.http).startOAuthAttempt(target)
+                httpGlobalBusiness(unconfirmed.http).startOAuthAttempt(target)
             }.failure,
         )
         assertEquals(1, unconfirmed.seen.size)
@@ -81,7 +81,7 @@ class HttpOAuthAttemptBusinessTest {
         for (code in listOf(BusinessErrorCode.OAUTH_BUSY, BusinessErrorCode.INVALID_OAUTH_TARGET)) {
             val rejected = Script { _, req -> errorReply(req, code, BusinessEffect.NotApplied) }
             val failure = assertFailsWith<BusinessCallException> {
-                httpOAuthAttemptBusiness(rejected.http).startOAuthAttempt(target)
+                httpGlobalBusiness(rejected.http).startOAuthAttempt(target)
             }.failure
             assertEquals(code, assertIs<BusinessCallFailure.Reported>(failure).error.code)
             assertEquals(1, rejected.seen.size)
@@ -89,20 +89,22 @@ class HttpOAuthAttemptBusinessTest {
     }
 
     @Test
-    fun getOAuthAttemptRetriesTransientOnceAndStopsOn410() = runTest {
+    fun observeOAuthAttemptRetriesTransientAndStopsOn410() = runTest {
+        val route = GlobalBusinessRoutes.observeOAuthAttempt
         val transient = Script { n, req ->
             assertEquals(BusinessHttpMethod.GET, req.method)
-            assertEquals("/api/oauth/attempts/${ref.value}", req.target)
+            assertEquals("/api/oauth/attempts/${ref.value}/changes", req.target)
             assertNull(req.commandNonce)
             if (n == 0) errorReply(req, BusinessErrorCode.UNAVAILABLE)
-            else reply(req, GlobalBusinessRoutes.getOAuthAttempt.encodeValue(OAuthAttemptState.Committed))
+            else reply(req, BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, OAuthAttemptState.Committed),
+                contentType = BusinessSseContentType)
         }
-        assertEquals(OAuthAttemptState.Committed, httpOAuthAttemptBusiness(transient.http).getOAuthAttempt(ref))
+        assertEquals(listOf(OAuthAttemptState.Committed), httpGlobalBusiness(transient.http).observeOAuthAttempt(ref).toList())
         assertEquals(2, transient.seen.size)
 
         val gone = Script { _, req -> errorReply(req, BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE) }
         val failure = assertFailsWith<BusinessCallException> {
-            httpOAuthAttemptBusiness(gone.http).getOAuthAttempt(ref)
+            httpGlobalBusiness(gone.http).observeOAuthAttempt(ref).toList()
         }.failure
         assertEquals(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE, assertIs<BusinessCallFailure.Reported>(failure).error.code)
         assertEquals(1, gone.seen.size)
@@ -140,7 +142,7 @@ class HttpOAuthAttemptBusinessTest {
                 OAuthAttemptState.Processing,
                 OAuthAttemptState.Failed(OAuthAttemptFailureReason.ExchangeFailed),
             ),
-            httpOAuthAttemptBusiness(script.http).observeOAuthAttempt(ref).toList(),
+            httpGlobalBusiness(script.http).observeOAuthAttempt(ref).toList(),
         )
         assertEquals(3, script.seen.size)
         assertTrue(script.replies.all { it.closed })

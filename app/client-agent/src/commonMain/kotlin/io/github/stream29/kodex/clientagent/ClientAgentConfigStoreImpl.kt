@@ -87,7 +87,9 @@ public actual object ClientAgentConfigStore {
                 expectedBackendInstanceId = daemonSection.expectedBackendInstanceId?.let(::BackendInstanceId),
                 hostname = daemonSection.hostname ?: defaultHostname(),
                 osPlatform = daemonSection.osPlatform ?: currentOsPlatform(),
-                allowInsecureLoopback = daemonSection.allowInsecureLoopback,
+                allowInsecureLoopback = daemonSection.insecureLoopbackUrl?.let {
+                    it == normalizeAuthEndpoint(url, sourcePath)
+                } ?: daemonSection.allowInsecureLoopback,
                 reconnectDelayMillis = daemonSection.reconnectDelayMillis,
                 agentConfigFile = sourcePath,
             )
@@ -165,7 +167,7 @@ public actual object ClientAgentConfigStore {
     ): ClientAgentConfig {
         val snapshot = decodeAuth(fileSystem.readString(path), path)
         return snapshot.daemon ?: throw IllegalStateException(
-            "Daemon configuration is missing in $path. Run `kodex daemon register` or `kodex daemon enroll`.",
+            "Daemon configuration is missing in $path. Use the environment's /connect.sh command or `kodex daemon enroll`.",
         )
     }
 
@@ -258,7 +260,7 @@ private fun ClientAgentConfig.toYamlSection(): DaemonAuthYamlSection = DaemonAut
     expectedBackendInstanceId = expectedBackendInstanceId?.value,
     hostname = hostname,
     osPlatform = osPlatform,
-    allowInsecureLoopback = allowInsecureLoopback,
+    insecureLoopbackUrl = endpoint.httpBaseUrl.takeIf { allowInsecureLoopback && !endpoint.isSecure },
     reconnectDelayMillis = reconnectDelayMillis,
 )
 
@@ -274,6 +276,7 @@ private data class KodexAuthYamlFile(
     val daemon: DaemonAuthYamlSection? = null,
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 private data class DaemonAuthYamlSection(
     val token: String,
@@ -286,8 +289,13 @@ private data class DaemonAuthYamlSection(
     val hostname: String? = null,
     @SerialName("os_platform")
     val osPlatform: OsPlatform? = null,
+    // The old opt-in is accepted on read only. New consent is scoped to the saved endpoint.
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("allow_insecure_loopback")
     val allowInsecureLoopback: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("insecure_loopback_url")
+    val insecureLoopbackUrl: String? = null,
     @SerialName("reconnect_delay_millis")
     val reconnectDelayMillis: Long = 1_000L,
 )

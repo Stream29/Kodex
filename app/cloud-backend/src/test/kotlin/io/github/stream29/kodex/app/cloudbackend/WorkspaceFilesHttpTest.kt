@@ -9,6 +9,10 @@ import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
+import io.github.stream29.kodex.backend.http.WorkspaceFileContentPath
+import io.github.stream29.kodex.backend.http.WorkspaceFilePathHeader
+import io.github.stream29.kodex.backend.http.WorkspaceFileSha256Header
+import io.github.stream29.kodex.backend.http.WorkspaceFileSizeHeader
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.AgentFileTransferPathPrefix
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
@@ -22,53 +26,70 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.FileKind
+import io.github.stream29.kodex.env.protocol.FileWriteCondition
+import io.github.stream29.kodex.env.protocol.FileWriteConflictReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
 import io.github.stream29.kodex.rpc.models.WorkspaceEntry
 import io.github.stream29.kodex.rpc.models.WorkspaceEntryKind
-import io.github.stream29.kodex.rpc.models.WorkspaceFileKind
 import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
-import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.defaultRequest
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.plugins.websocket.WebSockets as ClientWebSockets
 import io.ktor.client.plugins.websocket.webSocket
+import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
+import io.ktor.client.request.prepareGet
 import io.ktor.client.request.put
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsBytes
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
+import io.ktor.http.decodeURLPart
+import io.ktor.http.encodeURLParameter
 import io.ktor.server.application.Application
 import io.ktor.server.application.install
 import io.ktor.server.auth.Authentication
 import io.ktor.server.auth.bearer
+import io.ktor.server.engine.connector
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.jetty.jakarta.Jetty
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
 import io.ktor.server.websocket.WebSockets
 import io.ktor.server.websocket.webSocket
+import io.ktor.utils.io.readFully
 import io.ktor.websocket.Frame
 import io.ktor.websocket.readText
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.test.assertContains
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
-import kotlin.io.encoding.Base64
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -78,31 +99,13 @@ internal val workspaceTestBeta = EnvironmentId("workspace-beta")
 private val alpha get() = workspaceTestAlpha
 private val beta get() = workspaceTestBeta
 private const val listPath = "/api/workspace/entries/list"
-private const val readPath = "/api/workspace/files/read"
 private const val openPath = "/api/workspace/files/open-local"
 private const val root = "/project"
 private const val directory = "$root/assets"
 private const val sameFile = "$root/shared.html"
 
 val workspaceFilesHttpTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("backend preview classifies original bytes and retains the original digest") {
-        val image = Base64.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aEioAAAAASUVORK5CYII=")
-        val preview = workspaceFilePreview("/repo/pixel.png", image, fixtureSha256(image), WorkspacePreviewMaxBytes)
-        assertEquals(WorkspaceFileKind.Image, preview.kind)
-        assertEquals(1, preview.imageWidth)
-        assertEquals(1, preview.imageHeight)
-        assertEquals(fixtureSha256(image), preview.contentSha256)
-        val spoofed = workspaceFilePreview("/repo/pixel.html", image, fixtureSha256(image), WorkspacePreviewMaxBytes)
-        assertEquals(WorkspaceFileKind.UnsupportedBinary, spoofed.kind)
-        assertEquals(fixtureSha256(image), spoofed.contentSha256)
-        val markdown = "# Title".encodeToByteArray()
-        assertEquals(
-            WorkspaceFileKind.Markdown,
-            workspaceFilePreview("/repo/readme.md", markdown, fixtureSha256(markdown), WorkspacePreviewMaxBytes).kind,
-        )
-    }
-
-    test("G107–G109 require user authentication and preserve JSON, caps, and daemon results") {
+    test("workspace reads require a version and user identity; list and open retain their JSON contracts") {
         withWorkspaceHttp { hub ->
             for ((path, body) in workspaceRequests(alpha)) {
                 client.workspacePost(path, body, token = null).assertError(BusinessErrorCode.UNAUTHENTICATED)
@@ -110,8 +113,11 @@ val workspaceFilesHttpTest by testSuite(compartment = { TestCompartment.RealTime
             }
             client.workspacePost(listPath, """{"directory":"$root"}""")
                 .assertError(BusinessErrorCode.INVALID_REQUEST)
-            client.workspacePost(readPath, fileBody(alpha, ",\"maxBytes\":1024"))
-                .assertError(BusinessErrorCode.INVALID_REQUEST)
+            client.get(contentPath(alpha)).assertError(BusinessErrorCode.UPGRADE_REQUIRED)
+            client.workspaceGet(alpha, token = null).assertError(BusinessErrorCode.UNAUTHENTICATED)
+            client.workspaceGet(alpha, token = "daemon").assertError(BusinessErrorCode.FORBIDDEN)
+            client.workspaceGet(alpha, "&maxBytes=0").assertError(BusinessErrorCode.INVALID_REQUEST)
+            client.workspaceGet(alpha, "&path=/other").assertError(BusinessErrorCode.INVALID_REQUEST)
             client.workspacePost(openPath, fileBody(alpha), nonce = null)
                 .assertError(BusinessErrorCode.INVALID_REQUEST)
 
@@ -135,17 +141,7 @@ val workspaceFilesHttpTest by testSuite(compartment = { TestCompartment.RealTime
                         list.await().success(WorkspaceEntriesResult.serializer()),
                     )
 
-                    val read = async { client.workspacePost(readPath, fileBody(alpha, ",\"maxBytes\":\"1024\"")) }
-                    val readCall = readDispatch(1024)
-                    val bytes = "<h1>preview</h1>".encodeToByteArray()
-                    completeRead(client, alpha, readCall, bytes)
-                    assertEquals(
-                        WorkspaceFileReadResult(sameFile, "text/html", WorkspaceFileKind.Html, bytes.size.toLong(),
-                            textContent = bytes.decodeToString(), contentSha256 = fixtureSha256(bytes)),
-                        read.await().success(WorkspaceFileReadResult.serializer()),
-                    )
-
-                    val openBody = fileBody(alpha, ",\"maxBytes\":\"0\"")
+                    val openBody = fileBody(alpha)
                     val open = async { client.workspacePost(openPath, openBody, nonce = "one-open") }
                     val openCall = dispatch(EnvironmentOperation.OpenFileLocally(sameFile, root))
                     reply(openCall, EnvironmentOperationResult.LocalFileOpened(false, "No desktop session"))
@@ -160,6 +156,146 @@ val workspaceFilesHttpTest by testSuite(compartment = { TestCompartment.RealTime
         }
     }
 
+    test("binary reads preserve bytes and canonical metadata, with no framing length even for empty files") {
+        withWorkspaceHttp { hub ->
+            createClient { install(ClientWebSockets) }.workspacePeer(hub, alpha) {
+                coroutineScope {
+                    val canonical = "/real/目录 + #?.html"
+                    val limited = async { client.workspaceGet(alpha, "&maxBytes=10") }
+                    reply(dispatch(EnvironmentOperation.StatFile(sameFile, root)), fixtureFileStat(canonical, 11))
+                    limited.await().apply {
+                        assertError(BusinessErrorCode.REQUEST_TOO_LARGE)
+                        assertEquals("11", headers[WorkspaceFileSizeHeader])
+                        assertEquals(canonical, headers[WorkspaceFilePathHeader]?.decodeURLPart())
+                    }
+                    for (bytes in listOf(byteArrayOf(), ByteArray(150_000) { it.toByte() })) {
+                        val response = async { client.workspaceGet(alpha, "&maxBytes=150000") }
+                        val read = readDispatch(bytes.size, 150_000L, canonical)
+                        completeRead(client, alpha, read, bytes, canonical)
+                        response.await().apply {
+                            assertEquals(HttpStatusCode.OK, status)
+                            assertEquals(ContentType.Application.OctetStream, contentType())
+                            assertNull(headers[HttpHeaders.ContentLength])
+                            assertEquals("attachment", headers[HttpHeaders.ContentDisposition])
+                            assertEquals("nosniff", headers["X-Content-Type-Options"])
+                            assertEquals("no-store", headers[HttpHeaders.CacheControl])
+                            assertEquals(bytes.size.toString(), headers[WorkspaceFileSizeHeader])
+                            assertEquals(canonical, headers[WorkspaceFilePathHeader]?.decodeURLPart())
+                            assertContentEquals(bytes, bodyAsBytes())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    test("Cookie PUT requires same origin, protocol, nonce and CAS, and verifies the write receipt") {
+        withWorkspaceHttp { hub ->
+            val original = fixtureSha256("old".encodeToByteArray())
+            val bytes = "编辑后\n".encodeToByteArray()
+            val current = fixtureSha256(bytes)
+            suspend fun save(
+                nonce: String? = "save",
+                origin: String? = "http://localhost",
+                version: String? = TestBusinessProtocolVersion,
+                expected: String = original,
+            ) = client.put("${contentPath(alpha)}&expectedSha256=$expected") {
+                header(HttpHeaders.Host, "localhost")
+                header(HttpHeaders.Cookie, "workspace=session")
+                origin?.let { header(HttpHeaders.Origin, it) }
+                version?.let { header(BusinessProtocolHeader, it) }
+                nonce?.let { header(BusinessCommandNonceHeader, it) }
+                contentType(ContentType.Application.OctetStream)
+                setBody(bytes)
+            }
+            save(version = null).assertError(BusinessErrorCode.UPGRADE_REQUIRED)
+            save(origin = null).assertError(BusinessErrorCode.FORBIDDEN)
+            save(origin = "https://other.example").assertError(BusinessErrorCode.FORBIDDEN)
+            save(nonce = null).assertError(BusinessErrorCode.INVALID_REQUEST)
+            save("invalid", expected = "bad").assertError(BusinessErrorCode.INVALID_REQUEST)
+            createClient { install(ClientWebSockets) }.workspacePeer(hub, alpha) {
+                coroutineScope {
+                    val stat = fixtureFileStat(sameFile, bytes.size.toLong())
+                    for (nonce in listOf("save", "conflict", "corrupt")) {
+                        val response = async { save(nonce) }
+                        val call = nextDispatch()
+                        val write = assertIs<EnvironmentOperation.WriteFile>(call.operation)
+                        assertEquals(FileWriteCondition.IfMatch(original), write.condition)
+                        assertEquals(sameFile, write.path)
+                        assertEquals(root, write.workingDirectory)
+                        if (nonce == "conflict") {
+                            reply(call, EnvironmentOperationResult.FileWriteOutcome.Conflict(
+                                FileWriteConflictReason.RevisionMismatch, stat,
+                            ))
+                            val error = response.await().assertError(BusinessErrorCode.WORKSPACE_FILE_CONFLICT)
+                            assertEquals(BusinessEffect.NotApplied, error.effect)
+                            continue
+                        }
+                        val pulled = client.get("$AgentFileTransferPathPrefix/${write.transferId}") { bearerAuth(alpha.value) }
+                        assertContentEquals(bytes, pulled.bodyAsBytes())
+                        reply(call, EnvironmentOperationResult.FileWriteOutcome.Written(
+                            stat, bytes.size.toLong(), if (nonce == "save") current else original,
+                        ))
+                        if (nonce == "save") {
+                            assertEquals(HttpStatusCode.NoContent, response.await().status)
+                            assertEquals(current, response.await().headers[WorkspaceFileSha256Header])
+                            save().assertError(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED)
+                        } else {
+                            val error = response.await().assertError(BusinessErrorCode.INTERNAL)
+                            assertEquals(BusinessEffect.Unknown, error.effect)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    test("Jetty interrupts a committed read on digest mismatch and cancels the daemon on disconnect") {
+        withWorkspaceHttp { hub ->
+            createClient { install(ClientWebSockets) }.workspacePeer(hub, alpha) {
+                withWorkspaceJetty(hub) { http ->
+                    coroutineScope {
+                        val bytes = ByteArray(128 * 1024) { it.toByte() }
+                        for (disconnect in listOf(false, true)) {
+                            val received = CompletableDeferred<Unit>()
+                            val response = async {
+                                http.prepareGet(contentPath(alpha)).execute { response ->
+                                    assertEquals(HttpStatusCode.OK, response.status)
+                                    assertNull(response.headers[HttpHeaders.ContentLength])
+                                    val input = response.bodyAsChannel()
+                                    val delivered = ByteArray(bytes.size)
+                                    input.readFully(delivered)
+                                    assertContentEquals(bytes, delivered)
+                                    received.complete(Unit)
+                                    val end = runCatching { input.awaitContent() }
+                                    assertTrue(end.isFailure || input.closedCause != null, "Unexpected clean EOF")
+                                }
+                            }
+                            val call = readDispatch(bytes.size)
+                            val op = assertIs<EnvironmentOperation.ReadFile>(call.operation)
+                            assertEquals(HttpStatusCode.NoContent, client.pushFileBytes(alpha, op.transferId, bytes).status)
+                            received.await()
+                            if (disconnect) {
+                                response.cancelAndJoin()
+                                val cancel = assertIs<EnvironmentControlFrame.CancelCall>(receiveControl())
+                                assertEquals(call.callId, cancel.callId)
+                                sendControl(EnvironmentControlFrame.CallResult(
+                                    call.callId, call.generation, EnvironmentCallOutcome.Cancelled(),
+                                ))
+                            } else {
+                                reply(call, EnvironmentOperationResult.FileReadOutcome.Completed(
+                                    fixtureFileStat(sameFile, bytes.size.toLong()), bytes.size.toLong(),
+                                    fixtureSha256(ByteArray(bytes.size)),
+                                ))
+                                response.await()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     test("same path stays isolated by environment and offline targets never fall back") {
         withWorkspaceHttp { hub ->
             val ws = createClient { install(ClientWebSockets) }
@@ -167,11 +303,11 @@ val workspaceFilesHttpTest by testSuite(compartment = { TestCompartment.RealTime
                 ws.workspacePeer(hub, beta) betaPeer@{
                     coroutineScope {
                         for ((id, peer) in listOf(alpha to this@alphaPeer, beta to this@betaPeer)) {
-                            val response = async { client.workspacePost(readPath, fileBody(id)) }
-                            val call = peer.readDispatch(WorkspacePreviewMaxBytes)
                             val text = "from ${id.value}"
+                            val response = async { client.workspaceGet(id) }
+                            val call = peer.readDispatch(text.length)
                             peer.completeRead(client, id, call, text.encodeToByteArray())
-                            assertEquals(text, response.await().success(WorkspaceFileReadResult.serializer()).textContent)
+                            assertEquals(text, response.await().bodyAsText())
                         }
                     }
                 }
@@ -179,11 +315,12 @@ val workspaceFilesHttpTest by testSuite(compartment = { TestCompartment.RealTime
                 val dispatched = ConcurrentLinkedQueue<EnvironmentOperation>()
                 coroutineScope {
                     val monitor = async {
-                        val call = readDispatch(WorkspacePreviewMaxBytes)
+                        val call = readDispatch(5)
                         dispatched.add(call.operation)
                         completeRead(client, alpha, call, "alpha".encodeToByteArray())
                     }
                     for (id in listOf(beta, EnvironmentId(" ${alpha.value} "))) {
+                        client.workspaceGet(id).assertError(BusinessErrorCode.UNAVAILABLE)
                         for ((path, body) in workspaceRequests(id)) {
                             val error = client.workspacePost(path, body, nonce = "offline-${id.value.trim()}-$path")
                                 .assertError(BusinessErrorCode.UNAVAILABLE)
@@ -191,13 +328,34 @@ val workspaceFilesHttpTest by testSuite(compartment = { TestCompartment.RealTime
                             assertContains(error.details.toString(), "offline")
                         }
                     }
-                    assertEquals("alpha", client.workspacePost(readPath, fileBody(alpha))
-                        .success(WorkspaceFileReadResult.serializer()).textContent)
+                    assertEquals("alpha", client.workspaceGet(alpha).bodyAsText())
                     monitor.await()
                 }
                 assertEquals(1, dispatched.size)
             }
         }
+    }
+}
+
+private suspend fun withWorkspaceJetty(hub: EnvironmentConnectionHub, block: suspend (HttpClient) -> Unit) {
+    val server = embeddedServer(
+        Jetty, configure = { configureCloudJetty(); connector { host = "127.0.0.1"; port = 0 } },
+    ) {
+        val subscriptions = CloudBusinessSubscriptions(this, CloudBackendServerConfig(insecureHttp = true))
+        routing {
+            installCloudBusinessRoutes(
+                authentication = { CloudBusinessIdentity(BusinessCaller.OperatorBearer) },
+                subscriptions = subscriptions,
+                commandAdmission = { error("Read only") }, access = { error("No access operations") },
+            ) { registerWorkspaceContent { hub } }
+        }
+    }
+    try {
+        server.start(wait = false)
+        val port = server.engine.resolvedConnectors().single().port
+        HttpClient(CIO) { defaultRequest { url("http://127.0.0.1:$port") } }.use { block(it) }
+    } finally {
+        server.stop(0, 1_000)
     }
 }
 
@@ -237,10 +395,13 @@ private fun workspaceApplication(hub: EnvironmentConnectionHub, block: suspend A
                 when (call.request.headers[HttpHeaders.Authorization]) {
                     "Bearer operator" -> AuthenticatedPrincipal("operator-token", "Operator", TokenRole.FrontendClient, null, false)
                     "Bearer daemon" -> AuthenticatedPrincipal("daemon-token", "Daemon", TokenRole.EnvironmentAgent, alpha, false)
+                    null -> if (call.request.headers[HttpHeaders.Cookie] == "workspace=session") {
+                        AuthenticatedPrincipal(null, "Browser", TokenRole.FrontendClient, null, true, sessionId = "session")
+                    } else null
                     else -> null
                 }
             },
-            isBrowserActive = { false }, isTokenActive = { it == "operator-token" }, isLiveHost = { false },
+            isBrowserActive = { it == "session" }, isTokenActive = { it == "operator-token" }, isLiveHost = { false },
         )
         val usedNonces = ConcurrentHashMap.newKeySet<String>()
         try {
@@ -259,6 +420,7 @@ private fun workspaceApplication(hub: EnvironmentConnectionHub, block: suspend A
                             if (!usedNonces.add(nonce)) rejectBusiness(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED)
                         }, access = { error("No access operation expected") }, observe = {}) {
                             registerGlobalDomains(services)
+                            registerWorkspaceContent { hub }
                         }
                         webSocket("/workspace-daemon/{id}") {
                             val id = EnvironmentId(checkNotNull(call.parameters["id"]))
@@ -317,12 +479,24 @@ internal suspend fun DefaultClientWebSocketSession.receiveControl(): Environment
 private fun entriesBody(id: EnvironmentId) =
     """{"environmentId":"${id.value}","workingDirectory":"$root","directory":"$directory"}"""
 
-private fun fileBody(id: EnvironmentId, extra: String = "") =
-    """{"environmentId":"${id.value}","workingDirectory":"$root","path":"$sameFile"$extra}"""
+private fun fileBody(id: EnvironmentId) =
+    """{"environmentId":"${id.value}","workingDirectory":"$root","path":"$sameFile"}"""
 
-private suspend fun DefaultClientWebSocketSession.readDispatch(limit: Long) = nextDispatch().also {
-    val operation = assertIs<EnvironmentOperation.ReadFile>(it.operation)
-    assertEquals(EnvironmentOperation.ReadFile(sameFile, root, operation.transferId, maxBytes = limit), operation)
+private fun contentPath(id: EnvironmentId) =
+    "$WorkspaceFileContentPath?environmentId=${id.value.encodeURLParameter()}&workingDirectory=$root&path=$sameFile"
+
+private suspend fun HttpClient.workspaceGet(id: EnvironmentId, options: String = "", token: String? = "operator") =
+    get(contentPath(id) + options) {
+        header(BusinessProtocolHeader, TestBusinessProtocolVersion)
+        token?.let { bearerAuth(it) }
+    }
+
+private suspend fun DefaultClientWebSocketSession.readDispatch(size: Int, limit: Long? = null, canonical: String = sameFile): EnvironmentControlFrame.DispatchCall {
+    reply(dispatch(EnvironmentOperation.StatFile(sameFile, root)), fixtureFileStat(canonical, size.toLong()))
+    return nextDispatch().also {
+        val operation = assertIs<EnvironmentOperation.ReadFile>(it.operation)
+        assertEquals(EnvironmentOperation.ReadFile(sameFile, root, operation.transferId, maxBytes = limit), operation)
+    }
 }
 
 private suspend fun DefaultClientWebSocketSession.completeRead(
@@ -330,11 +504,12 @@ private suspend fun DefaultClientWebSocketSession.completeRead(
     id: EnvironmentId,
     call: EnvironmentControlFrame.DispatchCall,
     bytes: ByteArray,
+    canonical: String = sameFile,
 ) {
     val operation = assertIs<EnvironmentOperation.ReadFile>(call.operation)
     assertEquals(HttpStatusCode.NoContent, http.pushFileBytes(id, operation.transferId, bytes).status)
     reply(call, EnvironmentOperationResult.FileReadOutcome.Completed(
-        fixtureFileStat(sameFile, bytes.size.toLong()), bytes.size.toLong(), fixtureSha256(bytes),
+        fixtureFileStat(canonical, bytes.size.toLong()), bytes.size.toLong(), fixtureSha256(bytes),
     ))
 }
 
@@ -346,7 +521,7 @@ internal suspend fun HttpClient.pushFileBytes(id: EnvironmentId, transferId: Str
     }
 
 private fun workspaceRequests(id: EnvironmentId) = listOf(
-    listPath to entriesBody(id), readPath to fileBody(id), openPath to fileBody(id),
+    listPath to entriesBody(id), openPath to fileBody(id),
 )
 
 private suspend fun HttpClient.workspacePost(path: String, body: String, token: String? = "operator", nonce: String? = null) =
@@ -387,7 +562,7 @@ private class WorkspaceEnvironmentStore : EnvironmentConnectionStore {
         osPlatform: OsPlatform,
         hostname: String,
     ) = PersistedEnvironmentRecord(
-        environmentId, displayName, osPlatform, hostname, DefaultEnvironmentCapabilities, createdAt = Clock.System.now(),
+        environmentId, displayName, osPlatform, hostname, createdAt = Clock.System.now(),
     ).also { records[environmentId] = it }
     override fun nextConnectionGeneration(environmentId: EnvironmentId) =
         generations.compute(environmentId) { _, old -> ConnectionGeneration((old?.value ?: 0L) + 1) }

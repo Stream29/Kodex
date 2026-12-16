@@ -3,29 +3,26 @@ package io.github.stream29.kodex.rpc.contract.http
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
 import io.github.stream29.kodex.backend.http.BusinessSseEvent
-import io.github.stream29.kodex.rpc.models.ActiveTextMaxEncodedFrameBytes
 import kotlinx.serialization.KSerializer
 import kotlin.time.Duration
-import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 public enum class BusinessHttpMethod { GET, POST }
 
 public enum class BusinessHttpResponse(public val status: Int, public val event: BusinessSseEvent? = null) {
-    Json(200), SqlJson(200), NoContent(204), Snapshot(200, BusinessSseEvent.Snapshot), Text(200, BusinessSseEvent.Text),
+    Json(200), NoContent(204), Snapshot(200, BusinessSseEvent.Snapshot),
 }
 
 /** Business object used by the existing owner. */
 public enum class BusinessScope {
-    Global, Access, Directory, Settings, Account, Provider, OAuthTarget, OAuthAttempt, Environment, EnvironmentTerminal,
-    SessionGroup, SessionRoot, SpawnSource, PersistentAgent, ActiveAgent, AgentInvocation, HistoryWindow,
-    CurrentTurn, ActiveOutput, Ask, McpServer, McpTool, ScheduleRecord, AcpConfig,
+    Global, Access, Directory, Settings, Provider, OAuthTarget, OAuthAttempt, Environment, EnvironmentTerminal,
+    SessionRoot, SpawnSource, PersistentAgent, ActiveAgent, AgentInvocation, HistoryWindow,
+    CurrentTurn, ActiveOutput, Ask, McpServer, ScheduleRecord, AcpConfig,
 }
 
 public enum class BusinessRecovery {
     /** Same object/binding, one automatic retry on transient failure with jitter. */
     RetrySameQuery,
-    ExplicitReadOnly,
     /** A read-only reconciliation can inform UI, but must not stand in for replay of a command. */
     NeverReplay,
     /** The caller owns recovery using the original command ID. The transport must not retry. */
@@ -33,16 +30,10 @@ public enum class BusinessRecovery {
     RefreshSnapshot,
     /** A clean EOF completes this stream. Reconnecting could replay already-delivered values. */
     FiniteStream,
-    /** One final snapshot, with caller-managed retries so the body can be adjusted. */
-    SingleSnapshot,
-    /** On incomplete stream, GET the same ref before reconnecting; do not restart OAuth. */
-    ReadOAuthAttempt,
-    /** Use the same field and last applied UTF-8 byte offset or explicitly resynchronize. */
-    ResumeText,
 }
 
 public enum class BusinessCancellation {
-    ReadWaitOnly, DaemonRead, SqlRead, AcceptedWorkOwned, McpInvocation, SubscriptionOnly,
+    ReadWaitOnly, DaemonRead, AcceptedWorkOwned, SubscriptionOnly,
 }
 
 /** Response bytes are uncompressed JSON bytes (unary) or encoded frame limit (stream). */
@@ -57,18 +48,13 @@ public enum class BusinessBudget(
     Q(256 * 1024, 4 * 1024 * 1024, 15.seconds, BusinessCancellation.ReadWaitOnly, BusinessRecovery.RetrySameQuery),
     QD(256 * 1024, 16 * 1024 * 1024, 30.seconds, BusinessCancellation.DaemonRead, BusinessRecovery.RetrySameQuery),
     QX(256 * 1024, 16 * 1024 * 1024, 30.seconds, BusinessCancellation.ReadWaitOnly, BusinessRecovery.RetrySameQuery),
-    QS(512 * 1024, 1024 * 1024, 5.seconds, BusinessCancellation.SqlRead, BusinessRecovery.ExplicitReadOnly),
     W(256 * 1024, 4 * 1024 * 1024, 30.seconds, BusinessCancellation.AcceptedWorkOwned, BusinessRecovery.NeverReplay),
     WX(16 * 1024 * 1024, 16 * 1024 * 1024, 30.seconds, BusinessCancellation.AcceptedWorkOwned, BusinessRecovery.NeverReplay),
-    WL(256 * 1024, 4 * 1024 * 1024, 15.minutes, BusinessCancellation.AcceptedWorkOwned, BusinessRecovery.NeverReplay),
-    WP(16 * 1024 * 1024, 16 * 1024 * 1024, 10.minutes, BusinessCancellation.AcceptedWorkOwned, BusinessRecovery.NeverReplay),
-    WM(16 * 1024 * 1024, 16 * 1024 * 1024, 10.minutes, BusinessCancellation.McpInvocation, BusinessRecovery.NeverReplay),
     S(256 * 1024, 16 * 1024 * 1024, 15.seconds, BusinessCancellation.SubscriptionOnly, BusinessRecovery.RefreshSnapshot, 45.seconds),
-    T(0, ActiveTextMaxEncodedFrameBytes, 15.seconds, BusinessCancellation.SubscriptionOnly, BusinessRecovery.ResumeText, 45.seconds),
 }
 
 public enum class BusinessFamily { Global, Agent }
-public enum class BusinessToken { AgentId, AskId, ProviderId, EnvironmentId, Int, Long, UInt, ULong, Boolean, Opaque128, ControlCommandId }
+public enum class BusinessToken { AgentId, AskId, ProviderId, EnvironmentId, Int, Long, ULong, Opaque128 }
 
 public data class BusinessUrlField(public val name: String, public val token: BusinessToken)
 
@@ -101,24 +87,18 @@ public class BusinessHttpRoute<P, B, R> internal constructor(
     public val responseSerializer: KSerializer<R>,
     public val response: BusinessHttpResponse,
     public val businessMethod: String,
-    /** Null for the three OAuth auxiliary operations. */
-    public val legacyMethod: String?,
     public val scope: BusinessScope,
-    /** SQL CLI routes do not accept direct browser Cookie authentication. */
-    public val requiresBearer: Boolean,
     public val budget: BusinessBudget,
     public val wait: Duration = budget.wait,
     public val recovery: BusinessRecovery = budget.recovery,
     public val domainErrors: Set<BusinessErrorCode> = emptySet(),
     public val successStatus: Int = response.status,
 ) {
-    /** Existing business compatibility marker, not a transport selector. */
     public val pathTemplate: String get() = BusinessHttpPrefix + relativePath
     public val requestBytes: Int get() = if (requestSerializer == null) 0 else budget.requestBytes
     public val positiveTestId: String get() = "$id+"
     public val negativeTestId: String get() = "$id−"
 }
 
-/** SQL G46 uses its existing result JSON, not the general business scalar rules. */
 public expect fun <P, B, R> BusinessHttpRoute<P, B, R>.encodeValue(value: R): String
 public expect fun <P, B, R> BusinessHttpRoute<P, B, R>.decodeValue(bytes: ByteArray): R

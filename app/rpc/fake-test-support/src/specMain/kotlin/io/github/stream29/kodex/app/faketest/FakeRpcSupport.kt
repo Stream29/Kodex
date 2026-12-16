@@ -22,11 +22,10 @@ import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
-import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
+import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessSessionBusiness
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
-import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.FlowCollector
@@ -39,11 +38,11 @@ public const val FakeDaemonId: String = "test-daemon"
 public expect class FakeBackendServices {
     public val client: BusinessHttpClient
     public val global: GlobalBusiness
-    public val agent: StatelessAgentBusiness
+    public val agent: AgentBusiness
     public val session: StatelessSessionBusiness
     public fun upsertEnvironment(descriptor: EnvironmentDescriptor)
     public fun seedWorkspaceEntries(environmentId: String, result: WorkspaceEntriesResult)
-    public fun seedWorkspaceFile(environmentId: String, result: WorkspaceFileReadResult)
+    public fun seedWorkspaceFile(environmentId: String, canonicalPath: String)
     public suspend fun seedHistory(
         cwd: Path,
         name: String,
@@ -60,7 +59,7 @@ public expect class FakeRpcFrontendFixture : CoroutineScope {
     public val backend: FakeBackendServices
     public val client: BusinessHttpClient
     public val globalBusiness: GlobalBusiness
-    public val agentBusiness: StatelessAgentBusiness
+    public val agentBusiness: AgentBusiness
     public val sessionBusiness: StatelessSessionBusiness
     public val views: RpcSessionViews
     public val global: RpcGlobalSettings

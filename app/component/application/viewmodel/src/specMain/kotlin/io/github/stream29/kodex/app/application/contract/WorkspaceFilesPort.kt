@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.app.application.contract
 
 /**
- * Read-only workspace queries and an explicit request to open an original on its own device.
+ * Workspace previews, conditional text saves and explicit opens on the original device.
  * The specified environment resolves relative targets against the supplied working directory,
  * or its own default when omitted. Requests must not fall back to a different environment.
  */
@@ -19,6 +19,14 @@ public interface WorkspaceFilesPort {
         path: String,
         workingDirectory: String? = null,
         maxBytes: Long? = null,
+    ): WorkspaceFilePayload
+
+    /** Replace the exact file read, only if its original bytes still match [expectedSha256]. */
+    public suspend fun writeText(
+        environmentId: String,
+        canonicalPath: String,
+        expectedSha256: String,
+        text: String,
     ): WorkspaceFilePayload
 
     /** Dispatches once on user request; a started result does not mean the file was displayed. */
@@ -57,7 +65,8 @@ public data class WorkspaceFilePayload(
     public val kind: WorkspaceFileKind,
     public val sizeBytes: Long,
     public val textContent: String? = null,
-    public val dataBase64: String? = null,
+    /** Validated raster image or font bytes, never a transport encoding. */
+    public val binaryContent: ByteArray? = null,
     public val imageWidth: Int? = null,
     public val imageHeight: Int? = null,
     public val reason: String? = null,

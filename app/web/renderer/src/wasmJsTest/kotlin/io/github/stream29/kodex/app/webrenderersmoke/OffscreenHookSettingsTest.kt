@@ -166,7 +166,6 @@ internal class HookPorts(override val supportedTypes: Set<NotificationHookType>)
             displayName = "Workshop",
             osPlatform = io.github.stream29.kodex.env.protocol.OsPlatform.Linux,
             hostname = "workshop.local",
-            capabilities = io.github.stream29.kodex.env.protocol.EnvironmentCapabilities(),
             status = io.github.stream29.kodex.env.protocol.EnvironmentStatus.Online,
         ),
     ))

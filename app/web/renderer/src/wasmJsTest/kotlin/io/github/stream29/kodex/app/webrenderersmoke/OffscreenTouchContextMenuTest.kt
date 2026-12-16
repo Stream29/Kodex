@@ -1725,7 +1725,6 @@ private fun touchSchedule(id: Long, description: String, sessionId: Int = 8): Ma
 
 private class TouchSchedulesPort(initial: List<ManagedScheduleEntry>) : SchedulesCatalogPort {
     private val entries = MutableStateFlow(initial)
-    override suspend fun listAllSchedules(): List<ManagedScheduleEntry> = entries.value
     override fun getSchedulesFlow(onLoadError: (Throwable) -> Unit): MutableStateFlow<List<ManagedScheduleEntry>> = entries
     override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) = Unit
     override suspend fun deleteSchedule(scheduleId: Long) = Unit

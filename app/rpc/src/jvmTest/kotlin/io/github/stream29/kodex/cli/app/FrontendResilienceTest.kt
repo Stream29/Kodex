@@ -4,8 +4,6 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
-import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
-import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessError
@@ -15,12 +13,10 @@ import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as Global
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
-import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -99,7 +95,7 @@ class FrontendResilienceTest {
             route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
         ): R = when (route) {
             Global.listAcpClientConfigs -> emptyList<Nothing>()
-            Global.reportFrontendError -> { hookReports++; FrontendErrorAdmission.Admitted }
+            Global.reportFrontendError -> { hookReports++; Unit }
             else -> error("Unexpected fixture route ${route.id}")
         } as R
 
@@ -141,8 +137,6 @@ class FrontendResilienceTest {
         }
 
         override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
-        override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
-            error("Unexpected output request")
     }
 }
 

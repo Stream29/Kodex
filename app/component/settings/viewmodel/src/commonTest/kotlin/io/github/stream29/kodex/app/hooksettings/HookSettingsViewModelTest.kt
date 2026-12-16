@@ -3,7 +3,6 @@
 package io.github.stream29.kodex.app.hooksettings
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -296,7 +295,6 @@ private class HookPorts : HookSettingsDependencies {
             displayName = "Workstation",
             osPlatform = OsPlatform.Linux,
             hostname = "workstation.local",
-            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Online,
         ),
     ))

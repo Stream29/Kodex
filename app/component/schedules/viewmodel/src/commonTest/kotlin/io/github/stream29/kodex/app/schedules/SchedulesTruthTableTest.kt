@@ -390,8 +390,6 @@ private class TruthSchedulesPort : SchedulesCatalogPort {
     val actions = mutableListOf<String>()
     val updates = mutableListOf<Triple<Long, ScheduleTriggerSpec?, String?>>()
 
-    override suspend fun listAllSchedules(): List<ManagedScheduleEntry> = snapshots.value
-
     override fun getSchedulesFlow(onLoadError: (Throwable) -> Unit) = flow {
         subscriptions++
         val custom = onSubscribe

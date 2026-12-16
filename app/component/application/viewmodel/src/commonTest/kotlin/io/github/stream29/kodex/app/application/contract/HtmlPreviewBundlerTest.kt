@@ -14,6 +14,8 @@ private class AssetPort(private val contents: Map<String, WorkspaceFilePayload>)
     }
     override suspend fun listEntries(environmentId: String, directory: String, workingDirectory: String?, maxEntries: Int): WorkspaceDirectoryPage =
         error("Bundling must not list directories")
+    override suspend fun writeText(environmentId: String, canonicalPath: String, expectedSha256: String, text: String) =
+        error("Bundling must not write files")
     override suspend fun openLocally(environmentId: String, path: String, workingDirectory: String?): WorkspaceOpenLocalResult =
         error("Bundling must not open local files")
 }
@@ -28,7 +30,7 @@ val htmlPreviewBundlerTest by testSuite {
                 "/root/docs/css/site.css" to text("/root/docs/css/site.css", """@import url("theme/inner.css"); body { color: teal; }"""),
                 "/root/docs/css/theme/inner.css" to text("/root/docs/css/theme/inner.css", """@font-face { src: url(../font.woff2) }"""),
                 "/root/docs/css/font.woff2" to WorkspaceFilePayload(
-                    "/root/docs/css/font.woff2", "font/woff2", WorkspaceFileKind.UnsupportedBinary, 3, dataBase64 = "YWJj",
+                    "/root/docs/css/font.woff2", "font/woff2", WorkspaceFileKind.UnsupportedBinary, 3, binaryContent = "abc".encodeToByteArray(),
                 ),
                 "/root/picture.svg" to text("/root/picture.svg", "<svg/>", "image/svg+xml"),
                 "/root/docs/main.js" to text("/root/docs/main.js", "document.title = 'Preview';"),

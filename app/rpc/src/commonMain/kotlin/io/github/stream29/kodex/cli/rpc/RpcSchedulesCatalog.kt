@@ -13,8 +13,6 @@ internal class RpcSchedulesCatalog(
     private val global: GlobalBusiness,
     private val notifications: RpcReconnectNotifications,
 ) : SchedulesCatalogPort {
-    override suspend fun listAllSchedules() = global.listAllSchedules()
-
     override fun getSchedulesFlow(onLoadError: (Throwable) -> Unit) = flow {
         var loaded = false
         emitAll(resilientRpcFlow(

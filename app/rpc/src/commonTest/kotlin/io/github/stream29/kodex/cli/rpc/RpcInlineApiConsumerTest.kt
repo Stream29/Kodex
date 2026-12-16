@@ -3,16 +3,10 @@ package io.github.stream29.kodex.cli.rpc
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.rpc.client.asSuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.client.update as rpcUpdate
-import io.github.stream29.kodex.utils.rpcexception.NoMatchException
-import io.github.stream29.kodex.utils.rpcexception.restoreRemoteException
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertNotSame
-import kotlin.test.assertSame
 
 private suspend fun nonLocalUpdate(state: io.github.stream29.kodex.rpc.contract.SuspendMutableStateFlow<Int>): Int {
     state.rpcUpdate {
@@ -20,10 +14,6 @@ private suspend fun nonLocalUpdate(state: io.github.stream29.kodex.rpc.contract.
         return 17
     }
     return -1
-}
-
-private fun nonLocalRestore(): Int {
-    restoreRemoteException { return 23 }
 }
 
 val rpcInlineApiConsumerTest by testSuite {
@@ -55,34 +45,5 @@ val rpcInlineApiConsumerTest by testSuite {
             assertEquals(17, nonLocalUpdate(state))
             assertEquals(3, source.value)
         }
-    }
-
-    test("restoreRemoteException preserves success cancellation known failures and bad JSON") {
-        runTest {
-            assertEquals("success", restoreRemoteException {
-                yield()
-                "success"
-            })
-
-            val cancellation = CancellationException("cancelled")
-            assertSame(cancellation, assertFailsWith<CancellationException> {
-                restoreRemoteException { throw cancellation }
-            })
-
-            val known = NoMatchException()
-            val restored = assertFailsWith<NoMatchException> {
-                restoreRemoteException { throw Throwable(known.message) }
-            }
-            assertNotSame(known, restored)
-
-            val malformed = Throwable("{not-json")
-            assertSame(malformed, assertFailsWith<Throwable> {
-                restoreRemoteException { throw malformed }
-            })
-        }
-    }
-
-    test("restoreRemoteException preserves cross-module non-local return") {
-        assertEquals(23, nonLocalRestore())
     }
 }

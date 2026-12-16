@@ -19,12 +19,9 @@ import io.github.stream29.kodex.cli.newsession.NewSessionAcpClientsPort
 import io.github.stream29.kodex.cli.rpc.*
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
-import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
-import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.withFailureObserver
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
-import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.*
@@ -40,7 +37,7 @@ public actual suspend fun <R> withFrontendApplication(
 @OptIn(ExperimentalCoroutinesApi::class)
 public actual fun httpFrontendServices(
     client: BusinessHttpClient,
-    workspaceFiles: ((GlobalBusiness) -> WorkspaceFilesPort)?,
+    workspaceFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> WorkspaceFilesPort)?,
 ): FrontendApplicationServices = httpFrontendServices(client, kotlinx.coroutines.flow.emptyFlow(), workspaceFiles)
 
 public actual fun Throwable.isRetryableFrontendReadFailure(): Boolean =
@@ -50,26 +47,26 @@ public actual fun Throwable.isRetryableFrontendReadFailure(): Boolean =
 public actual fun httpFrontendServices(
     client: BusinessHttpClient,
     onlineWakeups: kotlinx.coroutines.flow.Flow<Unit>,
-    workspaceFiles: ((GlobalBusiness) -> WorkspaceFilesPort)?,
+    workspaceFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> WorkspaceFilesPort)?,
 ): FrontendApplicationServices =
     FrontendApplicationServices { context ->
         context.onlineWakeups = onlineWakeups
         val frontendScope = context.scope
-        val observedClient = client.withFailureObserver { error ->
+        val observer: (BusinessCallException) -> Unit = { error ->
             when (error.businessErrorCode) {
                 BusinessErrorCode.UNAUTHENTICATED -> context.onAuthExpired(error)
                 BusinessErrorCode.UPGRADE_REQUIRED -> context.reportUnhandledError(error)
                 else -> Unit
             }
         }
-        val oauth = httpOAuthAttemptBusiness(observedClient)
-        val global = httpGlobalBusiness(observedClient, oauth)
-        val agent = httpAgentBusiness(observedClient, httpAgentPreview(observedClient))
+        val observedClient = client.withFailureObserver(observer)
+        val global = httpGlobalBusiness(observedClient)
+        val agent = httpAgentBusiness(observedClient)
         val liveErrors = resilientRpcFlow("Turn errors", global::turnErrors, context.rpcReconnectNotifications())
             .buffer(16, BufferOverflow.DROP_OLDEST)
             .shareIn(frontendScope, SharingStarted.Eagerly, replay = 0)
         val domains = context.openFrontendGlobalDomains(global) { target, scope ->
-            startHttpOAuth(oauth, target, scope)
+            startHttpOAuth(global, target, scope)
         }
         val views = openHttpSessionViews(
             scope = frontendScope,
@@ -130,7 +127,7 @@ public actual fun httpFrontendServices(
                 global::listSubagents, catalog::unifiedSessionCatalogNonce, context.rpcReconnectNotifications(), catalog.environments,
             ),
             turnErrors = { tab -> liveErrors.forAgent(tab.agentId) },
-            workspaceFilesPort = workspaceFiles?.invoke(global),
+            workspaceFilesPort = workspaceFiles?.invoke(global, observer),
         )
     }
 
@@ -260,13 +257,11 @@ private suspend fun <R> assembleFrontendApplication(
             try {
                 unhandledErrors.collect { message ->
                     try {
-                        if (binding.reportFrontendError(message) == FrontendErrorAdmission.RejectedOverload) {
-                            ApplicationLogger.warn { "Frontend error observation was rejected by the backend queue." }
-                        }
+                        binding.reportFrontendError(message)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
-                        ApplicationLogger.warn { "Frontend error observation could not be admitted." }
+                        ApplicationLogger.warn { "Could not report the frontend error." }
                     }
                 }
             }

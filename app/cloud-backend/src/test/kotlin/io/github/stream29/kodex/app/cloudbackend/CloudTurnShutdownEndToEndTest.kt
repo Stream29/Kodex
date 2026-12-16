@@ -178,7 +178,7 @@ private suspend fun runTurnShutdownScenario(
                             SessionSpawnRequest(AgentCwd(daemonId.value, "/shutdown-test")),
                         )
                         return assertIs<SessionSpawnResult.Created>(result, "$result").rootAgentId.also {
-                            frontend.turns.submit(it, TurnControlRequests.Submit(
+                            frontend.agent.submit(it, TurnControlRequests.Submit(
                                 UUID.randomUUID().toString(), listOf(ContentItem.InputText(prompt)),
                             ))
                         }
@@ -188,7 +188,7 @@ private suspend fun runTurnShutdownScenario(
                     val stopped = submit(StoppedPrompt)
                     model.stoppedRequest.await()
                     val stoppedLease = assertIs<TurnState.Active>(turns.getTurnState(stopped)).leaseId
-                    assertEquals(StopResult.Requested, frontend.turns.stop(stopped, AgentControlStopRequest(stoppedLease)))
+                    assertEquals(StopResult.Requested, frontend.agent.stop(stopped, AgentControlStopRequest(stoppedLease)))
                     awaitCondition { turns.getTurnState(stopped) == TurnState.NotActive }
 
                     val waiting = submit(ModelPrompt)

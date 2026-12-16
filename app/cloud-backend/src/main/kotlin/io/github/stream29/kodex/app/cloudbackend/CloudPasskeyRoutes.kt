@@ -7,10 +7,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.receive
-import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
-import io.ktor.server.routing.delete
-import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -113,17 +110,5 @@ internal fun Route.installCloudPasskeyRoutes(
             withContext(database.ioDispatcher) { credentialOperation("Registering browser passkey") { auth.register(rp, owner, input) } }
         } ?: return@post
         call.respondNoStore(HttpStatusCode.Created, result)
-    }
-    get("/auth/passkeys") {
-        val origin = resolveEffectiveOrigin(call, config, proxies)
-        if (!call.allowAuthFacadeRequest(database, tokenStore, registry, origin, requireOperator = true)) return@get
-        call.respondNoStore(HttpStatusCode.OK, withContext(database.ioDispatcher) { credentialOperation("Listing passkeys") { auth.store.list() } })
-    }
-    delete("/auth/passkeys/{id}") {
-        val origin = resolveEffectiveOrigin(call, config, proxies)
-        if (!call.allowAuthFacadeRequest(database, tokenStore, registry, origin, requireOperator = true)) return@delete
-        val id = call.parameters["id"].orEmpty()
-        val deleted = withContext(database.ioDispatcher) { credentialOperation("Deleting passkey") { auth.store.delete(id) } }
-        call.respond(if (deleted) HttpStatusCode.NoContent else HttpStatusCode.NotFound)
     }
 }

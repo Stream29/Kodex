@@ -32,11 +32,8 @@ import io.github.stream29.kodex.utils.shellclient.StdoutBufferHeadTailRetentionP
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import io.github.stream29.kodex.utils.shellclient.retainedByteCount
 import io.ktor.client.request.bearerAuth
-import io.ktor.client.request.post
-import io.ktor.client.request.setBody
-import io.ktor.http.ContentType
+import io.ktor.client.request.get
 import io.ktor.http.HttpStatusCode
-import io.ktor.http.contentType
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -466,16 +463,16 @@ val environmentTerminalEndToEndTest by testSuite(
                         daemon(envAlpha, "MacBook") {
                             business { g ->
                                 // 1. Short command completes during spawn timeout and remains inspectable
-                                val fast = g.spawnEnvironmentTerminal(
+                                val fast = terminals.spawn(null,
                                     EnvironmentTerminalSpawnRequest("MacBook", "echo quick-ok", cwd = "/work", timeoutSeconds = 5L, tty = false, login = false),
                                 )
                                 assertEquals(TerminalLifecycle.Exited(0), fast.lifecycle)
                                 assertContains(fast.output, "quick-ok")
                                 assertNotNull(fast.shell)
-                                assertEquals(TerminalLifecycle.Exited(0), g.getEnvironmentTerminalDetails(fast.ref).lifecycle)
+                                assertEquals(TerminalLifecycle.Exited(0), terminals.details(fast.ref).lifecycle)
 
                                 // 2. Streaming interactive terminal on WinBox: write + follow + read
-                                val interactive = g.spawnEnvironmentTerminal(
+                                val interactive = terminals.spawn(null,
                                     EnvironmentTerminalSpawnRequest(
                                         environmentName = "WinBox",
                                         command = "while IFS= read -r line; do echo \"GOT:${'$'}line\"; if [ \"${'$'}line\" = \"quit\" ]; then exit 7; fi; done",
@@ -483,7 +480,7 @@ val environmentTerminalEndToEndTest by testSuite(
                                     ),
                                 )
                                 assertEquals(TerminalLifecycle.Running, interactive.lifecycle)
-                                assertTrue(g.listEnvironmentTerminals("WinBox").any { it.ref == interactive.ref })
+                                assertTrue(terminals.list("WinBox").any { it.ref == interactive.ref })
 
                                 val followChunks = mutableListOf<String>()
                                 val liveTerminals = mutableListOf<List<io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary>>()
@@ -495,47 +492,45 @@ val environmentTerminalEndToEndTest by testSuite(
                                 }
                                 delay(120)
 
-                                g.writeEnvironmentTerminal(interactive.ref, EnvironmentTerminalWriteRequest("alpha\n"))
-                                g.writeEnvironmentTerminal(interactive.ref, EnvironmentTerminalWriteRequest("quit\n", closeInput = true))
+                                terminals.write(null, interactive.ref, EnvironmentTerminalWriteRequest("alpha\n"))
+                                terminals.write(null, interactive.ref, EnvironmentTerminalWriteRequest("quit\n", closeInput = true))
 
                                 followJob.await()
                                 withTimeout(5.seconds) {
                                     while (liveTerminals.none { list -> list.any { it.ref == interactive.ref && it.lifecycle == TerminalLifecycle.Exited(7) } }) delay(20)
                                 }
                                 listFlowJob.cancel()
-                                val detailsAfterExit = g.getEnvironmentTerminalDetails(interactive.ref)
+                                val detailsAfterExit = terminals.details(interactive.ref)
                                 assertEquals(TerminalLifecycle.Exited(7), detailsAfterExit.lifecycle)
                                 val combined = followChunks.joinToString("")
                                 assertContains(combined, "GOT:alpha")
                                 assertContains(combined, "GOT:quit")
-                                assertContains(g.readEnvironmentTerminalOutput(interactive.ref, 0uL, UInt.MAX_VALUE).head.decodeToString(), "GOT:quit")
+                                assertContains(terminals.read(interactive.ref, 0uL, UInt.MAX_VALUE).head.decodeToString(), "GOT:quit")
                                 assertNull(detailsAfterExit.hardDeadlineAt)
 
                                 // 3. AgentCli allowed (defaults to bound env); EnvironmentAgent forbidden (403)
                                 val agentId = g.spawnTestSession("/work", envAlpha.value)
                                 val cliCred = restricted(agentId, envAlpha)
                                 business(cliCred.plaintextToken) { cli ->
-                                    val ownSpawn = cli.spawnEnvironmentTerminal(
+                                    val ownSpawn = terminals.spawn(cliCred.hostKey,
                                         EnvironmentTerminalSpawnRequest(command = "echo from-cli", cwd = "/work", timeoutSeconds = 5L, tty = false, login = false),
                                     )
                                     assertEquals("MacBook", ownSpawn.environmentName)
                                     assertContains(ownSpawn.output, "from-cli")
-                                    assertTrue(cli.listEnvironmentTerminals(null).any { it.ref == interactive.ref })
+                                    assertTrue(cli.listEnvironmentTerminalsFlow().first().any { it.ref == interactive.ref })
                                 }
-                                val agentResp = http.post("$origin/api/environments/terminals/list") {
+                                val agentResp = http.get("$origin/api/environments/terminals/list/changes") {
                                     testBusinessProtocol()
                                     bearerAuth(betaDaemon.credential)
-                                    contentType(ContentType.Application.Json)
-                                    setBody("{}")
                                 }
                                 assertEquals(HttpStatusCode.Forbidden, agentResp.status)
 
                                 // 4. --ttl 1 auto-reaps running terminal on WinBox as Killed
-                                val ttlSpawn = g.spawnEnvironmentTerminal(
+                                val ttlSpawn = terminals.spawn(null,
                                     EnvironmentTerminalSpawnRequest("WinBox", "sleep 30", cwd = "/work", timeoutSeconds = 0L, ttlSeconds = 1L, tty = false, login = false),
                                 )
                                 assertEquals(TerminalLifecycle.Running, ttlSpawn.lifecycle)
-                                val deadline = assertNotNull(g.getEnvironmentTerminalDetails(ttlSpawn.ref).hardDeadlineAt)
+                                val deadline = assertNotNull(terminals.details(ttlSpawn.ref).hardDeadlineAt)
                                 val reaped = withTimeout(10.seconds) {
                                     g.listEnvironmentTerminalsFlow("WinBox").first { terminals ->
                                         terminals.any { it.ref == ttlSpawn.ref && it.lifecycle == TerminalLifecycle.Killed }
@@ -552,11 +547,11 @@ val environmentTerminalEndToEndTest by testSuite(
                                     }.first { rows -> rows.any { it.ref == interactive.ref && it.environmentName == "Renamed WinBox" } }
                                 }
                                 assertEquals(TerminalLifecycle.Exited(7), renamed.single { it.ref == interactive.ref }.lifecycle)
-                                assertEquals("Renamed WinBox", g.getEnvironmentTerminalDetails(interactive.ref).environmentName)
-                                assertTrue(g.listEnvironmentTerminals("Renamed WinBox").any { it.ref == interactive.ref })
+                                assertEquals("Renamed WinBox", terminals.details(interactive.ref).environmentName)
+                                assertTrue(terminals.list("Renamed WinBox").any { it.ref == interactive.ref })
 
                                 // 5. Running sleeper on MacBook can be killed offline via Redis tombstone
-                                g.spawnEnvironmentTerminal(
+                                terminals.spawn(null,
                                     EnvironmentTerminalSpawnRequest("MacBook", "sleep 30", cwd = "/work", timeoutSeconds = 0L, tty = false, login = false),
                                 ).ref
                             }
@@ -572,11 +567,10 @@ val environmentTerminalEndToEndTest by testSuite(
                             }.single { it.ref == sleeperRef }
                         }
                         assertEquals(TerminalLifecycle.Killed, terminal.lifecycle)
-                        val ex = assertFailsWith<BusinessCallException> {
-                            g.writeEnvironmentTerminal(sleeperRef, EnvironmentTerminalWriteRequest("hi\n"))
+                        val ex = assertFailsWith<BusinessRejected> {
+                            terminals.write(null, sleeperRef, EnvironmentTerminalWriteRequest("hi\n"))
                         }
-                        val reported = assertIs<BusinessCallFailure.Reported>(ex.failure)
-                        assertEquals(BusinessErrorCode.SHELL_STDIN_CLOSED, reported.error.code)
+                        assertEquals(BusinessErrorCode.SHELL_STDIN_CLOSED, ex.code)
                     }
                 }
             }

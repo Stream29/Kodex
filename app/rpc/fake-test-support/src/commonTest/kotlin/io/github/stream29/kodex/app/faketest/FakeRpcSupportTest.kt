@@ -34,8 +34,6 @@ import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
-import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
-import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
@@ -245,7 +243,7 @@ class FakeRpcSupportTest {
             assertEquals(note.index, head.headIndex)
             assertEquals(frontier, storage.currentMainTrackFrontier())
 
-            val history = httpAgentBusiness(backend.client, httpAgentPreview(backend.client))
+            val history = backend.agent
             val range = WorkIntervalRange(note.index, note.index)
             val summary = history.summarizeWorkIntervals(id, head.revertClock.value, listOf(range)).single()
             assertEquals(0, summary.itemCount)
@@ -264,8 +262,7 @@ class FakeRpcSupportTest {
         withFakeBackendServices(Path(".")) { backend ->
             val id = backend.seedHistory(Path("."), "Test", emptyMap())
             val agent = backend.agent
-            val head = agent.getHead(id)
-            assertEquals(head, agent.observeHead(id).first())
+            val head = agent.observeHead(id).first()
             assertEquals(TurnState.NotActive, agent.observeTurnState(id).first())
             assertTrue(agent.observeControlsSnapshot(id).first().commands.isEmpty())
 
@@ -280,7 +277,7 @@ class FakeRpcSupportTest {
             assertEquals(receipt, agent.resume(id, request))
             val conflict = assertFailsWith<BusinessCallException> { agent.compact(id, request) }
             assertEquals(BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT, conflict.reportedError?.code)
-            assertEquals(head, agent.getHead(id))
+            assertEquals(head, agent.observeHead(id).first())
         }
     }
 
@@ -315,7 +312,7 @@ class FakeRpcSupportTest {
         ) { backend ->
             val id = backend.seedHistory(Path("."), "Test", emptyMap())
             val agent = backend.agent
-            val start = agent.getHead(id)
+            val start = agent.observeHead(id).first()
             agent.submit(id, TurnControlRequests.Submit(Uuid.random().toString(), listOf(ContentItem.InputText("hello"))))
             val active = agent.observeTurnState(id).filterIsInstance<TurnState.Active>().first {
                 (it.phase as? TurnPhase.RequestLlm)?.stream != null
@@ -335,7 +332,7 @@ class FakeRpcSupportTest {
             assertEquals(StreamingContentFrame.Deltas(cursor, listOf(text)), resumed[1])
             finishResponse.complete(Unit)
             agent.observeTurnState(id).first { it == TurnState.NotActive }
-            assertTrue(agent.getHead(id).headIndex > start.headIndex)
+            assertTrue(agent.observeHead(id).first().headIndex > start.headIndex)
         }
     }
 
@@ -360,8 +357,8 @@ class FakeRpcSupportTest {
                     assertEquals("Renamed fixture", session.name.value)
                     assertEquals("", session.settings.value.name)
                     assertEquals(session.agentId, headRead.await())
-                    val index = fixture.backend.agent.getHead(session.agentId).headIndex
-                    assertEquals(index, fixture.agentBusiness.getHead(session.agentId).headIndex)
+                    val index = fixture.backend.agent.observeHead(session.agentId).first().headIndex
+                    assertEquals(index, fixture.agentBusiness.observeHead(session.agentId).first().headIndex)
                     val spawned = fixture.sessionBusiness.spawnSession(
                         SessionSpawnRequest(cwd = AgentCwd(FakeDaemonId, fixture.root.toString())),
                     )

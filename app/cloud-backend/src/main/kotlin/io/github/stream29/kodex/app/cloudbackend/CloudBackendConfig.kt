@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentDeadTimeoutMillis
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentHeartbeatIntervalMillis
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
@@ -72,8 +71,16 @@ public data class CloudBackendServerConfig(
     public val injectKodexSystemPrompt: Boolean = true,
     public val sseMaxPerCredential: Int = DefaultSseMaxPerCredential,
     public val sseMaxPerInstance: Int = DefaultSseMaxPerInstance,
+    /** Pin the front door's public clientAuth leaf on a private loopback HTTPS upstream. */
+    public val ingressClientCertificatePath: String? = System.getenv("KODEX_INGRESS_CERT"),
 ) {
     init {
+        if (ingressClientCertificatePath != null) {
+            require(ingressClientCertificatePath.isNotBlank()) { "KODEX_INGRESS_CERT must not be blank." }
+            require(host == "127.0.0.1" && tls != null && !insecureHttp) {
+                "KODEX_INGRESS_CERT requires HTTPS on 127.0.0.1 with --tls-cert and --tls-key, without --insecure-http."
+            }
+        }
         require(sseMaxPerCredential > 0 && sseMaxPerCredential <= sseMaxPerInstance) {
             "SSE limits must satisfy 0 < sseMaxPerCredential <= sseMaxPerInstance."
         }
@@ -128,7 +135,6 @@ public data class PersistedEnvironmentRecord(
     @SerialName("display_name") public val displayName: String,
     @SerialName("os_platform") public val osPlatform: OsPlatform,
     public val hostname: String,
-    public val capabilities: EnvironmentCapabilities,
     @SerialName("revoked_at") public val revokedAt: Instant? = null,
     @SerialName("last_heartbeat_at") public val lastHeartbeatAt: Instant? = null,
     @SerialName("created_at") public val createdAt: Instant,

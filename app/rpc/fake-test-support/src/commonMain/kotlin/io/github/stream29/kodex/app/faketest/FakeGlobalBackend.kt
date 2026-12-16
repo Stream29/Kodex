@@ -41,7 +41,6 @@ import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderReques
 import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -56,10 +55,6 @@ import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
-import io.github.stream29.kodex.rpc.models.AgentSqlDiagnostic
-import io.github.stream29.kodex.rpc.models.AgentSqlError
-import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
-import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
 import io.github.stream29.kodex.rpc.models.BackendChildDirectory
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
@@ -71,7 +66,6 @@ import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.EnvironmentShellDescriptor
 import io.github.stream29.kodex.rpc.models.EnvironmentShellSource
-import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
@@ -82,9 +76,7 @@ import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
-import io.github.stream29.kodex.rpc.models.WorkspaceFileKind
 import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
-import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
 import io.github.stream29.kodex.utils.shellclient.ShellKind
 import io.github.stream29.kodex.utils.shellclient.ShellLaunchSpec
 import io.github.stream29.kodex.utils.shellclient.ShellName
@@ -119,7 +111,7 @@ internal class FakeGlobalBackend(
         listOf(
             EnvironmentDescriptor(
                 EnvironmentId(FakeDaemonId), "Fixture daemon", OsPlatform.Linux, "fixture",
-                EnvironmentCapabilities(), EnvironmentStatus.Online, ConnectionGeneration(1),
+                EnvironmentStatus.Online, ConnectionGeneration(1),
             ),
         ),
     )
@@ -142,7 +134,7 @@ internal class FakeGlobalBackend(
     private val mcpServers = MutableStateFlow<List<McpManagedServerState>>(emptyList())
     private val providerUsage = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Unavailable)
     private val workspaceEntries = MutableStateFlow<Map<Pair<String, String>, WorkspaceEntriesResult>>(emptyMap())
-    private val workspaceFiles = MutableStateFlow<Map<Pair<String, String>, WorkspaceFileReadResult>>(emptyMap())
+    private val workspaceFiles = MutableStateFlow<Set<Pair<String, String>>>(emptySet())
     private val shellCatalogs = MutableStateFlow<Map<EnvironmentId, EnvironmentShellCatalog>>(emptyMap())
     private val registryMutex = Mutex()
     private var nextProviderSeq = 1
@@ -156,8 +148,8 @@ internal class FakeGlobalBackend(
         workspaceEntries.update { it + ((environmentId to result.directory) to result) }
     }
 
-    fun seedWorkspaceFile(environmentId: String, result: WorkspaceFileReadResult) {
-        workspaceFiles.update { it + ((environmentId to result.canonicalPath) to result) }
+    fun seedWorkspaceFile(environmentId: String, canonicalPath: String) {
+        workspaceFiles.update { it + (environmentId to canonicalPath) }
     }
 
     // The seeded fixture does lexical lookup only; it never consults the host filesystem.
@@ -369,7 +361,7 @@ internal class FakeGlobalBackend(
         unary(G.deletePasskey) { _, _ -> false }
         unary(G.changeAccessPassword) { _, _ -> AccessPasswordChangeResult.Uninitialized }
         unary(G.logoutAllBrowserSessions) { _, _ -> }
-        unary(G.reportFrontendError) { _, _ -> FrontendErrorAdmission.Admitted }
+        unary(G.reportFrontendError) { _, _ -> }
 
         unary(G.validateDirectory) { _, query -> validateDirectory(query) }
         unary(G.listDirectories) { _, query -> listDirectories(query) }
@@ -379,16 +371,6 @@ internal class FakeGlobalBackend(
             val cap = query.maxEntries.coerceIn(1, 2000)
             result.copy(entries = result.entries.take(cap), truncated = result.truncated || result.entries.size > cap)
         }
-        unary(G.readWorkspaceFile) { _, query ->
-            val result = workspaceFiles.value[workspaceTarget(query.environmentId, query.path, query.workingDirectory)]
-                ?: rejectFakeRoute(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
-            if (query.maxBytes <= 0) rejectFakeRoute(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
-            if (result.sizeBytes <= query.maxBytes) result else result.copy(
-                kind = WorkspaceFileKind.TooLarge, textContent = null, dataBase64 = null,
-                imageWidth = null, imageHeight = null, reason = "Fixture preview exceeds the requested byte limit.",
-                contentSha256 = null,
-            )
-        }
         unary(G.openWorkspaceFileLocally) { _, query ->
             if (workspaceTarget(query.environmentId, query.path, query.workingDirectory) !in workspaceFiles.value) {
                 rejectFakeRoute(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
@@ -396,10 +378,8 @@ internal class FakeGlobalBackend(
             WorkspaceFileOpenLocalResult(started = false, message = "The test fixture does not launch a desktop application.")
         }
 
-        unary(G.getFrontendSettings) { _, _ -> frontendSettings.value }
         stream(G.getFrontendSettingsFlow) { _, _ -> frontendSettings }
         unary(G.compareAndSetFrontendSettings) { _, b -> frontendSettings.compareAndSet(b.expect, b.update) }
-        unary(G.getSettings) { _, _ -> backendSettings.value }
         stream(G.getSettingsFlow) { _, _ -> backendSettings }
         unary(G.compareAndSetSettings) { _, b -> backendSettings.compareAndSet(b.expect, b.update) }
 
@@ -413,13 +393,11 @@ internal class FakeGlobalBackend(
         unary(G.testProviderConnection) { _, _ ->
             TestProviderConnectionResult(ok = true, modelCount = models.size, latencyMs = 1L)
         }
-        unary(G.getProviderCatalogs) { _, _ -> providerCatalogs(providersFlow.value) }
         stream(G.getProviderCatalogsFlow) { _, _ -> providersFlow.map(::providerCatalogs) }
         unary(G.refreshProviderModelCatalog) { _, b ->
             if (b.providerId.isBlank()) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
             ModelCatalogRefreshResult(ModelCatalogRefreshOutcome.Succeeded, builtInCatalogStatus(models.size))
         }
-        unary(G.getProviderAccountUsage) { _, _ -> providerUsage.value }
         stream(G.getProviderAccountUsageFlow) { _, _ -> providerUsage }
         unary(G.refreshProviderAccountUsage) { _, _ -> }
         unary(G.consumeProviderUsageReset) { _, _ -> rejectFakeRoute(BusinessErrorCode.UNAVAILABLE) }
@@ -432,7 +410,6 @@ internal class FakeGlobalBackend(
                 acpClientsFlow.value.firstOrNull { it.id == b.id } ?: rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
             }
         }
-        unary(G.getAcpClientAccountUsage) { p, _ -> fakeUsage(requireAcpClient(p.clientId)) }
         stream(G.getAcpClientAccountUsageFlow) { p, _ ->
             val initial = requireAcpClient(p.clientId)
             val initialKey = Triple(initial.environmentId, initial.command, initial.args)
@@ -448,7 +425,6 @@ internal class FakeGlobalBackend(
             requireAcpClient(p.clientId)
         }
 
-        unary(G.getEnvironments) { _, _ -> environmentsFlow.value }
         stream(G.getEnvironmentsFlow) { _, _ -> environmentsFlow }
         unary(G.revokeEnvironment) { _, b -> revokeEnvironment(b.environmentId) }
         unary(G.renameEnvironment) { _, b -> renameEnvironment(b.environmentId, b.displayName) }
@@ -459,31 +435,13 @@ internal class FakeGlobalBackend(
         unary(G.setEnvironmentDefaultShell) { _, b -> setEnvironmentDefaultShell(b) }
         unary(G.refreshEnvironmentShells) { p, _ -> refreshEnvironmentShells(p.environmentId) }
         // No terminals are registered in this fixture.
-        unary(G.listEnvironmentTerminals) { _, _ -> emptyList() }
         stream(G.listEnvironmentTerminalsFlow) { _, _ -> flow { emit(emptyList()); awaitCancellation() } }
         stream(G.followEnvironmentTerminalOutput) { _, _ -> rejectFakeRoute(BusinessErrorCode.SHELL_NOT_REGISTERED) }
         unary(G.killEnvironmentTerminal) { _, _ -> rejectFakeRoute(BusinessErrorCode.SHELL_NOT_REGISTERED) }
 
-        unary(G.getMcpServers) { _, _ -> mcpServers.value }
         stream(G.getMcpServersFlow) { _, _ -> mcpServers }
-        unary(G.setMcpServerEnabled) { _, _ -> rejectFakeRoute(BusinessErrorCode.MCP_SERVER_NOT_FOUND) }
         unary(G.reconnectMcpServer) { _, _ -> }
         unary(G.logoutMcpServer) { _, _ -> }
-
-        unary(G.queryAgentSql) { _, _ ->
-            AgentSqlQueryResult(
-                elapsedMillis = 0L,
-                error = AgentSqlDiagnostic(AgentSqlError.UNAVAILABLE, "Unavailable in fake backend"),
-            )
-        }
-        unary(G.getAgentSqlSchema) { _, _ ->
-            AgentSqlSchemaResult(
-                relations = emptyList(),
-                functions = emptyList(),
-                payloadPaths = emptyMap(),
-                examples = emptyList(),
-            )
-        }
 
         Sessions(kernel).register(routes)
     }
@@ -711,7 +669,6 @@ internal class FakeGlobalBackend(
             unary(G.unarchiveSession) { p, _ -> unarchiveSession(p.rootAgentId) }
 
             unary(G.deleteSchedule) { _, b -> deleteSchedule(b.scheduleId) }
-            unary(G.listAllSchedules) { _, _ -> listAllSchedules() }
             stream(G.getSchedulesFlow) { _, _ -> observeSessionCatalog().map { listAllSchedules() }.distinctUntilChanged() }
             unary(G.updateSchedule) { _, b -> updateSchedule(b) }
         }

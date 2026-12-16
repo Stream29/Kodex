@@ -42,7 +42,6 @@ import io.github.stream29.kodex.app.ui.compose.WorkspaceMarkdownPreview
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.app.ui.compose.WithWorkspaceConversationPreview
 import io.github.stream29.kodex.cli.settings.*
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -136,6 +135,7 @@ val offscreenSessionLayoutTest by testSuite {
             }
             override fun toggleExpanded() = error("Unexpected HTML expansion")
             override fun openHtmlLocally() = error("Unexpected open-local")
+            override suspend fun saveText(original: WorkspaceFilePayload, text: String) = error("Unexpected save")
             override fun retryFile() = error("Unexpected retry")
         }
         val draft = object : NewSessionViewModel, io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor by firstAgent {
@@ -219,7 +219,7 @@ val offscreenSessionLayoutTest by testSuite {
         )
         val env = EnvironmentDescriptor(
             EnvironmentId("macbook-env"), "MacBook", OsPlatform.Macos, "macbook-pro",
-            EnvironmentCapabilities(), EnvironmentStatus.Online,
+            EnvironmentStatus.Online,
         )
         val tab = NavigationAgentTab(2716, "CLI plan", agent)
         val openedFiles = mutableListOf<WorkspaceFileTarget>()
@@ -244,6 +244,7 @@ val offscreenSessionLayoutTest by testSuite {
             override fun setMode(mode: DocumentPreviewMode) = error("Unexpected mode")
             override fun toggleExpanded() = error("Unexpected expand")
             override fun openHtmlLocally() = error("Unexpected open-local")
+            override suspend fun saveText(original: WorkspaceFilePayload, text: String) = error("Unexpected save")
             override fun retryFile() = error("Unexpected retry")
         }
         val app = object : NavigationApplication(listOf(tab)) {
@@ -489,7 +490,7 @@ val offscreenSessionLayoutTest by testSuite {
         val agent = pageAgent("soft-wrap-draft", runtime, owner)
         val daemon = EnvironmentDescriptor(
             EnvironmentId("layout-daemon"), "Layout daemon", OsPlatform.Linux, "layout-box",
-            EnvironmentCapabilities(), EnvironmentStatus.Online,
+            EnvironmentStatus.Online,
         )
         val inventory = MutableStateFlow(listOf(daemon))
         val selection = MutableStateFlow(daemon.environmentId.value)

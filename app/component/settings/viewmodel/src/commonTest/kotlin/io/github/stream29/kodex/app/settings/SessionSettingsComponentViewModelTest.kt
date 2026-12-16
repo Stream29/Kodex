@@ -102,7 +102,7 @@ val sessionSettingsComponentViewModelTest by testSuite {
 }
 
 internal fun settingsEnvironment(id: String, status: EnvironmentStatus = EnvironmentStatus.Online) =
-    EnvironmentDescriptor(EnvironmentId(id), id, OsPlatform.Linux, id, EnvironmentCapabilities(), status)
+    EnvironmentDescriptor(EnvironmentId(id), id, OsPlatform.Linux, id, status)
 
 internal fun settingsAcpClient(id: String, host: String, online: Boolean = true) =
     AcpClientConfig(id, id, host, command = id, defaults = mapOf("mode" to "default"),

@@ -183,18 +183,6 @@ public actual fun EnvironmentDetailsContent(
                 formatPopupTimestamp(Instant.fromEpochMilliseconds(epochMillis), TimeZone.currentSystemDefault()),
             )
         }
-        EnvironmentDetail(
-            "MCP stdio",
-            if (environment.capabilities.mcpStdio) "Supported" else "Not supported",
-        )
-        EnvironmentDetail(
-            "Max concurrent calls",
-            environment.capabilities.maxConcurrentCalls.toString(),
-        )
-        EnvironmentDetail(
-            "Max frame size",
-            formatFrameBytes(environment.capabilities.maxFrameBytes),
-        )
         renderer.SectionHeader("Shells") {
             renderer.Action(
                 label = if (details.refreshingShells) "Refreshing…" else "Refresh",
@@ -724,12 +712,6 @@ private fun ShellKind.settingsLabel(): String = when (this) {
     ShellKind.PowerShell -> "powershell"
     ShellKind.Cmd -> "cmd"
     ShellKind.Python -> "python"
-}
-
-private fun formatFrameBytes(bytes: Int): String = when {
-    bytes >= 1024 * 1024 && bytes % (1024 * 1024) == 0 -> "${bytes / (1024 * 1024)} MiB"
-    bytes >= 1024 && bytes % 1024 == 0 -> "${bytes / 1024} KiB"
-    else -> "$bytes B"
 }
 
 private fun OsPlatform.settingsLabel(): String = when (this) {

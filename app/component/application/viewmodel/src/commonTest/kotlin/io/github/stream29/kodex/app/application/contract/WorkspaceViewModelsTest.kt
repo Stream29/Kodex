@@ -466,6 +466,8 @@ internal class FakeWorkspaceFilesPort(
     override suspend fun readFile(environmentId: String, path: String, workingDirectory: String?, maxBytes: Long?) =
         read(environmentId, path, workingDirectory)
 
+    override suspend fun writeText(environmentId: String, canonicalPath: String, expectedSha256: String, text: String) =
+        error("Unexpected file write")
     override suspend fun openLocally(environmentId: String, path: String, workingDirectory: String?) =
         open(environmentId, path, workingDirectory)
 }

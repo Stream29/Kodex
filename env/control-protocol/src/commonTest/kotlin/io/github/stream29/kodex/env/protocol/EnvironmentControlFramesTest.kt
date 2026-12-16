@@ -88,13 +88,6 @@ class EnvironmentControlFramesTest {
         assertFailsWith<IllegalArgumentException> { ConnectionGeneration(-5L) }
         assertFailsWith<IllegalArgumentException> { ExecutionCallId(" ") }
         assertFailsWith<IllegalArgumentException> { ExecutionCallId("c".repeat(129)) }
-
-        assertFailsWith<IllegalArgumentException> {
-            EnvironmentCapabilities(maxFrameBytes = 0)
-        }
-        assertFailsWith<IllegalArgumentException> {
-            EnvironmentCapabilities(maxConcurrentCalls = 0)
-        }
     }
 
     @Test
@@ -356,7 +349,6 @@ class EnvironmentControlFramesTest {
             displayName = "Windows Workstation",
             osPlatform = OsPlatform.Windows,
             hostname = "WIN-DEV",
-            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Online,
             connectionGeneration = ConnectionGeneration(5L),
             lastHeartbeatEpochMillis = 1_760_000_123_000L,

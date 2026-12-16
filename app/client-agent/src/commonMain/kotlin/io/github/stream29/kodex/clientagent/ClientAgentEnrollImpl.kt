@@ -5,8 +5,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemRequest
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemResponse
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
-import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
-import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
+import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.currentNativeExecutablePath
@@ -77,8 +76,7 @@ internal suspend fun executeClientAgentEnrollInternal(
         require(cleanToken.isNotEmpty() && cleanToken.none { it.isWhitespace() || it.isISOControl() }) {
             "Enrollment token must be non-blank and must not contain whitespace."
         }
-        validateRemoteBackendUrl(options.backendUrl, options.allowInsecureLocal)
-        val endpoint = parseNormalizedBackendEndpoint(options.backendUrl, stripAgentConnectSuffix = true)
+        val endpoint = validateBackendEndpoint(options.backendUrl, options.allowInsecureLocal, stripAgentConnectSuffix = true)
         val normalizedName = normalizeOptionalEnvironmentDisplayName(options.displayName)
         val hostname = options.hostname?.trim()?.takeIf { it.isNotEmpty() } ?: defaultHostname()
         require(hostname.isNotBlank()) { "Hostname must not be blank." }
@@ -152,6 +150,7 @@ private suspend fun redeemEnrollmentToken(
     request: EnvironmentEnrollmentRedeemRequest,
 ): EnvironmentEnrollmentRedeemResponse {
     val client = httpClient ?: createPlatformClientAgentHttpClient {
+        followRedirects = false
         expectSuccess = false
     }
     try {

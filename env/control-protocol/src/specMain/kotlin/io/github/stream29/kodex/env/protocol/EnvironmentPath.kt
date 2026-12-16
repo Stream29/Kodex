@@ -26,6 +26,16 @@ public expect fun normalizePathForPlatform(path: String, platform: OsPlatform): 
  */
 public expect fun validateRemoteBackendUrl(url: String, allowInsecureLoopback: Boolean = false): Unit
 
+/** Parse a backend base URL and enforce transport policy before attaching credentials. */
+public expect fun validateBackendEndpoint(
+    rawUrl: String,
+    allowInsecureLoopback: Boolean = false,
+    stripAgentConnectSuffix: Boolean = false,
+): NormalizedBackendEndpoint
+
+/** Native CLI and launcher opt-in for local development. Never inferred from the URL. */
+public const val AllowInsecureLoopbackEnvironmentVariable: String = "KODEX_ALLOW_INSECURE_LOOPBACK"
+
 /**
  * Canonical `(origin, basePath)` representation of a Kodex Cloud Backend endpoint.
  *

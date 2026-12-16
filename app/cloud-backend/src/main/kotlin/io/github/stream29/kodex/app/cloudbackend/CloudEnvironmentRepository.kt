@@ -135,7 +135,6 @@ internal class CloudEnvironmentRepository(
             osPlatform = OsPlatform.entries.firstOrNull { it.name.equals(platform, ignoreCase = true) }
                 ?: error("Unknown os_platform in cloud_environments: '$platform'"),
             hostname = row[env.hostname],
-            capabilities = DefaultEnvironmentCapabilities,
             revokedAt = row[env.revokedAt],
             lastHeartbeatAt = row[env.lastHeartbeatAt],
             createdAt = row[env.createdAt],

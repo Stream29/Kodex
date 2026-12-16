@@ -71,7 +71,6 @@ import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.newsession.NewSessionAcpClientsPort
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -467,7 +466,6 @@ class UnifiedApplicationViewModelTest {
             displayName = "Local",
             osPlatform = OsPlatform.Macos,
             hostname = "local",
-            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Online,
         )
         val client = AcpClientConfig(
@@ -569,7 +567,6 @@ class UnifiedApplicationViewModelTest {
             displayName = "Local",
             osPlatform = OsPlatform.Macos,
             hostname = "local",
-            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Online,
         )
         val acpClient = AcpClientConfig(
@@ -926,7 +923,6 @@ private fun testEnvironment() = MutableStateFlow(listOf(EnvironmentDescriptor(
     displayName = "Local",
     osPlatform = OsPlatform.Macos,
     hostname = "local",
-    capabilities = EnvironmentCapabilities(),
     status = EnvironmentStatus.Online,
 )))
 

@@ -361,6 +361,7 @@ private class EscapePreview : WorkspacePreviewViewModel {
     override fun selectReviewPatch(index: Int) = error("Unexpected Review selection")
     override fun setMode(mode: DocumentPreviewMode) = error("Unexpected mode change")
     override fun openHtmlLocally() = error("Unexpected HTML open")
+    override suspend fun saveText(original: WorkspaceFilePayload, text: String) = error("Unexpected save")
     override fun retryFile() = error("Unexpected retry")
 }
 

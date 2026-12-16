@@ -38,7 +38,7 @@ internal data class CliLeaf(
 }
 
 private val backendUrlOption = CliOption(
-    "--backend-url", "URL", "Cloud Backend base URL (defaults to KODEX_BACKEND_URL or ~/.kodex/auth.yml).",
+    "--backend-url", "URL", "Cloud Backend base URL (defaults to KODEX_BACKEND_URL or ~/.kodex/auth.yml). For local HTTP development, set KODEX_ALLOW_INSECURE_LOOPBACK=1.",
 )
 private val tokenOption = CliOption(
     "--token", "TOKEN", "Bearer token (defaults to KODEX_BACKEND_TOKEN or ~/.kodex/auth.yml).",

@@ -4,7 +4,6 @@ package io.github.stream29.kodex.app.environmentsettings
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -40,7 +39,6 @@ val environmentSettingsViewModelTest by testSuite {
                 displayName = "Mac Studio",
                 osPlatform = OsPlatform.Macos,
                 hostname = "studio.local",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
             )
             val remoteOffline = EnvironmentDescriptor(
@@ -48,7 +46,6 @@ val environmentSettingsViewModelTest by testSuite {
                 displayName = "Alpha Box",
                 osPlatform = OsPlatform.Linux,
                 hostname = "alpha.local",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Offline,
             )
             val remoteRevoked = EnvironmentDescriptor(
@@ -56,7 +53,6 @@ val environmentSettingsViewModelTest by testSuite {
                 displayName = "Old Laptop",
                 osPlatform = OsPlatform.Linux,
                 hostname = "old.local",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Revoked,
             )
             val ports = FakeEnvironmentPorts(listOf(remoteRevoked, remoteOnline, remoteOffline))
@@ -82,7 +78,6 @@ val environmentSettingsViewModelTest by testSuite {
                 displayName = "Mac Studio",
                 osPlatform = OsPlatform.Macos,
                 hostname = "studio.local",
-                capabilities = EnvironmentCapabilities(mcpStdio = true),
                 status = EnvironmentStatus.Online,
             )
             val ports = FakeEnvironmentPorts(listOf(remote))
@@ -125,7 +120,6 @@ val environmentSettingsViewModelTest by testSuite {
                 displayName = "Remote Worker",
                 osPlatform = OsPlatform.Linux,
                 hostname = "worker-1",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
             )
             val gate = CompletableDeferred<Boolean>()
@@ -171,7 +165,6 @@ val environmentSettingsViewModelTest by testSuite {
                 displayName = "Failing Env",
                 osPlatform = OsPlatform.Linux,
                 hostname = "fail.local",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Offline,
             )
             val expectedError = IllegalStateException("backend revoke failed")
@@ -261,7 +254,6 @@ val environmentSettingsViewModelTest by testSuite {
                 displayName = "Dev Box",
                 osPlatform = OsPlatform.Linux,
                 hostname = "dev.local",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
                 connectionGeneration = ConnectionGeneration(1L),
             )
@@ -354,7 +346,6 @@ val environmentSettingsViewModelTest by testSuite {
                 displayName = "ML Host",
                 osPlatform = OsPlatform.Linux,
                 hostname = "ml.local",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
                 connectionGeneration = ConnectionGeneration(1L),
             )
@@ -468,7 +459,6 @@ val environmentSettingsViewModelTest by testSuite {
                 displayName = "Worker",
                 osPlatform = OsPlatform.Linux,
                 hostname = "worker.local",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
             )
             val catalog = EnvironmentShellCatalog(

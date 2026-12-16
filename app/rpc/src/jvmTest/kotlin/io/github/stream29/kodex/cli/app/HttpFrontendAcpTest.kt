@@ -46,7 +46,6 @@ import io.github.stream29.kodex.backend.http.BusinessSseContentType
 import io.github.stream29.kodex.cli.rpc.RpcAgentViewModel
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -77,7 +76,6 @@ import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.CompletableDeferred
@@ -162,8 +160,6 @@ val httpFrontendAcpTest by testSuite {
             }
 
             override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
-            override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
-                error("Unexpected output request")
         }
 
         withFrontendApplication(httpFrontendServices(client), workingDirectory = "/workspace") { app ->
@@ -206,7 +202,6 @@ val httpFrontendAcpTest by testSuite {
             hostname = "desktop",
             osPlatform = OsPlatform.Linux,
             status = EnvironmentStatus.Online,
-            capabilities = EnvironmentCapabilities(),
         )
         val cachedOption = AcpConfigOption(
             id = "model",
@@ -316,8 +311,6 @@ val httpFrontendAcpTest by testSuite {
             }
 
             override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
-            override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
-                error("Unexpected output request")
         }
 
         withFrontendApplication(httpFrontendServices(client), workingDirectory = "/workspace") { app ->
@@ -666,9 +659,6 @@ private suspend fun withExecutionFixture(
                 fixture.submissions += request
                 TurnControlAccepted(request.commandId)
             }
-            Agent.getWorkspace.id -> AgentCwd("desktop", "/workspace")
-            Agent.getSessionName.id -> BusinessRequests.SessionName(fixture.renamedTo.lastOrNull() ?: "Session")
-            Agent.getAcpConfigOptions.id -> emptyList<Nothing>()
             Stateless.switchLlm.id -> {
                 val req = body as TurnControlRequests.SwitchLlm
                 fixture.switches += req
@@ -738,8 +728,6 @@ private suspend fun withExecutionFixture(
         }
 
         override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
-        override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
-            error("Unexpected output request")
     }
 
     withFrontendApplication(httpFrontendServices(client), workingDirectory = "/workspace") { app ->

@@ -427,13 +427,6 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
                             call.respond(HttpStatusCode.OK, CloudErrorResponse("ok:$tok"))
                         }
                     }
-                    route("/rpc/v1") {
-                        install(NoStoreHeadersPlugin)
-                        install(RpcProtocolVersionPlugin) { protocolVersion = TestBusinessProtocolVersion }
-                        get {
-                            call.respond(HttpStatusCode.OK, CloudErrorResponse("ok"))
-                        }
-                    }
                     route("/api/cli") {
                         install(RpcProtocolVersionPlugin) {
                             protocolVersion = TestBusinessProtocolVersion
@@ -460,18 +453,6 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
             }
             assertEquals(HttpStatusCode.PayloadTooLarge, oversized.status)
             assertEquals("no-store", oversized.headers[HttpHeaders.CacheControl])
-
-            val badProtoQuery = client.get("/rpc/v1?protocol=0.0.1")
-            assertEquals(HttpStatusCode.UpgradeRequired, badProtoQuery.status)
-            assertEquals("no-store", badProtoQuery.headers[HttpHeaders.CacheControl])
-
-            val badProtoHeader = client.get("/rpc/v1") {
-                header(BusinessProtocolHeader, "0.0.1")
-            }
-            assertEquals(HttpStatusCode.UpgradeRequired, badProtoHeader.status)
-
-            val okProto = client.get("/rpc/v1?protocol=$TestBusinessProtocolVersion")
-            assertEquals(HttpStatusCode.OK, okProto.status)
 
             val cliUrl = "/api/cli?protocol=$TestBusinessProtocolVersion"
             val queryOnly = client.post(cliUrl)

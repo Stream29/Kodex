@@ -73,7 +73,6 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
-import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
@@ -136,7 +135,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
                 "clear" to { f.agent.clearPending(id, TurnControlRequests.AtEpoch("clear", epoch)) },
             )
             for ((commandId, send) in operations) repeat(2) { assertEquals(TurnControlAccepted(commandId), send()) }
-            assertTrue(StatelessAgentRoutes.controls.all { it.status == 202 })
+            assertTrue(StatelessAgentRoutes.controls.all { it.successStatus == 202 })
             val queue = f.agent.observeControlsSnapshot(id).first()
             assertEquals(operations.map { it.first }, queue.commands.map { it.commandId })
             assertTrue(queue.commands.all { it.targetEpoch == epoch })
@@ -473,8 +472,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
                 f.agent.completeAgent(child, BusinessRequests.CompleteAgent("stale"))
             }
             f.agent.completeAgent(child, BusinessRequests.CompleteAgent("live"))
-            val business: StatelessAgentBusiness = f.agent
-            business.completeAgent(child, BusinessRequests.CompleteAgent("live"))
+            f.agent.completeAgent(child, BusinessRequests.CompleteAgent("live"))
             assertEquals(active, f.store.getTurnState(child))
             assertTrue(f.store.listControlsWithVersion(child).commands.isEmpty())
             assertTrue(f.acp.retired.isEmpty())

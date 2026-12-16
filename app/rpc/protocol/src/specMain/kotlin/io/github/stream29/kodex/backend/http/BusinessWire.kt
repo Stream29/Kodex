@@ -15,6 +15,10 @@ import kotlin.time.Duration.Companion.seconds
 public const val BusinessHttpPrefix: String = "/api"
 /** Request header carrying the client's Kodex release version for business compatibility. */
 public const val BusinessProtocolHeader: String = "X-Kodex-Protocol"
+public const val WorkspaceFileContentPath: String = "/api/workspace/files/content"
+public const val WorkspaceFileSizeHeader: String = "X-Kodex-File-Size"
+public const val WorkspaceFilePathHeader: String = "X-Kodex-File-Path"
+public const val WorkspaceFileSha256Header: String = "X-Kodex-File-Sha256"
 
 /**
  * Formats the full `X-Kodex-Protocol` wire version enforced by the backend's HTTP 426 gate.
@@ -93,13 +97,13 @@ public enum class BusinessEffect {
 public enum class BusinessErrorCode(public val status: Int) {
     INVALID_REQUEST(400), INVALID_EVENT_ID(400),
     UNAUTHENTICATED(401),
-    FORBIDDEN(403), SQL_REQUIRES_OPERATOR_BEARER(403),
+    FORBIDDEN(403),
     AGENT_NOT_FOUND(404), SESSION_NOT_FOUND(404), SHELL_NOT_REGISTERED(404), SCHEDULE_NOT_FOUND(404),
     MCP_SERVER_NOT_FOUND(404), MCP_TOOL_NOT_FOUND(404), ASK_NOT_FOUND(404), CREDENTIAL_NOT_FOUND(404),
     NOT_FOUND(404),
     SESSION_HAS_RUNNING_SUBAGENTS(409), SESSION_HAS_SCHEDULES(409),
     CACHE_NONCE_MISMATCH(409), TURN_BUSY(409), OAUTH_BUSY(409), MCP_SERVER_DISABLED(409), CREDENTIAL_LABEL_CONFLICT(409),
-    PROVIDER_GENERATION_CONFLICT(409),
+    PROVIDER_GENERATION_CONFLICT(409), WORKSPACE_FILE_CONFLICT(409),
     ASK_ALREADY_ANSWERED(409), ASK_ALREADY_CANCELLED(409), SHELL_STDIN_CLOSED(409), OUTPUT_NOT_CURRENT(409),
     COMMAND_ATTEMPT_UNCONFIRMED(409), GENERATION_EXHAUSTED(409),
     UNISSUED_GENERATION(409), STALE_GENERATION(409), SCHEDULE_DEAD_LETTERED(409),

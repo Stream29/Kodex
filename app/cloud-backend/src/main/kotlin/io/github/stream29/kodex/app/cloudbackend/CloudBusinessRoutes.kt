@@ -24,17 +24,12 @@ import io.github.stream29.kodex.backend.http.BusinessMaxUrlBytes
 import io.github.stream29.kodex.backend.http.BusinessSseWriteTimeout
 import io.github.stream29.kodex.backend.http.BusinessUtf8
 import io.github.stream29.kodex.rpc.contract.http.BusinessFrontendErrorMaxTextBytes
-import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.BusinessUrl
-import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
-import io.github.stream29.kodex.rpc.contract.http.TurnControlRoute
 import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
-import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.server.CloudAccessOperations
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
 import io.ktor.http.ContentType
@@ -136,61 +131,61 @@ internal class CloudBusinessRoutes(
 
     /**
      * Cancel the HTTP wait, never launch or detach the work here. Use the original owner/admission
-     * boundary for accepted commands. Directory, SQL and MCP reads can see cancellation directly.
+     * boundary for accepted commands. Turn controls deduplicate by command ID, not transport nonce.
      */
     fun <P, B, R> unary(spec: BusinessHttpRoute<P, B, R>, handle: suspend CloudBusinessCall.(P, B) -> R) {
         require(spec.response.event == null)
         endpoint(spec) { observation ->
-            serveUnary(
-                observation, spec.wait, spec.recovery == BusinessRecovery.NeverReplay,
-                HttpStatusCode.fromValue(spec.successStatus), spec.budget.responseBytes,
-                { prepare(spec, observation) }, { spec.encodeValue(it) }, handle,
-            )
+            serveUnary(spec, observation, handle)
         }
     }
 
-    fun <P, B> control(spec: TurnControlRoute<P, B>, handle: suspend CloudBusinessCall.(P, B) -> TurnControlAccepted) {
-        check(spec in StatelessAgentRoutes.controls) { "Unknown turn control route: ${spec.id}" }
-        // Durable admission is keyed by the body's command ID. A transport nonce must not
-        // preempt the owner's deduplication or payload-conflict check on a repeated command.
-        endpoint(spec.id, spec.relativePath, spec.method, sse = false, requiresCommandNonce = false) { observation ->
-            serveUnary(
-                observation, spec.budget.wait, false, HttpStatusCode.fromValue(spec.status), spec.budget.responseBytes,
-                { prepare(spec.url, spec.requestSerializer, spec.budget.requestBytes, false, observation) },
-                { BusinessJson.encode(spec.responseSerializer, it) }, handle,
-            )
+    fun binary(
+        id: String,
+        path: String,
+        method: HttpMethod,
+        serve: suspend RoutingCall.(BusinessObservation) -> Unit,
+    ) {
+        require(method == HttpMethod.Get || method == HttpMethod.Put)
+        val upload = method == HttpMethod.Put
+        endpoint(id, path.removePrefix(BusinessHttpPrefix), method, sse = false, requiresCommandNonce = upload) { observation ->
+            observation.beginUnary(businessHttpProtocol())
+            val identity = prepareIdentity(observation)
+            if (upload) admitCommand(observation)
+            identity.recheckProcessCredential()
+            // The HTTP/1 disconnect probe reads a byte. Only the uploader may read the PUT body.
+            if (upload) serve(observation) else withClientDisconnectCancellation { serve(observation) }
+        }
+    }
+
+    private suspend fun RoutingCall.admitCommand(observation: BusinessObservation) {
+        observation.measure(BusinessStage.Admission) {
+            commandAdmission.requireFirst(request.headers.getAll(BusinessCommandNonceHeader))
+            observation.commandAdmitted()
         }
     }
 
     private suspend fun <P, B, R> RoutingCall.serveUnary(
+        spec: BusinessHttpRoute<P, B, R>,
         observation: BusinessObservation,
-        wait: Duration,
-        requiresCommandNonce: Boolean,
-        status: HttpStatusCode,
-        responseBytes: Int,
-        prepare: suspend () -> Triple<CloudBusinessCall, P, B>,
-        encode: (R) -> String,
         handle: suspend CloudBusinessCall.(P, B) -> R,
     ) {
         val call = this
         observation.beginUnary(call.businessHttpProtocol())
-        val finished = withTimeoutOrNull(wait) {
-            val (context, parameters, body) = prepare()
-            if (requiresCommandNonce) {
-                observation.measure(BusinessStage.Admission) {
-                    commandAdmission.requireFirst(request.headers.getAll(BusinessCommandNonceHeader))
-                    observation.commandAdmitted()
-                }
-            }
+        val finished = withTimeoutOrNull(spec.wait) {
+            val (context, parameters, body) = prepare(spec, observation)
+            if (spec.recovery == BusinessRecovery.NeverReplay) admitCommand(observation)
             // A process credential can expire or lose its host while decoding or admitting a command.
             context.identity.recheckProcessCredential()
             val value = observation.measure(BusinessStage.Handler) {
                 withClientDisconnectCancellation { context.handle(parameters, body) }
             }
+            val status = HttpStatusCode.fromValue(spec.successStatus)
             if (status == HttpStatusCode.NoContent) {
                 observation.respond(call, 0) { respond(status) }
             } else {
-                val json = encode(value)
+                val json = spec.encodeValue(value)
+                val responseBytes = spec.budget.responseBytes
                 if (BusinessUtf8.byteCount(json) > responseBytes.toUInt()) {
                     throw BusinessRejected(BusinessErrorCode.RESPONSE_LIMIT, message = "Response exceeds $responseBytes bytes.")
                 }
@@ -201,7 +196,7 @@ internal class CloudBusinessRoutes(
             }
             true
         }
-        if (finished == null) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED, message = "Request exceeded its $wait deadline.")
+        if (finished == null) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED, message = "Request exceeded its ${spec.wait} deadline.")
     }
 
     /**
@@ -223,21 +218,21 @@ internal class CloudBusinessRoutes(
     }
 
     private fun endpoint(spec: BusinessHttpRoute<*, *, *>, serve: suspend RoutingCall.(BusinessObservation) -> Unit) {
-        check(spec in BusinessRoutes.all || spec in StatelessAgentRoutes.routes) { "Unknown business route: ${spec.id}" }
-        endpoint(spec.id, spec.relativePath, spec.method, spec.response.event != null,
+        check(spec in BusinessRoutes.all) { "Unknown business route: ${spec.id}" }
+        endpoint(spec.id, spec.relativePath, HttpMethod.parse(spec.method.name), spec.response.event != null,
             spec.recovery == BusinessRecovery.NeverReplay, serve)
     }
 
     private fun endpoint(
         id: String,
         path: String,
-        method: BusinessHttpMethod,
+        method: HttpMethod,
         sse: Boolean,
         requiresCommandNonce: Boolean,
         serve: suspend RoutingCall.(BusinessObservation) -> Unit,
     ) {
         check(registered.add(id)) { "Duplicate business route: $id" }
-        root.route(path, if (method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post) {
+        root.route(path, method) {
             install(HttpRequestLifecycle) { cancelCallOnClose = true }
             handle {
                 val requestId = call.callId ?: UUID.randomUUID().toString().also { call.response.header(HttpHeaders.XRequestId, it) }
@@ -280,38 +275,31 @@ internal class CloudBusinessRoutes(
         }
     }
 
-    private suspend fun <P, B, R> RoutingCall.prepare(
-        spec: BusinessHttpRoute<P, B, R>,
-        observation: BusinessObservation,
-    ): Triple<CloudBusinessCall, P, B> =
-        prepare(spec.url, spec.requestSerializer, spec.requestBytes, spec.requiresBearer, observation)
-
-    private suspend fun <P, B> RoutingCall.prepare(
-        url: BusinessUrl<P>,
-        serializer: KSerializer<B>?,
-        requestBytes: Int,
-        requiresBearer: Boolean,
-        observation: BusinessObservation,
-    ): Triple<CloudBusinessCall, P, B> {
+    private suspend fun RoutingCall.prepareIdentity(observation: BusinessObservation): CloudBusinessIdentity {
         val identity = observation.measure(BusinessStage.Auth) {
             val identity = authentication.authenticate(this)
             when (identity.caller) {
                 BusinessCaller.Unauthenticated -> rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
                 BusinessCaller.EnvironmentAgent -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
-                BusinessCaller.OperatorCookie -> if (requiresBearer) {
-                    rejectBusiness(BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER)
-                }
-                BusinessCaller.OperatorBearer, BusinessCaller.AgentCli -> Unit
+                BusinessCaller.OperatorCookie, BusinessCaller.OperatorBearer, BusinessCaller.AgentCli -> Unit
             }
             identity
         }
         if (request.uri.encodeToByteArray().size > BusinessMaxUrlBytes) {
             rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "Request URL exceeds $BusinessMaxUrlBytes bytes.")
         }
+        return identity
+    }
+
+    private suspend fun <P, B, R> RoutingCall.prepare(
+        spec: BusinessHttpRoute<P, B, R>,
+        observation: BusinessObservation,
+    ): Triple<CloudBusinessCall, P, B> {
+        val identity = prepareIdentity(observation)
         val parameters = decodeRequest {
-            url.decode(pathParameters.toMap(), request.queryParameters.toMap())
+            spec.url.decode(pathParameters.toMap(), request.queryParameters.toMap())
         }
-        val body = readBody(serializer, requestBytes)
+        val body = readBody(spec.requestSerializer, spec.requestBytes)
         if (body is BusinessRequests.FrontendError &&
             body.message?.let { BusinessUtf8.byteCount(it) > BusinessFrontendErrorMaxTextBytes.toUInt() } == true
         ) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "Frontend error message exceeds $BusinessFrontendErrorMaxTextBytes bytes.")

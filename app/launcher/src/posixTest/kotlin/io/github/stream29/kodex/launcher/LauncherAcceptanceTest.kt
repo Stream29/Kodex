@@ -362,7 +362,10 @@ private class Sandbox(val home: Path) {
         val err = Path(home, "${Uuid.random()}.err")
         val command = """out=${'$'}1; err=${'$'}2; shift 2; exec "${'$'}@" > "${'$'}out" 2> "${'$'}err""""
         val argv = listOf("/bin/sh", "-c", command, "launcher-test", out.toString(), err.toString(), LauncherExecutable.toString()) + args
-        val environment = (mapOf("HOME" to home.toString(), "PATH" to "/usr/bin:/bin", "TMPDIR" to home.toString()) + env)
+        val environment = (mapOf(
+            "HOME" to home.toString(), "PATH" to "/usr/bin:/bin", "TMPDIR" to home.toString(),
+            "KODEX_ALLOW_INSECURE_LOOPBACK" to "1",
+        ) + env)
             .map { (key, value) -> "$key=$value" }
         val pid = alloc<IntVar>()
         val status = alloc<IntVar>()

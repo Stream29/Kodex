@@ -112,7 +112,6 @@ class SchedulesCatalogViewModelTest {
         assertFalse(vm.state.value.loading)
         assertEquals(7L, vm.state.value.groups.single().directories.single().sessions.single().items.single().scheduleId)
         assertEquals(2, port.subscriptions)
-        assertEquals(0, port.listReads)
         vm.close()
     }
 
@@ -136,7 +135,6 @@ class SchedulesCatalogViewModelTest {
         runCurrent()
         assertTrue(vm.state.value.loading)
         assertEquals(staleGroups, vm.state.value.groups)
-        assertEquals(0, port.listReads)
 
         gate.complete(Unit)
         runCurrent()
@@ -171,7 +169,6 @@ class SchedulesCatalogViewModelTest {
             vm.state.value.groups.single().directories.single().sessions.single().items.single().description,
         )
         assertEquals(1, port.subscriptions)
-        assertEquals(0, port.listReads)
 
         port.snapshots.value = listOf(initial.copy(record = initial.record.copy(description = "Edited")))
         runCurrent()
@@ -227,14 +224,8 @@ class SchedulesCatalogViewModelTest {
         var disconnectAfterNextSnapshot = false
         var nextSnapshotGate: CompletableDeferred<Unit>? = null
         var subscriptions = 0
-        var listReads = 0
         var updateGate: CompletableDeferred<Unit>? = null
         val actions = mutableListOf<String>()
-
-        override suspend fun listAllSchedules(): List<ManagedScheduleEntry> {
-            listReads++
-            return snapshots.value
-        }
 
         override fun getSchedulesFlow(onLoadError: (Throwable) -> Unit) = flow {
             subscriptions++

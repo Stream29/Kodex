@@ -19,12 +19,9 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
-import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
-import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
@@ -53,9 +50,8 @@ class RpcSessionResumeTest {
     @Test fun resumeSkipsDuplicateClicksWhileQueuedOrRunning() = runTest {
         val http = ResumeHttpClient()
         val id = AgentId(41)
-        val oauth = httpOAuthAttemptBusiness(http)
-        val global = httpGlobalBusiness(http, oauth)
-        val runtime = httpAgentBusiness(http, httpAgentPreview(http))
+        val global = httpGlobalBusiness(http)
+        val runtime = httpAgentBusiness(http)
         val binding = RpcSessionBinding.createFromHttp(
             global = global,
             runtime = runtime,
@@ -106,9 +102,8 @@ class RpcSessionResumeTest {
     @Test fun forceCompactFollowsErrorPredecessorEligibility() = runTest {
         val http = ResumeHttpClient()
         val id = AgentId(42)
-        val oauth = httpOAuthAttemptBusiness(http)
-        val global = httpGlobalBusiness(http, oauth)
-        val runtime = httpAgentBusiness(http, httpAgentPreview(http))
+        val global = httpGlobalBusiness(http)
+        val runtime = httpAgentBusiness(http)
         val binding = RpcSessionBinding.createFromHttp(
             global = global,
             runtime = runtime,
@@ -189,8 +184,6 @@ private class ResumeHttpClient : BusinessHttpClient {
     override suspend fun <P, B, R> unary(
         route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
     ): R = when (route.id) {
-        AgentBusinessRoutes.getWorkspace.id -> AgentCwd("local", "/fixture")
-        AgentBusinessRoutes.getSessionName.id -> BusinessRequests.SessionName(null)
         StatelessAgentRoutes.stateAt.id -> stateSnapshot
         AgentBusinessRoutes.countCommitsIn.id -> compacts.size
         AgentBusinessRoutes.getLastCommitsIn.id -> {
@@ -223,6 +216,4 @@ private class ResumeHttpClient : BusinessHttpClient {
     }
 
     override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
-    override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
-        error("Unexpected output request")
 }

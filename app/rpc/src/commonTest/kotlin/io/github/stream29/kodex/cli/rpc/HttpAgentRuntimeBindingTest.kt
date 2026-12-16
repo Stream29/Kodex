@@ -26,7 +26,6 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
@@ -197,6 +196,4 @@ private class SessionKernelFixture : BusinessHttpClient {
         } as Flow<R>
 
     override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = error("Not used")
-    override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
-        error("Not used")
 }

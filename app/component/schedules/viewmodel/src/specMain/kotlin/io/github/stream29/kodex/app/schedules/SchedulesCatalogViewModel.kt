@@ -55,9 +55,6 @@ public sealed interface ScheduleMutation {
 }
 
 public interface SchedulesCatalogPort {
-    /** Standalone query. The live catalog does not use this result to populate its state. */
-    public suspend fun listAllSchedules(): List<ManagedScheduleEntry>
-
     /**
      * The independent BusinessWire schedules subscription. Each collection starts with a fresh
      * complete snapshot; each subsequent emission replaces it, including an empty list.

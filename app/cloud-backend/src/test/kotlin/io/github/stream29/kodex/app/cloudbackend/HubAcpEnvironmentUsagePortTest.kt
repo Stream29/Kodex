@@ -25,7 +25,7 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
     val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
     val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
 
-    test("G115-G117 use credential-free RunOneShotCommand dispatch and stream usage state through G116") {
+    test("G116 and G117 use credential-free RunOneShotCommand dispatch and stream usage state") {
         withTimeout(60_000L) {
             withGlobalBusinessLiveFixture(adminPool = adminPool(), sharedRedis = sharedRedis(), enableReadOnlyPool = false) {
                 val id = EnvironmentId("agy-usage-fixture")
@@ -66,14 +66,14 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
                             null, "AGY", id.value, "/opt/agy tools/agy", listOf("acp"), emptyMap(),
                         ).id
                         val missing = assertFailsWith<BusinessCallException> {
-                            global.getAcpClientAccountUsage("missing-client")
+                            global.getAcpClientAccountUsageFlow("missing-client").first()
                         }
                         assertEquals(BusinessErrorCode.ACP_CLIENT_NOT_FOUND, missing.reportedError?.code)
                         assertEquals(404, BusinessErrorCode.ACP_CLIENT_NOT_FOUND.status)
                         assertEquals(BusinessErrorCode.INVALID_REQUEST, assertFailsWith<BusinessCallException> {
                             global.refreshAcpClientAccountUsage(clientId, -1)
                         }.reportedError?.code)
-                        assertEquals(AcpAccountUsageState.Idle, global.getAcpClientAccountUsage(clientId))
+                        assertEquals(AcpAccountUsageState.Idle, global.getAcpClientAccountUsageFlow(clientId).first())
                         val states = global.getAcpClientAccountUsageFlow(clientId).produceIn(this)
                         try {
                             assertEquals(AcpAccountUsageState.Idle, states.receive())
@@ -128,7 +128,7 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
                     }
                 }
                 business { global ->
-                    val state = assertIs<AcpAccountUsageState.Unavailable>(global.getAcpClientAccountUsage(clientId))
+                    val state = assertIs<AcpAccountUsageState.Unavailable>(global.getAcpClientAccountUsageFlow(clientId).first())
                     assertEquals(AcpAccountUsageUnavailableReason.EnvironmentOffline, state.reason)
                     val states = global.getAcpClientAccountUsageFlow(clientId).produceIn(this)
                     assertEquals(state, states.receive())
@@ -141,7 +141,7 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
         }
     }
 
-    test("G115-G117 evict usage slot, end G116 on in-place launch key edit, and resolve live waiter cleanly") {
+    test("G116 and G117 evict the usage slot on launch key edits and resolve live waiters cleanly") {
         withTimeout(60_000L) {
             withGlobalBusinessLiveFixture(adminPool = adminPool(), sharedRedis = sharedRedis(), enableReadOnlyPool = false) {
                 val id = EnvironmentId("agy-usage-edit")
@@ -192,7 +192,7 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
                             // Live G117 waiter resolves cleanly without throwing or auto-starting a v2 probe.
                             liveRefresh.await()
                             assertTrue(probes.tryReceive().isFailure)
-                            assertEquals(AcpAccountUsageState.Idle, global.getAcpClientAccountUsage(clientId))
+                            assertEquals(AcpAccountUsageState.Idle, global.getAcpClientAccountUsageFlow(clientId).first())
 
                             // Late v1 probe completion cannot pollute v2 state.
                             reply1.complete(
@@ -203,7 +203,7 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
                                     outputTruncated = false,
                                 ),
                             )
-                            assertEquals(AcpAccountUsageState.Idle, global.getAcpClientAccountUsage(clientId))
+                            assertEquals(AcpAccountUsageState.Idle, global.getAcpClientAccountUsageFlow(clientId).first())
                         } finally {
                             oldStates.cancel()
                         }
@@ -227,7 +227,7 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
                             refreshV2.await()
                             assertIs<AcpAccountUsageState.Available>(v2States.receive())
 
-                            // Switching to a non-agy command ends G116 and transitions G115 to UnsupportedClient.
+                            // Switching to a non-agy command ends the old stream; a fresh one reports UnsupportedClient.
                             global.upsertAcpClientConfig(
                                 id = clientId,
                                 name = "Codex",
@@ -243,7 +243,7 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
                             assertTrue(v2Closed, "Expected G116 stream to reach EOF after eligibility loss")
                             assertEquals(
                                 AcpAccountUsageState.Unavailable(AcpAccountUsageUnavailableReason.UnsupportedClient),
-                                global.getAcpClientAccountUsage(clientId),
+                                global.getAcpClientAccountUsageFlow(clientId).first(),
                             )
 
                             // Switching back to agy restores eligibility cleanly.
@@ -255,7 +255,7 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
                                 args = listOf("acp"),
                                 defaults = emptyMap(),
                             )
-                            assertEquals(AcpAccountUsageState.Idle, global.getAcpClientAccountUsage(clientId))
+                            assertEquals(AcpAccountUsageState.Idle, global.getAcpClientAccountUsageFlow(clientId).first())
                         } finally {
                             v2States.cancel()
                         }

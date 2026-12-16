@@ -20,8 +20,7 @@ import io.github.stream29.kodex.cli.rpc.RpcGlobalSettings
 import io.github.stream29.kodex.cli.rpc.projectState
 import io.github.stream29.kodex.cli.rpc.rpcReconnectNotifications
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
-import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
+import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.CancellationException
@@ -54,8 +53,7 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     val reads = RpcCatalogReads(scope, global, settings.environments, notifications, initialGroupHeads)
     val accessBackendUrl = backendUrl?.let { url ->
         try {
-            validateRemoteBackendUrl(url, allowInsecureLoopback = true)
-            parseNormalizedBackendEndpoint(url).httpBaseUrl
+            validateBackendEndpoint(url).httpBaseUrl
         } catch (_: IllegalArgumentException) {
             null
         }

@@ -68,12 +68,8 @@ import kotlin.time.Instant
 val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("workspace file operations forward the exact target and return daemon metadata") {
         val listQuery = WorkspaceEntriesQuery("dev-env", "../docs", "/repo/src", maxEntries = 10)
-        val fileQuery = WorkspaceFileQuery("dev-env", "../docs/index.html", "/repo/src", maxBytes = 64L)
+        val fileQuery = WorkspaceFileQuery("dev-env", "../docs/index.html", "/repo/src")
         val listing = WorkspaceEntriesResult("/repo/docs", "/repo", emptyList(), truncated = false, totalCount = 0)
-        val preview = WorkspaceFileReadResult(
-            "/repo/docs/index.html", "text/html", WorkspaceFileKind.Html, 6L,
-            textContent = "<p>hi!", contentSha256 = "a".repeat(64),
-        )
         val opened = WorkspaceFileOpenLocalResult(started = false, message = "No graphical desktop session.")
 
         withServices(onPersistenceCreated = { persistence ->
@@ -83,11 +79,6 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                     return listing
                 }
 
-                override suspend fun readWorkspaceFile(query: WorkspaceFileQuery): WorkspaceFileReadResult {
-                    assertEquals(fileQuery, query)
-                    return preview
-                }
-
                 override suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult {
                     assertEquals(fileQuery, query)
                     return opened
@@ -95,7 +86,6 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             }
         }) { services, _ ->
             assertEquals(listing, services.global.listWorkspaceEntries(listQuery))
-            assertEquals(preview, services.global.readWorkspaceFile(fileQuery))
             assertEquals(opened, services.global.openWorkspaceFileLocally(fileQuery))
         }
     }
@@ -655,7 +645,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             assertTrue(global.deleteSchedule(created.scheduleId))
             assertNull(services.getSchedule(created.scheduleId))
 
-            assertEquals(FrontendErrorAdmission.Admitted, global.reportFrontendError("renderer hiccup"))
+            global.reportFrontendError("renderer hiccup")
+            assertFailsWith<IllegalArgumentException> { global.reportFrontendError("中".repeat(2731)) }
         }
     }
 

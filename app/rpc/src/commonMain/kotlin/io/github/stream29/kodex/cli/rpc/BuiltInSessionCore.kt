@@ -30,9 +30,9 @@ import io.github.stream29.kodex.backend.http.BusinessSseKeepaliveInterval
 import io.github.stream29.kodex.backend.http.BusinessSseMaxBackoff
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpCachedAgentStorage
-import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
+import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
-import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
+import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentTurnError
@@ -89,7 +89,7 @@ internal class BuiltInSessionCore(
     private val invalidate: (Throwable) -> Unit,
     private val jitter: () -> Double = { Random.nextDouble(0.8, 1.2) },
     private val notifications: RpcReconnectNotifications = RpcReconnectNotifications(),
-    val runtime: StatelessAgentBusiness = httpStatelessAgentBusiness(client),
+    val runtime: AgentBusiness = httpAgentBusiness(client),
     private val storageFactory: (() -> ObservableKodexAgentStorage)? = null,
     private val derivedRefreshWindow: Duration = DefaultDerivedRefreshWindow,
 ) {
@@ -253,8 +253,8 @@ internal class BuiltInSessionCore(
                     if (failure.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) notifications.onAuthExpired(failure)
                     coreSyncLogger.warn(failure) { "Agent #${agentId.value} $stream observations stopped." }
                     val reason = when (failure.businessErrorCode) {
-                        BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound().also { it.addSuppressed(failure) }
-                        BusinessErrorCode.SESSION_NOT_FOUND -> SessionNotFound().also { it.addSuppressed(failure) }
+                        BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound(failure)
+                        BusinessErrorCode.SESSION_NOT_FOUND -> SessionNotFound(failure)
                         else -> failure
                     }
                     initialized.completeExceptionally(reason)

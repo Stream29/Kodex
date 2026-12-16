@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
+import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -37,13 +39,14 @@ internal suspend fun CoroutineScope.bindHttpRuntime(
     liveErrors: SharedFlow<AgentTurnError>? = null,
     onOwnerInvalid: (Throwable) -> Unit,
     notifications: RpcReconnectNotifications = RpcReconnectNotifications(),
+    runtime: AgentBusiness = httpAgentBusiness(client),
 ): HttpBoundAgent {
     val job = SupervisorJob(coroutineContext.job)
     val owner = CoroutineScope(coroutineContext + job)
     val core = BuiltInSessionCore(owner, agentId, client, liveErrors, {
         job.cancel()
         onOwnerInvalid(it)
-    }, notifications = notifications)
+    }, notifications = notifications, runtime = runtime)
     return try {
         core.awaitInitial()
         HttpBoundAgent(agentId, owner, core)

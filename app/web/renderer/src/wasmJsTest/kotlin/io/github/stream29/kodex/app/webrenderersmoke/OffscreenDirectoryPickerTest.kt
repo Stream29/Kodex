@@ -24,7 +24,6 @@ import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.compose.rememberComposeDirectoryPickerRenderer
 import io.github.stream29.kodex.cli.pathpicker.*
 import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryContent
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -403,10 +402,10 @@ val offscreenDirectoryPickerTest by testSuite {
         val offlineId = "env-internal-offline"
         val onlineId = "env-internal-online"
         val offline = EnvironmentDescriptor(
-            EnvironmentId(offlineId), "Portable", OsPlatform.Macos, "", EnvironmentCapabilities(), EnvironmentStatus.Offline,
+            EnvironmentId(offlineId), "Portable", OsPlatform.Macos, "", EnvironmentStatus.Offline,
         )
         val online = EnvironmentDescriptor(
-            EnvironmentId(onlineId), "", OsPlatform.Linux, "Build host", EnvironmentCapabilities(), EnvironmentStatus.Online,
+            EnvironmentId(onlineId), "", OsPlatform.Linux, "Build host", EnvironmentStatus.Online,
         )
         val inventory = MutableStateFlow(listOf(offline, online))
         val opened = mutableListOf<Pair<String, String>>()

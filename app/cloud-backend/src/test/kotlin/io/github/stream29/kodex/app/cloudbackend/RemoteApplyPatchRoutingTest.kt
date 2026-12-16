@@ -367,7 +367,6 @@ private class PatchRoutingEnvironmentStore : EnvironmentConnectionStore {
             displayName = displayName,
             osPlatform = osPlatform,
             hostname = id.value,
-            capabilities = DefaultEnvironmentCapabilities,
             revokedAt = if (revoked) now else null,
             createdAt = now,
         )
@@ -381,7 +380,7 @@ private class PatchRoutingEnvironmentStore : EnvironmentConnectionStore {
     ): PersistedEnvironmentRecord = checkNotNull(records.compute(environmentId) { _, current ->
         current?.copy(displayName = displayName, osPlatform = osPlatform, hostname = hostname)
             ?: PersistedEnvironmentRecord(
-                environmentId, displayName, osPlatform, hostname, DefaultEnvironmentCapabilities,
+                environmentId, displayName, osPlatform, hostname,
                 createdAt = Clock.System.now(),
             )
     })

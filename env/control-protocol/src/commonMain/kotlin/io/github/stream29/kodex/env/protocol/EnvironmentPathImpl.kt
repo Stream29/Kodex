@@ -26,38 +26,26 @@ public actual fun validateRemoteBackendUrl(url: String, allowInsecureLoopback: B
         "Remote backend URL must not contain whitespace or control characters"
     }
 
-    val schemeSeparator = url.indexOf("://")
-    require(schemeSeparator > 0) { "Remote backend URL must include an explicit scheme: $url" }
+    val base = url.substringBefore('?').substringBefore('#')
+    validateBackendEndpoint(base, allowInsecureLoopback)
+    rejectSecretParamsInRemainder(url.substring(base.length))
+}
 
-    val scheme = url.substring(0, schemeSeparator).lowercase()
-    val isSecure = when (scheme) {
-        "https", "wss" -> true
-        "http", "ws" -> false
-        else -> throw IllegalArgumentException("Unsupported remote backend URL scheme '$scheme'")
-    }
-
-    val afterScheme = url.substring(schemeSeparator + 3)
-    val authorityEnd = afterScheme.indexOfAny(charArrayOf('/', '?', '#')).let { idx ->
-        if (idx == -1) afterScheme.length else idx
-    }
-    val authority = afterScheme.substring(0, authorityEnd)
-    val remainder = afterScheme.substring(authorityEnd)
-
-    require(authority.isNotEmpty()) { "Remote backend URL must include a host" }
-    require('@' !in authority) { "Remote backend URL must not contain embedded credentials" }
-
-    val host = parseHostFromAuthority(authority)
-    if (!isSecure) {
-        val isLoopback = isLoopbackHost(host)
-        require(isLoopback) {
-            "Insecure scheme '$scheme' is forbidden for non-loopback host '$host'"
+public actual fun validateBackendEndpoint(
+    rawUrl: String,
+    allowInsecureLoopback: Boolean,
+    stripAgentConnectSuffix: Boolean,
+): NormalizedBackendEndpoint {
+    val endpoint = parseNormalizedBackendEndpoint(rawUrl, stripAgentConnectSuffix)
+    if (!endpoint.isSecure) {
+        require(endpoint.host == "localhost" || endpoint.host == "127.0.0.1" || endpoint.host == "[::1]") {
+            "Plain HTTP and WS are forbidden for non-loopback backends."
         }
         require(allowInsecureLoopback) {
-            "Insecure loopback URL '$url' requires allowInsecureLoopback = true"
+            "Plain loopback connections require explicit development consent. Use HTTPS or WSS."
         }
     }
-
-    rejectSecretParamsInRemainder(remainder)
+    return endpoint
 }
 
 private fun normalizePosixPath(path: String): String {
@@ -106,42 +94,6 @@ private fun normalizeWindowsPath(path: String): String {
 
 private fun isAsciiLetter(ch: Char): Boolean = ch in 'a'..'z' || ch in 'A'..'Z'
 
-private fun parseHostFromAuthority(authority: String): String {
-    if (authority.startsWith("[")) {
-        val closingBracket = authority.indexOf(']')
-        require(closingBracket > 1) { "Invalid IPv6 host literal in authority '$authority'" }
-        val host = authority.substring(0, closingBracket + 1)
-        val trailing = authority.substring(closingBracket + 1)
-        if (trailing.isNotEmpty()) {
-            require(trailing.startsWith(":")) { "Unexpected characters after IPv6 host in '$authority'" }
-            validatePort(trailing.substring(1))
-        }
-        return host
-    }
-
-    val colonIndex = authority.indexOf(':')
-    if (colonIndex == -1) {
-        return authority
-    }
-    require(authority.indexOf(':', startIndex = colonIndex + 1) == -1) {
-        "Invalid host/port syntax in authority '$authority'"
-    }
-    val host = authority.substring(0, colonIndex)
-    require(host.isNotEmpty()) { "Missing host in authority '$authority'" }
-    validatePort(authority.substring(colonIndex + 1))
-    return host
-}
-
-private fun validatePort(portText: String) {
-    val port = portText.toIntOrNull()
-    require(port != null && port in 1..65535) { "Invalid port '$portText'" }
-}
-
-private fun isLoopbackHost(host: String): Boolean {
-    val normalized = host.lowercase()
-    return normalized == "localhost" || normalized == "127.0.0.1" || normalized == "[::1]"
-}
-
 private fun rejectSecretParamsInRemainder(remainder: String) {
     val queryStart = remainder.indexOf('?')
     if (queryStart != -1) {
@@ -179,7 +131,7 @@ public actual fun parseNormalizedBackendEndpoint(
 ): NormalizedBackendEndpoint {
     val trimmed = rawUrl.trim()
     require(trimmed.isNotEmpty()) { "Backend URL must not be blank." }
-    require(trimmed.none { ch -> ch <= ' ' || ch == '?' || ch == '#' || ch == '@' || ch == '\\' || ch.code == 0x7F }) {
+    require(trimmed.none { ch -> ch.isWhitespace() || ch.isISOControl() || ch == '?' || ch == '#' || ch == '@' || ch == '\\' }) {
         "Backend URL must not contain query, fragment, credentials, or whitespace."
     }
     val schemeIndex = trimmed.indexOf("://")

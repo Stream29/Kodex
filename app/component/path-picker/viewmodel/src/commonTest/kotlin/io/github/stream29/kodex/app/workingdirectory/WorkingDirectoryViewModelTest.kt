@@ -4,7 +4,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryDependencies
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -161,7 +160,7 @@ val workingDirectoryViewModelTest by testSuite {
 }
 
 private fun environment(id: String, status: EnvironmentStatus = EnvironmentStatus.Online) =
-    EnvironmentDescriptor(EnvironmentId(id), "Public $id", OsPlatform.Linux, "test", EnvironmentCapabilities(), status)
+    EnvironmentDescriptor(EnvironmentId(id), "Public $id", OsPlatform.Linux, "test", status)
 
 private class CountingBrowser : DirectoryPickerViewModel {
     override val state = MutableStateFlow(DirectoryPickerState(loadState = DirectoryPickerLoadState.Loading(1, "/start")))

@@ -35,7 +35,7 @@ internal fun CliHandlers.registerCliAgentSqlCommand(
             throw cancelled
         } catch (rejected: BusinessRejected) {
             when (rejected.code) {
-                BusinessErrorCode.FORBIDDEN, BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER ->
+                BusinessErrorCode.FORBIDDEN ->
                     sqlFailure(AgentSqlError.DENIED, "Agent SQL is not permitted for this caller.", HttpStatusCode.Forbidden)
                 else -> sqlFailure(
                     AgentSqlError.UNAVAILABLE, "Agent SQL request failed (${rejected.code.name}).",

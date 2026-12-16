@@ -437,7 +437,6 @@ private fun newSessionEnvironment(id: String, status: EnvironmentStatus, display
         displayName = displayName,
         osPlatform = OsPlatform.Linux,
         hostname = "$id.local",
-        capabilities = EnvironmentCapabilities(),
         status = status,
     )
 

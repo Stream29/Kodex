@@ -23,8 +23,6 @@ import io.github.stream29.kodex.app.application.contract.SubagentsSidebarState
 import io.github.stream29.kodex.app.application.contract.TerminalSessionsRetry
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
-import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
-import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -36,7 +34,6 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRe
 import io.github.stream29.kodex.cli.app.withFrontendApplication
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -243,7 +240,6 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 }
                 assertNull(agent.latestResponseTpsSample.value)
                 assertEquals(0, http.count("A66"))
-                assertEquals(0, http.count("A35"))
                 assertEquals(1, http.count("A10:ask"))
                 assertEquals(1, http.count("A10:settings"))
 
@@ -268,7 +264,6 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 http.clearFailure("G71")
                 assertIs<TerminalSessionsRetry>(agent.terminals.loadState).retry(failedTerminals)
                 withTimeout(5.seconds) { agent.terminals.loadState.first { it == AgentTerminalsLoadState.Loaded } }
-                assertEquals(0, http.count("G64"))
                 assertEquals(2, http.count("G71"))
                 http.clearFailure("A10:token")
                 http.clearFailure("A10:sample")
@@ -611,7 +606,7 @@ private class GatedSessionHttp(
 ) : BusinessHttpClient {
     private val env = EnvironmentDescriptor(
         EnvironmentId("local"), "local", OsPlatform.Linux, "local",
-        EnvironmentCapabilities(), EnvironmentStatus.Online,
+        EnvironmentStatus.Online,
     )
     private val ts = Instant.fromEpochMilliseconds(1_700_000_000_000L)
     private val settingsCommit = IndexedAgentCommit(
@@ -711,7 +706,7 @@ private class GatedSessionHttp(
         mayRetry: () -> Boolean,
     ): R {
         val key = routeKey(route, body)
-        if (key in setOf("A66", S.stateAt.id, S.submit.id, "A35", "G64", "A10:ask", "A10:settings", "A10:token", "A10:sample")) {
+        if (key in setOf("A66", S.stateAt.id, S.submit.id, "A10:ask", "A10:settings", "A10:token", "A10:sample")) {
             enteredRoutesState.update { it + key }
         }
         gates[key]?.let { gate ->
@@ -796,19 +791,8 @@ private class GatedSessionHttp(
                     )
                 }
             }
-            G.listEnvironmentTerminals.id -> error("The frontend must bootstrap terminals with G71 only")
             S.submit.id -> TurnControlAccepted((body as TurnControlRequests.Submit).commandId)
             S.stateAt.id -> AgentStateSnapshot.AssistantFinal
-            A.getWorkspace.id -> AgentCwd("local", "/workspace")
-            A.getSessionName.id -> BusinessRequests.SessionName(
-                when ((parameters as BusinessParameters.Agent).agentId) {
-                    SessionAId -> "Alpha Session"
-                    SessionBId -> "Beta Session"
-                    else -> null
-                },
-            )
-            A.countCommitsIn.id -> 0
-            A.getFirstCommitsIn.id -> emptyList<IndexedAgentCommit>()
             A.getLastCommitsIn.id -> {
                 val req = body as BusinessRequests.HistoryPage
                 val commits = if ((parameters as BusinessParameters.Agent).agentId == SessionAId) timeline.value else secondTimeline
@@ -878,6 +862,4 @@ private class GatedSessionHttp(
     }
 
     override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
-    override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
-        awaitCancellation()
 }

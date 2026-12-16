@@ -12,12 +12,9 @@ import io.github.stream29.kodex.rpc.client.http.BusinessHttpRequest
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpResponse
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessUrl
-import io.github.stream29.kodex.rpc.contract.http.TurnControlRoute
 import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.github.stream29.kodex.rpc.inmemory.InMemoryBusinessHttpTransport.Response
-import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
@@ -30,7 +27,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.serialization.KSerializer
 
 internal fun rejectFakeRoute(code: BusinessErrorCode): Nothing = throw FakeRouteRejection(code)
 
@@ -61,17 +57,6 @@ internal class FakeBusinessRoutes(private val protocolVersion: String) {
         }
     }
 
-    fun <P, B> unary(route: TurnControlRoute<P, B>, handler: suspend (P, B) -> TurnControlAccepted) {
-        register(route.id, route.method, route.pathTemplate, route.url, route.requestSerializer) {
-            request, parameters, body ->
-            val receipt = handler(parameters, body)
-            Response(
-                route.status, BusinessJsonContentType, request.requestId,
-                flowOf(BusinessJson.encode(route.responseSerializer, receipt).encodeToByteArray()),
-            )
-        }
-    }
-
     fun <P, B, R> stream(route: BusinessHttpRoute<P, B, R>, handler: suspend (P, B) -> Flow<R>) {
         val event = checkNotNull(route.response.event) { "Expected SSE route ${route.id}" }
         register(route) { request, parameters, body ->
@@ -91,21 +76,15 @@ internal class FakeBusinessRoutes(private val protocolVersion: String) {
     private fun <P, B, R> register(
         route: BusinessHttpRoute<P, B, R>,
         respond: suspend (BusinessHttpRequest, P, B) -> Response,
-    ) = register(route.id, route.method, route.pathTemplate, route.url, route.requestSerializer, respond)
-
-    private fun <P, B> register(
-        id: String,
-        method: BusinessHttpMethod,
-        template: String,
-        url: BusinessUrl<P>,
-        serializer: KSerializer<B>?,
-        respond: suspend (BusinessHttpRequest, P, B) -> Response,
     ) {
+        val method = route.method
+        val template = route.pathTemplate
+        val serializer = route.requestSerializer
         val segments = template.split('/')
-        check(routes.none { it.method == method && it.segments == segments }) { "Duplicate route $id" }
+        check(routes.none { it.method == method && it.segments == segments }) { "Duplicate route ${route.id}" }
         routes += Route(method, segments) { request, path, query ->
             check(request.protocol == protocolVersion)
-            val parameters = url.decode(path, query)
+            val parameters = route.url.decode(path, query)
             // Bodyless descriptors bind Unit. The public route registry supplies the type.
             @Suppress("UNCHECKED_CAST")
             val body = if (serializer == null) Unit as B else BusinessJson.decode(serializer, checkNotNull(request.body))

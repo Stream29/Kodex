@@ -8,16 +8,14 @@ import io.github.stream29.kodex.clientagent.ClientAgentDaemonOptions
 import io.github.stream29.kodex.clientagent.ClientAgentEnrollOptions
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginTarget
-import io.github.stream29.kodex.clientagent.clientAgentWebSocketUrl
 import io.github.stream29.kodex.clientagent.defaultKodexAuthFile
 import io.github.stream29.kodex.clientagent.executeClientAgentEnroll
 import io.github.stream29.kodex.clientagent.executeClientAgentRegister
 import io.github.stream29.kodex.clientagent.executeClientAgentRun
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
-import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
-import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
+import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
+import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.writePrivateStringAtomically
@@ -118,8 +116,8 @@ internal suspend fun executeCliConfigCommand(
     fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
     verifyConnection: suspend (backendUrl: String, token: String) -> Unit = { backendUrl, token ->
         preflightCloudBackendSession(backendUrl, token)
-        withCloudNativeGlobalBusiness(backendUrl, token, ::httpOAuthAttemptBusiness) { global ->
-            global.listProviders()
+        withCloudNativeBusinessClient(backendUrl, token) { http ->
+            httpGlobalBusiness(http).listProviders()
         }
     },
     writeStdout: (String) -> Unit = ::println,
@@ -133,10 +131,12 @@ internal suspend fun executeCliConfigCommand(
             val noVerify = command.arguments.flag("--no-verify")
             val normalizedUrl = resolveClientLoginBackendUrl(command.backend?.backendUrl, configPath, env, fileSystem)
                 ?: login.promptForBackendUrl(options)
-            val validatedToken = token ?: login.login(
+            val allowLoopback = allowCliLoopback(env)
+            val validatedToken = token?.also { validateBackendEndpoint(normalizedUrl, allowLoopback) } ?: login.login(
                 normalizedUrl,
                 CloudDeviceLoginTarget(CloudDeviceLoginRole.Frontend, "Kodex CLI"),
                 options,
+                allowInsecureLoopback = allowLoopback,
             )
             if (!noVerify) {
                 if (token != null) {
@@ -324,20 +324,15 @@ private suspend fun authorizeDaemonRegistration(
         ?: throw IllegalArgumentException("Missing --backend-url (or KODEX_AGENT_BACKEND_URL).")
     val path = options.configPath?.let(::Path) ?: defaultKodexAuthFile(env)
     val existing = ClientAgentConfigStore.loadAuth(path)?.daemon
-    val sameTarget = existing?.takeIf {
-        it.environmentId == id &&
-            clientAgentWebSocketUrl(it.backendUrl, it.allowInsecureLoopback) ==
-            clientAgentWebSocketUrl(backendUrl, options.allowInsecureLocal || it.allowInsecureLoopback)
-    }
+    val sameTarget = existing?.takeIf { it.matchesTarget(backendUrl, id.value) }
     val allowInsecure = options.allowInsecureLocal || (sameTarget?.allowInsecureLoopback == true)
-    validateRemoteBackendUrl(backendUrl, allowInsecure)
+    val authUrl = validateBackendEndpoint(backendUrl, allowInsecure, stripAgentConnectSuffix = true).httpBaseUrl
     val displayName = options.displayName ?: sameTarget?.displayName
         ?: env("KODEX_AGENT_NAME")?.trim()?.takeIf(String::isNotEmpty) ?: id.value
     require(displayName.isNotBlank()) { "Environment display name must not be blank." }
     options.hostname?.let { require(it.isNotBlank()) { "Hostname must not be blank." } }
     options.expectedBackendInstanceId?.let(::BackendInstanceId)
     val label = displayName.trim().takeIf { it.length <= 128 && it.none(Char::isISOControl) } ?: id.value
-    val authUrl = parseNormalizedBackendEndpoint(backendUrl, stripAgentConnectSuffix = true).httpBaseUrl
     val token = login.login(
         authUrl,
         CloudDeviceLoginTarget(CloudDeviceLoginRole.Agent, label, id.value),

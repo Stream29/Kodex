@@ -47,14 +47,10 @@ import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.businessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
-import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
-import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
-import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.FrontendBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
-import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
@@ -84,12 +80,9 @@ import kotlin.time.Duration.Companion.seconds
 /** Typed HTTP business clients wired to the in-memory stateless backend. */
 public class FixtureBusinessServices(
     override val global: GlobalBusiness,
-    public val runtime: AgentBusiness,
-    public val stateless: StatelessAgentBusiness,
+    override val agent: AgentBusiness,
     public val httpClient: BusinessHttpClient,
-) : FrontendBusiness {
-    override val agent: AgentBusiness get() = runtime
-}
+) : FrontendBusiness
 
 /** Complete real stateless backend, JSON/SSE in-memory HTTP transport and frontend views, with only external APIs mocked. */
 public class RpcFrontendFixture internal constructor(
@@ -187,11 +180,9 @@ public suspend fun startRpcFrontendFixture(
                 seed = { repository -> seed(repository, resolvedRoot) },
             ) { backend ->
                 val httpClient = businessHttpClient("9.8.7", inMemoryBackendBusinessTransport(backend))
-                val oauth = httpOAuthAttemptBusiness(httpClient)
-                val globalBusiness = httpGlobalBusiness(httpClient, oauth)
-                val agentBusiness = httpAgentBusiness(httpClient, httpAgentPreview(httpClient))
-                val statelessBusiness = httpStatelessAgentBusiness(httpClient)
-                val services = FixtureBusinessServices(globalBusiness, agentBusiness, statelessBusiness, httpClient)
+                val globalBusiness = httpGlobalBusiness(httpClient)
+                val agentBusiness = httpAgentBusiness(httpClient)
+                val services = FixtureBusinessServices(globalBusiness, agentBusiness, httpClient)
                 val failures = MutableStateFlow<List<Throwable>>(emptyList())
                 val dispatcher = frontendDispatcher ?: Dispatchers.Default
                 var capturedViews: RpcSessionViews? = null

@@ -1,8 +1,7 @@
 package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.env.protocol.TokenRole
-import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
-import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
+import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.expectSuccess
@@ -47,7 +46,7 @@ public actual suspend fun requestCloudDeviceLogin(
     target: CloudDeviceLoginTarget,
     allowInsecureLoopback: Boolean,
 ): CloudDeviceLoginChallenge {
-    val endpoint = loginEndpoint(backendUrl, allowInsecureLoopback)
+    val endpoint = validateBackendEndpoint(backendUrl, allowInsecureLoopback, stripAgentConnectSuffix = true).httpBaseUrl
     return withCloudLoginHttp { CloudDeviceLoginTransport(endpoint, it).start(target) }
 }
 
@@ -61,15 +60,8 @@ public actual suspend fun loginCloudDeviceWithPassword(
     target: CloudDeviceLoginTarget,
     allowInsecureLoopback: Boolean,
 ): String {
-    val endpoint = loginEndpoint(backendUrl, allowInsecureLoopback)
+    val endpoint = validateBackendEndpoint(backendUrl, allowInsecureLoopback, stripAgentConnectSuffix = true).httpBaseUrl
     return withCloudLoginHttp { CloudDeviceLoginTransport(endpoint, it).password(username, password, target) }
-}
-
-private fun loginEndpoint(raw: String, allowInsecureLoopback: Boolean): String {
-    val endpoint = parseNormalizedBackendEndpoint(raw, stripAgentConnectSuffix = true)
-    // Unlike a pre-existing token, passwords must never traverse remote plain HTTP.
-    validateRemoteBackendUrl(endpoint.httpBaseUrl, allowInsecureLoopback)
-    return endpoint.httpBaseUrl
 }
 
 private suspend fun <T> withCloudLoginHttp(block: suspend (HttpClient) -> T): T {

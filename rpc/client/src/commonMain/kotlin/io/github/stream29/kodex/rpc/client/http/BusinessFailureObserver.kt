@@ -2,7 +2,6 @@ package io.github.stream29.kodex.rpc.client.http
 
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import kotlinx.coroutines.flow.Flow
@@ -39,7 +38,4 @@ private class ObservedCalls(
 
     override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> =
         observeFlow { delegate.oauthAttemptStates(ref) }
-
-    override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
-        observe { delegate.followText(start, isCurrent, apply) }
 }

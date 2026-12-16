@@ -140,5 +140,4 @@ private fun McpClientFailureReason.settingsLabel(): String = when (this) {
     McpClientFailureReason.ConnectionLost -> "Failed: Connection lost"
     McpClientFailureReason.ToolCatalog -> "Failed: Tool catalog"
     McpClientFailureReason.EnvironmentOffline -> "Environment offline"
-    McpClientFailureReason.EnvironmentUnsupported -> "Environment unsupported"
 }

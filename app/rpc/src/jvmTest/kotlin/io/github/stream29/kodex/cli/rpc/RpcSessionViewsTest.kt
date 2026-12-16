@@ -30,8 +30,6 @@ import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.client.test.withFixtureResponseReadTiming
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
-import io.github.stream29.kodex.rpc.client.http.HttpAgentPreview
-import io.github.stream29.kodex.rpc.client.http.OAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.update
@@ -48,16 +46,12 @@ import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
-import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
-import io.github.stream29.kodex.rpc.models.OAuthTarget
-import io.github.stream29.kodex.rpc.models.TextKey
 import io.github.stream29.kodex.app.test.InMemorySettingsPersistence
 import io.github.stream29.kodex.app.test.withInMemoryBackendServices
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
@@ -770,7 +764,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertSame(shell, registry.terminals.value[firstRef])
                 directory.value = listOf(EnvironmentDescriptor(
                     EnvironmentId("env-1"), "Renamed ThinkPad", OsPlatform.Linux, "thinkpad",
-                    EnvironmentCapabilities(), EnvironmentStatus.Online,
+                    EnvironmentStatus.Online,
                 ))
                 val renamed = registry.terminals.first { it[firstRef]?.environmentName == "Renamed ThinkPad" }.getValue(firstRef)
                 assertSame(shell.lifecycle, renamed.lifecycle)
@@ -1060,7 +1054,6 @@ private fun openHttpTerminalTestViews(
             Kernel.reopenAgent -> io.github.stream29.kodex.rpc.models.AgentReopenReceipt(
                 (parameters as io.github.stream29.kodex.rpc.contract.http.BusinessParameters.Agent).agentId, true,
             )
-            Kernel.head -> head.value
             Kernel.stateAt -> state.value
             A.countCommitsIn -> {
                 val query = body as io.github.stream29.kodex.rpc.contract.http.BusinessRequests.HistoryCount
@@ -1074,8 +1067,6 @@ private fun openHttpTerminalTestViews(
                     emptyList()
                 }
             }
-            A.getWorkspace -> io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd("env-1", "/work")
-            A.getSessionName -> io.github.stream29.kodex.rpc.contract.http.BusinessRequests.SessionName(null)
             G.isRootAgent -> true
             G.killEnvironmentTerminal -> onKill((parameters as BusinessParameters.Terminal).ref)
             else -> error("Unexpected unary ${route.id}")
@@ -1094,24 +1085,11 @@ private fun openHttpTerminalTestViews(
         } as Flow<R>
 
         override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
-        override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) = Unit
-    }
-    val preview = object : HttpAgentPreview {
-        override suspend fun getState(agentId: AgentId) = state.value
-        override fun getStateFlow(agentId: AgentId) = flow { emit(state.value); awaitCancellation() }
-        override fun followText(agentId: AgentId, nonce: Long, textKey: TextKey, offset: UInt): Flow<String> = emptyFlow()
-    }
-    val oauth = object : OAuthAttemptBusiness {
-        override suspend fun startOAuthAttempt(target: OAuthTarget): OAuthAttemptStarted = error("Unused")
-        override suspend fun getOAuthAttempt(ref: AttemptRef): OAuthAttemptState = error("Unused")
-        override fun observeOAuthAttempt(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
-        override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = Unit
-        override suspend fun cancelOAuthAttempt(ref: AttemptRef) = Unit
     }
     return openHttpSessionViews(
         scope,
-        httpGlobalBusiness(http, oauth),
-        httpAgentBusiness(http, preview),
+        httpGlobalBusiness(http),
+        httpAgentBusiness(http),
         http,
         models = MutableStateFlow(emptyList()),
         reportUnhandledError = { throw it },

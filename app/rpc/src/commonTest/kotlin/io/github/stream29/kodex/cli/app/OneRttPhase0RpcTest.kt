@@ -15,7 +15,6 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupS
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -31,7 +30,6 @@ import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
-import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -62,7 +60,6 @@ class OneRttPhase0RpcTest {
             displayName = "Old Host",
             osPlatform = OsPlatform.Linux,
             hostname = "old.local",
-            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Online,
         )
         val envRecent = EnvironmentDescriptor(
@@ -70,7 +67,6 @@ class OneRttPhase0RpcTest {
             displayName = "Recent Host",
             osPlatform = OsPlatform.Macos,
             hostname = "recent.local",
-            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Online,
         )
         val settingsEntered = CompletableDeferred<Unit>()
@@ -141,7 +137,7 @@ class OneRttPhase0RpcTest {
                     true
                 }
                 G.validateDirectory -> DirectoryValidationResult.Directory((body as DirectoryQuery).path)
-                G.reportFrontendError -> FrontendErrorAdmission.Admitted
+                G.reportFrontendError -> Unit
                 A.renameSession -> {
                     val agentParam = parameters as BusinessParameters.Agent
                     val renameBody = body as BusinessRequests.RenameSession
@@ -177,11 +173,6 @@ class OneRttPhase0RpcTest {
             }
 
             override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
-            override suspend fun followText(
-                start: BusinessParameters.Output,
-                isCurrent: () -> Boolean,
-                apply: (UInt, String) -> Unit,
-            ) = error("Unused")
         }
 
         val startup = async {
@@ -230,7 +221,6 @@ class OneRttPhase0RpcTest {
             displayName = "Host 1",
             osPlatform = OsPlatform.Linux,
             hostname = "host1.local",
-            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Online,
         )
         val nonces = MutableSharedFlow<Long>(replay = 1, extraBufferCapacity = 8)
@@ -251,7 +241,7 @@ class OneRttPhase0RpcTest {
                 }
                 G.listTaskSessions -> UnifiedTasksSnapshot(emptyList())
                 G.validateDirectory -> DirectoryValidationResult.Directory((body as DirectoryQuery).path)
-                G.reportFrontendError -> FrontendErrorAdmission.Admitted
+                G.reportFrontendError -> Unit
                 else -> error("Unexpected unary route: ${route.id}")
             } as R
 
@@ -279,11 +269,6 @@ class OneRttPhase0RpcTest {
             }
 
             override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
-            override suspend fun followText(
-                start: BusinessParameters.Output,
-                isCurrent: () -> Boolean,
-                apply: (UInt, String) -> Unit,
-            ) = error("Unused")
         }
 
         withFrontendApplication(httpFrontendServices(http), workingDirectory = "/repo") { app ->

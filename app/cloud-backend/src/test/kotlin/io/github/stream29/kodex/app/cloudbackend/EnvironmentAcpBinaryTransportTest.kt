@@ -73,7 +73,6 @@ private class OfflineEnvironmentConnectionStore(
             displayName = displayName,
             osPlatform = osPlatform,
             hostname = hostname,
-            capabilities = DefaultEnvironmentCapabilities,
             revokedAt = existing?.revokedAt,
             lastHeartbeatAt = existing?.lastHeartbeatAt,
             createdAt = existing?.createdAt ?: Instant.fromEpochMilliseconds(1_000L),

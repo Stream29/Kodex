@@ -241,7 +241,6 @@ private class HookRenderPorts : HookSettingsDependencies {
                 displayName = "Local",
                 osPlatform = io.github.stream29.kodex.env.protocol.OsPlatform.Linux,
                 hostname = "local.host",
-                capabilities = io.github.stream29.kodex.env.protocol.EnvironmentCapabilities(),
                 status = io.github.stream29.kodex.env.protocol.EnvironmentStatus.Online,
             ),
         ),

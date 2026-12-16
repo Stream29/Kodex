@@ -6,14 +6,12 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.FileKind
-import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileReadOutcome
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
 import io.github.stream29.kodex.rpc.models.WorkspaceEntry
 import io.github.stream29.kodex.rpc.models.WorkspaceEntryKind
 import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
 import io.github.stream29.kodex.rpc.models.WorkspaceFileQuery
-import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
 import io.github.stream29.kodex.rpc.server.BackendWorkspaceFiles
 
 internal class CloudWorkspaceFiles(
@@ -45,21 +43,6 @@ internal class CloudWorkspaceFiles(
         )
     }
 
-    override suspend fun readWorkspaceFile(query: WorkspaceFileQuery): WorkspaceFileReadResult {
-        if (query.maxBytes <= 0) rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Preview byte limit must be positive.")
-        val limit = minOf(query.maxBytes, WorkspacePreviewMaxBytes)
-        val file = gateway(query.environmentId).readFileBytes(query.path, limit, query.workingDirectory).requireValue()
-        return when (val outcome = file.outcome) {
-            is FileReadOutcome.Completed ->
-                workspaceFilePreview(outcome.stat.canonicalPath, checkNotNull(file.bytes), outcome.sha256, limit)
-            is FileReadOutcome.TooLarge -> workspaceFileTooLarge(
-                outcome.stat.canonicalPath, checkNotNull(outcome.stat.sizeBytes), limit,
-            )
-            is FileReadOutcome.RevisionMismatch ->
-                rejectBusiness(BusinessErrorCode.INTERNAL, "Daemon rejected an unconditional file read.")
-        }
-    }
-
     override suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult {
         val opened = gateway(query.environmentId).openFileLocally(
             EnvironmentOperation.OpenFileLocally(query.path, query.workingDirectory),
@@ -67,7 +50,7 @@ internal class CloudWorkspaceFiles(
         return WorkspaceFileOpenLocalResult(opened.started, opened.message)
     }
 
-    private fun gateway(rawId: String): RemoteEnvironmentExecutionGateway {
+    fun gateway(rawId: String): RemoteEnvironmentExecutionGateway {
         val id = try {
             EnvironmentId(rawId)
         } catch (failure: IllegalArgumentException) {
@@ -78,13 +61,14 @@ internal class CloudWorkspaceFiles(
     }
 }
 
-private fun <T> RemoteExecutionResult<T>.requireValue(sideEffecting: Boolean = false): T =
+internal fun <T> RemoteExecutionResult<T>.requireValue(sideEffecting: Boolean = false): T =
     when (this) {
         is RemoteExecutionResult.Success -> value
         is RemoteExecutionResult.Failure -> {
             val code = when (val terminal = state) {
                 is RemoteCallState.FailedToolError -> when (terminal.code) {
-                    "RESULT_TYPE_MISMATCH" -> BusinessErrorCode.INTERNAL
+                    "RESULT_TYPE_MISMATCH", "FILE_TRANSFER_FAILED" -> BusinessErrorCode.INTERNAL
+                    "FILE_TRANSFER_TIMEOUT" -> BusinessErrorCode.DEADLINE_EXCEEDED
                     else -> BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY
                 }
                 else -> BusinessErrorCode.UNAVAILABLE

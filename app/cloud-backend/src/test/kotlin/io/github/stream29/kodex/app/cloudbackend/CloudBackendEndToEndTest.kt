@@ -23,6 +23,7 @@ import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.ChangeAccessPassword
 import io.github.stream29.kodex.rpc.models.CreateAccessDeviceToken
+import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.ktor.client.HttpClient
@@ -67,13 +68,13 @@ private val E2eJson = Json { ignoreUnknownKeys = true }
 
 private data class CloudTlsE2eHarness(
     val lease: IsolatedCloudStorageLease,
+    val services: BackendServices,
     val tokenStore: PostgresDeviceTokenStore,
     val handle: CloudBackendHandle,
     val certFile: File,
     val client: HttpClient,
 ) {
     val baseHttps: String get() = "https://127.0.0.1:${handle.boundPort}"
-    val baseWss: String get() = "wss://127.0.0.1:${handle.boundPort}"
 }
 
 internal suspend fun <T> withCloudStorageAndTurns(
@@ -157,6 +158,7 @@ private suspend fun withCloudTlsE2eServer(
                     block(
                         CloudTlsE2eHarness(
                             lease = lease,
+                            services = services,
                             tokenStore = tokenStore,
                             handle = handle,
                             certFile = cert.certFile,
@@ -439,7 +441,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
         }
     }
 
-    test("Direct TLS HTTPS/WSS enforces cookie auth, /rpc/v1 426, Origin gate, Bearer/Cookie business with PG kodex_sql_ro, revocation, and logout") {
+    test("Direct TLS enforces cookie auth, Origin gate, Bearer/Cookie business, revocation, and logout; PG kodex_sql_ro limits service queries") {
         withTimeout(90.seconds) {
             withCloudTlsE2eServer(
                 adminPool = adminPool(),
@@ -449,7 +451,6 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
             ) { harness ->
                 val client = harness.client
                 val baseHttps = harness.baseHttps
-                val baseWss = harness.baseWss
                 val tokenStore = harness.tokenStore
                 val certFile = harness.certFile
                 val handle = harness.handle
@@ -513,34 +514,29 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                 assertEquals("e2e-laptop", authSessionJson.getValue("token_label").jsonPrimitive.content)
                 assertFalse("working_directory" in authSessionJson)
 
-                // Retired /rpc/v1 returns 426 Upgrade Required; HTTP /api/* enforces auth (401) and origin (403)
-                assertRpcV1Retired426(client, baseHttps, baseWss) {
-                    header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
-                }
-
-                val noAuthApi = client.get("$baseHttps/api/settings/backend") { testBusinessProtocol() }
+                val noAuthApi = client.get("$baseHttps/api/providers") { testBusinessProtocol() }
                 assertEquals(HttpStatusCode.Unauthorized, noAuthApi.status)
 
-                val evilOriginApi = client.get("$baseHttps/api/settings/backend") {
+                val evilOriginApi = client.get("$baseHttps/api/providers") {
                     testBusinessProtocol()
                     header(HttpHeaders.Cookie, cookiePair)
                     header(HttpHeaders.Origin, "https://evil.example")
                 }
                 assertEquals(HttpStatusCode.Forbidden, evilOriginApi.status)
 
-                val missingOriginApi = client.get("$baseHttps/api/settings/backend") {
+                val missingOriginApi = client.get("$baseHttps/api/providers") {
                     testBusinessProtocol()
                     header(HttpHeaders.Cookie, cookiePair)
                 }
                 assertEquals(HttpStatusCode.Forbidden, missingOriginApi.status)
 
-                // Business HTTP/SSE over HTTPS using Bearer Token + PG kodex_sql_ro queryAgentSql
+                // Business HTTP/SSE over HTTPS using a Bearer token.
                 var createdSessionId = 0
                 withTestBearerBusiness(baseHttps, issued.plaintextToken, certFile) { ports ->
                     val global = ports.global
                     val agent = ports.agent
 
-                    assertTrue(global.getEnvironments().isEmpty())
+                    assertTrue(global.getEnvironmentsFlow().first().isEmpty())
                     assertTrue(global.listPasskeys().isEmpty())
                     val rpcIssued = global.createDeviceToken(
                         CreateAccessDeviceToken("issued via RPC", AccessDeviceRole.Frontend, expiresInDays = 7),
@@ -562,21 +558,21 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                         acceptsDirectory = { it == daemonCwd },
                         httpClient = client,
                     ) {
-                        val environment = global.getEnvironments().single()
+                        val environment = global.getEnvironmentsFlow().first().single()
                         assertEquals(daemonId, environment.environmentId)
                         assertEquals(EnvironmentStatus.Online, environment.status)
 
                         val sessionId = global.spawnTestSession(daemonCwd, daemonId.value)
                         createdSessionId = sessionId.value
                         assertTrue(global.isRootAgent(sessionId))
-                        assertEquals(daemonId.value, agent.getWorkspace(sessionId).environmentId)
+                        assertEquals(daemonId.value, agent.currentSettings(sessionId).cwd.environmentId)
 
                         val catalog = global.listTaskSessions().entries
                         assertTrue(catalog.any { it.rootAgentId == sessionId })
-                        assertTrue(ports.turns.getHead(sessionId).headIndex >= 0)
+                        assertTrue(agent.observeHead(sessionId).first().headIndex >= 0)
 
-                        // Real PG kodex_sql_ro query over Business HTTP
-                        val sqlRes = global.queryAgentSql(
+                        // The CLI executes SQL through the in-process backend service.
+                        val sqlRes = harness.services.global.queryAgentSql(
                             "SELECT agent_id, root_agent_id FROM agents WHERE agent_id = ${sessionId.value}",
                         )
                         assertNull(sqlRes.error, "Expected SQL query to succeed: $sqlRes")
@@ -585,9 +581,9 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                         assertEquals(1, sqlRes.rows?.size)
 
                         // Private table denied by kodex_sql_ro
-                        val deniedRes = global.queryAgentSql("SELECT * FROM schedules")
+                        val deniedRes = harness.services.global.queryAgentSql("SELECT * FROM schedules")
                         assertEquals(AgentSqlError.DENIED, deniedRes.error?.code)
-                        val authTable = global.queryAgentSql("SELECT * FROM cloud_admin_user")
+                        val authTable = harness.services.global.queryAgentSql("SELECT * FROM cloud_admin_user")
                         assertEquals(AgentSqlError.DENIED, authTable.error?.code)
                         assertTrue(global.revokeDeviceToken(daemonToken.metadata.id))
                         withTimeout(3.seconds) {
@@ -629,13 +625,13 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                         .jsonObject.getValue("authenticated").jsonPrimitive.boolean,
                 )
 
-                val revokedBearerApi = client.get("$baseHttps/api/settings/backend") {
+                val revokedBearerApi = client.get("$baseHttps/api/providers") {
                     testBusinessProtocol()
                     header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
                 }
                 assertEquals(HttpStatusCode.Unauthorized, revokedBearerApi.status)
 
-                val revokedCookieApi = client.get("$baseHttps/api/settings/backend") {
+                val revokedCookieApi = client.get("$baseHttps/api/providers") {
                     testBusinessProtocol()
                     header(HttpHeaders.Cookie, cookiePair)
                     header(HttpHeaders.Origin, baseHttps)
@@ -644,14 +640,14 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
 
                 withTestBearerBusiness(baseHttps, issued.plaintextToken, certFile) { ports ->
                     val failure = assertFailsWith<BusinessCallException> {
-                        ports.global.getSettings()
+                        ports.global.listProviders()
                     }
                     val reported = assertIs<BusinessCallFailure.Reported>(failure.failure)
                     assertEquals(BusinessErrorCode.UNAUTHENTICATED, reported.error.code)
                 }
                 withTestCookieBusiness(baseHttps, cookiePair, certFile) { ports ->
                     val failure = assertFailsWith<BusinessCallException> {
-                        ports.global.getSettings()
+                        ports.global.listProviders()
                     }
                     val reported = assertIs<BusinessCallFailure.Reported>(failure.failure)
                     assertEquals(BusinessErrorCode.UNAUTHENTICATED, reported.error.code)
@@ -737,7 +733,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                         val streamReported = assertIs<BusinessCallFailure.Reported>(streamFailure.failure)
                         assertEquals(BusinessErrorCode.UNAUTHENTICATED, streamReported.error.code)
                         val callFailure = assertFailsWith<BusinessCallException> {
-                            browserGlobal.getSettings()
+                            browserGlobal.listProviders()
                         }
                         val callReported = assertIs<BusinessCallFailure.Reported>(callFailure.failure)
                         assertEquals(BusinessErrorCode.UNAUTHENTICATED, callReported.error.code)

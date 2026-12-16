@@ -13,7 +13,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessJson
-import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
+import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpStatelessSessionBusiness
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
@@ -62,7 +62,7 @@ internal val cloudBrowserBusinessTransportTest by testSuite {
     test("browser turn controls require 202 and the matching command ID") {
         withBrowserFetch { fixture ->
             withCloudBrowserBusinessClient(TestBusinessProtocolVersion) { client ->
-                val agent = httpStatelessAgentBusiness(client)
+                val agent = httpAgentBusiness(client)
                 val accepted = TurnControlRequests.Submit("cmd-accepted", emptyList())
                 assertEquals(TurnControlAccepted(accepted.commandId), agent.submit(fixtureAgent, accepted))
 
@@ -82,7 +82,7 @@ internal val cloudBrowserBusinessTransportTest by testSuite {
         withBrowserFetch { fixture ->
             withTimeout(8.seconds) {
                 withCloudBrowserBusinessClient(TestBusinessProtocolVersion) { client ->
-                    val agent = httpStatelessAgentBusiness(client)
+                    val agent = httpAgentBusiness(client)
                     val session = httpStatelessSessionBusiness(client)
                     val headFirst = CompletableDeferred<TimelineHead>()
                     val head = launch { agent.observeHead(fixtureAgent).collect { headFirst.complete(it) } }
@@ -134,7 +134,7 @@ internal val cloudBrowserBusinessTransportTest by testSuite {
             withTimeout(8.seconds) {
                 withCloudBrowserBusinessClient(TestBusinessProtocolVersion) { client ->
                     val failure = assertFailsWith<BusinessCallException> {
-                        httpStatelessAgentBusiness(client).observeStreamingContent(fixtureAgent, fixtureCursor).toList(applied)
+                        httpAgentBusiness(client).observeStreamingContent(fixtureAgent, fixtureCursor).toList(applied)
                     }
                     assertEquals(BusinessCallFailure.Transient, failure.failure)
                 }

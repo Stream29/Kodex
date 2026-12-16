@@ -12,7 +12,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.app.ui.compose.ComposeDaemonOnboarding
 import io.github.stream29.kodex.app.ui.compose.rememberComposeAgentStatusRenderer
 import io.github.stream29.kodex.cli.app.ApplicationDraftStatusContent
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -53,7 +52,6 @@ val offscreenDraftStatusTest by testSuite {
             displayName = "MacBook Pro",
             osPlatform = OsPlatform.Macos,
             hostname = "macbook.local",
-            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Online,
         )
         var selectedEnvId by mutableStateOf("")

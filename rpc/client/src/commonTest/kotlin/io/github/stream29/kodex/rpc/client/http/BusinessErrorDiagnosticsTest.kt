@@ -141,9 +141,9 @@ class BusinessErrorDiagnosticsTest {
     @Test
     fun historyPreservesTheOriginalCallAlongsideItsRecoveryType() {
         val error = BusinessError(BusinessErrorCode.REVERT_CLOCK_MISMATCH, "history-request", details = details)
-        val original = BusinessCallException(BusinessCallFailure.Reported(error), "A25")
+        val original = BusinessCallException(BusinessCallFailure.Reported(error), StatelessAgentRoutes.stateAt.id)
         val translated = assertIs<CacheNonceMismatch>(original.asHistoryFailure())
-        assertSame(original, translated.suppressedExceptions.single())
+        assertSame(original, translated.cause)
     }
 
     private fun transport(respond: (BusinessHttpRequest) -> BusinessHttpReply): BusinessHttpTransport =

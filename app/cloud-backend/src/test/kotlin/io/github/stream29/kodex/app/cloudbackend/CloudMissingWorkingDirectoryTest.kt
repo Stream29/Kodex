@@ -90,6 +90,7 @@ val cloudMissingWorkingDirectoryTest by testSuite(compartment = { TestCompartmen
                 ) { ctx ->
                     val node = ctx.nodeB
                     val hub = node.handle.environmentHub
+                    val terminals = CloudTerminalOperations(hub, checkNotNull(hub.terminalStore))
                     val bridge = CloudEnvironmentRuntimeBridge(initialHub = hub)
                     val id = createInitializedUnopenedRootAgent(ctx, workspace.path)
                     val storage = PostgresAgentStorage.open(ctx.database, id)
@@ -138,7 +139,7 @@ val cloudMissingWorkingDirectoryTest by testSuite(compartment = { TestCompartmen
                                         EnvironmentTerminalRef.random(),
                                         UUID.randomUUID().toString(),
                                     ).terminalId
-                                    val before = api.global.getEnvironmentTerminalDetails(terminal)
+                                    val before = terminals.details(terminal)
                                     api.global.followEnvironmentTerminalOutput(terminal, 0uL).first { "before-removal" in it.slice.renderedBytes().decodeToString() }
                                     assertTrue(workspace.deleteRecursively())
 
@@ -150,7 +151,7 @@ val cloudMissingWorkingDirectoryTest by testSuite(compartment = { TestCompartmen
                                     assertFalse("original-project-rules" in missing)
                                     assertFalse("ancestor-project-rules" in missing)
                                     assertFalse("offline or disconnected" in missing)
-                                    assertEquals(binding, api.agent.getWorkspace(id))
+                                    assertEquals(binding, api.agent.currentSettings(id).cwd)
 
                                     suspend fun runToExit(args: SpawnTerminalArguments): SpawnTerminalOutput {
                                         val started = exec.spawnTerminal(args, EnvironmentTerminalRef.random(), UUID.randomUUID().toString())
@@ -178,17 +179,17 @@ val cloudMissingWorkingDirectoryTest by testSuite(compartment = { TestCompartmen
                                     val home = runToExit(command.copy(cmd = "pwd", workdir = "~", timeout = 0))
                                     assertEquals(0, home.exitCode)
                                     assertEquals(user.path, home.output.trim())
-                                    assertEquals(binding, api.agent.getWorkspace(id))
+                                    assertEquals(binding, api.agent.currentSettings(id).cwd)
 
-                                    val after = api.global.getEnvironmentTerminalDetails(terminal)
+                                    val after = terminals.details(terminal)
                                     assertEquals(TerminalLifecycle.Running, after.lifecycle)
                                     assertEquals(before.ref, after.ref)
-                                    api.global.writeEnvironmentTerminal(terminal, EnvironmentTerminalWriteRequest("still-here\n"))
+                                    terminals.write(null, terminal, EnvironmentTerminalWriteRequest("still-here\n"))
                                     api.global.followEnvironmentTerminalOutput(terminal, 0uL).first { "echo:still-here" in it.slice.renderedBytes().decodeToString() }
-                                    val read = api.global.readEnvironmentTerminalOutput(terminal, 0uL, 4096u)
+                                    val read = terminals.read(terminal, 0uL, 4096u)
                                     assertContains(read.head.decodeToString() + read.tail.decodeToString(), "echo:still-here")
                                     api.global.killEnvironmentTerminal(terminal)
-                                    assertEquals(TerminalLifecycle.Killed, api.global.getEnvironmentTerminalDetails(terminal).lifecycle)
+                                    assertEquals(TerminalLifecycle.Killed, terminals.details(terminal).lifecycle)
 
                                     assertTrue(workspace.mkdir())
                                     originalRules.writeText("restored-project-rules")
@@ -222,12 +223,12 @@ val cloudMissingWorkingDirectoryTest by testSuite(compartment = { TestCompartmen
                                     )
                                     val rejectedSwitch = configure(File(root, "nonexistent"))
                                     assertEquals(1, rejectedSwitch.exitCode, rejectedSwitch.body)
-                                    assertEquals(binding, api.agent.getWorkspace(id))
+                                    assertEquals(binding, api.agent.currentSettings(id).cwd)
                                     val acceptedSwitch = configure(alternate)
                                     assertEquals(202, acceptedSwitch.status.value, acceptedSwitch.body)
                                     node.turnStore.subscribeControls(id).first { it.commands.isEmpty() }
                                     node.turnStore.subscribeTurnState(id).first { it == TurnState.NotActive }
-                                    assertEquals(binding.copy(path = alternate.path), api.agent.getWorkspace(id))
+                                    assertEquals(binding.copy(path = alternate.path), api.agent.currentSettings(id).cwd)
                                     val switched = turn("after explicit switch")
                                     assertContains(switched, alternateRules.readText())
                                     assertFalse(marker.exists(), "A rejected command was replayed")

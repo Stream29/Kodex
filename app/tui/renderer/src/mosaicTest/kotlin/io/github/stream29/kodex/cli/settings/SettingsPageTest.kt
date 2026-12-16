@@ -36,7 +36,6 @@ import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderReques
 import io.github.stream29.kodex.app.ui.UiChoiceOption
 import io.github.stream29.kodex.cli.components.TuiDialog
 import io.github.stream29.kodex.cli.components.TuiPopupHost
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -94,14 +93,13 @@ val settingsPageTest by testSuite {
                 listOf(
                     EnvironmentDescriptor(
                         EnvironmentId("env-uuid-1"), "Workshop", OsPlatform.Linux, "workshop-box",
-                        EnvironmentCapabilities(mcpStdio = true), EnvironmentStatus.Offline,
+                        EnvironmentStatus.Offline,
                     ),
                     EnvironmentDescriptor(
                         environmentId = EnvironmentId("env-uuid-2"),
                         displayName = "MacBook Pro",
                         osPlatform = OsPlatform.Macos,
                         hostname = "mac.local",
-                        capabilities = EnvironmentCapabilities(),
                         status = EnvironmentStatus.Revoked,
                         lastHeartbeatEpochMillis = 10_000L,
                     ),
@@ -173,7 +171,6 @@ val settingsPageTest by testSuite {
                     if ("Hostname: workshop-box" in snapshot) return@repeat
                 }
                 assertTrue("Hostname: workshop-box" in snapshot, snapshot)
-                assertTrue("MCP stdio: Supported" in snapshot, snapshot)
                 assertFalse("env-uuid-1" in snapshot, snapshot)
                 assertTrue("[Remove]" in snapshot, snapshot)
 
@@ -427,7 +424,6 @@ val settingsPageTest by testSuite {
                         displayName = "Dev Box",
                         osPlatform = OsPlatform.Linux,
                         hostname = "dev.local",
-                        capabilities = EnvironmentCapabilities(),
                         status = EnvironmentStatus.Online,
                     ),
                 ),
@@ -646,11 +642,11 @@ val settingsPageTest by testSuite {
                 listOf(
                     EnvironmentDescriptor(
                         EnvironmentId("env-1"), "MacBook", OsPlatform.Macos, "mac.local",
-                        EnvironmentCapabilities(), EnvironmentStatus.Online,
+                        EnvironmentStatus.Online,
                     ),
                     EnvironmentDescriptor(
                         EnvironmentId("env-2"), "Linux Box", OsPlatform.Linux, "linux.local",
-                        EnvironmentCapabilities(), EnvironmentStatus.Online,
+                        EnvironmentStatus.Online,
                     ),
                 ),
             )

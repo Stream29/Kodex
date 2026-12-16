@@ -37,8 +37,7 @@ private val keepaliveBytes = BusinessSseKeepalive.encodeToByteArray()
 // A53 is finite for recovery purposes, but its current cursor must be accepted before HTTP 200.
 internal fun BusinessHttpRoute<*, *, *>.awaitsFirstSnapshot(): Boolean =
     this == StatelessAgentRoutes.streamingContent ||
-        (response.event == BusinessSseEvent.Snapshot &&
-            recovery != BusinessRecovery.FiniteStream && recovery != BusinessRecovery.SingleSnapshot)
+        (response.event == BusinessSseEvent.Snapshot && recovery != BusinessRecovery.FiniteStream)
 
 /** Validate within the one cold collection; probing the first frame would reopen the source. */
 internal fun <R> BusinessHttpRoute<*, *, R>.validateStream(source: Flow<R>): Flow<R> {

@@ -33,6 +33,7 @@ val workspacePreviewPaneTest by testSuite {
             override fun setMode(mode: DocumentPreviewMode) = error("Unexpected mode")
             override fun toggleExpanded() = error("Unexpected expand")
             override fun openHtmlLocally() = error("Unexpected open-local")
+            override suspend fun saveText(original: WorkspaceFilePayload, text: String) = error("Unexpected save")
             override fun retryFile() {
                 refreshCalls++
                 version++

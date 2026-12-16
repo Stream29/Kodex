@@ -12,17 +12,11 @@ internal data class BusinessOperation(
     val path: String,
     val scope: BusinessScope,
     val errors: Set<BusinessErrorCode>,
-    val legacy: String? = businessMethod,
-    val requiresBearer: Boolean = false,
 )
 
 internal val noUrl = BusinessUrl(Unit.serializer())
 private val agentField = BusinessUrlField("agentId", BusinessToken.AgentId)
 internal val agentUrl = BusinessUrl(BusinessParameters.Agent.serializer(), path = listOf(agentField))
-internal val controlResultUrl = BusinessUrl(
-    BusinessParameters.ControlResult.serializer(),
-    path = listOf(agentField, BusinessUrlField("commandId", BusinessToken.ControlCommandId)),
-)
 internal val rootUrl = BusinessUrl(
     BusinessParameters.Root.serializer(), path = listOf(BusinessUrlField("rootAgentId", BusinessToken.AgentId)),
 )
@@ -39,14 +33,6 @@ internal val terminalFollowUrl = BusinessUrl(
     BusinessParameters.TerminalFollow.serializer(),
     path = listOf(BusinessUrlField("ref", BusinessToken.Opaque128)),
     query = listOf(BusinessUrlField("offset", BusinessToken.ULong)),
-)
-internal val catalogUrl = BusinessUrl(
-    BusinessParameters.Catalog.serializer(), query = listOf(BusinessUrlField("includeArchived", BusinessToken.Boolean)),
-)
-internal val outputUrl = BusinessUrl(
-    BusinessParameters.Output.serializer(),
-    path = listOf(agentField, BusinessUrlField("nonce", BusinessToken.Long), BusinessUrlField("textKey", BusinessToken.Opaque128)),
-    query = listOf(BusinessUrlField("offset", BusinessToken.UInt)),
 )
 internal val providerUrl = BusinessUrl(
     BusinessParameters.Provider.serializer(),
@@ -69,9 +55,10 @@ internal fun <P, B, R> BusinessOperation.route(
     budget: BusinessBudget,
     wait: Duration = budget.wait,
     recovery: BusinessRecovery = budget.recovery,
+    successStatus: Int = response.status,
 ): BusinessHttpRoute<P, B, R> = BusinessHttpRoute(
-    family, id, method, path, url, body, result, response, businessMethod, legacy,
-    scope, requiresBearer, budget, wait, recovery, errors,
+    family, id, method, path, url, body, result, response, businessMethod,
+    scope, budget, wait, recovery, errors, successStatus,
 )
 
 internal fun <P, R> BusinessOperation.get(

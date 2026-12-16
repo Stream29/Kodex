@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionO
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -134,7 +133,6 @@ val sessionGroupRowsTest by testSuite {
                 displayName = "Alpha Mac",
                 osPlatform = OsPlatform.Macos,
                 hostname = "alpha.local",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
             ),
             EnvironmentDescriptor(
@@ -142,7 +140,6 @@ val sessionGroupRowsTest by testSuite {
                 displayName = "Bravo Box",
                 osPlatform = OsPlatform.Linux,
                 hostname = "bravo.local",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Offline,
             ),
         )
@@ -232,7 +229,6 @@ val sessionGroupRowsTest by testSuite {
                 displayName = "MacBook Pro",
                 osPlatform = OsPlatform.Macos,
                 hostname = "mac.local",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
             ),
             EnvironmentDescriptor(
@@ -240,7 +236,6 @@ val sessionGroupRowsTest by testSuite {
                 displayName = "ThinkPad Ubuntu",
                 osPlatform = OsPlatform.Linux,
                 hostname = "thinkpad.local",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Offline,
             ),
             EnvironmentDescriptor(
@@ -248,7 +243,6 @@ val sessionGroupRowsTest by testSuite {
                 displayName = "Old Host",
                 osPlatform = OsPlatform.Linux,
                 hostname = "old.local",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Revoked,
             ),
         )

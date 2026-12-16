@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
@@ -15,7 +16,6 @@ import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
-import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,14 +29,14 @@ import kotlinx.coroutines.flow.emptyFlow
  */
 public expect fun httpFrontendServices(
     client: BusinessHttpClient,
-    workspaceFiles: ((GlobalBusiness) -> WorkspaceFilesPort)? = null,
+    workspaceFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> WorkspaceFilesPort)? = null,
 ): FrontendApplicationServices
 
 /** Installs the same service graph with a host-owned online signal for interrupting read backoff. */
 public expect fun httpFrontendServices(
     client: BusinessHttpClient,
     onlineWakeups: Flow<Unit>,
-    workspaceFiles: ((GlobalBusiness) -> WorkspaceFilesPort)? = null,
+    workspaceFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> WorkspaceFilesPort)? = null,
 ): FrontendApplicationServices
 
 /** Returns whether a frontend startup read failed temporarily, rather than being rejected. */
@@ -82,7 +82,7 @@ public class FrontendApplicationBinding(
     public val newLineKey: StateFlow<NewLineKey>,
     public val sidebarSettings: SidebarSettingsViewModel,
     public val recentEnvironment: String,
-    public val reportFrontendError: suspend (String?) -> FrontendErrorAdmission,
+    public val reportFrontendError: suspend (String?) -> Unit,
     public val schedules: SchedulesCatalogPort? = null,
     public val subagents: io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort? = null,
     public val turnErrors: (AgentTabViewModel) -> Flow<TurnError> = { emptyFlow() },

@@ -16,9 +16,6 @@ import io.github.stream29.kodex.openai.OpenAiLoginResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
-import io.github.stream29.kodex.rpc.client.http.OAuthAttemptBusiness
-import io.github.stream29.kodex.rpc.models.AttemptRef
-import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
@@ -860,12 +857,4 @@ internal object StubOpenAiLoginClient : OpenAiLoginClient {
     override suspend fun refreshSubscriptionTokens(
         refreshToken: String,
     ): OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = error("Unused in test")
-}
-
-internal object NoOpOAuthAttemptBusiness : OAuthAttemptBusiness {
-    override suspend fun startOAuthAttempt(target: OAuthTarget) = error("Unused in test")
-    override suspend fun getOAuthAttempt(ref: AttemptRef) = error("Unused in test")
-    override fun observeOAuthAttempt(ref: AttemptRef) = error("Unused in test")
-    override suspend fun releasePendingOAuthAttempt(ref: AttemptRef): Unit = error("Unused in test")
-    override suspend fun cancelOAuthAttempt(ref: AttemptRef): Unit = error("Unused in test")
 }

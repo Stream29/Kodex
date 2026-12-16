@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.cli.newsession
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.test.*
@@ -10,12 +9,9 @@ import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.cli.rpc.RpcNewSessionSettings
-import io.github.stream29.kodex.rpc.models.DirectoryQuery
-import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem as Fs
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
-import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
 import kotlin.test.*
 import kotlin.time.Duration.Companion.seconds
@@ -120,7 +116,7 @@ val newSessionViewModelTest by testSuite {
                 draft.close()
                 assertTrue(child.state.value.closed)
                 child.updateRequestUserInputMode(RequestUserInputMode.NoQuestion)
-                assertEquals(RequestUserInputMode.AskUser, services.global.getSettings().newSession.requestUserInputMode)
+                assertEquals(RequestUserInputMode.AskUser, services.global.getSettingsFlow().first().newSession.requestUserInputMode)
                 global.ensureActive()
             } finally { draft.close(); page.close() }
         }

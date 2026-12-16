@@ -19,7 +19,7 @@ import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
+import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptFailureReason
@@ -121,8 +121,8 @@ val oauthDomainTest by testSuite(compartment = { CloudStorageConcurrentCompartme
                                 assertEquals("fixture-access", assertIs<McpOAuthConfiguration.Initialized>(server.oauth).accessToken.value)
                                 withBearerBusinessHttpClient(base, token, TestBusinessProtocolVersion, { cfg ->
                                     HttpClient(OkHttp) { cfg(this) }
-                                }) { client ->
-                                    val business = httpOAuthAttemptBusiness(client)
+                                }, allowInsecureLoopback = true) { client ->
+                                    val business = httpGlobalBusiness(client)
                                     val frames = business.observeOAuthAttempt(device.ref).toList()
                                     assertEquals(OAuthAttemptState.WaitingForCallback, frames.first())
                                     assertEquals(OAuthAttemptState.Committed, frames.last())

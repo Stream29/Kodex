@@ -82,9 +82,7 @@ internal object HtmlPreviewBundler {
             }
             val accepted = payload?.takeIf {
                 val textBytes = it.textContent?.encodeToByteArray()?.size?.toLong() ?: 0
-                val encoded = it.dataBase64
-                val binaryBytes = if (encoded == null) 0L else encoded.length.toLong() * 3 / 4 -
-                    if (encoded.endsWith("==")) 2 else if (encoded.endsWith("=")) 1 else 0
+                val binaryBytes = it.binaryContent?.size?.toLong() ?: 0
                 val size = maxOf(it.sizeBytes, textBytes + binaryBytes)
                 bytesLeft = (bytesLeft - size.coerceIn(0, bytesLeft)).coerceAtLeast(0)
                 val canonical = WorkspacePath.parse(it.canonicalPath)
@@ -97,7 +95,7 @@ internal object HtmlPreviewBundler {
                         warn(path, "asset exceeds the remaining byte budget")
                         false
                     }
-                    textBytes == 0L && it.textContent == null && encoded.isNullOrEmpty() -> {
+                    it.textContent == null && binaryBytes == 0L -> {
                         warn(path, it.reason ?: "asset has no previewable content")
                         false
                     }
@@ -125,18 +123,19 @@ internal object HtmlPreviewBundler {
             val path = resolve(referrer, reference) ?: return null
             val payload = read(path) ?: return null
             val mime = payload.mimeType?.substringBefore(';')?.trim()?.lowercase()
-            val permitted = mime?.takeIf { binaryMime.matches(it) }
-                ?: mimeByExtension[path.substringAfterLast('.').lowercase()]
-            val encoded = payload.dataBase64 ?: payload.textContent
-                ?.takeIf { permitted == "image/svg+xml" }
-                ?.let { Base64.encode(it.encodeToByteArray()) }
-            if (permitted == null || encoded == null || !base64Characters.matches(encoded)) {
+            val bytes = when {
+                mime == "image/svg+xml" -> payload.textContent?.encodeToByteArray()
+                payload.kind == WorkspaceFileKind.Image || mime?.startsWith("font/") == true -> payload.binaryContent
+                else -> null
+            }
+            if (mime == null || !binaryMime.matches(mime) || bytes == null) {
                 warn(path, payload.reason ?: "unsupported image, font, or media asset")
                 return null
             }
             val fragment = reference.substringAfter('#', "")
                 .takeIf { it.isNotEmpty() && it.all { ch -> ch.isLetterOrDigit() || ch in "-_." } }
-            return bounded(path, "data:$permitted;base64,$encoded" + (fragment?.let { "#$it" } ?: ""))
+            // Only the isolated document needs self-contained URLs. The port carries raw bytes.
+            return bounded(path, "data:$mime;base64,${Base64.encode(bytes)}" + (fragment?.let { "#$it" } ?: ""))
         }
 
         private suspend fun stylesheet(referrer: String, reference: String, stack: Set<String>): String? {
@@ -333,11 +332,4 @@ internal object HtmlPreviewBundler {
         RegexOption.IGNORE_CASE,
     )
     private val binaryMime = Regex("""(?:image|font|video|audio)/[a-z0-9.+-]+""")
-    private val base64Characters = Regex("""[a-zA-Z0-9+/]*={0,2}""")
-    private val mimeByExtension = mapOf(
-        "png" to "image/png", "jpg" to "image/jpeg", "jpeg" to "image/jpeg",
-        "gif" to "image/gif", "webp" to "image/webp", "avif" to "image/avif", "svg" to "image/svg+xml",
-        "ico" to "image/x-icon", "bmp" to "image/bmp", "woff" to "font/woff", "woff2" to "font/woff2",
-        "ttf" to "font/ttf", "otf" to "font/otf",
-    )
 }

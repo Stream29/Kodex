@@ -17,7 +17,6 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
@@ -28,7 +27,6 @@ import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
-import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OAuthAuthorization
@@ -44,7 +42,6 @@ import kotlinx.serialization.modules.contextual
 // Kotlin 2.4.20 production Wasm can lose interface serializer lookup via associated objects.
 // Register transport roots, including collection elements, using their unchanged serializers.
 public actual val RpcWireSerializers: SerializersModule = SerializersModule {
-    contextual(FrontendErrorAdmission::class, FrontendErrorAdmission.serializer())
     contextual(SettingsAuthenticationState::class, SettingsAuthenticationState.serializer())
     contextual(SettingsAccountUsageState::class, SettingsAccountUsageState.serializer())
     contextual(Notification::class, Notification.serializer())
@@ -77,7 +74,6 @@ public actual val RpcWireSerializers: SerializersModule = SerializersModule {
     contextual(PendingRecord::class, PendingRecord.serializer())
     contextual(CodexRateLimitResetOutcome::class, CodexRateLimitResetOutcome.serializer())
     contextual(EnvironmentDescriptor::class, EnvironmentDescriptor.serializer())
-    contextual(EnvironmentCapabilities::class, EnvironmentCapabilities.serializer())
     contextual(EnvironmentStatus::class, EnvironmentStatus.serializer())
     contextual(OsPlatform::class, OsPlatform.serializer())
     contextual(SessionGroupSummary::class, SessionGroupSummary.serializer())

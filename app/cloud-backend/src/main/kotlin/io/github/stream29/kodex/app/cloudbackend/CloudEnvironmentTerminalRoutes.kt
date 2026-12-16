@@ -85,15 +85,8 @@ private data class PreparedTerminalSpawn(
 internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
     terminals: CloudTerminalOperations,
 ) {
-    unary(G.spawnEnvironmentTerminal) { _, body ->
-        daemon { terminals.spawn(identity.host, body) }
-    }
-    unary(G.listEnvironmentTerminals) { _, body -> terminals.list(body.environmentName, body.agentId) }
     stream(G.listEnvironmentTerminalsFlow) { _, body -> terminals.observeList(body.environmentName, body.agentId) }
-    unary(G.getEnvironmentTerminalDetails) { p, _ -> terminals.details(p.ref) }
-    unary(G.readEnvironmentTerminalOutput) { p, body -> terminals.read(p.ref, body.offset, body.limit) }
     stream(G.followEnvironmentTerminalOutput) { p, _ -> terminals.follow(p.ref, p.offset) }
-    unary(G.writeEnvironmentTerminal) { p, body -> daemon { terminals.write(identity.host, p.ref, body) } }
     unary(G.killEnvironmentTerminal) { p, _ -> daemon { terminals.kill(identity.host, p.ref) } }
 }
 

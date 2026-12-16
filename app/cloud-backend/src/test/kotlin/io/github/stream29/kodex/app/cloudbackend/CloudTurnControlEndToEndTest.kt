@@ -503,7 +503,6 @@ internal suspend fun HttpClient.submitToA15(ctx: DualCloudContext, id: AgentId, 
     val response = post("http://127.0.0.1:${ctx.nodeA.handle.boundPort}/api/agents/${id.value}/messages") {
         bearerAuth(ctx.operatorToken)
         testBusinessProtocol()
-        header(BusinessCommandNonceHeader, "${System.currentTimeMillis()}.${UUID.randomUUID()}")
         contentType(ContentType.Application.Json)
         setBody(Json.encodeToString(TurnControlRequests.Submit(UUID.randomUUID().toString(), listOf(ContentItem.InputText(text)))))
     }
@@ -521,7 +520,7 @@ private suspend fun CloudNodeContext.answer(
 ) = services.agent.submitAskUserAnswer(
     id,
     askId,
-    BusinessRequests.SubmitAnswer(expectedEpoch ?: services.agent.getHead(id).revertClock, response),
+    BusinessRequests.SubmitAnswer(expectedEpoch ?: services.agent.observeHead(id).first().revertClock, response),
 )
 
 private suspend fun TurnStore.awaitIdle(id: AgentId) = subscribeTurnState(id).first { it == TurnState.NotActive }
@@ -655,7 +654,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
         }
     }
 
-    test("explicit A34 Stop reuses the pending ACP cancel and preserves queued input") {
+    test("explicit A65 Stop reuses the pending ACP cancel and preserves queued input") {
         val peer = ControlledAcpPeer()
         withTimeout(45.seconds) {
             withDualCloudBackend(stackFixture(), adminPool = adminPool(), acpPeer = peer) { ctx ->
@@ -668,7 +667,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                     peer.nextCancel(a)
                     val lease = ctx.nodeA.turnStore.activeLease(id)
                     withTestBearerBusiness("http://127.0.0.1:${ctx.nodeA.handle.boundPort}", ctx.operatorToken) { api ->
-                        assertEquals(StopResult.Requested, api.turns.stop(id, AgentControlStopRequest(lease)))
+                        assertEquals(StopResult.Requested, api.agent.stop(id, AgentControlStopRequest(lease)))
                     }
                     ctx.nodeA.turnStore.awaitIdle(id)
                     assertIs<TurnControl.Steer>(ctx.nodeA.turnStore.listControlsWithVersion(id).commands.single())

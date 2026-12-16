@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 
@@ -70,7 +71,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.io.files.Path
 import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -159,8 +159,9 @@ public actual class RpcSessionViews private constructor(
                 override suspend fun isRootAgent(agentId: AgentId): Boolean = global.isRootAgent(agentId)
                 override suspend fun readMetadata(agentId: AgentId) =
                     global.listSubagents(agentId, SubagentsQuery(metadataOnly = true))
-                override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) =
-                    agent.completeAgent(agentId, outcome)
+                override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) {
+                    agent.completeAgent(agentId, BusinessRequests.CompleteAgent(outcome = outcome))
+                }
                 override suspend fun deleteSession(rootAgentId: AgentId): Boolean = global.deleteSession(rootAgentId)
                 override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
                     global.validateDirectory(query)
@@ -625,7 +626,7 @@ internal class RpcAgentTab(
                     missingReason = reason
                     mutableStatus.value = SessionViewStatus.Missing
                     initial.value.completeExceptionally(
-                        if (isRoot && reason is AgentNotFound) SessionNotFound().also { it.addSuppressed(reason) } else reason,
+                        if (isRoot && reason is AgentNotFound) SessionNotFound(reason) else reason,
                     )
                     awaitCancellation()
                 }

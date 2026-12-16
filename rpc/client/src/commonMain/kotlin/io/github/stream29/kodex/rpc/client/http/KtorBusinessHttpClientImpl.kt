@@ -4,7 +4,7 @@ import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessHttpConnectTimeout
 import io.github.stream29.kodex.backend.http.BusinessJsonContentType
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
-import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
+import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
@@ -38,9 +38,10 @@ public actual suspend fun <R> withBearerBusinessHttpClient(
     token: String,
     protocolVersion: String,
     createClient: (HttpClientConfig<*>.() -> Unit) -> HttpClient,
+    allowInsecureLoopback: Boolean,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
 ): R = coroutineScope {
-    val endpoint = parseNormalizedBackendEndpoint(baseUrl).httpBaseUrl
+    val endpoint = validateBackendEndpoint(baseUrl, allowInsecureLoopback = allowInsecureLoopback).httpBaseUrl
     require(token.isNotBlank() && token.all { it.code in 33..126 }) { "Invalid bearer credential" }
     val newClient = {
         createClient {

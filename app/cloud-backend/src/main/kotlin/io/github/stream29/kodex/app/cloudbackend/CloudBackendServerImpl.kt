@@ -60,9 +60,7 @@ import io.ktor.server.application.install
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.auth.authenticate
 import io.ktor.server.auth.principal
-import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
-import io.ktor.server.engine.sslConnector
 import io.ktor.server.jetty.jakarta.Jetty
 import io.ktor.server.response.respond
 import io.ktor.server.routing.get
@@ -100,7 +98,7 @@ private const val UnclosedTurnScanBatchLimit: Int = 100
 /**
  * Starts the Ktor Jetty Cloud Backend server serving static pre-compressed Wasm assets,
  * health/readiness probes, role-scoped device-token / cookie authentication, HTTP/SSE
- * business routes (`/api/...`), retired `/rpc/v1` stub, Environment Agent execution control
+ * business routes (`/api/...`), Environment Agent execution control
  * WebSocket (`/agent/v1/connect`), and Cloud OAuth callback endpoints, and stops it cleanly
  * when [block] completes. An owning caller can use [drainSessionsOnShutdown] to cancel
  * session-owned work after wakeup consumers and their handed-off turns stop, while environment
@@ -186,7 +184,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
         version = CloudBackendBuildInfo.version,
     )
     val webAssets = withContext(Dispatchers.IO) { CloudWebAssetIndex.load(config) }
-    val loadedTls = config.tls?.let(::loadPemKeyStore)
+    val configureConnector = cloudBackendConnector(config)
     val namespace = config.commandAdmissionNamespace
     val bus = sharedRedis.bus
     val adminStore = CloudAdminStore(database, onRevoked = authRevocationPublisher(sharedRedis, namespace))
@@ -301,25 +299,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
 
     val engine = embeddedServer(
         factory = Jetty,
-        configure = {
-            configureCloudJetty(enableHttp2 = true)
-            if (loadedTls != null) {
-                sslConnector(
-                    keyStore = loadedTls.keyStore,
-                    keyAlias = loadedTls.keyAlias,
-                    keyStorePassword = { loadedTls.keyStorePassword },
-                    privateKeyPassword = { loadedTls.privateKeyPassword },
-                ) {
-                    host = config.host
-                    port = config.port
-                }
-            } else {
-                connector {
-                    host = config.host
-                    port = config.port
-                }
-            }
-        },
+        configure = configureConnector,
     ) {
         installTrustedForwardedHeaders(trustedProxies)
         installCloudJsonAndStatusPages()
@@ -364,21 +344,12 @@ internal suspend fun <R> withCloudBackendServerInternal(
 
             installCloudBusinessRoutes(businessAuthentication, businessSubscriptions, commandAdmission, access = ::cloudAccess) {
                 registerGlobalDomains(services)
+                registerWorkspaceContent { activeHub }
                 registerAgentDomains(services)
                 registerOAuthDomains(oauthAttemptStore)
                 registerEnvironmentTerminalDomains(terminalOperations)
             }
             route(BusinessHttpPrefix) { installCloudCliRoute(businessAuthentication, cliEngine, protocolVersion, cliDrain) }
-
-            route("/rpc/v1") {
-                install(NoStoreHeadersPlugin)
-                handle {
-                    call.respond(
-                        HttpStatusCode.UpgradeRequired,
-                        CloudErrorResponse("Frontend business protocol upgraded; /rpc/v1 is retired ($protocolVersion)."),
-                    )
-                }
-            }
 
             route(AgentConnectWebSocketPath) {
                 install(NoStoreHeadersPlugin)
@@ -468,7 +439,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
         }
         val boundPort = engine.engine.resolvedConnectors().single().port
         if (resolvedBackendUrl.get().isEmpty()) {
-            val scheme = if (loadedTls != null) "https" else "http"
+            val scheme = if (config.tls != null) "https" else "http"
             resolvedBackendUrl.set("$scheme://${config.host}:$boundPort")
         }
         backgroundScope.launch(CoroutineName("cloud-environment-directory")) {
@@ -514,7 +485,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
         block(
             CloudBackendHandle(
                 boundPort = boundPort,
-                isTls = loadedTls != null,
+                isTls = config.tls != null,
                 backendInstanceId = activeHub.backendInstanceId,
                 environmentHub = activeHub,
                 turnWatchdog = activeTurnWatchdog,

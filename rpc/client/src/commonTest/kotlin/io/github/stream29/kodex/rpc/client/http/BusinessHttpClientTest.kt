@@ -3,7 +3,6 @@ package io.github.stream29.kodex.rpc.client.http
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -102,24 +101,11 @@ class BusinessHttpClientTest {
     private val directory = DirectoryQuery(".", ".", "fixture")
     private val state = TimelineHead(RevertClock(1), 37)
     private val stateRoute = StatelessAgentRoutes.headChanges
-    private val command = AgentBusinessRoutes.cancelRunningTurn
+    private val command = AgentBusinessRoutes.renameSession
+    private val rename = BusinessRequests.RenameSession("New name")
     private val stateFrame = BusinessSse.frame(
         BusinessSseEvent.Snapshot, stateRoute.responseSerializer, state,
     )
-
-    @Test fun workspaceReadUsesA35WithoutARequestBody() = runTest {
-        val route = AgentBusinessRoutes.getWorkspace
-        val workspace = AgentCwd("fixture", "/repo")
-        val script = Script { _, request ->
-            assertEquals(BusinessHttpMethod.GET, request.method)
-            assertEquals("/api/agents/37/workspace", request.target)
-            assertNull(request.body)
-            assertNull(request.commandNonce)
-            reply(request, route.encodeValue(workspace))
-        }
-        assertEquals(workspace, httpAgentBusiness(script.http, httpAgentPreview(script.http)).getWorkspace(id.agentId))
-        assertEquals(1, script.seen.size)
-    }
 
     @Test fun stateAtDecodesBothMailboxAwaitRecords() = runTest {
         val route = StatelessAgentRoutes.stateAt
@@ -142,7 +128,7 @@ class BusinessHttpClientTest {
             reply(request, route.encodeValue(snapshot))
         }
         val position = AgentStatePosition(id.agentId, RevertClock(13), 7)
-        assertEquals(snapshot, httpStatelessAgentBusiness(script.http).getStateAt(position))
+        assertEquals(snapshot, httpAgentBusiness(script.http).getStateAt(position))
         assertEquals(1, script.seen.size)
     }
 
@@ -231,11 +217,11 @@ class BusinessHttpClientTest {
             assertNull(request.commandNonce)
             reply(request, frame, contentType = BusinessSseContentType, split = 1)
         }
-        val agent = httpStatelessAgentBusiness(script.http)
+        val agent = httpAgentBusiness(script.http)
         assertEquals(head, agent.observeHead(id.agentId).first())
         assertEquals(TurnState.NotActive, agent.observeTurnState(id.agentId).first())
         assertEquals(controls, agent.observeControlsSnapshot(id.agentId).first())
-        val errors = httpGlobalBusiness(script.http, httpOAuthAttemptBusiness(script.http)).turnErrors()
+        val errors = httpGlobalBusiness(script.http).turnErrors()
         assertEquals(listOf(error), errors.toList())
         assertEquals(emptyList(), errors.toList())
         assertEquals(5, script.seen.size)
@@ -262,7 +248,7 @@ class BusinessHttpClientTest {
             }
             reply(req, wire, contentType = BusinessSseContentType, split = 3)
         }
-        val received = httpStatelessAgentBusiness(script.http).observeStreamingContent(id.agentId, start).toList()
+        val received = httpAgentBusiness(script.http).observeStreamingContent(id.agentId, start).toList()
         assertEquals(frames, received)
         assertEquals(1, script.seen.size)
         assertTrue(script.replies.all { it.closed })
@@ -274,7 +260,7 @@ class BusinessHttpClientTest {
         val script = Script { n, req ->
             assertEquals(TestBusinessProtocolVersion, req.protocol)
             assertEquals("/api/agents/37/turn/resume", req.target)
-            assertEquals(command, BusinessJson.decode(route.requestSerializer, checkNotNull(req.body)))
+            assertEquals(command, BusinessJson.decode(checkNotNull(route.requestSerializer), checkNotNull(req.body)))
             assertNull(req.commandNonce)
             when (n) {
                 0 -> reply(req, """{"commandId":"stable-command"}""", status = 202)
@@ -284,7 +270,7 @@ class BusinessHttpClientTest {
                 else -> error("Command retried")
             }
         }
-        val agent = httpStatelessAgentBusiness(script.http)
+        val agent = httpAgentBusiness(script.http)
         assertEquals(TurnControlAccepted(command.commandId), agent.resume(id.agentId, command))
         repeat(2) {
             assertEquals(BusinessCallFailure.Unconfirmed, assertFailsWith<BusinessCallException> {
@@ -328,7 +314,7 @@ class BusinessHttpClientTest {
         }
         assertEquals(
             persisted,
-            httpStatelessAgentBusiness(script.http).submitAskUserAnswer(AgentId(7), AskId(1), body),
+            httpAgentBusiness(script.http).submitAskUserAnswer(AgentId(7), AskId(1), body),
         )
         assertTrue(script.replies.all { it.closed })
     }
@@ -347,7 +333,7 @@ class BusinessHttpClientTest {
 
         val missing = Script { _, _ -> awaitCancellation() }
         val timeout = assertFailsWith<BusinessCallException> {
-            missing.http.unary(command, id, Unit)
+            missing.http.unary(command, id, rename)
         }
         assertEquals(BusinessCallFailure.Unconfirmed, timeout.failure)
         assertContains(timeout.message.orEmpty(), "Timed out after")
@@ -433,7 +419,7 @@ class BusinessHttpClientTest {
 
     @Test fun explicitCommandsHaveIndependentNonceAndPreAdmissionRejectionsAreUnconfirmed() = runTest {
         val script = Script { _, request -> reply(request, "", status = 204) }
-        repeat(2) { script.http.unary(command, id, Unit) }
+        repeat(2) { script.http.unary(command, id, rename) }
         val expected = Regex("[1-9][0-9]*\\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
         assertTrue(script.seen.all { r ->
             r.commandNonce?.let { expected.matches(it) && it.substringAfter('.') != r.requestId && it !in r.toString() } == true
@@ -445,7 +431,7 @@ class BusinessHttpClientTest {
             var observed: BusinessCallException? = null
             val failure = assertFailsWith<BusinessCallException> {
                 error.http.withFailureObserver { observed = it }
-                    .unary(command, id, Unit)
+                    .unary(command, id, rename)
             }
             assertEquals(BusinessCallFailure.Unconfirmed, failure.failure)
             assertEquals(code, observed?.reportedError?.code)
@@ -470,14 +456,14 @@ class BusinessHttpClientTest {
         )) {
             val script = Script { _, req -> respond(req) }
             assertEquals(BusinessCallFailure.Unconfirmed, assertFailsWith<BusinessCallException> {
-                script.http.unary(command, id, Unit)
+                script.http.unary(command, id, rename)
             }.failure)
             assertEquals(1, script.seen.size)
             assertTrue(script.replies.single().closed)
         }
         val authoritative = Script { _, req -> errorReply(req, BusinessErrorCode.AGENT_NOT_FOUND, BusinessEffect.NotApplied) }
         val report = assertIs<BusinessCallFailure.Reported>(assertFailsWith<BusinessCallException> {
-            authoritative.http.unary(command, id, Unit)
+            authoritative.http.unary(command, id, rename)
         }.failure).error
         assertEquals(BusinessErrorCode.AGENT_NOT_FOUND, report.code)
         assertEquals(BusinessEffect.NotApplied, report.effect)

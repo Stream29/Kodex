@@ -99,5 +99,4 @@ private fun McpClientFailureReason.agentMessage(): String =
         McpClientFailureReason.ConnectionLost -> "the connection was lost"
         McpClientFailureReason.ToolCatalog -> "its tool catalog could not be loaded"
         McpClientFailureReason.EnvironmentOffline -> "its environment is offline"
-        McpClientFailureReason.EnvironmentUnsupported -> "its environment does not support stdio MCP"
     }

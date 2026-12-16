@@ -7,7 +7,7 @@ class DaemonRegistrationTest {
     @Test
     fun commandUsesThePublicBackendBaseAndNoCredentials() {
         assertEquals(
-            "kodex daemon register --backend-url \"https://kodex.example:8443/control\" --env-id my-workstation",
+            "curl -fsS \"https://kodex.example:8443/control/connect.sh\" | sh -s -- --token '<enrollment-token>'",
             daemonRegistrationCommand("https://kodex.example:8443/control/"),
         )
         val generic = daemonRegistrationCommand(null)
@@ -16,11 +16,8 @@ class DaemonRegistrationTest {
     }
 
     @Test
-    fun localHttpDevelopmentCommandIncludesTheExplicitOptIn() {
-        assertEquals(
-            "kodex daemon register --backend-url \"http://127.0.0.1:8080\" --env-id my-workstation --allow-insecure-local",
-            daemonRegistrationCommand("http://127.0.0.1:8080"),
-        )
+    fun commandDoesNotImplyConsentToPlainHttp() {
+        assertEquals(daemonRegistrationCommand(null), daemonRegistrationCommand("http://127.0.0.1:8080"))
         assertEquals(daemonRegistrationCommand(null), daemonRegistrationCommand("http://kodex.example"))
     }
 }

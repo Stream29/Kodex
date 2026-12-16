@@ -26,7 +26,7 @@ public class CloudDeviceLoginChallenge internal constructor(
 public expect suspend fun requestCloudDeviceLogin(
     backendUrl: String,
     target: CloudDeviceLoginTarget,
-    allowInsecureLoopback: Boolean = true,
+    allowInsecureLoopback: Boolean = false,
 ): CloudDeviceLoginChallenge
 
 /** Waits for approval respecting the backend's polling cadence; returns the device token once. */
@@ -38,5 +38,5 @@ public expect suspend fun loginCloudDeviceWithPassword(
     username: String,
     password: String,
     target: CloudDeviceLoginTarget,
-    allowInsecureLoopback: Boolean = true,
+    allowInsecureLoopback: Boolean = false,
 ): String

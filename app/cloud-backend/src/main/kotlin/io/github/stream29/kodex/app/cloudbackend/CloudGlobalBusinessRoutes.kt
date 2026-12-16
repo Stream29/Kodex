@@ -33,7 +33,6 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.validateDirectory) { _, query -> daemon { global.validateDirectory(query) } }
     unary(G.listDirectories) { _, query -> daemon { global.listDirectories(query) } }
     unary(G.listWorkspaceEntries) { _, query -> daemon { global.listWorkspaceEntries(query) } }
-    unary(G.readWorkspaceFile) { _, query -> daemon { global.readWorkspaceFile(query) } }
     unary(G.openWorkspaceFileLocally) { _, query -> daemon { global.openWorkspaceFileLocally(query) } }
 
     stream(G.turnErrors) { _, _ -> global.turnErrors() }
@@ -66,12 +65,10 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.changeAccessPassword) { _, b -> access.changeAccessPassword(b) }
     unary(G.logoutAllBrowserSessions) { _, _ -> access.logoutAllBrowserSessions() }
 
-    unary(G.getFrontendSettings) { _, _ -> global.getFrontendSettings() }
     stream(G.getFrontendSettingsFlow) { _, _ -> global.getFrontendSettingsFlow() }
     unary(G.compareAndSetFrontendSettings) { _, b ->
         globalOutcome { global.compareAndSetFrontendSettings(b.expect, b.update) }
     }
-    unary(G.getSettings) { _, _ -> global.getSettings() }
     stream(G.getSettingsFlow) { _, _ -> global.getSettingsFlow() }
     unary(G.compareAndSetSettings) { _, b -> globalOutcome { global.compareAndSetSettings(b.expect, b.update) } }
     unary(G.reportFrontendError) { _, b -> global.reportFrontendError(b.message) }
@@ -83,13 +80,11 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.updateProvider) { _, b -> globalOutcome { global.updateProvider(b) } }
     unary(G.deleteProvider) { _, b -> globalOutcome { global.deleteProvider(b.providerId) } }
     unary(G.testProviderConnection) { _, b -> globalOutcome { global.testProviderConnection(b.providerId) } }
-    unary(G.getProviderCatalogs) { _, _ -> global.getProviderCatalogs() }
     stream(G.getProviderCatalogsFlow) { _, _ -> global.getProviderCatalogsFlow() }
     unary(G.refreshProviderModelCatalog) { _, b ->
         if (b.providerId.isBlank()) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
         globalOutcome { global.refreshProviderModelCatalog(b.providerId) }
     }
-    unary(G.getProviderAccountUsage) { p, _ -> globalOutcome { global.getProviderAccountUsage(p.providerId) } }
     stream(G.getProviderAccountUsageFlow) { p, _ -> global.getProviderAccountUsageFlow(p.providerId) }
     unary(G.refreshProviderAccountUsage) { p, _ -> globalOutcome { global.refreshProviderAccountUsage(p.providerId) } }
     unary(G.consumeProviderUsageReset) { p, b ->
@@ -108,19 +103,15 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.probeAcpClientConfigOptions) { _, b ->
         globalOutcome { global.probeAcpClientConfigOptions(b.id, b.cwd) }
     }
-    unary(G.getAcpClientAccountUsage) { p, _ -> globalOutcome { global.getAcpClientAccountUsage(p.clientId) } }
     stream(G.getAcpClientAccountUsageFlow) { p, _ -> globalOutcome { global.getAcpClientAccountUsageFlow(p.clientId) } }
     unary(G.refreshAcpClientAccountUsage) { p, b ->
         globalOutcome { global.refreshAcpClientAccountUsage(p.clientId, b.maxAgeSeconds) }
     }
 
-    unary(G.getMcpServers) { _, _ -> global.getMcpServers() }
     stream(G.getMcpServersFlow) { _, _ -> global.getMcpServersFlow() }
-    unary(G.setMcpServerEnabled) { _, b -> globalOutcome { global.setMcpServerEnabled(b.serverName, b.enabled) } }
     unary(G.reconnectMcpServer) { _, b -> globalOutcome { global.reconnectMcpServer(b.serverName) } }
     unary(G.logoutMcpServer) { _, b -> globalOutcome { global.logoutMcpServer(b.serverName) } }
 
-    unary(G.getEnvironments) { _, _ -> global.getEnvironments() }
     stream(G.getEnvironmentsFlow) { _, _ -> global.getEnvironmentsFlow() }
     unary(G.revokeEnvironment) { _, b -> global.revokeEnvironment(b.environmentId) }
     unary(G.renameEnvironment) { _, b -> globalOutcome { global.renameEnvironment(b.environmentId, b.displayName) } }
@@ -133,10 +124,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.isRootAgent) { p, _ -> sessions.isRootAgent(p.agentId) }
     unary(G.spawnSession) { _, b -> globalOutcome { sessions.spawnSession(b) } }
 
-    unary(G.queryAgentSql) { _, b -> global.queryAgentSql(b.sql) }
-    unary(G.getAgentSqlSchema) { _, _ -> global.getAgentSqlSchema() }
     unary(G.deleteSchedule) { _, b -> global.deleteSchedule(b.scheduleId) }
-    unary(G.listAllSchedules) { _, _ -> global.listAllSchedules() }
     stream(G.getSchedulesFlow) { _, _ -> global.getSchedulesFlow() }
     unary(G.updateSchedule) { _, b ->
         globalOutcome { global.updateSchedule(b.scheduleId, b.trigger, b.description) }

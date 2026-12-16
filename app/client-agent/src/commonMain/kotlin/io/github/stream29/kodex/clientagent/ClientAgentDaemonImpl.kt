@@ -16,6 +16,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
+import io.github.stream29.kodex.env.protocol.AllowInsecureLoopbackEnvironmentVariable
 import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeFailure
@@ -737,6 +738,7 @@ public actual class ClientAgentDaemon internal constructor(
                     buildClientAgentShellEnvironment(
                         frameInjectedEnv = frame.injectedEnv,
                         backendUrl = config.backendUrl,
+                        allowInsecureLoopback = config.allowInsecureLoopback,
                         osPlatform = config.osPlatform,
                         executableDir = resolveKodexCliDirectory(
                             launcherBin = environmentVariable("KODEX_LAUNCHER_BIN"),
@@ -1063,11 +1065,16 @@ internal fun buildClientAgentShellEnvironment(
     osPlatform: OsPlatform,
     executableDir: String?,
     hostPath: String?,
+    allowInsecureLoopback: Boolean = false,
 ): Map<String, String> = buildMap {
     putAll(frameInjectedEnv)
+    remove(AllowInsecureLoopbackEnvironmentVariable)
     if ("KODEX_BACKEND_TOKEN" in frameInjectedEnv) {
         httpBaseUrlFromAgentBackendUrl(backendUrl)?.let { derived ->
             put("KODEX_BACKEND_URL", derived)
+            if (allowInsecureLoopback && derived.startsWith("http://")) {
+                put(AllowInsecureLoopbackEnvironmentVariable, "1")
+            }
         }
     }
     val nonBlankExeDir = executableDir?.trim()?.takeIf(String::isNotEmpty)

@@ -2,8 +2,10 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.backend.http.businessProtocolVersion
+import io.github.stream29.kodex.env.protocol.AllowInsecureLoopbackEnvironmentVariable
 import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
+import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
@@ -47,6 +49,9 @@ internal class CloudBackendAuthenticationRequiredException(
 internal class TemporaryCloudPreflightFailure(message: String, cause: Exception?, credential: String?) :
     CliCredentialFailure(message, cause, credential)
 
+internal fun allowCliLoopback(env: (String) -> String? = ::environmentVariable): Boolean =
+    env(AllowInsecureLoopbackEnvironmentVariable) == "1"
+
 internal suspend fun resolveCloudBackendConfig(
     target: CliBackendTarget?,
     env: (String) -> String? = ::environmentVariable,
@@ -79,7 +84,7 @@ internal suspend fun resolveCloudBackendConfig(
             "Missing cloud backend URL: run 'kodex config login --backend-url <url>', " +
                 "pass --backend-url <url>, or set $KodexBackendUrlEnvironmentVariable.",
         )
-    val url = resolvedEndpoint.httpBaseUrl
+    val url = validateBackendEndpoint(resolvedEndpoint.httpBaseUrl, allowCliLoopback(env)).httpBaseUrl
     val savedEndpoint = savedConfig?.backendUrl?.let { parseNormalizedBackendEndpoint(it) }
     // With no env URL, the saved URL is the only configured scope for an implicit env token.
     val matchedEnvToken = envToken.takeIf { (if (envUrl != null) envEndpoint else savedEndpoint) == resolvedEndpoint }
@@ -115,6 +120,7 @@ internal suspend fun <R> withCloudNativeBusinessClient(
         validateBackendTokenValue(token),
         protocolVersion = businessProtocolVersion(GeneratedKodexApplicationVersion),
         createClient = ::createPlatformHttpClient,
+        allowInsecureLoopback = allowCliLoopback(),
         block = block,
     )
 }
@@ -126,7 +132,7 @@ internal suspend fun preflightCloudBackendSession(
     backendUrl: String,
     token: String,
 ) {
-    val endpoint = parseNormalizedBackendEndpoint(normalizeCloudBackendUrl(backendUrl))
+    val endpoint = validateBackendEndpoint(backendUrl, allowCliLoopback())
     val validatedToken = validateBackendTokenValue(token)
     val http = createPlatformHttpClient {
         followRedirects = false

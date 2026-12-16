@@ -84,8 +84,6 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -107,15 +105,13 @@ import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
-import kotlin.time.TimeSource
 
-private val statePath = "/api/agents/${FixtureAgent.value}/history/head"
+private val statePath = GlobalBusinessRoutes.listProviders.pathTemplate
 private val turnStatePath = "/api/agents/${FixtureAgent.value}/turn/state/changes"
 private val contentPath = "/api/agents/${FixtureAgent.value}/streaming-content"
 private val submitPath = "/api/agents/${FixtureAgent.value}/messages"
 private val validatePath = "/api/directories/validate"
 private val listPath = "/api/directories/list"
-private val sqlPath = "/api/agent-sql/query"
 private val modelsPath = GlobalBusinessRoutes.getProviderCatalogsFlow.pathTemplate
 private val stateSerializer = StatelessAgentRoutes.turnState.responseSerializer
 private val contentSerializer = StatelessAgentRoutes.streamingContent.responseSerializer
@@ -155,8 +151,8 @@ val frontendHttpFoundationTest by testSuite(
         block = block,
     )
 
-    test("AUTH-01 Cookie Origin and CSRF, no Bearer fallback, exact roles and PostgreSQL SQL") {
-        withFixture(enableReadOnlyPool = true) { f ->
+    test("AUTH-01 Cookie Origin and CSRF, no Bearer fallback and exact roles") {
+        withFixture { f ->
             HttpClient(CIO).use { client ->
                 val browser = f.login(client)
                 val directory = body(DirectoryQuery.serializer(), DirectoryQuery(".", ".", "fixture"))
@@ -181,32 +177,8 @@ val frontendHttpFoundationTest by testSuite(
                 }
                 assertError(BusinessErrorCode.FORBIDDEN, f.http(client, statePath, bearer = f.environment.plaintextToken))
                 assertError(BusinessErrorCode.UNAUTHENTICATED, f.http(client, statePath))
-                assertEquals(200, f.http(client, "/api/providers/catalogs", bearer = f.cli.plaintextToken).status.value)
-                assertEquals(200, f.http(client, "/api/mcp/servers", bearer = f.cli.plaintextToken).status.value)
+                assertEquals(200, f.http(client, statePath, bearer = f.cli.plaintextToken).status.value)
                 assertEquals(200, f.http(client, validatePath, HttpMethod.Post, bearer = f.cli.plaintextToken, json = directory).status.value)
-
-                val sql = body(BusinessRequests.QuerySql.serializer(), BusinessRequests.QuerySql("SELECT count(*) AS n FROM agents"))
-                assertError(BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER,
-                    f.http(client, sqlPath, HttpMethod.Post, cookie = browser, origin = f.baseUrl, csrf = true, json = sql))
-                assertError(BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER,
-                    f.http(client, "/api/agent-sql/schema", cookie = browser, origin = f.baseUrl))
-                assertError(BusinessErrorCode.FORBIDDEN, f.http(client, sqlPath, HttpMethod.Post, bearer = f.environment.plaintextToken, json = sql))
-                // Same Cloud identity used by the authenticated loopback relay upstream. The relay's
-                // actual loopback auth/forwarding is FHP-08, not simulated as trustworthy headers.
-                val direct = f.http(client, sqlPath, HttpMethod.Post, bearer = f.operator.plaintextToken, json = sql)
-                val upstream = f.http(client, sqlPath, HttpMethod.Post, bearer = f.operator.plaintextToken, json = sql) {
-                    header(HttpHeaders.Origin, "http://127.0.0.1:9998")
-                }
-                val process = f.http(client, sqlPath, HttpMethod.Post, bearer = f.cli.plaintextToken, json = sql)
-                for (reply in listOf(direct, upstream, process)) {
-                    assertEquals(200, reply.status.value)
-                    val json = reply.bodyAsText()
-                    val parsed = GlobalBusinessRoutes.queryAgentSql.decodeValue(json.encodeToByteArray())
-                    assertNull(parsed.error, parsed.error?.code.toString())
-                    assertEquals(listOf("n"), parsed.columns)
-                    assertFalse(Json.parseToJsonElement(json).jsonObject.getValue("elapsed_ms").jsonPrimitive.isString)
-                }
-                assertEquals(200, f.http(client, "/api/agent-sql/schema", bearer = f.operator.plaintextToken).status.value)
             }
         }
     }
@@ -217,7 +189,7 @@ val frontendHttpFoundationTest by testSuite(
                 val cli = f.cli.plaintextToken
                 val complete = "/api/agents/${FixtureAgent.value}/complete"
                 assertEquals(200, f.http(client, statePath, bearer = cli).status.value)
-                assertError(BusinessErrorCode.AGENT_NOT_FOUND, f.http(client, "/api/agents/38/history/head", bearer = cli))
+                assertError(BusinessErrorCode.AGENT_NOT_FOUND, f.http(client, "/api/agents/38/history/head/changes", bearer = cli))
                 assertEquals(202, f.http(client, submitPath, HttpMethod.Post, bearer = cli, json = """{"commandId":"fixture-submit","content":[]}""").status.value)
                 assertEquals(200, f.http(client, complete, HttpMethod.Post, bearer = cli, json = """{"outcome":"success","expectedInvocationId":"explicit"}""",
                     commandNonce = newNonce()).status.value)
@@ -229,10 +201,9 @@ val frontendHttpFoundationTest by testSuite(
                     commandNonce = newNonce()).status.value)
                 assertEquals(source.invocationId, f.boundInvocation.get())
                 val wrongEnv = f.registry.issue(f.host.copy(environmentId = io.github.stream29.kodex.env.protocol.EnvironmentId("other")))
-                assertError(BusinessErrorCode.UNAUTHENTICATED, f.http(client, "/api/providers/catalogs", bearer = wrongEnv.plaintextToken))
+                assertError(BusinessErrorCode.UNAUTHENTICATED, f.http(client, statePath, bearer = wrongEnv.plaintextToken))
                 f.liveHost.set(f.host.copy(invocationId = "replaced"))
                 assertError(BusinessErrorCode.UNAUTHENTICATED, f.http(client, statePath, bearer = cli))
-                assertError(BusinessErrorCode.UNAUTHENTICATED, f.http(client, "/api/providers/catalogs", bearer = cli))
             }
         }
     }
@@ -249,8 +220,7 @@ val frontendHttpFoundationTest by testSuite(
                 val response = withContext(Dispatchers.IO) { client.send(req, JdkHttpResponse.BodyHandlers.ofString()) }
                 assertEquals(JdkHttpClient.Version.HTTP_2, response.version())
                 assertEquals(200, response.statusCode())
-                assertEquals(io.github.stream29.kodex.agentstorage.contract.TimelineHead(FixtureStream.revertClock, 0),
-                    StatelessAgentRoutes.head.decodeValue(response.body().encodeToByteArray()))
+                assertEquals(emptyList(), GlobalBusinessRoutes.listProviders.decodeValue(response.body().encodeToByteArray()))
                 val bodyWithNoLength = JdkHttpRequest.newBuilder(URI(f.baseUrl + statePath))
                     .header("Origin", f.baseUrl)
                     .header("Cookie", cookie)
@@ -470,7 +440,7 @@ val frontendHttpFoundationTest by testSuite(
         }
     }
 
-    test("G72 G73 G74 share catalog reads and schedule edits between user Bearers") {
+    test("G73 G74 share catalog snapshots and schedule edits between user Bearers") {
         withFixture { f ->
             HttpClient(CIO).use { client ->
                 val operator = f.operator.plaintextToken
@@ -482,11 +452,7 @@ val frontendHttpFoundationTest by testSuite(
                 val own = f.schedules.create(FixtureAgent, ScheduleTriggerSpec.At(now + 120.seconds), "own")
                 val other = f.schedules.create(AgentId(38), ScheduleTriggerSpec.At(now + 60.seconds), "other")
 
-                val catalog = f.http(client, catalogPath, bearer = cli)
-                assertEquals(200, catalog.status.value)
                 val expectedIds = listOf(other.scheduleId, own.scheduleId)
-                assertEquals(expectedIds, GlobalBusinessRoutes.listAllSchedules.decodeValue(catalog.bodyAsText().encodeToByteArray())
-                    .map { it.record.scheduleId })
 
                 suspend fun edit(token: String, update: BusinessRequests.UpdateSchedule, nonce: String = newNonce()) =
                     f.http(client, "$catalogPath/update", HttpMethod.Post, bearer = token, commandNonce = nonce,
@@ -569,7 +535,7 @@ val frontendHttpFoundationTest by testSuite(
                                         ManagedScheduleEntry(future, sessionName = "Test session", cwd = "/fixture/work", environmentId = "schedule-fixture"),
                                         entry,
                                     )
-                                    assertEquals(listOf(entry), global.listAllSchedules())
+                                    assertEquals(listOf(entry), global.getSchedulesFlow().first())
                                     assertTrue(turns.listControlsWithVersion(rootId).commands.isEmpty())
 
                                     val renamed = global.updateSchedule(future.scheduleId, description = "updated description")
@@ -685,23 +651,6 @@ val frontendHttpFoundationTest by testSuite(
                     cookie = cookie, origin = f.baseUrl, csrf = true, commandNonce = nonce))
                 assertEquals(1, f.observations.count { it.operation == "G07" && it.stage == BusinessStage.Handler })
                 assertEquals(1, f.observations.count { it.operation == "G07" && it.stage == BusinessStage.Admission })
-            }
-        }
-    }
-
-    test("QS real HTTP deadline includes stalled handler and never asserts the absence of an effect") {
-        withFixture(enableReadOnlyPool = true) { f ->
-            HttpClient(CIO).use { client ->
-                f.stallSql.set(true)
-                val started = TimeSource.Monotonic.markNow()
-                val req = body(BusinessRequests.QuerySql.serializer(), BusinessRequests.QuerySql("SELECT count(*) FROM agents"))
-                val response = withTimeout(9.seconds) {
-                    f.http(client, sqlPath, HttpMethod.Post, bearer = f.operator.plaintextToken, json = req)
-                }
-                assertError(BusinessErrorCode.DEADLINE_EXCEEDED, response)
-                assertTrue(started.elapsedNow() >= 4.5.seconds)
-                assertNull(BusinessJson.decode(BusinessError.serializer(), response.bodyAsText()).effect)
-                assertTrue(f.observations.any { it.operation == "G46" && it.outcome == BusinessOutcome.Timeout && it.status == 504 })
             }
         }
     }
@@ -904,7 +853,7 @@ val frontendHttpFoundationTest by testSuite(
                     val streams = bearers.take(3).map { holdModels(f, client, it) }
                     streams.forEach { withTimeout(5.seconds) { it.second.await() } }
                     f.expectSseBusy(client, bearers.last(), BusinessSseLimitReason.InstanceFull)
-                    assertEquals(200, f.http(client, "/api/providers/catalogs", bearer = bearers.last()).status.value)
+                    assertEquals(200, f.http(client, statePath, bearer = bearers.last()).status.value)
                     streams.first().first.cancelAndJoin()
                     eventually { f.subscriptions.snapshot().open == 2 }
                     val replacement = holdModels(f, client, bearers.last())
@@ -958,7 +907,7 @@ val frontendHttpFoundationTest by testSuite(
                             socket.getOutputStream().flush()
                             // Do not consume the 12 MiB response on this connection.
                             eventually { f.subscriptions.snapshot().inFlightBytes > 0 }
-                            assertEquals(200, f.http(client, "/api/providers/catalogs", bearer = bearer).status.value)
+                            assertEquals(200, f.http(client, statePath, bearer = bearer).status.value)
                             eventually(10.seconds) {
                                 f.observations.any { it.operation == "A51" && it.sseLimit == BusinessSseLimitReason.SlowWriter }
                             }
@@ -984,6 +933,7 @@ val frontendHttpFoundationTest by testSuite(
                 token = bearer,
                 protocolVersion = TestBusinessProtocolVersion,
                 createClient = { HttpClient(CIO, it) },
+                allowInsecureLoopback = true,
             ) { http ->
                 val ready = List(8) { CompletableDeferred<Long>() }
                 val stateReady = CompletableDeferred<TurnState>()
@@ -1026,7 +976,7 @@ val frontendHttpFoundationTest by testSuite(
                         assertEquals(0, modelsReady.await())
 
                         eventually { f.subscriptions.snapshot().open == subJobs.size }
-                        assertEquals(emptyList(), http.unary(GlobalBusinessRoutes.getProviderCatalogs, Unit, Unit))
+                        assertEquals(emptyList(), http.unary(GlobalBusinessRoutes.listProviders, Unit, Unit))
                         assertIs<DirectoryValidationResult.Directory>(
                             http.unary(GlobalBusinessRoutes.validateDirectory, Unit, DirectoryQuery(".", ".", "fixture")),
                         )

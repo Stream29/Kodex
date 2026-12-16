@@ -58,7 +58,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -648,7 +647,6 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
                     displayName = "Test Daemon",
                     osPlatform = OsPlatform.Macos,
                     hostname = "localhost",
-                    capabilities = EnvironmentCapabilities(),
                     status = EnvironmentStatus.Online,
                 )
                 val environments = MutableStateFlow(listOf(envDescriptor))

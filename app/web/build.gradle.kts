@@ -74,6 +74,7 @@ kotlin {
             implementation(project(":app-rpc"))
             implementation(project(":app-rpc-protocol"))
             implementation(project(":rpc-browser-client"))
+            implementation(project(":utils-image-inspection"))
             implementation(project(":app-web-renderer"))
             implementation(project(":app-component-widgets"))
             implementation(compose.runtime)

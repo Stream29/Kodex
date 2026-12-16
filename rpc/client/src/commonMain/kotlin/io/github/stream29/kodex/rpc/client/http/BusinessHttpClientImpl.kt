@@ -75,8 +75,7 @@ private class HttpBusinessClient(
 
     override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> {
         val finite = route.recovery == BusinessRecovery.FiniteStream
-        val single = route.recovery == BusinessRecovery.SingleSnapshot
-        require(route.response == BusinessHttpResponse.Snapshot && (finite || single || route.recovery == BusinessRecovery.RefreshSnapshot))
+        require(route.response == BusinessHttpResponse.Snapshot && (finite || route.recovery == BusinessRecovery.RefreshSnapshot))
         return flow {
             val prepared = prepare(protocolVersion, route, parameters, body)
             if (route.id == GlobalBusinessRoutes.getProviderAccountUsageFlow.id ||
@@ -85,7 +84,7 @@ private class HttpBusinessClient(
                 recoverStream(route.id) { healthy -> stream(route, prepared.request(), healthy) { deliver { emit(it) }; true } }
             } else {
                 try {
-                    stream(route, prepared.request()) { deliver { emit(it) }; !single }
+                    stream(route, prepared.request()) { deliver { emit(it) }; true }
                 } catch (failure: CallbackFailure) {
                     throw failure.original
                 } catch (failure: BusinessTransportUnavailable) {
@@ -114,10 +113,6 @@ private class HttpBusinessClient(
         }
     }
 
-    override suspend fun followText(
-        start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit,
-    ): Unit = retiredAgentHttpMethod("stateless StreamingContent")
-
     private suspend fun <P, B, R> stream(
         route: BusinessHttpRoute<P, B, R>,
         request: BusinessHttpRequest,
@@ -133,7 +128,7 @@ private class HttpBusinessClient(
             timed(firstBudget - first.elapsedNow(), "validating ${route.id} stream response") { reply.requireSuccess(route, request) }
             val reader = SseReader(reply)
             val finite = route.recovery == BusinessRecovery.FiniteStream
-            var ready = finite || route.recovery == BusinessRecovery.SingleSnapshot || route.response == BusinessHttpResponse.Text
+            var ready = finite
             while (true) {
                 val frame = reader.frame(
                     route.budget.responseBytes, if (ready) idle else idle.coerceAtMost(firstBudget - first.elapsedNow()), finite,
@@ -236,7 +231,7 @@ private suspend fun BusinessHttpReply.requireSuccess(route: BusinessHttpRoute<*,
     if (status == route.successStatus) {
         val expected = when (route.response) {
             BusinessHttpResponse.NoContent -> return
-            BusinessHttpResponse.Snapshot, BusinessHttpResponse.Text -> "text/event-stream"
+            BusinessHttpResponse.Snapshot -> "text/event-stream"
             else -> BusinessJsonContentType
         }
         if (media != expected) throw unexpectedReply(route, request, "expected Content-Type $expected")
@@ -346,7 +341,7 @@ private val CommandUnconfirmedCodes = setOf(
 private val CommonErrors = setOf(
     BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.UNAUTHENTICATED, BusinessErrorCode.FORBIDDEN,
     BusinessErrorCode.UPGRADE_REQUIRED,
-    BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER, BusinessErrorCode.REQUEST_TOO_LARGE,
+    BusinessErrorCode.REQUEST_TOO_LARGE,
     BusinessErrorCode.UNSUPPORTED_MEDIA_TYPE, BusinessErrorCode.BUSY, BusinessErrorCode.INTERNAL,
     BusinessErrorCode.UNAVAILABLE, BusinessErrorCode.RESPONSE_LIMIT, BusinessErrorCode.DEADLINE_EXCEEDED,
 )

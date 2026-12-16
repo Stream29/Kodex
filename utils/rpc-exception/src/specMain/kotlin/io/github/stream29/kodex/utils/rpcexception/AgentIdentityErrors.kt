@@ -1,23 +1,16 @@
 package io.github.stream29.kodex.utils.rpcexception
 
-import kotlinx.serialization.Serializable
-
 /** The exact AgentId has no persisted target. */
-@Serializable
-public class AgentNotFound : RemoteException()
+public class AgentNotFound(cause: Throwable? = null) : Exception("Agent not found.", cause)
 
 /** The exact AgentId needs a live owner, or the captured owner has retired. */
-@Serializable
-public class AgentNotActive : RemoteException()
+public class AgentNotActive : Exception("Agent is not active.")
 
 /** Completion was stored, but submitting the parent notification failed. */
-@Serializable
-public class SubagentCompletionNoticeFailed : RemoteException()
+public class SubagentCompletionNoticeFailed : Exception("Could not notify the parent of subagent completion.")
 
 /** Deletion was rejected without stopping the Session's running children. */
-@Serializable
-public class SessionHasRunningSubagents : RemoteException()
+public class SessionHasRunningSubagents : Exception("Session has running subagents.")
 
 /** Archiving was rejected because the Session still has active schedules. */
-@Serializable
-public class SessionHasSchedules : RemoteException()
+public class SessionHasSchedules : Exception("Session has active schedules.")

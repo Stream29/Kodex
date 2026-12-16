@@ -100,7 +100,6 @@ val mcpSettingsComponentTest by testSuite {
         McpServerSettingsStatus.Healthy(1) to "Healthy (1 tool)",
         McpServerSettingsStatus.Failed(McpClientFailureReason.Transport) to "Failed: Transport",
         McpServerSettingsStatus.Failed(McpClientFailureReason.EnvironmentOffline) to "Environment offline",
-        McpServerSettingsStatus.Failed(McpClientFailureReason.EnvironmentUnsupported) to "Environment unsupported",
         McpServerSettingsStatus.Closed to "Closed",
     )) {
         test("full renderer runtime row $label is a read only projection") {
@@ -160,7 +159,7 @@ val mcpSettingsComponentTest by testSuite {
         val deps = McpRenderPorts()
         val offline = EnvironmentDescriptor(
             EnvironmentId("offline-dev"), "offline-dev", OsPlatform.Windows, "dev",
-            EnvironmentCapabilities(), EnvironmentStatus.Offline,
+            EnvironmentStatus.Offline,
         )
         deps.environments.value = listOf(
             offline,

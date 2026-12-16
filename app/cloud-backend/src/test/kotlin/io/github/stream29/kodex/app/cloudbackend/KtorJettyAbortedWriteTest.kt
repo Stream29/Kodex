@@ -53,7 +53,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 private const val HistoryPath = "/api/agents/37/history/last"
-private const val HealthyPath = "/api/providers/catalogs"
+private const val HealthyPath = "/api/providers"
 private val historyRequest = BusinessJson.encode(BusinessRequests.HistoryPage.serializer(), BusinessRequests.HistoryPage(1, 0, 0))
 private const val ProbeHeader = "X-Fixture-Probe"
 
@@ -259,7 +259,7 @@ private suspend fun withHistoryWriteServer(
                     },
                 ) {
                     unary(AgentBusinessRoutes.getLastCommitsIn) { _, _ -> probe.history }
-                    unary(GlobalBusinessRoutes.getProviderCatalogs) { _, _ -> emptyList() }
+                    unary(GlobalBusinessRoutes.listProviders) { _, _ -> emptyList() }
                 }
             }
         }

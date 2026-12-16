@@ -19,7 +19,6 @@ import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArgument
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -36,7 +35,6 @@ import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem as Fs
 import kotlinx.rpc.RpcCall
@@ -459,7 +457,6 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 displayName = "Alice MacBook",
                 osPlatform = OsPlatform.Macos,
                 hostname = "alice-mbp",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
             )
             val remoteOffline = EnvironmentDescriptor(
@@ -467,7 +464,6 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 displayName = "Offline Linux",
                 osPlatform = OsPlatform.Linux,
                 hostname = "linux-box",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Offline,
             )
             val envsFlow = MutableStateFlow(listOf(remoteOffline))

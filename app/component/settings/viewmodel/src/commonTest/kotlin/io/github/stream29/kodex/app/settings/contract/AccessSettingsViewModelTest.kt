@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.settings.contract
 
+import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -76,18 +77,18 @@ val accessSettingsViewModelTest by testSuite {
         }
     }
 
-    test("daemon snippets quote shell metacharacters and preserve exact option values") {
+    test("daemon setup uses the enrollment guide without embedding secrets or bypassing TLS") {
         val env = "worker's \$(pwd); \${HOME}"
         val token = "tok'`id`"
         val issued = IssuedAccessDeviceToken(
             AccessDeviceToken("id", "Node", AccessDeviceRole.Agent, env, AccessSettingsSource.now, null, null), token,
         )
-        assertEquals(
-            "kodex daemon register --backend-url='http://127.0.0.1:8080' --token='tok'\\''`id`'" +
-                " --env-id='worker'\\''s \$(pwd); \${HOME}' --allow-insecure-local",
-            accessTokenCommand("http://127.0.0.1:8080", issued),
-        )
-        assertContains(accessTokenCommand(null, issued), "--backend-url='<backend-url>'")
+        for (url in listOf("https://kodex.example", null)) {
+            val command = accessTokenCommand(url, issued)
+            assertEquals(daemonRegistrationCommand(url), command)
+            assertFalse(token in command)
+            assertFalse(env in command)
+        }
     }
 
     test("exact management actions refresh metadata, and password/registration errors stay redacted") {

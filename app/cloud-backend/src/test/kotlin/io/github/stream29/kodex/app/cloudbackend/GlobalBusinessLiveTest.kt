@@ -248,7 +248,7 @@ val globalBusinessLiveTest by testSuite(
                             productionCli("schedule", "create", "--agent", child.value.toString(), "--delay-seconds", "3600", "-d", "not allowed")
                                 .assertCliRejected()
                             productionCli("schedule", "list", "--agent", child.value.toString()).assertCliRejected()
-                            assertEquals(setOf(scheduled), g.listAllSchedules().map { it.rootAgentId }.toSet())
+                            assertEquals(setOf(scheduled), g.getSchedulesFlow().first().map { it.rootAgentId }.toSet())
                             reported(BusinessErrorCode.INVALID_REQUEST) { g.listUnifiedSessionsInGroup(query.copy(limit = -1)) }
                             val restricted = restricted(asking, A)
                             business(restricted.plaintextToken) { cli ->
@@ -306,9 +306,9 @@ val globalBusinessLiveTest by testSuite(
                                 assertEquals(TaskSessionStatus.Idle, taskStatus)
                             }
                             assertEquals(openBefore, sessions.openSessions.value)
-                            assertEquals(6, g.queryAgentSql("select root_agent_id from session_catalog_view").rows?.size)
+                            assertEquals(6, services.global.queryAgentSql("select root_agent_id from session_catalog_view").rows?.size)
                             val askSchedule = createDelaySchedule(asking, 3_600, "after reply")
-                            val summary = g.listAllSchedules().single { it.record.scheduleId == askSchedule.scheduleId }
+                            val summary = g.getSchedulesFlow().first().single { it.record.scheduleId == askSchedule.scheduleId }
                             assertEquals(asking, summary.rootAgentId)
                             assertTrue(summary.sessionRunning && summary.sessionHasPendingAsk && summary.environmentOnline)
                             assertFalse(summary.sessionHasError)
@@ -424,7 +424,7 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals((100509 downTo 100505).map(::AgentId), page.entries.map { it.rootAgentId })
                             assertEquals(509, page.hiddenCount)
                             assertEquals(514, g.listUnifiedSessionsInGroup(groupQuery.copy(limit = 0)).hiddenCount)
-                            with(g.listAllSchedules().single()) {
+                            with(g.getSchedulesFlow().first().single()) {
                                 assertTrue(sessionRunning)
                                 assertTrue(sessionAwaitingEvent)
                                 assertFalse(sessionHasError)
@@ -451,7 +451,7 @@ val globalBusinessLiveTest by testSuite(
         withTimeout(90.seconds) {
             withLiveFixture(protocolVersion = TestBusinessProtocolVersion) {
                 business { g ->
-                    assertEquals(emptyList(), g.getEnvironments())
+                    assertEquals(emptyList(), g.getEnvironmentsFlow().first())
                     assertEquals(emptyList(), g.getEnvironmentsFlow().first())
                     val q = DirectoryQuery("shared", "/work", A.value)
                     assertEquals(DirectoryQueryFailure.UnknownEnvironment, assertIs<DirectoryListResult.Failure>(g.listDirectories(q)).reason)
@@ -528,10 +528,6 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(2, markers.size)
                             assertEquals(markers.first(), markers.last())
 
-                            // Legacy /rpc/v1 is retired (426 Upgrade Required) on the cutover backend; HTTP/SSE serves the PG/daemon graph.
-                            assertRpcV1Retired426(http, oldHttp) {
-                                header(HttpHeaders.Authorization, "Bearer $operator")
-                            }
                             suspend fun probe(load: String) {
                                 for ((op, readOp) in listOf<Pair<String, suspend () -> Any>>(
                                     "G08" to suspend { g.validateDirectory(reqA) },
@@ -593,7 +589,7 @@ val globalBusinessLiveTest by testSuite(
                             }
                             assertTrue(g.revokeEnvironment(B))
                             assertEquals(DirectoryQueryFailure.EnvironmentRevoked, assertIs<DirectoryListResult.Failure>(g.listDirectories(reqB)).reason)
-                            assertTrue(g.getEnvironments().any { it.environmentId == B && it.status == EnvironmentStatus.Revoked })
+                            assertTrue(g.getEnvironmentsFlow().first().any { it.environmentId == B && it.status == EnvironmentStatus.Revoked })
 
                             val beforeCreate = sessionCatalogIds(includeArchived = true).size
                             dropCreate.set(true)
@@ -627,7 +623,7 @@ val globalBusinessLiveTest by testSuite(
         }
     }
 
-    test("G01-G07 and G11-G28: settings CAS, snapshots, real Access, and current account owner") {
+    test("Access, settings CAS, subscription snapshots and current account owner") {
         withTimeout(65.seconds) {
             withLiveFixture(protocolVersion = TestBusinessProtocolVersion) {
                 business { g ->
@@ -660,22 +656,22 @@ val globalBusinessLiveTest by testSuite(
                     val nextPassword = "$password changed"
                     assertEquals(AccessPasswordChangeResult.WrongPassword, g.changeAccessPassword(ChangeAccessPassword("wrong", nextPassword)))
                     val cookie = cookie()
-                    assertEquals(200, request("/api/settings/frontend", cookie = cookie).status.value)
+                    assertEquals(200, request("/api/providers", cookie = cookie).status.value)
                     assertEquals(AccessPasswordChangeResult.Changed, g.changeAccessPassword(ChangeAccessPassword(password, nextPassword)))
-                    assertError(BusinessErrorCode.UNAUTHENTICATED, request("/api/settings/frontend", cookie = cookie))
+                    assertError(BusinessErrorCode.UNAUTHENTICATED, request("/api/providers", cookie = cookie))
                     val nextCookie = cookie()
                     g.logoutAllBrowserSessions()
-                    assertError(BusinessErrorCode.UNAUTHENTICATED, request("/api/settings/backend", cookie = nextCookie))
-                    assertEquals(200, request("/api/settings/backend", bearer = operator).status.value)
+                    assertError(BusinessErrorCode.UNAUTHENTICATED, request("/api/providers", cookie = nextCookie))
+                    assertEquals(200, request("/api/providers", bearer = operator).status.value)
 
-                    val beforeFrontend = g.getFrontendSettings()
-                    val beforeBackend = g.getSettings()
+                    val beforeFrontend = g.getFrontendSettingsFlow().first()
+                    val beforeBackend = g.getSettingsFlow().first()
                     assertEquals(beforeFrontend, g.getFrontendSettingsFlow().first())
                     assertEquals(beforeBackend, g.getSettingsFlow().first())
                     val changedFrontend = beforeFrontend.copy(newLineKey = NewLineKey.entries.first { it != beforeFrontend.newLineKey })
                     assertTrue(g.compareAndSetFrontendSettings(beforeFrontend, changedFrontend))
                     assertEquals(changedFrontend, g.getFrontendSettingsFlow().first())
-                    assertEquals(beforeBackend, g.getSettings())
+                    assertEquals(beforeBackend, g.getSettingsFlow().first())
                     assertFalse(g.compareAndSetFrontendSettings(beforeFrontend, changedFrontend))
                     reported(BusinessErrorCode.INVALID_SETTINGS) {
                         g.compareAndSetFrontendSettings(changedFrontend, changedFrontend.copy(hooks = listOf(
@@ -690,7 +686,7 @@ val globalBusinessLiveTest by testSuite(
                     assertTrue(g.compareAndSetSettings(beforeBackend, changedBackend))
                     assertTrue(g.compareAndSetSettings(changedBackend, changedBackend))
                     assertEquals(changedBackend, g.getSettingsFlow().first())
-                    assertEquals(changedFrontend, g.getFrontendSettings())
+                    assertEquals(changedFrontend, g.getFrontendSettingsFlow().first())
                     assertFalse(g.compareAndSetSettings(beforeBackend, changedBackend))
                     reported(BusinessErrorCode.INVALID_SETTINGS) {
                         g.compareAndSetSettings(changedBackend,
@@ -698,11 +694,10 @@ val globalBusinessLiveTest by testSuite(
                                 "settings" to McpServerConfiguration.StreamableHttp("http://127.0.0.1:1/mcp", enabled = false),
                             )))
                     }
-                    assertEquals(changedBackend, g.getSettings())
-                    assertEquals(g.getProviderCatalogs(), g.getProviderCatalogsFlow().first())
+                    assertEquals(changedBackend, g.getSettingsFlow().first())
                     val blank = request("/api/providers/missing/usage/consume-reset", HttpMethod.Post, bearer = operator, body = """{"creditId":" "}""", nonce = nonce())
                     assertError(BusinessErrorCode.INVALID_REQUEST, blank)
-                    assertEquals(FrontendErrorAdmission.Admitted, g.reportFrontendError(null))
+                    g.reportFrontendError(null)
                     assertError(BusinessErrorCode.REQUEST_TOO_LARGE, request("/api/frontend-errors", HttpMethod.Post,
                         bearer = operator, body = """{"message":"${"中".repeat(2731)}"}""", nonce = nonce()))
                     val providers = g.listProviders()
@@ -726,7 +721,7 @@ val globalBusinessLiveTest by testSuite(
                         business { g ->
                             val owner = g.spawnTestSession(shared, A.value)
                             val other = g.spawnTestSession(shared, A.value)
-                            val current = g.getSettings()
+                            val current = g.getSettingsFlow().first()
                             val configured = mapOf(
                                 "fixture-http" to McpServerConfiguration.StreamableHttp(
                                     peer.url, headers = mapOf("Fixture-Header" to McpSecret("only-test-data"))),
@@ -740,24 +735,17 @@ val globalBusinessLiveTest by testSuite(
                                     states.any { it.serverName == "fixture-http" && it.connection == McpClientState.Healthy && it.toolCount == 1 }
                                 }
                             }
-                            assertEquals(servers, g.getMcpServers())
                             assertEquals(listOf("Fixture-Header"), servers.single { it.serverName == "fixture-http" }.headerNames)
                             g.logoutMcpServer("fixture-logout")
-                            assertEquals(configured.getValue("fixture-logout"), g.getSettings().mcpServers.getValue("fixture-logout"))
+                            assertEquals(configured.getValue("fixture-logout"), g.getSettingsFlow().first().mcpServers.getValue("fixture-logout"))
                             reported(BusinessErrorCode.MCP_SERVER_NOT_FOUND) { g.logoutMcpServer("missing") }
-                            reported(BusinessErrorCode.MCP_SERVER_NOT_FOUND) { g.setMcpServerEnabled("missing", true) }
-
-                            val cookie = cookie()
-                            assertError(BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER,
-                                request("/api/agent-sql/query", HttpMethod.Post, cookie = cookie,
-                                    body = BusinessJson.encode(io.github.stream29.kodex.rpc.contract.http.BusinessRequests.QuerySql.serializer(),
-                                        io.github.stream29.kodex.rpc.contract.http.BusinessRequests.QuerySql(sql))))
-                            assertError(BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER, request("/api/agent-sql/schema", cookie = cookie))
-                            val answer = g.queryAgentSql(sql)
+                            val sqlCommands = TestCloudCliCommands(http, oldHttp, operator, protocolVersion)
+                            val answer = sqlCommands.querySql(sql)
                             assertNull(answer.error)
                             assertEquals("9007199254740997", answer.rows!!.single().single().jsonObject.getValue("value").jsonPrimitive.content)
-                            assertNotNull(g.queryAgentSql("delete from agent_commits").error)
-                            assertTrue(g.getAgentSqlSchema().relations.isNotEmpty())
+                            assertNotNull(sqlCommands.querySql("delete from agent_commits").error)
+                            val schema = sqlCommands.run("agent", "sql", "--schema").requireSuccess()
+                            assertTrue(Json.parseToJsonElement(schema).jsonObject.getValue("relations").jsonArray.isNotEmpty())
 
                             // This listener does not mount the separately tested OAuth domain.
                             val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27") }
@@ -773,16 +761,13 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(404, request("/api/oauth/attempts", HttpMethod.Post, bearer = operator).status.value)
 
                             liveCliBusiness(owner, A) { restricted, token ->
-                                assertEquals(g.getProviderCatalogs(), restricted.getProviderCatalogs())
-                                assertEquals(restricted.getProviderCatalogs(), restricted.getProviderCatalogsFlow().first())
-                                assertTrue(restricted.getEnvironments().any { it.environmentId == A })
+                                assertEquals(g.getProviderCatalogsFlow().first(), restricted.getProviderCatalogsFlow().first())
                                 assertTrue(restricted.getEnvironmentsFlow().first().any { it.environmentId == A })
                                 val cliConnect = restricted.createEnvironmentConnectCommand(EnvironmentConnectRequest("live-cli-paired"))
                                 assertEquals("live-cli-paired", cliConnect.displayName)
-                                val one = restricted.getMcpServers()
-                                assertEquals(one, restricted.getMcpServersFlow().first())
-                                assertEquals(g.getMcpServers(), one)
-                                assertEquals(g.getAgentSqlSchema(), restricted.getAgentSqlSchema())
+                                val one = restricted.getMcpServersFlow().first()
+                                assertEquals(g.getMcpServersFlow().first(), one)
+                                assertEquals(schema, productionCli("agent", "sql", "--schema", token = token).requireSuccess())
                                 assertEquals("fixture-stdio-not-spawned", one.single { it.serverName == "fixture-stdio" }.stdioCommand)
                                 assertTrue(restricted.isRootAgent(owner))
                                 assertTrue(restricted.isRootAgent(other))
@@ -806,7 +791,7 @@ val globalBusinessLiveTest by testSuite(
                                     .assertCliRejected(2)
                                 productionCli("schedule", "create", "--agent", missing.value.toString(), "--delay-seconds", "600", "-d", "missing agent")
                                     .assertCliRejected()
-                                assertTrue(g.listAllSchedules().isEmpty())
+                                assertTrue(g.getSchedulesFlow().first().isEmpty())
 
                                 assertContains(productionCli("tool", "list", token = token).requireSuccess(), "kodex fixture-http\t")
                                 val commands = TestCloudCliCommands(http, oldHttp, token, protocolVersion)
@@ -827,7 +812,7 @@ val globalBusinessLiveTest by testSuite(
                                 assertEquals("fixture-ok", probeTool())
                             }
                             g.reconnectMcpServer("fixture-http")
-                            assertFalse(g.setMcpServerEnabled("fixture-http", false).enabled)
+                            assertFalse(services.global.setMcpServerEnabled("fixture-http", false).enabled)
                             withTimeout(8.seconds) {
                                 // The configuration receipt is separate from the async runtime inventory.
                                 g.getMcpServersFlow().first { states ->
@@ -835,7 +820,7 @@ val globalBusinessLiveTest by testSuite(
                                 }
                             }
                             reported(BusinessErrorCode.MCP_SERVER_DISABLED) { g.reconnectMcpServer("fixture-http") }
-                            assertTrue(g.getSettings().mcpServers.containsKey("fixture-http"))
+                            assertTrue(g.getSettingsFlow().first().mcpServers.containsKey("fixture-http"))
                             assertTrue(TestCloudCliCommands(http, oldHttp, operator, protocolVersion).mcpStatus("fixture-http").tools.isEmpty())
                             assertContains(productionCli("fixture-http", "probe").assertCliRejected(), "is disabled")
                         }
@@ -866,6 +851,7 @@ val globalBusinessLiveTest by testSuite(
                             put("HOME", homeDir.absolutePath)
                             put("KODEX_HOME", homeDir.absolutePath)
                             put("KODEX_BACKEND_URL", oldHttp)
+                            put("KODEX_ALLOW_INSECURE_LOOPBACK", "1")
                             put("KODEX_BACKEND_TOKEN", token)
                             remove("KODEX_AUTH_CONFIG")
                             remove("KODEX_LAUNCHER_BIN")
@@ -908,7 +894,7 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals("name_unavailable", tombstoneRow["cwd_unusable_reason"]?.jsonPrimitive?.content)
 
                             // The native CLI hits the production listener and reads the retained terminal event.
-                            val terminal = g.spawnEnvironmentTerminal(
+                            val terminal = terminals.spawn(null,
                                 EnvironmentTerminalSpawnRequest("host-a", "exit 7", cwd = "/work", timeoutSeconds = 5L, tty = false, login = false),
                             )
                             val eventId = "terminal:${terminal.ref.value}:exited"
@@ -1003,15 +989,10 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(1, scheduleExit)
                             assertTrue(scheduleOut.isBlank(), scheduleOut)
                             assertTrue(scheduleErr.isNotBlank())
-                            assertTrue(g.listAllSchedules().none { it.record.agentId == childAgentId })
-                            val childWsResp = http.request("$oldHttp/api/agents/${childAgentId.value}/workspace") {
-                                header("X-Kodex-Protocol", protocolVersion)
-                                header(HttpHeaders.Authorization, "Bearer $operator")
-                            }
-                            assertEquals(200, childWsResp.status.value)
+                            assertTrue(g.getSchedulesFlow().first().none { it.record.agentId == childAgentId })
                             assertEquals(
                                 AgentCwd(A.value, "/work/shared/host-a"),
-                                BusinessJson.decode(AgentCwd.serializer(), childWsResp.bodyAsText().encodeToByteArray()),
+                                services.sessionRepository.getAgentCwd(childAgentId),
                             )
 
                             val (childBadExit, _, childBadErr) = execCli(

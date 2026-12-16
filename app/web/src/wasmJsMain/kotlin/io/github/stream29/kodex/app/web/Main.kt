@@ -220,7 +220,9 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
     override suspend fun withWorkspace(show: suspend (CloudWorkspace) -> Unit) {
         withCloudBrowserBusinessClient(protocolVersion) { http ->
             withFrontendApplication(
-                httpFrontendServices(http, onlineWakeups, workspaceFiles = ::BrowserWorkspaceFilesPort),
+                httpFrontendServices(http, onlineWakeups, workspaceFiles = { global, observer ->
+                    BrowserWorkspaceFilesPort(global, BrowserWorkspaceContent(protocolVersion, observer))
+                }),
             ) { app ->
                 show(CloudWorkspace(
                     app.authenticationExpired, app.toasts, app::dismissToast, app.viewModel,

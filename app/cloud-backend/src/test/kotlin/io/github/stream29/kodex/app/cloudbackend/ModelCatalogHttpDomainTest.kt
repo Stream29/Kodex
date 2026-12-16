@@ -23,7 +23,6 @@ import io.github.stream29.kodex.openai.client.OpenAiClientRetryConfig
 import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
 import io.github.stream29.kodex.openai.modelcatalog.ownedMultiProviderModelCatalogManager
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
-import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
@@ -60,7 +59,7 @@ import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 
 val modelCatalogHttpDomainTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("G94/G95/G96 enforce auth, validate POST body, never trigger fetch on GET/SSE, publish to existing SSE, and enforce cooldown") {
+    test("G95/G96 enforce auth, validate POST body, never trigger fetch on SSE, publish to existing SSE, and enforce cooldown") {
         val upstreamHits = AtomicInteger(0)
         val upstreamStatus = MutableStateFlow(HttpStatusCode.ServiceUnavailable)
         val upstreamBody = MutableStateFlow("<html><body>secret-upstream-html-body</body></html>")
@@ -101,11 +100,6 @@ val modelCatalogHttpDomainTest by testSuite(compartment = { TestCompartment.Real
                         target = ProviderTarget(baseUrl = baseUrl, bearerToken = "tok-e2e", chatGptAccountId = "acct-1"),
                     ),
                 )
-                fun currentEntries(): List<ProviderCatalogEntry> =
-                    manager.snapshots.value[providerId]?.let { snap ->
-                        listOf(ProviderCatalogEntry(provider = summary, baseModels = snap.models, catalogStatus = snap.status))
-                    }.orEmpty()
-
                 val subscriptions = CloudBusinessSubscriptions(this, CloudBackendServerConfig())
                 val backendServer = embeddedServer(Jetty, host = "127.0.0.1", port = 0) {
                     routing {
@@ -125,7 +119,6 @@ val modelCatalogHttpDomainTest by testSuite(compartment = { TestCompartment.Real
                             access = { error("Catalog routes do not use access operations") },
                             observe = {},
                         ) {
-                            unary(G.getProviderCatalogs) { _, _ -> currentEntries() }
                             stream(G.getProviderCatalogsFlow) { _, _ ->
                                 manager.snapshots.map { snapshots ->
                                     snapshots[providerId]?.let { snap ->
@@ -151,9 +144,9 @@ val modelCatalogHttpDomainTest by testSuite(compartment = { TestCompartment.Real
 
                     createPlatformHttpClient().use { rawClient ->
                         // Auth isolation: unauthenticated -> 401, daemon EnvironmentAgent -> 403
-                        assertEquals(HttpStatusCode.Unauthorized, rawClient.get("$backendBaseUrl${G.getProviderCatalogs.pathTemplate}").status)
+                        assertEquals(HttpStatusCode.Unauthorized, rawClient.get("$backendBaseUrl${G.getProviderCatalogsFlow.pathTemplate}").status)
                         assertEquals(HttpStatusCode.Unauthorized, rawClient.post("$backendBaseUrl${G.refreshProviderModelCatalog.pathTemplate}").status)
-                        val deniedCatalogs = rawClient.get("$backendBaseUrl${G.getProviderCatalogs.pathTemplate}") {
+                        val deniedCatalogs = rawClient.get("$backendBaseUrl${G.getProviderCatalogsFlow.pathTemplate}") {
                             header(HttpHeaders.Authorization, "Bearer env")
                         }
                         assertEquals(HttpStatusCode.Forbidden, deniedCatalogs.status)
@@ -174,20 +167,20 @@ val modelCatalogHttpDomainTest by testSuite(compartment = { TestCompartment.Real
                         assertEquals(HttpStatusCode.BadRequest, badBody.status)
                         assertContains(badBody.bodyAsText(), BusinessErrorCode.INVALID_REQUEST.name)
 
-                        // Verify diagnostic wire response never leaks raw upstream HTML
-                        val rawCatalogsText = rawClient.get("$backendBaseUrl${G.getProviderCatalogs.pathTemplate}") {
-                            header(HttpHeaders.Authorization, "Bearer operator")
-                        }.bodyAsText()
-                        assertFalse("secret-upstream-html-body" in rawCatalogsText)
                     }
 
                     withBearerBusinessHttpClient(
                         backendBaseUrl, "operator", TestBusinessProtocolVersion, ::createPlatformHttpClient,
+                        allowInsecureLoopback = true,
                     ) { http ->
-                        val global = httpGlobalBusiness(http, httpOAuthAttemptBusiness(http))
+                        val global = httpGlobalBusiness(http)
 
-                        // GET /api/providers/catalogs does not trigger upstream refresh
-                        val initialEntry = global.getProviderCatalogs().single()
+                        // Taking the initial catalog snapshot does not trigger upstream refresh.
+                        val initialEntry = global.getProviderCatalogsFlow().first().single()
+                        val snapshotJson = io.github.stream29.kodex.backend.http.BusinessJson.encode(
+                            G.getProviderCatalogsFlow.responseSerializer, listOf(initialEntry),
+                        )
+                        assertFalse("secret-upstream-html-body" in snapshotJson)
                         assertTrue(initialEntry.models.any { it.slug == OpenAiModelId("gpt-6.1-terra") })
                         assertEquals(ModelCatalogSource.BuiltIn, initialEntry.catalogStatus.source)
                         assertEquals(ModelCatalogFailureReason.HttpStatus, initialEntry.catalogStatus.lastAttempt?.failureReason)
@@ -226,7 +219,7 @@ val modelCatalogHttpDomainTest by testSuite(compartment = { TestCompartment.Real
                                 refreshResult.outcome == ModelCatalogRefreshOutcome.Succeeded ||
                                     refreshResult.outcome == ModelCatalogRefreshOutcome.Cooldown,
                             )
-                            val updatedEntry = global.getProviderCatalogs().single()
+                            val updatedEntry = global.getProviderCatalogsFlow().first().single()
                             assertEquals(ModelCatalogSource.Remote, updatedEntry.catalogStatus.source)
                             assertEquals(listOf(OpenAiModelId("gpt-6.1-terra")), updatedEntry.models.map { it.slug })
                             val pushed = withTimeout(5.seconds) { sseRefreshed.await() }

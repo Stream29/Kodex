@@ -242,6 +242,7 @@ internal class T21bBackendFixture : AutoCloseable {
         "KODEX_HOME" to scratch.toString(),
         "PATH" to "${cliBin.parent}:/usr/bin:/bin",
         "KODEX_BACKEND_URL" to baseUrl, "KODEX_BACKEND_TOKEN" to token,
+        "KODEX_ALLOW_INSECURE_LOOPBACK" to "1",
     ) + env, timeoutSeconds)
 
     fun startCli(vararg args: String, token: String = deviceToken, pathPrefix: Path? = null): Process {
@@ -254,6 +255,7 @@ internal class T21bBackendFixture : AutoCloseable {
                     "KODEX_HOME" to scratch.toString(),
                     "PATH" to (pathPrefix?.let { "$it:" } ?: "") + "${cliBin.parent}:/usr/bin:/bin",
                     "KODEX_BACKEND_URL" to baseUrl,
+                    "KODEX_ALLOW_INSECURE_LOOPBACK" to "1",
                     "KODEX_BACKEND_TOKEN" to token,
                 ))
             }.start().also { it.outputStream.close() }

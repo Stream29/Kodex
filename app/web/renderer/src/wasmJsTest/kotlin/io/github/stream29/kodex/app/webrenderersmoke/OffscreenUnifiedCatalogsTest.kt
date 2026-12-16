@@ -22,7 +22,6 @@ import io.github.stream29.kodex.app.ui.compose.FrontendToastOverlay
 import io.github.stream29.kodex.app.ui.compose.rememberBrowserIdCopy
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSessionGroupsRenderer
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsContent
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -64,7 +63,6 @@ val offscreenUnifiedCatalogsTest by testSuite {
                 displayName = "Fixture host",
                 osPlatform = OsPlatform.Linux,
                 hostname = "fixture-host",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
             ))
             val scope = CoroutineScope(currentCoroutineContext())
@@ -229,7 +227,6 @@ val offscreenUnifiedCatalogsTest by testSuite {
                     displayName = "MacBook Pro",
                     osPlatform = OsPlatform.Macos,
                     hostname = "mac.local",
-                    capabilities = EnvironmentCapabilities(),
                     status = EnvironmentStatus.Online,
                 ),
                 EnvironmentDescriptor(
@@ -237,7 +234,6 @@ val offscreenUnifiedCatalogsTest by testSuite {
                     displayName = "ThinkPad Ubuntu",
                     osPlatform = OsPlatform.Linux,
                     hostname = "thinkpad.local",
-                    capabilities = EnvironmentCapabilities(),
                     status = EnvironmentStatus.Offline,
                 ),
             )

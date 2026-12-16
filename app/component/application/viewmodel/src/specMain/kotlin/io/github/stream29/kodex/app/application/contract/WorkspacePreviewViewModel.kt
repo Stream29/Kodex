@@ -104,4 +104,7 @@ public interface WorkspacePreviewViewModel {
 
     /** Explicitly rereads the current file without reactivating the pane or replaying device open. */
     public fun retryFile()
+
+    /** Saves only the preview that was opened for editing. A rejection leaves the original intact. */
+    public suspend fun saveText(original: WorkspaceFilePayload, text: String)
 }

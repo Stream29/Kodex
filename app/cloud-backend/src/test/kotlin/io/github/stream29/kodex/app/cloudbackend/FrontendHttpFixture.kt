@@ -6,6 +6,8 @@ import io.github.stream29.kodex.scheduler.contract.CronExpression
 import io.github.stream29.kodex.scheduler.contract.nextCronTriggerAt
 import kotlinx.datetime.TimeZone
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import java.util.concurrent.ConcurrentHashMap
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
@@ -120,6 +122,7 @@ internal class FrontendHttpFixture(
         internal set
     private class SubmitAttempt(val requestId: String?, val nonceDigest: String?)
     private val submitAttempts = ConcurrentLinkedQueue<SubmitAttempt>()
+    private val submitted = ConcurrentHashMap<String, TurnControlRequests.Submit>()
     private val nonCommandNonceHeaders = AtomicInteger()
     val dropAdmissionReceipt = AtomicBoolean()
     val droppedAdmissionReceipts = AtomicInteger()
@@ -144,8 +147,8 @@ internal class FrontendHttpFixture(
             """"submitDistinctRequestIds":${submits.mapNotNull { it.requestId }.toSet().size},""" +
             """"submitTailSamePair":${if (samePair) 1 else 0},""" +
             """"submitMissingNonces":${submits.count { it.nonceDigest == null }},"nonCommandNonceHeaders":${nonCommandNonceHeaders.get()},""" +
-            """"submitHandlers":${observations.count { it.operation == "A15" && it.stage == BusinessStage.Handler }},""" +
-            """"submitDuplicates":${observations.count { it.operation == "A15" && it.stage == BusinessStage.End &&
+            """"submitHandlers":${observations.count { it.operation == StatelessAgentRoutes.submit.id && it.stage == BusinessStage.Handler }},""" +
+            """"submitDuplicates":${observations.count { it.operation == StatelessAgentRoutes.submit.id && it.stage == BusinessStage.End &&
                 it.code == BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED }}"""
     }
     val liveHostHook = AtomicReference<suspend (AgentCliHostKey) -> Unit>({})
@@ -172,7 +175,6 @@ internal class FrontendHttpFixture(
     val afterStateError = AtomicBoolean()
     val eofState = AtomicBoolean()
     val oversizedDirectory = AtomicBoolean()
-    val stallSql = AtomicBoolean()
     @Volatile var listRelease: CompletableDeferred<Unit>? = null
     @Volatile var receiptRelease: CompletableDeferred<Unit>? = null
     @Volatile var workRelease: CompletableDeferred<Unit>? = null
@@ -243,7 +245,10 @@ internal class FrontendHttpFixture(
                 }
             }
         }
-        unary(StatelessAgentRoutes.head) { p, _ -> requireAgent(p.agentId); TimelineHead(FixtureStream.revertClock, 0) }
+        stream(StatelessAgentRoutes.headChanges) { p, _ ->
+            requireAgent(p.agentId)
+            flow { emit(TimelineHead(FixtureStream.revertClock, 0)); awaitCancellation() }
+        }
         stream(StatelessAgentRoutes.turnState) { p, _ ->
             requireAgent(p.agentId)
             stateOpened.incrementAndGet()
@@ -298,9 +303,14 @@ internal class FrontendHttpFixture(
                 rejectBusiness(BusinessErrorCode.STREAM_NOT_CURRENT)
             }
         }
-        control(StatelessAgentRoutes.submit) { p, body ->
+        unary(StatelessAgentRoutes.submit) { p, body ->
             requireAgent(p.agentId)
             if (body.expectedInvocationId?.let { it != host.invocationId } == true) throw BusinessRejected(BusinessErrorCode.AGENT_NOT_FOUND)
+            val previous = submitted.putIfAbsent(body.commandId, body)
+            if (previous != null) {
+                if (previous != body) rejectBusiness(BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT)
+                return@unary TurnControlAccepted(body.commandId)
+            }
             if (body.content.isNotEmpty()) {
                 val workGate = workRelease
                 accepted.incrementAndGet()
@@ -329,20 +339,12 @@ internal class FrontendHttpFixture(
             accepted.incrementAndGet()
             SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource)
         }
-        unary(GlobalBusinessRoutes.getProviderCatalogs) { _, _ -> emptyList() }
+        unary(GlobalBusinessRoutes.listProviders) { _, _ -> emptyList() }
         stream(GlobalBusinessRoutes.getProviderCatalogsFlow) { _, _ -> flow { emit(emptyList()); awaitCancellation() } }
-        unary(GlobalBusinessRoutes.getMcpServers) { _, _ -> emptyList() }
-        val sql = PostgresBackendAgentSqlService(database, database.ioDispatcher)
-        unary(GlobalBusinessRoutes.queryAgentSql) { _, input ->
-            if (stallSql.getAndSet(false)) awaitCancellation()
-            sql.query(input.sql)
-        }
-        unary(GlobalBusinessRoutes.getAgentSqlSchema) { _, _ -> sql.schema() }
         unary(GlobalBusinessRoutes.revokeDeviceToken) { _, input -> access.revokeDeviceToken(input.id) }
         unary(GlobalBusinessRoutes.changeAccessPassword) { _, input -> access.changeAccessPassword(input) }
         unary(GlobalBusinessRoutes.logoutAllBrowserSessions) { _, _ -> access.logoutAllBrowserSessions() }
         unary(GlobalBusinessRoutes.deleteSchedule) { _, input -> schedules.delete(input.scheduleId) }
-        unary(GlobalBusinessRoutes.listAllSchedules) { _, _ -> readManagedSchedules() }
         stream(GlobalBusinessRoutes.getSchedulesFlow) { _, _ ->
             schedules.changesNonce.map { readManagedSchedules() }.distinctUntilChanged()
         }

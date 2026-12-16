@@ -2,11 +2,12 @@
 
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.rpc.client.http.OAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptFailureReason
 import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
@@ -43,7 +44,7 @@ class HttpOAuthTest {
 
     @Test
     fun startObserveCommitCompletesAndReleaseIsNoOpAfterTerminal() = runTest {
-        val fake = FakeOAuthAttemptBusiness(
+        val fake = FakeLogin(
             onStart = { OAuthAttemptStarted(ref, deviceCode) },
             onObserve = { flowOf(OAuthAttemptState.WaitingForCallback, OAuthAttemptState.Processing, OAuthAttemptState.Committed) },
         )
@@ -61,7 +62,7 @@ class HttpOAuthTest {
     @Test
     fun alreadyCancelledScopeNeverStartsAttempt() = runTest {
         val dead = SupervisorJob().also { it.cancel() }
-        val fake = FakeOAuthAttemptBusiness(onStart = { error("must not start") })
+        val fake = FakeLogin(onStart = { error("must not start") })
         assertFailsWith<CancellationException> {
             startHttpOAuth(fake, target, CoroutineScope(coroutineContext + dead))
         }
@@ -71,7 +72,7 @@ class HttpOAuthTest {
     @Test
     fun cancellingWaiterReleasesPendingWithoutExplicitCancel() = runTest {
         val released = CompletableDeferred<AttemptRef>()
-        val fake = FakeOAuthAttemptBusiness(
+        val fake = FakeLogin(
             onStart = { OAuthAttemptStarted(ref, secretRedirect) },
             onObserve = { flow { emit(OAuthAttemptState.WaitingForCallback); awaitCancellation() } },
             onRelease = { released.complete(it) },
@@ -90,7 +91,7 @@ class HttpOAuthTest {
     fun explicitCancelSendsExactRefAndSkipsPendingRelease() = runTest {
         val cancelled = CompletableDeferred<AttemptRef>()
         val gate = CompletableDeferred<Unit>()
-        val fake = FakeOAuthAttemptBusiness(
+        val fake = FakeLogin(
             onStart = { OAuthAttemptStarted(ref, secretRedirect) },
             onObserve = { flow { emit(OAuthAttemptState.Processing); awaitCancellation() } },
             onRelease = { error("release must not run after explicit cancel") },
@@ -118,7 +119,7 @@ class HttpOAuthTest {
             OAuthAttemptState.Failed(OAuthAttemptFailureReason.ExchangeFailed),
             OAuthAttemptState.OutcomeUnknown,
         )) {
-            val fake = FakeOAuthAttemptBusiness(
+            val fake = FakeLogin(
                 onStart = { OAuthAttemptStarted(ref, secretRedirect) },
                 onObserve = { flowOf(state) },
                 onRelease = { error("terminal must not release") },
@@ -140,7 +141,7 @@ class HttpOAuthTest {
 
     @Test
     fun sanitizedErrorsCoverStartBusyAnd410TerminalWithoutSecrets() = runTest {
-        val startFailed = FakeOAuthAttemptBusiness(
+        val startFailed = FakeLogin(
             onStart = { throw IllegalStateException("Upstream connection refused: Bearer secret-token-leak at $secretUrl") },
         )
         val startError = assertFailsWith<IllegalStateException> { startHttpOAuth(startFailed, target, this) }
@@ -149,7 +150,7 @@ class HttpOAuthTest {
         assertFalse("secret-token-leak" in startError.message.orEmpty())
         assertTrue("Upstream connection refused" in startError.message.orEmpty())
 
-        val busy = FakeOAuthAttemptBusiness(
+        val busy = FakeLogin(
             onStart = {
                 throw BusinessCallException(
                     BusinessCallFailure.Reported(BusinessError(BusinessErrorCode.OAUTH_BUSY, "req-1")),
@@ -161,7 +162,7 @@ class HttpOAuthTest {
         assertTrue("req-1" in busyError.message.orEmpty())
         assertNoSecrets(busyError)
 
-        val gone = FakeOAuthAttemptBusiness(
+        val gone = FakeLogin(
             onStart = { OAuthAttemptStarted(ref, deviceCode) },
             onObserve = {
                 flow {
@@ -184,13 +185,14 @@ class HttpOAuthTest {
 
     @Test
     fun nonTerminalStreamEndIsNotSuccessAndDoesNotReadBack() = runTest {
-        val fake = FakeOAuthAttemptBusiness(
+        val fake = FakeLogin(
             onStart = { OAuthAttemptStarted(ref, deviceCode) },
             onObserve = { flowOf(OAuthAttemptState.WaitingForCallback) },
         )
         val attempt = startHttpOAuth(fake, target, this)
         assertFailsWith<IllegalStateException> { attempt.awaitCompletion() }
-        assertEquals(0, fake.gets)
+        runCurrent()
+        assertEquals(1, fake.releases)
     }
 
     private fun assertNoSecrets(failure: Throwable) {
@@ -203,26 +205,19 @@ class HttpOAuthTest {
         assertFalse("SECRET-USER-CODE" in text)
     }
 
-    private class FakeOAuthAttemptBusiness(
+    private class FakeLogin(
         private val onStart: suspend (OAuthTarget) -> OAuthAttemptStarted,
-        private val onGet: suspend (AttemptRef) -> OAuthAttemptState = { error("unexpected get") },
         private val onObserve: (AttemptRef) -> Flow<OAuthAttemptState> = { error("unexpected observe") },
         private val onRelease: suspend (AttemptRef) -> Unit = {},
         private val onCancel: suspend (AttemptRef) -> Unit = {},
-    ) : OAuthAttemptBusiness {
+    ) : GlobalBusiness by httpGlobalBusiness(stubNoopHttpClient()) {
         var starts = 0
-        var gets = 0
         var releases = 0
         var cancels = 0
 
         override suspend fun startOAuthAttempt(target: OAuthTarget): OAuthAttemptStarted {
             starts++
             return onStart(target)
-        }
-
-        override suspend fun getOAuthAttempt(ref: AttemptRef): OAuthAttemptState {
-            gets++
-            return onGet(ref)
         }
 
         override fun observeOAuthAttempt(ref: AttemptRef): Flow<OAuthAttemptState> = onObserve(ref)

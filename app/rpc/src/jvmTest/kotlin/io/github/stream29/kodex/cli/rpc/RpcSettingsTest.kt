@@ -2,7 +2,6 @@
 
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
@@ -14,7 +13,6 @@ import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.app.test.InMemorySettingsPersistence
 import io.github.stream29.kodex.cli.app.createSidebarSettingsViewModel
 import io.github.stream29.kodex.cli.settings.*
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -540,7 +538,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 val edited = "TOKEN='new test value' example 'two words'"
                 child.updateDraft(editor.token) { it.copy(command = edited) }
                 child.save(editor.token, listOf(EnvironmentDescriptor(
-                    EnvironmentId("test-workstation"), "Test workstation", OsPlatform.Linux, "test", EnvironmentCapabilities(),
+                    EnvironmentId("test-workstation"), "Test workstation", OsPlatform.Linux, "test",
                     EnvironmentStatus.Offline,
                 )))
                 withTimeout(5_000) {

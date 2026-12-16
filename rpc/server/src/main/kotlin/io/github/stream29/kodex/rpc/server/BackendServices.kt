@@ -191,10 +191,10 @@ internal suspend fun <R> withBackendServicesCore(
                     previousMcp = currentMcp
                 }
             }
-            val errors = FrontendErrorQueue(owner, { unified.current.frontend.hooks }) { hooks, message ->
-                val executor = executeFrontendErrorHook ?: return@FrontendErrorQueue
-                val selected = hooks.filter { NotificationHookType.StopUnhandledError in it.types }
-                if (selected.isEmpty()) return@FrontendErrorQueue
+            val effects = BackendFrontendEffectsImpl(oauth) { message ->
+                val executor = executeFrontendErrorHook ?: return@BackendFrontendEffectsImpl
+                val selected = unified.current.frontend.hooks.filter { NotificationHookType.StopUnhandledError in it.types }
+                if (selected.isEmpty()) return@BackendFrontendEffectsImpl
                 val payloadJson = buildJsonObject {
                     put("type", JsonPrimitive("unhandled_error"))
                     put("message", message?.let(::JsonPrimitive) ?: JsonNull)
@@ -211,7 +211,6 @@ internal suspend fun <R> withBackendServicesCore(
                     }
                 }
             }
-            val effects = BackendFrontendEffectsImpl(oauth, errors)
             val dependencies = KodexAgentDependencies(
                 client = api,
                 modelCatalog = global.modelCatalog,
@@ -335,7 +334,6 @@ internal suspend fun <R> withBackendServicesCore(
                 closeBackendResources(
                     operationFailure,
                     { persistence?.closeAndDrain() },
-                    { effects.closeAndJoin() },
                     { account.closeAndJoin() },
                 )
             }

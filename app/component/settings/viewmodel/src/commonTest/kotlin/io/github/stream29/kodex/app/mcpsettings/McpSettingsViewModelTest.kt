@@ -95,7 +95,7 @@ val mcpSettingsViewModelTest by testSuite {
             assertEquals("example", vm.editor().draft.command)
 
             val offline = EnvironmentDescriptor(
-                EnvironmentId("offline"), "Offline target", OsPlatform.Windows, "example", EnvironmentCapabilities(),
+                EnvironmentId("offline"), "Offline target", OsPlatform.Windows, "example",
                 EnvironmentStatus.Offline,
             )
             val command = """ Set-Location -LiteralPath 'C:\Workspace\..\docs'; example --stdio """
@@ -624,10 +624,9 @@ val mcpServerSettingsProjectionTest by testSuite {
         assertEquals("dev", row.stdioEnvironmentId)
         assertEquals(McpServerSettingsStatus.Initializing, row.status)
         assertEquals(McpServerSettingsStatus.Disabled, initializing.copy(enabled = false).asMcpServerSettingsState().status)
-        for (reason in listOf(McpClientFailureReason.EnvironmentOffline, McpClientFailureReason.EnvironmentUnsupported)) {
-            val failed = initializing.copy(connection = McpClientState.Failed(reason)).asMcpServerSettingsState()
-            assertEquals(McpServerSettingsStatus.Failed(reason), failed.status)
-        }
+        val reason = McpClientFailureReason.EnvironmentOffline
+        val failed = initializing.copy(connection = McpClientState.Failed(reason)).asMcpServerSettingsState()
+        assertEquals(McpServerSettingsStatus.Failed(reason), failed.status)
     }
 
     test("the current connection failure preserves the backend diagnostic") {

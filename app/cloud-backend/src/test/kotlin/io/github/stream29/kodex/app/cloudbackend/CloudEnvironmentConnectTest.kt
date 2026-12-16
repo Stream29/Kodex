@@ -47,6 +47,7 @@ import io.ktor.http.contentType
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -337,8 +338,8 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                             install(WebSockets)
                         }
                         try {
-                            withBearerBusinessHttpClient(baseUrl, operatorToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { businessClient ->
-                                val global = httpGlobalBusiness(businessClient, NoOpOAuthAttemptBusiness)
+                            withBearerBusinessHttpClient(baseUrl, operatorToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }, allowInsecureLoopback = true) { businessClient ->
+                                val global = httpGlobalBusiness(businessClient)
                                 val issued = global.createEnvironmentConnectCommand(
                                     EnvironmentConnectRequest(displayName = "Remote Studio", foreground = true),
                                 )
@@ -375,9 +376,9 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                                 assertTrue(redeemed.clientToken.isNotBlank())
 
                                 // 1:1 paired clientToken authenticates as FrontendClient on frontend business routes
-                                withBearerBusinessHttpClient(baseUrl, redeemed.clientToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { pairedHttp ->
-                                    val pairedGlobal = httpGlobalBusiness(pairedHttp, NoOpOAuthAttemptBusiness)
-                                    assertNotNull(pairedGlobal.getEnvironments())
+                                withBearerBusinessHttpClient(baseUrl, redeemed.clientToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }, allowInsecureLoopback = true) { pairedHttp ->
+                                    val pairedGlobal = httpGlobalBusiness(pairedHttp)
+                                    assertNotNull(pairedGlobal.getEnvironmentsFlow().first())
                                 }
 
                                 // Non-operator EnvironmentAgent token cannot issue connect commands (403 FORBIDDEN on server + typed client fails)
@@ -388,8 +389,8 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                                     setBody("{}")
                                 }
                                 assertEquals(HttpStatusCode.Forbidden, forbiddenRaw.status)
-                                withBearerBusinessHttpClient(baseUrl, redeemed.agentToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { agentHttp ->
-                                    val agentGlobal = httpGlobalBusiness(agentHttp, NoOpOAuthAttemptBusiness)
+                                withBearerBusinessHttpClient(baseUrl, redeemed.agentToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }, allowInsecureLoopback = true) { agentHttp ->
+                                    val agentGlobal = httpGlobalBusiness(agentHttp)
                                     assertFailsWith<BusinessCallException> {
                                         agentGlobal.createEnvironmentConnectCommand(EnvironmentConnectRequest())
                                     }
@@ -419,7 +420,7 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                                     token = redeemed.agentToken,
                                     httpClient = http,
                                 ) {
-                                    val online = global.getEnvironments().single { it.environmentId == redeemed.environmentId }
+                                    val online = global.getEnvironmentsFlow().first().single { it.environmentId == redeemed.environmentId }
                                     assertEquals(EnvironmentStatus.Online, online.status)
 
                                     // AgentCli is permitted to list environments and issue connect onboarding commands, while revoke/rename remain forbidden
@@ -435,9 +436,9 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                                             checkNotNull(online.connectionGeneration),
                                         )
                                         registry.withTestCliToken(cliHost) { token ->
-                                            withBearerBusinessHttpClient(baseUrl, token, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { cliHttp ->
-                                                val cliGlobal = httpGlobalBusiness(cliHttp, NoOpOAuthAttemptBusiness)
-                                                assertTrue(cliGlobal.getEnvironments().any { it.environmentId == redeemed.environmentId })
+                                            withBearerBusinessHttpClient(baseUrl, token, TestBusinessProtocolVersion, { HttpClient(CIO, it) }, allowInsecureLoopback = true) { cliHttp ->
+                                                val cliGlobal = httpGlobalBusiness(cliHttp)
+                                                assertTrue(cliGlobal.getEnvironmentsFlow().first().any { it.environmentId == redeemed.environmentId })
                                                 val cliIssued = cliGlobal.createEnvironmentConnectCommand(
                                                     EnvironmentConnectRequest(displayName = "Agent Paired"),
                                                 )
@@ -452,18 +453,18 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                                     val renamed = global.renameEnvironment(redeemed.environmentId, "Renamed Studio")
                                     assertEquals("Renamed Studio", renamed.displayName)
                                     assertTrue(global.revokeEnvironment(redeemed.environmentId))
-                                    val after = global.getEnvironments().firstOrNull { it.environmentId == redeemed.environmentId }
+                                    val after = global.getEnvironmentsFlow().first().firstOrNull { it.environmentId == redeemed.environmentId }
                                     assertTrue(after == null || after.status == EnvironmentStatus.Revoked)
                                 }
 
                                 // Revoking the environment also revokes its 1:1 paired clientToken, while unbound operatorToken remains valid
-                                withBearerBusinessHttpClient(baseUrl, redeemed.clientToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { revokedClientHttp ->
-                                    val revokedClientGlobal = httpGlobalBusiness(revokedClientHttp, NoOpOAuthAttemptBusiness)
+                                withBearerBusinessHttpClient(baseUrl, redeemed.clientToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }, allowInsecureLoopback = true) { revokedClientHttp ->
+                                    val revokedClientGlobal = httpGlobalBusiness(revokedClientHttp)
                                     assertFailsWith<BusinessCallException> {
-                                        revokedClientGlobal.getEnvironments()
+                                        revokedClientGlobal.getEnvironmentsFlow().first()
                                     }
                                 }
-                                assertTrue(global.getEnvironments().none { it.environmentId == redeemed.environmentId && it.status == EnvironmentStatus.Online })
+                                assertTrue(global.getEnvironmentsFlow().first().none { it.environmentId == redeemed.environmentId && it.status == EnvironmentStatus.Online })
 
                                 // Rate limit triggers 429 on bursts
                                 var gotRateLimited = false

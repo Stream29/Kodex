@@ -91,6 +91,4 @@ public enum class McpClientFailureReason {
     ToolCatalog,
     /** The target environment has no live control connection. */
     EnvironmentOffline,
-    /** The target environment does not support stdio MCP. */
-    EnvironmentUnsupported,
 }

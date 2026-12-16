@@ -28,7 +28,7 @@ import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.app.ui.isUiEditorObscured
-import kotlin.io.encoding.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -55,6 +55,7 @@ internal fun WorkspacePreviewPane(
     }
     val owner = file?.target ?: review?.let { it.sourceAgentId to it.turnLabel }
     var detailsOpen by remember(owner) { mutableStateOf(false) }
+    var editing by remember(owner, payload) { mutableStateOf(false) }
     val location = file?.let {
         val device = environmentName?.takeIf(String::isNotBlank)
             ?: it.target.environmentName?.takeIf(String::isNotBlank) ?: "Unknown device"
@@ -75,6 +76,13 @@ internal fun WorkspacePreviewPane(
             )
             if (review != null && patch != null) {
                 WorkspaceReviewSelector(review, patch, viewModel::selectReviewPatch, Modifier.weight(1.35f))
+            }
+            if (payload?.textContent != null && payload.contentSha256 != null &&
+                (payload.kind == WorkspaceFileKind.Text || file.documentMode == DocumentPreviewMode.Raw)
+            ) {
+                CompactTextButton({ editing = true }, contentPadding = PaddingValues(horizontal = 5.dp)) {
+                    Text("Edit", style = MaterialTheme.typography.labelSmall)
+                }
             }
             if (file != null && (html || payload?.kind == WorkspaceFileKind.Markdown)) {
                 WorkspaceModeControl(file.documentMode, viewModel::setMode)
@@ -168,6 +176,9 @@ internal fun WorkspacePreviewPane(
             }
         }
     }
+    if (editing && payload != null) {
+        WorkspaceTextEditor(payload, viewModel) { editing = false }
+    }
     if (detailsOpen) {
         EditorDialog(onDismissRequest = { detailsOpen = false }) {
             Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
@@ -198,6 +209,54 @@ internal fun WorkspacePreviewPane(
                         }
                     }
                     CompactTextButton({ detailsOpen = false }, Modifier.align(Alignment.End).sceneFocusAnchor()) { Text("Close") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceTextEditor(original: WorkspaceFilePayload, viewModel: WorkspacePreviewViewModel, close: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var text by remember(original) { mutableStateOf(checkNotNull(original.textContent)) }
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val changed = text != original.textContent
+    EditorDialog(onDismissRequest = { if (!saving && !changed) close() }) {
+        Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+            Column(Modifier.widthIn(max = 800.dp).fillMaxHeight(0.85f).padding(16.dp)) {
+                Text(original.canonicalPath, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it; error = null },
+                    readOnly = saving,
+                    modifier = Modifier.fillMaxWidth().weight(1f).padding(vertical = 8.dp).sceneFocusAnchor(),
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = browserMonospaceFontFamily()),
+                )
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                Row(Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically) {
+                    CompactTextButton(close, enabled = !saving) { Text(if (changed) "Discard changes" else "Cancel") }
+                    Button(
+                        enabled = changed && !saving,
+                        onClick = {
+                            if (!saving) {
+                                saving = true
+                                error = null
+                                scope.launch {
+                                    try {
+                                        viewModel.saveText(original, text)
+                                        close()
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (failure: Exception) {
+                                        error = describeFrontendFailure(failure)
+                                    } finally {
+                                        saving = false
+                                    }
+                                }
+                            }
+                        },
+                    ) { Text(if (saving) "Saving…" else "Save") }
                 }
             }
         }
@@ -404,8 +463,8 @@ private fun WorkspaceTextPreview(text: String?) {
 
 @Composable
 private fun WorkspaceImagePreview(payload: WorkspaceFilePayload, title: String) {
-    val bitmap = remember(payload.dataBase64) {
-        payload.dataBase64?.let { encoded -> runCatching { Base64.decode(encoded).decodeToImageBitmap() }.getOrNull() }
+    val bitmap = remember(payload.binaryContent) {
+        payload.binaryContent?.let { bytes -> runCatching { bytes.decodeToImageBitmap() }.getOrNull() }
     }
     if (bitmap == null) WorkspacePaneMessage("This image could not be displayed.", error = true)
     else Image(

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
+import kotlinx.coroutines.flow.first
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -512,9 +513,10 @@ private class CommandApplicationFixture(
     suspend fun readFirstUserMessage(agentId: AgentId): StableUserMessage = withTimeout(5.seconds) {
         while (true) {
             try {
-                val nonce = backend.services.runtime.getCacheNonce(agentId)
-                val latest = backend.services.runtime.getLatestIndex(agentId)
-                val entry = backend.services.runtime.getFirstCommitsIn(
+                val head = backend.services.agent.observeHead(agentId).first()
+                val nonce = head.revertClock.value
+                val latest = head.headIndex
+                val entry = backend.services.agent.getFirstCommitsIn(
                     agentId,
                     nonce,
                     0,

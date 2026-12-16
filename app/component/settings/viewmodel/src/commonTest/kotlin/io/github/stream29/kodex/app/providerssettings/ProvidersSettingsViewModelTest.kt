@@ -26,7 +26,6 @@ import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -1026,7 +1025,6 @@ private fun env(id: String, name: String, status: EnvironmentStatus) = Environme
     hostname = name,
     osPlatform = OsPlatform.Linux,
     status = status,
-    capabilities = EnvironmentCapabilities(),
 )
 
 private class FakeProvidersDataSource : ProvidersSettingsDataSource {

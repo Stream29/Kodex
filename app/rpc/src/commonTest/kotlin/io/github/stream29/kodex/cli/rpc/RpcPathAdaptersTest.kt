@@ -8,10 +8,8 @@ import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependenc
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerEffect
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadState
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
-import io.github.stream29.kodex.rpc.client.http.OAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendChildDirectory
@@ -19,9 +17,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
-import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
-import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
@@ -318,15 +314,6 @@ private fun pathTestGlobal(handler: suspend (method: String, body: Any?) -> Any?
             error("Unexpected streaming call")
 
         override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
-        override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
-            error("Unexpected output request")
     }
-    val unusedOAuth = object : OAuthAttemptBusiness {
-        override suspend fun startOAuthAttempt(target: OAuthTarget): OAuthAttemptStarted = error("Unused")
-        override suspend fun getOAuthAttempt(ref: AttemptRef): OAuthAttemptState = error("Unused")
-        override fun observeOAuthAttempt(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
-        override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = Unit
-        override suspend fun cancelOAuthAttempt(ref: AttemptRef) = Unit
-    }
-    return httpGlobalBusiness(client, unusedOAuth)
+    return httpGlobalBusiness(client)
 }

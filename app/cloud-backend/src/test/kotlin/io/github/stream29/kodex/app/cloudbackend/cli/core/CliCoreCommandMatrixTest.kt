@@ -74,7 +74,6 @@ import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -1127,7 +1126,6 @@ internal class FakeCliCoreBackend : CliCoreBackend {
             displayName = "workstation",
             osPlatform = OsPlatform.Linux,
             hostname = "ws-host",
-            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Online,
             connectionGeneration = ConnectionGeneration(1L),
         ),
@@ -1136,7 +1134,6 @@ internal class FakeCliCoreBackend : CliCoreBackend {
             displayName = "env-raw-tomb",
             osPlatform = OsPlatform.Linux,
             hostname = "tomb-host",
-            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Revoked,
         ),
     )

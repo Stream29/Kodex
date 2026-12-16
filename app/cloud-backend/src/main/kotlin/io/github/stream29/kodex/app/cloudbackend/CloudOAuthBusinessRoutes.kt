@@ -10,9 +10,6 @@ internal fun CloudBusinessRoutes.registerOAuthDomains(oauthAttempts: PostgresOAu
     unary(G.startOAuthAttempt) { _, body ->
         oauthOutcome { oauthAttempts.start(body.target) }
     }
-    unary(G.getOAuthAttempt) { p, _ ->
-        oauthAttempts.read(p.ref)
-    }
     stream(G.observeOAuthAttempt) { p, _ ->
         oauthAttempts.observe(p.ref)
     }

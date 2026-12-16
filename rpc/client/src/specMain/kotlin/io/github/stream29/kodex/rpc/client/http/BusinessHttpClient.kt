@@ -3,7 +3,6 @@ package io.github.stream29.kodex.rpc.client.http
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import kotlinx.coroutines.CoroutineScope
@@ -14,7 +13,7 @@ public interface BusinessHttpClient {
     /**
      * Throws BusinessCallException on wire failure. Cancellation stops waiting, not accepted work.
      * Use the caller's object lifetime for this coroutine. [mayRetry] additionally gates the single
-     * retry allowed by the descriptor; A29 also requires the original registration nonce.
+     * retry allowed by the descriptor.
      */
     public suspend fun <P, B, R> unary(
         route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean = { true },
@@ -29,17 +28,6 @@ public interface BusinessHttpClient {
 
     /** Each bounded retry receives the current state of the same ref. Stops on a terminal value. */
     public fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState>
-
-    /**
-     * Follow exactly [start]'s field. [apply] synchronously appends at the given byte position;
-     * the reader advances only after it returns. Check [isCurrent] and apply on the same serialized
-     * owner as preview replacement. Also cancel this coroutine on detach/close (including history
-     * handoff), to interrupt any in-flight wait. Returns only if the owner no longer wants this
-     * reader; EOF is not completion. Rejection/lost retention is not a cursor reset.
-     */
-    public suspend fun followText(
-        start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (offset: UInt, text: String) -> Unit,
-    )
 }
 
 /** Engine integration only. Must not redirect, perform auth challenges, or retry an ambiguous send. */

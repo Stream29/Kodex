@@ -73,7 +73,6 @@ val offscreenSessionConfigPanelTest by testSuite {
                 displayName = "MacBook Pro",
                 osPlatform = OsPlatform.Macos,
                 hostname = "macbook.local",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
             )
             base.settings.value = base.settings.value.copy(cwd = AgentCwd("macbook", "/opaque/config-panel"))
@@ -336,7 +335,6 @@ val offscreenSessionConfigPanelTest by testSuite {
                 displayName = "Local workstation",
                 osPlatform = OsPlatform.Macos,
                 hostname = "local.example",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
             )
             val remote = local.copy(

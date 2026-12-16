@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.launcher
 
-import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
-import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
+import io.github.stream29.kodex.env.protocol.AllowInsecureLoopbackEnvironmentVariable
+import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import kotlinx.io.files.Path
 import kotlinx.serialization.json.Json
 
@@ -30,7 +30,9 @@ internal class LauncherOptions(
         val refreshTarget = if (force && env("KODEX_LAUNCHER_RETRIED") == "1") {
             env("KODEX_LAUNCHER_RETRY_BACKEND_URL").nonBlank()
         } else null
-        return (refreshTarget ?: configured)?.let(::normalizeLauncherBackend)
+        return (refreshTarget ?: configured)?.let {
+            normalizeLauncherBackend(it, env(AllowInsecureLoopbackEnvironmentVariable) == "1")
+        }
     }
 
     private fun option(flag: String): String? {
@@ -60,12 +62,12 @@ internal class LauncherOptions(
 
 private fun String?.nonBlank(): String? = this?.trim()?.takeIf(String::isNotEmpty)
 
-private fun normalizeLauncherBackend(raw: String): String {
+private fun normalizeLauncherBackend(raw: String, allowInsecureLoopback: Boolean): String {
     val url = try {
         require(raw.startsWith("https://", true) || raw.startsWith("http://", true))
-        parseNormalizedBackendEndpoint(raw).httpBaseUrl.also { validateRemoteBackendUrl(it, allowInsecureLoopback = true) }
+        validateBackendEndpoint(raw, allowInsecureLoopback).httpBaseUrl
     } catch (_: IllegalArgumentException) {
-        error("Invalid backend URL for executable downloads. Use HTTPS, or HTTP on loopback.")
+        error("Invalid backend URL for executable downloads. Use HTTPS, or set $AllowInsecureLoopbackEnvironmentVariable=1 for loopback development.")
     }
     return url
 }

@@ -11,7 +11,6 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
@@ -19,9 +18,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.rpc.models.AgentSqlDiagnostic
-import io.github.stream29.kodex.rpc.models.AgentSqlError
-import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
@@ -36,13 +32,10 @@ import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
-import io.github.stream29.kodex.rpc.models.WorkspaceFileKind
 import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
 import io.github.stream29.kodex.rpc.models.WorkspaceFileQuery
-import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
 import io.github.stream29.kodex.utils.shellclient.ShellKind
 import io.github.stream29.kodex.utils.shellclient.ShellLaunchSpec
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.serialization.SerializationException
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -57,19 +50,20 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        val expectedIds = ((1..9) + (11..16) + (25..27) + (29..33) + (35..37) + listOf(43, 45, 46, 47, 50) +
-            (56..57) + (61..68) + (70..74) + (84..100) + (102..119)).map {
+        val expectedIds = ((1..9) + (12..13) + (15..16) + (25..27) + listOf(30, 32, 33, 36, 37, 43, 45, 50) +
+            listOf(56, 57, 61, 62, 67, 70, 71, 73, 74) + (84..93) + (95..96) + (98..100) +
+            (102..107) + (109..114) + (116..119)).map {
             "G" + it.toString().padStart(2, '0')
-        } + ((8..11) + listOf(16, 34, 35, 37, 40, 41, 43, 44, 54)).map {
+        } + ((8..11) + listOf(37, 41, 43) + (50..54) + (56..66)).map {
             "A" + it.toString().padStart(2, '0')
-        } + listOf("OA-GET", "OA-SSE", "OA-REL")
+        } + listOf("OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
+        assertEquals(expectedIds.size, routes.size)
         assertEquals(routes.size, routes.map { it.family to it.businessMethod }.toSet().size)
         assertEquals(routes.size * 2, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
         assertEquals(routes.size, routes.map { it.method to it.pathTemplate }.toSet().size)
-        assertFalse(routes.any { it.response == BusinessHttpResponse.Text })
         assertEquals(
-            setOf("G71"),
+            setOf("A53", "G71"),
             routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet(),
         )
         with(GlobalBusinessRoutes.turnErrors) {
@@ -90,7 +84,6 @@ class BusinessRoutesGoldenTest {
             assertEquals(BusinessHttpMethod.POST, method)
             assertTrue(BusinessErrorCode.AGENT_NOT_FOUND in domainErrors)
             assertTrue(BusinessErrorCode.INVALID_REQUEST in domainErrors)
-            assertNull(legacyMethod)
         }
         for (row in routes) {
             assertTrue(row.pathTemplate.startsWith("/api/"), row.id)
@@ -113,6 +106,8 @@ class BusinessRoutesGoldenTest {
             StatelessAgentRoutes.reopenAgent.domainErrors,
         )
         for (control in StatelessAgentRoutes.controls) {
+            assertEquals(202, control.successStatus, control.id)
+            assertEquals(BusinessRecovery.TurnControl, control.recovery, control.id)
             assertTrue(BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT in control.domainErrors, control.id)
             assertFalse(control.domainErrors.any { it.name == "AGENT_COMPLETED" }, control.id)
         }
@@ -154,14 +149,14 @@ class BusinessRoutesGoldenTest {
 
     @Test
     fun acpUsageRoutesAndStrictWireModel() = with(GlobalBusinessRoutes) {
-        val routes = listOf(getAcpClientAccountUsage, getAcpClientAccountUsageFlow, refreshAcpClientAccountUsage)
+        val routes = listOf(getAcpClientAccountUsageFlow, refreshAcpClientAccountUsage)
         val prefix = "/api/acp/clients/{clientId}/usage"
-        assertEquals(listOf("G115", "G116", "G117"), routes.map { it.id })
-        assertEquals(listOf(prefix, "$prefix/changes", "$prefix/refresh"), routes.map { it.pathTemplate })
-        assertEquals(listOf(BusinessHttpMethod.GET, BusinessHttpMethod.GET, BusinessHttpMethod.POST), routes.map { it.method })
-        assertEquals(listOf(BusinessBudget.Q, BusinessBudget.S, BusinessBudget.W), routes.map { it.budget })
-        assertEquals(listOf(BusinessRecovery.RetrySameQuery, BusinessRecovery.RefreshSnapshot, BusinessRecovery.NeverReplay), routes.map { it.recovery })
-        assertEquals(listOf(BusinessHttpResponse.Json, BusinessHttpResponse.Snapshot, BusinessHttpResponse.NoContent), routes.map { it.response })
+        assertEquals(listOf("G116", "G117"), routes.map { it.id })
+        assertEquals(listOf("$prefix/changes", "$prefix/refresh"), routes.map { it.pathTemplate })
+        assertEquals(listOf(BusinessHttpMethod.GET, BusinessHttpMethod.POST), routes.map { it.method })
+        assertEquals(listOf(BusinessBudget.S, BusinessBudget.W), routes.map { it.budget })
+        assertEquals(listOf(BusinessRecovery.RefreshSnapshot, BusinessRecovery.NeverReplay), routes.map { it.recovery })
+        assertEquals(listOf(BusinessHttpResponse.Snapshot, BusinessHttpResponse.NoContent), routes.map { it.response })
         assertTrue(routes.all { it.scope == BusinessScope.AcpConfig && BusinessErrorCode.ACP_CLIENT_NOT_FOUND in it.domainErrors })
         assertEquals(setOf(BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.ACP_CLIENT_NOT_FOUND), routes.last().domainErrors)
         val balances = listOf(AcpQuotaRemaining.Fraction(0.0), AcpQuotaRemaining.Count(42, 0.6), AcpQuotaRemaining.Unavailable)
@@ -180,17 +175,16 @@ class BusinessRoutesGoldenTest {
 
     @Test
     fun workspaceFilesUseExactTargetQueriesAndNonReplayableOpen() = with(GlobalBusinessRoutes) {
-        val routes = listOf(listWorkspaceEntries, readWorkspaceFile, openWorkspaceFileLocally)
-        assertEquals(listOf("G107", "G108", "G109"), routes.map { it.id })
+        val routes = listOf(listWorkspaceEntries, openWorkspaceFileLocally)
+        assertEquals(listOf("G107", "G109"), routes.map { it.id })
         assertEquals(
-            listOf("/workspace/entries/list", "/workspace/files/read", "/workspace/files/open-local"),
+            listOf("/workspace/entries/list", "/workspace/files/open-local"),
             routes.map { it.relativePath },
         )
-        assertEquals(listOf(BusinessBudget.QD, BusinessBudget.QD, BusinessBudget.W), routes.map { it.budget })
+        assertEquals(listOf(BusinessBudget.QD, BusinessBudget.W), routes.map { it.budget })
         for (route in routes) {
             assertEquals(BusinessHttpMethod.POST, route.method)
             assertEquals(BusinessScope.Directory, route.scope)
-            assertNull(route.legacyMethod)
         }
         assertEquals(
             WorkspaceEntriesQuery("env", "docs", "/repo"),
@@ -202,13 +196,11 @@ class BusinessRoutesGoldenTest {
         val file = WorkspaceFileQuery("env", "docs/index.html", "/repo")
         val body = """{"environmentId":"env","path":"docs/index.html","workingDirectory":"/repo"}"""
         val entriesRequest = assertNotNull(listWorkspaceEntries.requestSerializer)
-        val readRequest = assertNotNull(readWorkspaceFile.requestSerializer)
         val openRequest = assertNotNull(openWorkspaceFileLocally.requestSerializer)
-        assertEquals(file, BusinessJson.decode(readRequest, body))
         assertEquals(file, BusinessJson.decode(openRequest, body))
         assertEquals(
             WorkspaceFileQuery("env", "/repo/docs/index.html"),
-            BusinessJson.decode(readRequest, """{"environmentId":"env","path":"/repo/docs/index.html"}"""),
+            BusinessJson.decode(openRequest, """{"environmentId":"env","path":"/repo/docs/index.html"}"""),
         )
         assertFailsWith<SerializationException> {
             BusinessJson.decode(
@@ -216,30 +208,17 @@ class BusinessRoutesGoldenTest {
                 """{"environmentId":"env","directory":"/repo/docs","rootDirectory":"/repo"}""",
             )
         }
-        for (serializer in listOf(readRequest, openRequest)) {
-            assertFailsWith<SerializationException> {
-                BusinessJson.decode(
-                    serializer,
-                    """{"environmentId":"env","path":"/repo/docs/index.html","rootDirectory":"/repo"}""",
-                )
-            }
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(
+                openRequest,
+                """{"environmentId":"env","path":"/repo/docs/index.html","rootDirectory":"/repo"}""",
+            )
         }
         assertEquals(
             WorkspaceEntriesResult("/repo/docs", "/repo", emptyList(), truncated = false, totalCount = 0),
             BusinessJson.decode(
                 listWorkspaceEntries.responseSerializer,
                 """{"directory":"/repo/docs","parentPath":"/repo","entries":[],"truncated":false,"totalCount":0}""",
-            ),
-        )
-        val hash = "a".repeat(64)
-        assertEquals(
-            WorkspaceFileReadResult(
-                "/repo/docs/index.html", "text/html", WorkspaceFileKind.Html, 6L,
-                textContent = "<p>hi!", contentSha256 = hash,
-            ),
-            BusinessJson.decode(
-                readWorkspaceFile.responseSerializer,
-                """{"canonicalPath":"/repo/docs/index.html","mimeType":"text/html","kind":"Html","sizeBytes":"6","textContent":"<p>hi!","contentSha256":"$hash"}""",
             ),
         )
         assertEquals(
@@ -272,7 +251,6 @@ class BusinessRoutesGoldenTest {
         assertEquals(listOf(BusinessBudget.Q, BusinessBudget.W, BusinessBudget.W, BusinessBudget.W, BusinessBudget.W), routes.map { it.budget })
         for (route in routes) {
             assertEquals(BusinessScope.Environment, route.scope, route.id)
-            assertNull(route.legacyMethod, route.id)
         }
         val envId = EnvironmentId("env-workstation")
         assertEquals(
@@ -318,40 +296,22 @@ class BusinessRoutesGoldenTest {
     }
 
     @Test
-    fun onlyAgentSqlRoutesRetainBearerTransportRequirement() {
-        assertEquals(setOf("G46", "G47"), BusinessRoutes.all.filter { it.requiresBearer }.map { it.id }.toSet())
-    }
-
-    @Test
-    fun agentAskAnswerWorkspaceAndRenameRoutesHaveStableShapes() = with(AgentBusinessRoutes) {
-        assertEquals("A16", submitAskUserAnswer.id)
-        assertEquals(submitAskUserAnswer.pathTemplate, StatelessAgentRoutes.submitAskUserAnswer.pathTemplate)
-        assertEquals(200, StatelessAgentRoutes.submitAskUserAnswer.successStatus)
-        assertTrue(StatelessAgentRoutes.controls.none { it.id == StatelessAgentRoutes.submitAskUserAnswer.id })
-        assertTrue(BusinessErrorCode.ASK_ALREADY_CANCELLED in StatelessAgentRoutes.submitAskUserAnswer.domainErrors)
-        assertTrue(BusinessErrorCode.REVERT_CLOCK_MISMATCH in StatelessAgentRoutes.submitAskUserAnswer.domainErrors)
-        assertTrue(BusinessErrorCode.GENERATION_EXHAUSTED in StatelessAgentRoutes.submitAskUserAnswer.domainErrors)
+    fun agentAskAnswerAndRenameRoutesHaveStableShapes() = with(AgentBusinessRoutes) {
+        val answer = StatelessAgentRoutes.submitAskUserAnswer
+        assertEquals("A58", answer.id)
+        assertEquals("/api/agents/{agentId}/asks/{askId}/answer", answer.pathTemplate)
+        assertEquals(200, answer.successStatus)
+        assertTrue(StatelessAgentRoutes.controls.none { it.id == answer.id })
+        assertTrue(BusinessErrorCode.ASK_ALREADY_CANCELLED in answer.domainErrors)
+        assertTrue(BusinessErrorCode.REVERT_CLOCK_MISMATCH in answer.domainErrors)
+        assertTrue(BusinessErrorCode.GENERATION_EXHAUSTED in answer.domainErrors)
         assertEquals(
             BusinessParameters.Ask(AgentId(4), AskId(0)),
-            submitAskUserAnswer.url.decode(mapOf("agentId" to listOf("4"), "askId" to listOf("0")), emptyMap()),
+            answer.url.decode(mapOf("agentId" to listOf("4"), "askId" to listOf("0")), emptyMap()),
         )
-        assertEquals("A35", getWorkspace.id)
-        assertEquals(BusinessHttpMethod.GET, getWorkspace.method)
-        assertEquals("/agents/{agentId}/workspace", getWorkspace.relativePath)
-        assertNull(getWorkspace.requestSerializer)
-        val cwd = AgentCwd("env-remote", "/repo")
-        assertEquals("""{"environmentId":"env-remote","path":"/repo"}""", getWorkspace.encodeValue(cwd))
         assertEquals("A43", renameSession.id)
         assertEquals("/agents/{agentId}/rename", renameSession.relativePath)
         assertTrue(BusinessErrorCode.SESSION_NOT_FOUND in renameSession.domainErrors)
-        assertEquals("A44", getSessionName.id)
-        assertEquals(BusinessHttpMethod.GET, getSessionName.method)
-        assertEquals("/agents/{agentId}/session-name", getSessionName.relativePath)
-        assertEquals(BusinessScope.PersistentAgent, getSessionName.scope)
-        assertNull(getSessionName.requestSerializer)
-        assertEquals(setOf(BusinessErrorCode.AGENT_NOT_FOUND, BusinessErrorCode.SESSION_NOT_FOUND), getSessionName.domainErrors)
-        assertEquals("""{"name":null}""", getSessionName.encodeValue(BusinessRequests.SessionName(null)))
-        assertEquals("""{"name":"Named"}""", getSessionName.encodeValue(BusinessRequests.SessionName("Named")))
     }
 
     @Test
@@ -365,13 +325,11 @@ class BusinessRoutesGoldenTest {
             assertEquals(record, BusinessJson.decode(updateSchedule.responseSerializer, wire))
             val catalogWire = """[{"record":$wire}]"""
             val detailedWire = """[{"record":$wire,"sessionAwaitingEvent":true,"sessionHasError":true}]"""
-            for (route in listOf(listAllSchedules, getSchedulesFlow)) {
-                assertEquals(listOf(ManagedScheduleEntry(record)), BusinessJson.decode(route.responseSerializer, catalogWire))
-                assertEquals(
-                    listOf(ManagedScheduleEntry(record, sessionAwaitingEvent = true, sessionHasError = true)),
-                    BusinessJson.decode(route.responseSerializer, detailedWire),
-                )
-            }
+            assertEquals(listOf(ManagedScheduleEntry(record)), BusinessJson.decode(getSchedulesFlow.responseSerializer, catalogWire))
+            assertEquals(
+                listOf(ManagedScheduleEntry(record, sessionAwaitingEvent = true, sessionHasError = true)),
+                BusinessJson.decode(getSchedulesFlow.responseSerializer, detailedWire),
+            )
         }
     }
 
@@ -390,11 +348,9 @@ class BusinessRoutesGoldenTest {
 
     @Test
     fun globalSchedulesHaveStablePathsAndPartialEditWireFormat() {
-        val list = GlobalBusinessRoutes.listAllSchedules
         val changes = GlobalBusinessRoutes.getSchedulesFlow
         val update = GlobalBusinessRoutes.updateSchedule
-        assertEquals(listOf("G72", "G73", "G74"), listOf(list.id, changes.id, update.id))
-        assertEquals("/schedules", list.relativePath)
+        assertEquals(listOf("G73", "G74"), listOf(changes.id, update.id))
         assertEquals("/schedules/changes", changes.relativePath)
         assertEquals("/schedules/update", update.relativePath)
         assertEquals(BusinessHttpMethod.GET, changes.method)
@@ -412,7 +368,7 @@ class BusinessRoutesGoldenTest {
 
     @Test
     fun typedUrlBoundsAndStrictMultiplicity() {
-        val ask = AgentBusinessRoutes.submitAskUserAnswer.url
+        val ask = StatelessAgentRoutes.submitAskUserAnswer.url
         assertEquals(
             BusinessParameters.Ask(AgentId(Int.MAX_VALUE), AskId(0)),
             ask.decode(mapOf("agentId" to listOf("2147483647"), "askId" to listOf("0")), emptyMap()),
@@ -422,7 +378,7 @@ class BusinessRoutesGoldenTest {
                 ask.decode(mapOf("agentId" to listOf("1"), "askId" to listOf(bad)), emptyMap())
             }
         }
-        assertEquals(AgentId(1), StatelessAgentRoutes.head.url.decode(mapOf("agentId" to listOf("1")), emptyMap()).agentId)
+        assertEquals(AgentId(1), StatelessAgentRoutes.headChanges.url.decode(mapOf("agentId" to listOf("1")), emptyMap()).agentId)
         assertEquals(Unit, GlobalBusinessRoutes.listPasskeys.url.decode(emptyMap(), emptyMap()))
         val follow = GlobalBusinessRoutes.followEnvironmentTerminalOutput.url
         val followParams = BusinessParameters.TerminalFollow(EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"), ULong.MAX_VALUE)
@@ -436,45 +392,23 @@ class BusinessRoutesGoldenTest {
 
     @Test
     fun approvedDefaultsAndExistingDomainValues() {
-        val termRead = assertNotNull(GlobalBusinessRoutes.readEnvironmentTerminalOutput.requestSerializer)
-        assertEquals(BusinessRequests.EnvironmentTerminalRead(), BusinessJson.decode(termRead, "{}"))
-        assertEquals(
-            """{"offset":"0","limit":4294967295}""",
-            BusinessJson.encode(termRead, BusinessRequests.EnvironmentTerminalRead()),
-        )
         val history = assertNotNull(AgentBusinessRoutes.getLastCommitsIn.requestSerializer)
         assertEquals(
             BusinessRequests.HistoryPage(Long.MAX_VALUE, 0, 5, AgentCommitType.All, Int.MAX_VALUE),
             BusinessJson.decode(history, """{"cacheNonce":"9223372036854775807","fromInclusive":0,"toInclusive":5}"""),
         )
-        val registerSlice = StdoutSlice(byteArrayOf(0, -1), byteArrayOf(), 0uL, 0uL, 2uL, ULong.MAX_VALUE)
-        val output = GlobalBusinessRoutes.readEnvironmentTerminalOutput
-        val sliceWire = """{"head":"AP8=","tail":"","omittedByteCount":"0","offset":"0","nextOffset":"2","totalByteCount":"18446744073709551615"}"""
-        assertEquals(sliceWire, output.encodeValue(registerSlice))
-        assertEquals(registerSlice, output.decodeValue(sliceWire.encodeToByteArray()))
         val directories = GlobalBusinessRoutes.listDirectories
         val request = assertNotNull(directories.requestSerializer)
         assertEquals(DirectoryQuery("子", "/tmp"), BusinessJson.decode(request, """{"path":"子","launchBaseDirectory":"/tmp"}"""))
         val failure = DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
-        assertEquals(200, directories.response.status)
+        assertEquals(200, directories.successStatus)
         assertEquals("""{"type":"failure","reason":"EnvironmentOffline","parentDirectory":null}""", directories.encodeValue(failure))
         assertEquals("false", GlobalBusinessRoutes.compareAndSetSettings.encodeValue(false))
         val submitRoute = StatelessAgentRoutes.submit
-        val submit = submitRoute.requestSerializer
+        val submit = assertNotNull(submitRoute.requestSerializer)
         val largerThanLoginLimit = "{\"commandId\":\"large-message\",\"content\":[{\"type\":\"input_text\",\"text\":\"${"中".repeat(6000)}\"}]}"
         assertTrue(largerThanLoginLimit.encodeToByteArray().size in 16385..submitRoute.budget.requestBytes)
         assertEquals(1, BusinessJson.decode(submit, largerThanLoginLimit).content.size)
-    }
-
-    @Test
-    fun sqlEncodingIsExplicitExceptionAndRetainsDomainError() {
-        val route = GlobalBusinessRoutes.queryAgentSql
-        val result = AgentSqlQueryResult(7, error = AgentSqlDiagnostic(AgentSqlError.TIMEOUT, "bounded read timed out"))
-        val golden = """{"elapsed_ms":7,"error":{"code":"TIMEOUT","message":"bounded read timed out"},"engine":"postgresql","query_model_version":2}"""
-        assertEquals(200, route.response.status)
-        assertEquals(golden, route.encodeValue(result))
-        assertEquals(result, route.decodeValue(golden.encodeToByteArray()))
-        assertEquals(BusinessRecovery.ExplicitReadOnly, route.recovery)
     }
 
     @Test
@@ -484,7 +418,6 @@ class BusinessRoutesGoldenTest {
         assertEquals("/api/sessions/{rootAgentId}/archive", archiveSession.pathTemplate)
         assertEquals(BusinessScope.SessionRoot, archiveSession.scope)
         assertEquals(BusinessBudget.W, archiveSession.budget)
-        assertNull(archiveSession.legacyMethod)
         assertNull(archiveSession.requestSerializer)
         assertEquals(setOf(BusinessErrorCode.SESSION_NOT_FOUND, BusinessErrorCode.SESSION_HAS_SCHEDULES), archiveSession.domainErrors)
 
@@ -493,7 +426,6 @@ class BusinessRoutesGoldenTest {
         assertEquals("/api/sessions/{rootAgentId}/unarchive", unarchiveSession.pathTemplate)
         assertEquals(BusinessScope.SessionRoot, unarchiveSession.scope)
         assertEquals(BusinessBudget.W, unarchiveSession.budget)
-        assertNull(unarchiveSession.legacyMethod)
         assertNull(unarchiveSession.requestSerializer)
         assertEquals(setOf(BusinessErrorCode.SESSION_NOT_FOUND), unarchiveSession.domainErrors)
 

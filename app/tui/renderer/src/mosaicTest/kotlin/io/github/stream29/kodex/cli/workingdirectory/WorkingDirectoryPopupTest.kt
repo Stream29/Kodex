@@ -17,7 +17,6 @@ import io.github.stream29.kodex.app.workingdirectory.createWorkingDirectoryViewM
 import io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryDependencies
 import io.github.stream29.kodex.cli.components.TuiPopupHost
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -34,7 +33,7 @@ val workingDirectoryPopupTest by testSuite {
     test("revoked workspace with no online environments cannot confirm") {
         val environmentId = "internal-revoked"
         val environment = EnvironmentDescriptor(
-            EnvironmentId(environmentId), "Build VM", OsPlatform.Windows, "", EnvironmentCapabilities(),
+            EnvironmentId(environmentId), "Build VM", OsPlatform.Windows, "",
             EnvironmentStatus.Revoked,
         )
         val path = "C:\\Work tree"

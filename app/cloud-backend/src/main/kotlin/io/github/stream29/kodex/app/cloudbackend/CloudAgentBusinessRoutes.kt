@@ -7,7 +7,6 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchExcepti
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventErrorCode
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventException
-import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
@@ -15,11 +14,7 @@ import io.github.stream29.kodex.openai.OpenAiResponseResultException
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
-import io.github.stream29.kodex.rpc.contract.http.BusinessRequests.SessionName
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
-import io.github.stream29.kodex.rpc.contract.http.TurnControlRoute
-import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
-import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.server.AgentAskDisabled
 import io.github.stream29.kodex.rpc.server.AgentHistoryBoundaryInvalid
 import io.github.stream29.kodex.rpc.server.AgentImageInputUnsupported
@@ -41,30 +36,24 @@ import io.github.stream29.kodex.utils.rpcexception.SubagentCompletionNoticeFaile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.first
 
-/** Wire the durable Agent services while retaining the independent history, workspace and ACP routes. */
+/** Wire the durable Agent services, history and ACP routes. */
 internal fun CloudBusinessRoutes.registerAgentDomains(
     services: BackendServices,
 ) {
     val agent = services.agent
 
-    agentUnary(S.head) { p, _ -> agent.getHead(p.agentId) }
     agentUnary(S.stateAt) { p, _ -> agent.getStateAt(p) }
     registerStatelessAgentSubscriptions(agent)
 
-    agentControl(S.submit) { p, b -> withVerifiedCaller { agent.submit(p.agentId, b) } }
+    agentUnary(S.submit) { p, b -> withVerifiedCaller { agent.submit(p.agentId, b) } }
     agentUnary(S.submitAskUserAnswer) { p, b -> agent.submitAskUserAnswer(p.agentId, p.askId, b) }
-    agentControl(S.resume) { p, b -> agent.resume(p.agentId, b) }
-    agentControl(S.compact) { p, b -> agent.compact(p.agentId, b) }
-    agentControl(S.switchLlm) { p, b -> agent.switchLlm(p.agentId, b) }
-    agentControl(S.revertTo) { p, b -> agent.revertTo(p.agentId, b) }
-    agentControl(S.clearPending) { p, b -> agent.clearPending(p.agentId, b) }
+    agentUnary(S.resume) { p, b -> agent.resume(p.agentId, b) }
+    agentUnary(S.compact) { p, b -> agent.compact(p.agentId, b) }
+    agentUnary(S.switchLlm) { p, b -> agent.switchLlm(p.agentId, b) }
+    agentUnary(S.revertTo) { p, b -> agent.revertTo(p.agentId, b) }
+    agentUnary(S.clearPending) { p, b -> agent.clearPending(p.agentId, b) }
     agentUnary(S.stop) { p, b -> agent.stop(p.agentId, b) }
-    agentUnary(A.cancelRunningTurn) { p, _ ->
-        val turn = agent.observeTurnState(p.agentId).first() as? TurnState.Active ?: return@agentUnary
-        agent.stop(p.agentId, AgentControlStopRequest(turn.leaseId))
-    }
 
     agentUnary(S.completeAgent) { p, b ->
         val defaultInvocation = identity.host?.takeIf { it.agentId == p.agentId }?.invocationId
@@ -77,14 +66,8 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     agentUnary(A.getLastCommitsIn) { p, b -> agent.getLastCommitsIn(p.agentId, b) }
     agentUnary(A.summarizeWorkIntervals) { p, b -> agent.summarizeWorkIntervals(p.agentId, b) }
     agentUnary(A.renameSession) { p, b -> agent.renameSession(p.agentId, b.name) }
-    agentUnary(A.getSessionName) { p, _ -> SessionName(agent.getSessionName(p.agentId)) }
     agentUnary(A.compareAndSetSettings) { p, b -> agent.compareAndSetSettings(p.agentId, b.expect, b.update) }
-    agentUnary(A.getAcpConfigOptions) { p, _ -> agent.getAcpConfigOptions(p.agentId) }
     agentStream(A.getAcpConfigOptionsFlow) { p, _ -> agent.observeAcpConfigOptions(p.agentId) }
-
-    agentUnary(A.getWorkspace) { p, _ ->
-        services.sessionRepository.getAgentCwd(p.agentId) ?: throw io.github.stream29.kodex.utils.rpcexception.AgentNotFound()
-    }
 }
 
 private suspend fun <T> CloudBusinessCall.withVerifiedCaller(block: suspend () -> T): T {
@@ -99,18 +82,8 @@ private fun <P, B, R> CloudBusinessRoutes.agentUnary(
     try {
         handle(p, b)
     } catch (failure: Exception) {
-        throw failure.toAgentUnaryFailure(spec.domainErrors, spec.recovery == BusinessRecovery.NeverReplay)
-    }
-}
-
-private fun <P, B> CloudBusinessRoutes.agentControl(
-    spec: TurnControlRoute<P, B>,
-    handle: suspend CloudBusinessCall.(P, B) -> TurnControlAccepted,
-) = control(spec) { p, b ->
-    try {
-        handle(p, b)
-    } catch (failure: Exception) {
-        throw failure.toAgentUnaryFailure(spec.domainErrors, command = true)
+        val command = spec.recovery == BusinessRecovery.NeverReplay || spec.recovery == BusinessRecovery.TurnControl
+        throw failure.toAgentUnaryFailure(spec.domainErrors, command)
     }
 }
 
@@ -122,7 +95,7 @@ private fun Exception.toAgentUnaryFailure(allowed: Set<BusinessErrorCode>, comma
     } else mapped
 }
 
-private fun <P, B, R> CloudBusinessRoutes.agentStream(
+internal fun <P, B, R> CloudBusinessRoutes.agentStream(
     spec: BusinessHttpRoute<P, B, R>,
     open: CloudBusinessCall.(P, B) -> Flow<R>,
 ) = stream(spec) { p, b ->

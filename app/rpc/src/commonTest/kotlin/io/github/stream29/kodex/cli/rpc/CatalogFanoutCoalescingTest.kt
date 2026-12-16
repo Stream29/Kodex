@@ -2,17 +2,15 @@
 
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
-import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -22,7 +20,6 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
@@ -34,7 +31,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -43,18 +39,13 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
-import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
-import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
+import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
-import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
-import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
-import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
@@ -64,14 +55,8 @@ import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
-import io.github.stream29.kodex.rpc.models.StreamingContentFrame
-import io.github.stream29.kodex.rpc.models.StreamingCursor
-import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
-import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.SubagentSummary
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
-import io.github.stream29.kodex.rpc.models.TurnControlAccepted
-import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.CancellationException
@@ -168,11 +153,9 @@ class CatalogFanoutCoalescingTest {
             }
 
             override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
-            override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
-                error("Unused")
         }
 
-        val rpc = httpGlobalBusiness(http, httpOAuthAttemptBusiness(http))
+        val rpc = httpGlobalBusiness(http)
         val notifications = RpcReconnectNotifications(
             authenticationExpired = authExpired,
             onAuthExpired = { authExpired.value = it.message ?: "expired" },
@@ -501,7 +484,7 @@ class CatalogFanoutCoalescingTest {
         var stateGate: CompletableDeferred<AgentStateSnapshot>? = null
         var stateAtCancelled = 0
 
-        val runtime = TestStatelessRuntime(
+        val runtime = TestAgentRuntime(
             headFlow = headFlow,
             turnFlow = turnFlow,
             controlsFlow = controlsFlow,
@@ -623,7 +606,7 @@ class CatalogFanoutCoalescingTest {
         val turnFlow = MutableSharedFlow<TurnState>(extraBufferCapacity = 4)
         val controlsFlow = MutableSharedFlow<ControlsSnapshot>(extraBufferCapacity = 4)
 
-        val runtime = TestStatelessRuntime(
+        val runtime = TestAgentRuntime(
             headFlow = headFlow,
             turnFlow = turnFlow,
             controlsFlow = controlsFlow,
@@ -687,7 +670,7 @@ class CatalogFanoutCoalescingTest {
             val controlsFlow = MutableSharedFlow<ControlsSnapshot>(extraBufferCapacity = 4)
             var stateCalls = 0
             var settingsCalls = 0
-            val runtime = TestStatelessRuntime(
+            val runtime = TestAgentRuntime(
                 headFlow = headFlow,
                 turnFlow = turnFlow,
                 controlsFlow = controlsFlow,
@@ -744,7 +727,7 @@ class CatalogFanoutCoalescingTest {
             var transientOnClock3 = true
             var roundSubscriptions = 0
 
-            val runtime = TestStatelessRuntime(
+            val runtime = TestAgentRuntime(
                 headFlow = headFlow,
                 turnFlow = turnFlow,
                 controlsFlow = controlsFlow,
@@ -845,7 +828,7 @@ class CatalogFanoutCoalescingTest {
             var stateCalls = 0
             val secondMismatchGate = CompletableDeferred<Unit>()
             val secondMismatchEntered = CompletableDeferred<Unit>()
-            val runtime = TestStatelessRuntime(
+            val runtime = TestAgentRuntime(
                 headFlow = headFlow,
                 turnFlow = turnFlow,
                 controlsFlow = controlsFlow,
@@ -932,7 +915,6 @@ private fun envDescriptor(
     displayName = name,
     osPlatform = OsPlatform.Linux,
     hostname = id,
-    capabilities = EnvironmentCapabilities(),
     status = status,
     connectionGeneration = generation?.let(::ConnectionGeneration),
     lastHeartbeatEpochMillis = heartbeat,
@@ -975,7 +957,7 @@ private fun metadataSnapshot(agentId: AgentId, name: String, isRoot: Boolean): S
     )
 }
 
-private fun stubNoopHttpClient(): BusinessHttpClient = object : BusinessHttpClient {
+internal fun stubNoopHttpClient(): BusinessHttpClient = object : BusinessHttpClient {
     override suspend fun <P, B, R> unary(
         route: BusinessHttpRoute<P, B, R>,
         parameters: P,
@@ -987,8 +969,6 @@ private fun stubNoopHttpClient(): BusinessHttpClient = object : BusinessHttpClie
         flow { awaitCancellation() }
 
     override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
-    override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
-        error("Unused")
 }
 
 private suspend fun createTestSessionBinding(
@@ -1010,8 +990,6 @@ private suspend fun createTestSessionBinding(
             S.stateAt.id -> AgentStateSnapshot.AssistantFinal
             A.countCommitsIn.id -> 0
             A.getFirstCommitsIn.id -> emptyList<IndexedAgentCommit>()
-            A.getWorkspace.id -> AgentCwd("env-1", "/repo")
-            A.getSessionName.id -> BusinessRequests.SessionName("binding-${agentId.value}")
             A.getLastCommitsIn.id -> {
                 val req = body as BusinessRequests.HistoryPage
                 if (AgentCommitType.SettingsSnapshot in req.types) {
@@ -1035,11 +1013,8 @@ private suspend fun createTestSessionBinding(
         }
     }
     return RpcSessionBinding.createFromHttp(
-        global = httpGlobalBusiness(bindingClient, httpOAuthAttemptBusiness(bindingClient)),
-        runtime = io.github.stream29.kodex.rpc.client.http.httpAgentBusiness(
-            bindingClient,
-            io.github.stream29.kodex.rpc.client.http.httpAgentPreview(bindingClient),
-        ),
+        global = httpGlobalBusiness(bindingClient),
+        runtime = httpAgentBusiness(bindingClient),
         client = bindingClient,
         scope = scope,
         agentId = agentId,
@@ -1048,32 +1023,18 @@ private suspend fun createTestSessionBinding(
     )
 }
 
-private class TestStatelessRuntime(
+private class TestAgentRuntime(
     private val headFlow: Flow<TimelineHead>,
     private val turnFlow: Flow<TurnState>,
     private val controlsFlow: Flow<ControlsSnapshot>,
     private val onObserveHead: () -> Unit = {},
     private val onStateAt: suspend (AgentStatePosition) -> AgentStateSnapshot,
-) : StatelessAgentBusiness {
-    override suspend fun getHead(agentId: AgentId): TimelineHead = error("Unused")
+) : AgentBusiness by httpAgentBusiness(stubNoopHttpClient()) {
     override suspend fun getStateAt(position: AgentStatePosition): AgentStateSnapshot = onStateAt(position)
     override fun observeHead(agentId: AgentId): Flow<TimelineHead> = headFlow.onStart { onObserveHead() }
     override fun observeTurnState(agentId: AgentId): Flow<TurnState> = turnFlow
     override fun observeControlsSnapshot(agentId: AgentId): Flow<ControlsSnapshot> = controlsFlow
-    override fun observeStreamingContent(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> = emptyFlow()
-    override suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted = error("Unused")
-    override suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, request: BusinessRequests.SubmitAnswer): AskUserEntry = error("Unused")
-    override suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted = error("Unused")
-    override suspend fun compact(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted = error("Unused")
-    override suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted = error("Unused")
-    override suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo): TurnControlAccepted = error("Unused")
-    override suspend fun clearPending(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted = error("Unused")
-    override suspend fun stop(agentId: AgentId, request: AgentControlStopRequest): StopResult = error("Unused")
-    override suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult = error("Unused")
-    override suspend fun completeAgent(agentId: AgentId, request: BusinessRequests.CompleteAgent): AgentCompletionReceipt = error("Unused")
-    override suspend fun reopenAgent(agentId: AgentId): AgentReopenReceipt = error("Unused")
-    override suspend fun createAskUser(agentId: AgentId, request: BusinessRequests.CreateAsk): AskUserEntry = error("Unused")
-    override fun observeAcpConfigOptions(agentId: AgentId): Flow<List<AcpConfigOption>> = emptyFlow()
+
 }
 
 private class TestObservableStorage(

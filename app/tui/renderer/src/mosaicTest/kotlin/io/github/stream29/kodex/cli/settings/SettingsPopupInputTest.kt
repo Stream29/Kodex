@@ -23,6 +23,7 @@ import io.github.stream29.kodex.cli.rpc.*
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlin.coroutines.ContinuationInterceptor
 import kotlin.test.*
 
@@ -94,7 +95,7 @@ val settingsPopupInputTest by testSuite(compartment = { TestCompartment.RealTime
                     assertEquals(1, dismissals)
                     assertTrue(editor.providersSettings.state.value.closed)
                     assertFalse(defaults.state.value.active)
-                    assertNotNull(fixture.globalBusiness.getSettings())
+                    assertNotNull(fixture.globalBusiness.getSettingsFlow().first())
                 } finally { vm.close(); global.close() }
             } finally { fixture.closeAndJoin() }
         }

@@ -49,7 +49,6 @@ import io.github.stream29.kodex.app.ui.WithUiRenderer
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSettingsRootRenderer
 import io.github.stream29.kodex.cli.settings.*
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -795,11 +794,11 @@ val offscreenSettingsRootTest by testSuite {
         fixture.global.environmentsState.value = listOf(
             EnvironmentDescriptor(
                 EnvironmentId("env-a"), "Workstation A", OsPlatform.Linux, "box-a",
-                EnvironmentCapabilities(), EnvironmentStatus.Online,
+                EnvironmentStatus.Online,
             ),
             EnvironmentDescriptor(
                 EnvironmentId("env-b"), "Workstation B", OsPlatform.Macos, "box-b",
-                EnvironmentCapabilities(), EnvironmentStatus.Online,
+                EnvironmentStatus.Online,
             ),
         )
         fixture.global.acpClients = listOf(
@@ -994,7 +993,6 @@ val offscreenSettingsRootTest by testSuite {
                 displayName = "Dev Box",
                 osPlatform = OsPlatform.Linux,
                 hostname = "dev.local",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
             ),
         )
@@ -1183,14 +1181,13 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
         listOf(
             EnvironmentDescriptor(
                 EnvironmentId("local"), "Workshop", OsPlatform.Linux, "workshop-box",
-                EnvironmentCapabilities(), EnvironmentStatus.Offline,
+                EnvironmentStatus.Offline,
             ),
             EnvironmentDescriptor(
                 environmentId = EnvironmentId("remote-mac"),
                 displayName = "Remote Mac",
                 osPlatform = OsPlatform.Macos,
                 hostname = "mac.local",
-                capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Revoked,
                 lastHeartbeatEpochMillis = 5_000L,
             ),

@@ -3,7 +3,6 @@ package io.github.stream29.kodex.rpc.contract.http
 import io.github.stream29.kodex.backend.http.BusinessDecimal
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.isBusinessOpaqueReference
-import io.github.stream29.kodex.rpc.models.AgentSqlResultJson
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -26,24 +25,13 @@ private fun urlFields(
                 JsonPrimitive(BusinessDecimal.intOrNull(raw)?.takeIf { it >= 0 } ?: invalidUrl())
             BusinessToken.ProviderId, BusinessToken.EnvironmentId ->
                 JsonPrimitive(raw.takeIf { it.isNotBlank() && it.length <= 128 && it.all { ch -> ch in '!'..'~' } } ?: invalidUrl())
-            BusinessToken.UInt -> {
-                if (BusinessDecimal.uintOrNull(raw) == null) invalidUrl()
-                // JsonObject is turned directly into validated text, not into a JavaScript Number.
-                JsonPrimitive(BusinessDecimal.longOrNull(raw) ?: invalidUrl())
-            }
             BusinessToken.Long -> JsonPrimitive(BusinessDecimal.longOrNull(raw)?.toString() ?: invalidUrl())
             BusinessToken.ULong -> JsonPrimitive(BusinessDecimal.ulongOrNull(raw)?.toString() ?: invalidUrl())
-            BusinessToken.Boolean -> JsonPrimitive(raw.toBooleanStrictOrNull() ?: invalidUrl())
             BusinessToken.Opaque128 -> JsonPrimitive(raw.takeIf(::isBusinessOpaqueReference) ?: invalidUrl())
-            BusinessToken.ControlCommandId -> JsonPrimitive(
-                raw.takeIf { isBusinessOpaqueReference(it) || ControlCommandUuid.matches(it) } ?: invalidUrl(),
-            )
         }
         field.name to scalar
     }
 }
-
-private val ControlCommandUuid = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 public actual fun <P> BusinessUrl<P>.encode(parameters: P): BusinessUrlValues {
     if (path.isEmpty() && query.isEmpty()) return BusinessUrlValues(emptyMap(), emptyMap())
@@ -58,16 +46,10 @@ private fun invalidUrl(): Nothing = throw SerializationException("Invalid busine
 
 public actual fun <P, B, R> BusinessHttpRoute<P, B, R>.encodeValue(value: R): String = when (response) {
     BusinessHttpResponse.NoContent -> error("No content for this route")
-    BusinessHttpResponse.SqlJson -> AgentSqlResultJson.encodeToString(responseSerializer, value)
     else -> BusinessJson.encode(responseSerializer, value)
 }
 
 public actual fun <P, B, R> BusinessHttpRoute<P, B, R>.decodeValue(bytes: ByteArray): R = when (response) {
     BusinessHttpResponse.NoContent -> error("No content for this route")
-    BusinessHttpResponse.SqlJson -> {
-        // Validate JSON/Unicode before the SQL-specific decoder; do not rewrite SQL cells or elapsed_ms.
-        BusinessJson.decode(JsonObject.serializer(), bytes)
-        AgentSqlResultJson.decodeFromString(responseSerializer, bytes.decodeToString(throwOnInvalidSequence = true))
-    }
     else -> BusinessJson.decode(responseSerializer, bytes)
 }

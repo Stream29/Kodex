@@ -839,7 +839,6 @@ internal fun McpManagedServerState.toolListSummary(): String = description.ifBla
             McpClientState.Closed -> "closed"
             is McpClientState.Failed -> when (state.reason) {
                 McpClientFailureReason.EnvironmentOffline -> "environment offline"
-                McpClientFailureReason.EnvironmentUnsupported -> "environment does not support stdio MCP"
                 else -> "connection failed: ${state.reason}"
             }
         }
@@ -901,9 +900,6 @@ internal fun formatUnavailableMcpServerDiagnostic(
             McpClientFailureReason.EnvironmentOffline ->
                 "MCP server '$serverName' is unavailable: ${state.stdioTargetForCli()} is offline. " +
                     "Start its daemon with 'kodex daemon run' or select an online environment in backend settings."
-            McpClientFailureReason.EnvironmentUnsupported ->
-                "MCP server '$serverName' is unavailable: ${state.stdioTargetForCli()} does not support stdio MCP. " +
-                    "Upgrade its daemon or select an environment that supports stdio MCP in backend settings."
             else ->
                 "MCP server '$serverName' failed to connect (${connection.reason}). " +
                     "Run 'kodex mcp status $serverName' or 'kodex mcp reconnect $serverName'."

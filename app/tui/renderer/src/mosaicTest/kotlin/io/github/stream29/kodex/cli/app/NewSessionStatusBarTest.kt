@@ -29,7 +29,6 @@ import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.settings.NewLineKey
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -384,14 +383,13 @@ val newSessionStatusBarTest by testSuite {
     test("one workspace button uses the environment name and preserves row measurement parity") {
         val linuxDaemon = EnvironmentDescriptor(
             EnvironmentId("workstation"), "Workstation", OsPlatform.Linux, "workstation.lan",
-            EnvironmentCapabilities(), EnvironmentStatus.Online,
+            EnvironmentStatus.Online,
         )
         val remoteMac = EnvironmentDescriptor(
             environmentId = EnvironmentId("macbook"),
             displayName = "MacBook Pro",
             osPlatform = OsPlatform.Macos,
             hostname = "mac.local",
-            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Online,
         )
         val remoteOffline = EnvironmentDescriptor(
@@ -399,7 +397,6 @@ val newSessionStatusBarTest by testSuite {
             displayName = "Xiaoxin Ubuntu",
             osPlatform = OsPlatform.Linux,
             hostname = "xiaoxin.lan",
-            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Offline,
         )
         val revoked = remoteOffline.copy(environmentId = EnvironmentId("retired"), displayName = "Retired daemon", status = EnvironmentStatus.Revoked)
@@ -506,7 +503,6 @@ val newSessionStatusBarTest by testSuite {
             displayName = "Fixture",
             osPlatform = OsPlatform.Linux,
             hostname = "fixture.local",
-            capabilities = EnvironmentCapabilities(),
             status = EnvironmentStatus.Online,
         )
         val draftVm = object : NewSessionViewModel {

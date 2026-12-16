@@ -9,7 +9,6 @@ import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.AcpBridgeState
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -53,7 +52,6 @@ import kotlin.time.Instant
 private val hubLogger = KotlinLogging.logger {}
 
 internal const val DbHeartbeatPersistMinIntervalMillis: Long = 30_000L
-internal val DefaultEnvironmentCapabilities: EnvironmentCapabilities = EnvironmentCapabilities(mcpStdio = true)
 
 /** Durable environment inventory and credential checks used by the live connection hub. */
 internal interface EnvironmentConnectionStore {
@@ -253,7 +251,6 @@ public class EnvironmentConnectionHub internal constructor(
         displayName = displayName,
         osPlatform = osPlatform,
         hostname = hostname,
-        capabilities = DefaultEnvironmentCapabilities,
         status = if (revokedAt == null) EnvironmentStatus.Offline else EnvironmentStatus.Revoked,
         connectionGeneration = null,
         lastHeartbeatEpochMillis = lastHeartbeatAt?.toEpochMilliseconds(),

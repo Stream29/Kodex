@@ -78,7 +78,6 @@ import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
 import io.github.stream29.kodex.cli.auth.ProviderRepository
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -904,7 +903,7 @@ internal class InMemoryBackendPersistence(
         listOf(
             EnvironmentDescriptor(
                 EnvironmentId(FixtureDaemonId), "Fixture daemon", OsPlatform.Linux, "fixture",
-                EnvironmentCapabilities(), EnvironmentStatus.Online, ConnectionGeneration(1),
+                EnvironmentStatus.Online, ConnectionGeneration(1),
             ),
         ),
     )

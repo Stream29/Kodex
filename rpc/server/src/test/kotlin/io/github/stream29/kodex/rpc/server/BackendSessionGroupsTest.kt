@@ -13,7 +13,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -171,7 +170,6 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                             displayName = "Workstation A",
                             osPlatform = OsPlatform.Linux,
                             hostname = "alpha",
-                            capabilities = EnvironmentCapabilities(),
                             status = EnvironmentStatus.Online,
                             connectionGeneration = ConnectionGeneration(1L),
                         )
@@ -180,7 +178,6 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                             displayName = "MacBook B",
                             osPlatform = OsPlatform.Macos,
                             hostname = "bravo",
-                            capabilities = EnvironmentCapabilities(),
                             status = EnvironmentStatus.Online,
                             connectionGeneration = ConnectionGeneration(1L),
                         )

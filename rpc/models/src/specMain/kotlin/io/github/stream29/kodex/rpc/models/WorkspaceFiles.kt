@@ -40,27 +40,7 @@ public data class WorkspaceFileQuery(
     public val environmentId: String,
     public val path: String,
     public val workingDirectory: String? = null,
-    /** Requested preview byte cap; ignored when opening the original file locally. */
-    public val maxBytes: Long = 2L * 1024 * 1024,
 )
-
-@Serializable
-public data class WorkspaceFileReadResult(
-    public val canonicalPath: String,
-    public val mimeType: String,
-    public val kind: WorkspaceFileKind,
-    public val sizeBytes: Long,
-    public val textContent: String? = null,
-    public val dataBase64: String? = null,
-    public val imageWidth: Int? = null,
-    public val imageHeight: Int? = null,
-    public val reason: String? = null,
-    /** SHA-256 of the original full-file bytes in lowercase hex, when available. */
-    public val contentSha256: String? = null,
-)
-
-@Serializable
-public enum class WorkspaceFileKind { Text, Markdown, Html, Image, TooLarge, UnsupportedBinary }
 
 /** [started] confirms launcher admission, not that the destination application loaded the file. */
 @Serializable

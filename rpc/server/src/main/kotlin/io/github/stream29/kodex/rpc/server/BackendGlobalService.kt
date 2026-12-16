@@ -54,7 +54,6 @@ import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
-import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
@@ -68,7 +67,6 @@ import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
 import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
 import io.github.stream29.kodex.rpc.models.WorkspaceFileQuery
-import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.CoroutineScope
@@ -149,11 +147,6 @@ public class BackendGlobalService internal constructor(
     public suspend fun listWorkspaceEntries(query: WorkspaceEntriesQuery): WorkspaceEntriesResult {
         ensureAdmission()
         return workspaceFiles().listWorkspaceEntries(query)
-    }
-
-    public suspend fun readWorkspaceFile(query: WorkspaceFileQuery): WorkspaceFileReadResult {
-        ensureAdmission()
-        return workspaceFiles().readWorkspaceFile(query)
     }
 
     public suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult =
@@ -267,8 +260,12 @@ public class BackendGlobalService internal constructor(
 
     // --- Frontend Errors ---
 
-    public suspend fun reportFrontendError(message: String?): FrontendErrorAdmission =
+    public suspend fun reportFrontendError(message: String?) {
+        require(message == null || (message.length <= 8192 && message.encodeToByteArray().size <= 8192)) {
+            "Frontend error message exceeds the permitted size"
+        }
         inBackend { effects.reportFrontendError(message) }
+    }
 
     // --- ACP Client Profiles ---
 

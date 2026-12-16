@@ -585,7 +585,6 @@ private fun panelEnv(id: String, status: EnvironmentStatus) = EnvironmentDescrip
     displayName = id,
     osPlatform = OsPlatform.Linux,
     hostname = id,
-    capabilities = EnvironmentCapabilities(),
     status = status,
 )
 

@@ -46,13 +46,10 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.businessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
-import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
-import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as Agent
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as Global
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as Stateless
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
@@ -63,7 +60,6 @@ import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.StreamingDelta
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
-import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.ktor.client.HttpClient
@@ -120,8 +116,8 @@ val twoConsumerStreamHandoffWireTest by testSuite(compartment = { TestCompartmen
     test("two CIO clients resume a physically closed HTTP/SSE response without losing typed output") {
         val backend = HandoffBackend()
         backend.withLoopback { url ->
-            withBearerBusinessHttpClient(url, "left", "9.8.7", { HttpClient(CIO, it) }) { left ->
-                withBearerBusinessHttpClient(url, "right", "9.8.7", { HttpClient(CIO, it) }) { right ->
+            withBearerBusinessHttpClient(url, "left", "9.8.7", { HttpClient(CIO, it) }, allowInsecureLoopback = true) { left ->
+                withBearerBusinessHttpClient(url, "right", "9.8.7", { HttpClient(CIO, it) }, allowInsecureLoopback = true) { right ->
                     exerciseHandoff(backend, left, right, commitFirst = true)
                 }
             }
@@ -330,8 +326,8 @@ private suspend fun CoroutineScope.openConsumer(side: String, client: BusinessHt
     val owner = Job(coroutineContext.job)
     val scope = CoroutineScope(coroutineContext + owner)
     val binding = RpcSessionBinding.createFromHttp(
-        global = httpGlobalBusiness(client, httpOAuthAttemptBusiness(client)),
-        runtime = httpAgentBusiness(client, httpAgentPreview(client)),
+        global = httpGlobalBusiness(client),
+        runtime = httpAgentBusiness(client),
         client = client,
         scope = scope,
         agentId = agentId,
@@ -429,9 +425,6 @@ private class HandoffBackend {
                 sse(Stateless.streamingContent, flow { for (frame in attempt.frames) emit(frame) })
             }
             Stateless.stateAt.path() -> json(Stateless.stateAt, AgentStateSnapshot.AssistantFinal)
-            Stateless.head.path() -> json(Stateless.head, timeline.value.head)
-            Agent.getWorkspace.path() -> json(Agent.getWorkspace, cwd)
-            Agent.getSessionName.path() -> json(Agent.getSessionName, BusinessRequests.SessionName(null))
             Agent.countCommitsIn.path() -> {
                 val req = Agent.countCommitsIn.decode()
                 json(Agent.countCommitsIn, commits(req.fromInclusive, req.toInclusive, req.types).size)
@@ -449,8 +442,8 @@ private class HandoffBackend {
                 emit(emptyList())
                 awaitCancellation()
             })
-            Stateless.revertTo.pathTemplate.replace("{agentId}", agentId.value.toString()) -> {
-                val req = BusinessJson.decode(Stateless.revertTo.requestSerializer, body)
+            Stateless.revertTo.path() -> {
+                val req = Stateless.revertTo.decode()
                 val before = timeline.value
                 assertEquals(original.revertClock, req.targetEpoch)
                 assertEquals(before.epoch, req.targetEpoch)

@@ -198,6 +198,7 @@ public actual class RpcSessionBinding private constructor(
                     invalidate(reason)
                 },
                 reconnectNotifications,
+                runtime = runtime,
             )
             val core = httpBinding.core
             val storage = httpBinding.storage
@@ -314,11 +315,11 @@ internal fun Throwable.toKnownSessionRejectionOrNull(): Throwable? {
     val rejection = reported.error
     if (rejection.effect != BusinessEffect.NotApplied) return null
     return when (rejection.code) {
-        BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound()
-        BusinessErrorCode.CACHE_NONCE_MISMATCH -> CacheNonceMismatch()
-        BusinessErrorCode.SESSION_NOT_FOUND -> SessionNotFound()
+        BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound(this)
+        BusinessErrorCode.CACHE_NONCE_MISMATCH -> CacheNonceMismatch(this)
+        BusinessErrorCode.SESSION_NOT_FOUND -> SessionNotFound(this)
         else -> null
-    }?.also { it.addSuppressed(this) }
+    }
 }
 
 internal fun Throwable.businessDetailOr(fallback: String): String = "$fallback ${frontendDiagnostic()}"

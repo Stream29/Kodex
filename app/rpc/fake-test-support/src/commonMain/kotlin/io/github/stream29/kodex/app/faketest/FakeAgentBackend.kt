@@ -86,7 +86,6 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
-import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.streamingCursor
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
@@ -279,7 +278,6 @@ internal class FakeAgentBackend(
     }
 
     fun registerAgentRoutes(routes: FakeBusinessRoutes) = with(routes) {
-        unary(S.head) { p, _ -> requireAgent(p.agentId).storage.currentHead() }
         unary(S.stateAt) { p, _ -> stateAt(p) }
         stream(S.headChanges) { p, _ -> observeHead(p.agentId) }
         stream(S.turnState) { p, _ -> observeAgent(p.agentId) { it.turnState } }
@@ -336,14 +334,7 @@ internal class FakeAgentBackend(
             }
         } }
         unary(A.compareAndSetSettings) { p, b -> compareAndSetSettings(p.agentId, b.expect, b.update) }
-        unary(A.getWorkspace) { p, _ -> requireAgent(p.agentId).storage.getWorkspace() }
         unary(A.renameSession) { p, b -> rename(p.agentId, b.name) }
-        unary(A.getSessionName) { p, _ ->
-            mutex.withLock {
-                BusinessRequests.SessionName(requireSessionNameOwnerLocked(p.agentId).sessionName)
-            }
-        }
-        unary(A.getAcpConfigOptions) { p, _ -> requireAgent(p.agentId).acpConfigOptions.value }
         stream(A.getAcpConfigOptionsFlow) { p, _ -> observeAgent(p.agentId) { it.acpConfigOptions } }
     }
 

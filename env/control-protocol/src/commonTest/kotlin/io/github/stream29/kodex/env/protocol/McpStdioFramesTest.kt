@@ -21,15 +21,6 @@ val mcpStdioFramesTest by testSuite {
     val callId = ExecutionCallId("mcp-1")
     val arguments = JsonObject(mapOf("query" to JsonPrimitive("docs")))
 
-    test("stdio hosting is opt-in and legacy capability payloads still decode") {
-        val legacy = """{"maxFrameBytes":16384,"maxConcurrentCalls":4}"""
-        val defaults = json.decodeFromString<EnvironmentCapabilities>(legacy)
-        assertFalse(defaults.mcpStdio)
-        assertFalse("mcpStdio" in json.encodeToString(defaults))
-        val supported = defaults.copy(mcpStdio = true)
-        assertTrue(json.decodeFromString<EnvironmentCapabilities>(json.encodeToString(supported)).mcpStdio)
-    }
-
     test("config sync sends the shell command verbatim but redacts only credentials in diagnostics") {
         val command = "cd 'workspace docs' && TOKEN='fixture-secret' fixture-mcp --stdio"
         val frame = EnvironmentControlFrame.McpStdioConfigSync(

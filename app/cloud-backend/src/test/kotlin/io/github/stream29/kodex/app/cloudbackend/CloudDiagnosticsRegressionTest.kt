@@ -96,10 +96,10 @@ class CloudDiagnosticsRegressionTest {
         val subscriptions = CloudBusinessSubscriptions(owner, CloudBackendServerConfig())
         val identity = CloudBusinessIdentity(BusinessCaller.OperatorBearer,
             BusinessCredential(BusinessCredentialKey.Device("fixture"), "fixture", null) { true })
-        val unary = GlobalBusinessRoutes.getSettings
-        val unaryInternal = GlobalBusinessRoutes.getFrontendSettings
+        val unary = GlobalBusinessRoutes.listProviders
+        val unaryInternal = GlobalBusinessRoutes.listPasskeys
         val unaryConflict = GlobalBusinessRoutes.listAcpClientConfigs
-        val unaryCancelled = GlobalBusinessRoutes.getEnvironments
+        val unaryCancelled = GlobalBusinessRoutes.listDeviceTokens
         val stream = GlobalBusinessRoutes.getProvidersFlow
         fun failure() = IOException("upstream stream stopped", IOException("storage link reset; token=never-print-this"))
         val logger = (LoggerFactory.getILoggerFactory() as LoggerContext)

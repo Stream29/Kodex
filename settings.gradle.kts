@@ -368,6 +368,7 @@ moduleTree("tool") {
 moduleTree("utils") {
     module("coroutines")
     module("external-url")
+    module("image-inspection")
     module("images")
     module("kotlinx-io-coroutines")
     module("kotlinx-io-serialization")

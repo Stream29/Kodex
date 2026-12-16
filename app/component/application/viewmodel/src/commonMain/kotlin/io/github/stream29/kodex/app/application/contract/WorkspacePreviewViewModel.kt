@@ -36,6 +36,24 @@ internal class WorkspacePreviewViewModelImpl(
         if (scope.isActive) currentFile()?.let { readFile(it.target) }
     }
 
+    override suspend fun saveText(original: WorkspaceFilePayload, text: String) {
+        val file = currentFile()
+        check(scope.isActive && file != null && file.payload() === original) { "The preview changed. Reopen the file." }
+        val digest = checkNotNull(original.contentSha256)
+        check(original.textContent != null)
+        val request = generation
+        val saved = port.writeText(file.target.environmentId, original.canonicalPath, digest, text)
+        val current = currentFile(request) ?: return
+        if (!scope.isActive || current.payload() !== original) return
+        bundleJob?.cancel()
+        val updated = current.copy(
+            loadState = WorkspaceFileLoadState.Loaded(saved),
+            htmlBundleState = WorkspaceHtmlBundleState.Idle,
+        )
+        mutableState.value = updated
+        bundleIfNeeded(updated, saved, request)
+    }
+
     override fun openReview(
         sourceAgentId: AgentId,
         sourceTitle: String,

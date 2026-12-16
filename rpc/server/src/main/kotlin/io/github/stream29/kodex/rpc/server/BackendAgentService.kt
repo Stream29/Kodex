@@ -43,7 +43,6 @@ import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
-import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
@@ -99,13 +98,13 @@ public class BackendAgentService internal constructor(
     private val client: OpenAiClient? = null,
     private val providerStore: BackendProviderStore? = null,
     private val sessionTitles: BackendSessionTitleService? = null,
-) : StatelessAgentBusiness {
+) {
     private val access = AgentAccess(sessions, checkAdmission)
     private val streams = RuntimeStreams(access, turnStore, streaming)
     internal val turns = BackendTurnService(access, sessions, controls, invocations)
     internal val asks = BackendAskUserService(access, answerTransaction, turnStore, onNotification)
 
-    override suspend fun getHead(agentId: AgentId): TimelineHead = access.storage(agentId).currentHead()
+    public suspend fun getHead(agentId: AgentId): TimelineHead = access.storage(agentId).currentHead()
 
     public suspend fun getAgentStatusSnapshot(agentId: AgentId): AgentStatusSnapshot {
         val record = access.record(agentId)
@@ -149,7 +148,7 @@ public class BackendAgentService internal constructor(
         return commit
     }
 
-    override suspend fun getStateAt(position: AgentStatePosition): AgentStateSnapshot = mapRevertMismatch {
+    public suspend fun getStateAt(position: AgentStatePosition): AgentStateSnapshot = mapRevertMismatch {
         val storage = access.storage(position.agentId)
         val head = storage.currentHead()
         if (head.revertClock != position.revertClock) {
@@ -162,10 +161,10 @@ public class BackendAgentService internal constructor(
             .toSnapshot(storage, position.revertClock, position.commitIndex)
     }
 
-    override fun observeHead(agentId: AgentId): Flow<TimelineHead> = streams.head(agentId)
-    override fun observeTurnState(agentId: AgentId): Flow<TurnState> = streams.turnState(agentId)
-    override fun observeControlsSnapshot(agentId: AgentId): Flow<ControlsSnapshot> = streams.controls(agentId)
-    override fun observeStreamingContent(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> =
+    public fun observeHead(agentId: AgentId): Flow<TimelineHead> = streams.head(agentId)
+    public fun observeTurnState(agentId: AgentId): Flow<TurnState> = streams.turnState(agentId)
+    public fun observeControlsSnapshot(agentId: AgentId): Flow<ControlsSnapshot> = streams.controls(agentId)
+    public fun observeStreamingContent(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> =
         streams.content(agentId, cursor)
 
     public suspend fun countCommitsIn(agentId: AgentId, request: BusinessRequests.HistoryCount): Int =
@@ -240,7 +239,7 @@ public class BackendAgentService internal constructor(
         }
     }
 
-    override suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted {
+    public suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted {
         val prepared = sessionTitles?.prepareSubmitTitle(agentId, request.targetEpoch, request.content)
         val (accepted, firstAdmission) = turns.submitWithAdmission(agentId, request)
         if (firstAdmission) {
@@ -249,19 +248,19 @@ public class BackendAgentService internal constructor(
         return accepted
     }
 
-    override suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted = turns.resume(agentId, request)
-    override suspend fun compact(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted = turns.compact(agentId, request)
-    override suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted =
+    public suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted = turns.resume(agentId, request)
+    public suspend fun compact(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted = turns.compact(agentId, request)
+    public suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted =
         turns.switchLlm(agentId, request)
-    override suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo): TurnControlAccepted =
+    public suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo): TurnControlAccepted =
         turns.revertTo(agentId, request)
-    override suspend fun clearPending(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted =
+    public suspend fun clearPending(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted =
         turns.clearPending(agentId, request)
-    override suspend fun stop(agentId: AgentId, request: AgentControlStopRequest): StopResult = turns.stop(agentId, request.expectedLeaseId)
+    public suspend fun stop(agentId: AgentId, request: AgentControlStopRequest): StopResult = turns.stop(agentId, request.expectedLeaseId)
 
-    override suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult = subagents.spawn(request)
+    public suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult = subagents.spawn(request)
 
-    override suspend fun completeAgent(
+    public suspend fun completeAgent(
         agentId: AgentId,
         request: BusinessRequests.CompleteAgent,
     ): AgentCompletionReceipt {
@@ -283,7 +282,7 @@ public class BackendAgentService internal constructor(
         }
     }
 
-    override suspend fun reopenAgent(agentId: AgentId): AgentReopenReceipt {
+    public suspend fun reopenAgent(agentId: AgentId): AgentReopenReceipt {
         val record = access.record(agentId)
         if (record.parentAgentId == null) {
             throw AgentOperationRejected(
@@ -295,7 +294,7 @@ public class BackendAgentService internal constructor(
         return AgentReopenReceipt(agentId, result.transitioned, result.completionEventId)
     }
 
-    override suspend fun createAskUser(agentId: AgentId, request: BusinessRequests.CreateAsk): AskUserEntry =
+    public suspend fun createAskUser(agentId: AgentId, request: BusinessRequests.CreateAsk): AskUserEntry =
         asks.create(agentId, request.arguments, request.deliveryMode)
 
     public suspend fun createAskUserWithRevertClock(
@@ -312,7 +311,7 @@ public class BackendAgentService internal constructor(
         expectedRevertClock: RevertClock,
     ): AskUserEntry? = asks.readEntryAtEpoch(agentId, askId, expectedRevertClock)
 
-    override suspend fun submitAskUserAnswer(
+    public suspend fun submitAskUserAnswer(
         agentId: AgentId, askId: AskId, request: BusinessRequests.SubmitAnswer,
     ): AskUserEntry = asks.submitAnswer(agentId, askId, request)
 
@@ -348,7 +347,7 @@ public class BackendAgentService internal constructor(
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    override fun observeAcpConfigOptions(agentId: AgentId): Flow<List<AcpConfigOption>> = streams.head(agentId)
+    public fun observeAcpConfigOptions(agentId: AgentId): Flow<List<AcpConfigOption>> = streams.head(agentId)
         .map { access.storage(agentId).getSettingsAtOrNull(it.headIndex.coerceAtLeast(0))?.acpBridgeKey(agentId) }
         .distinctUntilChanged()
         .flatMapLatest { key -> if (key == null || acp == null) flowOf(emptyList()) else acp.observeConfigOptions(key) }

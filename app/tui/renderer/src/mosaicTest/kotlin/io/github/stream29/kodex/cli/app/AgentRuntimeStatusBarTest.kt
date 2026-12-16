@@ -23,7 +23,6 @@ import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
 import io.github.stream29.kodex.cli.settings.NewLineKey
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -267,7 +266,6 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
                     displayName = "MacBook Pro",
                     osPlatform = OsPlatform.Macos,
                     hostname = "mac.local",
-                    capabilities = EnvironmentCapabilities(),
                     status = status,
                 )
                 for (columns in listOf(40, 60, 80, 120)) {

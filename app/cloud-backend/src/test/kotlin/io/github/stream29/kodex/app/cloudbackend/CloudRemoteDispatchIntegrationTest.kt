@@ -56,7 +56,6 @@ import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DiscoveredContextFile
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.DirectoryEntry
@@ -902,7 +901,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                                 sharedDir, a.value,
                                 AgentProviderSelection.Responses(checkNotNull(services.providerStore.defaultLlmProviderId()), CloudTurnTestModel),
                             )
-                            val initial = ports.agent.getWorkspace(created)
+                            val initial = ports.agent.currentSettings(created).cwd
                             assertEquals(AgentCwd(a.value, sharedDir), initial)
 
                             // Start a live terminal on environment A; cross-env switch must retire it.
@@ -917,16 +916,16 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
 
                             // Same logical path across environment A -> B succeeds atomically and moves group.
                             suspend fun setCwd(id: AgentId, environment: EnvironmentId, path: String) {
-                                val before = ports.turns.getHead(id)
+                                val before = ports.agent.observeHead(id).first()
                                 val reply = TestCloudCliCommands(http, baseHttp, feToken.plaintextToken).run(
                                     "agent", "config", "set", "--agent", id.value.toString(),
                                     "--cwd", "Cloud test daemon ${environment.value}:$path",
                                 )
                                 assertEquals(HttpStatusCode.Accepted, reply.status, reply.body)
-                                ports.turns.observeHead(id).first { it.headIndex > before.headIndex }
+                                ports.agent.observeHead(id).first { it.headIndex > before.headIndex }
                             }
                             setCwd(created, b, sharedDir)
-                            assertEquals(AgentCwd(b.value, sharedDir), ports.agent.getWorkspace(created))
+                            assertEquals(AgentCwd(b.value, sharedDir), ports.agent.currentSettings(created).cwd)
                             val groups = ports.global.listSessionGroupHeads()
                             assertTrue(groups.any { it.environmentId == b.value && it.cwd == sharedDir })
                             assertFalse(groups.any { it.environmentId == a.value && it.cwd == sharedDir })
@@ -937,14 +936,11 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             )
                             assertEquals(
                                 BusinessErrorCode.SHELL_STDIN_CLOSED,
-                                assertIs<BusinessCallFailure.Reported>(
-                                    assertFailsWith<BusinessCallException> {
-                                        ports.global.writeEnvironmentTerminal(
-                                            termAId,
-                                            EnvironmentTerminalWriteRequest("after-switch", closeInput = false),
-                                        )
-                                    }.failure,
-                                ).error.code,
+                                assertFailsWith<BusinessRejected> {
+                                    CloudTerminalOperations(handle.environmentHub, store).write(
+                                        null, termAId, EnvironmentTerminalWriteRequest("after-switch", closeInput = false),
+                                    )
+                                }.code,
                             )
 
                             // Spawn on A while the root is on B; the token must bind to A, not the root's host.
@@ -952,7 +948,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             val registry = handle.environmentHub.agentCliRegistry
                             val turnStore = services.sessionRepository.turnStore
                             val parentLease = TurnLeaseId("workspace-spawn")
-                            ports.turns.observeTurnState(created).first { it == io.github.stream29.kodex.agentturn.contract.TurnState.NotActive }
+                            ports.agent.observeTurnState(created).first { it == io.github.stream29.kodex.agentturn.contract.TurnState.NotActive }
                             turnStore.startTurn(created, parentLease)
                             val spawned = try {
                                 val parentHost = AgentCliHostKey(
@@ -969,9 +965,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                                 withContext(NonCancellable) { turnStore.releaseAndWake(created, parentLease) }
                             }
                             val childId = spawned.agentId
-                            val childInitial = ports.agent.getWorkspace(childId)
+                            val childInitial = ports.agent.currentSettings(childId).cwd
                             assertEquals(AgentCwd(a.value, sharedDir), childInitial)
-                            ports.turns.observeTurnState(childId).first { it == io.github.stream29.kodex.agentturn.contract.TurnState.NotActive }
+                            ports.agent.observeTurnState(childId).first { it == io.github.stream29.kodex.agentturn.contract.TurnState.NotActive }
                             val childOwner = checkNotNull(services.sessionRepository.openAgent(childId))
                             suspend fun host(environment: EnvironmentId) = AgentCliHostKey(
                                 childId, childOwner.runtime.invocationId, environment,
@@ -982,11 +978,11 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             try {
                                 registry.withTestCliToken(host(a)) { correct ->
                                     registry.withTestCliToken(host(b)) { wrong ->
-                                        withTestBearerBusiness(baseHttp, correct) { assertEquals(childInitial, it.agent.getWorkspace(childId)) }
+                                        withTestBearerBusiness(baseHttp, correct) { assertEquals(childInitial, it.agent.currentSettings(childId).cwd) }
                                         withTestBearerBusiness(baseHttp, wrong) {
                                             assertEquals(BusinessErrorCode.UNAUTHENTICATED,
                                                 assertIs<BusinessCallFailure.Reported>(
-                                                    assertFailsWith<BusinessCallException> { it.agent.getWorkspace(childId) }.failure,
+                                                    assertFailsWith<BusinessCallException> { it.agent.currentSettings(childId).cwd }.failure,
                                                 ).error.code)
                                         }
                                     }
@@ -996,8 +992,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             }
                             val childExec = assertIs<RemoteSpawnTerminalClient>(childOwner.runtime.spawnTerminalClient)
                             setCwd(childId, b, childDir)
-                            assertEquals(AgentCwd(b.value, childDir), ports.agent.getWorkspace(childId))
-                            assertEquals(AgentCwd(b.value, sharedDir), ports.agent.getWorkspace(created))
+                            assertEquals(AgentCwd(b.value, childDir), ports.agent.currentSettings(childId).cwd)
+                            assertEquals(AgentCwd(b.value, sharedDir), ports.agent.currentSettings(created).cwd)
                             val childTerm = childExec.spawnTerminal(
                                 SpawnTerminalArguments("cat", "child-terminal", timeout = 0, notifyOnExit = false),
                                 EnvironmentTerminalRef.random(),
@@ -1011,19 +1007,19 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                                 null, "Workspace ACP", a.value, "fixture-acp", emptyList(), emptyMap(),
                             )
                             suspend fun switch(id: AgentId, workspace: AgentCwd) {
-                                val before = ports.turns.getHead(id)
+                                val before = ports.agent.observeHead(id).first()
                                 val command = io.github.stream29.kodex.rpc.models.TurnControlRequests.SwitchLlm(
                                     UUID.randomUUID().toString(), before.revertClock,
                                     io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Target(
                                         workspace, io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget.Acp(profile.id),
                                     ),
                                 )
-                                assertEquals(command.commandId, ports.turns.switchLlm(id, command).commandId)
-                                ports.turns.observeHead(id).first { it.headIndex > before.headIndex }
-                                assertEquals(workspace, ports.agent.getWorkspace(id))
+                                assertEquals(command.commandId, ports.agent.switchLlm(id, command).commandId)
+                                ports.agent.observeHead(id).first { it.headIndex > before.headIndex }
+                                assertEquals(workspace, ports.agent.currentSettings(id).cwd)
                             }
                             switch(created, AgentCwd(a.value, sharedDir))
-                            assertEquals(AgentCwd(b.value, childDir), ports.agent.getWorkspace(childId))
+                            assertEquals(AgentCwd(b.value, childDir), ports.agent.currentSettings(childId).cwd)
                             switch(childId, AgentCwd(a.value, childDir))
                             assertEquals(listOf(a.value to sharedDir), ports.global.listSessionGroupHeads().map { it.environmentId to it.cwd })
                         }
@@ -1093,7 +1089,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     hostname = "build-01",
                 )
                 assertEquals("Build Box", persisted.displayName)
-                assertEquals(EnvironmentCapabilities(mcpStdio = true), persisted.capabilities)
                 assertFalse(store.isEnvironmentRevoked(envId))
 
                 // Revoking environment marks cloud_environments.revoked_at AND revokes all bound tokens!
@@ -1150,7 +1145,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
         }
     }
 
-    test("Role & handshake security matrix enforces /agent/v1/connect, retired /rpc/v1 426, /api/v1/auth/login, and browser cookie SQL restriction") {
+    test("Role and handshake checks for /agent/v1/connect, /api/v1/auth/login, business and CLI") {
         withTimeout(90.seconds) {
             withLiveServer(enableReadOnlyPool = true) { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
                 val envId = EnvironmentId("env-sec-matrix")
@@ -1194,25 +1189,18 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     }.status,
                 )
 
-                // 2. Retired /rpc/v1 rejects both GET and WS upgrade with 426 Upgrade Required;
-                //    EnvironmentAgent Bearer token rejected with 403 on /api/ and /api/v1/auth/login;
+                // 2. EnvironmentAgent Bearer token rejected with 403 on /api/ and /api/v1/auth/login;
                 //    AgentCli rejected with 403 on /api/v1/auth/session; deleted /api/v1/environments routes return 404.
-                assertRpcV1Retired426(httpClient, baseHttp, baseWs) {
-                    header(HttpHeaders.Authorization, "Bearer ${frontendTok.plaintextToken}")
-                }
-                assertRpcV1Retired426(httpClient, baseHttp, baseWs) {
-                    header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
-                }
                 assertEquals(
                     HttpStatusCode.Forbidden,
-                    httpClient.get("$baseHttp/api/environments") {
+                    httpClient.get("$baseHttp/api/providers") {
                         testBusinessProtocol()
                         header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
                     }.status,
                 )
                 withTestBearerBusiness(baseHttp, agentTok.plaintextToken) { ports ->
                     val failure = assertFailsWith<BusinessCallException> {
-                        ports.global.getEnvironments()
+                        ports.global.getEnvironmentsFlow().first()
                     }
                     assertEquals(
                         BusinessErrorCode.FORBIDDEN,
@@ -1245,7 +1233,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     }.status,
                 )
 
-                // 3. Browser cookie session rejects queryAgentSql & getAgentSqlSchema with SQL_REQUIRES_OPERATOR_BEARER
+                // 3. A same-origin browser session can read the task catalog.
                 val loginResp = httpClient.post("$baseHttp/api/v1/auth/login") {
                     contentType(ContentType.Application.Json)
                     setBody(buildJsonObject { put("token", frontendTok.plaintextToken) }.toString())
@@ -1262,32 +1250,16 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
 
                 withTestCookieBusiness(baseHttp, cookiePair) { ports ->
                     assertTrue(ports.global.listTaskSessions().entries.isEmpty())
-                    val queryFailure = assertFailsWith<BusinessCallException> {
-                        ports.global.queryAgentSql("SELECT 1")
-                    }
-                    assertEquals(
-                        BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER,
-                        assertIs<BusinessCallFailure.Reported>(queryFailure.failure).error.code,
-                    )
-                    val schemaFailure = assertFailsWith<BusinessCallException> {
-                        ports.global.getAgentSqlSchema()
-                    }
-                    assertEquals(
-                        BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER,
-                        assertIs<BusinessCallFailure.Reported>(schemaFailure.failure).error.code,
-                    )
                 }
 
-                // 4. FrontendClient Bearer succeeds on queryAgentSql; AgentCli Bearer is default-denied on queryAgentSql
-                withTestBearerBusiness(baseHttp, frontendTok.plaintextToken) { ports ->
-                    val sqlRes = ports.global.queryAgentSql("SELECT COUNT(*) AS cnt FROM agents")
-                    assertNull(sqlRes.error, "Expected SQL query to succeed for FrontendClient Bearer token: $sqlRes")
-                    assertEquals("postgresql", sqlRes.engine)
-                }
+                val sqlRes = TestCloudCliCommands(httpClient, baseHttp, frontendTok.plaintextToken)
+                    .querySql("SELECT COUNT(*) AS cnt FROM agents")
+                assertNull(sqlRes.error)
+                assertEquals("postgresql", sqlRes.engine)
                 // AgentCli credential whose bound Agent/invocation is not live is rejected before role checks.
                 withTestBearerBusiness(baseHttp, cliTok.plaintextToken) { ports ->
                     val failure = assertFailsWith<BusinessCallException> {
-                        ports.global.queryAgentSql("SELECT COUNT(*) AS cnt FROM agents")
+                        ports.global.listProviders()
                     }
                     assertEquals(
                         BusinessErrorCode.UNAUTHENTICATED,
@@ -1352,7 +1324,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                 val global = services.global
                 val operator = tokenStore.createToken("MCP operator", TokenRole.FrontendClient)
                 val cli = TestCloudCliCommands(httpClient, baseHttp, operator.plaintextToken)
-                val initial = global.getSettings()
+                val initial = global.getSettingsFlow().first()
                 val stdio = McpServerConfiguration.Stdio("never-run-in-cloud", id.value)
                 val configured = initial.copy(mcpServers = mapOf(
                     "remote" to stdio, "disabled" to stdio.copy(enabled = false),
@@ -1511,11 +1483,10 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
 
                     // The successfully registered daemon is the entire environment inventory.
                     withTestBearerBusiness(baseHttp, frontendTok.plaintextToken) { ports ->
-                        val daemon = ports.global.getEnvironments().single()
+                        val daemon = ports.global.getEnvironmentsFlow().first().single()
                         assertEquals(envId, daemon.environmentId)
                         assertEquals(EnvironmentStatus.Online, daemon.status)
                         assertEquals(ConnectionGeneration(1L), daemon.connectionGeneration)
-                        assertEquals(EnvironmentCapabilities(mcpStdio = true), daemon.capabilities)
                     }
 
                     // 3. Happy path SpawnTerminal + injectedEnv
@@ -1562,7 +1533,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             val schedules = TestCloudCliCommands(httpClient, baseHttp, injectedToken)
                                 .run("schedule", "list", "--agent", liveAgentId.value.toString()).requireSuccess()
                             assertTrue(Stage404Json.parseToJsonElement(schedules).jsonArray.isEmpty())
-                            val count = ports.global.queryAgentSql("SELECT COUNT(*) FROM agents")
+                            val count = TestCloudCliCommands(httpClient, baseHttp, injectedToken).querySql("SELECT COUNT(*) FROM agents")
                             assertNull(count.error)
                             assertEquals(listOf("count"), count.columns)
                         }
@@ -2054,8 +2025,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                         }
                         assertEquals(true, closed, "Expected revoked Agent socket to close immediately")
 
-                        // 3. GlobalBusiness.getEnvironments shows Revoked status
-                        val listed = ports.global.getEnvironments()
+                        // 3. GlobalBusiness.getEnvironmentsFlow shows Revoked status
+                        val listed = ports.global.getEnvironmentsFlow().first()
                         assertEquals(EnvironmentStatus.Revoked, listed.single { it.environmentId == envId }.status)
                     }
 
@@ -2127,10 +2098,10 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                                 expectedPath = cwd,
                                 result = fixtureDirectoryStat(cwd),
                             ) { ports.global.spawnTestSession(cwd, environmentId = envA.value) }
-                            val boundEnvironment = EnvironmentId(ports.agent.getWorkspace(sessionId).environmentId)
+                            val boundEnvironment = EnvironmentId(ports.agent.currentSettings(sessionId).cwd.environmentId)
                             assertEquals(envA, boundEnvironment)
                             val sseJob = launch {
-                                ports.agent.getLatestIndexFlow(sessionId).collect {}
+                                ports.agent.observeHead(sessionId).collect {}
                             }
                             sessionReady.complete(sessionId to boundEnvironment)
                             try {
@@ -2229,7 +2200,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     withTestBearerBusiness(baseHttp, frontendTok.plaintextToken) { ports ->
                         val global = ports.global
 
-                    assertTrue(global.getEnvironments().isEmpty())
+                    assertTrue(global.getEnvironmentsFlow().first().isEmpty())
                     assertTrue(withTimeout(5.seconds) { global.getEnvironmentsFlow().first() }.isEmpty())
                     val directoryQuery = DirectoryQuery(path = sharedPath, launchBaseDirectory = "")
                     suspend fun assertDirectoryFailure(environmentId: String?, expected: DirectoryQueryFailure) {
@@ -2308,8 +2279,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                         global.spawnTestSession(sharedPath, environmentId = envLinux.value)
                     }
 
-                    assertEquals(envMac.value, ports.agent.getWorkspace(macRoot).environmentId)
-                    assertEquals(envLinux.value, ports.agent.getWorkspace(linuxRoot).environmentId)
+                    assertEquals(envMac.value, ports.agent.currentSettings(macRoot).cwd.environmentId)
+                    assertEquals(envLinux.value, ports.agent.currentSettings(linuxRoot).cwd.environmentId)
 
                     val missingPath = "$sharedPath/missing"
                     connectedMac.withDirectoryValidation(
@@ -2348,7 +2319,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     }
                     assertEquals(EnvironmentStatus.Online, postRevoke.single { it.environmentId == envLinux }.status)
                     assertDirectoryFailure(envMac.value, DirectoryQueryFailure.EnvironmentRevoked)
-                    assertEquals(envMac.value, ports.agent.getWorkspace(macRoot).environmentId)
+                    assertEquals(envMac.value, ports.agent.currentSettings(macRoot).cwd.environmentId)
                     assertNull(connectedLinux.receiveNextNonHeartbeatFrameOrNull())
 
                     connectedLinux.close()
@@ -2358,7 +2329,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                         }
                     }
                     assertDirectoryFailure(envLinux.value, DirectoryQueryFailure.EnvironmentOffline)
-                    assertEquals(envLinux.value, ports.agent.getWorkspace(linuxRoot).environmentId)
+                    assertEquals(envLinux.value, ports.agent.currentSettings(linuxRoot).cwd.environmentId)
                     }
                 } finally {
                     withContext(NonCancellable) {
@@ -2661,7 +2632,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                                         AgentProviderSelection.Responses(model = OpenAiModelId("test-model")),
                                     )
                                     val storage = PostgresAgentStorage(database, agentId)
-                                    ports.turns.submit(
+                                    ports.agent.submit(
                                         agentId,
                                         TurnControlRequests.Submit(
                                             UUID.randomUUID().toString(),
@@ -2674,7 +2645,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                                     withTimeout(15.seconds) {
                                         while (!envFile.isFile) delay(20.milliseconds)
                                     }
-                                    ports.turns.observeTurnState(agentId).first { it == TurnState.NotActive }
+                                    ports.agent.observeTurnState(agentId).first { it == TurnState.NotActive }
 
                                     val parkedHead = storage.currentHead()
                                     val parkedPending = assertIs<PendingSpawnTerminalAwait>(
@@ -2733,7 +2704,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                                     // Switch applies and resumes on the new model while the same-env terminal stays Running.
                                     val resumedReq = withTimeout(15.seconds) { llmRequests.receive() }
                                     assertEquals(OpenAiModelId("switched-model"), resumedReq.model)
-                                    ports.turns.observeTurnState(agentId).first { it == TurnState.NotActive }
+                                    ports.agent.observeTurnState(agentId).first { it == TurnState.NotActive }
 
                                     assertFalse(releaseFile.exists(), "Switch must not wait for the long script to exit")
                                     assertEquals(TerminalLifecycle.Running, terminalStore.get(termRef)?.lifecycle)
@@ -2821,7 +2792,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                                     if (notifyOnExit) {
                                         val exitReq = withTimeout(15.seconds) { llmRequests.receive() }
                                         assertEquals(OpenAiModelId("switched-model"), exitReq.model)
-                                        ports.turns.observeTurnState(agentId).first { it == TurnState.NotActive }
+                                        ports.agent.observeTurnState(agentId).first { it == TurnState.NotActive }
                                         val exitEvents = storage.getFirstCommitsIn(
                                             0..storage.latestIndex(), AgentCommitType.All,
                                         ).mapNotNull { it.commit as? StableTerminalExitedEvent }
@@ -2831,7 +2802,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                                         assertEquals(3, callCounter.get())
                                     } else {
                                         delay(400.milliseconds)
-                                        ports.turns.observeTurnState(agentId).first { it == TurnState.NotActive }
+                                        ports.agent.observeTurnState(agentId).first { it == TurnState.NotActive }
                                         assertTrue(
                                             llmRequests.tryReceive().isFailure,
                                             "notify_on_exit=false must not wake the new model on later exit",

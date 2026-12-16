@@ -54,9 +54,10 @@ val rpcFrontendAndApplicationFixtureTest by testSuite(compartment = { TestCompar
                 agent.state.first { it == AgentStateSnapshot.AssistantFinal }
                 agent.turnState.first { it == TurnState.NotActive }
 
-                val nonce = services.runtime.getCacheNonce(persisted.rootAgentId)
-                val latest = services.runtime.getLatestIndex(persisted.rootAgentId)
-                val firstUser = services.runtime.getFirstCommitsIn(
+                val head = services.agent.observeHead(persisted.rootAgentId).first()
+                val nonce = head.revertClock.value
+                val latest = head.headIndex
+                val firstUser = services.agent.getFirstCommitsIn(
                     persisted.rootAgentId, nonce, 0, latest, setOf(AgentCommitType.UserMessage), limit = 1,
                 ).single()
                 assertEquals(

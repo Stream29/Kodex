@@ -1,7 +1,5 @@
 package io.github.stream29.kodex.env.protocol
 
-import kotlinx.serialization.EncodeDefault
-import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlin.jvm.JvmInline
 
@@ -9,11 +7,6 @@ import kotlin.jvm.JvmInline
  * Default maximum serialized frame size in bytes (16 MiB).
  */
 public const val DefaultEnvironmentMaxFrameBytes: Int = 16 * 1024 * 1024
-
-/**
- * Default maximum number of concurrent remote calls per Environment Agent connection.
- */
-public const val DefaultEnvironmentMaxConcurrentCalls: Int = 32
 
 /**
  * Default bidirectional heartbeat interval in milliseconds (15 seconds).
@@ -136,29 +129,6 @@ public enum class EnvironmentStatus {
 }
 
 /**
- * Negotiated transport and execution quotas for an Environment Agent.
- */
-@Serializable
-public data class EnvironmentCapabilities(
-    public val maxFrameBytes: Int = DefaultEnvironmentMaxFrameBytes,
-    public val maxConcurrentCalls: Int = DefaultEnvironmentMaxConcurrentCalls,
-    /** Whether this agent can host stdio MCP servers. */
-    // Legacy protocol-v2 peers reject unknown keys; advertise only when supported.
-    @OptIn(ExperimentalSerializationApi::class)
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    public val mcpStdio: Boolean = false,
-    /** Whether this agent can host an `agy acp` transparent stdio bridge. */
-    @OptIn(ExperimentalSerializationApi::class)
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    public val agyAcp: Boolean = false,
-) {
-    init {
-        require(maxFrameBytes > 0) { "maxFrameBytes must be positive: $maxFrameBytes" }
-        require(maxConcurrentCalls > 0) { "maxConcurrentCalls must be positive: $maxConcurrentCalls" }
-    }
-}
-
-/**
  * Public status snapshot describing a registered execution environment.
  */
 @Serializable
@@ -167,7 +137,6 @@ public data class EnvironmentDescriptor(
     public val displayName: String,
     public val osPlatform: OsPlatform,
     public val hostname: String,
-    public val capabilities: EnvironmentCapabilities,
     public val status: EnvironmentStatus,
     public val connectionGeneration: ConnectionGeneration? = null,
     public val lastHeartbeatEpochMillis: Long? = null,

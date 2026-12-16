@@ -3,17 +3,18 @@ package io.github.stream29.kodex.app.web
 import io.github.stream29.kodex.app.application.contract.WorkspaceDirectoryPage
 import io.github.stream29.kodex.app.application.contract.WorkspaceEntry
 import io.github.stream29.kodex.app.application.contract.WorkspaceEntryKind
-import io.github.stream29.kodex.app.application.contract.WorkspaceFileKind
 import io.github.stream29.kodex.app.application.contract.WorkspaceFilePayload
 import io.github.stream29.kodex.app.application.contract.WorkspaceFilesPort
 import io.github.stream29.kodex.app.application.contract.WorkspaceOpenLocalResult
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
 import io.github.stream29.kodex.rpc.models.WorkspaceEntryKind as RpcEntryKind
-import io.github.stream29.kodex.rpc.models.WorkspaceFileKind as RpcFileKind
 import io.github.stream29.kodex.rpc.models.WorkspaceFileQuery
 
-internal class BrowserWorkspaceFilesPort(private val global: GlobalBusiness) : WorkspaceFilesPort {
+internal class BrowserWorkspaceFilesPort(
+    private val global: GlobalBusiness,
+    private val content: BrowserWorkspaceContent,
+) : WorkspaceFilesPort {
     override suspend fun listEntries(
         environmentId: String,
         directory: String,
@@ -49,28 +50,15 @@ internal class BrowserWorkspaceFilesPort(private val global: GlobalBusiness) : W
         workingDirectory: String?,
         maxBytes: Long?,
     ): WorkspaceFilePayload {
-        val target = WorkspaceFileQuery(environmentId, path, workingDirectory)
-        val file = global.readWorkspaceFile(if (maxBytes == null) target else target.copy(maxBytes = maxBytes))
-        return WorkspaceFilePayload(
-            canonicalPath = file.canonicalPath,
-            mimeType = file.mimeType,
-            kind = when (file.kind) {
-                RpcFileKind.Text -> WorkspaceFileKind.Text
-                RpcFileKind.Markdown -> WorkspaceFileKind.Markdown
-                RpcFileKind.Html -> WorkspaceFileKind.Html
-                RpcFileKind.Image -> WorkspaceFileKind.Image
-                RpcFileKind.TooLarge -> WorkspaceFileKind.TooLarge
-                RpcFileKind.UnsupportedBinary -> WorkspaceFileKind.UnsupportedBinary
-            },
-            sizeBytes = file.sizeBytes,
-            textContent = file.textContent,
-            dataBase64 = file.dataBase64,
-            imageWidth = file.imageWidth,
-            imageHeight = file.imageHeight,
-            reason = file.reason,
-            contentSha256 = file.contentSha256,
-        )
+        return content.read(environmentId, path, workingDirectory, maxBytes)
     }
+
+    override suspend fun writeText(
+        environmentId: String,
+        canonicalPath: String,
+        expectedSha256: String,
+        text: String,
+    ): WorkspaceFilePayload = content.write(environmentId, canonicalPath, expectedSha256, text)
 
     override suspend fun openLocally(
         environmentId: String,

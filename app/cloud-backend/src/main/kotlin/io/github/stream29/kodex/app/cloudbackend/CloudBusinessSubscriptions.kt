@@ -3,7 +3,6 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessSseInFlightBytes
-import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.server.BackendAgentService
 import kotlinx.coroutines.CancellationException
@@ -15,8 +14,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.supervisorScope
@@ -276,19 +273,8 @@ internal class BusinessSubscriptionStopped(val reason: BusinessSubscriptionEnd, 
  * [RedisStreamingStore.follow]. T20 installs this adapter when it cuts over the route registry.
  */
 internal fun CloudBusinessRoutes.registerStatelessAgentSubscriptions(business: BackendAgentService) {
-    statelessStream(StatelessAgentRoutes.headChanges) { p, _ -> business.observeHead(p.agentId) }
-    statelessStream(StatelessAgentRoutes.turnState) { p, _ -> business.observeTurnState(p.agentId) }
-    statelessStream(StatelessAgentRoutes.controlsSnapshot) { p, _ -> business.observeControlsSnapshot(p.agentId) }
-    statelessStream(StatelessAgentRoutes.streamingContent) { p, cursor -> business.observeStreamingContent(p.agentId, cursor) }
-}
-
-private fun <P, B, R> CloudBusinessRoutes.statelessStream(
-    spec: BusinessHttpRoute<P, B, R>,
-    open: (P, B) -> Flow<R>,
-) = stream(spec) { params, body ->
-    try {
-        open(params, body).catch { throw it.toAgentBusinessFailure(spec.domainErrors) }
-    } catch (failure: Exception) {
-        throw failure.toAgentBusinessFailure(spec.domainErrors)
-    }
+    agentStream(StatelessAgentRoutes.headChanges) { p, _ -> business.observeHead(p.agentId) }
+    agentStream(StatelessAgentRoutes.turnState) { p, _ -> business.observeTurnState(p.agentId) }
+    agentStream(StatelessAgentRoutes.controlsSnapshot) { p, _ -> business.observeControlsSnapshot(p.agentId) }
+    agentStream(StatelessAgentRoutes.streamingContent) { p, cursor -> business.observeStreamingContent(p.agentId, cursor) }
 }

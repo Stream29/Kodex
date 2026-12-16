@@ -569,7 +569,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
 
                                 withTestBearerBusiness(baseHttps, frontendToken.plaintextToken, certFile) { ports ->
                                     val globalRpc = ports.global
-                                    val turns = ports.turns
+                                    val turns = ports.agent
 
                                     withTimeout(15.seconds) {
                                         globalRpc.getEnvironmentsFlow().first { list ->
@@ -633,7 +633,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     val parentLease = TurnLeaseId(UUID.randomUUID().toString())
                                     val registry = handle.environmentHub.agentCliRegistry
                                     val invocation = services.sessionRepository.open(rootAgentId).runtime.invocationId
-                                    val remoteName = globalRpc.getEnvironments().single { it.environmentId == remoteEnvId }.displayName
+                                    val remoteName = globalRpc.getEnvironmentsFlow().first().single { it.environmentId == remoteEnvId }.displayName
                                     turnStore.startTurn(rootAgentId, parentLease)
                                     val subSpawn = try {
                                         val host = AgentCliHostKey(
@@ -659,7 +659,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             turns.getStateAt(AgentStatePosition(subSpawn.agentId, head.revertClock, head.headIndex)) ==
                                                 AgentStateSnapshot.AssistantFinal
                                         }
-                                        val rootBeforeChildComplete = turns.getHead(rootAgentId).headIndex
+                                        val rootBeforeChildComplete = turns.observeHead(rootAgentId).first().headIndex
                                         turns.completeAgent(subSpawn.agentId, io.github.stream29.kodex.rpc.contract.http.BusinessRequests.CompleteAgent())
                                         turns.observeTurnState(subSpawn.agentId).first { it == TurnState.NotActive }
                                         turns.observeHead(rootAgentId).first { head ->
@@ -688,9 +688,12 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                                 .first { list -> list.any { it.ref == activeShellId } }
                                                 .first { it.ref == activeShellId }
                                         }
-                                        globalRpc.writeEnvironmentTerminal(
+                                        val hub = handle.environmentHub
+                                        val terminals = CloudTerminalOperations(hub, checkNotNull(hub.terminalStore))
+                                        terminals.write(
+                                            host = null,
                                             ref = term.ref,
-                                            request = io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest(
+                                            body = io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest(
                                                 chars = "remote-ping\n",
                                                 closeInput = true,
                                             ),
@@ -698,7 +701,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                         var combinedSlice = ""
                                         withTimeout(10.seconds) {
                                             while (!combinedSlice.contains("STDIN_ECHO:remote-ping")) {
-                                                val slice = globalRpc.readEnvironmentTerminalOutput(
+                                                val slice = terminals.read(
                                                     ref = term.ref,
                                                     offset = 0uL,
                                                     limit = 4096u,
@@ -772,7 +775,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             }
                                         }
                                     }
-                                    val rootBeforeAuthorized = turns.getHead(rootAgentId).headIndex
+                                    val rootBeforeAuthorized = turns.observeHead(rootAgentId).first().headIndex
                                     val command = TurnControlRequests.Submit(UUID.randomUUID().toString(), listOf(ContentItem.InputText(authorizedRequest)))
                                     assertEquals(command.commandId, turns.submit(rootAgentId, command).commandId)
                                     withTimeout(45.seconds) {

@@ -23,17 +23,14 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.models.*
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
 
-public actual fun httpGlobalBusiness(client: BusinessHttpClient, oauth: OAuthAttemptBusiness): GlobalBusiness =
-    HttpGlobalBusiness(client, oauth)
+public actual fun httpGlobalBusiness(client: BusinessHttpClient): GlobalBusiness = HttpGlobalBusiness(client)
 
 private class HttpGlobalBusiness(
     private val http: BusinessHttpClient,
-    private val oauth: OAuthAttemptBusiness,
 ) : GlobalBusiness {
     private suspend fun <R> call(route: BusinessHttpRoute<Unit, Unit, R>) = http.unary(route, Unit, Unit)
     private suspend fun <B, R> call(route: BusinessHttpRoute<Unit, B, R>, body: B) = http.unary(route, Unit, body)
@@ -53,16 +50,12 @@ private class HttpGlobalBusiness(
     override suspend fun listDirectories(query: DirectoryQuery) = call(G.listDirectories, query)
     override suspend fun listWorkspaceEntries(query: WorkspaceEntriesQuery): WorkspaceEntriesResult =
         call(G.listWorkspaceEntries, query)
-    override suspend fun readWorkspaceFile(query: WorkspaceFileQuery): WorkspaceFileReadResult =
-        call(G.readWorkspaceFile, query)
     override suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult =
         call(G.openWorkspaceFileLocally, query)
 
-    override suspend fun getFrontendSettings() = call(G.getFrontendSettings)
     override fun getFrontendSettingsFlow() = watch(G.getFrontendSettingsFlow)
     override suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings) =
         call(G.compareAndSetFrontendSettings, B.CompareAndSet(expect, update))
-    override suspend fun getSettings() = call(G.getSettings)
     override fun getSettingsFlow() = watch(G.getSettingsFlow)
     override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings) =
         call(G.compareAndSetSettings, B.CompareAndSet(expect, update))
@@ -77,18 +70,13 @@ private class HttpGlobalBusiness(
         call(G.deleteProvider, B.ProviderId(providerId))
     override suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult =
         call(G.testProviderConnection, B.ProviderId(providerId))
-    override suspend fun getProviderCatalogs(): List<ProviderCatalogEntry> = call(G.getProviderCatalogs)
     override fun getProviderCatalogsFlow(): Flow<List<ProviderCatalogEntry>> = watch(G.getProviderCatalogsFlow)
     override suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult =
         call(G.refreshProviderModelCatalog, B.ProviderId(providerId))
-    override suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState =
-        http.unary(G.getProviderAccountUsage, P.Provider(providerId), Unit)
     override fun getProviderAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState> =
         http.snapshots(G.getProviderAccountUsageFlow, P.Provider(providerId), Unit)
     override suspend fun refreshProviderAccountUsage(providerId: String) =
         http.unary(G.refreshProviderAccountUsage, P.Provider(providerId), Unit)
-    override suspend fun getAcpClientAccountUsage(clientId: String): AcpAccountUsageState =
-        http.unary(G.getAcpClientAccountUsage, P.AcpClient(clientId), Unit)
     override fun getAcpClientAccountUsageFlow(clientId: String): Flow<AcpAccountUsageState> =
         flow {
             var hadSnapshot = false
@@ -121,21 +109,18 @@ private class HttpGlobalBusiness(
     override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?): AcpClientConfig =
         call(G.probeAcpClientConfigOptions, B.ProbeAcpClientConfig(id, cwd))
 
-    override suspend fun startOAuthAttempt(target: OAuthTarget) = oauth.startOAuthAttempt(target)
-    override suspend fun getOAuthAttempt(ref: AttemptRef) = oauth.getOAuthAttempt(ref)
-    override fun observeOAuthAttempt(ref: AttemptRef) = oauth.observeOAuthAttempt(ref)
-    override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = oauth.releasePendingOAuthAttempt(ref)
-    override suspend fun cancelOAuthAttempt(ref: AttemptRef) = oauth.cancelOAuthAttempt(ref)
+    override suspend fun startOAuthAttempt(target: OAuthTarget) = call(G.startOAuthAttempt, B.StartOAuth(target))
+    override fun observeOAuthAttempt(ref: AttemptRef) = http.oauthAttemptStates(ref)
+    override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) =
+        http.unary(G.releasePendingOAuthAttempt, P.Attempt(ref), Unit)
+    override suspend fun cancelOAuthAttempt(ref: AttemptRef) =
+        http.unary(G.cancelOAuthAttempt, P.Attempt(ref), Unit)
     override suspend fun reportFrontendError(message: String?) = call(G.reportFrontendError, B.FrontendError(message))
 
-    override suspend fun getMcpServers() = call(G.getMcpServers)
     override fun getMcpServersFlow() = watch(G.getMcpServersFlow)
-    override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean) =
-        call(G.setMcpServerEnabled, B.McpEnabled(serverName, enabled))
     override suspend fun reconnectMcpServer(serverName: String) = call(G.reconnectMcpServer, B.McpServer(serverName))
     override suspend fun logoutMcpServer(serverName: String) = call(G.logoutMcpServer, B.McpServer(serverName))
 
-    override suspend fun getEnvironments() = call(G.getEnvironments)
     override fun getEnvironmentsFlow() = watch(G.getEnvironmentsFlow)
     override suspend fun revokeEnvironment(environmentId: EnvironmentId) =
         call(G.revokeEnvironment, B.RevokeEnvironment(environmentId))
@@ -162,10 +147,7 @@ private class HttpGlobalBusiness(
     override suspend fun isRootAgent(agentId: AgentId) = http.unary(G.isRootAgent, P.Agent(agentId), Unit)
     override suspend fun spawnSession(request: SessionSpawnRequest) = call(G.spawnSession, request)
 
-    override suspend fun queryAgentSql(sql: String) = call(G.queryAgentSql, B.QuerySql(sql))
-    override suspend fun getAgentSqlSchema() = call(G.getAgentSqlSchema)
     override suspend fun deleteSchedule(scheduleId: Long) = call(G.deleteSchedule, B.DeleteSchedule(scheduleId))
-    override suspend fun listAllSchedules() = call(G.listAllSchedules)
     override fun getSchedulesFlow() = watch(G.getSchedulesFlow)
     override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) =
         call(G.updateSchedule, B.UpdateSchedule(scheduleId, trigger, description))
@@ -178,23 +160,8 @@ private class HttpGlobalBusiness(
     override suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveReceipt =
         http.unary(G.unarchiveSession, P.Root(rootAgentId), Unit)
 
-    override suspend fun spawnEnvironmentTerminal(request: EnvironmentTerminalSpawnRequest) =
-        call(G.spawnEnvironmentTerminal, request)
-    override suspend fun listEnvironmentTerminals(environmentName: String?, agentId: AgentId?) =
-        call(G.listEnvironmentTerminals, B.EnvironmentTerminalList(environmentName, agentId))
     override fun listEnvironmentTerminalsFlow(environmentName: String?, agentId: AgentId?) =
         http.snapshots(G.listEnvironmentTerminalsFlow, Unit, B.EnvironmentTerminalList(environmentName, agentId))
-    override suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef) =
-        http.unary(G.getEnvironmentTerminalDetails, P.Terminal(ref), Unit)
-    override suspend fun readEnvironmentTerminalOutput(
-        ref: EnvironmentTerminalRef,
-        offset: ULong,
-        limit: UInt,
-    ): StdoutSlice = http.unary(
-        G.readEnvironmentTerminalOutput,
-        P.Terminal(ref),
-        B.EnvironmentTerminalRead(offset, limit),
-    )
     override fun followEnvironmentTerminalOutput(
         ref: EnvironmentTerminalRef,
         offset: ULong,
@@ -203,10 +170,6 @@ private class HttpGlobalBusiness(
         P.TerminalFollow(ref, offset),
         Unit,
     )
-    override suspend fun writeEnvironmentTerminal(
-        ref: EnvironmentTerminalRef,
-        request: EnvironmentTerminalWriteRequest,
-    ): EnvironmentTerminalOutputResult = http.unary(G.writeEnvironmentTerminal, P.Terminal(ref), request)
     override suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef) =
         http.unary(G.killEnvironmentTerminal, P.Terminal(ref), Unit)
 }

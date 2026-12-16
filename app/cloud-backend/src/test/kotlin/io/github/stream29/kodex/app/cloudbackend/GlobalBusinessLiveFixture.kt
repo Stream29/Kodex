@@ -115,6 +115,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
                     for (tokenId in ids) subscriptions.revokeDevice(tokenId)
                 }
                 val envTerminalStore = checkNotNull(hub.terminalStore)
+                val terminals = CloudTerminalOperations(hub, customTerminalStore ?: envTerminalStore, database)
                 // This listener checks residency; CLI requests use the production listener's host liveness checks.
                 val authentication = CloudBusinessAuthentication(protocolVersion, config, proxies, database, tokens, registry) { host ->
                     val owner = services.sessionRepository.openSessions.value[host.agentId]
@@ -173,7 +174,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
                             logBusinessObservation(event)
                         }) {
                             registerGlobalDomains(services)
-                            registerEnvironmentTerminalDomains(CloudTerminalOperations(hub, customTerminalStore ?: envTerminalStore, database))
+                            registerEnvironmentTerminalDomains(terminals)
                         }
                     }
                 }
@@ -182,7 +183,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
                     val origin = "http://127.0.0.1:${jetty.engine.resolvedConnectors().single().port}"
                     val operator = tokens.createToken("global test operator", TokenRole.FrontendClient).plaintextToken
                     GlobalLiveFixture(database, tokens, services, cloud, client, oldHttp, origin, operator,
-                        observations, dropCreate, eofCatalogChanges, protocolVersion, customTerminalStore).block()
+                        observations, dropCreate, eofCatalogChanges, terminals, protocolVersion, customTerminalStore).block()
                 } finally {
                     withContext(NonCancellable) {
                         detachEnvTokens()
@@ -235,14 +236,15 @@ internal class GlobalLiveFixture(
     val observations: ConcurrentLinkedQueue<BusinessObservationEvent>,
     val dropCreate: AtomicBoolean,
     val eofCatalogChanges: AtomicBoolean,
+    val terminals: CloudTerminalOperations,
     val protocolVersion: String = TestBusinessProtocolVersion,
     val terminalStoreOverride: EnvironmentTerminalStore? = null,
 ) {
     suspend fun <R> business(
         token: String = operator,
         block: suspend CoroutineScope.(GlobalBusiness) -> R,
-    ): R = withBearerBusinessHttpClient(origin, token, protocolVersion, { HttpClient(CIO, it) }) {
-        block(httpGlobalBusiness(it, NoOpOAuthAttemptBusiness))
+    ): R = withBearerBusinessHttpClient(origin, token, protocolVersion, { HttpClient(CIO, it) }, allowInsecureLoopback = true) {
+        block(httpGlobalBusiness(it))
     }
 
     fun cliCommands(token: String = operator): TestCloudCliCommands =

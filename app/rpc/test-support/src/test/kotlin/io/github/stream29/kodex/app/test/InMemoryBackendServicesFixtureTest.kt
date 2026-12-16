@@ -37,10 +37,7 @@ import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.http.businessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
-import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
-import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
-import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
@@ -128,32 +125,31 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                     // Stateless: zero resident sessions.
                     assertTrue(backend.sessionRepository.openSessions.value.isEmpty())
                     val httpClient = businessHttpClient("9.8.7", inMemoryBackendBusinessTransport(backend))
-                    val global = httpGlobalBusiness(httpClient, httpOAuthAttemptBusiness(httpClient))
-                    val agent = httpAgentBusiness(httpClient, httpAgentPreview(httpClient))
-                    val stateless = httpStatelessAgentBusiness(httpClient)
+                    val global = httpGlobalBusiness(httpClient)
+                    val agent = httpAgentBusiness(httpClient)
 
                     val spawned = assertIs<SessionSpawnResult.Created>(
                         global.spawnSession(SessionSpawnRequest(cwd = AgentCwd(TestDaemonId, resolvedHome.toString()))),
                     )
                     val agentId = spawned.rootAgentId
-                    assertEquals(AgentCwd(TestDaemonId, resolvedHome.toString()), agent.getWorkspace(agentId))
+                    assertEquals(AgentCwd(TestDaemonId, resolvedHome.toString()), backend.sessionRepository.getAgentCwd(agentId))
                     val notifications = mutableListOf<Notification>()
                     val notifJob = launch(start = CoroutineStart.UNDISPATCHED) {
                         backend.notifications.collect { notifications += it }
                     }
                     try {
-                        val initialHead = stateless.getHead(agentId)
+                        val initialHead = agent.observeHead(agentId).first()
                         val submitReq = TurnControlRequests.Submit(
                             commandId = "cmd-submit-1",
                             content = listOf(ContentItem.InputText("greet")),
                             targetEpoch = initialHead.revertClock,
                         )
-                        assertEquals("cmd-submit-1", stateless.submit(agentId, submitReq).commandId)
+                        assertEquals("cmd-submit-1", agent.submit(agentId, submitReq).commandId)
                         // Idempotent duplicate with identical payload returns 202 Accepted.
-                        assertEquals("cmd-submit-1", stateless.submit(agentId, submitReq).commandId)
+                        assertEquals("cmd-submit-1", agent.submit(agentId, submitReq).commandId)
                         // Conflicting payload with same commandId is rejected with CONTROL_PAYLOAD_CONFLICT.
                         val conflict = assertFailsWith<BusinessCallException> {
-                            stateless.submit(
+                            agent.submit(
                                 agentId,
                                 submitReq.copy(content = listOf(ContentItem.InputText("different"))),
                             )
@@ -161,7 +157,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         assertEquals(BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT, conflict.reportedError?.code)
 
                         streamStarted.await()
-                        val activeTurn = stateless.observeTurnState(agentId)
+                        val activeTurn = agent.observeTurnState(agentId)
                             .first { (it as? TurnState.Active)?.phase is TurnPhase.RequestLlm && ((it.phase as TurnPhase.RequestLlm).stream != null) }
                             as TurnState.Active
                         val stream = checkNotNull((activeTurn.phase as TurnPhase.RequestLlm).stream)
@@ -169,7 +165,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         val deltas = mutableListOf<StreamingDelta>()
                         val streamJob = launch {
                             runCatching {
-                                stateless.observeStreamingContent(agentId, stream.streamingCursor(0uL)).collect { frame ->
+                                agent.observeStreamingContent(agentId, stream.streamingCursor(0uL)).collect { frame ->
                                     if (frame is StreamingContentFrame.Deltas) deltas += frame.deltas
                                 }
                             }
@@ -189,11 +185,11 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                                 AgentCommitType.MessageCommitTypes,
                             ).single().commit)
                             releaseStream.complete(Unit)
-                            val finalHead = stateless.observeHead(agentId).first { head ->
-                                stateless.getStateAt(AgentStatePosition(agentId, head.revertClock, head.headIndex)) ==
+                            val finalHead = agent.observeHead(agentId).first { head ->
+                                agent.getStateAt(AgentStatePosition(agentId, head.revertClock, head.headIndex)) ==
                                     AgentStateSnapshot.AssistantFinal
                             }
-                            stateless.observeTurnState(agentId).first { it == TurnState.NotActive }
+                            agent.observeTurnState(agentId).first { it == TurnState.NotActive }
 
                             val commits = agent.getFirstCommitsIn(
                                 agentId, finalHead.revertClock.value, 0, finalHead.headIndex,
@@ -243,8 +239,8 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                     createClient = { client },
                 ) { backend ->
                     val httpClient = businessHttpClient("9.8.7", inMemoryBackendBusinessTransport(backend))
-                    val global = httpGlobalBusiness(httpClient, httpOAuthAttemptBusiness(httpClient))
-                    val stateless = httpStatelessAgentBusiness(httpClient)
+                    val global = httpGlobalBusiness(httpClient)
+                    val agent = httpAgentBusiness(httpClient)
 
                     val rootId = (global.spawnSession(
                         SessionSpawnRequest(cwd = AgentCwd(TestDaemonId, resolvedHome.toString())),
@@ -266,7 +262,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                             ),
                         )
                         val response = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
-                        val answered = stateless.submitAskUserAnswer(
+                        val answered = agent.submitAskUserAnswer(
                             rootId,
                             ask.askId,
                             BusinessRequests.SubmitAnswer(askEpoch, response),
@@ -287,8 +283,8 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                             ),
                         )
                         val childId = childSpawn.agentId
-                        stateless.observeHead(childId).first { head ->
-                            stateless.getStateAt(AgentStatePosition(childId, head.revertClock, head.headIndex)) ==
+                        agent.observeHead(childId).first { head ->
+                            agent.getStateAt(AgentStatePosition(childId, head.revertClock, head.headIndex)) ==
                                 AgentStateSnapshot.AssistantFinal
                         }
                         val storage = assertIs<MutableKodexAgentStorage>(backend.sessionRepository.getAgentStorage(childId))
@@ -297,7 +293,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                             childId,
                             BusinessRequests.CreateAsk(RequestUserInputArgs(listOf(RequestUserInputQuestion("parked", "Question", "Proceed?")))),
                         )
-                        stateless.observeTurnState(childId).first { it == TurnState.NotActive }
+                        agent.observeTurnState(childId).first { it == TurnState.NotActive }
                         val subagents = global.listSubagents(rootId)
                         assertEquals(listOf(childId), subagents.children.map { it.agentId })
                         assertEquals(SessionLifecycle.Active, subagents.selectedSessionLifecycle)
@@ -306,13 +302,13 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         assertEquals(
                             BusinessErrorCode.INVALID_REQUEST,
                             assertFailsWith<BusinessCallException> {
-                                stateless.completeAgent(rootId, BusinessRequests.CompleteAgent())
+                                agent.completeAgent(rootId, BusinessRequests.CompleteAgent())
                             }.reportedError?.code,
                         )
                         assertEquals(
                             BusinessErrorCode.INVALID_REQUEST,
                             assertFailsWith<BusinessCallException> {
-                                stateless.reopenAgent(rootId)
+                                agent.reopenAgent(rootId)
                             }.reportedError?.code,
                         )
 
@@ -325,7 +321,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                             expectedLeaseId = leaseId,
                         )
                         storage.stopTurn(frontier.turnClock, leaseId)
-                        stateless.completeAgent(childId, BusinessRequests.CompleteAgent())
+                        agent.completeAgent(childId, BusinessRequests.CompleteAgent())
                         assertTrue(checkNotNull(backend.sessionRepository.getAgentRecord(childId)).completed)
                         val storedAsk = storage.getAskUsersAt(Int.MAX_VALUE).single()
                         assertEquals(parkedAsk.askId, storedAsk.askId)
@@ -333,10 +329,10 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         assertNull(storedAsk.cancelled)
                         assertEquals(1, storage.getUnstableAtOrNull(storage.latestIndex())?.size)
                         assertEquals(parkedIndex, storage.currentHead().headIndex)
-                        assertEquals(TurnState.NotActive, stateless.observeTurnState(childId).first())
+                        assertEquals(TurnState.NotActive, agent.observeTurnState(childId).first())
 
                         // 3. Fork creates an independent root session.
-                        stateless.observeTurnState(rootId).first { it == TurnState.NotActive }
+                        agent.observeTurnState(rootId).first { it == TurnState.NotActive }
                         val forkedId = backend.global.forkAgent(rootId)
                         assertTrue(global.isRootAgent(forkedId))
 
@@ -358,14 +354,14 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         assertEquals(false, unarchiveNoop.changed)
 
                         // 4. Schedule runner fires a due schedule onto the forked root agent.
-                        val headBeforeSchedule = stateless.getHead(forkedId)
+                        val headBeforeSchedule = agent.observeHead(forkedId).first()
                         backend.global.createSchedule(
                             forkedId,
                             ScheduleTriggerSpec.At(kotlin.time.Clock.System.now()),
                             "run scheduled check",
                         )
-                        stateless.observeHead(forkedId).first { it.headIndex > headBeforeSchedule.headIndex }
-                        stateless.observeTurnState(forkedId).first { it == TurnState.NotActive }
+                        agent.observeHead(forkedId).first { it.headIndex > headBeforeSchedule.headIndex }
+                        agent.observeTurnState(forkedId).first { it == TurnState.NotActive }
                         assertNotNull(backend.sessionRepository.getAgentRecord(forkedId))
                     } finally {
                         notifJob.cancelAndJoin()

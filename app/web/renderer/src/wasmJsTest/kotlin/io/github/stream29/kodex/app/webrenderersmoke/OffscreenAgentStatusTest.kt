@@ -23,7 +23,6 @@ import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.ui.compose.*
 import io.github.stream29.kodex.cli.app.*
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -257,7 +256,6 @@ val offscreenAgentStatusTest by testSuite {
                     displayName = "MacBook Pro",
                     osPlatform = OsPlatform.Macos,
                     hostname = "macbook.local",
-                    capabilities = EnvironmentCapabilities(),
                     status = status,
                 ),
             )

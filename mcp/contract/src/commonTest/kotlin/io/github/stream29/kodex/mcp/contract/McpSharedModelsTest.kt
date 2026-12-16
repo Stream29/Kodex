@@ -31,7 +31,6 @@ val mcpSharedModelsTest by testSuite {
         val states = listOf(
             stdio,
             stdio.copy(connection = McpClientState.Failed(McpClientFailureReason.EnvironmentOffline)),
-            stdio.copy(connection = McpClientState.Failed(McpClientFailureReason.EnvironmentUnsupported)),
         )
         states.forEach { assertEquals(it, Json.decodeFromString<McpManagedServerState>(Json.encodeToString(it))) }
         assertFailsWith<IllegalArgumentException> { stdio.copy(stdioEnvironmentId = null) }

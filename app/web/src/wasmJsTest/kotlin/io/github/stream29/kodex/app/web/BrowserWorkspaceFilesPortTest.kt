@@ -1,3 +1,5 @@
+@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class)
+
 package io.github.stream29.kodex.app.web
 
 import de.infix.testBalloon.framework.core.testSuite
@@ -15,25 +17,29 @@ import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessJsonContentType
+import io.github.stream29.kodex.backend.http.WorkspaceFileContentPath
+import io.github.stream29.kodex.backend.http.WorkspaceFilePathHeader
+import io.github.stream29.kodex.backend.http.WorkspaceFileSizeHeader
+import io.github.stream29.kodex.backend.http.WorkspaceFileSha256Header
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpReply
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpRequest
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpTransport
 import io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable
 import io.github.stream29.kodex.rpc.client.http.businessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
-import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.withFailureObserver
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
 import io.github.stream29.kodex.rpc.models.WorkspaceEntry as RpcEntry
 import io.github.stream29.kodex.rpc.models.WorkspaceEntryKind as RpcEntryKind
-import io.github.stream29.kodex.rpc.models.WorkspaceFileKind as RpcFileKind
 import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
 import io.github.stream29.kodex.rpc.models.WorkspaceFileQuery
-import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.await
 import kotlinx.serialization.json.JsonPrimitive
+import kotlin.js.Promise
+import kotlin.test.assertContentEquals
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -73,66 +79,55 @@ internal val browserWorkspaceFilesPortTest by testSuite {
     }
 
     val helloSha256 = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-    val fileCases = listOf(
-        WorkspaceFileReadResult("/actual/plain.txt", "text/plain", RpcFileKind.Text, 5, textContent = "hello", contentSha256 = helloSha256) to
-            WorkspaceFilePayload("/actual/plain.txt", "text/plain", WorkspaceFileKind.Text, 5, textContent = "hello", contentSha256 = helloSha256),
-        WorkspaceFileReadResult("/actual/README.md", "text/markdown", RpcFileKind.Markdown, 6, textContent = "# Docs") to
-            WorkspaceFilePayload("/actual/README.md", "text/markdown", WorkspaceFileKind.Markdown, 6, textContent = "# Docs"),
-        WorkspaceFileReadResult("/actual/index.html", "text/html", RpcFileKind.Html, 8, textContent = "<p>Hello") to
-            WorkspaceFilePayload("/actual/index.html", "text/html", WorkspaceFileKind.Html, 8, textContent = "<p>Hello"),
-        WorkspaceFileReadResult("/actual/logo.png", "image/png", RpcFileKind.Image, 3, dataBase64 = "AQID", imageWidth = 12, imageHeight = 7) to
-            WorkspaceFilePayload("/actual/logo.png", "image/png", WorkspaceFileKind.Image, 3, dataBase64 = "AQID", imageWidth = 12, imageHeight = 7),
-        WorkspaceFileReadResult("/actual/wide.png", "image/png", RpcFileKind.TooLarge, 32768, imageWidth = 8192, imageHeight = 1024,
-            reason = "Image exceeds the 4096×4096 preview limit.") to
-            WorkspaceFilePayload("/actual/wide.png", "image/png", WorkspaceFileKind.TooLarge, 32768, imageWidth = 8192, imageHeight = 1024,
-                reason = "Image exceeds the 4096×4096 preview limit."),
-        WorkspaceFileReadResult("/actual/archive.zip", "application/zip", RpcFileKind.UnsupportedBinary, 371,
-            reason = "Binary files of this type cannot be previewed.") to
-            WorkspaceFilePayload("/actual/archive.zip", "application/zip", WorkspaceFileKind.UnsupportedBinary, 371,
-                reason = "Binary files of this type cannot be previewed."),
-        WorkspaceFileReadResult("/actual/icon.svg", "image/svg+xml", RpcFileKind.Text, 6, textContent = "<svg/>") to
-            WorkspaceFilePayload("/actual/icon.svg", "image/svg+xml", WorkspaceFileKind.Text, 6, textContent = "<svg/>"),
-    ) + listOf(
-        Triple("woff", "font/woff", "d09GRgAAAAAAAAAA"),
-        Triple("woff2", "font/woff2", "d09GMgAAAAAAAAAA"),
-        Triple("ttf", "font/ttf", "AAEAAAAAAAAAAAAA"),
-        Triple("otf", "font/otf", "T1RUTwAAAAAAAAAA"),
-    ).map { (extension, mimeType, base64) ->
-        val path = "/actual/typeface.$extension"
-        WorkspaceFileReadResult(path, mimeType, RpcFileKind.Text, 12, dataBase64 = base64) to
-            WorkspaceFilePayload(path, mimeType, WorkspaceFileKind.Text, 12, dataBase64 = base64)
-    }
-
-    for ((wire, expected) in fileCases) {
-        test("G108 maps ${expected.canonicalPath.substringAfterLast('/')} without reclassifying or losing content") {
-            val fixture = WorkspaceHttpFixture { request ->
-                request.assertPost("/api/workspace/files/read")
-                assertEquals(
-                    WorkspaceFileQuery("device-a", "alias", workingDirectory = "/selected", maxBytes = 8192),
-                    BusinessJson.decode(WorkspaceFileQuery.serializer(), checkNotNull(request.body)),
-                )
-                WorkspaceReply(request, BusinessJson.encode(WorkspaceFileReadResult.serializer(), wire))
-            }
+    for (expected in listOf(
+        WorkspaceFilePayload("/actual/plain.txt", "text/plain", WorkspaceFileKind.Text, 5, textContent = "hello"),
+        WorkspaceFilePayload("/actual/README.md", "text/markdown", WorkspaceFileKind.Markdown, 6, textContent = "# Docs"),
+        WorkspaceFilePayload("/actual/index.html", "text/html", WorkspaceFileKind.Html, 8, textContent = "<p>Hello"),
+        WorkspaceFilePayload("/actual/icon.svg", "image/svg+xml", WorkspaceFileKind.Text, 6, textContent = "<svg/>"),
+    )) {
+        test("GET classifies the canonical path ${expected.canonicalPath} and preserves UTF-8") {
+            val fixture = WorkspaceHttpFixture(fetch = { request ->
+                assertEquals("GET $WorkspaceFileContentPath?environmentId=device-a&path=alias&workingDirectory=%2Fselected&maxBytes=8192", requestLine(request))
+                fileResponse(expected.canonicalPath, checkNotNull(expected.textContent), WorkspaceFilePathHeader, WorkspaceFileSizeHeader)
+            })
             assertEquals(expected, fixture.port.readFile("device-a", "alias", workingDirectory = "/selected", maxBytes = 8192))
-            assertEquals(1, fixture.requests.size)
         }
     }
 
-    test("G108 uses the RPC preview budget when the port does not specify one") {
-        val fixture = WorkspaceHttpFixture { request ->
-            request.assertPost("/api/workspace/files/read")
-            assertEquals(
-                WorkspaceFileQuery("device-a", "/selected/empty.txt"),
-                BusinessJson.decode(WorkspaceFileQuery.serializer(), checkNotNull(request.body)),
-            )
-            val wire = WorkspaceFileReadResult("/selected/empty.txt", "text/plain", RpcFileKind.Text, 0, textContent = "")
-            WorkspaceReply(request, BusinessJson.encode(WorkspaceFileReadResult.serializer(), wire))
+    test("image dimensions are checked before raster decoding and fonts retain the original bytes") {
+        val gif = "GIF89a".encodeToByteArray() + byteArrayOf(12, 0, 7, 0)
+        val image = workspaceFilePreview("/actual/logo.gif", gif, 8192)
+        assertEquals(WorkspaceFileKind.Image, image.kind)
+        assertContentEquals(gif, image.binaryContent)
+        assertEquals(12, image.imageWidth)
+        assertEquals(7, image.imageHeight)
+        assertEquals(WorkspaceFileKind.UnsupportedBinary, workspaceFilePreview("wrong.png", gif, 8192).kind)
+        assertEquals(WorkspaceFileKind.TooLarge, workspaceFilePreview("wide.gif", gif.copyOf().apply { this[7] = 32 }, 8192).kind)
+        assertEquals(WorkspaceFileKind.UnsupportedBinary, workspaceFilePreview("binary.txt", byteArrayOf(-1), 8192).kind)
+        for ((extension, magic) in mapOf("woff" to "wOFF", "woff2" to "wOF2", "ttf" to "\u0000\u0001\u0000\u0000", "otf" to "OTTO")) {
+            val bytes = magic.encodeToByteArray().copyOf(12)
+            val font = workspaceFilePreview("/actual/font.$extension", bytes, 8192)
+            assertEquals("font/$extension", font.mimeType)
+            assertContentEquals(bytes, font.binaryContent)
         }
-        assertEquals(
-            WorkspaceFilePayload("/selected/empty.txt", "text/plain", WorkspaceFileKind.Text, 0, textContent = ""),
-            fixture.port.readFile("device-a", "/selected/empty.txt"),
-        )
-        assertEquals(1, fixture.requests.size)
+    }
+
+    test("GET hashes the complete empty file and PUT sends exactly the edited bytes with that CAS") {
+        val empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        val requests = mutableListOf<JsAny>()
+        val fixture = WorkspaceHttpFixture(fetch = { request ->
+            requests += request
+            if (requests.size == 1) fileResponse("/actual/a+b.txt", "", WorkspaceFilePathHeader, WorkspaceFileSizeHeader)
+            else savedResponse(WorkspaceFileSha256Header, helloSha256)
+        })
+        val original = fixture.port.readFile("device-a", "alias")
+        assertEquals("", original.textContent)
+        assertEquals(empty, original.contentSha256)
+        val saved = fixture.port.writeText("device-a", original.canonicalPath, checkNotNull(original.contentSha256), "hello")
+        assertEquals(helloSha256, saved.contentSha256)
+        assertEquals(2, requests.size)
+        assertEquals("PUT $WorkspaceFileContentPath?environmentId=device-a&path=%2Factual%2Fa%2Bb.txt&expectedSha256=$empty", requestLine(requests.last()))
+        assertEquals("hello", requestText(requests.last()).await().toString())
     }
 
     test("G109 uses the captured environment and returns the exact launcher result") {
@@ -173,37 +168,19 @@ internal val browserWorkspaceFilesPortTest by testSuite {
         assertContains(failure.message.orEmpty(), detail)
     }
 
-    test("G108 preserves offline read failures and never switches environments") {
-        val detail = "Workspace environment device-b is offline."
-        val fixture = WorkspaceHttpFixture { request ->
-            request.assertPost("/api/workspace/files/read")
-            assertEquals(
-                WorkspaceFileQuery("device-b", "/selected/index.html"),
-                BusinessJson.decode(WorkspaceFileQuery.serializer(), checkNotNull(request.body)),
-            )
-            request.reject(BusinessErrorCode.UNAVAILABLE, detail)
+    for (code in listOf(BusinessErrorCode.UNAVAILABLE, BusinessErrorCode.UNAUTHENTICATED, BusinessErrorCode.UPGRADE_REQUIRED)) {
+        test("GET forwards $code to the same observer and never switches environments") {
+            val fixture = WorkspaceHttpFixture(fetch = { request ->
+                assertContains(requestLine(request), "environmentId=device-b&path=%2Fselected%2Findex.html")
+                val error = BusinessError(code, "file-request", BusinessEffect.NotApplied, JsonPrimitive("File unavailable"))
+                errorResponse(BusinessJson.encode(BusinessError.serializer(), error), code.status)
+            })
+            val failure = assertFailsWith<BusinessCallException> {
+                fixture.port.readFile("device-b", "/selected/index.html")
+            }
+            assertSame(fixture.failures.single(), failure)
+            assertEquals(code, assertIs<BusinessCallFailure.Reported>(failure.failure).error.code)
         }
-        val failure = assertFailsWith<BusinessCallException> {
-            fixture.port.readFile("device-b", "/selected/index.html")
-        }
-        assertSame(fixture.failures.single(), failure)
-        assertEquals("G108", failure.routeId)
-        assertEquals(BusinessErrorCode.UNAVAILABLE, assertIs<BusinessCallFailure.Reported>(failure.failure).error.code)
-        assertContains(failure.message.orEmpty(), detail)
-        assertEquals(2, fixture.requests.size) // Only the typed client's same-target read retry.
-    }
-
-    test("G108 forwards an authentication error to the existing failure observer before propagating it") {
-        val fixture = WorkspaceHttpFixture { request ->
-            request.assertPost("/api/workspace/files/read")
-            request.reject(BusinessErrorCode.UNAUTHENTICATED, "Browser session expired.")
-        }
-        val failure = assertFailsWith<BusinessCallException> {
-            fixture.port.readFile("device-b", "/selected/index.html")
-        }
-        assertSame(fixture.failures.single(), failure)
-        assertEquals(BusinessErrorCode.UNAUTHENTICATED, assertIs<BusinessCallFailure.Reported>(failure.failure).error.code)
-        assertEquals(1, fixture.requests.size)
     }
 
     test("G109 preserves an unconfirmed transport failure and does not replay the launch") {
@@ -223,11 +200,33 @@ internal val browserWorkspaceFilesPortTest by testSuite {
     }
 }
 
-private class WorkspaceHttpFixture(private val reply: (BusinessHttpRequest) -> BusinessHttpReply) : BusinessHttpTransport {
+@JsFun("(r) => r.method + ' ' + new URL(r.url).pathname + new URL(r.url).search")
+private external fun requestLine(request: JsAny): String
+@JsFun("(r) => r.text()")
+private external fun requestText(request: JsAny): Promise<JsString>
+@JsFun("""(path, text, pathKey, sizeKey) => {
+    const bytes = new TextEncoder().encode(text);
+    return Promise.resolve(new Response(bytes, {headers:{
+        'Content-Type':'application/octet-stream', [pathKey]:encodeURIComponent(path), [sizeKey]:String(bytes.length)
+    }}));
+}""")
+private external fun fileResponse(path: String, text: String, pathKey: String, sizeKey: String): Promise<JsAny>
+@JsFun("(key, hash) => Promise.resolve(new Response(null, {status:204, headers:{[key]:hash}}))")
+private external fun savedResponse(key: String, hash: String): Promise<JsAny>
+@JsFun("(text, status) => Promise.resolve(new Response(text, {status, headers:{'Content-Type':'application/json'}}))")
+private external fun errorResponse(text: String, status: Int): Promise<JsAny>
+
+private class WorkspaceHttpFixture(
+    fetch: (JsAny) -> Promise<JsAny> = { error("Unexpected binary request") },
+    private val reply: (BusinessHttpRequest) -> BusinessHttpReply = { error("Unexpected JSON request") },
+) : BusinessHttpTransport {
     val requests = mutableListOf<BusinessHttpRequest>()
     val failures = mutableListOf<BusinessCallException>()
     private val http = businessHttpClient("9.8.7", this).withFailureObserver { failures.add(it) }
-    val port: WorkspaceFilesPort = BrowserWorkspaceFilesPort(httpGlobalBusiness(http, httpOAuthAttemptBusiness(http)))
+    val port: WorkspaceFilesPort = BrowserWorkspaceFilesPort(
+        httpGlobalBusiness(http),
+        BrowserWorkspaceContent("9.8.7", { failures.add(it) }, fetch),
+    )
 
     override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
         requests += request

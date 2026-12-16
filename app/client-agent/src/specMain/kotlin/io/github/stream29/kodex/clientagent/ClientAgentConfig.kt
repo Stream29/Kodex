@@ -3,7 +3,8 @@ package io.github.stream29.kodex.clientagent
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
+import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
+import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import kotlinx.io.files.Path
 
 /**
@@ -18,7 +19,7 @@ public expect fun defaultHostname(): String
 
 /**
  * Resolves the outbound WebSocket URL (`<ws|wss>://<host>[:port][<base>]/agent/v1/connect`)
- * after enforcing [validateRemoteBackendUrl].
+ * after enforcing [validateBackendEndpoint].
  *
  * @throws IllegalArgumentException if [backendUrl] violates transport security or URL syntax rules.
  */
@@ -47,8 +48,12 @@ public data class ClientAgentConfig(
     public val reconnectDelayMillis: Long = 1_000L,
     public val agentConfigFile: Path? = null,
 ) {
+    internal val endpoint = validateBackendEndpoint(backendUrl, allowInsecureLoopback, stripAgentConnectSuffix = true)
+
+    public fun matchesTarget(url: String, environment: String): Boolean =
+        environmentId.value == environment && endpoint == parseNormalizedBackendEndpoint(url, stripAgentConnectSuffix = true)
+
     init {
-        validateRemoteBackendUrl(backendUrl, allowInsecureLoopback)
         require(token.isNotBlank() && token.none { it <= ' ' }) {
             "ClientAgentConfig.token must be non-blank and contain no whitespace"
         }

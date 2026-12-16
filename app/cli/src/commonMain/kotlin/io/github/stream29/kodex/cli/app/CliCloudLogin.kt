@@ -11,6 +11,7 @@ import io.github.stream29.kodex.clientagent.CloudDeviceLoginTarget
 import io.github.stream29.kodex.clientagent.awaitCloudDeviceLogin
 import io.github.stream29.kodex.clientagent.loginCloudDeviceWithPassword
 import io.github.stream29.kodex.clientagent.requestCloudDeviceLogin
+import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.utils.externalurl.OpenExternalUrlResult
 import io.github.stream29.kodex.utils.externalurl.openExternalUrl
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
@@ -100,8 +101,9 @@ internal class CliCloudLogin(
         backendUrl: String,
         target: CloudDeviceLoginTarget,
         options: CliDeviceLoginOptions? = null,
-        allowInsecureLoopback: Boolean = true,
+        allowInsecureLoopback: Boolean = false,
     ): String {
+        validateBackendEndpoint(backendUrl, allowInsecureLoopback)
         val password = options?.requestsPassword == true || choosePassword()
         if (!password) return browserLogin(backendUrl, target, allowInsecureLoopback)
         val stdin = options?.stdinPassword
@@ -198,7 +200,10 @@ internal suspend fun resolveTuiCloudBackendConfig(
     val path = resolveClientConfigPath(env = env, defaultHome = { home })
     val url = configured?.backendUrl ?: resolveClientLoginBackendUrl(target?.backendUrl, path, env, fileSystem)
         ?: login.promptForBackendUrl()
-    val token = login.login(url, CloudDeviceLoginTarget(CloudDeviceLoginRole.Frontend, "Kodex TUI"))
+    val token = login.login(
+        url, CloudDeviceLoginTarget(CloudDeviceLoginRole.Frontend, "Kodex TUI"),
+        allowInsecureLoopback = allowCliLoopback(env),
+    )
     withLauncherPreflight(url) { preflight(url, token) }
     ClientConfigStore.save(path, url, token, fileSystem)
     return CloudBackendConfig(url, token)

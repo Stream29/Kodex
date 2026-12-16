@@ -109,7 +109,7 @@ try {
             const headers = new Headers(msg.params.request.headers);
             const path = new URL(msg.params.request.url).pathname;
             requests.set(msg.params.requestId, { bearer: headers.has('authorization'),
-                nonce: headers.has('x-kodex-command-nonce'), command: path === '/api/agents/37/messages',
+                nonce: headers.has('x-kodex-command-nonce'),
                 business: !path.startsWith('/api/v1/auth/'), version: headers.get('x-kodex-protocol') });
         } else if (msg.method === 'Network.responseReceived' && requests.has(msg.params.requestId)) {
             protocols.add(msg.params.response.protocol);
@@ -191,8 +191,8 @@ try {
             if (dropped) {
                 // One successful warmup, then exactly one JS fetch for the faulty command. The
                 // Wasm test independently asserts two actual HTTP arrivals for that command.
-                if ((await evaluate('fhpSubmitFetches')) !== fetches + 2) throw Error('A15 JS fetch count mismatch');
-                console.log('A15 HTTP/1.1: one faulted fetch, two HTTP attempts with same nonce and request ID; one handler/accept/complete; 409, client Unconfirmed');
+                if ((await evaluate('fhpSubmitFetches')) !== fetches + 2) throw Error('A57 JS fetch count mismatch');
+                console.log('A57 HTTP/1.1: one faulted fetch, two HTTP attempts with the same request ID; one admission and completion; matching 202 receipt');
             }
             results.push({ name, seconds: (Date.now() - start) / 1000 });
             console.log(`PASS Wasm ChromeHeadless ${name}`);
@@ -202,7 +202,7 @@ try {
         }
     }
     if ([...requests.values()].some(item => item.bearer)) throw Error('Browser unexpectedly sent a business Bearer credential');
-    if ([...requests.values()].some(item => item.nonce !== item.command)) throw Error('Browser command nonce header placement mismatch');
+    if ([...requests.values()].some(item => item.nonce)) throw Error('Unexpected NeverReplay nonce on a read or turn control');
     if ([...requests.values()].some(item => item.business && item.version !== record.business_protocol)) throw Error('Browser business protocol header mismatch');
     if (protocols.size !== 1 || !protocols.has('http/1.1')) throw Error('Expected real HTTP/1.1 exchanges');
     console.log(`ChromeHeadless business protocol: ${[...protocols].join(',')}; direct Netty origin; ${requests.size} API requests`);

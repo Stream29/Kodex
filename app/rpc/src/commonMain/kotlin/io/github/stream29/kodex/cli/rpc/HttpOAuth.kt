@@ -5,11 +5,8 @@ import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
-import io.github.stream29.kodex.rpc.client.http.OAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
-import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptFailureReason
-import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthTarget
@@ -21,7 +18,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.job
@@ -32,46 +28,9 @@ import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.time.Duration.Companion.seconds
 
+@OptIn(ExperimentalAtomicApi::class)
 internal suspend fun startHttpOAuth(
     business: GlobalBusiness,
-    target: OAuthTarget,
-    scope: CoroutineScope,
-): KodexAuthLoginAttempt = startHttpOAuth(
-    port = object : OAuthAttemptPort {
-        override suspend fun start(target: OAuthTarget) = business.startOAuthAttempt(target)
-        override fun observe(ref: AttemptRef) = business.observeOAuthAttempt(ref)
-        override suspend fun releasePending(ref: AttemptRef) = business.releasePendingOAuthAttempt(ref)
-        override suspend fun cancel(ref: AttemptRef) = business.cancelOAuthAttempt(ref)
-    },
-    target = target,
-    scope = scope,
-)
-
-internal suspend fun startHttpOAuth(
-    oauth: OAuthAttemptBusiness,
-    target: OAuthTarget,
-    scope: CoroutineScope,
-): KodexAuthLoginAttempt = startHttpOAuth(
-    port = object : OAuthAttemptPort {
-        override suspend fun start(target: OAuthTarget) = oauth.startOAuthAttempt(target)
-        override fun observe(ref: AttemptRef) = oauth.observeOAuthAttempt(ref)
-        override suspend fun releasePending(ref: AttemptRef) = oauth.releasePendingOAuthAttempt(ref)
-        override suspend fun cancel(ref: AttemptRef) = oauth.cancelOAuthAttempt(ref)
-    },
-    target = target,
-    scope = scope,
-)
-
-private interface OAuthAttemptPort {
-    suspend fun start(target: OAuthTarget): OAuthAttemptStarted
-    fun observe(ref: AttemptRef): Flow<OAuthAttemptState>
-    suspend fun releasePending(ref: AttemptRef)
-    suspend fun cancel(ref: AttemptRef)
-}
-
-@OptIn(ExperimentalAtomicApi::class)
-private suspend fun startHttpOAuth(
-    port: OAuthAttemptPort,
     target: OAuthTarget,
     scope: CoroutineScope,
 ): KodexAuthLoginAttempt {
@@ -79,7 +38,7 @@ private suspend fun startHttpOAuth(
     scope.coroutineContext.ensureActive()
 
     val started = try {
-        port.start(target)
+        business.startOAuthAttempt(target)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Exception) {
@@ -107,7 +66,7 @@ private suspend fun startHttpOAuth(
         if (!releaseSent.compareAndSet(false, true)) return
         CoroutineScope(scope.coroutineContext + NonCancellable).launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                val released = withTimeoutOrNull(5.seconds) { port.releasePending(started.ref); true }
+                val released = withTimeoutOrNull(5.seconds) { business.releasePendingOAuthAttempt(started.ref); true }
                 if (released == null) OAuthLogger.warn { "Sign-in pending release was not confirmed within 5 seconds." }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -136,7 +95,7 @@ private suspend fun startHttpOAuth(
                         job.cancel(CancellationException("Sign-in was cancelled."))
                     }
                     try {
-                        val observed = port.observe(started.ref).filterIsInstance<OAuthAttemptState.Terminal>().firstOrNull()
+                        val observed = business.observeOAuthAttempt(started.ref).filterIsInstance<OAuthAttemptState.Terminal>().firstOrNull()
                         observed?.let {
                             terminalObserved.store(true)
                             settledTerminal.store(it)
@@ -183,7 +142,7 @@ private suspend fun startHttpOAuth(
             if (!cancelSent.compareAndSet(false, true)) return
             CoroutineScope(scope.coroutineContext + NonCancellable).launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
-                    val cancelled = withTimeoutOrNull(5.seconds) { port.cancel(started.ref); true }
+                    val cancelled = withTimeoutOrNull(5.seconds) { business.cancelOAuthAttempt(started.ref); true }
                     if (cancelled == null) OAuthLogger.warn { "Sign-in cancellation was not confirmed within 5 seconds." }
                 } catch (cancelled: CancellationException) {
                     throw cancelled

@@ -5,7 +5,6 @@ package io.github.stream29.kodex.rpc.client
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.utils.rpcexception.NoMatchException
 import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -296,7 +295,7 @@ val rpcStateInTest by testSuite(testConfig = TestConfig.testScope(isEnabled = fa
                                     try {
                                         emit(1)
                                         firstValueReceived.await()
-                                        throw NoMatchException()
+                                        throw SessionNotActive()
                                     } finally {
                                         released.complete(Unit)
                                     }
@@ -309,7 +308,7 @@ val rpcStateInTest by testSuite(testConfig = TestConfig.testScope(isEnabled = fa
                 val state = initialized.await()
                 state.first { it == 1 }
                 firstValueReceived.complete(Unit)
-                assertFailsWith<NoMatchException> { owner.await() }
+                assertFailsWith<SessionNotActive> { owner.await() }
                 released.await()
             }
         }

@@ -8,7 +8,7 @@ import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
-import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
+import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpStatelessSessionBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
@@ -42,7 +42,7 @@ internal class FrontendFixtureSmoke(
     private val command: suspend (String) -> String,
 ) {
     private val agent = AgentId(37)
-    private val kernel = httpStatelessAgentBusiness(http)
+    private val kernel = httpAgentBusiness(http)
     private val nonce = 9_007_199_254_740_997L
     private val directory = DirectoryQuery(".", ".", "fixture")
     private val state = kernel.observeTurnState(agent)
@@ -99,13 +99,16 @@ internal class FrontendFixtureSmoke(
         command("hold-work")
         try {
             command("drop-submit")
-            val failure = assertFailsWith<BusinessCallException> {
-                submit(listOf(ContentItem.InputText("isolated smoke")))
+            val request = TurnControlRequests.Submit(Uuid.random().toString(), listOf(ContentItem.InputText("isolated smoke")))
+            if (expectTransparentReplay) {
+                assertEquals(request.commandId, kernel.submit(agent, request).commandId)
+            } else {
+                val failure = assertFailsWith<BusinessCallException> { kernel.submit(agent, request) }
+                assertEquals(BusinessCallFailure.Unconfirmed, failure.failure)
             }
-            assertEquals(BusinessCallFailure.Unconfirmed, failure.failure)
             assertEquals(accepted + 1, status("accepted"))
             assertEquals(completed, status("completed"))
-            assertEquals(nonce, kernel.getHead(agent).revertClock.value)
+            assertEquals(nonce, kernel.observeHead(agent).first().revertClock.value)
         } finally {
             command("release-work")
         }

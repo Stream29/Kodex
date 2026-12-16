@@ -131,11 +131,11 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 assertSame(agent, view.rootAgent.value)
                 assertSame(agent, session.rootAgent.value)
                 assertIs<AgentLifecycleState.Open>(agent.lifecycle.value)
-                assertEquals(1, fixture.backend.agent.getHead(view.agentId).headIndex) // No retry or compensating append.
+                assertEquals(1, fixture.backend.agent.observeHead(view.agentId).first().headIndex) // No retry or compensating append.
                 // The binding is still usable, not merely a transient Ready snapshot.
                 session.rename("usable after failure")
                 view.name.first { it == "usable after failure" }
-                assertEquals(1, fixture.backend.agent.getHead(view.agentId).headIndex)
+                assertEquals(1, fixture.backend.agent.observeHead(view.agentId).first().headIndex)
             }
         }
     }
@@ -197,7 +197,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
             }
             withTimeout(5.seconds) { agent.turnState.first { it == TurnState.NotActive } }
             val agentId = view.agentId
-            val head = fixture.backend.agent.getHead(agentId)
+            val head = fixture.backend.agent.observeHead(agentId).first()
             val messages = fixture.backend.client.unary(
                 AgentBusinessRoutes.getFirstCommitsIn,
                 BusinessParameters.Agent(agentId),
@@ -264,7 +264,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 assertEquals(1, submits)
                 assertEquals(2, headSubscriptions)
                 assertEquals(AgentStateSnapshot.UserMessage, storedState())
-                assertEquals(1, fixture.backend.agent.getHead(view.agentId).headIndex)
+                assertEquals(1, fixture.backend.agent.observeHead(view.agentId).first().headIndex)
                 assertSame(oldBinding, view.current())
                 assertSame(agent, session.rootAgent.value)
                 assertEquals(SessionViewStatus.Ready, view.status.value)
@@ -471,7 +471,7 @@ private class ComposerHostFixture(
 
     suspend fun storedState(): AgentStateSnapshot {
         val agent = fixture.backend.agent
-        val head = agent.getHead(view.agentId)
+        val head = agent.observeHead(view.agentId).first()
         return agent.getStateAt(AgentStatePosition(view.agentId, head.revertClock, head.headIndex))
     }
 }

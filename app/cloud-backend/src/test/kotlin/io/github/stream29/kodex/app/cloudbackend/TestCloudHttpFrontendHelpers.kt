@@ -4,6 +4,7 @@ import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessJsonContentType
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -11,26 +12,19 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
-import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeFailure
-import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
+import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpReply
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpRequest
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpTransport
 import io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable
-import io.github.stream29.kodex.rpc.client.http.OAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.businessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
-import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
-import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
-import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
-import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
@@ -41,9 +35,6 @@ import io.ktor.client.engine.cio.CIO
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpSend
 import io.ktor.client.plugins.HttpTimeout
-import io.ktor.client.plugins.websocket.webSocketSession
-import io.ktor.client.request.HttpRequestBuilder
-import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.prepareRequest
 import io.ktor.client.request.setBody
@@ -51,7 +42,6 @@ import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
-import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readAvailable
@@ -63,20 +53,23 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import java.io.File
 import java.security.SecureRandom
 import java.util.UUID
 import javax.net.ssl.SSLContext
-import kotlin.test.assertEquals
-import kotlin.test.fail
 
 internal class TestBusinessPorts(val http: BusinessHttpClient) {
-    val oauth: OAuthAttemptBusiness = httpOAuthAttemptBusiness(http)
-    val global: GlobalBusiness = httpGlobalBusiness(http, oauth)
-    val agent: AgentBusiness = httpAgentBusiness(http, httpAgentPreview(http))
-    val turns = httpStatelessAgentBusiness(http)
+    val global: GlobalBusiness = httpGlobalBusiness(http)
+    val agent: AgentBusiness = httpAgentBusiness(http)
+}
+
+internal suspend fun AgentBusiness.currentSettings(agentId: AgentId): KodexAgentSettings {
+    val head = observeHead(agentId).first()
+    return getLastCommitsIn(agentId, head.revertClock.value, 0, head.headIndex, AgentCommitType.SettingsTypes, 1)
+        .single().commit as KodexAgentSettings
 }
 
 internal suspend fun MutableKodexAgentStorage.seedCommits(vararg commits: AgentCommit): Int {
@@ -93,7 +86,7 @@ internal suspend fun MutableKodexAgentStorage.seedCommits(vararg commits: AgentC
     }
 }
 
-internal suspend fun StatelessAgentBusiness.submitTestInput(agentId: AgentId, text: String) =
+internal suspend fun AgentBusiness.submitTestInput(agentId: AgentId, text: String) =
     submit(agentId, TurnControlRequests.Submit(UUID.randomUUID().toString(), listOf(ContentItem.InputText(text))))
 
 internal suspend fun GlobalBusiness.spawnTestSession(
@@ -159,6 +152,7 @@ internal suspend fun <R> withTestBearerBusiness(
     token = token,
     protocolVersion = protocolVersion,
     createClient = { cfg -> createTestBusinessHttpClient(trustCertFile, cfg) },
+    allowInsecureLoopback = true,
 ) { client ->
     block(TestBusinessPorts(client))
 }
@@ -169,7 +163,7 @@ internal suspend fun <R> withTestCookieBusiness(
     trustCertFile: File? = null,
     block: suspend CoroutineScope.(TestBusinessPorts) -> R,
 ): R {
-    val endpoint = parseNormalizedBackendEndpoint(origin).httpBaseUrl
+    val endpoint = validateBackendEndpoint(origin, allowInsecureLoopback = true).httpBaseUrl
     val newClient: () -> HttpClient = {
         createTestBusinessHttpClient(trustCertFile) {
             followRedirects = false
@@ -257,28 +251,5 @@ private class TestCookieReply(
 
     override fun close() {
         reader.cancel()
-    }
-}
-
-internal suspend fun assertRpcV1Retired426(
-    httpClient: HttpClient,
-    baseHttpUrl: String,
-    baseWsUrl: String? = null,
-    headers: HttpRequestBuilder.() -> Unit = {},
-) {
-    val getReply = httpClient.get("$baseHttpUrl/rpc/v1?protocol=$TestBusinessProtocolVersion") {
-        headers()
-    }
-    assertEquals(HttpStatusCode.UpgradeRequired, getReply.status)
-    if (baseWsUrl != null) {
-        val wsRejection = try {
-            httpClient.webSocketSession("$baseWsUrl/rpc/v1?protocol=$TestBusinessProtocolVersion") {
-                headers()
-            }
-            fail("Expected WebSocket upgrade to /rpc/v1 to be rejected with HTTP 426.")
-        } catch (failure: Throwable) {
-            classifyHttpUpgradeFailure(failure) { null }
-        }
-        assertEquals(HttpUpgradeRejection.UpgradeRequired, wsRejection)
     }
 }

@@ -56,7 +56,6 @@ import io.github.stream29.kodex.cli.auth.ProviderRepository
 import io.github.stream29.kodex.cli.settings.UnifiedSettings
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsPersistence
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -236,7 +235,7 @@ internal class TestInMemoryBackendPersistence(
         (listOf(TestDaemonId) + additionalDaemons).map { id ->
             EnvironmentDescriptor(
                 EnvironmentId(id), "Fixture daemon $id", OsPlatform.Linux, id,
-                EnvironmentCapabilities(), EnvironmentStatus.Online, ConnectionGeneration(1),
+                EnvironmentStatus.Online, ConnectionGeneration(1),
             )
         },
     )

@@ -515,7 +515,6 @@ private fun env(id: String, status: EnvironmentStatus) = EnvironmentDescriptor(
     displayName = id,
     osPlatform = OsPlatform.Linux,
     hostname = id,
-    capabilities = EnvironmentCapabilities(),
     status = status,
 )
 

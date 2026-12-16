@@ -88,7 +88,7 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 ),
                 browserLogin = { url, target, allowInsecure ->
                     assertEquals(BackendUrl, url)
-                    assertTrue(allowInsecure)
+                    assertFalse(allowInsecure)
                     receivedTargets += target
                     IssuedToken
                 },

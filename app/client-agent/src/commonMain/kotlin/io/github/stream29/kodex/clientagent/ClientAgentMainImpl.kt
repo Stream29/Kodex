@@ -38,24 +38,8 @@ public actual suspend fun executeClientAgentRegister(
         val candidateEnvId = options.envId
             ?: effectiveEnv("KODEX_AGENT_ENV_ID")?.trim()?.takeIf(String::isNotEmpty)
 
-        val sameTargetBase = if (existingConfig != null && candidateBackendUrl != null && candidateEnvId != null) {
-            val allowInsecure = options.allowInsecureLocal || existingConfig.allowInsecureLoopback
-            val existingNormalized = runCatching {
-                clientAgentWebSocketUrl(existingConfig.backendUrl, existingConfig.allowInsecureLoopback)
-            }.getOrNull()
-            val candidateNormalized = runCatching {
-                clientAgentWebSocketUrl(candidateBackendUrl, allowInsecure)
-            }.getOrNull()
-            if (existingNormalized != null &&
-                existingNormalized == candidateNormalized &&
-                existingConfig.environmentId.value == candidateEnvId
-            ) {
-                existingConfig
-            } else {
-                null
-            }
-        } else {
-            null
+        val sameTargetBase = existingConfig?.takeIf {
+            candidateBackendUrl != null && candidateEnvId != null && it.matchesTarget(candidateBackendUrl, candidateEnvId)
         }
 
         val config = buildConfigFromOptions(
@@ -132,17 +116,20 @@ internal suspend fun runDaemonLoop(
         }
         else -> null
     }
+    val saved = baseConfig?.takeIf {
+        it.matchesTarget(options.backendUrl ?: it.backendUrl, options.envId ?: it.environmentId.value)
+    }
     val config = buildConfigFromOptions(
-        base = baseConfig,
+        base = saved,
         backendUrl = options.backendUrl,
         token = options.token,
         envId = options.envId,
         displayName = options.displayName,
         expectedBackendInstanceId = options.expectedBackendInstanceId,
         hostname = options.hostname,
-        allowInsecureLoopback = options.allowInsecureLocal || (baseConfig?.allowInsecureLoopback == true),
-        reconnectDelayMillis = options.reconnectDelayMillis ?: baseConfig?.reconnectDelayMillis ?: 1_000L,
-        agentConfigFile = explicitConfigPath ?: baseConfig?.agentConfigFile,
+        allowInsecureLoopback = options.allowInsecureLocal || (saved?.allowInsecureLoopback == true),
+        reconnectDelayMillis = options.reconnectDelayMillis ?: saved?.reconnectDelayMillis ?: 1_000L,
+        agentConfigFile = explicitConfigPath ?: saved?.agentConfigFile,
         env = env,
     )
 

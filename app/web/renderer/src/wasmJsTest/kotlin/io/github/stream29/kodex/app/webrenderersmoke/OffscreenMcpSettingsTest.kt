@@ -185,7 +185,7 @@ val offscreenMcpSettingsTest by testSuite {
     test("stdio editor follows the live inventory and saves a shell command for an offline target") { mcpScene { ports, child ->
         val offline = EnvironmentDescriptor(
             EnvironmentId("windows-dev"), "Windows workstation", OsPlatform.Windows, "dev",
-            EnvironmentCapabilities(), EnvironmentStatus.Offline,
+            EnvironmentStatus.Offline,
         )
         val revoked = offline.copy(environmentId = EnvironmentId("revoked"), displayName = "Revoked target", status = EnvironmentStatus.Revoked)
         val online = offline.copy(environmentId = EnvironmentId("online"), displayName = "Online target", status = EnvironmentStatus.Online)
@@ -242,17 +242,13 @@ val offscreenMcpSettingsTest by testSuite {
             assertTrue(scene.hasText("Target environment: windows-dev"))
             ports.environments.value = listOf(EnvironmentDescriptor(
                 EnvironmentId("windows-dev"), "Windows workstation", OsPlatform.Windows, "dev",
-                EnvironmentCapabilities(), EnvironmentStatus.Offline,
+                EnvironmentStatus.Offline,
             ))
             scene.awaitMcp { scene.hasText("Target environment: Windows workstation (offline)") }
-            for ((reason, label) in listOf(
-                McpClientFailureReason.EnvironmentOffline to "Environment offline",
-                McpClientFailureReason.EnvironmentUnsupported to "Environment unsupported",
-            )) {
-                ports.servers.value = listOf(initializing.copy(connection = McpClientState.Failed(reason)).asMcpServerSettingsState())
-                scene.awaitMcp { scene.hasText("Status: $label") }
-                assertFalse(scene.hasText("Status: Failed: Transport"))
-            }
+            val offline = McpClientState.Failed(McpClientFailureReason.EnvironmentOffline)
+            ports.servers.value = listOf(initializing.copy(connection = offline).asMcpServerSettingsState())
+            scene.awaitMcp { scene.hasText("Status: Environment offline") }
+            assertFalse(scene.hasText("Status: Failed: Transport"))
         } finally { scene.close() }
     } }
 

@@ -1,19 +1,18 @@
-package io.github.stream29.kodex.app.cloudbackend
+package io.github.stream29.kodex.app.web
 
-import io.github.stream29.kodex.rpc.models.WorkspaceFileKind
-import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
+import io.github.stream29.kodex.app.application.contract.WorkspaceFileKind
+import io.github.stream29.kodex.app.application.contract.WorkspaceFilePayload
 import io.github.stream29.kodex.utils.images.InvalidImageException
 import io.github.stream29.kodex.utils.images.detectImageInfo
 import io.github.stream29.kodex.utils.images.detectRawMediaMimeType
-import kotlin.io.encoding.Base64
 
-internal const val WorkspacePreviewMaxBytes = 2L * 1024 * 1024
-private const val WorkspaceTextMaxBytes = 512L * 1024
+internal const val WorkspacePreviewMaxBytes = 4L * 1024 * 1024
+internal const val WorkspaceTextMaxBytes = 512L * 1024
 private const val WorkspaceImageMaxSide = 4096
 private const val WorkspaceImageMaxPixels = 16_777_216L
 private const val BinaryMime = "application/octet-stream"
 
-internal fun workspaceFilePreview(path: String, bytes: ByteArray, sha256: String, maxBytes: Long): WorkspaceFileReadResult {
+internal fun workspaceFilePreview(path: String, bytes: ByteArray, maxBytes: Long): WorkspaceFilePayload {
     val extension = path.workspaceExtension()
     val textMime = workspaceTextMime(extension)
     val imageMime = workspaceImageMime(extension)
@@ -24,10 +23,10 @@ internal fun workspaceFilePreview(path: String, bytes: ByteArray, sha256: String
     val limit = if (textMime != null || (detectedMedia == null && detectedFont == null)) textLimit else maxBytes
     val mime = detectedMedia ?: detectedFont ?: textMime ?: imageMime ?: fontMime ?: BinaryMime
     val size = bytes.size.toLong()
-    if (size > limit) return tooLarge(path, mime, size, limit).copy(contentSha256 = sha256)
+    if (size > limit) return tooLarge(path, mime, size, limit)
 
     fun unsupported(reason: String, mime: String = BinaryMime) =
-        WorkspaceFileReadResult(path, mime, WorkspaceFileKind.UnsupportedBinary, size, reason = reason, contentSha256 = sha256)
+        WorkspaceFilePayload(path, mime, WorkspaceFileKind.UnsupportedBinary, size, reason = reason)
 
     if (imageMime != null || detectedMedia?.startsWith("image/") == true) {
         if (detectedMedia?.startsWith("image/") != true || (imageMime != null && detectedMedia != imageMime) ||
@@ -41,23 +40,23 @@ internal fun workspaceFilePreview(path: String, bytes: ByteArray, sha256: String
         if (width > WorkspaceImageMaxSide || height > WorkspaceImageMaxSide ||
             width.toLong() * height > WorkspaceImageMaxPixels
         ) {
-            return WorkspaceFileReadResult(
+            return WorkspaceFilePayload(
                 path, detectedMedia, WorkspaceFileKind.TooLarge, size, imageWidth = width, imageHeight = height,
                 reason = "Image exceeds the ${WorkspaceImageMaxSide}×$WorkspaceImageMaxSide preview limit.",
-                contentSha256 = sha256,
             )
         }
-        return WorkspaceFileReadResult(
-            path, detectedMedia, WorkspaceFileKind.Image, size, dataBase64 = Base64.encode(bytes),
-            imageWidth = width, imageHeight = height, contentSha256 = sha256,
+        return WorkspaceFilePayload(
+            path, detectedMedia, WorkspaceFileKind.Image, size, binaryContent = bytes,
+            imageWidth = width, imageHeight = height,
         )
     }
     if (fontMime != null || detectedFont != null) {
         if (fontMime == null || fontMime != detectedFont || bytes.size < 12) {
             return unsupported("Web font signature does not match the file type.")
         }
-        return WorkspaceFileReadResult(
-            path, fontMime, WorkspaceFileKind.Text, size, dataBase64 = Base64.encode(bytes), contentSha256 = sha256,
+        return WorkspaceFilePayload(
+            path, fontMime, WorkspaceFileKind.UnsupportedBinary, size, binaryContent = bytes,
+            reason = "Fonts are available in HTML previews.",
         )
     }
     if (detectedMedia != null || 0.toByte() in bytes) {
@@ -73,10 +72,10 @@ internal fun workspaceFilePreview(path: String, bytes: ByteArray, sha256: String
         "html", "htm" -> WorkspaceFileKind.Html
         else -> WorkspaceFileKind.Text
     }
-    return WorkspaceFileReadResult(path, textMime ?: "text/plain", kind, size, textContent = text, contentSha256 = sha256)
+    return WorkspaceFilePayload(path, textMime ?: "text/plain", kind, size, textContent = text)
 }
 
-internal fun workspaceFileTooLarge(path: String, size: Long, limit: Long): WorkspaceFileReadResult {
+internal fun workspaceFileTooLarge(path: String, size: Long, limit: Long): WorkspaceFilePayload {
     val extension = path.workspaceExtension()
     return tooLarge(path, workspaceTextMime(extension) ?: workspaceImageMime(extension) ?: workspaceFontMime(extension) ?: BinaryMime, size, limit)
 }
@@ -84,7 +83,7 @@ internal fun workspaceFileTooLarge(path: String, size: Long, limit: Long): Works
 private fun String.workspaceExtension(): String = substringAfterLast('/').substringAfterLast('\\').substringAfterLast('.', "").lowercase()
 
 private fun tooLarge(path: String, mime: String, size: Long, limit: Long) =
-    WorkspaceFileReadResult(path, mime, WorkspaceFileKind.TooLarge, size, reason = "File exceeds the $limit-byte preview limit.")
+    WorkspaceFilePayload(path, mime, WorkspaceFileKind.TooLarge, size, reason = "File exceeds the $limit-byte preview limit.")
 
 private fun workspaceTextMime(extension: String): String? = when (extension) {
     "md", "markdown" -> "text/markdown"

@@ -127,7 +127,7 @@ private suspend fun TestBusinessPorts.expectSwitchError(
     }
     try {
         ready.await()
-        assertEquals(request.commandId, turns.switchLlm(id, request).commandId)
+        assertEquals(request.commandId, agent.switchLlm(id, request).commandId)
         error.await()
     } finally {
         handshake.cancelAndJoin()
@@ -145,7 +145,7 @@ private suspend fun DualCloudContext.switch(
         UUID.randomUUID().toString(), storage.currentHead().revertClock, switchTarget(cwd, target),
     )
     withTestBearerBusiness("http://127.0.0.1:${nodeA.handle.boundPort}", operatorToken) { api ->
-        assertEquals(request.commandId, api.turns.switchLlm(id, request).commandId)
+        assertEquals(request.commandId, api.agent.switchLlm(id, request).commandId)
     }
     nodeA.turnStore.awaitQueueDrain(id)
     val index = storage.latestIndex()
@@ -277,7 +277,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                 )
                 withTestBearerBusiness("http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken) { api ->
                     suspend fun idle(id: AgentId) = ctx.nodeB.turnStore.awaitSwitchIdle(id)
-                    suspend fun submit(id: AgentId, text: String) = api.turns.submit(
+                    suspend fun submit(id: AgentId, text: String) = api.agent.submit(
                         id, TurnControlRequests.Submit(UUID.randomUUID().toString(), listOf(ContentItem.InputText(text))),
                     )
 
@@ -342,7 +342,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         expectFresh(full, "continue full fork", retainsResponses = true)
 
                         val epoch = storage.currentHead().revertClock
-                        api.turns.revertTo(source, TurnControlRequests.RevertTo(UUID.randomUUID().toString(), epoch, acpBoundary))
+                        api.agent.revertTo(source, TurnControlRequests.RevertTo(UUID.randomUUID().toString(), epoch, acpBoundary))
                         ctx.nodeB.turnStore.awaitQueueDrain(source)
                         assertTrue(storage.cacheNonce() > epoch.value)
                         assertEquals(acpBoundary - 1, storage.latestIndex())
@@ -409,7 +409,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                     storage.getUnstableAtOrNull(beforeResponses).orEmpty().single(),
                 ).toolCallId)
                 withTestBearerBusiness("http://127.0.0.1:${ctx.nodeA.handle.boundPort}", ctx.operatorToken) { api ->
-                    api.turns.clearPending(id, TurnControlRequests.AtEpoch(UUID.randomUUID().toString(), storage.currentHead().revertClock))
+                    api.agent.clearPending(id, TurnControlRequests.AtEpoch(UUID.randomUUID().toString(), storage.currentHead().revertClock))
                     ctx.nodeA.turnStore.awaitQueueDrain(id)
                 }
                 val responses = ctx.switch(id, AgentProviderConfig.Responses(provider, CloudTurnTestModel))
@@ -499,7 +499,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         UUID.randomUUID().toString(), head.revertClock,
                         switchTarget(onlineCwd, AgentProviderConfig.Acp("controlled-acp")),
                     )
-                    assertEquals(validSwitch.commandId, api.turns.switchLlm(id, validSwitch).commandId)
+                    assertEquals(validSwitch.commandId, api.agent.switchLlm(id, validSwitch).commandId)
 
                     val resumed = withTimeout(8.seconds) { peer.requests.receive() }
                     resumed.historyOnboardingSql(id, AcpLlmProvider.continuationPrompt(ResumeReason.ExecutionReconfigured))
@@ -538,7 +538,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                 val storage = PostgresAgentStorage(ctx.database, id)
                 val origin = "http://127.0.0.1:${ctx.nodeA.handle.boundPort}"
                 withTestBearerBusiness(origin, ctx.operatorToken) { api ->
-                    api.turns.submit(id, TurnControlRequests.Submit(
+                    api.agent.submit(id, TurnControlRequests.Submit(
                         UUID.randomUUID().toString(), listOf(ContentItem.InputText("Run the fixture tool")),
                     ))
                     val prompt = peer.nextPrompt("Run the fixture tool")
@@ -560,7 +560,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         UUID.randomUUID().toString(), frontier.revertClock,
                         ExecutionConfigurationIntent.Target(current.cwd, ExecutionRunnerTarget.Acp(target.clientConfigId)),
                     )
-                    assertEquals(command.commandId, api.turns.switchLlm(id, command).commandId)
+                    assertEquals(command.commandId, api.agent.switchLlm(id, command).commandId)
                     val queued = assertIs<TurnControl.ReconfigureExecution>(
                         ctx.nodeA.turnStore.listControlsWithVersion(id).commands.single(),
                     )
@@ -639,7 +639,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
 
                     val syncAnswer = RequestUserInputResponse(mapOf("sync" to RequestUserInputAnswer(listOf("green"))))
                     val syncEpoch = storage.currentHead().revertClock
-                    val answeredSyncReply = api.turns.submitAskUserAnswer(
+                    val answeredSyncReply = api.agent.submitAskUserAnswer(
                         id, sync.askId, BusinessRequests.SubmitAnswer(syncEpoch, syncAnswer),
                     )
                     assertEquals(sync.askId, answeredSyncReply.askId)
@@ -655,7 +655,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
 
                     val steerAnswer = RequestUserInputResponse(mapOf("steer" to RequestUserInputAnswer(listOf("blue"))))
                     val steerEpoch = storage.currentHead().revertClock
-                    val answeredSteerReply = api.turns.submitAskUserAnswer(
+                    val answeredSteerReply = api.agent.submitAskUserAnswer(
                         id, steer.askId, BusinessRequests.SubmitAnswer(steerEpoch, steerAnswer),
                     )
                     assertEquals(steer.askId, answeredSteerReply.askId)
@@ -696,7 +696,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                     )
                     for ((request, model) in listOf(patch to OpenAiModelId("changed"), target to original.model)) {
                         val before = storage.seedCommits(StableContextCompaction(encryptedContent = ""))
-                        assertEquals(request.commandId, api.turns.switchLlm(id, request).commandId)
+                        assertEquals(request.commandId, api.agent.switchLlm(id, request).commandId)
                         ctx.nodeA.turnStore.awaitQueueDrain(id)
                         val index = storage.latestIndex()
                         storage.assertSwitchIndex(before, index, expectCheckpoint = true)
@@ -733,7 +733,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                             UUID.randomUUID().toString(), before.revertClock,
                             ExecutionConfigurationIntent.Patch.AcpOption("fixture-option", "live"),
                         )
-                        assertEquals(command.commandId, api.turns.switchLlm(id, command).commandId)
+                        assertEquals(command.commandId, api.agent.switchLlm(id, command).commandId)
                         ctx.nodeB.turnStore.awaitQueueDrain(id)
                         val runner = assertIs<AgentRunnerSettings.Acp>(storage.getSettingsAt(storage.latestIndex()).runner)
                         assertEquals("live", runner.providerConfig.configOverrides["fixture-option"])
@@ -746,7 +746,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                             })
                         })
                         val observed = withTimeout(8.seconds) {
-                            api.turns.observeAcpConfigOptions(id).first { options ->
+                            api.agent.observeAcpConfigOptions(id).first { options ->
                                 options.any { it.id == "fixture-option" && it.currentValue == "idle-observed" }
                             }
                         }
@@ -781,7 +781,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                                 mapOf("fixture-option" to "first", "idle-only" to "second"),
                             ),
                         )
-                        assertEquals(command.commandId, api.turns.switchLlm(id, command).commandId)
+                        assertEquals(command.commandId, api.agent.switchLlm(id, command).commandId)
                         assertEquals(head, storage.currentHead())
                         val cancel = withTimeout(8.seconds) { peer.requests.receive() }
                         assertEquals("session/cancel", cancel.method)
@@ -839,7 +839,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         ctx.nodeA.turnStore.awaitSwitchIdle(id)
                         val before = storage.latestIndex()
                         withTestBearerBusiness("http://127.0.0.1:${ctx.nodeA.handle.boundPort}", ctx.operatorToken) {
-                            it.turns.compact(id, TurnControlRequests.AtEpoch(UUID.randomUUID().toString(), storage.currentHead().revertClock))
+                            it.agent.compact(id, TurnControlRequests.AtEpoch(UUID.randomUUID().toString(), storage.currentHead().revertClock))
                         }
                         if (native) {
                             val slash = peer.nextPrompt("/compact")
@@ -905,7 +905,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                             UUID.randomUUID().toString(), before.revertClock,
                             ExecutionConfigurationIntent.Patch.AcpOption("fixture-option", "applied-second"),
                         )
-                        assertEquals(retried.commandId, api.turns.switchLlm(id, retried).commandId)
+                        assertEquals(retried.commandId, api.agent.switchLlm(id, retried).commandId)
                         ctx.nodeB.turnStore.awaitQueueDrain(id)
                         val after = storage.latestIndex()
                         storage.assertSwitchIndex(before.headIndex, after, expectCheckpoint = false)
@@ -951,7 +951,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                 withTestBearerBusiness("http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken) { api ->
                     // 1) Active ACP prompt wins naturally with end_turn while a switch to Responses is queued:
                     //    the final answer stays intact and Responses must not ghost-resume.
-                    api.turns.submit(id, TurnControlRequests.Submit(
+                    api.agent.submit(id, TurnControlRequests.Submit(
                         UUID.randomUUID().toString(), listOf(ContentItem.InputText("finish naturally before switch")),
                     ))
                     val naturalPrompt = peer.nextPrompt("finish naturally before switch")
@@ -960,7 +960,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         UUID.randomUUID().toString(), storage.currentHead().revertClock,
                         switchTarget(acpSettings.cwd, responses),
                     )
-                    assertEquals(switchAfterFinal.commandId, api.turns.switchLlm(id, switchAfterFinal).commandId)
+                    assertEquals(switchAfterFinal.commandId, api.agent.switchLlm(id, switchAfterFinal).commandId)
                     val naturalCancel = withTimeout(8.seconds) { peer.requests.receive() }
                     assertEquals("session/cancel", naturalCancel.method)
                     peer.message(naturalPrompt, "acp finished naturally")
@@ -982,7 +982,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                     // 2) Switch back to ACP while idle, then cooperatively cancel an active ACP prompt to hand off to Responses.
                     ctx.switch(id, acpSettings.runner.providerConfig, acpSettings.cwd)
                     peer.expectNoRequest()
-                    api.turns.submit(id, TurnControlRequests.Submit(
+                    api.agent.submit(id, TurnControlRequests.Submit(
                         UUID.randomUUID().toString(), listOf(ContentItem.InputText("hand off active prompt to responses")),
                     ))
                     val activePrompt = withTimeout(8.seconds) { peer.requests.receive() }
@@ -992,7 +992,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         UUID.randomUUID().toString(), storage.currentHead().revertClock,
                         switchTarget(acpSettings.cwd, responses),
                     )
-                    assertEquals(handoffSwitch.commandId, api.turns.switchLlm(id, handoffSwitch).commandId)
+                    assertEquals(handoffSwitch.commandId, api.agent.switchLlm(id, handoffSwitch).commandId)
                     val handoffCancel = withTimeout(8.seconds) { peer.requests.receive() }
                     assertEquals("session/cancel", handoffCancel.method)
                     assertEquals(activePrompt.bridgeId, handoffCancel.bridgeId)

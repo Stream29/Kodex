@@ -3,6 +3,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.engine.connector
+import io.ktor.server.engine.sslConnector
 import io.ktor.server.jetty.jakarta.JettyApplicationCall
 import io.ktor.server.jetty.jakarta.JettyApplicationEngineBase
 import io.ktor.server.routing.RoutingCall
@@ -13,6 +15,7 @@ import io.ktor.utils.io.ReaderJob
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.job
+import org.bouncycastle.asn1.x509.KeyPurposeId
 import org.eclipse.jetty.http.MetaData
 import org.eclipse.jetty.http.HttpVersion
 import org.eclipse.jetty.http2.server.AbstractHTTP2ServerConnectionFactory
@@ -31,6 +34,11 @@ import java.io.IOException
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.Path
+import java.security.KeyStore
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.seconds
 
@@ -46,8 +54,43 @@ private val ChannelRequestHttpStreamMethod: Method = HttpChannelState.ChannelReq
     .getDeclaredMethod("getHttpStream")
     .apply { isAccessible = true }
 
+internal fun cloudBackendConnector(
+    config: CloudBackendServerConfig,
+    onServerConfigured: (Server) -> Unit = {},
+): JettyApplicationEngineBase.Configuration.() -> Unit {
+    val tls = config.tls?.let(::loadPemKeyStore)
+    val ingress = config.ingressClientCertificatePath?.let(::loadIngressClientCertificate)
+    return {
+        configureCloudJetty(enableHttp2 = true, ingressClientCertificate = ingress, onServerConfigured = onServerConfigured)
+        if (tls != null) {
+            sslConnector(tls.keyStore, tls.keyAlias, { tls.keyStorePassword }, { tls.privateKeyPassword }) {
+                host = config.host
+                port = config.port
+            }
+        } else {
+            connector {
+                host = config.host
+                port = config.port
+            }
+        }
+    }
+}
+
+private fun loadIngressClientCertificate(path: String): X509Certificate {
+    val peer = Files.newInputStream(Path.of(path)).use { input ->
+        CertificateFactory.getInstance("X.509").generateCertificates(input).singleOrNull() as? X509Certificate
+    }
+    requireNotNull(peer) { "KODEX_INGRESS_CERT must contain exactly one X.509 certificate." }
+    peer.checkValidity()
+    require(peer.basicConstraints < 0 && peer.extendedKeyUsage?.contains(KeyPurposeId.id_kp_clientAuth.id) == true) {
+        "KODEX_INGRESS_CERT must be a non-CA leaf with clientAuth extended key usage."
+    }
+    return peer
+}
+
 internal fun JettyApplicationEngineBase.Configuration.configureCloudJetty(
     enableHttp2: Boolean = true,
+    ingressClientCertificate: X509Certificate? = null,
     onServerConfigured: (Server) -> Unit = {},
 ) {
     idleTimeout = 120.seconds
@@ -84,6 +127,21 @@ internal fun JettyApplicationEngineBase.Configuration.configureCloudJetty(
                     connector.defaultProtocol = "http/1.1"
                 }
             }
+        }
+        if (ingressClientCertificate != null) {
+            val upstream = connectors.singleOrNull() as? ServerConnector
+            require(upstream != null && upstream.host == "127.0.0.1") {
+                "Private ingress requires exactly one Jetty connector on 127.0.0.1."
+            }
+            val tls = upstream.connectionFactories.filterIsInstance<SslConnectionFactory>().singleOrNull()
+            require(tls != null && upstream.defaultConnectionFactory === tls) {
+                "Private ingress requires a single TLS factory as the default protocol."
+            }
+            tls.sslContextFactory.trustStore = KeyStore.getInstance("PKCS12").apply {
+                load(null, null)
+                setCertificateEntry("ingress", ingressClientCertificate)
+            }
+            tls.sslContextFactory.needClientAuth = true
         }
         onServerConfigured(this)
     }

@@ -5,7 +5,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -547,7 +546,6 @@ internal fun onlineCatalogEnvironment(id: String): EnvironmentDescriptor = Envir
     displayName = id,
     osPlatform = OsPlatform.Linux,
     hostname = id,
-    capabilities = EnvironmentCapabilities(),
     status = EnvironmentStatus.Online,
 )
 

@@ -1,7 +1,5 @@
 package io.github.stream29.kodex.utils.rpcexception
 
-import kotlinx.serialization.Serializable
-
 /**
  * The backend confirmed that the addressed persisted Session does not exist.
  *
@@ -12,5 +10,4 @@ import kotlinx.serialization.Serializable
  * A failed keep-alive activation must not silently create a replacement Session or
  * keep retrying the old binding. Deletion retains its separate false-on-absence result.
  */
-@Serializable
-public class SessionNotFound : RemoteException()
+public class SessionNotFound(cause: Throwable? = null) : Exception("Session not found.", cause)

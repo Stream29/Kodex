@@ -90,8 +90,7 @@ import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
-import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
-import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
+import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -250,11 +249,11 @@ private class AgentHttpFixture(
         }
     }
     suspend fun <R> business(token: String = operator, block: suspend CoroutineScope.(TestBusinessPorts) -> R): R =
-        withBearerBusinessHttpClient(url, token, TestBusinessProtocolVersion, { config -> HttpClient(CIO) { config(this) } }) {
+        withBearerBusinessHttpClient(url, token, TestBusinessProtocolVersion, { config -> HttpClient(CIO) { config(this) } }, allowInsecureLoopback = true) {
             block(TestBusinessPorts(it))
         }
     suspend fun <R> global(token: String = operator, block: suspend CoroutineScope.(GlobalBusiness) -> R): R =
-        withBearerBusinessHttpClient(url, token, TestBusinessProtocolVersion, { config -> HttpClient(CIO) { config(this) } }) {
+        withBearerBusinessHttpClient(url, token, TestBusinessProtocolVersion, { config -> HttpClient(CIO) { config(this) } }, allowInsecureLoopback = true) {
             block(TestBusinessPorts(it).global)
         }
 }
@@ -454,8 +453,8 @@ private fun finalResponse(text: String): Flow<ResponsesStreamEvent> = flow {
 private suspend fun MutableKodexAgentStorage.appendUserMessage(content: List<ContentItem>) =
     seedCommits(StableUserMessage(content))
 
-private suspend fun StatelessAgentBusiness.stateAtHead(agentId: AgentId): AgentStateSnapshot =
-    getHead(agentId).let { getStateAt(AgentStatePosition(agentId, it.revertClock, it.headIndex)) }
+private suspend fun AgentBusiness.stateAtHead(agentId: AgentId): AgentStateSnapshot =
+    observeHead(agentId).first().let { getStateAt(AgentStatePosition(agentId, it.revertClock, it.headIndex)) }
 
 private fun ControlsSnapshot.pendingMessages() =
     commands.filterIsInstance<TurnControl.Steer>().flatMap { it.events }.filterIsInstance<StableUserMessage>()
@@ -514,7 +513,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 val queued = f.turns.actual.listControlsWithVersion(id)
                 assertEquals(command, queued.commands.single())
                 f.business { ports ->
-                    val snapshot = ports.turns.observeControlsSnapshot(id).first()
+                    val snapshot = ports.agent.observeControlsSnapshot(id).first()
                     assertEquals(queued, snapshot)
                 }
                 assertEquals(queued, f.turns.actual.listControlsWithVersion(id))
@@ -529,7 +528,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
             f.business { ports ->
                 assertEquals(
                     AgentStateSnapshot.Error(canResume = false, canCompact = false),
-                    ports.turns.getStateAt(AgentStatePosition(id, frontier.revertClock, errorIndex)),
+                    ports.agent.getStateAt(AgentStatePosition(id, frontier.revertClock, errorIndex)),
                 )
             }
         }
@@ -547,20 +546,20 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
             try {
                 val content = listOf(ContentItem.InputText("hello"))
                 f.business(f.cli(caller)) { ports ->
-                    val api = ports.turns
-                    val epoch = api.getHead(target).revertClock
+                    val api = ports.agent
+                    val epoch = api.observeHead(target).first().revertClock
                     val request = TurnControlRequests.Submit("cli-author", content, epoch)
                     assertEquals("cli-author", api.submit(target, request).commandId)
                     // Renaming the author cannot change the fingerprint of an already admitted command.
                     f.business {
                         it.agent.renameSession(caller, "Renamed source")
-                        assertEquals("Renamed source", it.agent.getSessionName(caller))
+                        assertEquals("Renamed source", f.services.agent.getSessionName(caller))
                     }
                     assertEquals("cli-author", api.submit(target, request).commandId)
                 }
                 f.business { ports ->
-                    val api = ports.turns
-                    val epoch = api.getHead(target).revertClock
+                    val api = ports.agent
+                    val epoch = api.observeHead(target).first().revertClock
                     assertEquals("operator-author", api.submit(target, TurnControlRequests.Submit("operator-author", content, epoch)).commandId)
                     val received = api.observeControlsSnapshot(target).first().pendingMessages()
                     assertEquals(listOf(caller, null), received.map { it.authorAgentId })
@@ -576,10 +575,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
     test("stateless registrations deny unauthenticated and EnvironmentAgent; retired paths are absent") {
         withAgentHttp { f ->
             val peer = f.root()
-            val retainedIds = setOf("A08", "A09", "A10", "A11", "A34", "A35", "A37", "A40", "A41", "A43", "A44")
-            val shipped = AgentBusinessRoutes.all.filter { it.id in retainedIds } + StatelessAgentRoutes.routes
-            val endpoints = shipped.associate { (it.method to it.pathTemplate) to it.id } +
-                StatelessAgentRoutes.controls.associate { (it.method to it.pathTemplate) to it.id }
+            val endpoints = AgentBusinessRoutes.all.associate { (it.method to it.pathTemplate) to it.id }
             // The retired descriptors no longer exist in AgentBusinessRoutes.
             val retired = listOf(
                 BusinessHttpMethod.POST to "/api/subagents/spawn",
@@ -626,7 +622,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                     }
                 }
             }
-            assertEquals(retainedIds + StatelessAgentRoutes.routes.map { it.id } + StatelessAgentRoutes.controls.map { it.id }, ops)
+            assertEquals(AgentBusinessRoutes.all.map { it.id }.toSet(), ops)
             assertEquals(ops, f.observations.map { it.operation }.toSet())
             assertTrue(f.observations.none { it.stage == BusinessStage.Handler || it.stage == BusinessStage.Admission })
         }
@@ -658,7 +654,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
             val remoteLease = TurnLeaseId("hold-fifo-until-observed")
             f.turns.actual.startTurn(id, remoteLease)
             f.business { ports ->
-                val a = ports.turns
+                val a = ports.agent
                 val target = "/api/agents/${id.value}/messages"
                 val first = TurnControlRequests.Submit("fifo-first", listOf(ContentItem.InputText("first")))
                 val second = TurnControlRequests.Submit("fifo-second", listOf(ContentItem.InputText("second")))
@@ -704,7 +700,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
             f.turns.actual.startTurn(id, old)
             f.turns.onStop = { _, leaseId -> captured.complete(leaseId?.value); release.await() }
             f.business { ports ->
-                val a = ports.turns
+                val a = ports.agent
                 val observed = assertIs<TurnState.Active>(a.observeTurnState(id).first())
                 val stop = async { a.stop(id, AgentControlStopRequest(observed.leaseId)) }
                 assertEquals("old", captured.await())
@@ -749,13 +745,13 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
             val id = f.root()
             f.storage(id).appendUserMessage(listOf(ContentItem.InputText("wake on resume")))
             f.business { ports ->
-                val a = ports.turns
-                val resume = TurnControlRequests.AtEpoch("explicit-resume", a.getHead(id).revertClock)
+                val a = ports.agent
+                val resume = TurnControlRequests.AtEpoch("explicit-resume", a.observeHead(id).first().revertClock)
                 assertEquals(resume.commandId, a.resume(id, resume).commandId)
                 entered.await()
                 f.business { reader ->
                     val observing = CompletableDeferred<Unit>()
-                    val sse = launch { reader.turns.observeTurnState(id).collect { if (it is TurnState.Active) observing.complete(Unit) } }
+                    val sse = launch { reader.agent.observeTurnState(id).collect { if (it is TurnState.Active) observing.complete(Unit) } }
                     observing.await()
                     sse.cancelAndJoin()
                 }
@@ -818,19 +814,19 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
             val wrongGeneration = f.cli(id, generation = ConnectionGeneration(999))
             f.business { ports ->
                 val a = ports.agent
-                val turns = ports.turns
-                val head = turns.getHead(id)
+                val turns = ports.agent
+                val head = turns.observeHead(id).first()
                 val epoch = head.revertClock
                 val nonce = epoch.value
                 val before = head.headIndex
-                assertEquals(head, turns.observeHead(id).first())
+                assertEquals(f.storage(id).currentHead(), head)
                 val settings = f.storage(id).getSettingsAt(before)
                 rejected(BusinessErrorCode.INVALID_SETTINGS, BusinessEffect.NotApplied) {
                     a.compareAndSetSettings(id, settings, settings.copy(name = "new name"))
                 }
                 assertTrue(a.compareAndSetSettings(id, settings, settings.copy(autoCompactionTokenLimit = 200_000)))
                 assertFalse(a.compareAndSetSettings(id, settings, settings.copy(requestUserInputMode = RequestUserInputMode.NoQuestion)))
-                val afterSettings = turns.getHead(id).headIndex
+                val afterSettings = turns.observeHead(id).first().headIndex
                 assertTrue(afterSettings > before)
                 val types = AgentCommitType.SettingsTypes
                 assertEquals(2, a.countCommitsIn(id, nonce, before, afterSettings, types))
@@ -877,19 +873,19 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 assertEquals("Unsupported", f.turnError(ports.global, id, unsupportedEffortSwitch.commandId) {
                     assertEquals(unsupportedEffortSwitch.commandId, turns.switchLlm(id, unsupportedEffortSwitch).commandId)
                 }.code)
-                assertEquals(currentSettings.cwd, a.getWorkspace(id))
+                assertEquals(currentSettings.cwd, a.currentSettings(id).cwd)
                 assertFailsWith<AgentAskDisabled> {
                     f.services.agent.createAskUser(other, BusinessRequests.CreateAsk(questions, AskUserDeliveryMode.SteerTurn))
                 }
-                val currentEpoch = turns.getHead(id).revertClock
+                val currentEpoch = turns.observeHead(id).first().revertClock
                 val reply = BusinessRequests.SubmitAnswer(currentEpoch, answer)
                 rejected(ASK_NOT_FOUND, BusinessEffect.NotApplied) { turns.submitAskUserAnswer(id, AskId(0), reply) }
                 val askCreated = async(start = CoroutineStart.UNDISPATCHED) {
                     f.services.notifications.first { it is Notification.AskUserCreated }
                 }
                 f.business(cli) { own ->
-                    assertEquals(turns.getHead(id), own.turns.getHead(id))
-                    assertEquals(turns.getHead(other), own.turns.getHead(other))
+                    assertEquals(turns.observeHead(id).first(), own.agent.observeHead(id).first())
+                    assertEquals(turns.observeHead(other).first(), own.agent.observeHead(other).first())
                     val createdAskBody = f.withLiveCli(id) { commands ->
                         commands.run(
                             "ask", "create", "--json", Json.encodeToString(RequestUserInputArgs.serializer(), questions),
@@ -912,11 +908,11 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                     }
                 }
                 for (invalid in listOf(staleCli, wrongGeneration)) {
-                    f.business(invalid) { rejected(UNAUTHENTICATED) { it.turns.getHead(id) } }
+                    f.business(invalid) { rejected(UNAUTHENTICATED) { it.agent.observeHead(id).first() } }
                 }
-                val otherHead = turns.getHead(other)
+                val otherHead = turns.observeHead(other).first()
                 f.repo.closeSession(other)
-                assertEquals(otherHead, turns.getHead(other))
+                assertEquals(otherHead, turns.observeHead(other).first())
                 assertEquals(otherHead, turns.observeHead(other).first())
                 assertFalse(other in f.repo.openSessions.value)
             }
@@ -927,6 +923,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         withAgentHttp { f ->
             val id = f.root()
             val runtime = f.repo.openSessions.value.getValue(id).runtime
+            val terminals = CloudTerminalOperations(f.hub, checkNotNull(f.hub.terminalStore))
             f.global(f.cli(id)) { g ->
                 val exec = runtime.spawnTerminalClient.spawnTerminal(
                     SpawnTerminalArguments("cat", "Echo isolated input", timeout = 0, notifyOnExit = false),
@@ -939,23 +936,23 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 }.single { it.ref == terminalId }
                 assertEquals(TerminalLifecycle.Running, first.lifecycle)
                 assertEquals("Echo isolated input", first.name)
-                assertEquals(first, g.listEnvironmentTerminals(agentId = id).single { it.ref == first.ref })
-                g.writeEnvironmentTerminal(first.ref, EnvironmentTerminalWriteRequest("once\n", closeInput = true))
+                assertEquals(first, terminals.list(null, id).single { it.ref == first.ref })
+                terminals.write(null, first.ref, EnvironmentTerminalWriteRequest("once\n", closeInput = true))
                 val completed = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
                     list.firstOrNull { it.ref == first.ref }?.lifecycle is TerminalLifecycle.Exited
                 }.single { it.ref == first.ref }
                 assertEquals(TerminalLifecycle.Exited(0), completed.lifecycle)
-                val out = g.readEnvironmentTerminalOutput(first.ref)
+                val out = terminals.read(first.ref, 0uL, UInt.MAX_VALUE)
                 assertEquals("once\n", out.head.decodeToString())
-                val again = g.readEnvironmentTerminalOutput(first.ref)
+                val again = terminals.read(first.ref, 0uL, UInt.MAX_VALUE)
                 assertTrue(out.head.contentEquals(again.head))
                 assertEquals(out.nextOffset, again.nextOffset)
-                assertTrue(g.readEnvironmentTerminalOutput(first.ref, offset = out.nextOffset, limit = 0u).head.isEmpty())
-                rejected(SHELL_STDIN_CLOSED, BusinessEffect.NotApplied) {
-                    g.writeEnvironmentTerminal(first.ref, EnvironmentTerminalWriteRequest("late\n"))
-                }
+                assertTrue(terminals.read(first.ref, offset = out.nextOffset, limit = 0u).head.isEmpty())
+                assertEquals(SHELL_STDIN_CLOSED, assertFailsWith<BusinessRejected> {
+                    terminals.write(null, first.ref, EnvironmentTerminalWriteRequest("late\n"))
+                }.code)
                 g.killEnvironmentTerminal(first.ref)
-                assertEquals("once\n", g.readEnvironmentTerminalOutput(first.ref).head.decodeToString())
+                assertEquals("once\n", terminals.read(first.ref, 0uL, UInt.MAX_VALUE).head.decodeToString())
 
                 val second = runtime.spawnTerminalClient.spawnTerminal(
                     SpawnTerminalArguments("cat", "Echo second isolated input", timeout = 0, notifyOnExit = false),
@@ -965,17 +962,12 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 val secondSummary = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
                     list.any { it.ref == second }
                 }.single { it.ref == second }
-                f.dropReply.set("/api/environments/terminals/${secondSummary.ref.value}/write")
-                unconfirmed {
-                    g.writeEnvironmentTerminal(secondSummary.ref, EnvironmentTerminalWriteRequest("flushed\u0004\n", closeInput = true))
-                }
-                assertNull(f.dropReply.get(), "receipt fault must have been reached")
+                terminals.write(null, secondSummary.ref, EnvironmentTerminalWriteRequest("flushed\u0004\n", closeInput = true))
                 g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
                     list.firstOrNull { it.ref == secondSummary.ref }?.lifecycle is TerminalLifecycle.Exited
                 }
-                val bytes = g.readEnvironmentTerminalOutput(secondSummary.ref)
+                val bytes = terminals.read(secondSummary.ref, 0uL, UInt.MAX_VALUE)
                 assertEquals("flushed\u0004\n", bytes.head.decodeToString())
-                assertEquals(2, f.observations.count { it.operation == "G68" && it.stage == BusinessStage.Handler && it.outcome == BusinessOutcome.Ok })
 
                 val third = runtime.spawnTerminalClient.spawnTerminal(
                     SpawnTerminalArguments("printf 'retained\\n'; cat", "Keep final isolated output", timeout = 0, notifyOnExit = false),
@@ -987,23 +979,24 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 }.single { it.ref == third }
                 assertTrue(f.hub.terminalStore?.isTerminalRunning(third, testEnvironment, id) == true)
                 withTimeout(5.seconds) {
-                    while (g.readEnvironmentTerminalOutput(thirdSummary.ref).head.isEmpty()) delay(15)
+                    while (terminals.read(thirdSummary.ref, 0uL, UInt.MAX_VALUE).head.isEmpty()) delay(15)
                 }
                 g.killEnvironmentTerminal(thirdSummary.ref)
                 g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
                     list.firstOrNull { it.ref == thirdSummary.ref }?.lifecycle == TerminalLifecycle.Killed
                 }
-                assertEquals("retained\n", g.readEnvironmentTerminalOutput(thirdSummary.ref).head.decodeToString())
-                rejected(SHELL_STDIN_CLOSED, BusinessEffect.NotApplied) {
-                    g.writeEnvironmentTerminal(thirdSummary.ref, EnvironmentTerminalWriteRequest("late\n"))
-                }
+                assertEquals("retained\n", terminals.read(thirdSummary.ref, 0uL, UInt.MAX_VALUE).head.decodeToString())
+                assertEquals(SHELL_STDIN_CLOSED, assertFailsWith<BusinessRejected> {
+                    terminals.write(null, thirdSummary.ref, EnvironmentTerminalWriteRequest("late\n"))
+                }.code)
 
                 // Verify active close retains the buffer in Redis with natural TTL (never deleted on close)
                 // and remains readable via Operator even after the daemon disconnects.
                 f.daemon.shutdown("post-close-disconnect")
                 f.hub.environments.first { list -> list.none { it.environmentId == testEnvironment && it.status == EnvironmentStatus.Online } }
                 f.global { op ->
-                    assertEquals("retained\n", op.readEnvironmentTerminalOutput(thirdSummary.ref).head.decodeToString())
+                    val frame = op.followEnvironmentTerminalOutput(thirdSummary.ref, 0uL).first()
+                    assertEquals("retained\n", frame.slice.head.decodeToString())
                 }
                 val prefix = f.terminalKeyPrefix
                 val ref = third.value
@@ -1052,7 +1045,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 receipt.agentId
             }
             f.business { ports ->
-                val op = ports.turns
+                val op = ports.agent
                 // Spawn accepts the first input; the distributed worker owns starting the turn.
                 entered.await()
                 f.turns.actual.releaseAndWake(parent, parentLease)
@@ -1069,9 +1062,9 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 checkNotNull(f.repo.openAgent(child))
                 f.business(f.cli(child)) { own ->
                     rejected(AGENT_NOT_FOUND, BusinessEffect.NotApplied) {
-                        own.turns.completeAgent(child, BusinessRequests.CompleteAgent("stale"))
+                        own.agent.completeAgent(child, BusinessRequests.CompleteAgent("stale"))
                     }
-                    assertEquals(child, own.turns.completeAgent(child, BusinessRequests.CompleteAgent()).agentId)
+                    assertEquals(child, own.agent.completeAgent(child, BusinessRequests.CompleteAgent()).agentId)
                 }
                 notice.await()
                 assertTrue(assertNotNull(f.repo.getAgentRecord(child)).completed)
@@ -1130,12 +1123,12 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
             val id = f.root()
             f.storage(id).appendUserMessage(listOf(ContentItem.InputText("compact")))
             f.business { ports ->
-                val a = ports.turns
-                val before = a.getHead(id)
+                val a = ports.agent
+                val before = a.observeHead(id).first()
                 val compact = TurnControlRequests.AtEpoch("compact", before.revertClock)
                 assertEquals(compact.commandId, a.compact(id, compact).commandId)
                 entered.await()
-                assertEquals(before, a.getHead(id))
+                assertEquals(before, a.observeHead(id).first())
                 val clear = compact.copy(commandId = "clear-after-compact")
                 assertEquals(clear.commandId, a.clearPending(id, clear).commandId)
                 val steer = TurnControlRequests.Submit("steer-after-compact", listOf(ContentItem.InputText("queued during compaction")))
@@ -1145,7 +1138,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 assertEquals(steer.content, queued.pendingMessages().single().content)
                 release.complete(Unit)
                 steerEntered.await()
-                val head = a.getHead(id)
+                val head = a.observeHead(id).first()
                 val checkpoint = f.storage(id).getFirstCommitsIn(
                     (before.headIndex + 1)..head.headIndex, AgentCommitType.CompactionCheckpointTypes, limit = 1,
                 ).single().index
@@ -1218,7 +1211,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
             val failed = f.root()
             f.storage(id).appendUserMessage(listOf(ContentItem.InputText("run")))
             f.business { ports ->
-                val a = ports.turns
+                val a = ports.agent
                 val run = TurnControlRequests.AtEpoch("resume-normal", null)
                 f.turns.onEnqueue = { target, control ->
                     if (target == id && control is TurnControl.Resume) error("opaque fixture admission fault")
@@ -1257,8 +1250,8 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
             val pending = listOf("first", "second").map { PendingReadMedia(it, arguments = ReadMediaToolArguments("$it.png")) }
             val before = storage.seedCommits(UnstableSnapshot(pending))
             f.business { ports ->
-                val a = ports.turns
-                val epoch = a.getHead(id).revertClock
+                val a = ports.agent
+                val epoch = a.observeHead(id).first().revertClock
                 assertEquals(pending, assertIs<AgentStateSnapshot.ToolPending>(a.stateAtHead(id)).events)
                 // Reject only the second real commit. The first receipt must survive this PG rollback.
                 f.fixture.database.transaction {
@@ -1270,7 +1263,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                     assertEquals(PendingClearPartiallyCommittedCode, f.turnError(ports.global, id, clear.commandId) {
                         assertEquals(clear.commandId, a.clearPending(id, clear).commandId)
                     }.code)
-                    assertEquals(before + 1, a.getHead(id).headIndex)
+                    assertEquals(before + 1, a.observeHead(id).first().headIndex)
                     assertEquals(listOf(pending.last()), assertIs<AgentStateSnapshot.ToolPending>(a.stateAtHead(id)).events)
                     a.observeTurnState(id).first { it == TurnState.NotActive }
                 } finally {
@@ -1288,12 +1281,12 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         }
     }
 
-    test("A35 Agent CLI can inspect workspace") {
+    test("Agent CLI and operator see the same current workspace in history") {
         withAgentHttp { f ->
             val id = f.root()
-            val workspace = f.business(f.cli(id)) { it.agent.getWorkspace(id) }
+            val workspace = f.business(f.cli(id)) { it.agent.currentSettings(id).cwd }
             assertEquals(testEnvironment.value, workspace.environmentId)
-            f.business { assertEquals(workspace, it.agent.getWorkspace(id)) }
+            f.business { assertEquals(workspace, it.agent.currentSettings(id).cwd) }
         }
     }
 

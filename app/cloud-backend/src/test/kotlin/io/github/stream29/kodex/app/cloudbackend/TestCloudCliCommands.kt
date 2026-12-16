@@ -14,6 +14,8 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnSource
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.ktor.client.HttpClient
+import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
+import io.github.stream29.kodex.rpc.models.AgentSqlResultJson
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -55,6 +57,14 @@ internal class TestCloudCliCommands(
             setBody(CliWireProtocol.encodeRequest(CliInvocation.Command(args.toList(), tty = false, stdin = stdin)))
         }
         return response.cliReply()
+    }
+
+    suspend fun querySql(sql: String): AgentSqlQueryResult {
+        val reply = run("agent", "sql", "--stdin", stdin = sql)
+        assertEquals(HttpStatusCode.OK, reply.status, reply.body)
+        val result = AgentSqlResultJson.decodeFromString(AgentSqlQueryResult.serializer(), reply.body)
+        assertEquals(if (result.error == null) 0 else 1, reply.exitCode, reply.body)
+        return result
     }
 
     suspend fun mcpStatus(server: String): CliMcpServerDetail =

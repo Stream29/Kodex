@@ -4,7 +4,6 @@ import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
-import io.github.stream29.kodex.backend.http.BusinessControlAcceptedStatus
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -21,14 +20,11 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpResponse
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
-import io.github.stream29.kodex.rpc.contract.http.TurnControlRoute
 import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.github.stream29.kodex.rpc.inmemory.InMemoryBusinessHttpTransport
-import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.server.AgentAskDisabled
 import io.github.stream29.kodex.rpc.server.AgentHistoryBoundaryInvalid
 import io.github.stream29.kodex.rpc.server.AgentImageInputUnsupported
@@ -64,8 +60,7 @@ import java.net.URLDecoder
 public fun inMemoryBackendBusinessTransport(backend: BackendServices): BusinessHttpTransport {
     val router = InMemoryBusinessRouter()
     router.registerGlobalRoutes(backend)
-    router.registerStatelessAgentRoutes(backend)
-    router.registerSharedAgentRoutes(backend)
+    router.registerAgentRoutes(backend)
     return InMemoryBusinessHttpTransport { request -> router.dispatch(request) }
 }
 
@@ -80,14 +75,11 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
 
     // Use the production route serializers and forward the complete workspace query unchanged.
     unary(G.listWorkspaceEntries) { _, body -> global.listWorkspaceEntries(body) }
-    unary(G.readWorkspaceFile) { _, body -> global.readWorkspaceFile(body) }
     unary(G.openWorkspaceFileLocally) { _, body -> global.openWorkspaceFileLocally(body) }
 
     // Settings
-    unary(G.getFrontendSettings) { _, _ -> global.getFrontendSettings() }
     stream(G.getFrontendSettingsFlow) { _, _ -> global.getFrontendSettingsFlow() }
     unary(G.compareAndSetFrontendSettings) { _, body -> global.compareAndSetFrontendSettings(body.expect, body.update) }
-    unary(G.getSettings) { _, _ -> global.getSettings() }
     stream(G.getSettingsFlow) { _, _ -> global.getSettingsFlow() }
     unary(G.compareAndSetSettings) { _, body -> global.compareAndSetSettings(body.expect, body.update) }
 
@@ -98,10 +90,8 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     unary(G.updateProvider) { _, body -> global.updateProvider(body) }
     unary(G.deleteProvider) { _, body -> global.deleteProvider(body.providerId) }
     unary(G.testProviderConnection) { _, body -> global.testProviderConnection(body.providerId) }
-    unary(G.getProviderCatalogs) { _, _ -> global.getProviderCatalogs() }
     stream(G.getProviderCatalogsFlow) { _, _ -> global.getProviderCatalogsFlow() }
     unary(G.refreshProviderModelCatalog) { _, body -> global.refreshProviderModelCatalog(body.providerId) }
-    unary(G.getProviderAccountUsage) { p, _ -> global.getProviderAccountUsage(p.providerId) }
     stream(G.getProviderAccountUsageFlow) { p, _ -> global.getProviderAccountUsageFlow(p.providerId) }
     unary(G.refreshProviderAccountUsage) { p, _ -> global.refreshProviderAccountUsage(p.providerId) }
     unary(G.consumeProviderUsageReset) { p, body -> global.consumeProviderUsageReset(p.providerId, body.creditId) }
@@ -113,7 +103,6 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     }
     unary(G.deleteAcpClientConfig) { _, body -> global.deleteAcpClientConfig(body.id) }
     unary(G.probeAcpClientConfigOptions) { _, body -> global.probeAcpClientConfigOptions(body.id, body.cwd) }
-    unary(G.getAcpClientAccountUsage) { p, _ -> global.getAcpClientAccountUsage(p.clientId) }
     stream(G.getAcpClientAccountUsageFlow) { p, _ -> global.getAcpClientAccountUsageFlow(p.clientId) }
     unary(G.refreshAcpClientAccountUsage) { p, body -> global.refreshAcpClientAccountUsage(p.clientId, body.maxAgeSeconds) }
 
@@ -121,14 +110,11 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     unary(G.reportFrontendError) { _, body -> global.reportFrontendError(body.message) }
 
     // MCP Servers
-    unary(G.getMcpServers) { _, _ -> global.getMcpServers() }
     stream(G.getMcpServersFlow) { _, _ -> global.getMcpServersFlow() }
-    unary(G.setMcpServerEnabled) { _, body -> global.setMcpServerEnabled(body.serverName, body.enabled) }
     unary(G.reconnectMcpServer) { _, body -> global.reconnectMcpServer(body.serverName) }
     unary(G.logoutMcpServer) { _, body -> global.logoutMcpServer(body.serverName) }
 
     // Environments
-    unary(G.getEnvironments) { _, _ -> global.getEnvironments() }
     stream(G.getEnvironmentsFlow) { _, _ -> global.getEnvironmentsFlow() }
     unary(G.revokeEnvironment) { _, body -> global.revokeEnvironment(body.environmentId) }
     unary(G.renameEnvironment) { _, body -> global.renameEnvironment(body.environmentId, body.displayName) }
@@ -153,16 +139,12 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
 
     // Schedules
     unary(G.deleteSchedule) { _, body -> global.deleteSchedule(body.scheduleId) }
-    unary(G.listAllSchedules) { _, _ -> global.listAllSchedules() }
     stream(G.getSchedulesFlow) { _, _ -> global.getSchedulesFlow() }
     unary(G.updateSchedule) { _, body -> global.updateSchedule(body.scheduleId, body.trigger, body.description) }
 
     // Agent SQL
-    unary(G.queryAgentSql) { _, body -> global.queryAgentSql(body.sql) }
-    unary(G.getAgentSqlSchema) { _, _ -> global.getAgentSqlSchema() }
 
     // Environment Terminals (empty in the pure in-memory fixture unless overridden)
-    unary(G.listEnvironmentTerminals) { _, _ -> emptyList() }
     stream(G.listEnvironmentTerminalsFlow) { _, _ ->
         flow {
             emit(emptyList())
@@ -181,10 +163,9 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     unary(G.listPasskeys) { _, _ -> emptyList() }
 }
 
-private fun InMemoryBusinessRouter.registerStatelessAgentRoutes(backend: BackendServices) {
+private fun InMemoryBusinessRouter.registerAgentRoutes(backend: BackendServices) {
     val agent = backend.agent
     // Stateless reads
-    unary(S.head) { p, _ -> agent.getHead(p.agentId) }
     unary(S.stateAt) { p, _ -> agent.getStateAt(p) }
 
     // Agent streams
@@ -194,31 +175,25 @@ private fun InMemoryBusinessRouter.registerStatelessAgentRoutes(backend: Backend
     stream(S.streamingContent) { p, cursor -> agent.observeStreamingContent(p.agentId, cursor) }
 
     // 202 Accepted turn controls
-    control(S.submit) { p, body -> agent.submit(p.agentId, body) }
+    unary(S.submit) { p, body -> agent.submit(p.agentId, body) }
     unary(S.submitAskUserAnswer) { p, body -> agent.submitAskUserAnswer(p.agentId, p.askId, body) }
-    control(S.resume) { p, body -> agent.resume(p.agentId, body) }
-    control(S.compact) { p, body -> agent.compact(p.agentId, body) }
-    control(S.switchLlm) { p, body -> agent.switchLlm(p.agentId, body) }
-    control(S.revertTo) { p, body -> agent.revertTo(p.agentId, body) }
-    control(S.clearPending) { p, body -> agent.clearPending(p.agentId, body) }
+    unary(S.resume) { p, body -> agent.resume(p.agentId, body) }
+    unary(S.compact) { p, body -> agent.compact(p.agentId, body) }
+    unary(S.switchLlm) { p, body -> agent.switchLlm(p.agentId, body) }
+    unary(S.revertTo) { p, body -> agent.revertTo(p.agentId, body) }
+    unary(S.clearPending) { p, body -> agent.clearPending(p.agentId, body) }
 
     // Entity/lifecycle & stop
     unary(S.completeAgent) { p, body -> agent.completeAgent(p.agentId, body) }
     unary(S.reopenAgent) { p, _ -> agent.reopenAgent(p.agentId) }
     unary(S.stop) { p, body -> agent.stop(p.agentId, body) }
-}
 
-private fun InMemoryBusinessRouter.registerSharedAgentRoutes(backend: BackendServices) {
-    val agent = backend.agent
     unary(A.countCommitsIn) { p, body -> agent.countCommitsIn(p.agentId, body) }
     unary(A.getFirstCommitsIn) { p, body -> agent.getFirstCommitsIn(p.agentId, body) }
     unary(A.getLastCommitsIn) { p, body -> agent.getLastCommitsIn(p.agentId, body) }
     unary(A.summarizeWorkIntervals) { p, body -> agent.summarizeWorkIntervals(p.agentId, body) }
     unary(A.compareAndSetSettings) { p, body -> agent.compareAndSetSettings(p.agentId, body.expect, body.update) }
-    unary(A.getWorkspace) { p, _ -> backend.sessionRepository.getAgentCwd(p.agentId) ?: throw AgentNotFound() }
     unary(A.renameSession) { p, body -> agent.renameSession(p.agentId, body.name) }
-    unary(A.getSessionName) { p, _ -> BusinessRequests.SessionName(agent.getSessionName(p.agentId)) }
-    unary(A.getAcpConfigOptions) { p, _ -> agent.getAcpConfigOptions(p.agentId) }
     stream(A.getAcpConfigOptionsFlow) { p, _ -> agent.observeAcpConfigOptions(p.agentId) }
 }
 
@@ -257,24 +232,6 @@ private class InMemoryBusinessRouter {
                     body = flowOf(payload),
                 )
             }
-        }
-    }
-
-    fun <P, B> control(
-        spec: TurnControlRoute<P, B>,
-        handler: suspend (P, B) -> TurnControlAccepted,
-    ) {
-        add(spec.method, spec.pathTemplate, spec.id, spec.domainErrors) { request, pathParams, queryParams ->
-            val params = decodeOrReject { spec.url.decode(pathParams, queryParams) }
-            val body = decodeBody(spec.requestSerializer, request.body)
-            val result = handler(params, body)
-            val payload = BusinessJson.encode(spec.responseSerializer, result).encodeToByteArray()
-            InMemoryBusinessHttpTransport.Response(
-                status = BusinessControlAcceptedStatus,
-                contentType = BusinessJsonContentType,
-                requestId = request.requestId,
-                body = flowOf(payload),
-            )
         }
     }
 
@@ -442,7 +399,6 @@ private val CommonBusinessErrorCodes: Set<BusinessErrorCode> = setOf(
     BusinessErrorCode.INVALID_REQUEST,
     BusinessErrorCode.UNAUTHENTICATED,
     BusinessErrorCode.FORBIDDEN,
-    BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER,
     BusinessErrorCode.REQUEST_TOO_LARGE,
     BusinessErrorCode.UNSUPPORTED_MEDIA_TYPE,
     BusinessErrorCode.BUSY,

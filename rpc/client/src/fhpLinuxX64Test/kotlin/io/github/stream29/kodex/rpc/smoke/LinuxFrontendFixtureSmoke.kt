@@ -30,7 +30,7 @@ class LinuxFrontendFixtureSmoke {
                 createPlatformHttpClient(config).also {
                     assertTrue(it.engine::class.simpleName?.contains("KodexCurl") == true, "Expected existing Linux engine")
                 }
-            }) { client ->
+            }, allowInsecureLoopback = true) { client ->
                 val smoke = FrontendFixtureSmoke(client) { command ->
                     val observe = command == "status"
                     val reply = control.request("$baseUrl/__fixture/${if (observe) command else "control/$command"}") {

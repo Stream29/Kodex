@@ -55,7 +55,7 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 internal const val localModels = "/api/providers/catalogs/changes"
-internal const val localUnary = "/api/providers/catalogs"
+internal const val localUnary = "/api/providers"
 internal const val localState = "/api/agents/37/turn/state/changes"
 internal const val localSchedules = "/api/schedules/changes"
 internal val localTerminalRef = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
@@ -100,7 +100,7 @@ internal class LocalBusinessSseFixture(
     }
 
     fun register(routes: CloudBusinessRoutes) = with(routes) {
-        unary(GlobalBusinessRoutes.getProviderCatalogs) { _, _ -> emptyList() }
+        unary(GlobalBusinessRoutes.listProviders) { _, _ -> emptyList() }
         stream(GlobalBusinessRoutes.getProviderCatalogsFlow) { _, _ -> flow { emit(emptyList()); awaitCancellation() } }
         stream(GlobalBusinessRoutes.unifiedSessionCatalogNonce) { _, _ -> tick }
         stream(GlobalBusinessRoutes.getSchedulesFlow) { _, _ ->

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.settings.contract
 
+import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.formatBusinessCallFailureMessage
@@ -228,14 +229,6 @@ private fun Exception.credentialOperationDiagnostic(knownSecrets: List<String>):
 /** POSIX shell arguments; '=' keeps values starting with '-' from being parsed as other options. */
 internal fun accessTokenCommand(backendUrl: String?, issued: IssuedAccessDeviceToken): String {
     fun quote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
-    val agent = issued.metadata.role == AccessDeviceRole.Agent
-    return buildString {
-        append(if (agent) "kodex daemon register" else "kodex config login")
-        append(" --backend-url=").append(quote(backendUrl ?: "<backend-url>"))
-        append(" --token=").append(quote(issued.token))
-        if (agent) {
-            append(" --env-id=").append(quote(issued.metadata.environmentId ?: "<environment-id>"))
-            if (backendUrl?.startsWith("http://") == true) append(" --allow-insecure-local")
-        }
-    }
+    if (issued.metadata.role == AccessDeviceRole.Agent) return daemonRegistrationCommand(backendUrl)
+    return "kodex config login --backend-url=${quote(backendUrl ?: "<backend-url>")} --token=${quote(issued.token)}"
 }

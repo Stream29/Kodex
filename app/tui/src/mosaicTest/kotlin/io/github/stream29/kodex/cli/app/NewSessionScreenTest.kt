@@ -30,7 +30,6 @@ import io.github.stream29.kodex.app.session.contract.SelectProviderToSend
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.settings.NewLineKey
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -55,7 +54,7 @@ val newSessionScreenTest by testSuite {
         try {
             val daemon = EnvironmentDescriptor(
                 EnvironmentId("workshop"), "Workshop", OsPlatform.Linux, "workshop",
-                EnvironmentCapabilities(), EnvironmentStatus.Offline,
+                EnvironmentStatus.Offline,
             )
             val draft = object : NewSessionViewModel by fixture.newSession() {
                 override val submissionBlock = MutableStateFlow<String?>(SelectProviderToSend)

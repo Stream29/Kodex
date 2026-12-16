@@ -41,17 +41,15 @@ import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.businessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
-import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
-import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
+import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpStatelessSessionBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
+import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessSessionBusiness
 import io.github.stream29.kodex.rpc.inmemory.InMemoryBusinessHttpTransport
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
-import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import kotlinx.coroutines.CompletableDeferred
@@ -125,7 +123,6 @@ public actual class FakeBackendServices internal constructor(
         globals.registerGlobalRoutes(it, kernel)
         kernel.registerAgentRoutes(it)
         it.unary(GlobalBusinessRoutes.startOAuthAttempt) { _, _ -> rejectFakeRoute(BusinessErrorCode.UNAVAILABLE) }
-        it.unary(GlobalBusinessRoutes.getOAuthAttempt) { _, _ -> rejectFakeRoute(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE) }
         it.stream(GlobalBusinessRoutes.observeOAuthAttempt) { _, _ -> rejectFakeRoute(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE) }
         it.unary(GlobalBusinessRoutes.releasePendingOAuthAttempt) { _, _ -> }
         it.unary(GlobalBusinessRoutes.cancelOAuthAttempt) { _, _ -> }
@@ -133,15 +130,15 @@ public actual class FakeBackendServices internal constructor(
 
     public actual val client: BusinessHttpClient =
         businessHttpClient(protocolVersion, InMemoryBusinessHttpTransport(routes::respond))
-    public actual val global: GlobalBusiness = httpGlobalBusiness(client, httpOAuthAttemptBusiness(client))
-    public actual val agent: StatelessAgentBusiness = httpStatelessAgentBusiness(client)
+    public actual val global: GlobalBusiness = httpGlobalBusiness(client)
+    public actual val agent: AgentBusiness = httpAgentBusiness(client)
     public actual val session: StatelessSessionBusiness = httpStatelessSessionBusiness(client)
 
     public actual fun upsertEnvironment(descriptor: EnvironmentDescriptor): Unit = globals.upsertEnvironment(descriptor)
     public actual fun seedWorkspaceEntries(environmentId: String, result: WorkspaceEntriesResult): Unit =
         globals.seedWorkspaceEntries(environmentId, result)
-    public actual fun seedWorkspaceFile(environmentId: String, result: WorkspaceFileReadResult): Unit =
-        globals.seedWorkspaceFile(environmentId, result)
+    public actual fun seedWorkspaceFile(environmentId: String, canonicalPath: String): Unit =
+        globals.seedWorkspaceFile(environmentId, canonicalPath)
     public actual suspend fun seedHistory(cwd: Path, name: String, events: Map<Int, IndexCommit>, environmentId: String): AgentId =
         kernel.seedHistory(cwd, name, events, environmentId)
 
@@ -189,7 +186,7 @@ public actual class FakeRpcFrontendFixture internal constructor(
     public actual val failures: StateFlow<List<Throwable>>,
     private val finish: CompletableDeferred<Unit>,
 ) : CoroutineScope {
-    public actual val agentBusiness: StatelessAgentBusiness = httpStatelessAgentBusiness(client)
+    public actual val agentBusiness: AgentBusiness = httpAgentBusiness(client)
     public actual val sessionBusiness: StatelessSessionBusiness = httpStatelessSessionBusiness(client)
     public actual val sessions: PersistedSessionViewModelRegistry get() = views
     public actual val models: StateFlow<List<ModelInfo>> get() = global.models
@@ -236,7 +233,7 @@ public actual suspend fun startFakeRpcFrontendFixture(
                 seed = { backend -> seed(backend, resolvedRoot) },
             ) { backend ->
                 val client = decorate(backend.client)
-                val globalBusiness = httpGlobalBusiness(client, httpOAuthAttemptBusiness(client))
+                val globalBusiness = httpGlobalBusiness(client)
                 val host = httpFrontendServices(client)
                 val failures = MutableStateFlow<List<Throwable>>(emptyList())
                 lateinit var fixture: FakeRpcFrontendFixture

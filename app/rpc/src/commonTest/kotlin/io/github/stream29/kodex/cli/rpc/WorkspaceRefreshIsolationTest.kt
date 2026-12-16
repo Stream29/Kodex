@@ -26,7 +26,6 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
-import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
@@ -48,7 +47,6 @@ import io.github.stream29.kodex.cli.app.httpFrontendServices
 import io.github.stream29.kodex.cli.app.withFrontendApplication
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -224,7 +222,6 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                 agent.pendingWorkspace.first { it == null }
                 agent.composer.state.first { it.submitEnabled }
             }
-            assertEquals(0, http.count(A.getWorkspace.id))
             assertEquals(1, withTimeout(5.seconds) { http.catalogOpens.first { it > 0 } })
         }
     }
@@ -299,7 +296,6 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                     assertEquals(model, snapshot.snapshot.settings.runner.providerConfig)
                     assertTrue(snapshot.snapshot.revision > previousRevision)
                 }
-                assertEquals(0, http.count(A.getSessionName.id))
                 val root = app.viewModel.openSession(WorkspaceTestSessionId)
                 assertEquals(initial, root.settings.value.cwd)
                 val group = http.unary(G.listSessionGroupHeads, Unit, Unit) { true }.single()
@@ -310,7 +306,7 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
             }
         }
     }
-    test("model reconfiguration distinguishes rejection, cancellation and success without A35") {
+    test("model reconfiguration distinguishes rejection, cancellation and success through metadata snapshots") {
         val originalWorkspace = AgentCwd("local", "/workspace")
         val http = WorkspaceFaultHttpClient(originalWorkspace)
         withFrontendApplication(httpFrontendServices(http), workingDirectory = originalWorkspace.path) { app ->
@@ -355,7 +351,6 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
             }
             assertEquals(RuntimeConfigurationResult.Applied, vm.select(selection))
             assertEquals(3, http.count(S.switchLlm.id))
-            assertEquals(0, http.count(A.getWorkspace.id))
         }
     }
 
@@ -442,7 +437,6 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                     http.catalogChanges.subscriptionCount.first { it > 0 }
                 }
                 assertEquals(1, http.catalogOpens.value)
-                assertEquals(0, http.count(A.getSessionName.id))
 
                 val failedReads = MutableStateFlow(0)
                 http.sessionNameRead = {
@@ -455,13 +449,11 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                 assertEquals("Persisted title", first.name.value)
                 assertSame(agent, first.rootAgent.value)
                 assertEquals(PersistedSessionLifecycleState.Open, first.lifecycle.value)
-                assertEquals(0, http.count(A.getWorkspace.id))
 
                 // A head update must not observe a different server-side title without a catalog signal.
                 http.sessionNameRead = { "Generated title" }
                 http.latestIndexFlow.value += 1
                 withTimeout(5.seconds) { first.current().head.first { it.headIndex == http.latestIndexFlow.value } }
-                assertEquals(0, http.count(A.getSessionName.id))
                 assertEquals("Persisted title", first.name.value)
 
                 val failure = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Failure
@@ -514,11 +506,11 @@ private class WorkspaceFaultHttpClient(
 ) : BusinessHttpClient {
     private val localEnv = EnvironmentDescriptor(
         EnvironmentId("local"), "Local host", OsPlatform.Linux, "local",
-        EnvironmentCapabilities(), EnvironmentStatus.Online,
+        EnvironmentStatus.Online,
     )
     private val remoteEnv = EnvironmentDescriptor(
         EnvironmentId("remote"), "Remote host", OsPlatform.Linux, "remote",
-        EnvironmentCapabilities(), EnvironmentStatus.Online,
+        EnvironmentStatus.Online,
     )
     private val ts = Instant.fromEpochMilliseconds(1_700_000_000_000L)
     var spawnRequest: SessionSpawnRequest? = null
@@ -638,11 +630,6 @@ private class WorkspaceFaultHttpClient(
                     selected = if (query.metadataOnly) summary(id) else null,
                     selectedSessionLifecycle = if (isChild) null else lifecycles.value[id] ?: SessionLifecycle.Active,
                 )
-            }
-            A.getSessionName.id -> {
-                check(!isChild)
-                val id = (parameters as BusinessParameters.Agent).agentId
-                BusinessRequests.SessionName(sessionNames.value[id] ?: sessionNameRead(id))
             }
             A.renameSession.id -> {
                 val id = (parameters as BusinessParameters.Agent).agentId
@@ -831,9 +818,4 @@ private class WorkspaceFaultHttpClient(
 
     override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
 
-    override suspend fun followText(
-        start: BusinessParameters.Output,
-        isCurrent: () -> Boolean,
-        apply: (UInt, String) -> Unit,
-    ) = awaitCancellation()
 }

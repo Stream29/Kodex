@@ -64,7 +64,7 @@ private fun businessEvent(
     respondMs: Long? = 12L,
     writeFailure: String? = "none",
     operation: String = "A10",
-    route: String = "/api/providers/catalogs",
+    route: String = "/api/providers",
     requestId: String = "request-id",
 ): BusinessObservationEvent = BusinessObservationEvent(
     operation = operation,
