@@ -89,6 +89,7 @@ def drain():
     # Keep the actual site ingress fence in place even on failure. No automatic reopen.
     sp.run(config["close_ingress"], check=True)
     sp.run(config["verify_closed"], check=True)
+    Path("gate-closed").write_text(FREEZE)
     with sp.Popen(psql, env=pg, text=True, stdin=sp.PIPE, stdout=sp.PIPE) as lock:
         try:
             lock.stdin.write(f"BEGIN; LOCK TABLE {ident}.schedules IN EXCLUSIVE MODE; SELECT 1;\n")
@@ -102,6 +103,12 @@ def drain():
                     raise sp.CalledProcessError(result, "export")
                 time.sleep(2)
             require(lock.poll() is None, "Lost schedule fence")
+            # Store quiescence cannot establish that a v9 JVM has no dispatch
+            # or unfinished file transfers. Probe the site while it is alive.
+            sp.run(config["verify_drained"], check=True)
+            sp.run(config["verify_closed"], check=True)
+            require(export(check=True) == 0, "New obligation during external drain probe")
+            Path("gate-drain").write_text(FREEZE)
             Path("drained").touch()
             while not Path("fenced").exists():
                 require(lock.poll() is None, "Lost schedule fence")
@@ -410,13 +417,16 @@ def activate(phase):
         os.fsync(marker.fileno())
     bootstrap(config["backend_plist"])
     verify_backend(expected)
+    sp.run(config["verify_closed"], check=True)
+    Path("gate-restart-closed").write_text(FREEZE)
 
 
 def main(phase):
     if phase == "preflight":
+        WATCH["validate_gate"](config)
         for name in ("psql", "pg_dump", "pg_restore", "createdb", "dropdb", "redis-cli", "redis-server"):
             require(shutil.which(name), "Missing " + name)
-        for name in ("close_ingress", "verify_closed"):
+        for name in ("close_ingress", "verify_closed", "verify_drained"):
             cmd = config[name]
             require(isinstance(cmd, list) and cmd and Path(cmd[0]).is_absolute()
                     and os.access(cmd[0], os.X_OK), "Missing ingress operation")

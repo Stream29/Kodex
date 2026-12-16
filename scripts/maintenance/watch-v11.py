@@ -18,6 +18,91 @@ LAUNCHCTL = "/bin/launchctl"
 EXPORTER = Path(__file__).resolve().with_name("export-v9-migration-manifest.py")
 
 
+def expected_names(site):
+    names = site["expected_environments"]
+    if (not isinstance(names, list) or not names
+            or any(not isinstance(n, str) or not n.strip() for n in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("Expected unique, nonempty environment names")
+    return set(names)
+
+
+def validate_gate(config):
+    node, driver, action, directory = config["close_ingress"]
+    if (not all(Path(p).is_absolute() for p in (node, driver, directory))
+            or Path(driver).name != "ingress-v11.mjs" or action != "close_ingress"
+            or not os.access(node, os.X_OK) or not Path(driver).is_file() or not Path(directory).is_dir()):
+        raise ValueError("Invalid absolute ingress driver tuple")
+    for name in ("verify_closed", "reopen", "verify_open"):
+        if config[name] != [node, driver, name, directory]:
+            raise ValueError("All gate operations must use the same driver and directory")
+    if driver in config["verify_drained"]:
+        raise ValueError("The ingress driver cannot attest to JVM drain")
+
+
+def checked_handoff(work, site, freeze):
+    """Read the live catalog only after the independent ingress handoff."""
+    status = json.loads((work / "status.json").read_text())
+    if (len(freeze) != 32 or any(c not in "0123456789abcdef" for c in freeze)
+            or status["freeze"] != freeze or status["exit"] != 0
+            or status["phase"] not in ("activate-ready-ingress-closed", "recover-ready-ingress-closed")
+            or digest(site) != status["site_sha256"]):
+        raise ValueError("No matching completed backend handoff")
+    if os.environ.get("KODEX_INVOCATION_ID"):
+        raise ValueError("Run from the independent operator session")
+    config = json.loads(site.read_text())
+    validate_gate(config)
+    action = status["phase"].split("-")[0]
+    for name, value in (("closed", freeze), ("drain", freeze), ("restart-closed", freeze)):
+        if (work / f"gate-{name}").read_text() != value:
+            raise ValueError("Missing or stale gate evidence")
+    if ((work / "writer-attempted").read_text() != action or (work / "cleanup-unknown").exists()
+            or (work / "decision").read_text().split() != [action, freeze]):
+        raise ValueError("Unknown or mismatched writer handoff")
+    return config, status
+
+
+def gate_command(config, name, freeze):
+    subprocess.run(config[name], env=dict(os.environ, FREEZE_ID=freeze),
+                   stdin=subprocess.DEVNULL, check=True, timeout=45)
+
+
+def reopen(work, site, freeze):
+    config, _ = checked_handoff(work, site, freeze)
+    gate_command(config, "verify_closed", freeze)
+    # Uncertain outcomes consume this attempt. Never replay the mutation.
+    with (work / "reopen-attempted").open("x") as out:
+        out.write(freeze)
+        out.flush()
+        os.fsync(out.fileno())
+    gate_command(config, "reopen", freeze)
+    (work / "reopened").write_text(freeze)
+    gate_command(config, "verify_open", freeze)
+    print("Independent open probe passed")
+
+
+def verify_reconnected(work, site, freeze):
+    config, status = checked_handoff(work, site, freeze)
+    if (work / "reopened").read_text() != freeze:
+        raise ValueError("No successful reopen in this freeze")
+    gate_command(config, "verify_open", freeze)
+    expected = expected_names(config)
+    command = [config["launcher"]]
+    result = subprocess.run([*command, "environment", "list"], stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=45, check=True)
+    rows = json.loads(result.stdout)
+    if not isinstance(rows, list):
+        raise ValueError("Unexpected environment catalog")
+    for name in expected:
+        matches = [row for row in rows if row.get("env_name") == name]
+        if len(matches) != 1 or matches[0].get("status") != "online" or matches[0].get("cwd_unusable_reason"):
+            raise ValueError("Expected environment missing, ambiguous, unusable or offline")
+    release = config["target_version" if status["phase"].startswith("activate-") else "old_version"]
+    output = dict(freeze=freeze, backend_version=release, expected_online=len(expected),
+                  observed_at=int(time.time()))
+    print(json.dumps(output))
+
+
 def digest(path):
     h = hashlib.sha256()
     with path.open("rb") as src:
@@ -119,6 +204,7 @@ def supervise(label, site, jar, expected, timeout, *writers):
             run(LAUNCHCTL, "print", f"{DOMAIN}/{writer}")
         os.environ["SITE_SHA256"] = digest(Path(site))
         receipt["site_sha256"] = os.environ["SITE_SHA256"]
+        receipt["expected_environments"] = len(expected_names(json.loads(Path(site).read_text())))
         run(*driver, "preflight")
         report("await-takeover")
         while not (work / "proceed").exists():
@@ -238,6 +324,15 @@ def recover_stopped(work, freeze, timeout):
 
 if __name__ == "__main__":
     os.umask(0o077)
+    if sys.argv[1:2] in (["verify-reconnected"], ["reopen"]):
+        verify = argparse.ArgumentParser()
+        verify.add_argument("--work", type=Path, required=True)
+        verify.add_argument("--site", type=Path, required=True)
+        verify.add_argument("--freeze", required=True)
+        request = verify.parse_args(sys.argv[2:])
+        operation = reopen if sys.argv[1] == "reopen" else verify_reconnected
+        operation(request.work, request.site, request.freeze)
+        sys.exit(0)
     if sys.argv[1:2] == ["_run"]:
         sys.exit(supervise(*sys.argv[2:]))
     if sys.argv[1:2] == ["recover-stopped"]:
