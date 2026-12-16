@@ -49,6 +49,7 @@ internal class CloudAuthTokenStore(
     private val database: PostgresDatabase,
     private val clock: Clock,
     touchMinIntervalMillis: Long,
+    private val onRevoked: () -> Unit = {},
 ) {
     private val touchInterval = touchMinIntervalMillis.coerceAtLeast(0).milliseconds
     private val tokens = CloudDeviceTokensTable
@@ -122,7 +123,7 @@ internal class CloudAuthTokenStore(
             }
             if (changed > 0) revokeSessions(listOf(id), now)
             changed > 0
-        }
+        }.also { if (it) onRevoked() }
     }
 
     fun revokeBoundTokens(transaction: JdbcTransaction, environmentId: EnvironmentId, now: Instant): List<String> =
@@ -240,7 +241,7 @@ internal class CloudAuthTokenStore(
             sessions.update({ (sessions.sessionIdHash eq hash) and sessions.revokedAt.isNull() }) {
                 it[revokedAt] = clock.now()
             } > 0
-        }
+        }.also { if (it) onRevoked() }
     }
 
     fun pruneExpiredBrowserSessions(now: Instant): Int = database.transaction { deleteExpiredSessions(now) }

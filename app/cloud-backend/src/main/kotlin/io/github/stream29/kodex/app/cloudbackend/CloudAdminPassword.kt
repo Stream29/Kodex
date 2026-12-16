@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
@@ -85,41 +86,12 @@ internal object AdminPasswordHash {
     }
 }
 
-/** Sliding window includes in-flight attempts; success does not open a second guessing window. */
-internal class PasswordAttemptLimiter(
-    private val maxAttempts: Int = 10,
-    private val windowNanos: Long = 5.minutes.inWholeNanoseconds,
-    private val maxIps: Int = 8192,
-    private val nanoTime: () -> Long = System::nanoTime,
-) {
-    private val attempts = HashMap<String, ArrayDeque<Long>>()
-    private var lastCleanup: Long? = null
-
-    @Synchronized
-    fun tryAcquire(ip: String): Boolean {
-        val now = nanoTime()
-        val previousCleanup = lastCleanup
-        if (previousCleanup == null || now - previousCleanup >= windowNanos) {
-            attempts.entries.removeIf { now - it.value.last() >= windowNanos }
-            lastCleanup = now
-        }
-        val window = attempts[ip] ?: run {
-            if (attempts.size >= maxIps) return false
-            ArrayDeque<Long>().also { attempts[ip] = it }
-        }
-        while (window.isNotEmpty() && now - window.first() >= windowNanos) window.removeFirst()
-        if (window.size >= maxAttempts) return false
-        window.addLast(now)
-        return true
-    }
-}
-
 internal data class AdminAuthStatus(val username: String?, val passkeyAvailable: Boolean)
 
-internal fun browserRevocationChannel(database: PostgresDatabase): String =
-    "kodex_browser_revoked_${sha256Hex(database.config.schema).take(24)}"
-
-internal class CloudAdminStore(private val database: PostgresDatabase) {
+internal class CloudAdminStore(
+    private val database: PostgresDatabase,
+    private val onRevoked: () -> Unit = {},
+) {
     fun status(): AdminAuthStatus = database.transaction {
         val username = CloudAdminUserTable.select(CloudAdminUserTable.username)
             .where { CloudAdminUserTable.id eq 1 }.singleOrNull()?.get(CloudAdminUserTable.username)
@@ -151,16 +123,13 @@ internal class CloudAdminStore(private val database: PostgresDatabase) {
             it[CloudAdminUserTable.passwordHash] = passwordHash
             it[passwordUpdatedAt] = Clock.System.now()
         }
-        deleteBrowserSessions()
-        true
-    }
-
-    fun revokeBrowserSessions(): Unit = database.transaction { deleteBrowserSessions() }
-
-    private fun JdbcTransaction.deleteBrowserSessions() {
         CloudBrowserSessionsTable.deleteAll()
-        // PostgreSQL delivers this only after the deletion commits; no credential is sent.
-        exec("NOTIFY ${browserRevocationChannel(database)}")
+        true
+    }.also { if (it) onRevoked() }
+
+    fun revokeBrowserSessions() {
+        database.transaction { CloudBrowserSessionsTable.deleteAll() }
+        onRevoked()
     }
 
     private fun readAdmin(lock: Boolean = false): AdminPasswordRecord? {
@@ -181,8 +150,10 @@ internal fun validAdminUsername(username: String): Boolean =
 internal class CloudPasswordAuth(
     private val store: CloudAdminStore,
     bootstrapCode: String?,
-    private val limiter: PasswordAttemptLimiter = PasswordAttemptLimiter(),
+    redis: SharedRedisClient,
+    namespace: String,
 ) {
+    private val limiter = CloudIpAttemptLimiter(redis, namespace, "password", 10, 5.minutes)
     @Volatile private var bootstrapCodeHash = bootstrapCode?.let(::sha256Hex)
     private val hashPermits = Semaphore(4)
 

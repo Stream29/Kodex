@@ -6,8 +6,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemRequest
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
@@ -19,6 +23,8 @@ import io.ktor.http.contentType
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -38,33 +44,59 @@ val passwordAuthUnitTest by testSuite(compartment = { TestCompartment.RealTime }
         assertFalse(AdminPasswordHash.verify("inaccurate password".toCharArray(), hash))
         assertFalse(AdminPasswordHash.verify(password, hash.replace("m=19456", "m=999999999")))
     }
-
-    test("per-IP sliding window releases requests one at a time as timestamps age out") {
-        var time = 0L
-        val limiter = PasswordAttemptLimiter(maxAttempts = 2, windowNanos = 100, nanoTime = { time })
-        assertTrue(limiter.tryAcquire("one"))
-        time = 10
-        assertTrue(limiter.tryAcquire("one"))
-        assertFalse(limiter.tryAcquire("one"))
-        assertTrue(limiter.tryAcquire("two"))
-        time = 100
-        assertTrue(limiter.tryAcquire("one"))
-        assertFalse(limiter.tryAcquire("one"))
-        time = 110
-        assertTrue(limiter.tryAcquire("one"))
-    }
-
 }
 
 val cloudPasswordAuthTest by testSuite(compartment = { CloudStorageConcurrentCompartment }) {
     val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
 
-    test("bootstrap, password cookies, scoped CLI issuance, reset, 429, and AgentCli 403 against PostgreSQL") {
-        withIsolatedAuthDatabase(adminPool()) { db ->
+    test("replicas atomically share expiring IP quotas across clients, independently per operation") {
+        withIsolatedCloudStorage(adminPool(), prefix = "ip_limits") { lease ->
             withContext(Dispatchers.IO) {
+                val stoppedReplica = SharedRedisClient.open(RedisConnectionConfig(uri = lease.redisUri)).use { peer ->
+                    val namespace = lease.commandAdmissionNamespace
+                    val replicas = listOf(lease.redis, peer)
+                    val passwords = replicas.map { CloudPasswordAuth(CloudAdminStore(lease.database), null, it, namespace) }
+                    val ip = "192.0.2.1"
+                    suspend fun setup(replica: Int, client: String = ip) =
+                        passwords[replica].setup(client, "", "admin", charArrayOf())
+
+                    val results = List(24) { async { setup(it % 2) } }.awaitAll()
+                    assertEquals(10, results.count { it == CloudPasswordAuth.Outcome.AlreadyConfigured })
+                    assertEquals(14, results.count { it == CloudPasswordAuth.Outcome.Limited })
+                    assertEquals(CloudPasswordAuth.Outcome.AlreadyConfigured, setup(1, "192.0.2.2"))
+
+                    val commands = peer.connectStrings().async()
+                    val key = "$CommandAdmissionRedisRoot:$namespace:ip:password:${sha256Hex(ip)}"
+                    assertTrue(commands.ttl(key).awaitRedisCancellable() in 1L..300L)
+                    assertTrue(commands.expire(key, 30L).awaitRedisCancellable())
+                    assertEquals(CloudPasswordAuth.Outcome.Limited, setup(0))
+                    assertTrue(commands.ttl(key).awaitRedisCancellable() in 1L..30L)
+                    assertTrue(commands.expire(key, 0L).awaitRedisCancellable())
+                    assertEquals(CloudPasswordAuth.Outcome.AlreadyConfigured, setup(1))
+
+                    val tokens = PostgresDeviceTokenStore(lease.database)
+                    val stores = replicas.map { CloudEnvironmentConnectStore(it, tokens, namespace) }
+                    val request = EnvironmentEnrollmentRedeemRequest(enrollmentToken = "invalid")
+                    repeat(20) {
+                        assertEquals(RedeemEnrollmentResult.InvalidOrExpired, stores[it % 2].redeem(ip, request))
+                    }
+                    for (store in stores) assertEquals(RedeemEnrollmentResult.RateLimited, store.redeem(ip, request))
+                    passwords.last()
+                }
+                assertFailsWith<IllegalStateException> {
+                    stoppedReplica.setup("192.0.2.3", "", "admin", charArrayOf())
+                }
+            }
+        }
+    }
+
+    test("bootstrap, password cookies, scoped CLI issuance, reset, 429, and AgentCli 403 against PostgreSQL") {
+        withIsolatedCloudStorage(adminPool(), prefix = "password_auth") { lease ->
+            withContext(Dispatchers.IO) {
+                val db = lease.database
                 val store = CloudAdminStore(db)
                 val tokens = PostgresDeviceTokenStore(db)
-                val registry = AgentCliCredentialRegistry()
+                val registry = lease.agentCliRegistry("password")
                 val invocation = registry.issue(
                     AgentCliHostKey(AgentId(1), "test-invocation", EnvironmentId("node"), ConnectionGeneration(1)),
                 )
@@ -73,14 +105,14 @@ val cloudPasswordAuthTest by testSuite(compartment = { CloudStorageConcurrentCom
                 val browserBody = """{"username":"admin","password":"$adminPassword"}"""
                 val cliBody = """{"username":"admin","password":"$adminPassword","role":"agent","label":"Workstation","environment_id":"node"}"""
                 val (setupPath, passwordPath, cliPath) = listOf("/auth/setup", "/auth/login/password", "/auth/cli/login/password")
-                val auth = CloudPasswordAuth(store, "code-from-log")
+                val auth = CloudPasswordAuth(store, "code-from-log", lease.redis, lease.commandAdmissionNamespace)
                 testApplication {
                     application {
                         installCloudJsonAndStatusPages()
                         routing {
                             installCloudPasswordRoutes(
                                 TestBusinessProtocolVersion,
-                                CloudBackendServerConfig(publicBaseUrl = "https://kodex.test", insecureHttp = true),
+                                lease.namespaces.serverConfig(publicBaseUrl = "https://kodex.test"),
                                 TrustedProxyAllowlist(emptyList()), db, tokens, registry, auth, BackendInstanceId("test"),
                             )
                         }

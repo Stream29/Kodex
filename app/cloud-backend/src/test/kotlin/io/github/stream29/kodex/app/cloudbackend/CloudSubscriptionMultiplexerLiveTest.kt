@@ -217,16 +217,15 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
             )
             try {
                 withTimeout(5.seconds) {
-                    session.initializeInMemory(
-                        listOf(
-                            contentItem(1L, cursor),
-                            contentItem(2L, cursor.copy(offset = 9uL)),
-                            BusinessSubscriptionItem(
-                                3L, "req-3", BusinessSubscriptionTarget(errors.id, path = mapOf("agentId" to "37")),
-                            ),
-                            BusinessSubscriptionItem(4L, "req-4", BusinessSubscriptionTarget(global.id)),
+                    val items = listOf(
+                        contentItem(1L, cursor),
+                        contentItem(2L, cursor.copy(offset = 9uL)),
+                        BusinessSubscriptionItem(
+                            3L, "req-3", BusinessSubscriptionTarget(errors.id, path = mapOf("agentId" to "37")),
                         ),
+                        BusinessSubscriptionItem(4L, "req-4", BusinessSubscriptionTarget(global.id)),
                     )
+                    assertTrue(session.reconcileFromRedis { items.initialSnapshot() })
                     val initial = List(5) { outbound.receive() }
                     val snapshots = initial.filterIsInstance<SubscriptionStreamFrame.Snapshot>()
                     assertEquals(
@@ -257,13 +256,12 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
     }
 
     test("real Jetty server and 3-connection HTTP/1.1 client multiplex 12+ streams, enforce URL token validation, and bound frame quota") {
-        coroutineScope {
+        withRedisMux { multiplexer, _, _ ->
             val bgScope = CoroutineScope(coroutineContext + SupervisorJob())
             val subscriptions = CloudBusinessSubscriptions(
                 bgScope,
                 CloudBackendServerConfig(insecureHttp = true, sseMaxPerCredential = 1),
             )
-            val multiplexer = CloudSubscriptionMultiplexer()
             val tokenActive = AtomicBoolean(true)
             val stateFlow = MutableStateFlow<TurnState>(TurnState.NotActive)
             val streamOpenCalls = AtomicInteger(0)
@@ -473,7 +471,6 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                 }
             } finally {
                 subscriptions.stop()
-                multiplexer.close()
                 bgScope.cancel()
                 server.stop(100, 1_000)
             }
@@ -588,13 +585,12 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
     }
 
     test("emits periodic keepalives even while an active substream continuously emits frames") {
-        coroutineScope {
+        withRedisMux { multiplexer, _, _ ->
             val bgScope = CoroutineScope(coroutineContext + SupervisorJob())
             val subscriptions = CloudBusinessSubscriptions(
                 bgScope,
                 CloudBackendServerConfig(insecureHttp = true, sseMaxPerCredential = 4),
             )
-            val multiplexer = CloudSubscriptionMultiplexer()
             val stateFlow = MutableStateFlow<TurnState>(TurnState.NotActive)
             val streams = testStreams(stateFlow)
 
@@ -684,7 +680,6 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
             } finally {
                 client.close()
                 subscriptions.stop()
-                multiplexer.close()
                 bgScope.cancel()
                 server.stop(100, 1_000)
             }
@@ -731,13 +726,12 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
             )
             try {
                 withTimeout(5.seconds) {
-                    session.initializeInMemory(
-                        listOf(
-                            BusinessSubscriptionItem(11L, "req-sub-internal", BusinessSubscriptionTarget(failingRoute.id)),
-                            BusinessSubscriptionItem(12L, "req-sub-conflict", BusinessSubscriptionTarget(conflictRoute.id)),
-                            BusinessSubscriptionItem(13L, "req-sub-sibling", BusinessSubscriptionTarget(siblingRoute.id)),
-                        ),
+                    val items = listOf(
+                        BusinessSubscriptionItem(11L, "req-sub-internal", BusinessSubscriptionTarget(failingRoute.id)),
+                        BusinessSubscriptionItem(12L, "req-sub-conflict", BusinessSubscriptionTarget(conflictRoute.id)),
+                        BusinessSubscriptionItem(13L, "req-sub-sibling", BusinessSubscriptionTarget(siblingRoute.id)),
                     )
+                    assertTrue(session.reconcileFromRedis { items.initialSnapshot() })
                     val initial = List(4) { outbound.receive() }
                     val subErrors = initial.filterIsInstance<SubscriptionStreamFrame.SubError>().associateBy { it.subId }
                     assertEquals(BusinessErrorCode.INTERNAL, subErrors.getValue(11L).error.code)
@@ -1081,16 +1075,25 @@ val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
     }
 
     test("the original Redis TTL reclaims the key when owner cleanup is unavailable") {
-        withRedisMux(ttlMs = 3_000L, refreshMs = 500L) { mux, namespace, redis ->
-            withLocalBusinessSse(HTTP_1_1, multiplexer = mux) { fixture, client ->
-                val key = client.openMux(fixture).use { stream ->
-                    val key = muxKey(namespace, stream.opened())
-                    mux.close() // No further renewal or UNLINK, modeling the missing owner cleanup.
-                    key
+        withTwoMuxRedisClients { owner, observer ->
+            val namespace = UUID.randomUUID().toString()
+            val redis = observer.connectStrings().async()
+            CloudSubscriptionMultiplexer(owner, namespace, 3_000L, 500.milliseconds).use { mux ->
+                withLocalBusinessSse(HTTP_1_1, multiplexer = mux) { fixture, client ->
+                    val key = client.openMux(fixture).use { stream ->
+                        val key = muxKey(namespace, stream.opened())
+                        val initialTtl = redis.pttl(key).awaitRedisCancellable()
+                        assertTrue(initialTtl in 1L..3_000L, "Expected an expiring stream before owner shutdown, PTTL=$initialTtl")
+                        // Closing the mux alone no longer takes down the owner's shared Redis connection.
+                        owner.close()
+                        assertTrue(owner.isClosed)
+                        key
+                    }
+                    awaitSseState(2.seconds) { fixture.subscriptions.snapshot().open == 0 }
+                    val remainingTtl = redis.pttl(key).awaitRedisCancellable()
+                    assertTrue(remainingTtl in 1L..3_000L, "Expected TTL fallback after owner shutdown, PTTL=$remainingTtl")
+                    awaitMuxRedis { redis.pttl(key).awaitRedisCancellable() == -2L }
                 }
-                awaitSseState(2.seconds) { fixture.subscriptions.snapshot().open == 0 }
-                assertTrue(redis.pttl(key).awaitRedisCancellable() in 1L..3_000L)
-                awaitMuxRedis { redis.pttl(key).awaitRedisCancellable() == -2L }
             }
         }
     }
@@ -1165,17 +1168,18 @@ private suspend fun awaitMuxRedis(check: suspend () -> Boolean) = withTimeout(6.
     while (!check()) delay(20.milliseconds)
 }
 
+private fun List<BusinessSubscriptionItem>.initialSnapshot() =
+    RedisDesiredSnapshot(0L, associateBy { it.subId }, maxOf { it.subId })
+
 private suspend fun withRedisMux(
     ttlMs: Long = DefaultStreamRedisTtlMs,
     refreshMs: Long = DefaultStreamRedisRefreshInterval.inWholeMilliseconds,
-    block: suspend (CloudSubscriptionMultiplexer, String, RedisAsyncCommands<String, String>) -> Unit,
+    block: suspend CoroutineScope.(CloudSubscriptionMultiplexer, String, RedisAsyncCommands<String, String>) -> Unit,
 ) = withEphemeralMuxRedis { uri ->
     SharedRedisClient.open(RedisConnectionConfig(uri)).use { shared ->
         val namespace = UUID.randomUUID().toString()
-        shared.connectStrings().use { connection ->
-            CloudSubscriptionMultiplexer(shared, namespace, ttlMs, refreshMs.milliseconds).use { mux ->
-                block(mux, namespace, connection.async())
-            }
+        CloudSubscriptionMultiplexer(shared, namespace, ttlMs, refreshMs.milliseconds).use { mux ->
+            coroutineScope { block(mux, namespace, shared.connectStrings().async()) }
         }
     }
 }

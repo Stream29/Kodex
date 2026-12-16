@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.mcp.impl.McpOAuthPendingContext
@@ -20,17 +21,20 @@ import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.server.BackendOAuth
 import io.github.stream29.kodex.rpc.server.OAuthTargetControl
-import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.ktor.http.Url
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -49,6 +53,7 @@ private const val interactive = "attempt_id NOT LIKE 'refresh:%'"
 private const val live = "$interactive AND status IN ('PENDING','EXCHANGING') AND expires_at > clock_timestamp()"
 private val retention = OAuthAttemptTerminalRetention.inWholeSeconds
 private val random = SecureRandom()
+private val oauthAttemptLogger = KotlinLogging.logger {}
 
 private inline fun <T> JdbcTransaction.statement(sql: String, vararg args: Any?, block: (PreparedStatement) -> T): T =
     (connection.connection as Connection).prepareStatement(sql).use { stmt ->
@@ -88,30 +93,30 @@ internal class PostgresOAuthAttemptStore(
     private val database: PostgresDatabase,
     private val oauth: BackendOAuth,
     private val publicBaseUrl: String?,
-    private val redis: SharedRedisClient?,
+    private val redis: SharedRedisClient,
     private val namespace: String,
     private val ensureAdmission: () -> Unit,
 ) : OAuthTargetControl, AutoCloseable {
-    private val bus = redis?.let { RedisPubSubBus(it) }
+    private val stopped = Job()
     private fun channel(ref: AttemptRef) = "kodex:oauth:$namespace:${ref.value}"
 
     init { oauth.attempts = this }
 
     override fun close() {
         if (oauth.attempts === this) oauth.attempts = null
-        bus?.close()
+        stopped.complete()
     }
 
     private suspend fun changed(ref: AttemptRef) {
-        if (redis == null) return
         try {
-            withTimeoutOrNull(1500L) {
-                redis.connectStrings().use { it.async().publish(channel(ref), "changed").awaitRedisCancellable() }
+            val delivered = withTimeoutOrNull(1500L) {
+                redis.connectStrings().async().publish(channel(ref), "changed").awaitRedisCancellable()
             }
+            if (delivered == null) oauthAttemptLogger.warn { "OAuth attempt wakeup timed out after commit." }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            // Notification is a hint. Every observer also rereads PG on its own deadline.
+        } catch (failure: Exception) {
+            oauthAttemptLogger.warn { "OAuth attempt wakeup failed after commit: ${failure.javaClass.simpleName}" }
         }
     }
 
@@ -307,35 +312,36 @@ internal class PostgresOAuthAttemptStore(
     }
 
     fun observe(ref: AttemptRef): Flow<OAuthAttemptState> = flow {
-        var previous = read(ref)
-        emit(previous)
-        if (previous is OAuthAttemptState.Terminal) return@flow
         coroutineScope {
             val wake = Channel<Unit>(Channel.CONFLATED)
-            val subscription = bus?.let {
-                launch {
+            val subscription = launch {
+                while (isActive && stopped.isActive) {
                     try {
-                        it.withSubscription(channel(ref)) { messages ->
+                        redis.bus.withSubscription(channel(ref), capacity = 1, until = stopped) { messages ->
                             wake.trySend(Unit)
                             for (message in messages) wake.trySend(Unit)
                         }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        // PG fallback remains live while Redis is unavailable.
+                    } catch (failure: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        oauthAttemptLogger.warn { "OAuth subscription interrupted: ${failure.javaClass.simpleName}" }
                     }
+                    if (stopped.isActive) delay(1000L)
                 }
             }
             try {
-                while (previous !is OAuthAttemptState.Terminal) {
+                var previous: OAuthAttemptState? = null
+                while (stopped.isActive) {
+                    // Read after SUBSCRIBE, or on the device-code poll deadline if Redis is down.
+                    withTimeoutOrNull(1000L) { wake.receive() }
+                    if (!stopped.isActive) break
                     if (previous == OAuthAttemptState.WaitingForCallback) poll(ref)
                     val current = read(ref)
                     if (current != previous) emit(current)
+                    if (current is OAuthAttemptState.Terminal) break
                     previous = current
-                    if (current !is OAuthAttemptState.Terminal) withTimeoutOrNull(1000L) { wake.receive() }
                 }
             } finally {
-                subscription?.cancel()
+                subscription.cancel()
             }
         }
     }

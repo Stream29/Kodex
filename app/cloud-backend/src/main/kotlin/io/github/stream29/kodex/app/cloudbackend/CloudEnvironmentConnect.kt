@@ -16,7 +16,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemPath
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemRequest
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemResponse
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
@@ -67,7 +66,6 @@ import java.util.zip.GZIPInputStream
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
-import kotlin.time.Instant
 
 internal object CloudBackendBuildInfo {
     val version: String by lazy {
@@ -101,16 +99,15 @@ internal sealed interface RedeemEnrollmentResult {
 }
 
 internal class CloudEnvironmentConnectStore(
-    private val sharedRedis: SharedRedisClient?,
+    private val redis: SharedRedisClient,
     private val tokenStore: PostgresDeviceTokenStore,
-    namespace: String = "default",
+    namespace: String,
     private val clock: Clock = Clock.System,
     private val ttl: Duration = 15.minutes,
 ) {
-    private val keyPrefix = "kodex:env-connect:${namespace.trim()}"
+    private val keyPrefix = "kodex:env-connect:$namespace"
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = true }
-    private val fallback = ConcurrentHashMap<String, StoredEnvironmentEnrollment>()
-    private val rateLimiter = ConcurrentHashMap<String, ArrayDeque<Long>>()
+    private val rateLimiter = CloudIpAttemptLimiter(redis, namespace, "enrollment", 20, 1.minutes)
 
     suspend fun issueConnectCommand(
         backendBaseUrl: String,
@@ -125,8 +122,7 @@ internal class CloudEnvironmentConnectStore(
         require(cleanBaseUrl.isNotBlank()) { "Public backend URL is required to issue an environment connect command." }
 
         val token = "kdex_enr_${randomUrlSafeToken(24)}"
-        val now = clock.now()
-        val expiresAt = now + ttl
+        val expiresAt = clock.now() + ttl
         val stored = StoredEnvironmentEnrollment(
             displayName = cleanName,
             foreground = request.foreground,
@@ -134,16 +130,9 @@ internal class CloudEnvironmentConnectStore(
             expiresAtEpochMillis = expiresAt.toEpochMilliseconds(),
         )
         val key = "$keyPrefix:${sha256Hex(token)}"
-        if (sharedRedis != null) {
-            val ttlSeconds = ttl.inWholeSeconds.coerceAtLeast(1L)
-            sharedRedis.connectStrings().use { conn ->
-                conn.async().setex(key, ttlSeconds, json.encodeToString(StoredEnvironmentEnrollment.serializer(), stored))
-                    .awaitRedisCancellable()
-            }
-        } else {
-            pruneFallback(now.toEpochMilliseconds())
-            fallback[key] = stored
-        }
+        val ttlSeconds = ttl.inWholeSeconds.coerceAtLeast(1L)
+        redis.connectStrings().async().setex(key, ttlSeconds, json.encodeToString(StoredEnvironmentEnrollment.serializer(), stored))
+            .awaitRedisCancellable()
 
         val unixArgs = buildList {
             add("--token")
@@ -176,26 +165,18 @@ internal class CloudEnvironmentConnectStore(
         clientIp: String,
         request: EnvironmentEnrollmentRedeemRequest,
     ): RedeemEnrollmentResult {
-        val nowMillis = clock.now().toEpochMilliseconds()
-        if (!allowIp(clientIp, nowMillis)) return RedeemEnrollmentResult.RateLimited
+        if (!rateLimiter.tryAcquire(clientIp)) return RedeemEnrollmentResult.RateLimited
 
         val token = request.enrollmentToken.trim()
         if (token.isBlank() || token.any { it.isWhitespace() || it.isISOControl() }) {
             return RedeemEnrollmentResult.InvalidOrExpired
         }
         val key = "$keyPrefix:${sha256Hex(token)}"
-        val stored = if (sharedRedis != null) {
-            sharedRedis.connectStrings().use { conn ->
-                conn.async().getdel(key).awaitRedisCancellable()
-            }?.let { raw ->
-                runCatching { json.decodeFromString(StoredEnvironmentEnrollment.serializer(), raw) }.getOrNull()
-            }
-        } else {
-            pruneFallback(nowMillis)
-            fallback.remove(key)
+        val stored = redis.connectStrings().async().getdel(key).awaitRedisCancellable()?.let { raw ->
+            runCatching { json.decodeFromString(StoredEnvironmentEnrollment.serializer(), raw) }.getOrNull()
         } ?: return RedeemEnrollmentResult.InvalidOrExpired
 
-        if (stored.expiresAtEpochMillis <= nowMillis) return RedeemEnrollmentResult.InvalidOrExpired
+        if (stored.expiresAtEpochMillis <= clock.now().toEpochMilliseconds()) return RedeemEnrollmentResult.InvalidOrExpired
 
         val candidateTargetName = runCatching {
             normalizeOptionalEnvironmentDisplayName(request.displayName)
@@ -221,27 +202,6 @@ internal class CloudEnvironmentConnectStore(
                 backendUrl = stored.backendUrl,
             ),
         )
-    }
-
-    private fun allowIp(clientIp: String, nowMillis: Long): Boolean {
-        val key = clientIp.trim().ifEmpty { "unknown" }
-        val deque = rateLimiter.computeIfAbsent(key) { ArrayDeque() }
-        synchronized(deque) {
-            val cutoff = nowMillis - 60_000L
-            while (deque.isNotEmpty() && deque.first() <= cutoff) {
-                deque.removeFirst()
-            }
-            if (deque.size >= 20) return false
-            deque.addLast(nowMillis)
-            return true
-        }
-    }
-
-    private fun pruneFallback(nowMillis: Long) {
-        val iter = fallback.entries.iterator()
-        while (iter.hasNext()) {
-            if (iter.next().value.expiresAtEpochMillis <= nowMillis) iter.remove()
-        }
     }
 }
 

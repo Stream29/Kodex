@@ -43,11 +43,14 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.sql.Connection
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -83,7 +86,7 @@ val oauthDomainTest by testSuite(compartment = { CloudStorageConcurrentCompartme
                 issuer.startSuspend(wait = false)
                 try {
                     val origin = "http://127.0.0.1:${issuer.engine.resolvedConnectors().single().port}"
-                    // B starts before registration and has no settings notification subscription.
+                    // B starts before registration; callbacks must see A's committed settings.
                     fixture.replica { other, b ->
                         fixture.replica { services, a ->
                             val settings = services.global.getSettings()
@@ -111,7 +114,9 @@ val oauthDomainTest by testSuite(compartment = { CloudStorageConcurrentCompartme
                                     assertEquals(HttpStatusCode.BadRequest, client.get(callback).status)
                                 }
                                 assertEquals(1, exchanges.get())
-                                val saved = checkNotNull(PostgresUnifiedSettingsPersistence(lease.database).read())
+                                val saved = checkNotNull(
+                                    PostgresUnifiedSettingsPersistence(lease.database, lease.redis, lease.commandAdmissionNamespace).read(),
+                                )
                                 val server = assertIs<McpServerConfiguration.StreamableHttp>(saved.backend.mcpServers["sample"])
                                 assertEquals("fixture-access", assertIs<McpOAuthConfiguration.Initialized>(server.oauth).accessToken.value)
                                 withBearerBusinessHttpClient(base, token, TestBusinessProtocolVersion, { cfg ->
@@ -202,7 +207,7 @@ private class OAuthFixture(
     val redis: SharedRedisClient,
     val namespaces: CloudRedisNamespaces,
 ) {
-    val tokens = PostgresDeviceTokenStore(database)
+    private val namespace = namespaces.commandAdmissionNamespace
     val login = FixtureLogin()
 
     suspend fun transition(ref: AttemptRef, assignments: String) = database.suspendTransaction {
@@ -225,13 +230,13 @@ private class OAuthFixture(
             createClient = { mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) } } },
             turnStore = InMemoryTurnStore(),
             providerRepository = PostgresProviderRepository(database),
-            settingsPersistence = PostgresUnifiedSettingsPersistence(database),
+            settingsPersistence = PostgresUnifiedSettingsPersistence(database, redis, namespace),
             createPersistence = { owner, deps, admission ->
                 createPostgresBackendPersistence(owner, database, deps, admission, environmentBridge = bridge)
             },
         ) { services ->
             PostgresOAuthAttemptStore(
-                database, services.oauth, externalBase, redis, namespaces.commandAdmissionNamespace, services::ensureAdmission,
+                database, services.oauth, externalBase, redis, namespace, services::ensureAdmission,
             ).use {
                 block(services, it)
             }
@@ -242,15 +247,24 @@ private class OAuthFixture(
         kotlinx.coroutines.coroutineScope {
             val config = namespaces.serverConfig()
             val proxies = validateTransportConfig(config)
-            val registry = AgentCliCredentialRegistry()
+            val replicaId = UUID.randomUUID().toString()
+            val registry = AgentCliCredentialRegistry(redis, namespace, replicaId)
+            val onRevoked = authRevocationPublisher(redis, namespace)
+            val tokens = PostgresDeviceTokenStore(database, onRevoked = onRevoked)
             val token = tokens.createToken("oauth-operator")
-            val admin = CloudAdminStore(database)
-            val password = CloudPasswordAuth(admin, null)
-            val hub = EnvironmentConnectionHub(tokens, config.environmentHub, { "" }, agentCliRegistry = registry)
+            val admin = CloudAdminStore(database, onRevoked = onRevoked)
+            val password = CloudPasswordAuth(admin, null, redis, namespace)
+            val hub = EnvironmentConnectionHub(
+                tokens, config.environmentHub, agentCliRegistry = registry,
+                redis = redis, bus = redis.bus, namespace = namespace, replicaId = replicaId,
+            )
             val passkey = CloudPasskeyAuth(admin, CloudPasskeyStore(database), tokens, hub.backendInstanceId)
             val subscriptions = CloudBusinessSubscriptions(this, config)
-            val access = CloudAccessOperationsImpl(tokens, passkey.store, admin, password, "fixture", subscriptions::revokeDevice)
-            val admission = CloudCommandAdmission(redis, namespaces.commandAdmissionNamespace)
+            val access = CloudAccessOperationsImpl(
+                tokens, passkey.store, admin, password, "fixture", subscriptions::revokeDevice,
+                connectStore = CloudEnvironmentConnectStore(redis, tokens, namespace),
+            )
+            val admission = CloudCommandAdmission(redis, namespace)
             val authentication = CloudBusinessAuthentication(TestBusinessProtocolVersion, config, proxies, database, tokens, registry) { false }
             val server = embeddedServer(Jetty, configure = {
                 configureCloudJetty()
@@ -261,22 +275,29 @@ private class OAuthFixture(
                 installCloudCallObservabilityAndCompression()
                 installCloudSecurityAndAuthPlugins(config, proxies, database, tokens, registry)
                 routing {
-                    installCloudHttpRoutes(TestBusinessProtocolVersion, config, proxies, database, tokens, registry,
+                    installCloudHttpRoutes(TestBusinessProtocolVersion, config, redis, proxies, database, tokens, registry,
                         admin, password, passkey, CloudDeviceAuth(database, tokens), hub, attempts,
-                        subscriptions::revokeBrowser, { true }, { true })
+                        onBrowserSessionRevoked = subscriptions::revokeBrowser, checkRedisReady = { redis.ping() },
+                        checkTurnWakeupWorkerReady = { true })
                     installCloudBusinessRoutes(authentication, subscriptions, admission, access = { access }) {
                         registerGlobalDomains(services)
                         registerOAuthDomains(attempts)
                     }
                 }
             }
+            val notice = launch { listenForAuthRevocations(redis.bus, namespace) { subscriptions.reverifyActive() } }
             try {
                 server.startSuspend(wait = false)
                 block("http://127.0.0.1:${server.engine.resolvedConnectors().single().port}", token.plaintextToken)
             } finally {
                 withContext(NonCancellable) {
+                    notice.cancelAndJoin()
                     subscriptions.stop()
-                    server.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
+                    try {
+                        server.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
+                    } finally {
+                        hub.closeAll()
+                    }
                 }
             }
         }

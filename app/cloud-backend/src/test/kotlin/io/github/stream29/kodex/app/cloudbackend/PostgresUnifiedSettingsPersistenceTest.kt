@@ -9,14 +9,14 @@ import io.github.stream29.kodex.mcp.contract.McpOAuthClient
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration.Initialized
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration.StreamableHttp
-import io.github.stream29.kodex.utils.redis.RedisPubSubBus
+import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
-import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
@@ -42,9 +42,9 @@ val postgresUnifiedSettingsPersistenceTest by testSuite(
     val redis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
 
     test("empty reads are pure and concurrent insert and update each admit one writer, including ABA") {
-        withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "settings_cas", enableReadOnlyPool = false) { database, _ ->
-            val first = PostgresUnifiedSettingsPersistence(database)
-            val second = PostgresUnifiedSettingsPersistence(database)
+        withIsolatedCloudStorage(adminPool(), redis(), prefix = "settings_cas") { lease ->
+            val first = PostgresUnifiedSettingsPersistence(lease.database, lease.redis, lease.commandAdmissionNamespace)
+            val second = PostgresUnifiedSettingsPersistence(lease.database, lease.redis, lease.commandAdmissionNamespace)
             val defaults = UnifiedSettings(defaultBackendSettings(), CliFrontendSettings())
             assertEquals(defaults, first.load(defaults))
             assertNull(second.read())
@@ -64,8 +64,9 @@ val postgresUnifiedSettingsPersistenceTest by testSuite(
 
     test("Postgres cloud_settings persists both projections, adopts a conflicting revision and denies read-only SQL") {
         withTimeout(45.seconds) {
-            withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "settings", enableReadOnlyPool = true) { database, _ ->
-                val persistence = PostgresUnifiedSettingsPersistence(database)
+            withIsolatedCloudStorage(adminPool(), redis(), prefix = "settings", enableReadOnlyPool = true) { lease ->
+                val database = lease.database
+                val persistence = PostgresUnifiedSettingsPersistence(database, lease.redis, lease.commandAdmissionNamespace)
                 val defaults = defaultBackendSettings()
                 val store = UnifiedSettingsStore.open(persistence, defaults)
                 assertEquals(defaults, store.current.backend)
@@ -123,13 +124,12 @@ val postgresUnifiedSettingsPersistenceTest by testSuite(
 
     test("two replicas share one exchange, tolerate CAS races, and refresh again with an unchanged refresh token") {
         withTimeout(30.seconds) {
-            redis().withBorrowedRedis { client ->
-            withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "settings_refresh", enableReadOnlyPool = false) { db, _ ->
-                val namespace = UUID.randomUUID().toString()
-                RedisPubSubBus(client).use { a ->
-                    RedisPubSubBus(client).use { b ->
-                        val first = PostgresUnifiedSettingsPersistence(db, client, a, namespace)
-                        val second = PostgresUnifiedSettingsPersistence(db, client, b, namespace)
+            withIsolatedCloudStorage(adminPool(), redis(), prefix = "settings_refresh") { lease ->
+                SharedRedisClient.open(RedisConnectionConfig(lease.redisUri)).use { peerRedis ->
+                    coroutineScope {
+                        val namespace = lease.commandAdmissionNamespace
+                        val first = PostgresUnifiedSettingsPersistence(lease.database, lease.redis, namespace)
+                        val second = PostgresUnifiedSettingsPersistence(lease.database, peerRedis, namespace)
                         val old = Initialized(
                             client = McpOAuthClient(clientId = "fixture"),
                             resolvedAuthorizationEndpoint = "https://fixture.test/authorize",
@@ -195,7 +195,6 @@ val postgresUnifiedSettingsPersistenceTest by testSuite(
                         }
                     }
                 }
-            }
             }
         }
     }

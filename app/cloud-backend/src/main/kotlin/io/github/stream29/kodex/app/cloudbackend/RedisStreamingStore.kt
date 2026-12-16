@@ -23,14 +23,12 @@ import io.lettuce.core.Limit
 import io.lettuce.core.Range
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.api.StatefulRedisConnection
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -67,17 +65,15 @@ internal interface StreamingLogBackend {
  * In particular, neither a raw Head change nor a provider's moving write CAS is a retirement.
  */
 internal class RedisStreamingStore(
-    private val sharedRedis: SharedRedisClient,
+    private val redis: SharedRedisClient,
     private val turnStore: RedisTurnStoreHandle,
     keyPrefix: String = "kodex:streaming:v1",
     private val retention: Duration = StreamingContentRetention,
     private val readFallbackInterval: Duration = 1.seconds,
+    private val bus: RedisPubSubBus = redis.bus,
 ) : StreamingLogBackend, AutoCloseable {
     private val keyPrefix = keyPrefix.trimEnd(':')
-    private val closed = AtomicBoolean()
-    private val connectionLock = Mutex()
-    private val bus = RedisPubSubBus(sharedRedis)
-    @Volatile private var connection: StatefulRedisConnection<String, String>? = null
+    private val closed = CompletableDeferred<Unit>()
 
     init {
         require(this.keyPrefix.isNotBlank() && retention.inWholeMilliseconds > 0 && readFallbackInterval.isPositive())
@@ -162,7 +158,7 @@ internal class RedisStreamingStore(
 
     fun follow(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> = flow {
         val key = key(agentId, cursor)
-        bus.withSubscription(wakeup(key), capacity = Channel.CONFLATED, onBufferOverflow = BufferOverflow.SUSPEND) { notifications ->
+        bus.withSubscription(wakeup(key), Channel.CONFLATED, BufferOverflow.SUSPEND, until = closed) { notifications ->
             // Subscribe before the high-water read; notifications carry no content or cursor.
             requireCurrent(agentId, cursor)
             val async = connection().async()
@@ -173,7 +169,7 @@ internal class RedisStreamingStore(
             if (cursor.offset > highWater) rejectBusiness(BusinessErrorCode.OFFSET_OUT_OF_RANGE)
             emit(StreamingContentFrame.Snapshot(cursor, highWater))
             var next = cursor.offset
-            while (!closed.get()) {
+            while (!closed.isCompleted) {
                 requireCurrent(agentId, cursor)
                 val batch = if (next == ULong.MAX_VALUE) emptyList() else async.xrange(
                     key, Range.create(id(next + 1uL), "+"), Limit.from(64),
@@ -218,20 +214,12 @@ internal class RedisStreamingStore(
     private fun id(sequence: ULong): String = "1-$sequence"
     private fun sequence(id: String): ULong = id.substringAfter("1-").toULong()
 
-    private suspend fun connection(): StatefulRedisConnection<String, String> = connectionLock.withLock {
-        check(!closed.get()) { "Streaming store is closed." }
-        connection?.takeIf { it.isOpen } ?: sharedRedis.connectStrings().also {
-            connection = it
-            if (closed.get()) {
-                it.closeAsync()
-                error("Streaming store is closed.")
-            }
-        }
+    private suspend fun connection(): StatefulRedisConnection<String, String> {
+        check(!closed.isCompleted) { "Streaming store is closed." }
+        return redis.connectStrings()
     }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        bus.close()
-        connection?.closeAsync()
+        closed.complete(Unit)
     }
 }

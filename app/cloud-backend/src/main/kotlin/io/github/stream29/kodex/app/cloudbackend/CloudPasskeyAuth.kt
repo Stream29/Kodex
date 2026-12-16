@@ -173,15 +173,14 @@ internal class CloudPasskeyAuth(
 
     fun registerOptions(rp: PasskeyRelyingParty, owner: String, label: String): PasskeyRegistrationOptions? {
         val admin = adminStore.read() ?: return null
-        val existing = store.list()
-        if (existing.size >= MaxPasskeys) return null
+        val existing = store.credentialIds()
         val challenge = issue(admin, rp, PasskeyRegistration(owner, label)) ?: return null
         return PasskeyRegistrationOptions(
             challenge,
             PasskeyRegistrationOptions.Rp(rp.id),
             PasskeyRegistrationOptions.User(WebAuthnB64.encodeToString(userHandle), admin.username),
             WebAuthnAlgorithms.map { PasskeyRegistrationOptions.Algorithm(it.value) },
-            existing.map { PasskeyRegistrationOptions.Descriptor(it.id) },
+            existing.map { PasskeyRegistrationOptions.Descriptor(it) },
         )
     }
 

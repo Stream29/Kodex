@@ -47,6 +47,10 @@ internal class CloudPasskeyStore(private val database: PostgresDatabase, private
             }
     }
 
+    fun credentialIds(): List<String> = database.transaction {
+        with(CloudWebAuthnCredentialsTable) { select(credentialId).map { it[credentialId] } }
+    }
+
     fun list(): List<PasskeyInfo> = database.transaction {
         with(CloudWebAuthnCredentialsTable) {
             select(credentialId, label, createdAt, lastUsedAt)
@@ -68,8 +72,6 @@ internal class CloudPasskeyStore(private val database: PostgresDatabase, private
         transports: List<String>,
         aaguid: String?,
     ): PasskeyInfo? = with(transaction) {
-        // Called with the single admin row locked; limits registration and creation-option size.
-        if (CloudWebAuthnCredentialsTable.selectAll().limit(MaxPasskeys).count() >= MaxPasskeys) return@with null
         val now = clock.now()
         val inserted = CloudWebAuthnCredentialsTable.insertIgnore {
             it[credentialId] = id
@@ -96,5 +98,3 @@ internal class CloudPasskeyStore(private val database: PostgresDatabase, private
         } == 1
     }
 }
-
-internal const val MaxPasskeys = 32

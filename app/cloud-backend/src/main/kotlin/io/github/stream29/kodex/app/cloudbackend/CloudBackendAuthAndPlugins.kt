@@ -274,7 +274,10 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
                 if (rawToken.isEmpty()) {
                     return@authenticate rejectAuth(HttpStatusCode.Unauthorized, "EnvironmentAgent Bearer token is required.")
                 }
-                if (agentCliRegistry.verify(rawToken) != null) {
+                if (agentCliRegistry.isCliToken(rawToken)) {
+                    if (agentCliRegistry.verify(rawToken) == null) {
+                        return@authenticate rejectAuth(HttpStatusCode.Unauthorized, "Invalid or revoked AgentCli token.")
+                    }
                     return@authenticate rejectAuth(
                         HttpStatusCode.Forbidden,
                         "Token role ${TokenRole.AgentCli} is forbidden on $AgentConnectWebSocketPath.",
@@ -317,7 +320,8 @@ internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
         ?.blob
         ?.trim()
     if (!bearer.isNullOrEmpty()) {
-        agentCliRegistry.verify(bearer)?.let { activeCli ->
+        if (agentCliRegistry.isCliToken(bearer)) {
+            val activeCli = agentCliRegistry.verify(bearer) ?: return null
             return AuthenticatedPrincipal(
                 tokenId = activeCli.credentialId,
                 label = null,

@@ -139,12 +139,13 @@ val cloudDeviceAuthTest by testSuite(compartment = { CloudStorageConcurrentCompa
     }
 
     test("authorize from a browser session, enforce role and Origin, and persist only a claimed scoped token") {
-        withIsolatedAuthDatabase(adminPool()) { database ->
+        withIsolatedCloudStorage(adminPool(), prefix = "device_auth") { lease ->
             withContext(Dispatchers.IO) {
-            val config = CloudBackendServerConfig(publicBaseUrl = DeviceTestOrigin, insecureHttp = true)
+            val database = lease.database
+            val config = lease.namespaces.serverConfig(publicBaseUrl = DeviceTestOrigin, insecureHttp = true)
             val proxies = TrustedProxyAllowlist(emptyList())
             val tokens = PostgresDeviceTokenStore(database)
-            val registry = AgentCliCredentialRegistry()
+            val registry = lease.agentCliRegistry("device")
             val auth = CloudDeviceAuth(database, tokens)
             val session = database.transaction { tokens.insertBrowserSession(this, null, BrowserAuthMethod.Password, 3600) }
             val environmentBearer = tokens.createToken("Existing daemon", TokenRole.EnvironmentAgent, EnvironmentId("existing"))

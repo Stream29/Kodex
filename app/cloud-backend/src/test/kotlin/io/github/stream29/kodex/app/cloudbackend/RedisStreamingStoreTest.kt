@@ -126,7 +126,7 @@ val activeTextDomainTest by testSuite(compartment = { CloudStorageConcurrentComp
                 val reader = async { collect(stream, 2, ready) }
                 ready.await()
                 val frame = StreamingDelta.PartStarted(0u)
-                redis.connectStrings().use { raw ->
+                redis.connectStrings().let { raw ->
                     // Append without publishing to simulate a lost notification after the handshake.
                     raw.async().xadd(key(stream), io.lettuce.core.XAddArgs().id("1-1"),
                         mapOf("delta" to BusinessJson.encode(StreamingDelta.serializer(), frame))).awaitRedisCancellable()
@@ -150,7 +150,7 @@ val activeTextDomainTest by testSuite(compartment = { CloudStorageConcurrentComp
             val (lease, stream) = activate()
             assertEquals(RedisTurnStreamAppendResult.Appended(1uL), store.append(agent, lease, stream.streamingCursor(), StreamingDelta.PartStarted(0u)))
             assertEquals(RedisTurnStreamAppendResult.Appended(2uL), store.append(agent, lease, stream.streamingCursor(1uL), StreamingDelta.PartEnded(0u)))
-            redis.connectStrings().use { raw -> raw.async().xdel(key(stream), "1-1").awaitRedisCancellable() }
+            redis.connectStrings().async().xdel(key(stream), "1-1").awaitRedisCancellable()
             val seen = mutableListOf<StreamingContentFrame>()
             val failure = assertFailsWith<BusinessRejected> {
                 store.follow(agent, stream.streamingCursor()).toList(seen)
@@ -163,7 +163,7 @@ val activeTextDomainTest by testSuite(compartment = { CloudStorageConcurrentComp
     test("active renewal preserves a quiet flow; ownership loss and eviction are distinct") {
         withStreamingRedis(sharedRedis(), retention = 1.seconds) {
             val (lease, stream) = activate()
-            redis.connectStrings().use { raw ->
+            redis.connectStrings().let { raw ->
                 val commands = raw.async()
                 commands.pexpire(key(stream), 100).awaitRedisCancellable()
                 assertTrue(store.renew(agent, lease, stream))
@@ -246,7 +246,7 @@ val activeTextDomainTest by testSuite(compartment = { CloudStorageConcurrentComp
                         turnsCounter.appendBatchSizes.drop(beforeBatches),
                         "Multi-delta event must execute in exactly 1 Redis Lua RTT with all 3 deltas batched",
                     )
-                    redis.connectStrings().use { raw ->
+                    redis.connectStrings().let { raw ->
                         assertEquals(5L, raw.async().xlen(key(stream)).awaitRedisCancellable())
                     }
                     assertEquals(

@@ -124,9 +124,41 @@ val cloudPasskeyAuthTest by testSuite(compartment = { CloudStorageConcurrentComp
         }
     }
 
-    test("HTTP WebAuthn registers a public key, verifies real assertions, and rejects replay, cross-origin and counter rollback") {
-        withIsolatedAuthDatabase(adminPool()) { db ->
+    test("a 33rd distinct passkey registers and authenticates across replicas without dropping exclusions") {
+        val pool = adminPool()
+        withIsolatedAuthDatabase(pool) { db ->
             withContext(Dispatchers.IO) {
+                openBoundedReadOnlyCopy(db, pool.postgres.credentials).use { peer ->
+                    val rp = PasskeyRelyingParty("https://kodex.test", "kodex.test")
+                    val backendId = BackendInstanceId("passkey-test")
+                    val admin = CloudAdminStore(db)
+                    assertTrue(admin.initialize("admin", "initial"))
+                    val a = CloudPasskeyAuth(admin, CloudPasskeyStore(db), PostgresDeviceTokenStore(db), backendId)
+                    val b = CloudPasskeyAuth(
+                        CloudAdminStore(peer), CloudPasskeyStore(peer), PostgresDeviceTokenStore(peer), backendId,
+                    )
+                    val ids = mutableSetOf<String>()
+                    val keys = List(33) { index ->
+                        val options = assertNotNull(a.registerOptions(rp, "operator", "Key $index"))
+                        assertEquals(ids, options.excludeCredentials.map { it.id }.toSet())
+                        val key = VirtualPasskey(rp, options.user.id)
+                        val saved = assertNotNull(b.register(rp, "operator", key.register(options.challenge)))
+                        assertEquals(key.id, saved.id)
+                        assertTrue(ids.add(saved.id))
+                        key
+                    }
+                    assertEquals(ids, a.store.list().map { it.id }.toSet())
+                    val challenge = assertNotNull(b.loginOptions(rp)).challenge
+                    assertNotNull(a.login(rp, keys.last().assert(challenge, 1), 60))
+                }
+            }
+        }
+    }
+
+    test("HTTP WebAuthn registers a public key, verifies real assertions, and rejects replay, cross-origin and counter rollback") {
+        withIsolatedCloudStorage(adminPool(), prefix = "passkey_auth") { lease ->
+            withContext(Dispatchers.IO) {
+            val db = lease.database
             val rp = PasskeyRelyingParty("https://macbook-pro:8443", "macbook-pro")
             val admin = CloudAdminStore(db)
             assertTrue(admin.initialize("admin", AdminPasswordHash.hash("realistic admin password".toCharArray())))
@@ -135,7 +167,7 @@ val cloudPasskeyAuthTest by testSuite(compartment = { CloudStorageConcurrentComp
             val backendId = BackendInstanceId("passkey-test")
             val store = CloudPasskeyStore(db)
             val auth = CloudPasskeyAuth(admin, store, tokens, backendId)
-            val registry = AgentCliCredentialRegistry()
+            val registry = lease.agentCliRegistry("passkey")
             val agent = registry.issue(AgentCliHostKey(AgentId(1), "inv", EnvironmentId("node"), ConnectionGeneration(1)))
             testApplication {
                 application {
@@ -143,8 +175,8 @@ val cloudPasskeyAuthTest by testSuite(compartment = { CloudStorageConcurrentComp
                     routing {
                         installCloudPasskeyRoutes(
                             TestBusinessProtocolVersion,
-                            CloudBackendServerConfig(publicBaseUrl = rp.origin, insecureHttp = true),
-                            TrustedProxyAllowlist(emptyList()), db, tokens, registry, auth, backendId,
+                            lease.namespaces.serverConfig(publicBaseUrl = rp.origin),
+                            TrustedProxyAllowlist(emptyList()), db, tokens, registry, auth, backendId, lease.redis,
                         )
                     }
                 }
@@ -217,7 +249,7 @@ val cloudPasskeyAuthTest by testSuite(compartment = { CloudStorageConcurrentComp
 
 private class VirtualPasskey(private val rp: PasskeyRelyingParty, private val userHandle: String) {
     private val key = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
-    private val rawId = "virtual-passkey-credential".encodeToByteArray()
+    private val rawId = sha256(key.public.encoded)
     val id = b64(rawId)
 
     fun register(challenge: String): PasskeyVerifyRequest {

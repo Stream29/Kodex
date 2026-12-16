@@ -25,9 +25,10 @@ public class PostgresDeviceTokenStore(
     private val database: PostgresDatabase,
     private val clock: Clock = Clock.System,
     touchMinIntervalMillis: Long = DefaultTokenTouchMinIntervalMillis,
+    private val onRevoked: () -> Unit = {},
 ) {
-    private val tokens = CloudAuthTokenStore(database, clock, touchMinIntervalMillis)
-    private val environments = CloudEnvironmentRepository(database, clock)
+    private val tokens = CloudAuthTokenStore(database, clock, touchMinIntervalMillis, onRevoked)
+    internal val environments = CloudEnvironmentRepository(database, clock)
     private val shells = EnvironmentShellRepository(database, clock)
 
     public val ioDispatcher: CoroutineDispatcher get() = database.ioDispatcher
@@ -122,5 +123,5 @@ public class PostgresDeviceTokenStore(
             val updated = environments.revokeEnvironment(this, environmentId, now)
             val revoked = tokens.revokeBoundTokens(this, environmentId, now)
             (updated || revoked.isNotEmpty()) to revoked
-        }
+        }.also { if (it.first) onRevoked() }
 }

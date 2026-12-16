@@ -7,7 +7,6 @@ import io.github.stream29.kodex.cli.settings.UnifiedSettingsPersistence
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration.StreamableHttp
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
-import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.RedisPubSubEvent
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
@@ -43,9 +42,9 @@ internal fun JdbcTransaction.lockMcpServer(name: String): StreamableHttp? =
 public class PostgresUnifiedSettingsPersistence(
     internal val database: PostgresDatabase,
     private val redis: SharedRedisClient? = null,
-    internal val bus: RedisPubSubBus? = null,
     namespace: String = "",
 ) : UnifiedSettingsPersistence {
+    internal val bus get() = redis?.bus
     internal val channel = "kodex:settings:$namespace"
 
     override val revisions: Flow<Long?> = flow<Long?> {
@@ -60,6 +59,7 @@ public class PostgresUnifiedSettingsPersistence(
     }.retryWhen { failure, _ ->
         currentCoroutineContext().ensureActive()
         settingsLogger.warn { "Settings subscription interrupted: ${failure.javaClass.simpleName}" }
+        emit(null)
         delay(1.seconds)
         true
     }
@@ -112,12 +112,7 @@ public class PostgresUnifiedSettingsPersistence(
         if (redis == null) return
         try {
             val delivered = withTimeoutOrNull(2.seconds) {
-                val connection = redis.connectStrings()
-                try {
-                    connection.async().publish(target, payload).awaitRedisCancellable()
-                } finally {
-                    connection.closeAsync()
-                }
+                redis.connectStrings().async().publish(target, payload).awaitRedisCancellable()
             }
             if (delivered == null) settingsLogger.warn { "Settings wakeup timed out after commit." }
         } catch (failure: Exception) {

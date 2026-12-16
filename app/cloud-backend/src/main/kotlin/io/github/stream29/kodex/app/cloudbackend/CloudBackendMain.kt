@@ -39,7 +39,6 @@ import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.rpc.server.StreamingContentReader
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
-import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.RedisTlsConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
@@ -460,7 +459,6 @@ internal open class ServeCommand(
                     }
                     verifyReadOnlySqlRole(database, roUser)
                 }
-                val tokenStore = PostgresDeviceTokenStore(database)
                 SharedRedisClient.open(redisConnectionConfig).use { sharedRedis ->
                     RedisTurnStore(
                         client = sharedRedis,
@@ -474,8 +472,10 @@ internal open class ServeCommand(
                             streamKey = wakeupStreamKey,
                         ).use { turnWakeups ->
                             runBlocking {
-                                turnStore.reconcileLegacyStateOnStartup()
-                                val agentCliRegistry = AgentCliCredentialRegistry()
+                                val tokenStore = PostgresDeviceTokenStore(
+                                    database,
+                                    onRevoked = authRevocationPublisher(sharedRedis, serverConfig.commandAdmissionNamespace),
+                                )
                                 val environmentBridge = CloudEnvironmentRuntimeBridge(
                                     dispatcher = database.ioDispatcher,
                                     sharedRedis = sharedRedis,
@@ -494,9 +494,9 @@ internal open class ServeCommand(
                                 var acpBridges: AcpBridgeRegistry? = null
                                 var listenHub: PostgresListenHub? = null
                                 try {
-                                    RedisPubSubBus(sharedRedis).use { bus ->
+                                    run {
                                         val settings = PostgresUnifiedSettingsPersistence(
-                                            database, sharedRedis, bus, serverConfig.commandAdmissionNamespace,
+                                            database, sharedRedis, serverConfig.commandAdmissionNamespace,
                                         )
                                         withBackendServicesWithPersistence(
                                             createClient = effectiveCreateClient,
@@ -531,7 +531,6 @@ internal open class ServeCommand(
                                                 checkRedisReady = CloudRedisReadiness(sharedRedis)::check,
                                                 sharedRedis = sharedRedis,
                                                 environmentBridge = environmentBridge,
-                                                agentCliRegistry = agentCliRegistry,
                                                 turnStore = turnStore,
                                                 turnWakeupSource = turnWakeups.asTurnWakeupSource(),
                                                 enableTurnWakeupWorker = enableTurnWakeupWorker,
