@@ -610,6 +610,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                         .replace("{askId}", "1").replace("{nonce}", "1").replace("{textKey}", "AAAAAAAAAAAAAAAAAAAAAA")
                         .replace("{commandId}", "command-1")
                     suspend fun status(bearer: String?) = client.request(f.url + path) {
+                        header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                         this.method = if (method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
                         bearer?.let { bearerAuth(it) }
                     }.status

@@ -177,6 +177,7 @@ internal fun Application.installCloudJsonAndStatusPages() {
         }
         exception<Throwable> { call, cause ->
             if (cause is CancellationException) throw cause
+            if (call.response.isCommitted && call.isDisconnectedWrite(cause)) return@exception
             if (cause.hasPayloadTooLargeCause()) {
                 call.respondNoStore(HttpStatusCode.PayloadTooLarge, CloudErrorResponse("Request body exceeds $MaxJsonBodyBytes bytes."))
             } else {

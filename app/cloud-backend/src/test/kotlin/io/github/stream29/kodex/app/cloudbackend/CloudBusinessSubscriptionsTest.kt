@@ -13,6 +13,7 @@ import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.StreamingDelta
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -96,7 +97,7 @@ val cloudBusinessSubscriptionsTest by testSuite(compartment = { TestCompartment.
 
     test("SSE startup defaults, explicit CLI and env values, and CLI precedence") {
         fun CloudBackendServerConfig.limits() = sseMaxPerCredential to sseMaxPerInstance
-        assertEquals(64 to 256, parseServeSse().limits())
+        assertEquals(192 to 512, parseServeSse().limits())
         assertEquals(3 to 5, parseServeSse(mapOf(credentialEnv to "3", instanceEnv to "5")).limits())
         assertEquals(2 to 2, parseServeSse(emptyMap(), "--sse-max-per-credential=2", "--sse-max-per-instance=2").limits())
         val parsed = parseServeSse(mapOf(credentialEnv to "3", instanceEnv to "5"), "--sse-max-per-credential=1")
@@ -206,16 +207,26 @@ val cloudBusinessSubscriptionsTest by testSuite(compartment = { TestCompartment.
         }
     }
 
-    test("SSE periodic verification checks one shared credential, shutdown releases all active leases") {
+    test("SSE arrivals during a read share the next check, periodic verification and shutdown cover the group") {
         coroutineScope {
             val registry = CloudBusinessSubscriptions(this, CloudBackendServerConfig())
             val checks = AtomicInteger()
-            val ready = Channel<Unit>(2)
-            val key = sseTestCredential("shared") { checks.incrementAndGet(); true }
-            val leases = List(2) {
-                async {
+            val reading = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val ready = Channel<Unit>(3)
+            val key = sseTestCredential("shared") {
+                if (checks.incrementAndGet() == 1) {
+                    reading.complete(Unit)
+                    release.await()
+                }
+                true
+            }
+            val leases = List(3) { index ->
+                if (index == 1) withTimeout(2.seconds) { reading.await() }
+                async(start = CoroutineStart.UNDISPATCHED) {
                     assertFailsWith<BusinessSubscriptionStopped> {
                         registry.registered(key, 2.seconds) { lease ->
+                            if (index > 0) assertEquals(2, checks.get())
                             lease.firstFrameWritten()
                             ready.send(Unit)
                             lease.whileValid { awaitCancellation() }
@@ -223,12 +234,14 @@ val cloudBusinessSubscriptionsTest by testSuite(compartment = { TestCompartment.
                     }.reason
                 }
             }
-            withTimeout(2.seconds) { repeat(2) { ready.receive() } }
-            assertEquals(2, checks.get(), "one check per admitted request")
+            assertEquals(3, registry.snapshot().pending)
+            release.complete(Unit)
+            withTimeout(2.seconds) { repeat(leases.size) { ready.receive() } }
+            assertEquals(2, checks.get(), "one read per registration batch")
             registry.reverifyActive()
             assertEquals(3, checks.get(), "one periodic check for the whole group")
             registry.stop()
-            assertEquals(List(2) { BusinessSubscriptionEnd.Stopping }, withTimeout(2.seconds) { leases.awaitAll() })
+            assertEquals(List(leases.size) { BusinessSubscriptionEnd.Stopping }, withTimeout(2.seconds) { leases.awaitAll() })
             assertTrue(registry.hasNoReadersOrFrames())
             assertEquals(BusinessErrorCode.UNAVAILABLE,
                 assertFailsWith<BusinessRejected> { registry.registered(key, 1.seconds) {} }.code)

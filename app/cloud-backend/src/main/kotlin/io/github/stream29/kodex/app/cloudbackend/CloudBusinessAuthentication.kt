@@ -72,13 +72,18 @@ internal class CloudBusinessAuthentication(
         isLiveHost,
     )
 
-    override suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity =
-        when (val identity = authenticateCaller(call)) {
+    override suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity {
+        // Business endpoints require a single header even for reads. CLI has its own version gate.
+        if (call.request.headers.getAll(BusinessProtocolHeader)?.singleOrNull() != protocolVersion) {
+            rejectBusiness(BusinessErrorCode.UPGRADE_REQUIRED)
+        }
+        return when (val identity = authenticateCaller(call)) {
             is CallerIdentity.OperatorCookie -> CloudBusinessIdentity(BusinessCaller.OperatorCookie, identity.credential)
             is CallerIdentity.OperatorBearer -> CloudBusinessIdentity(BusinessCaller.OperatorBearer, identity.credential)
             is CallerIdentity.AgentCli -> CloudBusinessIdentity(BusinessCaller.AgentCli, identity.credential, identity.host)
             CallerIdentity.EnvironmentAgent -> CloudBusinessIdentity(BusinessCaller.EnvironmentAgent)
         }
+    }
 
     /** For POST /cli: a scope-bearing AgentCli identity can never be mistaken for an operator. */
     suspend fun authenticateCli(call: RoutingCall): CallerIdentity.Cli =
@@ -150,7 +155,7 @@ internal class CloudBusinessAuthentication(
         }
         val supplied = headers.getAll(HttpHeaders.Origin)
         val sameOrigin = supplied?.singleOrNull()?.let { originsMatch(it, expected) } == true
-        val allowed = if (call.request.httpMethod == HttpMethod.Post) {
+        val allowed = if (call.request.httpMethod == HttpMethod.Post || call.request.httpMethod == HttpMethod.Put) {
             sameOrigin && headers.getAll(BusinessCsrfHeader)?.singleOrNull() == protocolVersion
         } else {
             if (supplied != null) sameOrigin

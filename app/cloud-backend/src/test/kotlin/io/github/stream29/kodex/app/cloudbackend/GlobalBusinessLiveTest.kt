@@ -1004,6 +1004,7 @@ val globalBusinessLiveTest by testSuite(
                             assertTrue(scheduleErr.isNotBlank())
                             assertTrue(g.listAllSchedules().none { it.record.agentId == childAgentId })
                             val childWsResp = http.request("$oldHttp/api/agents/${childAgentId.value}/workspace") {
+                                header("X-Kodex-Protocol", protocolVersion)
                                 header(HttpHeaders.Authorization, "Bearer $operator")
                             }
                             assertEquals(200, childWsResp.status.value)
@@ -1098,10 +1099,10 @@ private suspend fun GlobalLiveFixture.request(
 ): HttpResponse = http.request(origin + path) {
     this.method = method
     bearer?.let { header(HttpHeaders.Authorization, "Bearer $it") }
+    header("X-Kodex-Protocol", protocolVersion)
     cookie?.let {
         header(HttpHeaders.Cookie, it)
         header(HttpHeaders.Origin, origin)
-        header("X-Kodex-Protocol", protocolVersion)
     }
     nonce?.let { header(BusinessCommandNonceHeader, it) }
     body?.let { contentType(ContentType.Application.Json); setBody(it) }

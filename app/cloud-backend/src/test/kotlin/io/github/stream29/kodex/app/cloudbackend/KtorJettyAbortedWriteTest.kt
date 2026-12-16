@@ -191,7 +191,7 @@ private class HistoryWriteProbe(size: Int) {
         assertTrue(writerJob.await().job.isCompleted)
         assertTrue(started.elapsedNow() < 2.seconds)
         assertNotEquals(BusinessErrorCode.DEADLINE_EXCEEDED, observation.code)
-        assertNotEquals(BusinessOutcome.Ok, observation.outcome)
+        assertEquals(BusinessOutcome.Cancelled, observation.outcome)
         assertEquals(protocol, observation.proto)
         assertEquals(encoding, observation.enc)
         assertEquals(wireBytes, observation.responseBytes)

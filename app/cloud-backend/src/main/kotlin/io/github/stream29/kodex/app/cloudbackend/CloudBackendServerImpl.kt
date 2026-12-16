@@ -30,7 +30,6 @@ import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
 import io.github.stream29.kodex.agentturn.core.TurnWakeupWorker
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
-import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliMediaGateway
 import io.github.stream29.kodex.app.cloudbackend.cli.core.DaemonCliMediaFiles
@@ -56,7 +55,6 @@ import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.KotlinxWebsocketSerializationConverter
-import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.install
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.auth.authenticate
@@ -65,7 +63,6 @@ import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.engine.sslConnector
 import io.ktor.server.jetty.jakarta.Jetty
-import io.ktor.server.request.path
 import io.ktor.server.response.respond
 import io.ktor.server.routing.get
 import io.ktor.server.routing.route
@@ -329,20 +326,6 @@ internal suspend fun <R> withCloudBackendServerInternal(
         installCloudJsonAndStatusPages()
         installCloudCallObservabilityAndCompression()
         installCloudSecurityAndAuthPlugins(config, trustedProxies, database, tokenStore, effectiveRegistry)
-        intercept(ApplicationCallPipeline.Plugins) {
-            val path = context.request.path()
-            if (path.isCloudApiPath() && !path.startsWith("/api/v1/")) {
-                val headers = context.request.headers.getAll(BusinessProtocolHeader).orEmpty()
-                if (headers.isNotEmpty() && headers.singleOrNull() != protocolVersion) {
-                    context.respondNoStore(
-                        HttpStatusCode.UpgradeRequired,
-                        CloudErrorResponse("Incompatible business protocol. Expected $protocolVersion."),
-                    )
-                    finish()
-                }
-            }
-        }
-
         install(WebSockets) {
             maxFrameSize = DefaultEnvironmentMaxFrameBytes.toLong()
             timeout = 60.seconds

@@ -285,6 +285,7 @@ internal class CloudBusinessRoutes(
                 val observation = BusinessObservation(
                     id, BusinessHttpPrefix + path, requestId, call.request.httpMethod.value, sse, requiresCommandNonce, observe,
                 )
+                call.trackBusinessDisconnect()
                 try {
                     observation.inContext { call.serve(observation) }
                 } catch (failure: CancellationException) {
@@ -292,6 +293,10 @@ internal class CloudBusinessRoutes(
                     throw failure
                 } catch (failure: Exception) {
                     val committed = call.response.isCommitted
+                    if (observation.writingResponse && call.isDisconnectedWrite(failure)) {
+                        observation.finish(BusinessOutcome.Cancelled, call.response.status()?.value)
+                        return@handle
+                    }
                     val error = observation.classifyBusinessFailure(failure)
                     if (sse) {
                         observation.finishFailure(failure, error, if (committed) call.response.status()?.value else error.code.status)
@@ -309,7 +314,7 @@ internal class CloudBusinessRoutes(
                         observation.finishFailure(failure, error, call.response.status()?.value ?: error.code.status)
                     }
                 } finally {
-                    observation.finish(observation.responseOutcome(), call.response.status()?.value)
+                    observation.finish(observation.responseOutcome(call.peerClosed()), call.response.status()?.value)
                 }
             }
         }
@@ -608,8 +613,13 @@ internal class BusinessObservation(
         }
     }
 
-    fun responseOutcome(): BusinessOutcome =
-        if (jettyWriteFailure.get() != null || writerFailure != null) BusinessOutcome.Error else BusinessOutcome.Ok
+    val writingResponse: Boolean get() = observingJettyWrite
+
+    fun responseOutcome(peerClosed: Boolean = false): BusinessOutcome = when {
+        peerClosed && observingJettyWrite -> BusinessOutcome.Cancelled
+        jettyWriteFailure.get() != null || writerFailure != null -> BusinessOutcome.Error
+        else -> BusinessOutcome.Ok
+    }
 
     fun commandAdmitted() { admitted = true }
 

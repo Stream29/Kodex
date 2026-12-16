@@ -81,7 +81,9 @@ internal class CloudBusinessSubscriptions(
 
     private class Group(val credential: BusinessCredential) {
         val leases = mutableSetOf<Lease>()
+        var registeredThrough = 0L // guarded by the registry lock
         val check = Mutex()
+        var verifiedThrough = 0L // guarded by check
         var expiry: Job? = null
     }
 
@@ -129,6 +131,7 @@ internal class CloudBusinessSubscriptions(
 
     suspend fun <T> registered(credential: BusinessCredential, wait: Duration, use: suspend (Lease) -> T): T {
         val lease = Lease(credential)
+        val registration: Long
         val group = synchronized(lock) {
             if (stopping) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
             val existing = groups[credential.key]
@@ -141,6 +144,7 @@ internal class CloudBusinessSubscriptions(
             if (limit != null) throw BusinessRejected(BusinessErrorCode.BUSY, BusinessEffect.NotApplied, limit)
             val group = existing ?: Group(credential).also { groups[credential.key] = it }
             group.leases.add(lease)
+            registration = ++group.registeredThrough
             pending++
             peakPending = maxOf(peakPending, pending)
             peakTotal = maxOf(peakTotal, pending + open)
@@ -157,9 +161,10 @@ internal class CloudBusinessSubscriptions(
         try {
             // Crucially, the revocation target exists *before* this authoritative read. Even a
             // successful read racing with an explicit revocation cannot clear an ended lease.
-            if (withTimeoutOrNull(wait) { lease.whileValid { reverify(group) }; true } != true) {
+            if (withTimeoutOrNull(wait) { lease.whileValid { reverify(group, registration) } } == null) {
                 throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
             }
+            lease.ensureActive()
             return use(lease)
         } finally {
             synchronized(lock) {
@@ -210,9 +215,15 @@ internal class CloudBusinessSubscriptions(
         }
     }
 
-    private suspend fun reverify(group: Group) {
+    private suspend fun reverify(group: Group, registration: Long? = null) {
         group.check.withLock {
-            if (synchronized(lock) { group.leases.none { !it.ended.isCompleted } }) return
+            // Periodic checks always read. A successful read only covers leases registered
+            // before it began; arrivals during I/O share the next check instead.
+            if (registration != null && registration <= group.verifiedThrough) return
+            val through = synchronized(lock) {
+                if (group.leases.none { !it.ended.isCompleted }) return
+                group.registeredThrough
+            }
             val expiry = group.credential.expiresAt
             if (expiry != null && clock.now() >= expiry) {
                 endGroup(group, BusinessSubscriptionEnd.Expired)
@@ -230,7 +241,7 @@ internal class CloudBusinessSubscriptions(
                 false -> endGroup(group, BusinessSubscriptionEnd.Revoked)
                 null -> endGroup(group, BusinessSubscriptionEnd.RecheckUnavailable,
                     IllegalStateException("Subscription credential verification timed out after 2s."))
-                true -> Unit
+                true -> group.verifiedThrough = through
             }
         }
     }

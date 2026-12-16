@@ -101,8 +101,10 @@ public data class CloudBackendServerConfig(
         public const val DefaultTurnWatchdogIntervalMs: Long = 1_000L
         public const val DefaultTurnWakeupPrefetch: Int = 8
         public const val DefaultAuthReverifyIntervalMs: Long = 5_000L
-        public const val DefaultSseMaxPerCredential: Int = 64
-        public const val DefaultSseMaxPerInstance: Int = 256
+        // Up to 134 direct subscriptions plus transient overlap during reconnects.
+        public const val DefaultSseMaxPerCredential: Int = 192
+        // Three such workspaces can share an instance with room for concurrent admissions.
+        public const val DefaultSseMaxPerInstance: Int = 512
     }
 }
 

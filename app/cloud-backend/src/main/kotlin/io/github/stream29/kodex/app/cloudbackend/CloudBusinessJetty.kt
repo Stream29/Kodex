@@ -7,6 +7,7 @@ import io.ktor.server.jetty.jakarta.JettyApplicationCall
 import io.ktor.server.jetty.jakarta.JettyApplicationEngineBase
 import io.ktor.server.routing.RoutingCall
 import io.ktor.server.routing.RoutingPipelineCall
+import io.ktor.util.AttributeKey
 import io.ktor.utils.io.InternalAPI
 import io.ktor.utils.io.ReaderJob
 import kotlinx.coroutines.CancellationException
@@ -14,7 +15,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.job
 import org.eclipse.jetty.http.MetaData
 import org.eclipse.jetty.http.HttpVersion
+import org.eclipse.jetty.http2.server.AbstractHTTP2ServerConnectionFactory
 import org.eclipse.jetty.io.AbstractEndPoint
+import org.eclipse.jetty.io.WindowRateControl
 import org.eclipse.jetty.server.HttpStream
 import org.eclipse.jetty.server.Request
 import org.eclipse.jetty.server.Response
@@ -52,8 +55,15 @@ internal fun JettyApplicationEngineBase.Configuration.configureCloudJetty(
         isSniHostCheck = false
     }
     configureServer = {
-        if (!enableHttp2) {
-            for (connector in connectors.filterIsInstance<ServerConnector>()) {
+        for (connector in connectors.filterIsInstance<ServerConnector>()) {
+            if (enableHttp2) {
+                for (factory in connector.connectionFactories.filterIsInstance<AbstractHTTP2ServerConnectionFactory>()) {
+                    // Leave room for short RPCs alongside a full credential's SSE streams.
+                    factory.maxConcurrentStreams = 256
+                    // Allow a whole connection to reset its streams at once, but bound sustained churn.
+                    factory.rateControlFactory = WindowRateControl.Factory(320)
+                }
+            } else {
                 val toRemove = connector.connectionFactories.filter { factory ->
                     val proto = factory.protocol.lowercase()
                     proto == "h2" || proto == "h2c" || proto == "alpn"
@@ -99,12 +109,33 @@ internal fun ApplicationCall.businessHttpProtocol(): String =
         else -> "unknown"
     }
 
+private val PeerClosed = AttributeKey<AtomicBoolean>("BusinessPeerClosed")
+
+// A decoder, file or database may also throw EOF. Only a transport callback for this request
+// can establish that a failed response write belongs to a disconnected client.
+internal fun ApplicationCall.trackBusinessDisconnect() {
+    val request = jettyRequestOrNull() ?: return
+    val closed = AtomicBoolean(false)
+    attributes.put(PeerClosed, closed)
+    request.addFailureListener { cause -> if (cause.isPeerClose()) closed.set(true) }
+}
+
+private fun Throwable.isPeerClose(): Boolean = generateSequence(this) { it.cause?.takeUnless { next -> next === it } }
+    .take(16).any { it is org.eclipse.jetty.io.EofException || it is java.nio.channels.ClosedChannelException ||
+        it is java.io.EOFException || it is io.ktor.utils.io.ClosedByteChannelException }
+
+internal fun ApplicationCall.peerClosed(): Boolean = attributes.getOrNull(PeerClosed)?.get() == true
+
+internal fun ApplicationCall.isDisconnectedWrite(failure: Throwable): Boolean =
+    peerClosed() && (failure.isPeerClose() || failure is io.ktor.util.cio.ChannelWriteException)
+
 internal fun ApplicationCall.observeJettyWriteFailure(observe: (Throwable) -> Unit) {
     jettyRequestOrNull()?.addHttpStreamWrapper { stream ->
         object : HttpStream.Wrapper(stream) {
             // Jetty may fail the socket write after the content producer has already returned.
             private fun observeFailure(callback: Callback): Callback = object : Callback.Nested(callback) {
                 override fun failed(failure: Throwable) {
+                    if (failure.isPeerClose()) attributes.getOrNull(PeerClosed)?.set(true)
                     observe(failure)
                     super.failed(failure)
                 }

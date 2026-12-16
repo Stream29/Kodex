@@ -165,7 +165,12 @@ val frontendHttpFoundationTest by testSuite(
                 assertEquals(200, f.http(client, statePath, cookie = browser, fetchSite = "same-origin").status.value)
                 assertError(BusinessErrorCode.FORBIDDEN, f.http(client, statePath, cookie = browser))
                 assertError(BusinessErrorCode.FORBIDDEN, f.http(client, statePath, cookie = browser, origin = "https://other.invalid"))
-                assertError(BusinessErrorCode.FORBIDDEN, f.http(client, validatePath, HttpMethod.Post, cookie = browser, origin = f.baseUrl, json = directory))
+                assertError(BusinessErrorCode.UPGRADE_REQUIRED, f.http(client, validatePath, HttpMethod.Post,
+                    cookie = browser, origin = f.baseUrl, csrf = false, json = directory))
+                assertError(BusinessErrorCode.UPGRADE_REQUIRED, f.http(client, "$statePath?protocol=$TestBusinessProtocolVersion", csrf = false))
+                assertError(BusinessErrorCode.UPGRADE_REQUIRED, f.http(client, statePath, bearer = "invalid") {
+                    header(BusinessCsrfHeader, TestBusinessProtocolVersion)
+                })
                 assertError(BusinessErrorCode.FORBIDDEN, f.http(client, validatePath, HttpMethod.Post, cookie = browser, csrf = true, json = directory))
                 assertEquals(200, f.http(client, validatePath, HttpMethod.Post, cookie = browser, origin = f.baseUrl, csrf = true, json = directory).status.value)
                 assertError(BusinessErrorCode.UNAUTHENTICATED, f.http(client, statePath, bearer = "invalid", cookie = browser, origin = f.baseUrl))
@@ -240,6 +245,7 @@ val frontendHttpFoundationTest by testSuite(
                 val req = JdkHttpRequest.newBuilder(URI(f.baseUrl + statePath))
                     .header("Origin", f.baseUrl)
                     .header("Cookie", cookie)
+                    .header(BusinessCsrfHeader, TestBusinessProtocolVersion)
                     .GET().build()
                 val response = withContext(Dispatchers.IO) { client.send(req, JdkHttpResponse.BodyHandlers.ofString()) }
                 assertEquals(JdkHttpClient.Version.HTTP_2, response.version())
@@ -249,6 +255,7 @@ val frontendHttpFoundationTest by testSuite(
                 val bodyWithNoLength = JdkHttpRequest.newBuilder(URI(f.baseUrl + statePath))
                     .header("Origin", f.baseUrl)
                     .header("Cookie", cookie)
+                    .header(BusinessCsrfHeader, TestBusinessProtocolVersion)
                     .method("GET", JdkHttpRequest.BodyPublishers.ofInputStream { "{}".byteInputStream() })
                     .build()
                 val denied = withContext(Dispatchers.IO) { client.send(bodyWithNoLength, JdkHttpResponse.BodyHandlers.ofString()) }
@@ -494,7 +501,7 @@ val frontendHttpFoundationTest by testSuite(
                 assertError(BusinessErrorCode.INVALID_SCHEDULE,
                     edit(operator, BusinessRequests.UpdateSchedule(own.scheduleId, trigger = ScheduleTriggerSpec.Cron(" "))))
 
-                client.prepareGet(f.baseUrl + changesPath) { bearerAuth(cli) }.execute { response ->
+                client.prepareGet(f.baseUrl + changesPath) { header(BusinessCsrfHeader, TestBusinessProtocolVersion); bearerAuth(cli) }.execute { response ->
                     assertEquals(200, response.status.value)
                     val source = response.bodyAsChannel()
                     val serializer = GlobalBusinessRoutes.getSchedulesFlow.responseSerializer
@@ -651,7 +658,7 @@ val frontendHttpFoundationTest by testSuite(
                 assertEquals(200, f.http(client, statePath, bearer = bearer).status.value)
                 val directory = body(DirectoryQuery.serializer(), DirectoryQuery(".", ".", "fixture"))
                 assertEquals(200, f.http(client, validatePath, HttpMethod.Post, bearer = bearer, json = directory).status.value)
-                client.prepareGet(f.baseUrl + turnStatePath) { bearerAuth(bearer) }.execute { stream ->
+                client.prepareGet(f.baseUrl + turnStatePath) { header(BusinessCsrfHeader, TestBusinessProtocolVersion); bearerAuth(bearer) }.execute { stream ->
                     assertIs<BusinessSseFrame.Value<TurnState>>(
                         stream.bodyAsChannel().nextFrame(BusinessSseEvent.Snapshot, stateSerializer),
                     )
@@ -707,7 +714,7 @@ val frontendHttpFoundationTest by testSuite(
                 f.control("before-state-error")
                 assertError(BusinessErrorCode.AGENT_NOT_FOUND, f.http(client, turnStatePath, bearer = bearer))
                 f.control("after-state-error")
-                client.prepareGet(f.baseUrl + turnStatePath) { bearerAuth(bearer) }.execute { stream ->
+                client.prepareGet(f.baseUrl + turnStatePath) { header(BusinessCsrfHeader, TestBusinessProtocolVersion); bearerAuth(bearer) }.execute { stream ->
                     assertEquals(200, stream.status.value)
                     assertEquals("no-store", stream.headers[HttpHeaders.CacheControl])
                     val source = stream.bodyAsChannel()
@@ -722,6 +729,7 @@ val frontendHttpFoundationTest by testSuite(
                 f.control("tear-content")
                 suspend fun requestContent(offset: ULong, read: suspend (HttpResponse) -> ULong): ULong =
                     client.preparePost(f.baseUrl + contentPath) {
+                        header(BusinessCsrfHeader, TestBusinessProtocolVersion)
                         bearerAuth(bearer)
                         contentType(ContentType.Application.Json)
                         setBody(contentRequest(offset))
@@ -785,10 +793,10 @@ val frontendHttpFoundationTest by testSuite(
         withFixture(listen = false) { f ->
             HttpClient(CIO).use { client ->
                 val key = f.cli.plaintextToken
-                client.prepareGet(f.baseUrl + turnStatePath) { bearerAuth(key) }.execute { a ->
+                client.prepareGet(f.baseUrl + turnStatePath) { header(BusinessCsrfHeader, TestBusinessProtocolVersion); bearerAuth(key) }.execute { a ->
                     val sourceA = a.bodyAsChannel()
                     assertIs<BusinessSseFrame.Value<TurnState>>(sourceA.nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
-                    client.prepareGet(f.baseUrl + turnStatePath) { bearerAuth(key) }.execute { b ->
+                    client.prepareGet(f.baseUrl + turnStatePath) { header(BusinessCsrfHeader, TestBusinessProtocolVersion); bearerAuth(key) }.execute { b ->
                         val sourceB = b.bodyAsChannel()
                         assertIs<BusinessSseFrame.Value<TurnState>>(sourceB.nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
                         val before = f.revocationChecks.get()
@@ -815,6 +823,7 @@ val frontendHttpFoundationTest by testSuite(
                     // Notifications must close the selected Cookie stream while the device not involved
                     // in revocation stays authorized. Deadline is less than the periodic recheck.
                     client.prepareGet(f.baseUrl + turnStatePath) {
+                        header(BusinessCsrfHeader, TestBusinessProtocolVersion)
                         header(HttpHeaders.Cookie, browser); header(HttpHeaders.Origin, f.baseUrl)
                     }.execute { stream ->
                         val source = stream.bodyAsChannel()
@@ -840,7 +849,7 @@ val frontendHttpFoundationTest by testSuite(
                     }
                 }
                 val expires = f.tokens.createToken("fixture-expiry", expiresAt = Clock.System.now() + 1.3.seconds)
-                client.prepareGet(f.baseUrl + turnStatePath) { bearerAuth(expires.plaintextToken) }.execute { stream ->
+                client.prepareGet(f.baseUrl + turnStatePath) { header(BusinessCsrfHeader, TestBusinessProtocolVersion); bearerAuth(expires.plaintextToken) }.execute { stream ->
                     val source = stream.bodyAsChannel()
                     assertIs<BusinessSseFrame.Value<TurnState>>(source.nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
                     val end = withTimeout(3.seconds) { source.nextFrame(BusinessSseEvent.Snapshot, stateSerializer) }
@@ -852,7 +861,7 @@ val frontendHttpFoundationTest by testSuite(
         withFixture(recheckInterval = 350.milliseconds, listen = false) { f ->
             HttpClient(CIO).use { client ->
                 val bearer = f.operator.plaintextToken
-                client.prepareGet(f.baseUrl + turnStatePath) { bearerAuth(bearer) }.execute { stream ->
+                client.prepareGet(f.baseUrl + turnStatePath) { header(BusinessCsrfHeader, TestBusinessProtocolVersion); bearerAuth(bearer) }.execute { stream ->
                     val source = stream.bodyAsChannel()
                     assertIs<BusinessSseFrame.Value<TurnState>>(source.nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
                     // Direct store update intentionally bypasses the in-process on-revoked callback.
@@ -935,7 +944,7 @@ val frontendHttpFoundationTest by testSuite(
         withFixture(timing = BusinessIoTiming(keepalive = 150.milliseconds, write = 800.milliseconds)) { f ->
             HttpClient(CIO).use { client ->
                 val bearer = f.operator.plaintextToken
-                client.prepareGet(f.baseUrl + modelsPath) { bearerAuth(bearer) }.execute { good ->
+                client.prepareGet(f.baseUrl + modelsPath) { header(BusinessCsrfHeader, TestBusinessProtocolVersion); bearerAuth(bearer) }.execute { good ->
                     val source = good.bodyAsChannel()
                     source.nextFrame(BusinessSseEvent.Snapshot, GlobalBusinessRoutes.getProviderCatalogsFlow.responseSerializer)
                     assertTrue(f.control("slow-state"))
@@ -956,7 +965,7 @@ val frontendHttpFoundationTest by testSuite(
                             eventually { f.subscriptions.snapshot().let { it.open == 1 && it.pending == 0 && it.inFlightBytes == 0 } }
                             withTimeout(3.seconds) { assertEquals(": keepalive", source.readLineStrict()) }
                             assertTrue(f.control("restore-state"))
-                            client.prepareGet(f.baseUrl + turnStatePath) { bearerAuth(bearer) }.execute { result ->
+                            client.prepareGet(f.baseUrl + turnStatePath) { header(BusinessCsrfHeader, TestBusinessProtocolVersion); bearerAuth(bearer) }.execute { result ->
                                 assertIs<BusinessSseFrame.Value<TurnState>>(result.bodyAsChannel().nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
                             }
                         }
@@ -1083,7 +1092,7 @@ private suspend fun ByteReadChannel.nextContent(): StreamingContentFrame =
 
 private suspend fun FrontendHttpFixture.http(
     client: HttpClient, path: String, method: HttpMethod = HttpMethod.Get, bearer: String? = null,
-    cookie: String? = null, origin: String? = null, csrf: Boolean = false,
+    cookie: String? = null, origin: String? = null, csrf: Boolean = true,
     fetchSite: String? = null, json: String? = null, commandNonce: String? = null, configure: HttpRequestBuilder.() -> Unit = {},
 ): HttpResponse = client.request(baseUrl + path) {
     this.method = method
@@ -1148,7 +1157,7 @@ internal fun CloudBusinessSubscriptions.isIdle(): Boolean =
 private fun CoroutineScope.holdModels(f: FrontendHttpFixture, client: HttpClient, bearer: String) =
     CompletableDeferred<Unit>().let { ready ->
         launch {
-            client.prepareGet(f.baseUrl + modelsPath) { bearerAuth(bearer) }.execute { stream ->
+            client.prepareGet(f.baseUrl + modelsPath) { header(BusinessCsrfHeader, TestBusinessProtocolVersion); bearerAuth(bearer) }.execute { stream ->
                 assertEquals(200, stream.status.value)
                 assertIs<BusinessSseFrame.Value<*>>(
                     stream.bodyAsChannel().nextFrame(BusinessSseEvent.Snapshot, GlobalBusinessRoutes.getProviderCatalogsFlow.responseSerializer),
