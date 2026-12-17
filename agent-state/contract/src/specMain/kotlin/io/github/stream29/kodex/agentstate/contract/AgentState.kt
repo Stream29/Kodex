@@ -117,12 +117,12 @@ private fun stateFromCommit(commit: AgentCommit?): AgentState = when (commit) {
     is StableTurnAborted -> AgentState.Completed.Failure(commit.message ?: commit.rawStopReason, commit.reason == TurnAbortReason.Cancelled)
     is StableContextCompaction -> if (commit.resume) AgentState.Resuming else AgentState.Completed.Success
     is StableSummaryCompaction -> if (commit.resume) AgentState.Resuming else AgentState.Completed.Success
-    is AgentCommit.Steerable -> AgentState.UserMessage
     else -> when (commit.commitType) {
         AgentCommitType.AssistantMessageFinal -> AgentState.Completed.Success
         AgentCommitType.AssistantMessageCommentary, AgentCommitType.DeveloperMessage, AgentCommitType.Reasoning ->
             AgentState.AssistantCommentary
         AgentCommitType.AgentReopened -> AgentState.Resuming
+        in AgentCommitType.InboundSteerTypes -> AgentState.UserMessage
         else -> AgentState.ToolCompleted
     }
 }
