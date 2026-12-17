@@ -54,7 +54,7 @@ kotlin {
             compilations.named("main") {
                 cinterops.create("shellClientSpawn") {
                     defFile(project.file("src/nativeInterop/cinterop/shell_client_spawn.def"))
-                    compilerOpts("-I${rootProject.file("utils/posix-fd").absolutePath}")
+                    compilerOpts("-I${project.layout.settingsDirectory.dir("utils/posix-fd").asFile.absolutePath}")
                     if (konanTarget.family == Family.LINUX) compilerOpts("-D_GNU_SOURCE")
                 }
             }
@@ -63,7 +63,7 @@ kotlin {
             compilations.named("main") {
                 cinterops.create("shellClientConPty") {
                     defFile(project.file("src/nativeInterop/cinterop/shell_client_conpty.def"))
-                    compilerOpts("-I${rootProject.file("utils/process-client/src/nativeInterop/cinterop").absolutePath}")
+                    compilerOpts("-I${project.layout.settingsDirectory.dir("utils/process-client/src/nativeInterop/cinterop").asFile.absolutePath}")
                 }
             }
         }
