@@ -8,8 +8,8 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
-            api(project(":agent-storage-clean-models"))
-            api(project(":agent-turn-contract"))
+            api(project(":agent-core-history"))
+            api(project(":agent-core-turn"))
             api(project(":rpc-models"))
             api(project(":tool-request-user-input"))
             api(libs.kotlinx.coroutines.core)

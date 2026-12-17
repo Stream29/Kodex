@@ -79,10 +79,10 @@ public actual fun ApplicationMenusContent(
                 }
             }
         },
-        onReopen = { request ->
+        onResume = { request ->
             tabCommand(request) { tab ->
                 if (tab.role.value is AgentTabRole.Subagent && tab.completion.value != null) {
-                    viewModel.reopenAgent(tab)
+                    viewModel.resumeAgent(tab)
                 }
             }
         },

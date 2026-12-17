@@ -169,8 +169,8 @@ public interface ApplicationViewModel : AutoCloseable {
     /** Completes an exact owned subagent without closing its tab. */
     public suspend fun completeAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean
 
-    /** Reopens an exact owned subagent. Neither success nor failure releases the current binding. */
-    public suspend fun reopenAgent(target: AgentTabViewModel): Boolean
+    /** Requests continuation of an exact owned subagent without adding a message. */
+    public suspend fun resumeAgent(target: AgentTabViewModel): Boolean
 
     /**
      * Selects the created tab and observes its errors before submitting the first turn.

@@ -13,6 +13,7 @@ public data class ReconfigureAgentExecutionRequest(
     public val expectNonce: String? = null,
     public val targetCwd: AgentCwd,
     public val targetProviderConfig: AgentProviderConfig,
+    public val resume: Boolean,
 )
 
 @Serializable

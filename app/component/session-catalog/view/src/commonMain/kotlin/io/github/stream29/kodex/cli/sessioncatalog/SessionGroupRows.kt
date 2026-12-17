@@ -51,7 +51,7 @@ public actual fun sessionCatalogMenuActions(
                 add(SessionCatalogMenuAction("Complete as successful", { completionAction(id, AgentCompletionOutcome.Success) }))
                 add(SessionCatalogMenuAction("Complete as failed", { completionAction(id, AgentCompletionOutcome.Failure) }, destructive = true))
             } else {
-                add(SessionCatalogMenuAction("Reopen", { completionAction(id, null) }))
+                add(SessionCatalogMenuAction("Resume", { completionAction(id, null) }, enabled = !row.running))
             }
         }
     }

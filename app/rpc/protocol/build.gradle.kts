@@ -11,7 +11,7 @@ kotlin {
     sourceSets.named("specMain").dependencies {
         api(libs.kotlinx.serialization.json)
         api(project(":agent-schedule-contract"))
-        api(project(":agent-storage-clean-models"))
+        api(project(":agent-core-history"))
         api(project(":env-control-protocol"))
         api(project(":openai-models"))
         api(project(":openai-account-usage"))

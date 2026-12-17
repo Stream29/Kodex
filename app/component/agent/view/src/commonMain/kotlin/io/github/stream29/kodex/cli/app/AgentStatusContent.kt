@@ -75,9 +75,11 @@ internal fun renderAgentRuntimeStatus(
                             control !in viewModel.state.value.idleControls()
                         ) return@Action
                         when (control) {
-                            AgentIdleControl.ClearPending -> viewModel.clearPending()
+                            AgentIdleControl.ClearPending -> viewModel.clearPending(includeAwaits = true, resume = false)
+                            AgentIdleControl.ClearPendingAndResume -> viewModel.clearPending(includeAwaits = true, resume = true)
                             AgentIdleControl.Resume -> viewModel.resume()
-                            AgentIdleControl.Compact -> viewModel.forceCompact()
+                            AgentIdleControl.Compact -> viewModel.forceCompact(resume = false)
+                            AgentIdleControl.CompactAndResume -> viewModel.forceCompact(resume = true)
                         }
                     }
                 }

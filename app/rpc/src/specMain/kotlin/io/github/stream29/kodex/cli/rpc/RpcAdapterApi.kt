@@ -182,7 +182,7 @@ public expect class RpcSessionViews : AgentTabRegistry, AutoCloseable {
     override suspend fun release(rootAgentId: AgentId): Unit
     override suspend fun archiveSession(rootAgentId: AgentId): Unit
     override suspend fun unarchiveSession(rootAgentId: AgentId): Unit
-    override suspend fun reopenAgent(agentId: AgentId): Unit
+    override suspend fun resumeAgent(agentId: AgentId): Unit
     override suspend fun completeAgent(
         agentId: AgentId, outcome: AgentCompletionOutcome,
     ): Unit

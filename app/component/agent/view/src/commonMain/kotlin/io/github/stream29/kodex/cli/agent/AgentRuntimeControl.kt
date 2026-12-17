@@ -11,18 +11,26 @@ import io.github.stream29.kodex.rpc.models.AgentStateValue
 
 public actual fun AgentIdleControl.label(): String = when (this) {
     AgentIdleControl.ClearPending -> "Clear pending"
+    AgentIdleControl.ClearPendingAndResume -> "Clear pending and resume"
     AgentIdleControl.Resume -> "Resume"
     AgentIdleControl.Compact -> "Compact"
+    AgentIdleControl.CompactAndResume -> "Compact and resume"
 }
 
 public actual fun AgentStateSnapshot.idleControls(): List<AgentIdleControl> = buildList {
     if (canResume) add(AgentIdleControl.Resume)
-    if (canCompact) add(AgentIdleControl.Compact)
-    if (value is AgentStateValue.ToolPending || value is AgentStateValue.AwaitPending) add(AgentIdleControl.ClearPending)
+    if (canCompact) {
+        add(AgentIdleControl.Compact)
+        add(AgentIdleControl.CompactAndResume)
+    }
+    if (value is AgentStateValue.ToolPending || value is AgentStateValue.AwaitPending) {
+        add(AgentIdleControl.ClearPending)
+        add(AgentIdleControl.ClearPendingAndResume)
+    }
 }
 
 public actual fun TurnState.isCancelling(): Boolean =
-    (this as? TurnState.Active)?.phase == TurnPhase.Cancelling
+    (this as? TurnState.Active)?.phase is TurnPhase.Cancelling
 
 public actual fun composerPrimaryAction(
     turnState: TurnState,

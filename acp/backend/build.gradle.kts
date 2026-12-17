@@ -4,20 +4,25 @@ plugins {
     id("kodex.jvm-tests")
 }
 
+kotlin.sourceSets.named("main") {
+    // The provider shares the ACP bridge's internal attachment and transport state.
+    kotlin.srcDir(rootProject.layout.projectDirectory.dir("agent-core/providers/acp/src/main/kotlin"))
+}
+
 dependencies {
     api(project(":acp-contract"))
-    api(project(":agent-runtime-contract"))
-    api(project(":agent-state-contract"))
-    api(project(":agent-storage-clean-models"))
-    api(project(":agent-storage-core"))
-    api(project(":agent-turn-contract"))
+    api(project(":agent-core-runtime-contract"))
+    api(project(":agent-core-state"))
+    api(project(":agent-core-history"))
+    api(project(":agent-core-storage"))
+    api(project(":agent-core-turn"))
     api(libs.kotlinx.coroutines.core)
     api(libs.kotlinx.serialization.json)
     implementation(libs.postgresql)
     implementation(libs.hikaricp)
     implementation(libs.kotlin.logging)
-    implementation(project(":agent-context"))
-    implementation(project(":agent-state-core"))
+    implementation(project(":agent-core-context"))
+    implementation(project(":agent-core-execution"))
     implementation(project(":mcp-contract"))
     implementation(project(":openai-json-codec"))
     implementation(project(":openai-models"))

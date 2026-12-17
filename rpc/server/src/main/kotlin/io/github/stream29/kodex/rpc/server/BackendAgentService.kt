@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
-import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
@@ -61,6 +60,8 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.AgentControlThrowRequest
+import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.rpc.models.AgentCoreView
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
@@ -315,14 +316,18 @@ public class BackendAgentService internal constructor(
     }
 
     public suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted = turns.resume(agentId, request)
-    public suspend fun compact(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted = turns.compact(agentId, request)
+    public suspend fun compact(agentId: AgentId, request: TurnControlRequests.Compact): TurnControlAccepted = turns.compact(agentId, request)
     public suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted =
         turns.switchLlm(agentId, request)
     public suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo): TurnControlAccepted =
         turns.revertTo(agentId, request)
-    public suspend fun clearPending(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted =
+    public suspend fun clearPending(agentId: AgentId, request: TurnControlRequests.ClearPending): TurnControlAccepted =
         turns.clearPending(agentId, request)
-    public suspend fun stop(agentId: AgentId, request: AgentControlStopRequest): StopResult = turns.stop(agentId, request.expectedLeaseId)
+    public suspend fun stop(agentId: AgentId, request: AgentControlStopRequest): StopResult =
+        turns.stop(agentId, request.expectedLeaseId, TurnStopReason.Cancelled)
+
+    public suspend fun throwTurn(agentId: AgentId, request: AgentControlThrowRequest): StopResult =
+        turns.throwTurn(agentId, request)
 
     public suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult = subagents.spawn(request)
 
@@ -346,18 +351,6 @@ public class BackendAgentService internal constructor(
             val completion = sessions.completeAgent(agentId, request.outcome, reason)
             AgentCompletionReceipt(agentId, completion.outcome, completion.completionEventId)
         }
-    }
-
-    public suspend fun reopenAgent(agentId: AgentId): AgentReopenReceipt {
-        val record = access.record(agentId)
-        if (record.parentAgentId == null) {
-            throw AgentOperationRejected(
-                BusinessErrorCode.INVALID_REQUEST,
-                "Root Sessions cannot be reopened; use session unarchive instead.",
-            )
-        }
-        val result = sessions.reopenAgentWithResult(agentId)
-        return AgentReopenReceipt(agentId, result.transitioned, result.completionEventId)
     }
 
     public suspend fun createAskUserWithRevertClock(

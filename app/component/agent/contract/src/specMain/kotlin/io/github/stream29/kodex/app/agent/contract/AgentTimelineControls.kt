@@ -36,13 +36,13 @@ public interface AgentTimelineControls {
      * Throws [AgentTimelineControlRejected] or [AgentTimelineControlOutcomeUnknown] on a non-successful
      * settlement. The visible history independently invalidates on the shared Head stream.
      */
-    public suspend fun revert(untilExclusive: Int, expectedEpoch: RevertClock): Unit
+    public suspend fun revert(untilExclusive: Int, expectedEpoch: RevertClock, resume: Boolean): Unit
 
     /** Duplicate input while another timeline command is in progress is ignored. */
-    public suspend fun clearPending(): Unit
+    public suspend fun clearPending(includeAwaits: Boolean, resume: Boolean): Unit
 
     /** Duplicate input while another timeline command is in progress is ignored. */
-    public suspend fun compact(): Unit
+    public suspend fun compact(resume: Boolean): Unit
 }
 
 /**

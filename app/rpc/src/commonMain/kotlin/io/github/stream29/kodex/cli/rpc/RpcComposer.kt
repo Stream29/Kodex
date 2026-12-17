@@ -45,4 +45,4 @@ internal fun createRpcComposerViewModel(
 }
 
 private fun canSubmit(sync: AgentCoreSyncState, turn: TurnState, blocked: Boolean): Boolean =
-    sync == AgentCoreSyncState.Ready && (turn as? TurnState.Active)?.phase != TurnPhase.Cancelling && !blocked
+    sync == AgentCoreSyncState.Ready && (turn as? TurnState.Active)?.phase !is TurnPhase.Cancelling && !blocked

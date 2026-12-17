@@ -8,8 +8,10 @@ import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 /** A timeline control available only when the Agent has no active turn. */
 public enum class AgentIdleControl {
     ClearPending,
+    ClearPendingAndResume,
     Resume,
     Compact,
+    CompactAndResume,
 }
 
 /** Presentation only: the backend still checks command admission at execution. */

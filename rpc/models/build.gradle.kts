@@ -13,9 +13,9 @@ kotlin {
             dependencies {
                 api(project(":acp-contract"))
                 api(project(":app-rpc-protocol"))
-                api(project(":agent-storage-clean-models"))
-                api(project(":agent-turn-contract"))
-                api(project(":agent-context-settings"))
+                api(project(":agent-core-history"))
+                api(project(":agent-core-turn"))
+                api(project(":agent-core-context-settings"))
                 api(project(":mcp-contract"))
                 api(project(":utils-shell-client"))
                 api(libs.kotlinx.serialization.core)

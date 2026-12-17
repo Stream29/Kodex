@@ -9,8 +9,8 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
-            api(project(":agent-context-settings"))
-            api(project(":agent-turn-contract"))
+            api(project(":agent-core-context-settings"))
+            api(project(":agent-core-turn"))
             api(project(":acp-contract"))
             api(project(":app-component-path-picker-viewmodel"))
             api(project(":app-component-runtime-configuration-viewmodel"))

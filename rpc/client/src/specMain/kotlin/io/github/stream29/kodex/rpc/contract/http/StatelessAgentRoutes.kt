@@ -10,7 +10,7 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
-import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
+import io.github.stream29.kodex.rpc.models.AgentControlThrowRequest
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
@@ -64,8 +64,8 @@ public object StatelessAgentRoutes {
     public val resume: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.AtEpoch, TurnControlAccepted> =
         turnControl("A59", AgentBusiness::resume, "/turn/resume").accept(agentUrl, TurnControlRequests.AtEpoch.serializer())
 
-    public val compact: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.AtEpoch, TurnControlAccepted> =
-        turnControl("A60", AgentBusiness::compact, "/turn/compact").accept(agentUrl, TurnControlRequests.AtEpoch.serializer())
+    public val compact: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.Compact, TurnControlAccepted> =
+        turnControl("A60", AgentBusiness::compact, "/turn/compact").accept(agentUrl, TurnControlRequests.Compact.serializer())
 
     public val switchLlm: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.SwitchLlm, TurnControlAccepted> =
         turnControl("A61", AgentBusiness::switchLlm, "/execution/reconfigure")
@@ -74,9 +74,9 @@ public object StatelessAgentRoutes {
     public val revertTo: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.RevertTo, TurnControlAccepted> =
         turnControl("A62", AgentBusiness::revertTo, "/history/revert").accept(agentUrl, TurnControlRequests.RevertTo.serializer())
 
-    public val clearPending: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.AtEpoch, TurnControlAccepted> =
+    public val clearPending: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.ClearPending, TurnControlAccepted> =
         turnControl("A63", AgentBusiness::clearPending, "/pending-tools/clear")
-            .accept(agentUrl, TurnControlRequests.AtEpoch.serializer())
+            .accept(agentUrl, TurnControlRequests.ClearPending.serializer())
 
     public val controls: List<BusinessHttpRoute<*, *, TurnControlAccepted>> =
         listOf(submit, resume, compact, switchLlm, revertTo, clearPending)
@@ -90,13 +90,12 @@ public object StatelessAgentRoutes {
         agent("A65", AgentBusiness::stop, "/controls/stop", BusinessScope.CurrentTurn)
             .post(agentUrl, AgentControlStopRequest.serializer(), StopResult.serializer(), BusinessBudget.W)
 
-    /** Subagent-only reopen; root Sessions are rejected with [BusinessErrorCode.INVALID_REQUEST]. */
-    public val reopenAgent: BusinessHttpRoute<BusinessParameters.Agent, Unit, AgentReopenReceipt> =
-        agent("A66", AgentBusiness::reopenAgent, "/reopen", BusinessScope.PersistentAgent, INVALID_REQUEST)
-            .post(agentUrl, AgentReopenReceipt.serializer(), BusinessBudget.W)
+    public val throwTurn: BusinessHttpRoute<BusinessParameters.Agent, AgentControlThrowRequest, StopResult> =
+        agent("A69", AgentBusiness::throwTurn, "/controls/throw", BusinessScope.AgentInvocation, FORBIDDEN)
+            .post(agentUrl, AgentControlThrowRequest.serializer(), StopResult.serializer(), BusinessBudget.W)
 
     public val routes: List<BusinessHttpRoute<*, *, *>> =
-        listOf(submitAskUserAnswer, completeAgent, stop, reopenAgent) + subscriptions + controls
+        listOf(submitAskUserAnswer, completeAgent, stop, throwTurn) + subscriptions + controls
 }
 
 private fun agent(

@@ -26,7 +26,7 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":env-control-protocol"))
-            api(project(":agent-storage-clean-models"))
+            api(project(":agent-core-history"))
             api(project(":utils-kotlinx-io-coroutines"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.io.core)
@@ -34,7 +34,7 @@ kotlin {
             api(libs.ktor.client.core)
         }
         commonMain.dependencies {
-            implementation(project(":agent-context-settings"))
+            implementation(project(":agent-core-context-settings"))
             implementation(project(":mcp-backend"))
             implementation(project(":tool-apply-patch"))
             implementation(project(":tool-spawn-terminal"))

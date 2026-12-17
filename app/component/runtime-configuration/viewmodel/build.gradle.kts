@@ -9,7 +9,7 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":acp-contract"))
-            api(project(":agent-turn-contract"))
+            api(project(":agent-core-turn"))
             api(project(":app-rpc-protocol"))
             api(project(":openai-models"))
             api(project(":rpc-models"))

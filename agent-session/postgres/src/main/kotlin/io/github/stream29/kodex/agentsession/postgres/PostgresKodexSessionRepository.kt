@@ -3,7 +3,7 @@ package io.github.stream29.kodex.agentsession.postgres
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
-import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
+import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.SessionCatalogNotifier
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase

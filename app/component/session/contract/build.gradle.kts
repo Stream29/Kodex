@@ -8,7 +8,7 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
-            api(project(":agent-storage-clean-models"))
+            api(project(":agent-core-history"))
             api(project(":app-component-agent-contract"))
             api(project(":rpc-models"))
             api(project(":openai-models"))

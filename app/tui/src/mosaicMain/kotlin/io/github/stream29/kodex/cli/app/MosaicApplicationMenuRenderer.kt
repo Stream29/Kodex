@@ -42,7 +42,7 @@ internal class MosaicApplicationMenuRenderer(private val scope: BoxScope) : Appl
     @Composable
     override fun RevertConfirmation(
         title: String, paragraphs: List<String>, cancelLabel: String, confirmLabel: String,
-        onCancel: () -> Unit, onConfirm: () -> Unit,
+        onCancel: () -> Unit, onConfirm: (resume: Boolean) -> Unit,
     ) {
         with(scope) {
             TuiDialog(
@@ -54,7 +54,8 @@ internal class MosaicApplicationMenuRenderer(private val scope: BoxScope) : Appl
                     paragraphs.forEach { WrappedDialogText(it, textStyle = TuiTheme.typography.supporting) }
                     TuiDialogActionRow(Modifier.fillMaxWidth()) {
                         TuiButton(cancelLabel, autoFocus = true, onClick = onCancel)
-                        TuiButton(confirmLabel, color = TuiTheme.colorScheme.error, onClick = onConfirm)
+                        TuiButton(confirmLabel, color = TuiTheme.colorScheme.error) { onConfirm(false) }
+                        TuiButton("$confirmLabel and resume", color = TuiTheme.colorScheme.error) { onConfirm(true) }
                     }
                 }
             }

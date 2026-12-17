@@ -13,6 +13,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessParameters as P
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as R
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.AgentControlThrowRequest
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
@@ -41,20 +42,21 @@ private class HttpAgentBusinessAdapter(
         client.unary(R.submitAskUserAnswer, P.Ask(agentId, askId), request)
     override suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch) =
         accept(R.resume, agentId, request, request.commandId)
-    override suspend fun compact(agentId: AgentId, request: TurnControlRequests.AtEpoch) =
+    override suspend fun compact(agentId: AgentId, request: TurnControlRequests.Compact) =
         accept(R.compact, agentId, request, request.commandId)
     override suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm) =
         accept(R.switchLlm, agentId, request, request.commandId)
     override suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo) =
         accept(R.revertTo, agentId, request, request.commandId)
-    override suspend fun clearPending(agentId: AgentId, request: TurnControlRequests.AtEpoch) =
+    override suspend fun clearPending(agentId: AgentId, request: TurnControlRequests.ClearPending) =
         accept(R.clearPending, agentId, request, request.commandId)
     override suspend fun stop(agentId: AgentId, request: AgentControlStopRequest) =
         client.unary(R.stop, P.Agent(agentId), request)
 
     override suspend fun completeAgent(agentId: AgentId, request: B.CompleteAgent) =
         client.unary(R.completeAgent, P.Agent(agentId), request)
-    override suspend fun reopenAgent(agentId: AgentId) = client.unary(R.reopenAgent, P.Agent(agentId), Unit)
+    override suspend fun throwTurn(agentId: AgentId, request: AgentControlThrowRequest) =
+        client.unary(R.throwTurn, P.Agent(agentId), request)
 
     override suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings) =
         client.unary(A.compareAndSetSettings, P.Agent(agentId), B.CompareAndSet(expect, update))

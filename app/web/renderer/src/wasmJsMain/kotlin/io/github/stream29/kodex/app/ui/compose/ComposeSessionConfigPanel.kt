@@ -129,9 +129,11 @@ internal fun ComposeBuiltInSessionConfigBody(
                         control in agent.state.value.idleControls()
                     ) {
                         when (control) {
-                            AgentIdleControl.ClearPending -> agent.clearPending()
+                            AgentIdleControl.ClearPending -> agent.clearPending(includeAwaits = true, resume = false)
+                            AgentIdleControl.ClearPendingAndResume -> agent.clearPending(includeAwaits = true, resume = true)
                             AgentIdleControl.Resume -> agent.resume()
-                            AgentIdleControl.Compact -> agent.forceCompact()
+                            AgentIdleControl.Compact -> agent.forceCompact(resume = false)
+                            AgentIdleControl.CompactAndResume -> agent.forceCompact(resume = true)
                         }
                     }
                 },
@@ -275,7 +277,9 @@ private fun SessionExecutionRuntimeField(
                                         ),
                                     ) { Text(control.label(), maxLines = 1) }
                                 }
-                                if (control == AgentIdleControl.Compact && runner is AgentRunnerSettings.Acp) {
+                                if ((control == AgentIdleControl.Compact || control == AgentIdleControl.CompactAndResume) &&
+                                    runner is AgentRunnerSettings.Acp
+                                ) {
                                     ToolWindowTooltip(AcpCompactHelp, content = button)
                                 } else button()
                             }

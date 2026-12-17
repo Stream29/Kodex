@@ -11,7 +11,7 @@ kotlin {
         named("specMain").dependencies {
             api(project(":app-component-agent-contract"))
             api(project(":app-component-history-viewmodel"))
-            api(project(":agent-storage-clean-models"))
+            api(project(":agent-core-history"))
             api(project(":utils-patch"))
             api(project(":tool-spawn-terminal-contract"))
             api(project(":app-component-widgets"))

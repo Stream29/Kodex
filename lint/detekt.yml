@@ -22,9 +22,9 @@ spec-api:
       # Client agent's stdio host owns construction of its MCP service.
       - 'app/client-agent/src/commonMain/kotlin/io/github/stream29/kodex/clientagent/ClientAgentStdioMcpHost.kt|io.github.stream29.kodex.mcp.impl.McpServiceImpl'
       # Backend composition builds the state observer and execution wiring.
-      - 'agent-runtime/composition/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.TurnExecutionObservation'
-      - 'agent-runtime/composition/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.TurnExecutionObserver'
-      - 'agent-runtime/composition/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.observeTurnWork'
+      - 'agent-core/runtime/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.TurnExecutionObservation'
+      - 'agent-core/runtime/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.TurnExecutionObserver'
+      - 'agent-core/runtime/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.observeTurnWork'
       # The in-memory session repository assembles its test runtime.
       - 'agent-session/test/src/main/kotlin/io/github/stream29/kodex/agentsession/inmemory/InMemoryKodexSessionRepository.kt|io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime'
       - 'agent-session/test/src/main/kotlin/io/github/stream29/kodex/agentsession/inmemory/InMemoryKodexSessionRepository.kt|io.github.stream29.kodex.agentstate.impl.KodexAgentState'

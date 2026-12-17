@@ -102,9 +102,9 @@ FROM commands
 ORDER BY parent_agent_id, agent_id, ask_id
 ON CONFLICT (agent_id, command_id) DO NOTHING;
 
-\ir ../../agent-storage/postgres/src/main/resources/agent-history-frontier.sql
+\ir ../../agent-core/storage/postgres/src/main/resources/agent-history-frontier.sql
 UPDATE schema_version SET version = 13 WHERE singleton;
 \endif
 -- Apply also when repairing an already migrated v13 schema; no history rows are rewritten.
-\ir ../../agent-storage/postgres/src/main/resources/agent-commits-private-payload.sql
+\ir ../../agent-core/storage/postgres/src/main/resources/agent-commits-private-payload.sql
 COMMIT;

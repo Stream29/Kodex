@@ -10,7 +10,7 @@ import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
-import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
+import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
 import io.github.stream29.kodex.agentstorage.cleanmodels.encode
@@ -230,12 +230,7 @@ public class CloudEnvironmentRuntimeBridge(
         loadAgentPath: (suspend (AgentId) -> List<Int>)? = base.loadAgentPath,
         readAgentState: (suspend (AgentId) -> AgentState?)? = base.readAgentState,
         shellRepository: EnvironmentShellRepository? = null,
-    ): KodexAgentDependencies = KodexAgentDependencies(
-        client = base.client,
-        modelCatalog = base.modelCatalog,
-        contextSettings = base.contextSettings,
-        clock = base.clock,
-        turnStore = base.turnStore,
+    ): KodexAgentDependencies = base.copy(
         loadAgentPath = loadAgentPath,
         readAgentState = readAgentState,
         availableShellsProvider = base.availableShellsProvider ?: shellRepository?.let { repository ->
@@ -257,10 +252,6 @@ public class CloudEnvironmentRuntimeBridge(
             base.remoteContextProvider?.invoke(agentId, cwd, sources)
                 ?: provideRemoteContext(agentId, cwd, sources)
         },
-        providerResolver = base.providerResolver,
-        geminiProviderResolver = base.geminiProviderResolver,
-        resolveResponses = base.resolveResponses,
-        modelResolver = base.modelResolver,
     )
 
     internal fun createRemoteToolSet(

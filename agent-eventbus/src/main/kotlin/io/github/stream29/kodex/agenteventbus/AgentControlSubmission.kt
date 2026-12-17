@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.AgentTurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.withQueueObservation
 import kotlinx.coroutines.flow.Flow
@@ -78,6 +79,13 @@ public class AgentControlSubmission(
         command: TurnControl,
         deduplicationScope: ControlDeduplicationScope,
     ): ControlAdmission {
+        when (command) {
+            is TurnControl.Compact -> requireNotNull(command.resume) { "Compact requires an explicit resume choice." }
+            is TurnControl.ReconfigureExecution -> requireNotNull(command.resume) { "Configuration requires an explicit resume choice." }
+            is TurnControl.ClearPending -> requireNotNull(command.resume) { "Clear pending requires an explicit resume choice." }
+            is TurnControl.Revert -> requireNotNull(command.resume) { "Revert requires an explicit resume choice." }
+            else -> Unit
+        }
         // Caller-supplied propagation metadata is never trusted.
         val clean = command.withQueueObservation(null, null)
         val enqueue: suspend (TurnControl) -> ControlAdmission = {
@@ -99,12 +107,12 @@ public class AgentControlSubmission(
     public suspend fun stop(agentId: AgentId): StopResult {
         checkAgent(agentId)
         val leaseId = (store.getTurnState(agentId) as? TurnState.Active)?.leaseId
-        return store.signalCancel(agentId, leaseId)
+        return store.signalCancel(agentId, leaseId, TurnStopReason.Cancelled)
     }
 
-    public suspend fun stop(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult {
+    public suspend fun stop(agentId: AgentId, expectedLeaseId: TurnLeaseId?, reason: TurnStopReason): StopResult {
         checkAgent(agentId)
-        return store.signalCancel(agentId, expectedLeaseId)
+        return store.signalCancel(agentId, expectedLeaseId, reason)
     }
 
     private suspend fun checkAgent(agentId: AgentId) {

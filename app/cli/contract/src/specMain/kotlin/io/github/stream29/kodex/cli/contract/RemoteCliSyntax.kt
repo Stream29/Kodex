@@ -19,7 +19,7 @@ private const val eventAwaitHelp =
         "Retired means the target can no longer occur; inspect event_id and reason.\n\n" +
         "Copy IDs from command output:\n\n" +
         "terminal spawn/list/details: exited_event_id\n\n" +
-        "agent spawn/reopen/complete/status: completion_event_id (subagents only)\n\n" +
+        "agent spawn/complete/status: completion_event_id (subagents only)\n\n" +
         "agent status: current_stop_event_id, last_stop_event_id or next_stop_event_id (one specific turn)\n\n" +
         "ask create/list/get: resolved_event_id (answer or cancellation)\n\n" +
         "schedule create/update/list: next_fire_event_id\n\n" +
@@ -94,6 +94,7 @@ private val smallTextStdin = StdinSpec(64 * 1024, secret = false)
 private val stdin = flag("stdin", "Read the payload from standard input.")
 private val json = opt("json", "JSON", "Inline JSON payload.")
 private val message = opt("message", "TEXT", "Inline UTF-8 message text.")
+private val resumeChoice = opt("resume", "true|false", "Continue inference after the operation succeeds.")
 private val agent = opt("agent", "ID", "Target Agent ID. May be in another session. Does not change the caller.", "a")
 private val agentOrCaller = agent.copy(description = "Target Agent ID, including other sessions. Defaults to the calling Agent.")
 private val env = opt("env", "ENV", "Target environment name or ID.", "e")
@@ -193,11 +194,12 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     )),
     CliLeaf(AgentConfigGet, "Read the current execution workspace and runner configuration.", listOf(agentOrCaller)),
     CliLeaf(AgentConfigSet, "Validate and queue an execution configuration change.", listOf(agentOrCaller) +
-        spawn.filterNot { it.name == "--cwd" } +
+        spawn.filterNot { it.name == "--cwd" } + resumeChoice +
         opt("cwd", "ENV:DIR", "Set <env_name>:<path>, or resolve a path against the Agent's workspace when the change runs.") +
         opt("unset-acp-config", "KEY", "Remove an ACP config override (repeatable).", repeat = true)) {
         val responses = listOf("--provider", "--model", "--reasoning-effort", "--service-tier").any(::flag)
         val acp = listOf("--acp-client", "--acp-config", "--unset-acp-config").any(::flag)
+        requireSyntax(option("--resume") in listOf("true", "false")) { "Specify --resume true or --resume false." }
         requireSyntax(!responses || !acp) { "Responses and ACP options are mutually exclusive." }
         requireSyntax(flag("--cwd") || responses || acp) { "Provide at least one execution configuration change." }
     },
@@ -218,13 +220,34 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         exclusive("--reason", "--stdin")
         requireSyntax(flag("--failure") || !(flag("--reason") || flag("--stdin"))) { "--reason and --stdin require --failure." }
     },
-    CliLeaf(AgentReopen, "Reopen a completed subagent without starting a turn (use `kodex session unarchive` for root Sessions).", listOf(agentOrCaller)),
-    CliLeaf(AgentFork, "Copy the Agent's current effective history into a new independent Session.", listOf(agent)) { required("--agent") },
-    CliLeaf(AgentCompact, "Enqueue compaction. Check the receipt with agent status --agent ID --compact-command COMMAND_ID.", listOf(agent)) {
-        required("--agent")
+    CliLeaf(AgentThrow, "Fail the calling Agent's active turn with the supplied message.", listOf(message, stdin), stdin = textStdin) {
+        either("--message", "--stdin")
     },
-    CliLeaf(AgentClearPending, "Enqueue interruption of pending tool calls and return its accepted command receipt.", listOf(agent)) {
+    CliLeaf(AgentFork, "Copy the Agent's current effective history into a new independent Session.", listOf(agent)) { required("--agent") },
+    CliLeaf(AgentCompact, "Enqueue compaction. Check the receipt with agent status --agent ID --compact-command COMMAND_ID.", listOf(agent, resumeChoice)) {
         required("--agent")
+        requireSyntax(option("--resume") in listOf("true", "false")) { "Specify --resume true or --resume false." }
+    },
+    CliLeaf(AgentClearPending, "Enqueue interruption of pending tool calls and return its accepted command receipt.", listOf(
+        agent, resumeChoice, opt("include-awaits", "true|false", "Also close pending waits."),
+    )) {
+        required("--agent")
+        requireSyntax(option("--resume") in listOf("true", "false")) { "Specify --resume true or --resume false." }
+        requireSyntax(option("--include-awaits") in listOf("true", "false")) { "Specify --include-awaits true or --include-awaits false." }
+    },
+    CliLeaf(AgentRevert, "Enqueue a history truncation at the observed epoch.", listOf(
+        agent, resumeChoice,
+        opt("until-exclusive", "INDEX", "First commit index to exclude."),
+        opt("expected-epoch", "EPOCH", "Use revert_clock from agent status."),
+    )) {
+        required("--agent", "--until-exclusive", "--expected-epoch")
+        requireSyntax(option("--resume") in listOf("true", "false")) { "Specify --resume true or --resume false." }
+        requireSyntax(option("--until-exclusive")?.toIntOrNull()?.let { it >= 0 } == true) {
+            "--until-exclusive must be a non-negative commit index."
+        }
+        requireSyntax(option("--expected-epoch")?.toLongOrNull()?.let { it >= 0L } == true) {
+            "--expected-epoch must be a non-negative integer."
+        }
     },
     CliLeaf(AgentSql, "Execute bounded read-only SQL or describe the public query model.", listOf(
         flag("stdin", "Read one UTF-8 SQL statement from standard input (maximum 64 KiB)."),

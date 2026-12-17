@@ -61,12 +61,12 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     agentUnary(S.revertTo) { p, b -> agent.revertTo(p.agentId, b) }
     agentUnary(S.clearPending) { p, b -> agent.clearPending(p.agentId, b) }
     agentUnary(S.stop) { p, b -> agent.stop(p.agentId, b) }
+    agentUnary(S.throwTurn) { p, b -> withVerifiedCaller { agent.throwTurn(p.agentId, b) } }
 
     agentUnary(S.completeAgent) { p, b ->
         val defaultInvocation = identity.host?.takeIf { it.agentId == p.agentId }?.invocationId
         agent.completeAgent(p.agentId, b.copy(expectedInvocationId = b.expectedInvocationId ?: defaultInvocation))
     }
-    agentUnary(S.reopenAgent) { p, _ -> agent.reopenAgent(p.agentId) }
 
     agentUnary(A.renameSession) { p, b -> agent.renameSession(p.agentId, b.name) }
     agentUnary(A.compareAndSetSettings) { p, b -> agent.compareAndSetSettings(p.agentId, b.expect, b.update) }

@@ -68,7 +68,7 @@ public interface ApplicationMenuRenderer {
     /** Destructive confirmation with initial focus on Cancel. */
     @Composable public fun RevertConfirmation(
         title: String, paragraphs: List<String>, cancelLabel: String, confirmLabel: String,
-        onCancel: () -> Unit, onConfirm: () -> Unit,
+        onCancel: () -> Unit, onConfirm: (resume: Boolean) -> Unit,
     )
 }
 
@@ -85,7 +85,7 @@ public expect fun applicationTabMenuEntries(
     onRename: () -> Unit,
     onClose: () -> Unit,
     onComplete: (AgentCompletionOutcome) -> Unit,
-    onReopen: () -> Unit,
+    onResume: () -> Unit,
     onDelete: () -> Unit,
     sessionLifecycle: SessionLifecycle? = null,
     onSetArchived: (Boolean) -> Unit = {},
@@ -110,7 +110,7 @@ public expect fun ApplicationTabMenuContent(
     onDismiss: (ApplicationTabMenuTarget) -> Unit,
     onClose: (ApplicationTabMenuTarget) -> Unit,
     onComplete: (ApplicationTabMenuTarget, AgentCompletionOutcome) -> Unit,
-    onReopen: (ApplicationTabMenuTarget) -> Unit,
+    onResume: (ApplicationTabMenuTarget) -> Unit,
     onRename: (ApplicationTabMenuTarget) -> Unit,
     onDelete: (ApplicationTabMenuTarget) -> Unit,
     deleteEnabled: Boolean,

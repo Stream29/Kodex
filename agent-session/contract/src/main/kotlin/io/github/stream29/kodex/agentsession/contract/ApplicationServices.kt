@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlin.time.Duration
@@ -220,7 +221,7 @@ public interface TurnApplicationService {
     ): ControlAdmission
 
     /** Cancellation bypasses the queue and preserves commands that have not been claimed. */
-    public suspend fun stop(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult
+    public suspend fun stop(agentId: AgentId, expectedLeaseId: TurnLeaseId?, reason: TurnStopReason): StopResult
 }
 
 /** Parallel A-track operations. No active Turn or resident session is required. */

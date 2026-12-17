@@ -54,7 +54,7 @@ public interface AgentTabRegistry {
     public suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome): Unit
 
     /** Explicitly returns the exact subagent to Open, independently of its local binding. */
-    public suspend fun reopenAgent(agentId: AgentId): Unit
+    public suspend fun resumeAgent(agentId: AgentId): Unit
 
     /**
      * Deletes persisted data and releases a matching local child on true.

@@ -31,7 +31,7 @@ umask 077
 stage=$(mktemp -d "${MAINTENANCE_ROOT:?}/upgrade.XXXXXXXX")
 git archive "${RELEASE_COMMIT:?}" scripts/maintenance/{watch-v11.py,site-v11.py,export-v9-migration-manifest.py,v9-to-v10.sql,v10-to-v11.sql} \
     scripts/maintenance/verify-drained-v9/verify-drained-v9.py \
-    agent-storage/postgres/src/main/resources/cloud-v11.sql | tar -xf - -C "$stage"
+    agent-core/storage/postgres/src/main/resources/cloud-v11.sql | tar -xf - -C "$stage"
 export KODEX_MIGRATION_CLASSPATH="${VERIFIED_TARGET_JAR:?}" # absolute path, Java 25 via JAVA_HOME
 cd "$stage"
 python3 scripts/maintenance/export-v9-migration-manifest.py --preflight-v11
@@ -286,7 +286,7 @@ Check the actual runtime roles, including inherited grants and column privileges
 
 ## 5. Continue to v11 in the same outage (v11 target only)
 
-After confirming v10, run the second script as owner in a new `psql` session. Keep the release tree intact: the script includes `agent-storage/postgres/src/main/resources/cloud-v11.sql` relative to its own location. Do not pass the v9 manifest again.
+After confirming v10, run the second script as owner in a new `psql` session. Keep the release tree intact: the script includes `agent-core/storage/postgres/src/main/resources/cloud-v11.sql` relative to its own location. Do not pass the v9 manifest again.
 
 ```sh
 # Separate writer. For owner-only use "$DATABASE_URL" and omit the app_role line.

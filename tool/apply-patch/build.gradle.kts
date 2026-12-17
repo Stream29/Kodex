@@ -16,7 +16,7 @@ kotlin {
             }
         }
         commonTest.dependencies {
-            implementation(project(":agent-storage-clean-models"))
+            implementation(project(":agent-core-history"))
             implementation(project(":openai-json-codec"))
         }
     }

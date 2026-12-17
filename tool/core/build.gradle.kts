@@ -11,7 +11,7 @@ kotlin {
     sourceSets {
         named("specMain") {
             dependencies {
-                api(project(":agent-storage-clean-models"))
+                api(project(":agent-core-history"))
                 api(project(":openai-models"))
                 api(libs.kotlinx.serialization.core)
             }

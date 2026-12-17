@@ -149,8 +149,7 @@ of several events. Outside an Agent invocation, omit `--timeout` to wait indefin
 To wait for a result, use the `completion_event_id` from the Agent receipt.
 The address `agent:<id>:completed` stays the same across runs. If the Agent
 already has a current result, the wait returns it. Otherwise it waits for the
-next result. To wait for a new result after reopening a subagent, register
-the wait after reopening it. A turn can stop while waiting for an external
+next result. A turn can stop while waiting for an external
 event, so a stop event alone does not mean that the work succeeded.
 
 Inspect the JSON result even on exit code `0`: a timeout or retired event is not
@@ -175,7 +174,7 @@ frontend credentials do not grant SQL access.
 ## Execution state and history
 
 PostgreSQL stores Agent identity and Session type in `agents`. Each Agent's
-`agent_commits` records its own history. [AgentState](agent-state/contract/src/specMain/kotlin/io/github/stream29/kodex/agentstate/contract/AgentState.kt)
+`agent_commits` records its own history. [AgentState](agent-core/state/src/specMain/kotlin/io/github/stream29/kodex/agentstate/contract/AgentState.kt)
 reconstructs a position from the latest state change and pending snapshot at or
 before the requested index. A rewind invalidates reads using the old `revertClock`.
 Only a live query can wrap the position in `Running(position)`. Looking at an
@@ -186,7 +185,7 @@ earlier position while a turn runs still shows the state and pending work then.
   `ToolCompleted` allows inference to continue.
 - A final reply yields `Completed.Success`. A terminal error or cancellation yields
   `Completed.Failure` with the reason and a cancellation flag. A subagent can also
-  record an explicit result with `agent complete` or reopen with `agent reopen`.
+  record an explicit result with `agent complete`, continue existing work with `agent resume`, or give new input with `agent submit`.
   Continuing execution preserves prior results.
 - A subagent's direct parent receives one notification per new result commit.
   Two successive successes have different commit IDs. Redelivery of the same

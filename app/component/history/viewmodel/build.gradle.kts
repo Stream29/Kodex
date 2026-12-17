@@ -9,9 +9,9 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
-            api(project(":agent-storage-clean-models"))
-            api(project(":agent-storage-core"))
-            api(project(":agent-state-contract"))
+            api(project(":agent-core-history"))
+            api(project(":agent-core-storage"))
+            api(project(":agent-core-state"))
             api(project(":rpc-models"))
             api(libs.kotlinx.coroutines.core)
         }

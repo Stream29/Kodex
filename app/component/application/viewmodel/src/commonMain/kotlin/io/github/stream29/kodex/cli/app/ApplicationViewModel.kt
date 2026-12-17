@@ -226,7 +226,7 @@ internal class ApplicationViewModelImpl(
     override val subagentsSidebar = subagents?.let {
         SubagentsSidebarViewModelImpl(commands, it, { navigation.value.selectedTab }, { target, outcome ->
             ensureOpen()
-            if (outcome == null) sessions.reopenAgent(target) else sessions.completeAgent(target, outcome)
+            if (outcome == null) sessions.resumeAgent(target) else sessions.completeAgent(target, outcome)
         }, navigate = { source, target, relation, valid ->
             navigateFromAgent(target, relation) {
                 !closed.value && navigation.value.selectedTab === source && valid()
@@ -575,11 +575,11 @@ internal class ApplicationViewModelImpl(
         return true
     }
 
-    override suspend fun reopenAgent(target: AgentTabViewModel): Boolean {
+    override suspend fun resumeAgent(target: AgentTabViewModel): Boolean {
         ensureOpen()
         val role = target.role.value as? AgentTabRole.Subagent ?: return false
         if (!ownsBinding(target, target.agent.value, role)) return false
-        sessions.reopenAgent(target.agentId)
+        sessions.resumeAgent(target.agentId)
         return true
     }
 

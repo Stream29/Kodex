@@ -1668,7 +1668,7 @@ def preflight_v11() -> None:
     for path in (
         maintenance / "v9-to-v10.sql",
         maintenance / "v10-to-v11.sql",
-        maintenance.parent.parent / "agent-storage/postgres/src/main/resources/cloud-v11.sql",
+        maintenance.parent.parent / "agent-core/storage/postgres/src/main/resources/cloud-v11.sql",
     ):
         with path.open("rb") as sql:
             if not sql.read(1):

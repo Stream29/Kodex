@@ -74,7 +74,7 @@ WHERE a.last_error_turn_clock IS NOT NULL AND c.id = (
 );
 ALTER TABLE agents DROP COLUMN last_error_turn_clock;
 \ir v12-completion-waits.sql
-\ir ../../agent-storage/postgres/src/main/resources/agent-history-frontier.sql
+\ir ../../agent-core/storage/postgres/src/main/resources/agent-history-frontier.sql
 \ir v12-compaction-resume.sql
 \ir v12-session-directory.sql
 \ir v12-turn-stops.sql

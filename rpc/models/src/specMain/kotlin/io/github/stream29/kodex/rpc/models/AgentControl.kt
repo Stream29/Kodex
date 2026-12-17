@@ -30,16 +30,6 @@ public data class AgentCompletionReceipt(
     public constructor(agentId: AgentId) : this(agentId, AgentCompletionOutcome.Success, null)
 }
 
-@Serializable
-@OptIn(ExperimentalSerializationApi::class)
-public data class AgentReopenReceipt(
-    public val agentId: AgentId,
-    public val reopened: Boolean,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    @SerialName("completion_event_id")
-    public val completionEventId: String? = null,
-)
-
 /**
  * The caller supplies one stable command ID per intent from admission through reconciliation.
  * The same agent and ID with the same operation and semantic payload returns the same admission
@@ -59,10 +49,18 @@ public object TurnControlRequests {
     public data class AtEpoch(public val commandId: String, public val targetEpoch: RevertClock?)
 
     @Serializable
+    public data class Compact(
+        public val commandId: String,
+        public val targetEpoch: RevertClock?,
+        public val resume: Boolean,
+    )
+
+    @Serializable
     public data class SwitchLlm(
         public val commandId: String,
         public val targetEpoch: RevertClock?,
         public val intent: ExecutionConfigurationIntent,
+        public val resume: Boolean,
     )
 
     @Serializable
@@ -71,6 +69,15 @@ public object TurnControlRequests {
         public val targetEpoch: RevertClock,
         /** First commit index excluded from the resulting history. */
         public val untilExclusive: Int,
+        public val resume: Boolean,
+    )
+
+    @Serializable
+    public data class ClearPending(
+        public val commandId: String,
+        public val targetEpoch: RevertClock?,
+        public val includeAwaits: Boolean,
+        public val resume: Boolean,
     )
 }
 
@@ -78,6 +85,13 @@ public object TurnControlRequests {
 @Serializable
 public data class AgentControlStopRequest(
     public val expectedLeaseId: TurnLeaseId?,
+)
+
+/** Deliberately fail the caller's own active Turn; never retarget another lease. */
+@Serializable
+public data class AgentControlThrowRequest(
+    public val expectedLeaseId: TurnLeaseId,
+    public val message: String,
 )
 
 /** Current execution lease exposed to clients so Stop can be fenced to the observed turn. */

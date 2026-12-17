@@ -72,12 +72,16 @@ internal class HttpBoundAgent(
         core.admit {
             when (command) {
                 is TurnControl.Revert -> runtime.revertTo(agentId, TurnControlRequests.RevertTo(
-                    command.commandId, command.targetEpoch, command.untilExclusive,
+                    command.commandId, command.targetEpoch, command.untilExclusive, requireNotNull(command.resume),
                 ))
                 is TurnControl.ClearPending ->
-                    runtime.clearPending(agentId, TurnControlRequests.AtEpoch(command.commandId, command.targetEpoch))
+                    runtime.clearPending(agentId, TurnControlRequests.ClearPending(
+                        command.commandId, command.targetEpoch, command.includeAwaits, requireNotNull(command.resume),
+                    ))
                 is TurnControl.Compact ->
-                    runtime.compact(agentId, TurnControlRequests.AtEpoch(command.commandId, command.targetEpoch))
+                    runtime.compact(agentId, TurnControlRequests.Compact(
+                        command.commandId, command.targetEpoch, requireNotNull(command.resume),
+                    ))
                 else -> error("Not a timeline command.")
             }
         }

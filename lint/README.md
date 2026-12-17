@@ -3,8 +3,8 @@
 Run from the Kodex root with the project's JDK:
 
 ```shell
-./gradlew :agent-context-agents-md:checkSpecApiModule
-./gradlew :agent-context-agents-md:reportSpecApiModule
+./gradlew :agent-core-context:checkSpecApiModule
+./gradlew :agent-core-context:reportSpecApiModule
 ./gradlew :lint:test
 ```
 
@@ -50,7 +50,7 @@ resolve Java, binary dependencies or fully qualified references in bodies.
 
 Composition exemptions in `detekt.yml` name an exact source path and import,
 with the reason next to the entry. The JVM modules `:acp-backend`,
-`:agent-state-core`, `:app-cloud-backend`, and `:rpc-server` have existing
+`:agent-core-execution`, `:app-cloud-backend`, and `:rpc-server` have existing
 non-composition imports: run `reportSpecApiModule` there until they migrate.
 Their public check task is explicitly skipped, not a clean strict result.
 
@@ -72,7 +72,7 @@ Their public check task is explicitly skipped, not a clean strict result.
 - AST parsing is serial by default. To select parallel parsing:
 
   ```shell
-  ./gradlew :agent-context-agents-md:reportSpecApiModule -PspecApiParallel=true
+  ./gradlew :agent-core-context:reportSpecApiModule -PspecApiParallel=true
   ```
 
 - Unchanged module tasks can be `UP-TO-DATE`; after a source edit that module's

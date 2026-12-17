@@ -71,6 +71,7 @@ internal suspend fun BuiltInSessionCore.switchExecution(
     agentId: AgentId,
     intent: ExecutionConfigurationIntent,
     expectedEpoch: RevertClock,
+    resume: Boolean,
     validateDirectory: suspend (DirectoryQuery) -> DirectoryValidationResult,
 ): ReconfigureAgentExecutionResult {
     val commandId = Uuid.random().toString()
@@ -81,7 +82,7 @@ internal suspend fun BuiltInSessionCore.switchExecution(
     return try {
         observeCommand(commandId, { before ->
             if (before.revertClock != expectedEpoch) throw RevertClockMismatchException(expectedEpoch, before.revertClock)
-            runtime.switchLlm(agentId, TurnControlRequests.SwitchLlm(commandId, expectedEpoch, intent))
+            runtime.switchLlm(agentId, TurnControlRequests.SwitchLlm(commandId, expectedEpoch, intent, resume))
         }, extraObservation = acpConfigOptions.takeIf { liveOption != null }) { before, now, _ ->
             val view = publishedCore.value?.takeIf { it.head.revertClock == before.revertClock }?.core
                 ?: return@observeCommand false

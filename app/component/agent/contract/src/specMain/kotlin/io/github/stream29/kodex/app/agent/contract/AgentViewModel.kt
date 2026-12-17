@@ -215,6 +215,7 @@ public interface AgentViewModel :
     public suspend fun reconfigureExecution(
         targetCwd: AgentCwd,
         targetProviderConfig: AgentProviderConfig,
+        resume: Boolean,
     ): KodexAgentSettings = throw UnsupportedOperationException(
         "Execution reconfiguration is not supported by this Agent view.",
     )
@@ -240,14 +241,14 @@ public interface AgentViewModel :
      * Closed owners ignore the intent.
      * @throws CancellationException when the captured binding is already closed at admission.
      */
-    public fun clearPending(): Unit
+    public fun clearPending(includeAwaits: Boolean, resume: Boolean): Unit
 
     /**
      * Enqueues Compact via [AgentTimelineControls]; 202 does not establish an effect.
      * Closed owners ignore the intent.
      * @throws CancellationException when the captured binding is already closed at admission.
      */
-    public fun forceCompact(): Unit
+    public fun forceCompact(resume: Boolean): Unit
 
     /**
      * Opens an Agent-owned confirmation for an exclusive storage boundary.
@@ -282,7 +283,7 @@ public interface AgentViewModel :
      * @throws CacheNonceMismatch when [expectedGeneration] no longer matches the stored history.
      * @throws Exception when backend boundary/generation/admission validation or the revert fails.
      */
-    public suspend fun revertHistory(untilExclusive: Int, expectedGeneration: Long): Unit
+    public suspend fun revertHistory(untilExclusive: Int, expectedGeneration: Long, resume: Boolean): Unit
 
     /** Dismisses only the matching pending request; a stale request id does nothing. */
     public fun dismissHistoryRevert(requestId: Long): Unit
@@ -295,7 +296,7 @@ public interface AgentViewModel :
      * without consuming a different request; rejection and ordinary execution failures
      * use the Application error reporter. A closed owner does not start another operation.
      */
-    public fun confirmHistoryRevert(requestId: Long): Unit
+    public fun confirmHistoryRevert(requestId: Long, resume: Boolean): Unit
 
     /**
      * Idempotently stops local observations/waits and closes owned children.

@@ -10,10 +10,13 @@ import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.AgentControlThrowRequest
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
+import kotlinx.coroutines.currentCoroutineContext
 
 internal data class InteractiveTurnSubmission(
     val accepted: TurnControlAccepted,
@@ -35,9 +38,18 @@ internal class BackendTurnService(
         return controls.admitVerifiedControl(agentId, control, deduplicationScope)
     }
 
-    override suspend fun stop(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult {
+    override suspend fun stop(agentId: AgentId, expectedLeaseId: TurnLeaseId?, reason: TurnStopReason): StopResult {
         access.record(agentId)
-        return controls.stop(agentId, expectedLeaseId)
+        return controls.stop(agentId, expectedLeaseId, reason)
+    }
+
+    suspend fun throwTurn(agentId: AgentId, request: AgentControlThrowRequest): StopResult {
+        val caller = currentCoroutineContext()[AuthenticatedAgentCaller]
+        if (caller == null || caller.agentId != agentId) {
+            throw AgentOperationRejected(BusinessErrorCode.FORBIDDEN, "Throw requires the calling Agent's own invocation.")
+        }
+        invocations.requireLive(caller.agentId, caller.invocationId)
+        return stop(agentId, request.expectedLeaseId, TurnStopReason.Failed(request.message))
     }
 
     suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted =
@@ -56,17 +68,19 @@ internal class BackendTurnService(
     suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted =
         acceptInteractive(agentId, TurnControl.Resume(request.commandId, request.targetEpoch)).accepted
 
-    suspend fun compact(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted =
-        acceptNonInteractive(agentId, TurnControl.Compact(request.commandId, request.targetEpoch))
+    suspend fun compact(agentId: AgentId, request: TurnControlRequests.Compact): TurnControlAccepted =
+        acceptNonInteractive(agentId, TurnControl.Compact(request.commandId, request.targetEpoch, request.resume))
 
     suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted =
-        acceptNonInteractive(agentId, TurnControl.ReconfigureExecution(request.commandId, request.targetEpoch, request.intent))
+        acceptNonInteractive(agentId, TurnControl.ReconfigureExecution(request.commandId, request.targetEpoch, request.intent, request.resume))
 
     suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo): TurnControlAccepted =
-        acceptNonInteractive(agentId, TurnControl.Revert(request.commandId, request.targetEpoch, request.untilExclusive))
+        acceptNonInteractive(agentId, TurnControl.Revert(request.commandId, request.targetEpoch, request.untilExclusive, request.resume))
 
-    suspend fun clearPending(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted =
-        acceptNonInteractive(agentId, TurnControl.ClearPending(request.commandId, request.targetEpoch))
+    suspend fun clearPending(agentId: AgentId, request: TurnControlRequests.ClearPending): TurnControlAccepted =
+        acceptNonInteractive(agentId, TurnControl.ClearPending(
+            request.commandId, request.targetEpoch, includeAwaits = request.includeAwaits, resume = request.resume,
+        ))
 
     private suspend fun acceptInteractive(
         agentId: AgentId,

@@ -52,6 +52,7 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.AgentControlThrowRequest
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
@@ -192,7 +193,7 @@ internal class CloudCliBackend(
 
     override suspend fun appendMessageCommit(agentId: AgentId, message: String) = agent.appendMessageCommit(agentId, message)
 
-    override suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange): io.github.stream29.kodex.rpc.models.TurnControlAccepted {
+    override suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange, resume: Boolean): io.github.stream29.kodex.rpc.models.TurnControlAccepted {
         val storage = storage(agentId)
         val head = storage.currentHead()
         val previous = storage.getSettingsAt(head.headIndex)
@@ -255,7 +256,7 @@ internal class CloudCliBackend(
         } finally {
             validated.releaseGuard?.invoke()
         }
-        return agent.switchLlm(agentId, TurnControlRequests.SwitchLlm(commandId, head.revertClock, intent))
+        return agent.switchLlm(agentId, TurnControlRequests.SwitchLlm(commandId, head.revertClock, intent, resume))
     }
 
     private suspend fun resolveProviderChange(
@@ -306,8 +307,8 @@ internal class CloudCliBackend(
     ) = agent.submit(agentId, TurnControlRequests.Submit(commandId, content, expectedInvocationId = expectedInvocationId))
     override suspend fun resumeAgent(agentId: AgentId, commandId: String) =
         agent.resume(agentId, TurnControlRequests.AtEpoch(commandId, targetEpoch = null))
-    override suspend fun compactAgent(agentId: AgentId, commandId: String) =
-        agent.compact(agentId, TurnControlRequests.AtEpoch(commandId, targetEpoch = null))
+    override suspend fun compactAgent(agentId: AgentId, commandId: String, resume: Boolean) =
+        agent.compact(agentId, TurnControlRequests.Compact(commandId, targetEpoch = null, resume = resume))
 
     override suspend fun readCompactionStatus(agentId: AgentId, commandId: String): CliCompactionStatus {
         val storage = storage(agentId)
@@ -320,19 +321,23 @@ internal class CloudCliBackend(
             if (receipt != null) return CliCompactionStatus(receipt)
             end = notes.first().index - 1
         }
-        // Dequeue precedes execution. An absent command is not evidence of completion.
+        // An absent command alone is not evidence of completion.
         return CliCompactionStatus(queued = turnStore.listRawControlsWithVersion(agentId).entries.any {
             val command = (it as? QueuedControlEntry.Valid)?.control
             command is TurnControl.Compact && command.commandId == commandId
         })
     }
 
-    override suspend fun clearPendingTools(agentId: AgentId, commandId: String) =
-        agent.clearPending(agentId, TurnControlRequests.AtEpoch(commandId, targetEpoch = null))
+    override suspend fun clearPendingTools(agentId: AgentId, commandId: String, includeAwaits: Boolean, resume: Boolean) =
+        agent.clearPending(agentId, TurnControlRequests.ClearPending(commandId, targetEpoch = null, includeAwaits = includeAwaits, resume = resume))
+    override suspend fun revertAgent(agentId: AgentId, commandId: String, expectedEpoch: RevertClock, untilExclusive: Int, resume: Boolean) =
+        agent.revertTo(agentId, TurnControlRequests.RevertTo(commandId, expectedEpoch, untilExclusive, resume))
     override suspend fun getActiveTurnLeaseId(agentId: AgentId) =
         (turnStore.getTurnState(agentId) as? TurnState.Active)?.leaseId
     override suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?) =
         agent.stop(agentId, AgentControlStopRequest(expectedLeaseId))
+    override suspend fun throwAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String) =
+        agent.throwTurn(agentId, AgentControlThrowRequest(expectedLeaseId, message))
     override suspend fun completeAgent(
         agentId: AgentId,
         outcome: AgentCompletionOutcome,
@@ -340,7 +345,6 @@ internal class CloudCliBackend(
         expectedInvocationId: String?,
     ) = agent.completeAgent(agentId, BusinessRequests.CompleteAgent(outcome, reason, expectedInvocationId))
 
-    override suspend fun reopenAgent(agentId: AgentId) = agent.reopenAgent(agentId)
     override suspend fun forkAgent(agentId: AgentId) = globalMarkerOutcome { global.forkAgent(agentId) }
 
     override suspend fun listAcpEnvironments() = global.listAcpEnvironments()

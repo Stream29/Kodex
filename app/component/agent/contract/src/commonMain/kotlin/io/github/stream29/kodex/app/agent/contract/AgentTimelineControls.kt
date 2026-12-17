@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.agent.contract
 
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -46,21 +47,21 @@ private class ObservedTimelineControls(
     private val busy = MutableStateFlow(false)
     override val inProgress: StateFlow<Boolean> = busy.asStateFlow()
 
-    override suspend fun revert(untilExclusive: Int, expectedEpoch: RevertClock) {
+    override suspend fun revert(untilExclusive: Int, expectedEpoch: RevertClock, resume: Boolean) {
         run(ignoreBusy = false) { id, head ->
             if (head.revertClock != expectedEpoch) throw RevertClockMismatchException(expectedEpoch, head.revertClock)
             require(untilExclusive > 0 && untilExclusive.toLong() <= head.headIndex.toLong() + 1) {
                 "Invalid history boundary: $untilExclusive."
             }
-            TurnControl.Revert(id, expectedEpoch, untilExclusive)
+            TurnControl.Revert(id, expectedEpoch, untilExclusive, resume)
         }
     }
 
-    override suspend fun clearPending(): Unit =
-        run(ignoreBusy = true) { id, head -> TurnControl.ClearPending(id, head.revertClock) }
+    override suspend fun clearPending(includeAwaits: Boolean, resume: Boolean): Unit =
+        run(ignoreBusy = true) { id, head -> TurnControl.ClearPending(id, head.revertClock, includeAwaits = includeAwaits, resume = resume) }
 
-    override suspend fun compact(): Unit =
-        run(ignoreBusy = true) { id, head -> TurnControl.Compact(id, head.revertClock) }
+    override suspend fun compact(resume: Boolean): Unit =
+        run(ignoreBusy = true) { id, head -> TurnControl.Compact(id, head.revertClock, resume) }
 
     @OptIn(ExperimentalUuidApi::class)
     private suspend fun run(
@@ -123,11 +124,11 @@ private class ObservedTimelineControls(
         combine(observations.head, observations.controls, observations.turnState, publishedCore) { head, queue, turn, snapshot ->
             val queued = queue.commands.any { it.commandId == command.commandId }
             seenQueued = seenQueued || queued
-            // The state flow may conflate enqueue + claim, which each advance the queue version.
+            // The state flow may conflate enqueue and removal, which each advance the queue version.
             val removed = !queued && (seenQueued || queue.version < queueBefore || queue.version - queueBefore >= 2)
             val idle = turn == TurnState.NotActive
             when {
-                !removed || !idle && command !is TurnControl.Revert -> null
+                !removed -> null
                 hasEffect(command, before, head, snapshot) -> true
                 idle -> false
                 else -> null
@@ -152,14 +153,14 @@ private class ObservedTimelineControls(
     ): Boolean {
         if (command is TurnControl.Revert) {
             return head.revertClock.value > before.revertClock.value &&
-                head.revertClock.value - before.revertClock.value == 1L && head.headIndex < command.untilExclusive
+                head.revertClock.value - before.revertClock.value == 1L
         }
         if (snapshot == null || head.revertClock != before.revertClock ||
             snapshot.head.revertClock != before.revertClock || snapshot.head.headIndex <= before.headIndex
         ) return false
         return when (command) {
             is TurnControl.Compact -> snapshot.core.lastCompactionIndex?.let { it > before.headIndex } == true
-            is TurnControl.ClearPending -> snapshot.core.pending.isEmpty()
+            is TurnControl.ClearPending -> snapshot.core.pending.none { command.includeAwaits || it !is PendingAwaitRecord }
             else -> error("Not a timeline command.")
         }
     }

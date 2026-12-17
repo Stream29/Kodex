@@ -10,8 +10,8 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":app-component-history-viewmodel"))
-            api(project(":agent-storage-core"))
-            api(project(":agent-storage-clean-models"))
+            api(project(":agent-core-storage"))
+            api(project(":agent-core-history"))
             api(libs.kotlinx.coroutines.core)
         }
         commonMain.dependencies {

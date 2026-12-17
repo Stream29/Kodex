@@ -646,8 +646,9 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         }
         val change = CliAgentConfigChange(parsed.cwd, parsed.providerId, parsed.model, parsed.reasoningEffort,
             parsed.serviceTier, parsed.acpClientConfigId, overrides)
+        val resume = args.option("--resume")?.toBooleanStrictOrNull() ?: cliUsage("Specify --resume true or --resume false.")
         executeSessionAgentEnvelope(agentId = target, initialPhase = "preflight", successStatus = HttpStatusCode.Accepted) {
-            val receipt = backend.setAgentConfig(target, Uuid.generateV7().toString(), change)
+            val receipt = backend.setAgentConfig(target, Uuid.generateV7().toString(), change, resume)
             buildJsonObject {
                 put("agent_id", target.value)
                 put("command_id", receipt.commandId)
@@ -769,26 +770,24 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         }
     }
 
-    command(CliCommandId.AgentReopen) { args ->
+    command(CliCommandId.AgentThrow) { args ->
         args.operands(0)
-        val target = if (args.option("--agent") != null) args.requiredAgentId()
-            else callerSourceOrNull()?.agentId ?: cliUsage("Reopen requires a calling Agent or --agent ID.")
-        executeSessionAgentEnvelope(agentId = target, initialPhase = "reopen") {
-            if (backend.isRootAgent(target)) {
-                throw CliOperationRejected(
-                    "invalid_request",
-                    "Root Sessions cannot be reopened; use `kodex session unarchive --agent ${target.value}` instead.",
-                )
+        val target = callerSourceOrNull()?.agentId
+            ?: throw CliOperationRejected("invalid_source", "Throw requires the calling Agent's own invocation.")
+        val message = args.textInput("--message", required = true)!!
+        if (message.isBlank() || '\u0000' in message) cliUsage("Failure message must not be blank or contain NUL.")
+        executeSessionAgentEnvelope(agentId = target, initialPhase = "throw") {
+            val lease = backend.getActiveTurnLeaseId(target)
+                ?: throw CliOperationRejected("no_active_turn", "The calling Agent has no active turn.")
+            val result = backend.throwAgentTurn(target, lease, message)
+            when (result) {
+                StopResult.Requested, StopResult.AlreadyRequested -> Unit
+                StopResult.NoActiveLease, StopResult.LeaseChanged ->
+                    throw CliOperationRejected("stop_target_changed", "The running turn changed before Throw was applied.")
             }
-            val receipt = backend.reopenAgent(target)
             buildJsonObject {
-                put("agent_id", receipt.agentId.value)
-                put("reopened", receipt.reopened)
-                if (receipt.completionEventId != null) {
-                    put("completion_event_id", receipt.completionEventId)
-                } else {
-                    put("completion_event_id", JsonNull)
-                }
+                put("agent_id", target.value)
+                put("status", result.name)
             }
         }
     }
@@ -805,8 +804,9 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     command(CliCommandId.AgentCompact) { args ->
         args.operands(0)
         val target = args.requiredAgentId()
+        val resume = args.option("--resume")?.toBooleanStrictOrNull() ?: cliUsage("Specify --resume true or --resume false.")
         executeSessionAgentEnvelope(agentId = target, initialPhase = "compact", successStatus = HttpStatusCode.Accepted) {
-            val accepted = backend.compactAgent(target, Uuid.generateV7().toString())
+            val accepted = backend.compactAgent(target, Uuid.generateV7().toString(), resume)
             buildJsonObject {
                 put("agent_id", target.value)
                 put("command_id", accepted.commandId)
@@ -818,8 +818,29 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     command(CliCommandId.AgentClearPending) { args ->
         args.operands(0)
         val target = args.requiredAgentId()
+        val resume = args.option("--resume")?.toBooleanStrictOrNull() ?: cliUsage("Specify --resume true or --resume false.")
+        val includeAwaits = args.option("--include-awaits")?.toBooleanStrictOrNull()
+            ?: cliUsage("Specify --include-awaits true or --include-awaits false.")
         executeSessionAgentEnvelope(agentId = target, initialPhase = "clear_pending", successStatus = HttpStatusCode.Accepted) {
-            val accepted = backend.clearPendingTools(target, Uuid.generateV7().toString())
+            val accepted = backend.clearPendingTools(target, Uuid.generateV7().toString(), includeAwaits, resume)
+            buildJsonObject {
+                put("agent_id", target.value)
+                put("command_id", accepted.commandId)
+                put("accepted", true)
+            }
+        }
+    }
+
+    command(CliCommandId.AgentRevert) { args ->
+        args.operands(0)
+        val target = args.requiredAgentId()
+        val resume = args.option("--resume")?.toBooleanStrictOrNull() ?: cliUsage("Specify --resume true or --resume false.")
+        val untilExclusive = args.option("--until-exclusive")?.toIntOrNull()?.takeIf { it >= 0 }
+            ?: cliUsage("--until-exclusive must be a non-negative commit index.")
+        val epoch = args.option("--expected-epoch")?.toLongOrNull()?.takeIf { it >= 0L }
+            ?: cliUsage("--expected-epoch must be a non-negative integer.")
+        executeSessionAgentEnvelope(agentId = target, initialPhase = "revert", successStatus = HttpStatusCode.Accepted) {
+            val accepted = backend.revertAgent(target, Uuid.generateV7().toString(), RevertClock(epoch), untilExclusive, resume)
             buildJsonObject {
                 put("agent_id", target.value)
                 put("command_id", accepted.commandId)
@@ -1054,6 +1075,7 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
         completionEventId = snapshot.completionEventId,
         lifecycle = snapshot.lifecycle,
         latestIndex = snapshot.latestIndex,
+        revertClock = snapshot.revertClock.value,
         now = backend.clock.now().toString(),
         contextWindow = contextWindow,
     )

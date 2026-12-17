@@ -17,7 +17,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCo
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentReopened
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
@@ -309,7 +308,7 @@ private fun IndexCommit.toHistoryIndexEntryKind(): HistoryIndexEntryKind = when 
     is StableAgentCompleted -> if (outcome == AgentCompletionOutcome.Failure) {
         HistoryIndexEntryKind.TurnAborted
     } else HistoryIndexEntryKind.AgentMessage
-    is StableAgentReopened -> HistoryIndexEntryKind.AgentMessage
+    is AgentLifecycleCommit -> HistoryIndexEntryKind.AgentMessage
 }
 
 private fun IndexCommit.toHistoryIndexTitleOverride(agentId: AgentId): String? = when (this) {
@@ -350,7 +349,7 @@ private fun IndexCommit.toHistoryIndexSummary(): String = when (this) {
     is StableSubagentAskEvent -> "${childAgentId.value}:${askId.value}".toSummary()
     is StableError -> message.toSummary()
     is StableAgentCompleted -> (reason ?: historyTitle).toSummary()
-    is StableAgentReopened -> historyTitle
+    is AgentLifecycleCommit -> historyTitle
     is PlanCommit -> {
         val selected = arguments.plan.lastOrNull { it.status != StepStatus.Pending } ?: arguments.plan.firstOrNull()
         selected?.step.orEmpty().toSummary()
@@ -383,7 +382,7 @@ private fun IndexCommit.toHistoryIndexDetail(): String = when (this) {
     is StableSubagentAskEvent -> notice
     is StableError -> message
     is StableAgentCompleted -> reason ?: historyTitle
-    is StableAgentReopened -> historyTitle
+    is AgentLifecycleCommit -> historyTitle
     is PlanCommit -> toPlanDetail()
     is StableTurnAborted -> buildList {
         add(turnAbortTitle())

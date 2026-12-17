@@ -90,6 +90,7 @@ public sealed interface RuntimeConfigurationResult {
  */
 public interface RuntimeConfigurationDependencies {
     public val runner: StateFlow<RuntimeRunnerConfiguration>
+    public val canApplyAndResume: Boolean get() = false
     /** Bound sessions supply live options only while the configuration controls are displayed. */
     public val liveAcpConfigOptions: StateFlow<List<AcpConfigOption>>? get() = null
     public val providerCatalog: StateFlow<List<ProviderCatalogEntry>>
@@ -136,6 +137,10 @@ public interface RuntimeConfigurationDependencies {
         updateAcpConfigOption(configId, value)
         return RuntimeConfigurationResult.Applied
     }
+
+    /** Applies an explicit menu selection and continues the bound Agent; not available on drafts. */
+    public suspend fun applyAndResume(selection: RuntimeMenuSelection): RuntimeConfigurationResult =
+        throw UnsupportedOperationException("Continuing is not available for this configuration owner.")
 
     /** Retries a failed options probe on a New Session draft only. */
     public fun retryAcpProbe(): Unit = throw UnsupportedOperationException("ACP probing is not bound to this owner.")
@@ -210,12 +215,13 @@ public data class RuntimeConfigurationState(
  */
 public interface RuntimeConfigurationViewModel : AutoCloseable {
     public val state: StateFlow<RuntimeConfigurationState>
+    public val canApplyAndResume: Boolean get() = false
 
     /** Polymorphic bottom-bar and config-panel controls projected from [state]; empty when closed. */
     public val controls: StateFlow<List<RuntimeMenuControl>>
 
     /** Starts a menu selection in the ViewModel owner scope and reports failure through its owner. */
-    public fun submit(selection: RuntimeMenuSelection): Unit
+    public fun submit(selection: RuntimeMenuSelection, resume: Boolean): Unit
 
     /**
      * Dispatches any typed leaf [selection] from [controls] once through the bound owner port.

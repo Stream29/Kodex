@@ -303,14 +303,14 @@ internal class RpcAgentViewModel(
         operate { binding.resume() }
     }
     override fun cancel(): Unit = operate { binding.stop() }
-    override fun forceCompact() {
+    override fun forceCompact(resume: Boolean) {
         if (!state.value.canForceCompact() || timelineCommandInProgress.value) return
-        command(start = CoroutineStart.UNDISPATCHED) { binding.timelineControls.compact() }
+        command(start = CoroutineStart.UNDISPATCHED) { binding.timelineControls.compact(resume) }
     }
 
-    override fun clearPending() {
+    override fun clearPending(includeAwaits: Boolean, resume: Boolean) {
         if (timelineCommandInProgress.value) return
-        command(start = CoroutineStart.UNDISPATCHED) { binding.timelineControls.clearPending() }
+        command(start = CoroutineStart.UNDISPATCHED) { binding.timelineControls.clearPending(includeAwaits, resume) }
     }
 
     override fun requestHistoryRevert(untilExclusive: Int, expectedGeneration: Long): Long {
@@ -331,15 +331,17 @@ internal class RpcAgentViewModel(
         if (current.requestId == requestId) mutableHistoryAction.compareAndSet(current, AgentHistoryActionState.None)
     }
 
-    override fun confirmHistoryRevert(requestId: Long): Unit = command { confirmCapturedHistoryRevert(requestId) }
+    override fun confirmHistoryRevert(requestId: Long, resume: Boolean): Unit = command {
+        confirmCapturedHistoryRevert(requestId, resume)
+    }
 
-    private suspend fun confirmCapturedHistoryRevert(requestId: Long) {
+    private suspend fun confirmCapturedHistoryRevert(requestId: Long, resume: Boolean) {
         val captured = mutableHistoryAction.value as? AgentHistoryActionState.ConfirmRevert
             ?: error("No history confirmation is pending.")
         require(captured.requestId == requestId) { "History confirmation is stale." }
         validateHistory(captured.untilExclusive, captured.expectedGeneration)
         check(mutableHistoryAction.compareAndSet(captured, AgentHistoryActionState.None))
-        revertHistory(captured.untilExclusive, captured.expectedGeneration)
+        revertHistory(captured.untilExclusive, captured.expectedGeneration, resume)
     }
 
     private fun validateHistory(untilExclusive: Int, generation: Long) {
@@ -398,7 +400,7 @@ internal class RpcAgentViewModel(
     private suspend fun tryReconfigureResponses(
         transform: (AgentProviderConfig.Responses) -> AgentProviderConfig.Responses,
     ): RuntimeConfigurationResult {
-        return selectExecution(allowModelPatch = true) { current ->
+        return selectExecution(resume = false, allowModelPatch = true) { current ->
             val currentResponses = current as? AgentProviderConfig.Responses
                 ?: error("Select a Responses provider first.")
             transform(currentResponses)
@@ -406,6 +408,7 @@ internal class RpcAgentViewModel(
     }
 
     private suspend fun selectExecution(
+        resume: Boolean,
         allowModelPatch: Boolean = false,
         target: (AgentProviderConfig) -> AgentProviderConfig,
     ): RuntimeConfigurationResult = executionMutex.withLock {
@@ -415,7 +418,7 @@ internal class RpcAgentViewModel(
         val staged = validPending()
         val targetCwd = staged?.target ?: current.cwd
         val configuration = target(current.runner.providerConfig)
-        if (staged == null && configuration is AgentProviderConfig.Responses &&
+        if (!resume && staged == null && configuration is AgentProviderConfig.Responses &&
             configuration == current.runner.providerConfig
         ) return@withLock RuntimeConfigurationResult.Applied
         if (configuration is AgentProviderConfig.Acp) {
@@ -427,26 +430,28 @@ internal class RpcAgentViewModel(
                 val changed = (previous.configOverrides.keys + configuration.configOverrides.keys).filter {
                     previous.configOverrides[it] != configuration.configOverrides[it]
                 }.associateWith { configuration.configOverrides[it] }
-                if (changed.isEmpty()) return@withLock RuntimeConfigurationResult.Applied
-                return@withLock applyExecutionIntent(ExecutionConfigurationIntent.RunnerPatch.AcpOptions(changed), targetCwd)
+                if (changed.isNotEmpty()) {
+                    return@withLock applyExecutionIntent(ExecutionConfigurationIntent.RunnerPatch.AcpOptions(changed), targetCwd, resume)
+                }
+                if (!resume) return@withLock RuntimeConfigurationResult.Applied
             }
         }
         if (staged == null) {
             current.singleResponsesPatch(targetCwd, configuration, allowModelPatch)?.let {
-                return@withLock applyExecutionIntent(it, targetCwd)
+                return@withLock applyExecutionIntent(it, targetCwd, resume)
             }
         }
         // The settings collector clears staging when the committed binding is published.
-        applyExecutionIntent(current.executionTarget(staged?.target, configuration), targetCwd)
+        applyExecutionIntent(current.executionTarget(staged?.target, configuration), targetCwd, resume)
     }
 
-    internal suspend fun selectAcpConfiguration(clientId: String, overrides: Map<String, String>): RuntimeConfigurationResult =
-        selectExecution { AgentProviderConfig.Acp(clientId, overrides) }
+    internal suspend fun selectAcpConfiguration(clientId: String, overrides: Map<String, String>, resume: Boolean): RuntimeConfigurationResult =
+        selectExecution(resume) { AgentProviderConfig.Acp(clientId, overrides) }
 
-    internal suspend fun selectGeminiConfiguration(providerId: String, model: OpenAiModelId): RuntimeConfigurationResult =
-        selectExecution { AgentProviderConfig.Gemini(providerId, model) }
+    internal suspend fun selectGeminiConfiguration(providerId: String, model: OpenAiModelId, resume: Boolean): RuntimeConfigurationResult =
+        selectExecution(resume) { AgentProviderConfig.Gemini(providerId, model) }
 
-    internal suspend fun applyAcpConfigOption(configId: String, value: String): RuntimeConfigurationResult =
+    internal suspend fun applyAcpConfigOption(configId: String, value: String, resume: Boolean): RuntimeConfigurationResult =
         executionMutex.withLock {
             owner.ensureActive()
             binding.ensureActive()
@@ -457,13 +462,14 @@ internal class RpcAgentViewModel(
                     ReconfigureAgentExecutionResult.Rejected(reason), reason.configurationMessage(),
                 )
             }
-            applyExecutionIntent(ExecutionConfigurationIntent.RunnerPatch.AcpOptions(mapOf(configId to value)), current.cwd)
+            applyExecutionIntent(ExecutionConfigurationIntent.RunnerPatch.AcpOptions(mapOf(configId to value)), current.cwd, resume)
         }
 
     private suspend fun applyExecutionIntent(
         intent: ExecutionConfigurationIntent,
         cwd: AgentCwd,
-    ): RuntimeConfigurationResult = when (val result = binding.applyExecutionIntent(intent, checkOwner = owner::ensureActive)) {
+        resume: Boolean,
+    ): RuntimeConfigurationResult = when (val result = binding.applyExecutionIntent(intent, resume, checkOwner = owner::ensureActive)) {
         is ReconfigureAgentExecutionResult.Updated -> {
             owner.ensureActive()
             RuntimeConfigurationResult.Applied
@@ -489,7 +495,8 @@ internal class RpcAgentViewModel(
     override suspend fun reconfigureExecution(
         targetCwd: AgentCwd,
         targetProviderConfig: AgentProviderConfig,
-    ): KodexAgentSettings = when (val result = reconfigureExecutionResult(targetCwd, targetProviderConfig)) {
+        resume: Boolean,
+    ): KodexAgentSettings = when (val result = reconfigureExecutionResult(targetCwd, targetProviderConfig, resume)) {
         is ReconfigureAgentExecutionResult.Updated -> {
             val observed = binding.settings.value
             if (observed.cwd == result.workspace &&
@@ -509,6 +516,7 @@ internal class RpcAgentViewModel(
     private suspend fun reconfigureExecutionResult(
         targetCwd: AgentCwd,
         targetProviderConfig: AgentProviderConfig,
+        resume: Boolean,
     ): ReconfigureAgentExecutionResult {
         owner.ensureActive()
         binding.ensureActive()
@@ -516,6 +524,7 @@ internal class RpcAgentViewModel(
             expectNonce = head.value.revertClock.value.toString(),
             targetCwd = targetCwd,
             targetProviderConfig = targetProviderConfig,
+            resume = resume,
         )
         return checkedExecutionResult(binding.reconfigureExecution(request))
     }
@@ -578,7 +587,7 @@ internal class RpcAgentViewModel(
         intent: ExecutionConfigurationIntent.Workspace,
         target: AgentCwd,
     ): AgentCwd = when (val result = checkedExecutionResult(
-        binding.applyExecutionIntent(intent, checkOwner = owner::ensureActive),
+        binding.applyExecutionIntent(intent, resume = false, checkOwner = owner::ensureActive),
     )) {
         is ReconfigureAgentExecutionResult.Updated -> result.workspace
         is ReconfigureAgentExecutionResult.Rejected -> error(rejectionMessage(result, target.environmentId, target.path))
@@ -600,7 +609,7 @@ internal class RpcAgentViewModel(
         reasoningEffort: ReasoningEffort,
         serviceTier: ServiceTier,
     ) {
-        val result = tryUpdateRuntimeModelConfiguration(providerId, model, reasoningEffort, serviceTier)
+        val result = tryUpdateRuntimeModelConfiguration(providerId, model, reasoningEffort, serviceTier, resume = false)
         if (result is RuntimeConfigurationResult.Rejected) error(result.message)
     }
 
@@ -609,15 +618,16 @@ internal class RpcAgentViewModel(
         model: OpenAiModelId,
         reasoningEffort: ReasoningEffort,
         serviceTier: ServiceTier,
-    ): RuntimeConfigurationResult = selectExecution { previous ->
+        resume: Boolean,
+    ): RuntimeConfigurationResult = selectExecution(resume) { previous ->
         val id = providerId ?: (previous as? AgentProviderConfig.Responses)?.providerId
             ?: error("Select a Responses provider first.")
         AgentProviderConfig.Responses(id, model, reasoningEffort, serviceTier)
     }
 
-    override suspend fun revertHistory(untilExclusive: Int, expectedGeneration: Long) {
+    override suspend fun revertHistory(untilExclusive: Int, expectedGeneration: Long, resume: Boolean) {
         validateHistory(untilExclusive, expectedGeneration)
-        binding.timelineControls.revert(untilExclusive, RevertClock(expectedGeneration))
+        binding.timelineControls.revert(untilExclusive, RevertClock(expectedGeneration), resume)
     }
 
     override fun close() {

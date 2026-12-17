@@ -66,7 +66,7 @@ internal interface SessionBindingActions {
     suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef)
     suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId
     suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult
-    suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedEpoch: RevertClock): ReconfigureAgentExecutionResult
+    suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedEpoch: RevertClock, resume: Boolean): ReconfigureAgentExecutionResult
     suspend fun renameSession(name: String)
 }
 
@@ -138,6 +138,7 @@ public actual class RpcSessionBinding private constructor(
         command { actions.reconfigureExecution(request) }
     internal suspend fun applyExecutionIntent(
         intent: ExecutionConfigurationIntent,
+        resume: Boolean,
         expectedEpoch: Long = head.value.revertClock.value,
         checkOwner: () -> Unit = {},
     ): ReconfigureAgentExecutionResult = command {
@@ -146,7 +147,7 @@ public actual class RpcSessionBinding private constructor(
             val link = owner.invokeOnCompletion { request.cancel() }
             try {
                 checkOwner()
-                actions.applyExecutionIntent(intent, RevertClock(expectedEpoch)).also { owner.ensureActive() }
+                actions.applyExecutionIntent(intent, RevertClock(expectedEpoch), resume).also { owner.ensureActive() }
             } finally {
                 link.dispose()
             }
@@ -239,10 +240,10 @@ public actual class RpcSessionBinding private constructor(
                     core.switchExecution(
                         agentId, request.executionIntent(core.settings.value),
                         request.expectNonce?.toLong()?.let(::RevertClock) ?: core.subscriptions.head.value.revertClock,
-                        global::validateDirectory,
+                        resume = request.resume, validateDirectory = global::validateDirectory,
                     )
-                override suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedEpoch: RevertClock) =
-                    core.switchExecution(agentId, intent, expectedEpoch, global::validateDirectory)
+                override suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedEpoch: RevertClock, resume: Boolean) =
+                    core.switchExecution(agentId, intent, expectedEpoch, resume, global::validateDirectory)
                 override suspend fun renameSession(name: String) = runtime.renameSession(agentId, name)
             }
             return RpcSessionBinding(

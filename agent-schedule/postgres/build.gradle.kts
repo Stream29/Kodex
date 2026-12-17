@@ -4,8 +4,8 @@ plugins {
 
 dependencies {
     api(project(":agent-schedule-contract"))
-    api(project(":agent-storage-postgres"))
-    implementation(project(":agent-turn-contract"))
+    api(project(":agent-core-storage-postgres"))
+    implementation(project(":agent-core-turn"))
     implementation(project(":scheduler-contract"))
     api(libs.kotlinx.coroutines.core)
     implementation(libs.postgresql)

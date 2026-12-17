@@ -1,22 +1,21 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstate.contract.AgentState
-import io.github.stream29.kodex.agentstorage.postgres.agentState
-import io.github.stream29.kodex.agentstorage.postgres.agentStateJoinSql
-
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
-import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.agentState
+import io.github.stream29.kodex.agentstorage.postgres.agentStateJoinSql
 import io.github.stream29.kodex.agentstorage.postgres.correlatedLatestCommitIndexExpression
-import io.github.stream29.kodex.agentstorage.postgres.latestErrorTurnClock
 import io.github.stream29.kodex.agentstorage.postgres.settleAgentStop
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
@@ -44,8 +43,8 @@ private val NonMainTrackWireTypes: Array<String> = AgentCommitType.NonMainTrackT
 private fun AgentState.toWatchdogAgentPhase(): WatchdogAgentPhase = when (this) {
     AgentState.Empty, is AgentState.Completed, is AgentState.AwaitPending -> WatchdogAgentPhase.Parked
     is AgentState.ToolPending -> WatchdogAgentPhase.ToolPending
-    AgentState.UserMessage, AgentState.AssistantCommentary, AgentState.ToolCompleted,
-    AgentState.Resuming -> WatchdogAgentPhase.NeedsResume
+    AgentState.UserMessage, AgentState.AssistantCommentary, AgentState.ToolCompleted -> WatchdogAgentPhase.NeedsResume
+    AgentState.Resuming -> WatchdogAgentPhase.Resuming
 }
 
 internal suspend fun readCloudAgentFrontier(
@@ -107,7 +106,9 @@ public suspend fun inspectPostgresAgentSnapshot(
                     frontier = frontier,
                     phase = state.toWatchdogAgentPhase(),
                     isError = state is AgentState.Completed.Failure,
-                    lastErrorTurnClock = latestErrorTurnClock(agentId.value, revertClock),
+                    stateError = rows.getString("state_payload")
+                        ?.takeIf { rows.getString("state_type") == AgentCommitType.Error.wireName }
+                        ?.let { AgentCommitType.Error.decodePayloadJson(it) as StableError },
                 )
             }
         }
@@ -117,21 +118,19 @@ public suspend fun inspectPostgresAgentSnapshot(
 }
 
 /**
- * The Watchdog holds the Redis recovery claim. Settle the exact bound turn, or use the
- * current durable clock when the process expired before binding it to the Redis lease.
- * PostgreSQL checks the clock again under the Agent lock; it does not store the lease ID.
+ * The runtime records the proposed turn clock in Redis before issuing it in PostgreSQL.
+ * Seal only that exact issued clock: an unbound lease must not settle the previous Turn.
  */
 public suspend fun sealAndInspectPostgresAgentSnapshot(
     database: PostgresDatabase,
     entry: WatchdogEntry,
     dispatcher: CoroutineDispatcher = database.ioDispatcher,
 ): TurnAgentSnapshot? {
-    val snapshot = inspectPostgresAgentSnapshot(database, entry.agentId, dispatcher) ?: return null
-    val expired = entry.expiredTurn ?: return snapshot
-    val clock = expired.turnClock ?: snapshot.frontier.turnClock
-    if (clock.value <= 0L || clock != snapshot.frontier.turnClock) return snapshot
-    val sealed = withContext(dispatcher) { database.settleAgentStop(entry.agentId, clock) }
-    return snapshot.copy(sealedTurnClock = clock.takeIf { sealed || expired.turnClock == null })
+    val clock = entry.expiredTurn?.turnClock
+    if (clock != null && clock.value > 0L) {
+        withContext(dispatcher) { database.settleAgentStop(entry.agentId, clock) }
+    }
+    return inspectPostgresAgentSnapshot(database, entry.agentId, dispatcher)
 }
 
 internal suspend fun handleCloudTurnWakeup(
@@ -143,8 +142,10 @@ internal suspend fun handleCloudTurnWakeup(
     try {
         turnStore.clearPendingWakeup(agentId)
         if (turnStore.getTurnState(agentId) != TurnState.NotActive) return
-        // A wakeup is a notification, not an implicit Resume; inspect raw entries so corrupted heads still get isolated.
-        if (turnStore.listRawControlsWithVersion(agentId).entries.isEmpty()) return
+        // A wakeup is not an implicit Resume. With no raw entries, only committed Resuming is work.
+        if (turnStore.listRawControlsWithVersion(agentId).entries.isEmpty() &&
+            sessionRepository.readAgentState(agentId) != AgentState.Resuming
+        ) return
         val runtime = sessionRepository.newRuntime(agentId) ?: return
         val handoff = CompletableDeferred<Unit>()
         val turn = turnScope.async(CoroutineName("cloud-turn-agent-${agentId.value}")) {

@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionO
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentLifecycleCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentReopened
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import kotlin.time.Duration
 
@@ -21,6 +22,7 @@ public data class AgentLifecycleHistoryItemViewModel(
 public val AgentLifecycleCommit.historyTitle: String
     get() = when (this) {
         is StableAgentReopened -> "Agent reopened"
+        is StableResume -> "Agent resumed"
         is StableAgentCompleted -> if (outcome == AgentCompletionOutcome.Failure) "Agent failed" else "Agent completed"
     }
 

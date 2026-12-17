@@ -4,7 +4,6 @@ import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.postgres.readAgentState
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
-import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
@@ -563,23 +562,7 @@ public class PostgresKodexSessionRepository internal constructor(
 
     private val runtimeDependencies = dependencies.agent.let { base ->
         if (base.readAgentState != null) base
-        else KodexAgentDependencies(
-            client = base.client,
-            modelCatalog = base.modelCatalog,
-            contextSettings = base.contextSettings,
-            clock = base.clock,
-            turnStore = base.turnStore,
-            toolSetFactory = base.toolSetFactory,
-            remoteContextProvider = base.remoteContextProvider,
-            additionalToolSpecs = base.additionalToolSpecs,
-            providerResolver = base.providerResolver,
-            resolveResponses = base.resolveResponses,
-            modelResolver = base.modelResolver,
-            acpProviderFactory = base.acpProviderFactory,
-            loadAgentPath = base.loadAgentPath,
-            readAgentState = ::readAgentState,
-            availableShellsProvider = base.availableShellsProvider,
-        )
+        else base.copy(readAgentState = ::readAgentState)
     }
 
     private fun runtimeFor(storage: PostgresAgentStorage, record: StoredAgent): AgentRuntime = buildMasterAgentRuntime(

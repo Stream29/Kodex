@@ -66,6 +66,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
@@ -88,7 +89,7 @@ internal interface SessionDraftBackend {
 internal interface SessionViewsBackend : SessionDraftBackend {
     suspend fun archiveSession(rootAgentId: AgentId)
     suspend fun unarchiveSession(rootAgentId: AgentId)
-    suspend fun reopenAgent(agentId: AgentId)
+    suspend fun resumeAgent(agentId: AgentId)
     suspend fun readTabs(query: TabsQuery): TabsSnapshot
     suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome)
     suspend fun deleteSession(rootAgentId: AgentId): Boolean
@@ -154,7 +155,11 @@ public actual class RpcSessionViews private constructor(
             backend = object : SessionViewsBackend {
                 override suspend fun archiveSession(rootAgentId: AgentId) { global.archiveSession(rootAgentId) }
                 override suspend fun unarchiveSession(rootAgentId: AgentId) { global.unarchiveSession(rootAgentId) }
-                override suspend fun reopenAgent(agentId: AgentId) { agent.reopenAgent(agentId) }
+                @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+                override suspend fun resumeAgent(agentId: AgentId) {
+                    val head = agent.observeHead(agentId).first()
+                    agent.resume(agentId, TurnControlRequests.AtEpoch(kotlin.uuid.Uuid.random().toString(), head.revertClock))
+                }
                 override suspend fun readTabs(query: TabsQuery) = global.readTabs(query)
                 override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) {
                     agent.completeAgent(agentId, BusinessRequests.CompleteAgent(outcome = outcome))
@@ -356,7 +361,7 @@ public actual class RpcSessionViews private constructor(
 
     actual override suspend fun archiveSession(rootAgentId: AgentId): Unit = backend.archiveSession(rootAgentId)
     actual override suspend fun unarchiveSession(rootAgentId: AgentId): Unit = backend.unarchiveSession(rootAgentId)
-    actual override suspend fun reopenAgent(agentId: AgentId): Unit = backend.reopenAgent(agentId)
+    actual override suspend fun resumeAgent(agentId: AgentId): Unit = backend.resumeAgent(agentId)
     actual override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome): Unit =
         backend.completeAgent(agentId, outcome)
     actual override suspend fun delete(rootAgentId: AgentId): Boolean =

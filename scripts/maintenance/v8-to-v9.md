@@ -52,7 +52,7 @@ The script locks `schema_version`, `agents`, `sessions`, `agent_commits`, `sched
 
 During the **same stopped-writer maintenance window** (after stopping v8 writers and before starting v9 backends/workers), purge any already-delivered v8 internal completion cleanup commands from Redis `<prefix>:{<agentId>}:controls` lists. v9 `TurnControl.ClearPending` retired the four completion-cleanup fields (`from_completion`, `completed_by_terminal_id`, `allowed_pending_keys`, `completion_head_index`) and rejects unknown JSON fields under strict decoding.
 
-Use either the backend's `:agent-turn-redis` maintenance purge primitive or the equivalent atomic per-key Lua procedure below (replacing `<prefix>` with your configured TurnStore key prefix, e.g. `kodex:turn`):
+Use either the backend's `:agent-core-turn-redis` maintenance purge primitive or the equivalent atomic per-key Lua procedure below (replacing `<prefix>` with your configured TurnStore key prefix, e.g. `kodex:turn`):
 
 - **Exact removal predicate**: JSON object with `type == "clear_pending"` and JSON boolean `from_completion == true`.
 - **Order & version invariant**: preserve exact raw bytes and FIFO order of every retained entry; whenever at least one entry is removed from `<prefix>:{<agentId>}:controls`, atomically `INCR <prefix>:{<agentId>}:controls_ver`.

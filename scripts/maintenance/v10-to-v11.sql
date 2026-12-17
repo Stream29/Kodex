@@ -75,7 +75,7 @@ BEGIN
     END LOOP;
 END $$;
 
-\ir ../../agent-storage/postgres/src/main/resources/cloud-v11.sql
+\ir ../../agent-core/storage/postgres/src/main/resources/cloud-v11.sql
 
 -- Columns absent from older installations get the same defaults as a new DB.
 -- Unknown columns fail the INSERT rather than silently losing data. Load both

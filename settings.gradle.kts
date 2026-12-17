@@ -193,8 +193,28 @@ moduleTree("acp") {
     module("backend")
 }
 
-moduleTree("agent-context") {
-    module("settings")
+moduleTree("agent-core") {
+    moduleTree("context") {
+        module("settings")
+    }
+    moduleTree("execution") {
+        module("test")
+    }
+    module("history")
+    moduleTree("runtime") {
+        module("contract")
+    }
+    module("state")
+    moduleTree("storage") {
+        module("in-memory")
+        module("postgres")
+    }
+    moduleTree("turn") {
+        module("in-memory")
+        module("redis")
+        module("test")
+        module("watchdog")
+    }
 }
 
 moduleTree("agent-eventbus") {
@@ -205,35 +225,9 @@ moduleTree("agent-schedule") {
     module("postgres")
 }
 
-moduleTree("agent-runtime") {
-    module("composition")
-    module("contract")
-}
-
 moduleTree("agent-session") {
     module("postgres")
     module("contract")
-}
-
-moduleTree("agent-state") {
-    module("contract")
-    module("core")
-    module("test")
-}
-
-moduleTree("agent-storage") {
-    module("postgres")
-    module("clean-models")
-    module("core")
-    module("in-memory")
-}
-
-moduleTree("agent-turn") {
-    module("contract")
-    module("core")
-    module("in-memory")
-    module("redis")
-    module("test")
 }
 
 moduleTree("app") {

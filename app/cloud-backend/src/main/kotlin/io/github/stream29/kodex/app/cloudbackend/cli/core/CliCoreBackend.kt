@@ -5,7 +5,6 @@ package io.github.stream29.kodex.app.cloudbackend.cli.core
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
-import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
@@ -167,10 +166,10 @@ internal interface CliCoreBackend {
     suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveReceipt
     suspend fun deleteSession(rootAgentId: AgentId): Boolean
 
-    // --- Agents (entity receipts + async 202 controls; no `agent revert`) ---
+    // --- Agents (entity receipts + async 202 controls) ---
     suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot
     suspend fun readAgentCwd(agentId: AgentId): AgentCwd? = readAgentSnapshot(agentId).settings.cwd
-    suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange): TurnControlAccepted
+    suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange, resume: Boolean): TurnControlAccepted
     suspend fun appendMessageCommit(agentId: AgentId, message: String): IndexedAgentCommit
     suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult
     suspend fun submitAgentMessage(
@@ -180,18 +179,19 @@ internal interface CliCoreBackend {
         expectedInvocationId: String? = null,
     ): TurnControlAccepted
     suspend fun resumeAgent(agentId: AgentId, commandId: String): TurnControlAccepted
-    suspend fun compactAgent(agentId: AgentId, commandId: String): TurnControlAccepted
+    suspend fun compactAgent(agentId: AgentId, commandId: String, resume: Boolean): TurnControlAccepted
     suspend fun readCompactionStatus(agentId: AgentId, commandId: String): CliCompactionStatus
-    suspend fun clearPendingTools(agentId: AgentId, commandId: String): TurnControlAccepted
+    suspend fun clearPendingTools(agentId: AgentId, commandId: String, includeAwaits: Boolean, resume: Boolean): TurnControlAccepted
+    suspend fun revertAgent(agentId: AgentId, commandId: String, expectedEpoch: RevertClock, untilExclusive: Int, resume: Boolean): TurnControlAccepted
     suspend fun getActiveTurnLeaseId(agentId: AgentId): TurnLeaseId?
     suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult
+    suspend fun throwAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String): StopResult
     suspend fun completeAgent(
         agentId: AgentId,
         outcome: AgentCompletionOutcome,
         reason: String?,
         expectedInvocationId: String?,
     ): AgentCompletionReceipt
-    suspend fun reopenAgent(agentId: AgentId): AgentReopenReceipt
     suspend fun forkAgent(agentId: AgentId): AgentId
 
     // --- ACP ---
@@ -361,6 +361,7 @@ internal data class CliAgentStatusOutput(
     @SerialName("next_stop_event_id") val nextStopEventId: String? = null,
     @SerialName("completion_event_id") val completionEventId: String? = null,
     @SerialName("latest_index") val latestIndex: Int,
+    @SerialName("revert_clock") val revertClock: Long,
     val lifecycle: SessionLifecycle? = null,
     val now: String,
     @SerialName("context_window") val contextWindow: CliContextWindowSummary? = null,

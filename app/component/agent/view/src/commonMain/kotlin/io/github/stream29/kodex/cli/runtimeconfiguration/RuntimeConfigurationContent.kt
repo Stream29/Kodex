@@ -22,8 +22,8 @@ public actual fun RuntimeConfigurationMenuContent(
     key(RuntimeConfigurationOwnerKey(viewModel)) {
         val controls = viewModel.controls.collectAsState().value
         if (controls.isNotEmpty()) {
-            content(projectMenu(controls) { selection ->
-                if (isCurrent()) viewModel.submit(selection)
+            content(projectMenu(controls, viewModel.canApplyAndResume) { selection, resume ->
+                if (isCurrent()) viewModel.submit(selection, resume)
             })
         }
     }
@@ -41,12 +41,13 @@ public actual fun runtimeConfigurationMenu(
     onSelect: (RuntimeMenuSelection) -> Unit,
 ): RuntimeConfigurationMenu? {
     if (state.closed) return null
-    return projectMenu(projectRuntimeMenuControls(state), onSelect)
+    return projectMenu(projectRuntimeMenuControls(state), canApplyAndResume = false) { selection, _ -> onSelect(selection) }
 }
 
 private fun projectMenu(
     controls: List<RuntimeMenuControl>,
-    onSelect: (RuntimeMenuSelection) -> Unit,
+    canApplyAndResume: Boolean,
+    onSelect: (RuntimeMenuSelection, Boolean) -> Unit,
 ): RuntimeConfigurationMenu = RuntimeConfigurationMenu(
     controls = controls.map { control ->
         val options = when (control) {
@@ -57,29 +58,47 @@ private fun projectMenu(
             id = control.id,
             fieldLabel = control.fieldLabel,
             triggerLabel = control.triggerLabel,
-            roots = options.map { it.toEntry(onSelect) },
+            roots = options.map { it.toEntry(canApplyAndResume, onSelect) },
             enabled = control.enabled,
             warning = (control as? RuntimeMenuControl.Cascade)?.warning == true,
         )
     },
 )
 
-private fun RuntimeMenuOption.toEntry(onSelect: (RuntimeMenuSelection) -> Unit): RuntimeMenuEntry = when (this) {
+private fun RuntimeMenuOption.toEntry(
+    canApplyAndResume: Boolean,
+    onSelect: (RuntimeMenuSelection, Boolean) -> Unit,
+): RuntimeMenuEntry = when (this) {
     is RuntimeMenuOption.Branch -> RuntimeMenuEntry.Branch(
         key = key,
         label = label,
         selected = selected,
         initialChildKey = initialChildKey,
         enabled = enabled,
-        children = { children().map { it.toEntry(onSelect) } },
+        children = { children().map { it.toEntry(canApplyAndResume, onSelect) } },
         supportingText = description,
     )
-    is RuntimeMenuOption.Leaf -> RuntimeMenuEntry.Command(
+    is RuntimeMenuOption.Leaf -> if (canApplyAndResume && selection != RuntimeMenuSelection.RetryAcpProbe) {
+        RuntimeMenuEntry.Branch(
+            key = key,
+            label = label,
+            selected = selected,
+            enabled = enabled,
+            initialChildKey = false,
+            children = {
+                listOf(
+                    RuntimeMenuEntry.Command(false, "Apply only", false, enabled, { if (enabled) onSelect(selection, false) }),
+                    RuntimeMenuEntry.Command(true, "Apply and resume", false, enabled, { if (enabled) onSelect(selection, true) }),
+                )
+            },
+            supportingText = description,
+        )
+    } else RuntimeMenuEntry.Command(
         key = key,
         label = label,
         selected = selected,
         enabled = enabled,
-        onSelect = { if (enabled) onSelect(selection) },
+        onSelect = { if (enabled) onSelect(selection, false) },
         supportingText = description,
     )
 }

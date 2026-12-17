@@ -10,8 +10,8 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
-            api(project(":agent-context-settings"))
-            api(project(":agent-storage-clean-models"))
+            api(project(":agent-core-context-settings"))
+            api(project(":agent-core-history"))
             api(project(":mcp-contract"))
             api(project(":tool-spawn-terminal-contract"))
             api(project(":utils-shell-client"))

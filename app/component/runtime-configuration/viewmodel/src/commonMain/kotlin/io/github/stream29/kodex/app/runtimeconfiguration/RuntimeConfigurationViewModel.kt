@@ -85,11 +85,13 @@ private class DefaultRuntimeConfigurationViewModel(
         if (!owner.isActive) close()
     }
 
-    override fun submit(selection: RuntimeMenuSelection) {
+    override val canApplyAndResume: Boolean get() = dependencies.canApplyAndResume
+
+    override fun submit(selection: RuntimeMenuSelection, resume: Boolean) {
         if (!active) return
         scope.launch {
             val failure = try {
-                val result = select(selection)
+                val result = if (resume) withOwnerWait { dependencies.applyAndResume(selection) } else select(selection)
                 (result as? RuntimeConfigurationResult.Rejected)?.let { IllegalStateException(it.message) }
             } catch (cancelled: CancellationException) {
                 throw cancelled

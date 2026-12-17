@@ -13,7 +13,7 @@ import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
-import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
+import io.github.stream29.kodex.rpc.models.AgentControlThrowRequest
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
@@ -57,18 +57,18 @@ public interface AgentBusiness {
         agentId: AgentId, askId: AskId, request: BusinessRequests.SubmitAnswer,
     ): AskUserEntry
     public suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted
-    public suspend fun compact(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted
+    public suspend fun compact(agentId: AgentId, request: TurnControlRequests.Compact): TurnControlAccepted
     public suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted
     public suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo): TurnControlAccepted
-    public suspend fun clearPending(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted
+    public suspend fun clearPending(agentId: AgentId, request: TurnControlRequests.ClearPending): TurnControlAccepted
 
     /** Bypasses the queue, signals only the observed lease and never clears queued commands. */
     public suspend fun stop(agentId: AgentId, request: AgentControlStopRequest): StopResult
 
     /** Subagent-only completion; root Sessions are rejected with `INVALID_REQUEST`. */
     public suspend fun completeAgent(agentId: AgentId, request: BusinessRequests.CompleteAgent): AgentCompletionReceipt
-    /** Subagent-only reopen; root Sessions are rejected with `INVALID_REQUEST`. */
-    public suspend fun reopenAgent(agentId: AgentId): AgentReopenReceipt
+    /** Requests failure of the calling Agent's own observed Turn; no new work is enqueued. */
+    public suspend fun throwTurn(agentId: AgentId, request: AgentControlThrowRequest): StopResult
 
     /** Independent A41 configuration snapshots; not part of the session-kernel streams. */
     public fun observeAcpConfigOptions(agentId: AgentId): Flow<List<AcpConfigOption>>

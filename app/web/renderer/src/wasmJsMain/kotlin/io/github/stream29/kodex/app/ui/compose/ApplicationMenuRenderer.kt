@@ -45,7 +45,7 @@ private class ComposeApplicationMenuRenderer(private val restoration: RowMenuFoc
     @Composable
     override fun RevertConfirmation(
         title: String, paragraphs: List<String>, cancelLabel: String, confirmLabel: String,
-        onCancel: () -> Unit, onConfirm: () -> Unit,
+        onCancel: () -> Unit, onConfirm: (resume: Boolean) -> Unit,
     ) {
         val cancel = rememberInitialFocusModifier(autoFocus = true, enabled = true)
         Dialog(onDismissRequest = onCancel) {
@@ -64,8 +64,12 @@ private class ComposeApplicationMenuRenderer(private val restoration: RowMenuFoc
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
                         verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         CompactTextButton(onCancel, cancel.sceneFocusAnchor()) { Text(cancelLabel) }
-                        CompactTextButton(onConfirm, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                        val destructiveColors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                        CompactTextButton({ onConfirm(false) }, colors = destructiveColors) {
                             Text(confirmLabel)
+                        }
+                        CompactTextButton({ onConfirm(true) }, colors = destructiveColors) {
+                            Text("$confirmLabel and resume")
                         }
                     }
                 }

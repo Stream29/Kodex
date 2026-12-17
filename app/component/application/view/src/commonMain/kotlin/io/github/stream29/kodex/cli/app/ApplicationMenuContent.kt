@@ -40,7 +40,7 @@ public actual fun applicationTabMenuEntries(
     onRename: () -> Unit,
     onClose: () -> Unit,
     onComplete: (AgentCompletionOutcome) -> Unit,
-    onReopen: () -> Unit,
+    onResume: () -> Unit,
     onDelete: () -> Unit,
     sessionLifecycle: SessionLifecycle?,
     onSetArchived: (Boolean) -> Unit,
@@ -108,7 +108,7 @@ public actual fun applicationTabMenuEntries(
                 onComplete(AgentCompletionOutcome.Failure)
             })
         } else {
-            add(ApplicationMenuEntry.Action("reopen", "Reopen", onClick = onReopen))
+            add(ApplicationMenuEntry.Action("resume", "Resume", onClick = onResume))
         }
     }
 }
@@ -147,7 +147,7 @@ public actual fun ApplicationTabMenuContent(
     onDismiss: (ApplicationTabMenuTarget) -> Unit,
     onClose: (ApplicationTabMenuTarget) -> Unit,
     onComplete: (ApplicationTabMenuTarget, AgentCompletionOutcome) -> Unit,
-    onReopen: (ApplicationTabMenuTarget) -> Unit,
+    onResume: (ApplicationTabMenuTarget) -> Unit,
     onRename: (ApplicationTabMenuTarget) -> Unit,
     onDelete: (ApplicationTabMenuTarget) -> Unit,
     deleteEnabled: Boolean,
@@ -214,9 +214,9 @@ public actual fun ApplicationTabMenuContent(
                 onComplete(current, outcome)
             }
         },
-        onReopen = {
+        onResume = {
             if (isCurrent() && role is AgentTabRole.Subagent && current.target.completion.value != null) {
-                onReopen(current)
+                onResume(current)
             }
         },
         onDelete = { if (isCurrent() && isRoot && !current.target.running.value) onDelete(current) },
@@ -311,11 +311,11 @@ public actual fun AgentHistoryRevertContent(agent: AgentViewModel?, renderer: Ap
             ),
             "Cancel", "Revert",
             onCancel = { agent.dismissHistoryRevert(confirm.requestId) },
-            onConfirm = {
+            onConfirm = { resume ->
                 try {
                     if (mounted && agent.historyAction.value === confirm && agent.canEditBoundHistory() &&
                         agent.history.historyItems.value.generation == confirm.expectedGeneration
-                    ) agent.confirmHistoryRevert(confirm.requestId)
+                    ) agent.confirmHistoryRevert(confirm.requestId, resume)
                 }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Throwable) { /* The Agent already reports rejected and failed reverts. */ }
@@ -339,7 +339,7 @@ internal suspend fun AgentViewModel.restoreDraftAfterRevert(storageIndex: Int, g
     val expectedRevision = draft.revision
     val wasSubmitting = draft.submission is ComposerSubmissionState.Submitting
     // The inherited operation returns after observing the durable revert, not on HTTP 202.
-    revertHistory(storageIndex, generation)
+    revertHistory(storageIndex, generation, resume = false)
     coroutineContext.ensureActive()
     val current = editor.state.value
     if (wasSubmitting || lifecycle.value != AgentLifecycleState.Open || current.lifecycle != ComposerLifecycle.Open ||
