@@ -4,9 +4,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentLifecycleCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -14,24 +21,30 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
@@ -43,6 +56,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.app.history.contract.item.historyTitle
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.history.HistoryTextStyle as TextStyle
 import io.github.stream29.kodex.openai.SearchCommands
@@ -107,6 +121,21 @@ public actual fun HistoryEventContent(
             is StableContextCompaction -> ContextCompactionEvent(summary = null)
             is StableSummaryCompaction -> ContextCompactionEvent(summary = summary)
             is StableTurnAborted -> renderTurnAborted()
+            is AgentLifecycleCommit -> {
+                if (this is StableAgentCompleted && outcome == AgentCompletionOutcome.Failure) {
+                    renderer.Alert(historyTitle, isError = true) {
+                        reason?.let { renderer.Text(it, TextStyle.Normal) }
+                    }
+                } else {
+                    renderer.Heading(historyTitle, TextStyle.Dim)
+                    (this as? StableAgentCompleted)?.reason?.let { renderer.Text(it, TextStyle.Normal) }
+                }
+            }
+            is StableError -> renderer.Alert("Execution error", isError = true) {
+                renderer.Text(message, TextStyle.Normal)
+            }
+            is StableRetry -> renderer.RetryObservation("Retry $attempt", message)
+            is StableMessageCommit -> renderer.Text(message, TextStyle.Normal)
             is StablePatch -> renderer.StablePatch(this)
             is StableAwait -> renderAwaitEvent()
             is StableSpawnTerminal -> HistorySpawnTerminalContent(this, renderer)
@@ -114,7 +143,9 @@ public actual fun HistoryEventContent(
             is StableAcpToolCall -> renderAcpToolCall()
             is StableReadMedia -> renderReadMedia()
             is PlanCommit -> HistoryPlanContent(this, renderer)
-            else -> throw IllegalArgumentException("Commit ${commitType.wireName} is not a conversation record.")
+            is KodexAgentSettings, is LlmRequestMeta, is UnstableSnapshot, is AskUserSnapshot,
+            is ContinuationCommit, is StableSwitchHandoff, is StableResponsesObservation ->
+                throw IllegalArgumentException("Commit ${commitType.wireName} is not a history row.")
         } }
     }
 }

@@ -105,7 +105,7 @@ private fun HistoryItemViewModel.historyContentType(): HistoryContentType = when
     is PlanUpdateHistoryItemViewModel -> HistoryContentType.CompletedTool
     is PatchHistoryItemViewModel -> HistoryContentType.Patch
     is ContextCompactionHistoryItemViewModel -> HistoryContentType.Context
-    is TurnStatusHistoryItemViewModel -> HistoryContentType.TurnStatus
+    is TurnStatusHistoryItemViewModel, is AgentLifecycleHistoryItemViewModel -> HistoryContentType.TurnStatus
     is ObservationHistoryItemViewModel -> HistoryContentType.TurnStatus
     is WorkGroupHistoryItemViewModel -> HistoryContentType.WorkGroup
 }

@@ -1,9 +1,14 @@
 package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentLifecycleCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
@@ -13,13 +18,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
@@ -71,6 +79,7 @@ internal enum class HistoryItemKind {
     PlanUpdate,
     ContextCompaction,
     TurnStatus,
+    AgentLifecycle,
     Observation,
 }
 
@@ -105,12 +114,15 @@ internal fun AgentCommit.toHistoryItemDescriptor(
         is StableReasoning -> HistoryItemKind.Reasoning
         is CompactionCheckpoint -> HistoryItemKind.ContextCompaction
         is StableTurnAborted -> HistoryItemKind.TurnStatus
+        is AgentLifecycleCommit -> HistoryItemKind.AgentLifecycle
         is StableRetry, is StableError -> HistoryItemKind.Observation
         is StablePatch -> HistoryItemKind.Patch
         is PlanCommit -> HistoryItemKind.PlanUpdate
         is ExpandableToolCommit -> HistoryItemKind.Tool
 
-        else -> throw IllegalArgumentException("Commit ${commitType.wireName} is not a conversation record.")
+        is KodexAgentSettings, is LlmRequestMeta, is UnstableSnapshot, is AskUserSnapshot,
+        is ContinuationCommit, is StableSwitchHandoff, is StableResponsesObservation ->
+            throw IllegalArgumentException("Commit ${commitType.wireName} is not a history row.")
     },
 )
 

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentLifecycleCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
@@ -50,6 +51,7 @@ import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryIt
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.AgentLifecycleHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ObservationHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.PlanUpdateHistoryItemViewModel
@@ -476,6 +478,9 @@ internal class AgentHistoryViewModelImpl(
                     event = descriptor.event as StableTurnAborted,
                     elapsed = descriptor.elapsed,
                 )
+            HistoryItemKind.AgentLifecycle -> AgentLifecycleHistoryItemViewModel(
+                descriptor.index, descriptor.event as AgentLifecycleCommit, descriptor.elapsed,
+            )
             HistoryItemKind.Observation -> when (val event = descriptor.event) {
                 is StableRetry -> ObservationHistoryItemViewModel(descriptor.index, event.message, event.attempt)
                 is StableError -> ObservationHistoryItemViewModel(descriptor.index, event.message, null)
@@ -1121,6 +1126,7 @@ private val HistoryItemViewModel.storageIndex: Int
         is PlanUpdateHistoryItemViewModel -> index
         is ContextCompactionHistoryItemViewModel -> index
         is TurnStatusHistoryItemViewModel -> index
+        is AgentLifecycleHistoryItemViewModel -> index
         is ObservationHistoryItemViewModel -> index
         is MessageCommitHistoryItemViewModel -> commitIndex
         is WorkGroupHistoryItemViewModel -> indexRange.last

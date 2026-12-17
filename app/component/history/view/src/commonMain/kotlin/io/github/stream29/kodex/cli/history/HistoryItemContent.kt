@@ -152,6 +152,7 @@ private fun StoredContent(
                 }
             }
         }
+        is AgentLifecycleHistoryItemViewModel -> renderer.Event(item.event, item.elapsed, null)
         is TurnStatusHistoryItemViewModel -> {
             val title = item.event.historyTitle()
             val detail = item.event.historyDetail()
@@ -271,6 +272,7 @@ private fun HistoryItemViewModel.storageIndex(): Int = when (this) {
     is PlanUpdateHistoryItemViewModel -> index
     is ContextCompactionHistoryItemViewModel -> index
     is TurnStatusHistoryItemViewModel -> index
+    is AgentLifecycleHistoryItemViewModel -> index
     is ObservationHistoryItemViewModel -> index
     is MessageCommitHistoryItemViewModel -> commitIndex
     is WorkGroupHistoryItemViewModel -> error("A virtual history item has no context-menu storage index")

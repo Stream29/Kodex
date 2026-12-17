@@ -1,7 +1,28 @@
 package io.github.stream29.kodex.app.history.contract.item
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentLifecycleCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentReopened
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import kotlin.time.Duration
+
+public data class AgentLifecycleHistoryItemViewModel(
+    public val index: Int,
+    public val event: AgentLifecycleCommit,
+    public val elapsed: Duration,
+) : HistoryItemViewModel {
+    init {
+        requireHistoryItemIndex(index)
+        requireHistoryItemElapsed(elapsed)
+    }
+}
+
+public val AgentLifecycleCommit.historyTitle: String
+    get() = when (this) {
+        is StableAgentReopened -> "Agent reopened"
+        is StableAgentCompleted -> if (outcome == AgentCompletionOutcome.Failure) "Agent failed" else "Agent completed"
+    }
 
 /** An observation row, not a turn boundary or a replay input. */
 public data class ObservationHistoryItemViewModel(

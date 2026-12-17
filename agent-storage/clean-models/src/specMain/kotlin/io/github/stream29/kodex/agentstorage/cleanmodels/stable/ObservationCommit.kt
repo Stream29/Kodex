@@ -35,19 +35,23 @@ public data class StableError(
     public val revertClock: Long? = null,
 ) : IndexCommit
 
+/** The Agent's own lifecycle, distinct from messages and notifications about its children. */
+@Serializable
+public sealed interface AgentLifecycleCommit : IndexCommit
+
 /** A completion explicitly recorded for an Agent, independently of provider output. */
 @Serializable
 @SerialName("agent_completed")
 public data class StableAgentCompleted(
     public val outcome: AgentCompletionOutcome,
     public val reason: String? = null,
-) : IndexCommit
+) : AgentLifecycleCommit
 
 @Serializable
 @SerialName("agent_reopened")
 public data class StableAgentReopened(
     @SerialName("command_id") public val commandId: String? = null,
-) : IndexCommit
+) : AgentLifecycleCommit
 
 /** A progress note on the timeline, not replay input. */
 @Serializable
