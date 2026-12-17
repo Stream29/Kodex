@@ -5,8 +5,8 @@ public actual fun renderSubagentCompletionRequiredPrompt(
     allowUserInput: Boolean,
 ): String {
     val waitTargets = if (allowUserInput) "terminal, subagent, or user input" else "terminal or subagent"
-    return "Your turn ended, but you have not marked this subagent complete. Continue in the conversation's language. " +
-        "When the task is done, call `kodex agent complete --success`, or " +
+    return "Your turn ended without a final response or a recorded result. Continue in the conversation's language. " +
+        "When the task is done, send a final response or call `kodex agent complete --success`. Run " +
         "`kodex agent complete --failure --reason \"<reason>\"` if you could not finish. " +
         "Omit `--agent` to use your own invocation. If you still need to wait for a $waitTargets, " +
         "use $waitingAction instead."

@@ -48,6 +48,7 @@ import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as Kernel
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
@@ -132,7 +133,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                     assertNotSame(oldAgent, view.agent.value)
                     assertEquals(ComposerLifecycle.Closed, oldAgent.composer.state.value.lifecycle)
                     assertSame(view, views.open(view.agentId))
-                    assertEquals(AgentStateSnapshot.AssistantFinal, rebound.state.value)
+                    assertEquals(AgentStateValue.Completed.Success, rebound.state.value.value)
                 }
                 assertEquals(1, submits)
             }
@@ -326,7 +327,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val binding = view.current()
             val agent = requireNotNull(view.agent.value)
             binding.submit(listOf(ContentItem.InputText("history")))
-            binding.state.first { it == AgentStateSnapshot.AssistantFinal }
+            binding.state.first { it.value == AgentStateValue.Completed.Success }
             binding.running.first { !it }
             val head = binding.head.value
             val nonce = head.revertClock.value
@@ -497,7 +498,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertEquals(6, agent.composer.state.value.cursorOffset)
                 assertEquals(revision + 1, agent.composer.state.value.revision)
                 services.runtime.getRunningTurnFlow(view.current().agentId).first { !it }
-                assertEquals(AgentStateSnapshot.AssistantFinal, view.current().state.value)
+                assertEquals(AgentStateValue.Completed.Success, view.current().state.value.value)
                 assertEquals(SessionViewStatus.Ready, view.status.value)
                 assertEquals(1, submits)
             } finally { agent.close() }
@@ -563,7 +564,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             assertTrue(services.runtime.getRunningTurn(binding.agentId))
             finish.complete(Unit)
             services.runtime.getRunningTurnFlow(binding.agentId).first { !it }
-            assertEquals(AgentStateSnapshot.AssistantFinal, binding.state.value)
+            assertEquals(AgentStateValue.Completed.Success, binding.state.value.value)
             assertEquals(2, requests)
         }
     }
@@ -576,7 +577,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 val view = assertNotNull(draft.submit(revision, views::openImmediate))
                 assertEquals("", draft.composer.state.value.text)
                 view.status.first { it == SessionViewStatus.Ready }
-                view.current().state.first { it == AgentStateSnapshot.AssistantFinal }
+                view.current().state.first { it.value == AgentStateValue.Completed.Success }
                 assertNull(draft.submit(revision, views::openImmediate))
                 val next = draft.composer.update("second")
                 assertNull(draft.submit(revision, views::openImmediate))
@@ -617,7 +618,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val old = view.current()
             val oldAgent = requireNotNull(view.agent.value)
             old.submit(listOf(ContentItem.InputText("once")))
-            old.state.first { it == AgentStateSnapshot.AssistantFinal }
+            old.state.first { it.value == AgentStateValue.Completed.Success }
             old.running.first { !it }
             fail.complete(Unit)
             assertIs<SessionNotActive>(view.status.filterIsInstance<SessionViewStatus.Failed>().first().cause)
@@ -684,7 +685,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 val index = services.global.getSessionCatalog(true).single().rootAgentId
                 assertEquals("keep me", draft.composer.state.value.text)
                 services.runtime.getRunningTurnFlow(index).first { !it }
-                assertEquals(AgentStateSnapshot.AssistantFinal, services.runtime.snapshot(
+                assertEquals(AgentStateSnapshot(AgentStateValue.Completed.Success, canResume = true, canCompact = true), services.runtime.snapshot(
                     index, AgentSnapshotQuery.Open(InitialWindow.Latest(1)),
                 ).core.state)
                 assertEquals(1, submits)
@@ -698,17 +699,17 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val binding = view.current()
             val agent = requireNotNull(view.agent.value)
             binding.submit(listOf(ContentItem.InputText("one")))
-            binding.state.first { it == AgentStateSnapshot.AssistantFinal }
+            binding.state.first { it.value == AgentStateValue.Completed.Success }
             binding.running.first { !it }
             val index = 1
             val clock = binding.head.value.revertClock
             val request = agent.requestHistoryRevert(index, clock.value)
             agent.revertHistory(index, clock.value)
             binding.head.first { it.revertClock != clock }
-            binding.state.first { it == AgentStateSnapshot.Empty }
+            binding.state.first { it.value == AgentStateValue.Empty }
             agent.confirmHistoryRevert(request)
             failures.first { it.size == 1 }
-            assertEquals(AgentStateSnapshot.Empty, binding.state.value)
+            assertEquals(AgentStateValue.Empty, binding.state.value.value)
             assertEquals(request, assertIs<io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState.ConfirmRevert>(
                 agent.historyAction.value,
             ).requestId)
@@ -896,7 +897,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             questions.submit(observed.askId, observed.revision)
             assertEquals(edited, questions.state.value)
             questions.submit(edited.askId, edited.revision)
-            view.current().state.first { it == AgentStateSnapshot.AssistantFinal }
+            view.current().state.first { it.value == AgentStateValue.Completed.Success }
             view.current().running.first { !it }
             questions.state.first { it == RequestUserInputState.Idle }
             val answered = checkNotNull(view.current().publishedCore.value?.core?.ask).entries.single()
@@ -1043,7 +1044,7 @@ private fun openHttpTerminalTestViews(
     onKill: suspend (EnvironmentTerminalRef) -> Unit = {},
     environments: StateFlow<List<EnvironmentDescriptor>> = MutableStateFlow(emptyList()),
 ): RpcSessionViews {
-    val state = MutableStateFlow(AgentStateSnapshot.Empty)
+    val state = MutableStateFlow(AgentStateSnapshot(AgentStateValue.Empty))
     val head = MutableStateFlow(TimelineHead(RevertClock(1), 0))
     val initCommit = io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit(
         index = 0,
@@ -1067,7 +1068,7 @@ private fun openHttpTerminalTestViews(
             }
             G.readTabs -> TabsSnapshot((body as TabsQuery).agentIds.map { id ->
                 TabLookup.Found(id, id, null, null, AgentCwd("env-1", "/work"),
-                    SessionLifecycle.Active, null, false, false)
+                    SessionLifecycle.Active, state.value.value)
             })
             G.killEnvironmentTerminal -> onKill((parameters as BusinessParameters.Terminal).ref)
             else -> error("Unexpected unary ${route.id}")

@@ -33,6 +33,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentReopened
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -151,8 +155,6 @@ internal class FakeAgent(
     var sessionName: String? = null,
 ) {
     val turnMutex = Mutex()
-    var completionStatus: AgentCompletionOutcome? = null
-    val completed get() = completionStatus != null
     var archivedAt: Instant? = null
     var updatedAt: Instant = createdAt
     val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
@@ -258,7 +260,6 @@ internal class FakeAgentBackend(
 
     internal suspend fun summaryLocked(agent: FakeAgent, online: Set<String>): SubagentSummary {
         val (cwd, provider) = agent.storage.getExecutionBinding()
-        val frontier = agent.durableState()
         return SubagentSummary(
             agentId = agent.agentId,
             parentAgentId = agent.parentAgentId,
@@ -266,14 +267,11 @@ internal class FakeAgentBackend(
             name = displayNameLocked(agent),
             cwd = cwd,
             providerConfig = provider,
-            running = agent.running.value,
-            completionStatus = agent.completionStatus,
+            state = agent.currentState(),
             updatedAt = agent.updatedAt,
             online = cwd.environmentId in online,
             createdAt = agent.createdAt,
             hasPendingAsk = agent.storage.hasPendingAsk(),
-            awaitingEvent = frontier is AgentState.AwaitPending,
-            hasError = frontier is AgentState.Completed.Failure,
         )
     }
 
@@ -319,7 +317,9 @@ internal class FakeAgentBackend(
     fun registerAgentRoutes(routes: FakeBusinessRoutes) = with(routes) {
         unary(A.snapshot) { p, query ->
             readSnapshot(p.agentId, (query as? AgentSnapshotQuery.Core)?.atHead) { agent, head ->
-                val core = agent.storage.readCore(head)
+                val core = agent.storage.readCore(
+                    head, running = (query as? AgentSnapshotQuery.Core)?.atHead == null && agent.running.value,
+                )
                 when (query) {
                     is AgentSnapshotQuery.Core -> AgentSnapshotResult.Core(head, core)
                     is AgentSnapshotQuery.Open -> {
@@ -365,16 +365,13 @@ internal class FakeAgentBackend(
         unary(S.revertTo) { p, b -> enqueue(p.agentId, TurnControl.Revert(b.commandId, b.targetEpoch, b.untilExclusive)) }
         unary(S.clearPending) { p, b -> enqueue(p.agentId, TurnControl.ClearPending(b.commandId, b.targetEpoch)) }
         unary(S.stop) { p, b -> stop(p.agentId, b.expectedLeaseId) }
-        unary(S.completeAgent) { p, b -> completeAgent(p.agentId, b.outcome, b.expectedInvocationId) }
+        unary(S.completeAgent) { p, b -> completeAgent(p.agentId, b) }
         unary(S.reopenAgent) { p, _ ->
             val agent = requireAgent(p.agentId)
             if (agent.parentAgentId == null) rejectFakeRoute(INVALID_REQUEST)
             agent.turnMutex.withLock {
-                val reopened = agent.completed
-                if (reopened) {
-                    agent.completionStatus = null
-                }
-                invalidateGroup(agent, agent.storage.getWorkspace())
+                val reopened = agent.reopenChildLocked()
+                if (reopened) invalidateGroup(agent, agent.storage.getWorkspace())
                 AgentReopenReceipt(
                     p.agentId,
                     reopened,
@@ -441,17 +438,56 @@ internal class FakeAgentBackend(
         }
     }
 
-    private suspend fun completeAgent(
-        agentId: AgentId, outcome: AgentCompletionOutcome, expectedInvocationId: String?,
-    ): AgentCompletionReceipt {
+    private suspend fun FakeAgent.reopenChildLocked(): Boolean {
+        if (parentAgentId == null || durableState() !is AgentState.Completed) return false
+        storage.append(listOf(StableAgentReopened()))
+        updatedAt = Clock.System.now()
+        return true
+    }
+
+    private suspend fun completeAgent(agentId: AgentId, request: BusinessRequests.CompleteAgent): AgentCompletionReceipt {
         val agent = requireAgent(agentId)
         if (agent.parentAgentId == null) rejectFakeRoute(INVALID_REQUEST)
         return agent.turnMutex.withLock {
-            if (expectedInvocationId != null && expectedInvocationId != agent.invocationId) rejectFakeRoute(AGENT_NOT_FOUND)
-            val actual = agent.completionStatus ?: outcome
-            agent.completionStatus = actual
-            invalidateGroup(agent, agent.storage.getWorkspace())
+            if (request.expectedInvocationId != null && request.expectedInvocationId != agent.invocationId) rejectFakeRoute(AGENT_NOT_FOUND)
+            if (request.reason?.let { request.outcome != AgentCompletionOutcome.Failure || '\u0000' in it } == true) {
+                rejectFakeRoute(INVALID_REQUEST)
+            }
+            val previous = agent.durableState() as? AgentState.Completed
+            val actual = previous?.outcome() ?: request.outcome
+            if (previous == null) {
+                agent.appendResultLocked(StableAgentCompleted(actual, request.reason))
+                invalidateGroup(agent, agent.storage.getWorkspace())
+            }
             AgentCompletionReceipt(agentId, actual, DynamicEventId.Completed(agentId).encode())
+        }
+    }
+
+    private fun AgentState.Completed.outcome(): AgentCompletionOutcome = when (this) {
+        AgentState.Completed.Success -> AgentCompletionOutcome.Success
+        is AgentState.Completed.Failure -> AgentCompletionOutcome.Failure
+    }
+
+    private suspend fun FakeAgent.appendResultLocked(commit: AgentCommit) {
+        val index = storage.append(listOf(commit))
+        updatedAt = Clock.System.now()
+        val parentId = parentAgentId ?: return
+        val result = durableState() as? AgentState.Completed ?: return
+        val parent = mutex.withLock { agents[parentId] } ?: return
+        val source = "completion-commit:${agentId.value}:${storage.currentHead().revertClock.value}:$index:0"
+        val event = StableSubagentCompletedEvent(
+            agentId, result.outcome(), (result as? AgentState.Completed.Failure)?.reason, DynamicEventId.Completed(agentId).encode(),
+        )
+        parent.turnMutex.withLock {
+            if (parent.deleted) return
+            val command = TurnControl.Steer(
+                commandId = "event:$source",
+                targetEpoch = parent.storage.currentHead().revertClock,
+                events = listOf(event),
+                sourceEventId = source,
+                ownerAgentId = parentId,
+            )
+            if (parent.admissions.put(command.commandId, command) == null) queueLocked(parent, command, interrupt = false)
         }
     }
 
@@ -511,9 +547,7 @@ internal class FakeAgentBackend(
             } catch (_: RevertClockMismatchException) {
                 rejectFakeRoute(REVERT_CLOCK_MISMATCH)
             }
-            if (agent.parentAgentId != null && agent.completed) {
-                agent.completionStatus = null
-            }
+            agent.reopenChildLocked()
             if (agent.parentAgentId == null && agent.archivedAt != null) agent.archivedAt = null
             val resolvedEpoch = answer.answer?.resolvedEpoch ?: request.expectedEpoch
             if (answer.deliveryMode == AskUserDeliveryMode.SteerTurn) {
@@ -597,10 +631,7 @@ internal class FakeAgentBackend(
             agent.admissions[command.commandId] = command
             val interactive = command is TurnControl.Steer || command is TurnControl.Resume
             if (interactive) {
-                val reopened = agent.parentAgentId != null && agent.completed
-                if (reopened) {
-                    agent.completionStatus = null
-                }
+                val reopened = agent.reopenChildLocked()
                 val unarchived = agent.parentAgentId == null && agent.archivedAt != null
                 if (unarchived) agent.archivedAt = null
                 if (reopened || unarchived) invalidateGroup(agent, agent.storage.getWorkspace())
@@ -682,10 +713,18 @@ internal class FakeAgentBackend(
             withContext(NonCancellable) {
                 agent.turnMutex.withLock {
                     retireContentLocked(agent)
-                    agent.turnState.value = TurnState.NotActive
-                    agent.turnJob = null
-                    groupsNonce.update { it + 1 }
-                    if (agent.controls.value.commands.isNotEmpty()) startWorkerLocked(agent)
+                    val active = agent.turnState.value as? TurnState.Active
+                    try {
+                        if (!agent.deleted && active != null && active.phase == TurnPhase.Cancelling) {
+                            agent.appendResultLocked(StableError("Cancelled", stopCommandId = "stop:${active.leaseId}"))
+                            invalidateGroup(agent, agent.storage.getWorkspace())
+                        }
+                    } finally {
+                        agent.turnState.value = TurnState.NotActive
+                        agent.turnJob = null
+                        groupsNonce.update { it + 1 }
+                        if (agent.controls.value.commands.isNotEmpty()) startWorkerLocked(agent)
+                    }
                 }
             }
         }
@@ -700,7 +739,7 @@ internal class FakeAgentBackend(
         when (command) {
             is TurnControl.Steer -> {
                 if (command.events.isEmpty()) return false
-                storage.append(command.events)
+                storage.append(command.events, command.sourceEventId)
                 agent.updatedAt = Clock.System.now()
                 invalidateGroup(agent, storage.getWorkspace())
                 return true
@@ -775,6 +814,12 @@ internal class FakeAgentBackend(
         } catch (_: CancellationException) {
             // Steer cancels only this response; Stop cancels the owning worker.
             currentCoroutineContext().ensureActive()
+        } catch (failure: Exception) {
+            agent.turnMutex.withLock {
+                agent.appendResultLocked(StableError(failure.message ?: "Provider failed"))
+                invalidateGroup(agent, agent.storage.getWorkspace())
+            }
+            throw failure
         } finally {
             child.cancel()
             withContext(NonCancellable) {
@@ -814,7 +859,10 @@ internal class FakeAgentBackend(
                 }
             }
             agent.turnMutex.withLock {
-                commits.forEach { agent.storage.append(listOf(it)) }
+                commits.forEach {
+                    if (it.commitType == AgentCommitType.AssistantMessageFinal) agent.appendResultLocked(it)
+                    else agent.storage.append(listOf(it))
+                }
                 if (commits.isNotEmpty()) {
                     agent.updatedAt = Clock.System.now()
                     invalidateGroup(agent, agent.storage.getWorkspace())
@@ -897,16 +945,19 @@ private fun ExecutionRunnerTarget.bind(fallback: String?): AgentRunnerSettings? 
     }
 }
 
-private suspend fun InMemoryKodexAgentStorage.append(commits: List<AgentCommit>): Int {
+private suspend fun InMemoryKodexAgentStorage.append(commits: List<AgentCommit>, sourceEventId: String? = null): Int {
     val frontier = currentMainTrackFrontier()
-    return commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, commits)
+    return commitIfAt(
+        frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, commits,
+        sourceEventIds = sourceEventId?.let { mapOf(0 to it) }.orEmpty(),
+    )
 }
 
 private suspend fun InMemoryKodexAgentStorage.readSettings(head: TimelineHead, limit: Int) =
     getLastCommitsIn(0..head.headIndex, AgentCommitType.SettingsTypes, limit, head.revertClock)
         .ifEmpty { rejectFakeRoute(AGENT_NOT_INITIALIZED) }
 
-private suspend fun InMemoryKodexAgentStorage.readCore(head: TimelineHead): AgentCoreView {
+private suspend fun InMemoryKodexAgentStorage.readCore(head: TimelineHead, running: Boolean): AgentCoreView {
     val (clock, index) = head
     suspend fun latest(types: Set<AgentCommitType>) = getLastCommitsIn(0..index, types, 1, clock).lastOrNull()
     val settings = readSettings(head, limit = 2)
@@ -918,8 +969,13 @@ private suspend fun InMemoryKodexAgentStorage.readCore(head: TimelineHead): Agen
         is LlmRequestMeta.Response -> meta
         else -> latest(setOf(AgentCommitType.LlmRequestMetaResponse))?.commit as? LlmRequestMeta.Response
     }
+    val state = if (running) {
+        AgentStateSnapshot(AgentStateValue.Running(frontier.state.toAgentStateValue()), frontier.pending)
+    } else {
+        frontier.toSnapshot(this, clock, index)
+    }
     return AgentCoreView(
-        state = frontier.toSnapshot(this, clock, index),
+        state = state,
         settings = current.commit as KodexAgentSettings,
         settingsCommitIndex = current.index,
         previousSettingsCwd = (settings.lastOrNull { it.index < current.index }?.commit as? KodexAgentSettings)?.cwd,
@@ -939,23 +995,28 @@ internal suspend fun FakeAgent.durableState(): AgentState {
     return storage.getStateAt(head.revertClock, head.headIndex)
 }
 
+internal suspend fun FakeAgent.currentState(): AgentStateValue =
+    durableState().toAgentStateValue().let { if (running.value) AgentStateValue.Running(it) else it }
+
+private fun AgentState.toAgentStateValue(): AgentStateValue = when (this) {
+    AgentState.Empty -> AgentStateValue.Empty
+    AgentState.UserMessage -> AgentStateValue.UserMessage
+    AgentState.AssistantCommentary -> AgentStateValue.AssistantMessage
+    AgentState.Completed.Success -> AgentStateValue.Completed.Success
+    is AgentState.Completed.Failure -> AgentStateValue.Completed.Failure(reason, cancelled)
+    is AgentState.ToolPending -> AgentStateValue.ToolPending(events)
+    is AgentState.AwaitPending -> AgentStateValue.AwaitPending(events)
+    AgentState.ToolCompleted -> AgentStateValue.ToolCompleted
+    AgentState.Resuming -> AgentStateValue.Resuming
+}
+
 private suspend fun AgentStateAndPending.toSnapshot(
     storage: InMemoryKodexAgentStorage,
     revertClock: RevertClock,
     commitIndex: Int,
 ): AgentStateSnapshot {
     val phase = state
-    val value = when (phase) {
-        AgentState.Empty -> AgentStateValue.Empty
-        AgentState.UserMessage -> AgentStateValue.UserMessage
-        AgentState.AssistantCommentary -> AgentStateValue.AssistantMessage
-        AgentState.Completed.Success -> AgentStateValue.Completed.Success
-        is AgentState.Completed.Failure -> AgentStateValue.Completed.Failure(phase.reason, phase.cancelled)
-        is AgentState.ToolPending -> AgentStateValue.ToolPending(phase.events)
-        is AgentState.AwaitPending -> AgentStateValue.AwaitPending(phase.events)
-        AgentState.ToolCompleted -> AgentStateValue.ToolCompleted
-        AgentState.Resuming -> AgentStateValue.Resuming
-    }
+    val value = phase.toAgentStateValue()
     val predecessor = if (phase is AgentState.Completed.Failure) storage.errorPredecessorAt(revertClock, commitIndex) else null
     return AgentStateSnapshot(
         value, pending,

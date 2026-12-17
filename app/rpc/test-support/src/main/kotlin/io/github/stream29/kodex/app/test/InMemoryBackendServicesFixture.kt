@@ -10,7 +10,8 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
-import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
+import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.server.toAgentStateValue
 import io.github.stream29.kodex.agentsession.contract.getAgentAncestry
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryScheduleRepository
@@ -118,7 +119,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.Volatile
-import kotlin.coroutines.CoroutineContext
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
@@ -268,7 +268,7 @@ internal class TestInMemoryBackendPersistence(
         acpProviderFactory = dependencies.acpProviderFactory,
         toolSetFactory = dependencies.toolSetFactory,
         loadAgentPath = ::loadAgentPath,
-        readCompletionStatus = ::readCompletionStatus,
+        readAgentState = ::readAgentState,
         availableShellsProvider = dependencies.availableShellsProvider,
     ).withTestToolSet()
 
@@ -308,7 +308,7 @@ internal class TestInMemoryBackendPersistence(
         return delegateSessions.getAgentAncestry(agent).map { it.value }
     }
 
-    private suspend fun readCompletionStatus(agentId: AgentId) = delegateSessions.getAgentRecord(agentId)?.completionStatus
+    private suspend fun readAgentState(agentId: AgentId) = delegateSessions.readAgentState(agentId)
 
     override val answerTransaction: AskUserAnswerTransaction =
         AskUserAnswerTransaction { storage, askId, response, expectedRevertClock ->
@@ -350,9 +350,7 @@ internal class TestInMemoryBackendPersistence(
                 name = selected.name,
                 cwd = selected.cwd,
                 lifecycle = neighborhood.selectedSessionLifecycle,
-                completionStatus = selected.identity.completionStatus,
-                running = id in active,
-                hasError = selected.hasError,
+                state = selected.state.toAgentStateValue().let { if (id in active) AgentStateValue.Running(it) else it },
             )
         })
     }
@@ -366,8 +364,9 @@ internal class TestInMemoryBackendPersistence(
         val online = getEnvironments().filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }.toSet()
         val limit = query.idleLimit ?: 20
         var idle = 0
-        val page = neighborhood.children.filter { query.includeCompleted || !it.identity.completed }
+        val page = neighborhood.children
             .map { it.toSubagentSummary(active, online) }
+            .filter { query.includeCompleted || it.running || it.state.completion == null }
             .sortedWith(compareBy<SubagentSummary> { it.status }.thenByDescending { it.updatedAt }.thenByDescending { it.agentId })
             .filter { it.status != TaskSessionStatus.Idle || idle++ < limit }
         return SubagentsSnapshot(
@@ -662,14 +661,10 @@ internal class TestInMemoryBackendPersistence(
 private class StatelessSessionRepositoryAdapter(
     private val delegate: InMemoryKodexSessionRepository,
     override val turnStore: TurnStore,
-) : KodexSessionRepository, SessionApplicationService by delegate {
-    override val coroutineContext: CoroutineContext get() = delegate.coroutineContext
-
+) : KodexSessionRepository by delegate {
     override suspend fun getAgentStorage(agentId: AgentId): MutableKodexAgentStorage? =
         delegate.storageOrNull(agentId)?.let { PublishingStorage(agentId, it, turnStore) }
 
-    override suspend fun newRuntime(agentId: AgentId): io.github.stream29.kodex.agentruntime.contract.AgentRuntime? =
-        delegate.newRuntime(agentId)
 }
 
 private class PublishingStorage(

@@ -17,6 +17,7 @@ import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.app.application.contract.SubagentsSidebarState
 import io.github.stream29.kodex.app.application.contract.SubagentsSidebarViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
@@ -47,7 +48,7 @@ val mosaicSubagentsSidebarTest by testSuite {
             AgentId(3),
             "Finished child",
             isChild = true,
-            completionStatus = AgentCompletionOutcome.Success,
+            completion = AgentStateValue.Completed.Success,
         )
         val ready = SubagentsSidebarState.Ready(
             root,
@@ -191,7 +192,7 @@ private class SidebarFixture(private val ready: SubagentsSidebarState.Ready) : S
     override fun setIncludeCompleted(enabled: Boolean) {
         includeCompleted.value = enabled
         state.value = ready.copy(includeCompleted = enabled, groups = ready.groups.map { group ->
-            group.copy(rows = group.rows.filter { enabled || it.completionStatus == null })
+            group.copy(rows = group.rows.filter { enabled || it.completion == null })
         })
     }
     override fun showMoreIdle() { pages += true }

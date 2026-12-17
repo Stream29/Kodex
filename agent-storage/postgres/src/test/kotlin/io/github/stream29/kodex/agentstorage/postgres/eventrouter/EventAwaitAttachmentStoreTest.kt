@@ -24,7 +24,7 @@ import kotlin.time.Duration.Companion.seconds
 private val permit = DynamicEventAuthorizer { _, _, _, _ -> true }
 private val root = AgentId(100)
 private val child = AgentId(101)
-private val completed = DynamicEventId.Completed(child, 0L).encode()
+private val completed = DynamicEventId.Completed(child).encode()
 
 private suspend fun PostgresDatabase.fixture(): PostgresAgentStorage {
     transaction {
@@ -45,7 +45,7 @@ private fun PostgresDatabase.emitCompletion() {
             schema = config.schema, eventId = completed,
             payload = DynamicEventRecordPayload(
                 ownerAgentId = root, authScope = DynamicEventAuthScope(rootAgentId = root, agentId = child, parentAgentId = root),
-                body = DynamicEventBody.SubagentCompleted(child, root, 0L, AgentCompletionOutcome.Success, null),
+                body = DynamicEventBody.SubagentCompleted(child, root, AgentCompletionOutcome.Success, null),
             ),
             now = pgClockTimestamp(), allowInsertOnEmit = true,
         )
@@ -126,22 +126,23 @@ val eventAwaitAttachmentStoreTest by testSuite(compartment = { TestCompartment.R
         }
     }
 
-    test("an issued completion stays readable after reopen but rejects the whole batch after GC") {
+    test("a completed wait remains readable; new waits after reopen use the same address") {
         withIsolatedPostgresDatabaseSuspend { db ->
             db.fixture()
             val store = EventAwaitAttachmentStore(db)
             val issued = assertNotNull(db.transaction {
-                markAgentCompletedInTransaction(child, AgentCompletionOutcome.Success, reason = null)
+                markAgentCompletedInTransaction(child, AgentCompletionOutcome.Success, reason = null, schema = db.config.schema)
             })
             assertTrue(issued.transitioned)
             assertEquals(completed, issued.completionEventId)
-            val reopened = db.transaction { reopenAgentWithEpochInTransaction(child) }
-            assertTrue(reopened.transitioned)
-            val next = assertNotNull(reopened.completionEventId)
             val retained = assertIs<RegisterExternalWaitResult.ImmediateResult>(
                 store.registerExternalWait("p", listOf(completed), null, permit, "retained"),
             )
             assertEquals(completed, assertIs<EventOutcome.Occurred>(retained.outcome).eventId)
+            val reopened = db.transaction { reopenAgentWithResultInTransaction(child) }
+            assertTrue(reopened.transitioned)
+            val next = assertNotNull(reopened.completionEventId)
+            assertEquals(completed, next)
 
             // GC must first be free of the original Owner delivery's event FK.
             WakeupOutboxWorker(db, CoroutineScope(Job().apply { cancel() }), FakeRelayTurnStore()).use {
@@ -151,7 +152,7 @@ val eventAwaitAttachmentStoreTest by testSuite(compartment = { TestCompartment.R
                 collectExpiredEventsAndAwaitsInTx(pgClockTimestamp() + DefaultOccurredEventRetention + 1.seconds)
             }
             assertEquals(1 to 1, collected)
-            assertEquals(DynamicEventErrorCode.EventExpired, assertFailsWith<DynamicEventException> {
+            assertEquals(DynamicEventErrorCode.InvalidEventId, assertFailsWith<DynamicEventException> {
                 store.registerExternalWait("p", listOf("agent:200:stopped:1", next, completed), 60.seconds, permit, "expired")
             }.code)
             for (table in listOf("event_awaits", "scheduled_jobs", "pg_wakeup_outbox")) {

@@ -15,7 +15,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
 import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
@@ -228,7 +228,7 @@ public class CloudEnvironmentRuntimeBridge(
         base: KodexAgentDependencies,
         acpBridgeRegistry: DefaultAcpBridgeRegistry,
         loadAgentPath: (suspend (AgentId) -> List<Int>)? = base.loadAgentPath,
-        readCompletionStatus: (suspend (AgentId) -> AgentCompletionOutcome?)? = base.readCompletionStatus,
+        readAgentState: (suspend (AgentId) -> AgentState?)? = base.readAgentState,
         shellRepository: EnvironmentShellRepository? = null,
     ): KodexAgentDependencies = KodexAgentDependencies(
         client = base.client,
@@ -237,7 +237,7 @@ public class CloudEnvironmentRuntimeBridge(
         clock = base.clock,
         turnStore = base.turnStore,
         loadAgentPath = loadAgentPath,
-        readCompletionStatus = readCompletionStatus,
+        readAgentState = readAgentState,
         availableShellsProvider = base.availableShellsProvider ?: shellRepository?.let { repository ->
             { environmentId -> readAvailableShellNames(repository, environmentId) }
         },

@@ -101,7 +101,7 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                 val lastIndex = f.storage.latestIndex()
                 val batch = f.storage.getCommitExact(lastIndex).map { it.commit }
                 assertEquals(listOf<AgentCommit>(StableError("Turn cancelled.")), batch)
-                assertEquals(AgentState.Error, f.storage.getStateAt(f.storage.currentHead().revertClock, lastIndex))
+                assertIs<AgentState.Completed.Failure>(f.storage.getStateAt(f.storage.currentHead().revertClock, lastIndex))
             }
         }
     }
@@ -315,7 +315,7 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                         runtime.drainControls()
                         assertTrue(publishAttempts >= 2)
                         val head = storage.currentHead()
-                        assertEquals(AgentState.AssistantFinal, storage.getStateAt(head.revertClock, head.headIndex))
+                        assertEquals(AgentState.Completed.Success, storage.getStateAt(head.revertClock, head.headIndex))
                         assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent))
                     }
                 }
@@ -343,7 +343,7 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                 assertEquals(listOf("stale-fail"), f.errors.map { it.commandId })
                 assertTrue(f.storage.getCommitsIn(0..f.storage.latestIndex(), setOf(AgentCommitType.Error)).isEmpty())
                 val head = f.storage.currentHead()
-                assertEquals(AgentState.AssistantFinal, f.storage.getStateAt(head.revertClock, head.headIndex))
+                assertEquals(AgentState.Completed.Success, f.storage.getStateAt(head.revertClock, head.headIndex))
             }
         }
     }
@@ -422,7 +422,7 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                 assertEquals(listOf("r-final" to "PRECONDITION_FAILED"), f.errors.map { it.commandId to it.code })
                 assertEquals(0, samples)
                 assertEquals(1, compactions)
-                assertEquals(AgentState.Compacted, f.storage.getStateAt(f.storage.currentHead().revertClock, f.storage.latestIndex()))
+                assertEquals(AgentState.Completed.Success, f.storage.getStateAt(f.storage.currentHead().revertClock, f.storage.latestIndex()))
             }
 
             // 3) UserMessage + Error -> ALLOWS Resume.
@@ -433,7 +433,7 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                 f.runtime.drainControls()
                 assertTrue(f.errors.isEmpty())
                 assertEquals(1, samples)
-                assertEquals(AgentState.AssistantFinal, f.storage.getStateAt(f.storage.currentHead().revertClock, f.storage.latestIndex()))
+                assertEquals(AgentState.Completed.Success, f.storage.getStateAt(f.storage.currentHead().revertClock, f.storage.latestIndex()))
             }
         }
     }
@@ -452,14 +452,14 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                 f.storage.append(steer("initial").events.single())
                 f.storage.append(UnstableSnapshot(listOf(pendingPlan("ghost"))))
                 f.storage.append(StableError("v8-dirty-error"))
-                assertEquals(AgentState.Error, f.storage.getStateAt(f.storage.currentHead().revertClock, f.storage.latestIndex()))
+                assertIs<AgentState.Completed.Failure>(f.storage.getStateAt(f.storage.currentHead().revertClock, f.storage.latestIndex()))
                 assertEquals(listOf(pendingPlan("ghost")), f.storage.getUnstableAtOrNull(f.storage.latestIndex()))
 
                 f.store.enqueueControl(testAgent, steer("new-message"))
                 f.runtime.drainControls()
                 assertEquals(1, samples)
                 assertEquals(emptyList(), f.storage.getUnstableAtOrNull(f.storage.latestIndex()))
-                assertEquals(AgentState.AssistantFinal, f.storage.getStateAt(f.storage.currentHead().revertClock, f.storage.latestIndex()))
+                assertEquals(AgentState.Completed.Success, f.storage.getStateAt(f.storage.currentHead().revertClock, f.storage.latestIndex()))
                 assertTrue(f.errors.isEmpty())
             }
         }
@@ -653,7 +653,7 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                 val committed = cleanupHost.commit(frontier, listOf(StableError("cleanup commit succeeded")))
                 assertEquals(frontier.mainTrackIndex + 1, committed)
                 assertEquals(frontier.turnClock, storage.lastErrorTurnClock())
-                assertEquals(AgentState.Error, storage.getStateAt(frontier.revertClock, committed))
+                assertIs<AgentState.Completed.Failure>(storage.getStateAt(frontier.revertClock, committed))
             }
         }
     }

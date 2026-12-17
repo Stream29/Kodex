@@ -4,6 +4,7 @@ package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
@@ -433,7 +434,7 @@ public actual class RpcAgentTab internal constructor(
     actual override val sessionLifecycle: StateFlow<SessionLifecycle?> = metadata.projectState {
         if (it.row == null) initialSessionLifecycle else it.row.lifecycle
     }
-    actual override val completionStatus: StateFlow<AgentCompletionOutcome?> = metadata.projectState { it.row?.completionStatus }
+    actual override val completion: StateFlow<AgentStateValue.Completed?> = metadata.projectState { it.row?.state?.completion }
     actual override val hasError: StateFlow<Boolean> = metadata.projectState { it.row?.hasError ?: initialHasError }
     private val owner = SupervisorJob(scope.coroutineContext[Job])
     private val localScope = CoroutineScope(scope.coroutineContext + owner)
@@ -534,7 +535,7 @@ public actual class RpcAgentTab internal constructor(
         check(selected.agentId == agentId) { "Open returned a different Agent." }
         val row = TabLookup.Found(
             selected.agentId, selected.rootAgentId, selected.parentAgentId, selected.name, selected.cwd,
-            open.selectedSessionLifecycle, selected.completionStatus, selected.running, selected.hasError,
+            open.selectedSessionLifecycle, selected.state,
         )
         metadata.update {
             it.copy(
@@ -545,11 +546,17 @@ public actual class RpcAgentTab internal constructor(
     }
 
     private suspend fun refreshMetadata(target: RpcSessionBinding) {
-        val rows = backend.lookup(listOfNotNull(agentId, metadata.value.row?.parentAgentId))
+        val before = metadata.value.row
+        val rows = backend.lookup(listOfNotNull(agentId, before?.parentAgentId))
         val row = rows.getValue(agentId) as? TabLookup.Found ?: throw AgentNotFound()
         val parent = row.parentAgentId?.let { (rows[it] as? TabLookup.Found)?.name }
         currentCoroutineContext().ensureActive()
-        if (isOpenBinding(target)) metadata.update { it.copy(row = row, parentName = parent) }
+        if (isOpenBinding(target)) metadata.update { current ->
+            // A head received during the lookup supersedes the batch's execution position.
+            val latest = current.row
+            val refreshed = if (latest != null && latest.state != before?.state) row.copy(state = latest.state) else row
+            current.copy(row = refreshed, parentName = parent)
+        }
     }
 
     private suspend fun coordinate(outage: RpcOutage) {
@@ -636,6 +643,11 @@ public actual class RpcAgentTab internal constructor(
                 }
                 bindingScope.launch(start = CoroutineStart.UNDISPATCHED) {
                     next.running.collect { running -> metadata.update { it.copy(running = running) } }
+                }
+                bindingScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    next.state.collect { snapshot ->
+                        metadata.update { current -> current.copy(row = current.row?.copy(state = snapshot.value)) }
+                    }
                 }
                 mutableBinding.value = next
                 val nextAgent = createRpcAgentViewModel(

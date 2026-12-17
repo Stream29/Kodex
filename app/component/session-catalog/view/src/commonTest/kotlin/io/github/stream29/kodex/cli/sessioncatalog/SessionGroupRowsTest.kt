@@ -2,7 +2,7 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
@@ -371,16 +371,16 @@ val sessionGroupRowsTest by testSuite {
                 assertEquals(!running, "Error" in statusLine)
             }
         }
-        for (completion in listOf(null, AgentCompletionOutcome.Success, AgentCompletionOutcome.Failure)) {
+        for (completion in listOf(null, AgentStateValue.Completed.Success, AgentStateValue.Completed.Failure(null, false))) {
             for (running in listOf(false, true)) {
                 val calls = mutableListOf<String>()
                 val entry = row(9).copy(
                     isChild = true,
                     lifecycle = null,
-                    completionStatus = completion,
+                    completion = completion,
                     running = running,
                     hasPendingAsk = running,
-                    awaitingEvent = true,
+                    awaitingEvent = completion == null,
                 )
                 val actions = sessionCatalogMenuActions(
                     row = entry,
@@ -410,12 +410,12 @@ val sessionGroupRowsTest by testSuite {
                 assertEquals("Agent #9", info[1])
                 assertTrue(info.none { '\u00B7' in it }, info.toString())
                 val expectedPrefix = when (completion) {
-                    AgentCompletionOutcome.Success -> "Status: Completed"
-                    AgentCompletionOutcome.Failure -> "Status: Failed"
+                    AgentStateValue.Completed.Success -> "Status: Completed"
+                    is AgentStateValue.Completed.Failure -> "Status: Failed"
                     null -> "Status: Open"
                 }
                 assertTrue(info[2].startsWith(expectedPrefix), info[2])
-                assertTrue("Awaiting event" in info[2], info[2])
+                assertEquals(completion == null, "Awaiting event" in info[2])
             }
         }
     }

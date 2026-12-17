@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
@@ -484,7 +485,6 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         assertEquals(0, listWithArchived.exitCode)
         val listedRow = Json.parseToJsonElement(listWithArchived.body).jsonObject["result"]!!.jsonObject["sessions"]!!.jsonArray.single().jsonObject
         assertEquals("archived", listedRow["lifecycle"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
-        assertFalse("completion_status" in listedRow)
         assertEquals(false, listedRow["has_error"]?.jsonPrimitive?.boolean)
         val unarchived = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "unarchive", "--agent", "7"))))
         assertEquals(0, unarchived.exitCode)
@@ -517,7 +517,7 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         val aSpawnResult = Json.parseToJsonElement(aSpawn.body).jsonObject["result"]!!.jsonObject
         assertEquals(7, aSpawnResult["parent_agent_id"]?.jsonPrimitive?.int)
         assertEquals(21, aSpawnResult["agent_id"]?.jsonPrimitive?.int)
-        assertEquals(DynamicEventId.Completed(AgentId(21), 0L).encode(), aSpawnResult["completion_event_id"]?.jsonPrimitive?.content)
+        assertEquals(DynamicEventId.Completed(AgentId(21)).encode(), aSpawnResult["completion_event_id"]?.jsonPrimitive?.content)
 
         val status = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "status", "--agent", "7"))))
         assertEquals(0, status.exitCode)
@@ -525,9 +525,8 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         assertEquals(7, statusResult["agent_id"]?.jsonPrimitive?.int)
         assertEquals("workstation:/repo", statusResult["cwd"]?.jsonPrimitive?.content)
         assertEquals("active", statusResult["lifecycle"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
-        assertFalse("completion_status" in statusResult)
-        assertEquals(false, statusResult["has_error"]?.jsonPrimitive?.boolean)
-        assertEquals(true, statusResult["active"]?.jsonPrimitive?.boolean)
+        assertEquals("running", statusResult["state"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        assertEquals("user_message", statusResult["state"]?.jsonObject?.get("position")?.jsonObject?.get("type")?.jsonPrimitive?.content)
         assertEquals(2L, statusResult["turn_clock"]?.jsonPrimitive?.long)
         assertEquals(DynamicEventId.Stopped(AgentId(7), TurnClock(2L)).encode(), statusResult["current_stop_event_id"]?.jsonPrimitive?.content)
         assertEquals(DynamicEventId.Stopped(AgentId(7), TurnClock(1L)).encode(), statusResult["last_stop_event_id"]?.jsonPrimitive?.content)
@@ -540,8 +539,8 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         val subStatusResult = Json.parseToJsonElement(subStatus.body).jsonObject["result"]!!.jsonObject
         assertEquals(21, subStatusResult["agent_id"]?.jsonPrimitive?.int)
         assertFalse("lifecycle" in subStatusResult)
-        assertTrue("completion_status" in subStatusResult)
-        assertEquals(DynamicEventId.Completed(AgentId(21), 0L).encode(), subStatusResult["completion_event_id"]?.jsonPrimitive?.content)
+        assertEquals("running", subStatusResult["state"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        assertEquals(DynamicEventId.Completed(AgentId(21)).encode(), subStatusResult["completion_event_id"]?.jsonPrimitive?.content)
 
         val submit = assertIs<CliResult.Text>(
             engine.execute(operatorContext(listOf("agent", "submit", "--agent", "7", "--message", "next"))),
@@ -561,7 +560,7 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         assertEquals(HttpStatusCode.OK, complete.status)
         val completeResult = Json.parseToJsonElement(complete.body).jsonObject["result"]!!.jsonObject
         assertEquals("success", completeResult["outcome"]?.jsonPrimitive?.content)
-        assertEquals(DynamicEventId.Completed(AgentId(21), 0L).encode(), completeResult["completion_event_id"]?.jsonPrimitive?.content)
+        assertEquals(DynamicEventId.Completed(AgentId(21)).encode(), completeResult["completion_event_id"]?.jsonPrimitive?.content)
         suspend fun runCompletion(vararg options: String) = assertIs<CliResult.Text>(
             engine.execute(operatorContext(listOf("agent", "complete", "--agent", "21") + options)),
         )
@@ -575,7 +574,7 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         val reopened = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "reopen", "--agent", "21"))))
         assertEquals(0, reopened.exitCode)
         assertEquals(
-            DynamicEventId.Completed(AgentId(21), 1L).encode(),
+            DynamicEventId.Completed(AgentId(21)).encode(),
             Json.parseToJsonElement(reopened.body).jsonObject["result"]?.jsonObject?.get("completion_event_id")?.jsonPrimitive?.content,
         )
 
@@ -1591,17 +1590,15 @@ internal class FakeCliCoreBackend : CliCoreBackend {
                 runner = AgentRunnerSettings.Responses(provider),
                 requestUserInputMode = RequestUserInputMode.AskUser,
             ),
-            running = true,
+            state = AgentStateValue.Running(AgentStateValue.UserMessage),
             tokenMeta = LlmRequestMeta.Usage(totalTokens = 200L),
             lifecycle = lifecycle,
-            hasError = false,
             revertClock = revertClockByAgent.getOrDefault(agentId, RevertClock(1L)),
-            active = true,
             turnClock = 2L,
             currentStopEventId = DynamicEventId.Stopped(agentId, TurnClock(2L)).encode(),
             lastStopEventId = DynamicEventId.Stopped(agentId, TurnClock(1L)).encode(),
             nextStopEventId = DynamicEventId.Stopped(agentId, TurnClock(3L)).encode(),
-            completionEventId = if (isRoot) null else DynamicEventId.Completed(agentId, 0L).encode(),
+            completionEventId = if (isRoot) null else DynamicEventId.Completed(agentId).encode(),
         )
     }
 
@@ -1611,7 +1608,7 @@ internal class FakeCliCoreBackend : CliCoreBackend {
             AgentId(7),
             request.source.agentId,
             AgentId(21),
-            completionEventId = DynamicEventId.Completed(AgentId(21), 0L).encode(),
+            completionEventId = DynamicEventId.Completed(AgentId(21)).encode(),
         )
     }
 
@@ -1655,14 +1652,14 @@ internal class FakeCliCoreBackend : CliCoreBackend {
         return AgentCompletionReceipt(
             agentId,
             outcome,
-            completionEventId = DynamicEventId.Completed(agentId, 0L).encode(),
+            completionEventId = DynamicEventId.Completed(agentId).encode(),
         )
     }
 
     override suspend fun reopenAgent(agentId: AgentId) = AgentReopenReceipt(
         agentId,
         true,
-        completionEventId = DynamicEventId.Completed(agentId, 1L).encode(),
+        completionEventId = DynamicEventId.Completed(agentId).encode(),
     )
 
     override suspend fun forkAgent(agentId: AgentId): AgentId = AgentId(33)

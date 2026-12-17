@@ -72,6 +72,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
@@ -581,15 +582,14 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                 withTimeout(5.seconds) { first.current().head.first { it.headIndex == http.latestIndexFlow.value } }
                 assertEquals("Persisted title", first.name.value)
 
-                val failure = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Failure
+                val failure = AgentStateValue.Completed.Failure(null, false)
                 val archivedLifecycle = SessionLifecycle.Archived(Instant.fromEpochMilliseconds(1_700_000_000_000L))
-                http.completions.value = mapOf(WorkspaceTestChildId to failure)
+                http.states.value = mapOf(WorkspaceTestChildId to failure, WorkspaceTestSessionId to failure)
                 http.lifecycles.value = mapOf(WorkspaceTestSessionId to archivedLifecycle)
-                http.errors.value = mapOf(WorkspaceTestSessionId to true, WorkspaceTestChildId to true)
                 http.catalogChanges.emit(2L)
                 withTimeout(5.seconds) {
                     child.parentNameFlow.first { it == "Generated title" }
-                    child.completionStatus.first { it == failure }
+                    child.completion.first { it == failure }
                     child.hasError.first { it }
                 }
                 assertTrue(app.viewModel.selectTab(first))
@@ -603,7 +603,7 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                 withTimeout(5.seconds) {
                     second.name.first { it == "Generated title" }
                 }
-                assertNull(first.completionStatus.value)
+                assertEquals(failure, first.completion.value)
                 assertNull(child.sessionLifecycle.value)
                 assertSame(agent, first.agent.value)
                 assertEquals(1, http.catalogOpens.value)
@@ -688,7 +688,7 @@ private class WorkspaceFaultHttpClient(
     val cacheNonceFlow = MutableStateFlow(100L)
     val latestIndexFlow = MutableStateFlow(allCommits.last().index)
     val turnStateFlow = MutableStateFlow<TurnState>(TurnState.NotActive)
-    val stateFlow = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.AssistantFinal)
+    val stateFlow = MutableStateFlow(AgentStateSnapshot(AgentStateValue.Completed.Success, canResume = true, canCompact = true))
     val controlsFlow = MutableStateFlow(ControlsSnapshot(0L, emptyList()))
     val turnErrorsFlow = MutableSharedFlow<AgentTurnError>(extraBufferCapacity = 16)
 
@@ -696,9 +696,8 @@ private class WorkspaceFaultHttpClient(
     val catalogChanges = MutableSharedFlow<Long>()
     val catalogOpens = MutableStateFlow(0)
     val tabReads = MutableStateFlow<List<List<AgentId>>>(emptyList())
-    val completions = MutableStateFlow<Map<AgentId, io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome>>(emptyMap())
+    val states = MutableStateFlow<Map<AgentId, AgentStateValue>>(emptyMap())
     val lifecycles = MutableStateFlow<Map<AgentId, SessionLifecycle>>(emptyMap())
-    val errors = MutableStateFlow<Map<AgentId, Boolean>>(emptyMap())
     private val sessionNames = MutableStateFlow<Map<AgentId, String>>(emptyMap())
     var sessionNameRead: suspend (AgentId) -> String? = { "Persisted title" }
 
@@ -722,10 +721,8 @@ private class WorkspaceFaultHttpClient(
                 rootAgentId = if (child) WorkspaceTestSessionId else id,
                 name = if (child) "Worker" else sessionNames.value[id] ?: sessionNameRead(id),
                 cwd = initialWorkspace,
-                running = false,
-                completionStatus = if (child) completions.value[id] else null,
+                state = states.value[id] ?: stateFlow.value.value,
                 lifecycle = if (child) null else lifecycles.value[id] ?: SessionLifecycle.Active,
-                hasError = errors.value[id] == true,
             )
         }
         val result: Any = when (route.id) {

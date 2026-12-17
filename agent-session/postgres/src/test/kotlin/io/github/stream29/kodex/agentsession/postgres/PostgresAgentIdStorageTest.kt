@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentsession.postgres
 
+import io.github.stream29.kodex.agentstate.contract.AgentState
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
@@ -189,7 +191,7 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                         assertFalse(repository.markChildCompleted(AgentId(90)).transitioned)
                         assertTrue(repository.markChildCompleted(AgentId(92)).transitioned)
                         assertFalse(repository.markChildCompleted(AgentId(92)).transitioned)
-                        assertTrue(repository.getAgentRecord(AgentId(92))?.completed == true)
+                        assertTrue(repository.readAgentState(AgentId(92)) is AgentState.Completed)
                         assertFalse(repository.discardUninitializedChild(AgentId(90)))
                         assertFalse(repository.discardUninitializedChild(AgentId(91)))
                         assertFalse(repository.discardUninitializedChild(AgentId(92)))
@@ -228,8 +230,8 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                         repository.getEntry(AgentId(90)).archive()
                         assertTrue(repository.getEntry(AgentId(90)).lifecycle.isArchived)
                         assertFalse(repository.getEntry(AgentId(12)).lifecycle.isArchived)
-                        assertFalse(checkNotNull(repository.getAgentRecord(AgentId(90))).completed)
-                        assertTrue(checkNotNull(repository.getAgentRecord(AgentId(92))).completed)
+                        assertFalse(checkNotNull(repository.readAgentState(AgentId(90))) is AgentState.Completed)
+                        assertTrue(checkNotNull(repository.readAgentState(AgentId(92))) is AgentState.Completed)
                         assertFalse(repository.listEntries(includeArchived = false).any { it.rootAgentId == AgentId(90) })
                         repository.closeAndJoin()
                     }

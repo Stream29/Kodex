@@ -27,7 +27,6 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.RowLockMode
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
-import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventBody
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventJson
@@ -42,6 +41,7 @@ import io.github.stream29.kodex.agentstorage.postgres.eventrouter.waitDeliveryCo
 import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
 import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
+import io.github.stream29.kodex.agentstorage.postgres.unarchiveAgentIfArchived
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -149,7 +149,7 @@ private class ScheduleTestDatabase(
 
     suspend fun <T> withCleanSchedules(block: suspend (PostgresDatabase) -> T): T = useLock.withLock {
         database.transaction {
-            exec("TRUNCATE agents, sessions, schedules, dynamic_events, scheduled_jobs RESTART IDENTITY CASCADE")
+            exec("TRUNCATE agents, schedules, dynamic_events, scheduled_jobs RESTART IDENTITY CASCADE")
         }
         block(database)
     }
@@ -175,10 +175,10 @@ private fun dropScheduleTestSchema(admin: PostgresDatabase, schema: String) {
     admin.transaction { exec("DROP SCHEMA IF EXISTS \"$schema\" CASCADE") }
 }
 
-private fun JdbcTransaction.seedAgent(id: Int, root: Int = id, parent: Int? = null) {
+private fun JdbcTransaction.seedAgent(id: Int, parent: Int? = null) {
     AgentsTable.insert {
         it[agentId] = id
-        it[rootAgentId] = root
+        it[sessionType] = if (parent == null) "Root.Active" else "Subagent"
         it[parentAgentId] = parent
         it[cwdEnvironment] = "test"
         it[cwdPath] = "/work"
@@ -186,14 +186,7 @@ private fun JdbcTransaction.seedAgent(id: Int, root: Int = id, parent: Int? = nu
     }
 }
 
-private fun JdbcTransaction.seedRoot(id: Int) {
-    seedAgent(id)
-    SessionsTable.insert {
-        it[rootAgentId] = id
-        it[cwdEnvironment] = "test"
-        it[cwdPath] = "/work"
-    }
-}
+private fun JdbcTransaction.seedRoot(id: Int) = seedAgent(id)
 
 private data class ScheduleOutboxRow(
     val agentId: AgentId,
@@ -391,16 +384,17 @@ private suspend fun PostgresDatabase.awaitBlockedBackend(blockerPid: Int): Int =
 val postgresScheduleRepositoryTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val shared = testFixture { openScheduleTestDatabase() } closeWith { close() }
 
-    test("create registers Fired(schedule, 1) Pending + root Owner + L0 job, unarchives root, rejects child, and enforces ordering/validation") {
+    test("create registers Fired(schedule, 1) Pending + root Owner + L0 job, rejects archived roots and children, and enforces ordering/validation") {
         runTest {
             shared().withCleanSchedules { db ->
                 val archivedAt = Instant.parse("2026-12-10T00:00:00Z")
                 db.transaction {
                     seedRoot(1)
                     seedRoot(2)
-                    seedAgent(11, root = 1, parent = 1)
-                    SessionsTable.update({ SessionsTable.rootAgentId eq 1 }) {
-                        it[SessionsTable.archivedAt] = archivedAt
+                    seedAgent(11, parent = 1)
+                    AgentsTable.update({ AgentsTable.agentId eq 1 }) {
+                        it[AgentsTable.sessionType] = "Root.Archived"
+                        it[AgentsTable.archivedAt] = archivedAt
                     }
                 }
 
@@ -412,7 +406,11 @@ val postgresScheduleRepositoryTest by testSuite(compartment = { TestCompartment.
                 assertEquals(0L, repo.changesNonce.value)
                 assertEquals("archived", db.sessionLifecycle(1))
 
-                // Creating a schedule on an archived root clears sessions.archived_at in the same tx.
+                assertFailsWith<IllegalArgumentException> {
+                    repo.create(AgentId(1), ScheduleTriggerSpec.At(late), "archived root")
+                }
+                assertEquals("archived", db.sessionLifecycle(1))
+                assertTrue(db.transaction { unarchiveAgentIfArchived(AgentId(1)) })
                 val first = repo.create(AgentId(1), ScheduleTriggerSpec.At(late), "first root")
                 assertEquals(1L, first.scheduleId)
                 assertEquals(Instant.parse("2026-12-20T10:05:00.123457Z"), first.triggerAt)
@@ -422,7 +420,7 @@ val postgresScheduleRepositoryTest by testSuite(compartment = { TestCompartment.
                 assertNull(first.deadLetterError)
                 assertEquals(1L, repo.changesNonce.value)
                 assertNull(db.transaction {
-                    SessionsTable.select(SessionsTable.archivedAt).where { SessionsTable.rootAgentId eq 1 }.single()[SessionsTable.archivedAt]
+                    AgentsTable.select(AgentsTable.archivedAt).where { AgentsTable.agentId eq 1 }.single()[AgentsTable.archivedAt]
                 })
                 assertEquals("scheduled", db.sessionLifecycle(1))
 
@@ -601,9 +599,8 @@ val postgresScheduleRepositoryTest by testSuite(compartment = { TestCompartment.
         }
     }
 
-    test("L0 FireScheduleJob OneShot deletes only schedules inside effect while L0 deletes scheduled_jobs, emits Fired(s, 1), and leaves archived/completion state untouched") {
+    test("L0 FireScheduleJob OneShot deletes only schedules inside effect while L0 deletes scheduled_jobs, emits Fired(s, 1), and restores an active root without completing it") {
         shared().withCleanSchedules { db ->
-            val archivedAt = Instant.parse("2026-12-10T00:00:00Z")
             db.transaction {
                 seedRoot(7)
                 seedRoot(8)
@@ -669,13 +666,9 @@ val postgresScheduleRepositoryTest by testSuite(compartment = { TestCompartment.
                 db.transaction { withJobs { cancelIfPresent(fireScheduleJobRef(direct.scheduleId)) } }
 
                 // Part B: Full L0 postgresScheduler + bindScheduleJob execution deletes BOTH schedules and scheduled_jobs
-                // while preserving sessions.archived_at and agents.completion_status = NULL.
+                // and removes the last schedule without changing the execution history.
                 val real = repo.create(AgentId(8), ScheduleTriggerSpec.At(now - 2.seconds), "engine-oneshot")
-                db.transaction {
-                    SessionsTable.update({ SessionsTable.rootAgentId eq 8 }) {
-                        it[SessionsTable.archivedAt] = archivedAt
-                    }
-                }
+                assertEquals("scheduled", db.sessionLifecycle(8))
                 val wakeups = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
                 withScheduleEngine(db, externalWakeups = wakeups) {
                     eventually {
@@ -688,15 +681,13 @@ val postgresScheduleRepositoryTest by testSuite(compartment = { TestCompartment.
                 assertNull(repo.get(real.scheduleId))
                 assertNull(db.transaction { withJobs { inspect(fireScheduleJobRef(real.scheduleId)) } })
                 assertTrue(assertNotNull(db.dynamicEventSummary(realEventId)).occurred)
-                assertNull(db.transaction {
-                    AgentsTable.select(AgentsTable.completionStatus).where { AgentsTable.agentId eq 8 }.single()[AgentsTable.completionStatus]
+                assertEquals("empty", db.transaction {
+                    exec("SELECT agent_history_frontier(8)") { rows -> check(rows.next()); rows.getString(1) }
                 })
-                assertEquals(
-                    archivedAt,
-                    db.transaction {
-                        SessionsTable.select(SessionsTable.archivedAt).where { SessionsTable.rootAgentId eq 8 }.single()[SessionsTable.archivedAt]
-                    },
-                )
+                assertEquals("active", db.sessionLifecycle(8))
+                assertNull(db.transaction {
+                    AgentsTable.select(AgentsTable.archivedAt).where { AgentsTable.agentId eq 8 }.single()[AgentsTable.archivedAt]
+                })
                 assertEquals(
                     listOf(
                         ScheduleOutboxRow(

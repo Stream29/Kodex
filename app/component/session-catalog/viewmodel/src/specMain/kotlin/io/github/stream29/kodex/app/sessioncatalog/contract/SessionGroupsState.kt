@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -65,13 +65,10 @@ public data class SessionCatalogRow(
     public val runnerKind: SessionRunnerKind = SessionRunnerKind.Responses,
     public val clientConfigId: String? = null,
     public val environmentDisplayName: String? = null,
-    public val completionStatus: AgentCompletionOutcome? = null,
+    public val completion: AgentStateValue.Completed? = null,
     public val isChild: Boolean = false,
 ) {
     init {
-        require(isChild || completionStatus == null) {
-            "Root SessionCatalogRow cannot carry completionStatus."
-        }
         require(!isChild || lifecycle == null) {
             "Subagent SessionCatalogRow cannot carry SessionLifecycle."
         }
@@ -79,9 +76,9 @@ public data class SessionCatalogRow(
 
     public val archived: Boolean get() = !isChild && lifecycle?.isArchived == true
     public val hasSchedule: Boolean get() = !isChild && lifecycle?.isScheduled == true
-    public val completionLabel: String? get() = if (!isChild) null else when (completionStatus) {
-        AgentCompletionOutcome.Success -> "Completed"
-        AgentCompletionOutcome.Failure -> "Failed"
+    public val completionLabel: String? get() = when (completion) {
+        AgentStateValue.Completed.Success -> "Completed"
+        is AgentStateValue.Completed.Failure -> "Failed"
         null -> null
     }
     /** For display only. Actions and keys must use [rootAgentId]. */

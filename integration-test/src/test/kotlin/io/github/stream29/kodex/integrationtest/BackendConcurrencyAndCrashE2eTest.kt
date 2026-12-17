@@ -187,7 +187,9 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     assertEquals(1, f.commits(schedule.agent, "event_schedule", "durable-schedule-fired"))
                     f.assertOwnerCommit(schedule.agent, fireId, "event_schedule")
                     assertEquals(1, f.commits(parent, "event_subagent_completed"))
-                    f.assertOwnerCommit(parent, completionId, "event_subagent_completed")
+                    assertEquals("agent:$child:completed", completionId)
+                    val source = f.sql("SELECT 'completion-commit:' || id FROM agent_commits WHERE agent_id=$child AND type='agent_completed'")
+                    f.assertOwnerCommit(parent, source, "event_subagent_completed")
                     f.woke(deadline, timedOut = true)
                 }
             }
@@ -535,7 +537,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                             } else {
                                 f.cli("agent", "stop", "--agent", "$agent").ok()
                                 eventually("first observation of NotActive after Stop") { true.takeUnless { f.hasLease(agent) } }
-                                assertEquals("error", f.state(agent), "Stop must settle all pending work into Error before becoming idle")
+                                assertEquals("completed_failure", f.state(agent), "Stop must settle all pending work before becoming idle")
                             }
                             registered
                         }
@@ -543,12 +545,12 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                             f.startBackend()
                             eventually("stop daemon reconnected") { true.takeIf { f.online(env.id) } }
                             eventually("Cancelling recovery settled all pending work into Error") {
-                                true.takeIf { f.state(agent) == "error" && !f.hasLease(agent) }
+                                true.takeIf { f.state(agent) == "completed_failure" && !f.hasLease(agent) }
                             }
                         }
-                        assertEquals("error", f.state(agent))
+                        assertEquals("completed_failure", f.state(agent))
                         assertTrue(f.snapshot(agent).records().isEmpty())
-                        assertFalse(f.completed(agent))
+                        assertEquals("error", f.sql("SELECT agent_history_frontier($agent)"))
                         f.assertConsumed(wait, "delivery_failed")
                         assertEquals(0, f.outboxCount(agent))
                         assertEquals(1, peer.calls(prompt), "Stop or Cancelling recovery must not infer")
@@ -634,7 +636,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     val expiry = f.expiryJob(parked)
                     val ask = json(f.cli("ask", "create", "--agent", "$child", "--stdin", stdin = Question).ok())
                     val pendingAsk = f.askSnapshot(child).single()
-                    assertEquals(ask.int("ask_id"), pendingAsk.int("ask_id"))
+                    assertEquals("$child:${pendingAsk.int("ask_id")}", ask.text("ask_id"))
                     assertEquals(ask.text("delivery_mode"), pendingAsk.text("delivery_mode"))
                     assertTrue(pendingAsk["answer"].isAbsent())
                     assertTrue(pendingAsk["cancelled"] == null, "The legacy-compatible pending snapshot omits cancelled")
@@ -643,7 +645,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     f.finished(parent, "route-b-first-notice")
                     assertTrue(f.completed(child))
                     assertFalse(f.hasLease(child))
-                    assertEquals("await_pending", f.state(child))
+                    assertEquals("completed_success", f.state(child))
                     assertTrue(
                         f.snapshot(child).records().any {
                             it.text("call_id") == call && it.text("type") == "spawn_terminal_await"
@@ -658,6 +660,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     Files.createFile(release)
                     f.awaitTerminal(terminal, "exited")
                     f.finished(child, "route-b-terminal-woke")
+                    f.finished(parent, "route-b-terminal-notice")
                     val result = f.toolOutput(child, CommandCommit, call)
                     assertEquals(terminal, result.text("terminal_id"))
                     f.assertTerminalExit(child, result, notify = true)
@@ -671,6 +674,8 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
 
                     f.answer(child, ask)
                     f.finished(child, "route-b-ask-woke")
+                    f.finished(parent, "route-b-ask-notice")
+                    f.submit(child, prompt)
                     val askPark = f.builtinWait(child, f.pending(child, "route-b-ask-park", "await_event", parked = true))
                     assertFalse(f.completed(child))
                     assertEquals(1, f.commits(child, "event_ask_user", "blue"))
@@ -685,7 +690,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     assertTrue(f.snapshot(child).records().any { it.text("call_id") == "route-b-ask-park" })
                     f.assertRegistered(askPark)
 
-                    val beforeRevertEpoch = f.agentValue(child, "cache_nonce")
+                    val beforeRevertEpoch = f.agentValue(child, "revert_clock")
                     f.cli("agent", "clear-pending", "--agent", "$child").ok()
                     eventually("explicit clear-pending clears parked await without reopening") {
                         true.takeIf { f.snapshot(child).records().isEmpty() && !f.hasLease(child) }
@@ -694,7 +699,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     assertTrue(f.completed(child))
                     f.revert(child, f.head(child).int("headIndex") + 1)
                     eventually("completed child processed revert without reopening") {
-                        true.takeIf { f.agentValue(child, "cache_nonce") > beforeRevertEpoch && !f.hasLease(child) }
+                        true.takeIf { f.agentValue(child, "revert_clock") > beforeRevertEpoch && !f.hasLease(child) }
                     }
                     assertTrue(f.completed(child))
                     val nextCwd = Files.createDirectory(f.scratch.resolve("new-route-b-cwd")).toRealPath()
@@ -709,13 +714,11 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     peer.script(
                         "route-b-submit",
                         final("route-b-submitted"),
-                        awaitTool("route-b-submit-park", 120),
                         final("route-b-resumed"),
-                        awaitTool("route-b-resume-park", 120),
                     )
                     f.submit(child, "route-b-submit")
                     f.finished(child, "route-b-submitted")
-                    assertFalse(f.completed(child))
+                    assertTrue(f.completed(child))
                     f.cli("agent", "complete", "--success", "--agent", "$child").ok()
                     f.finished(parent, "route-b-third-notice")
                     assertTrue(f.completed(child))
@@ -724,17 +727,17 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                             "AND type = 'assistant_message_final' AND strpos(payload_json, 'route-b-submitted') > 0",
                     ).toInt()
                     f.revert(child, finalIndex)
-                    eventually("reverted completed child back to resumable UserMessage without reopening") {
+                    eventually("revert projects the resumable UserMessage before the child result") {
                         true.takeIf { f.state(child) == "user_message" && !f.hasLease(child) }
                     }
-                    assertTrue(f.completed(child))
+                    assertFalse(f.completed(child))
                     f.cli("agent", "resume", "--agent", "$child").ok()
                     f.finished(child, "route-b-resumed")
-                    assertFalse(f.completed(child))
+                    assertTrue(f.completed(child))
                     f.cli("agent", "complete", "--success", "--agent", "$child").ok()
                     f.finished(parent, "route-b-fourth-notice")
                     assertTrue(f.completed(child))
-                    assertEquals(4, f.commits(parent, "event_subagent_completed"))
+                    assertEquals(6, f.commits(parent, "event_subagent_completed"))
                     f.cli("agent", "reopen", "--agent", "$child").ok()
                     assertFalse(f.completed(child))
                 }
@@ -863,9 +866,19 @@ private fun T21bBackendFixture.askSnapshot(id: Int): List<JsonObject> =
         "ORDER BY commit_index DESC, ordinal DESC LIMIT 1"))
         .jsonArray.map { it.jsonObject }
 
-private fun T21bBackendFixture.completed(id: Int) = sql("SELECT completion_status IS NOT NULL FROM agents WHERE agent_id = $id") == "t"
+private fun T21bBackendFixture.completed(id: Int) =
+    sql("SELECT agent_history_frontier(agent_id) IN ('assistant_final', 'error') FROM agents WHERE agent_id = $id").toBooleanStrictPg()
+
+private fun String.toBooleanStrictPg() = when (this) {
+    "t" -> true
+    "f" -> false
+    else -> error("Expected a PostgreSQL boolean, got '$this'")
+}
+
 private fun T21bBackendFixture.answer(id: Int, ask: JsonObject) {
-    val receipt = json(cli("ask", "answer", "--agent", "$id", ask.int("ask_id").toString(),
+    val address = ask.text("ask_id")
+    assertEquals("$id", address.substringBefore(':'))
+    val receipt = json(cli("ask", "answer", address,
         "--expected-epoch", ask.text("expected_epoch"), "--stdin", stdin = Answer).ok()).getValue("result").jsonObject
     assertEquals(ask.text("resolved_event_id"), receipt.text("resolved_event_id"))
 }
@@ -893,7 +906,7 @@ private fun T21bBackendFixture.revert(id: Int, until: Int) {
     assertEquals(202, response.statusCode(), response.body())
 }
 
-private fun T21bBackendFixture.state(id: Int): String = snapshot(id).text("type")
+private fun T21bBackendFixture.state(id: Int): String = snapshot(id).getValue("value").jsonObject.text("type")
 
 private fun T21bBackendFixture.turn(id: Int) =
     redis("GET", "$turnKeyPrefix:{$id}:turn").takeIf(String::isNotBlank)?.let(::json)
@@ -1055,7 +1068,7 @@ private data class Parked(
 private fun T21bBackendFixture.builtinWait(
     id: Int, record: JsonObject, final: String = "", eventId: String? = null,
 ) = Parked(
-    id, record.text("call_id"), agentValue(id, "cache_nonce"), record.text("await_id").toLong(),
+    id, record.text("call_id"), agentValue(id, "revert_clock"), record.text("await_id").toLong(),
     record.text("timeout_at"), final, record["terminal_id"]?.let { "terminal:${it.jsonPrimitive.content}:exited" } ?: eventId,
 )
 
@@ -1073,7 +1086,7 @@ private fun T21bBackendFixture.park(
 private fun T21bBackendFixture.assertParked(wait: Parked) {
     assertFalse(hasLease(wait.agent))
     val state = snapshot(wait.agent)
-    assertEquals("await_pending", state.text("type"))
+    assertEquals("await_pending", state.getValue("value").jsonObject.text("type"))
     assertEquals(wait.awaitId.toString(), state.records().single { it.text("call_id") == wait.call }.text("await_id"))
     assertEquals(0, toolCommits(wait.agent, "tool_await_event", wait.call).size)
     assertRegistered(wait)
@@ -1175,25 +1188,26 @@ private fun T21bBackendFixture.toolOutput(id: Int, type: String, call: String): 
     return result.getValue("value").jsonObject
 }
 
-private fun JsonObject.records() = this["events"]?.jsonArray.orEmpty().map { it.jsonObject }
+private fun JsonObject.records() = this["pending"]?.jsonArray.orEmpty().map { it.jsonObject }
 
 private fun T21bBackendFixture.pending(id: Int, call: String, type: String, parked: Boolean): JsonObject =
     eventually("agent $id to have $type/$call (parked=$parked)") {
         val state = snapshot(id)
         state.records().singleOrNull { it.text("call_id") == call && it.text("type") == type }
-            ?.takeIf { !parked || state.text("type") == "await_pending" && !hasLease(id) }
+            ?.takeIf { !parked || state.getValue("value").jsonObject.text("type") == "await_pending" && !hasLease(id) }
     }
 
 private fun T21bBackendFixture.spawnChild(peer: ResponsesPeer, parent: Int, label: String): Int {
     peer.script("$label-parent-input", spawnTool("spawn-$label",
         "KODEX_BACKEND_URL=$baseUrl '$cliBin' agent spawn --name '$label' --message '$label-child-input'", 60),
-        final("$label-parent-ready"), final("$label-first-notice"), final("$label-second-notice"),
+        final("$label-parent-ready"), final("$label-first-notice"),
+        final("$label-terminal-notice"), final("$label-ask-notice"), final("$label-second-notice"),
         final("$label-third-notice"), final("$label-fourth-notice"))
-    peer.script("$label-child-input", final("$label-child-ready"), awaitTool("park-$label-child", 120))
+    peer.script("$label-child-input", awaitTool("park-$label-child", 120))
     submit(parent, "$label-parent-input")
     finished(parent, "$label-parent-ready")
     val child = sql("SELECT agent_id FROM agents WHERE parent_agent_id = $parent").toInt()
-    finished(child, "$label-child-ready")
+    pending(child, "park-$label-child", "await_event", parked = true)
     return child
 }
 

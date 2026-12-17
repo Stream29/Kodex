@@ -25,7 +25,7 @@ import io.github.stream29.kodex.agentstate.contract.SwitchReplaySelection
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -105,7 +105,7 @@ internal fun runtimeForTest(
     reconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
     loadAgentPath: (suspend (AgentId) -> List<Int>)? = null,
     isSubagent: Boolean = false,
-    readCompletionStatus: (suspend (AgentId) -> AgentCompletionOutcome?)? = null,
+    readAgentState: (suspend (AgentId) -> AgentState?)? = null,
     acpBridgeRegistry: AcpBridgeRegistry? = null,
     streamSink: TurnStreamSink? = publisher as? TurnStreamSink,
     turnNotificationCallbacks: TurnNotificationCallbacks? = publisher as? TurnNotificationCallbacks,
@@ -124,7 +124,7 @@ internal fun runtimeForTest(
         clock = clock,
         acpProviderFactory = acpFactory,
         loadAgentPath = loadAgentPath,
-        readCompletionStatus = readCompletionStatus,
+        readAgentState = readAgentState,
         availableShellsProvider = availableShellsProvider,
     ),
     turnStore = store,
@@ -152,7 +152,7 @@ internal suspend fun <T> CoroutineScope.fixture(
     acpFactory: AcpProviderFactory? = null,
     onWakeup: ((AgentId) -> Unit)? = null,
     isSubagent: Boolean = false,
-    readCompletionStatus: (suspend (AgentId) -> AgentCompletionOutcome?)? = null,
+    readAgentState: (suspend (AgentId) -> AgentState?)? = null,
     acpBridgeRegistry: AcpBridgeRegistry? = null,
     leaseTtlMs: Long = 5_000L,
     streamSink: TurnStreamSink? = publisher as? TurnStreamSink,
@@ -172,7 +172,7 @@ internal suspend fun <T> CoroutineScope.fixture(
             val runtime = runtimeForTest(storage, recordingStore, catalog, client, provider, tools, publisher,
                 clock = clock, recoverInterrupted = recoverInterrupted, execClient = execClient,
                 reconfigureHooks = reconfigureHooks, acpFactory = acpFactory, isSubagent = isSubagent,
-                readCompletionStatus = readCompletionStatus, acpBridgeRegistry = acpBridgeRegistry,
+                readAgentState = readAgentState, acpBridgeRegistry = acpBridgeRegistry,
                 streamSink = streamSink, turnNotificationCallbacks = turnNotificationCallbacks,
                 timeSource = timeSource)
             block(RuntimeFixture(runtime, store, storage, errors))

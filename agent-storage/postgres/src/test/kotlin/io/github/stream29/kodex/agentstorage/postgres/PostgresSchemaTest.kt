@@ -5,7 +5,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
@@ -147,27 +146,16 @@ val postgresSchemaTest by testSuite {
             db.transaction {
                 rootAgent(0)
                 val agentRow = AgentsTable.select(
-                    AgentsTable.cacheNonce,
-                    AgentsTable.completionStatus,
-                    AgentsTable.completionEpoch,
+                    AgentsTable.revertClock,
+                    AgentsTable.sessionType,
                     AgentsTable.turnClock,
-                    AgentsTable.stoppedThrough,
-                    AgentsTable.activeLeaseId,
-                    AgentsTable.frontierKind,
-                    AgentsTable.lastErrorTurnClock,
-                    AgentsTable.hasPendingAsk,
                 )
                     .where { AgentsTable.agentId eq 0 }
                     .single()
-                assertEquals(1L, agentRow[AgentsTable.cacheNonce])
-                assertEquals(null, agentRow[AgentsTable.completionStatus])
-                assertEquals(0L, agentRow[AgentsTable.completionEpoch])
+                assertEquals(1L, agentRow[AgentsTable.revertClock])
+                assertEquals(PostgresSessionType.Active.wireName, agentRow[AgentsTable.sessionType])
                 assertEquals(0L, agentRow[AgentsTable.turnClock])
-                assertEquals(0L, agentRow[AgentsTable.stoppedThrough])
-                assertNull(agentRow[AgentsTable.activeLeaseId])
-                assertEquals(ExecutionFrontierKind.Empty.wireName, agentRow[AgentsTable.frontierKind])
-                assertNull(agentRow[AgentsTable.lastErrorTurnClock])
-                assertFalse(agentRow[AgentsTable.hasPendingAsk])
+                assertEquals("empty", exec("SELECT agent_history_frontier(0)") { it.next(); it.getString(1) })
             }
 
             val checkNonce = assertFailsWith<PostgresFailure> {
@@ -405,20 +393,18 @@ val postgresSchemaTest by testSuite {
         }
     }
 
-    test("database enforces root-only membership, child-only completion and read-only compatibility") {
+    test("database enforces root-only membership and keeps execution results out of identities") {
         withIsolatedPostgresDatabase { db ->
             db.transaction {
                 rootAgent(1)
                 insertTestAgent(9, 1, 1)
-                exec("UPDATE agents SET completion_status = 'success' WHERE agent_id = 9")
+                assertEquals(0, exec("SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'agents' AND column_name IN ('completion_status','completion_epoch')") { it.next(); it.getInt(1) })
             }
             fun reject(sql: String, state: String) =
                 assertEquals(state, assertFailsWith<PostgresFailure> { db.transaction { exec(sql) } }.sqlState)
-            reject("INSERT INTO sessions (root_agent_id) VALUES (9)", "23503")
             reject("INSERT INTO schedules (root_agent_id, description, created_at) VALUES (9, 'child', now())", "23503")
-            reject("UPDATE agents SET completion_status = 'success' WHERE agent_id = 1", "23514")
-            reject("UPDATE agents SET completion_status = 'failure' WHERE agent_id = 1", "23514")
-            reject("UPDATE agents SET completion_status = 'unknown' WHERE agent_id = 9", "23514")
+            reject("UPDATE agents SET session_type = 'Subagent' WHERE agent_id = 1", "23514")
+            reject("UPDATE agents SET session_type = 'Root.Active' WHERE agent_id = 9", "23514")
             reject("UPDATE agents SET cwd_environment = E' \\t' WHERE agent_id = 1", "23514")
             reject("UPDATE agents SET cwd_path = '' WHERE agent_id = 1", "23514")
             reject("UPDATE agents SET provider_config = '{}' WHERE agent_id = 1", "23514")
@@ -429,7 +415,7 @@ val postgresSchemaTest by testSuite {
                 val catalogRow = SessionCatalogViewTable.selectAll().single().toPostgresSessionCatalogRow()
                 assertEquals(AgentId(1), catalogRow.rootAgentId)
                 assertEquals(SessionLifecycle.Active, catalogRow.lifecycle)
-                assertFalse(catalogRow.hasError)
+                assertFalse(SessionCatalogViewTable.selectAll().single()[SessionCatalogViewTable.frontierIsError])
             }
         }
     }

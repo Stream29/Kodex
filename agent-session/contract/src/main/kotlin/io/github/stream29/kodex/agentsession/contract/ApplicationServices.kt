@@ -163,7 +163,7 @@ public interface SessionApplicationService : AgentReadService {
     ): AgentCompletionResult
 
     /**
-     * Clears the completion marker on a completed subagent (`Success/Failure -> Open`) and reports
+     * Appends a resume decision to a completed subagent's history and reports
      * whether it changed. Rejects root Sessions (`parentAgentId == null`).
      */
     public suspend fun reopenAgent(agentId: AgentId): Boolean
@@ -195,7 +195,7 @@ public interface SessionApplicationService : AgentReadService {
         return ChildCompletionResult(result.transitioned)
     }
 
-    /** Clears the completion marker only on a completed child and reports whether it changed. */
+    /** Reopens a completed child without removing its earlier result. */
     public suspend fun reopenChildIfCompleted(agentId: AgentId): Boolean =
         getAgentRecord(agentId)?.parentAgentId != null && reopenAgent(agentId)
 

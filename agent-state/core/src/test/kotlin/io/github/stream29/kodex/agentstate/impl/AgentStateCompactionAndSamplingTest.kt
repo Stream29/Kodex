@@ -85,7 +85,7 @@ val agentStateCompactionAndSamplingTest by testSuite(compartment = { TestCompart
                 assertEquals(prev.windowNumber + 1, next.windowNumber)
                 assertNotEquals(prev.windowId, next.windowId)
                 assertEquals(q.toResponseHistoryItems() + native, s.activeMessageWindowAt(compactAt).flatMap { it.toResponseHistoryItems() })
-                assertEquals(AgentState.Compacted, s.testState())
+                assertEquals(AgentState.Resuming, s.testState())
             }
         }
 
@@ -238,7 +238,7 @@ val agentStateCompactionAndSamplingTest by testSuite(compartment = { TestCompart
             assertEquals(3, group.size)
             assertNull(s.latestActiveContinuation(s.currentHead().revertClock.value, at + 1))
         }
-        assertEquals(AgentState.AssistantFinal, s.testState())
+        assertEquals(AgentState.Completed.Success, s.testState())
     }
 
     test("active sampling stream preview, in-flight CAS + safe-point switch, cancellation, and superseded turn fence") {

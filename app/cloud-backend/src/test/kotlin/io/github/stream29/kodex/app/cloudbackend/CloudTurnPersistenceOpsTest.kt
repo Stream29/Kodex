@@ -25,7 +25,8 @@ import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WakeupOutboxWorker
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.insertWakeupOutboxInTx
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.waitDeliveryCommandId
@@ -317,20 +318,16 @@ internal suspend fun PostgresDatabase.seedTurnTestAgent(
     suspendTransaction {
         AgentsTable.insert {
             it[agentId] = id.value
-            it[rootAgentId] = parent?.value ?: id.value
+            it[sessionType] = if (parent == null) "Root.Active" else "Subagent"
             it[parentAgentId] = parent?.value
-            it[AgentsTable.completionStatus] = "success".takeIf { completed }
             it[cwdEnvironment] = "watchdog-test"
             it[cwdPath] = "."
             it[providerConfig] = AgentProviderConfig.Responses(providerId = "fixture", model = OpenAiModelId("test"))
         }
-        if (parent == null) {
-            SessionsTable.insert {
-                it[rootAgentId] = id.value
-            }
-        }
     }
-    return PostgresAgentStorage.open(this, id)
+    return PostgresAgentStorage.open(this, id).also {
+        if (completed) it.appendWatchdogHistory(StableAgentCompleted(AgentCompletionOutcome.Success))
+    }
 }
 
 internal fun seedTurnTestSettings(): KodexAgentSettings = KodexAgentSettings(

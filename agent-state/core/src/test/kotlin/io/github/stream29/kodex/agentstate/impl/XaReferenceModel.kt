@@ -192,12 +192,12 @@ internal fun AgentState.toPhaseTag(): XaPhaseTag = when (this) {
     AgentState.Empty -> XaPhaseTag.Empty
     AgentState.UserMessage -> XaPhaseTag.UserMessage
     AgentState.AssistantCommentary -> XaPhaseTag.AssistantCommentary
-    AgentState.AssistantFinal -> XaPhaseTag.AssistantFinal
+    AgentState.Completed.Success -> XaPhaseTag.AssistantFinal
     is AgentState.ToolPending -> XaPhaseTag.ToolPending
     is AgentState.AwaitPending -> XaPhaseTag.AwaitPending
     AgentState.ToolCompleted -> XaPhaseTag.ToolCompleted
-    AgentState.Compacted -> XaPhaseTag.Compacted
-    AgentState.Error -> XaPhaseTag.Error
+    AgentState.Resuming -> XaPhaseTag.Compacted
+    is AgentState.Completed.Failure -> XaPhaseTag.Error
 }
 
 internal data class XaRow(val index: Int, val ordinal: Int, val commit: AgentCommit, val track: TrackKind)
@@ -529,16 +529,20 @@ internal class XaOracleModel {
         val latestPending = (latestPendingRow?.commit as? UnstableSnapshot)?.events.orEmpty()
         val latestStateRow = hState.lastOrNull { it.index <= commitIndex && it.commit !is StableSubagentCreatedEvent }
         val latestState = latestStateRow?.commit
-        if (latestPending.isNotEmpty() && (latestState !is StableError || checkNotNull(latestPendingRow).index > checkNotNull(latestStateRow).index)) {
+        val sealed = latestState is StableError || latestState is StableTurnAborted || latestState is StableAgentCompleted
+        if (latestPending.isNotEmpty() && (!sealed || checkNotNull(latestPendingRow).index > checkNotNull(latestStateRow).index)) {
             val awaits = latestPending.filterIsInstance<PendingAwaitRecord>()
             return if (awaits.size == latestPending.size) AgentState.AwaitPending(awaits) else AgentState.ToolPending(latestPending)
         }
-        return if (latestState is StableError) AgentState.Error else projectNonPendingState(latestState)
+        return projectNonPendingState(latestState)
     }
 
     fun projectErrorPredecessorAt(commitIndex: Int): AgentState {
         require(commitIndex >= -1)
-        return projectNonPendingState(hState.lastOrNull { it.index <= commitIndex && it.commit !is StableSubagentCreatedEvent && it.commit !is StableError }?.commit)
+        return projectNonPendingState(hState.lastOrNull {
+            it.index <= commitIndex && it.commit !is StableSubagentCreatedEvent &&
+                projectNonPendingState(it.commit) !is AgentState.Completed.Failure
+        }?.commit)
     }
 
     private fun projectNonPendingState(latestState: AgentCommit?): AgentState = when (latestState) {
@@ -546,9 +550,17 @@ internal class XaOracleModel {
         is StableUserMessage, is StableAgentMessage, is StableAskUserEvent,
         is StableScheduleEvent, is StableTerminalExitedEvent, is StableSubagentCompletedEvent,
         -> AgentState.UserMessage
-        is StableAssistantMessage -> if (latestState.phase == MessagePhase.Commentary) AgentState.AssistantCommentary else AgentState.AssistantFinal
-        is StableTurnAborted -> AgentState.AssistantFinal
-        is StableContextCompaction, is StableSummaryCompaction -> AgentState.Compacted
+        is StableAssistantMessage -> if (latestState.phase == MessagePhase.Commentary) AgentState.AssistantCommentary else AgentState.Completed.Success
+        is StableError -> AgentState.Completed.Failure(latestState.message, latestState.stopCommandId != null)
+        is StableTurnAborted -> AgentState.Completed.Failure(
+            latestState.message ?: latestState.rawStopReason, latestState.reason == TurnAbortReason.Cancelled,
+        )
+        is StableAgentCompleted -> when (latestState.outcome) {
+            AgentCompletionOutcome.Success -> AgentState.Completed.Success
+            AgentCompletionOutcome.Failure -> AgentState.Completed.Failure(latestState.reason, false)
+        }
+        is StableAgentReopened -> AgentState.Resuming
+        is CompactionCheckpoint -> if (latestState.resume) AgentState.Resuming else AgentState.Completed.Success
         is StablePlanUpdate, is StableAcpPlanUpdate, is StableSpawnTerminal, is StableAwait,
         is StablePatch, is StableReadMedia, is StableFallbackJsonTool, is StableAcpToolCall,
         is StableInvalidToolCall, is StableServerToolSearch, is StableWebSearchCall, is StableImageGenerationCall,

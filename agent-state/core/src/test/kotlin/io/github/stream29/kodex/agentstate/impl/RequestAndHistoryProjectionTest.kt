@@ -100,7 +100,7 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
             StableContinuation(ContinuationCursor.Acp("test-acp", source.cwd, "external"), host.currentFrontier().revertClock.value),
         ))
         val before = host.currentFrontier()
-        assertEquals(AgentState.AssistantFinal, storage.getStateAt(before.revertClock, before.mainTrackIndex))
+        assertEquals(AgentState.Completed.Success, storage.getStateAt(before.revertClock, before.mainTrackIndex))
 
         var requests = 0
         mockOpenAiClient {
@@ -122,7 +122,7 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
             val switched = assertIs<SwitchLlmResult.Applied>(host.switchLlm(SwitchLlmRequest(source.cwd, target), provider.switchCodec))
             assertFalse(switched.continuationReused)
             val after = host.currentFrontier()
-            assertEquals(AgentState.AssistantFinal, storage.getStateAt(after.revertClock, after.mainTrackIndex))
+            assertEquals(AgentState.Completed.Success, storage.getStateAt(after.revertClock, after.mainTrackIndex))
             assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
         }
         assertEquals(1, requests)

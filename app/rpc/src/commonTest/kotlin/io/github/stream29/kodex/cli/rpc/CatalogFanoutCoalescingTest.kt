@@ -7,6 +7,7 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -762,9 +763,7 @@ private fun metadataSnapshot(agentId: AgentId, name: String, isRoot: Boolean): T
         name = name,
         cwd = AgentCwd("env-1", "/repo"),
         lifecycle = if (isRoot) SessionLifecycle.Active else null,
-        running = false,
-        completionStatus = null,
-        hasError = false,
+        state = AgentStateValue.Empty,
     )
 
 internal fun stubNoopHttpClient(): BusinessHttpClient = object : BusinessHttpClient {

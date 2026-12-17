@@ -14,7 +14,7 @@ import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -55,7 +55,7 @@ import kotlin.test.fail
 import kotlin.time.Instant
 
 val scriptedAgentConversationTest by testSuite {
-    test("a Responses child keeps sampling until explicit completion without persisting the injected User prompt") {
+    test("a Responses child stops on final output and only prompts again for an unfinished response") {
         val prompt = ResponseItem.Message(role = MessageRole.User,
             content = listOf(ContentItem.InputText(renderSubagentCompletionRequiredPrompt(waitingAction = "`await_event`", allowUserInput = true))))
         val initialOutputs = listOf(
@@ -66,27 +66,27 @@ val scriptedAgentConversationTest by testSuite {
         )
         for (stored in listOf(false, true)) for (initial in initialOutputs) coroutineScope {
             val requests = mutableListOf<ResponsesApiRequest>()
-            var outcome: AgentCompletionOutcome? = null
+            var outcome: AgentState? = null
             mockOpenAiClient {
                 createResponse { request ->
                     requests += request
                     val count = requests.size
                     check(count <= 12) { "Completion must stop sampling" }
                     val item = initial.takeIf { count == 1 }
-                    if (count == 12) outcome = AgentCompletionOutcome.Failure
+                    if (count == 12) outcome = AgentState.Completed.Failure("unfinished", cancelled = false)
                     val done = ResponsesStreamEvent.Completed(Response(id = "response_$count", endTurn = true))
                     if (item == null) flowOf(done) else flowOf(ResponsesStreamEvent.OutputItemDone(0, item), done)
                 }
             }.use { client ->
                 val provider = ResponsesLlmProvider(client, providerResolver = { id -> ProviderExecutionTarget(id, ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.RemoteV2) }, storeResponses = stored)
-                fixture(provider, isSubagent = true, readCompletionStatus = { outcome }) { f ->
+                fixture(provider, isSubagent = true, readAgentState = { outcome }) { f ->
                     val input = steer("finish and explicitly complete")
                     withTimeout(5_000) { f.drain(input) }
-                    assertEquals(12, requests.size)
+                    assertEquals(if (initial is ResponseItem.Message) 1 else 12, requests.size)
                     assertTrue(requests.all { it.store == stored })
                     assertFalse(prompt in requests.first().input)
                     assertTrue(requests.drop(1).all { request -> request.input.last() == prompt && request.input.count { it == prompt } == 1 })
-                    if (stored) assertEquals("response_1", requests[1].previousResponseId)
+                    if (stored && requests.size > 1) assertEquals("response_1", requests[1].previousResponseId)
                     else assertTrue(requests.all { it.previousResponseId == null })
                     val history = f.storage.getCommitsIn(0..f.storage.latestIndex(), setOf(AgentCommitType.UserMessage))
                     assertEquals(input.events, history.map { it.commit })
@@ -101,8 +101,8 @@ val scriptedAgentConversationTest by testSuite {
             val requestOrder = mutableListOf<String>()
             val prompt = ContentItem.InputText(renderSubagentCompletionRequiredPrompt(waitingAction = "`await_event`", allowUserInput = true))
             var samples = 0
-            var outcome: AgentCompletionOutcome? = null
-            val reply = ResponseItem.Message(role = MessageRole.Assistant, phase = MessagePhase.FinalAnswer,
+            var outcome: AgentState? = null
+            val reply = ResponseItem.Message(role = MessageRole.Assistant, phase = MessagePhase.Commentary,
                 content = listOf(ContentItem.OutputText("Reported the result.")))
             mockOpenAiClient {
                 createResponse { request ->
@@ -116,7 +116,7 @@ val scriptedAgentConversationTest by testSuite {
                         2 -> {
                             requestOrder += "completion sample"
                             assertEquals(listOf(prompt), assertIs<ResponseItem.Message>(request.input.last()).content)
-                            outcome = AgentCompletionOutcome.Success
+                            outcome = AgentState.Completed.Success
                             flowOf(ResponsesStreamEvent.Completed(Response(id = "complete", endTurn = true)))
                         }
                         else -> fail("Unexpected extra Responses sample")
@@ -129,7 +129,7 @@ val scriptedAgentConversationTest by testSuite {
                 }
             }.use { client ->
                 val provider = ResponsesLlmProvider(client, providerResolver = { id -> ProviderExecutionTarget(id, ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.RemoteV2) }, contextBudgetTokens = { _, _ -> 1L.takeIf { samples == 1 } })
-                fixture(provider, isSubagent = true, readCompletionStatus = { outcome }) { f ->
+                fixture(provider, isSubagent = true, readAgentState = { outcome }) { f ->
                     f.drain(steer("initial task"))
                     assertEquals(listOf("first sample", "autoCompact", "completion sample"), requestOrder)
                     f.assertCompletionQuiet()

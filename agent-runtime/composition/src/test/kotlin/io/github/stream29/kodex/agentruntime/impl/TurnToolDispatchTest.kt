@@ -391,7 +391,7 @@ val turnToolDispatchTest by testSuite {
                         assertEquals(emptyList(), withTimeout(5_000) { pendingWhenIdle.await() })
                         val result = f.storage.getCommitsIn(0..f.storage.latestIndex(), setOf(AgentCommitType.PlanUpdate)).single()
                         assertIs<StablePlanUpdateResult.Failure>(assertIs<StablePlanUpdate>(result.commit).result)
-                        assertEquals(AgentState.Error, f.storage.getStateAt(f.storage.currentHead().revertClock, f.storage.latestIndex()))
+                        assertIs<AgentState.Completed.Failure>(f.storage.getStateAt(f.storage.currentHead().revertClock, f.storage.latestIndex()))
                         assertEquals(1, requests, "Zero additional LLM requests after Stop")
                     }
                 }
@@ -495,7 +495,7 @@ val turnToolDispatchTest by testSuite {
                         assertEquals(emptyList(), f.storage.getUnstableAtOrNull(f.storage.latestIndex()))
                         assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
                         if (cancelling) {
-                            assertEquals(AgentState.Error, f.storage.getStateAt(f.storage.currentHead().revertClock, f.storage.latestIndex()))
+                            assertIs<AgentState.Completed.Failure>(f.storage.getStateAt(f.storage.currentHead().revertClock, f.storage.latestIndex()))
                             assertEquals(listOf("CANCELLED"), f.errors.map { it.code })
                         } else {
                             assertTrue(f.store.listControlsWithVersion(testAgent).commands.isEmpty())

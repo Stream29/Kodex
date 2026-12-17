@@ -57,6 +57,7 @@ import io.github.stream29.kodex.rpc.contract.SuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
@@ -212,7 +213,7 @@ public expect class RpcAgentTab : AgentTabViewModel {
     override val name: StateFlow<String>
     override val lifecycle: StateFlow<PersistedSessionLifecycleState>
     override val sessionLifecycle: StateFlow<io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle?>
-    override val completionStatus: StateFlow<AgentCompletionOutcome?>
+    override val completion: StateFlow<AgentStateValue.Completed?>
     override val hasError: StateFlow<Boolean>
     override val parentNameFlow: StateFlow<String?>
 

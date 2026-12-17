@@ -8,7 +8,7 @@ import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -50,8 +50,8 @@ public class KodexAgentDependencies(
     public val acpProviderFactory: AcpProviderFactory? = null,
     /** Reads the stored root-to-Agent ancestry for prompt projection. */
     public val loadAgentPath: (suspend (AgentId) -> List<Int>)? = null,
-    /** Reads the current subagent completion outcome (always `null` for root Sessions). */
-    public val readCompletionStatus: (suspend (AgentId) -> AgentCompletionOutcome?)? = null,
+    /** Reads the current durable position of a root or child without opening its runtime. */
+    public val readAgentState: (suspend (AgentId) -> AgentState?)? = null,
     /** Reads the currently available shell names for a bound environment without triggering daemon RPCs. */
     public val availableShellsProvider: (suspend (environmentId: String) -> List<String>)? = null,
 ) : AutoCloseable {

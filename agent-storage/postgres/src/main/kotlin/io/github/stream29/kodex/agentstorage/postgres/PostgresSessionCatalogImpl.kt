@@ -23,7 +23,6 @@ public data class PostgresSessionCatalogRow(
     public val providerConfig: AgentProviderConfig,
     public val name: String?,
     public val lifecycle: SessionLifecycle,
-    public val hasError: Boolean,
     public val createdAt: Instant?,
     public val updatedAt: Instant?,
 )
@@ -37,7 +36,6 @@ public fun ResultRow.toPostgresSessionCatalogRow(): PostgresSessionCatalogRow = 
         providerConfig = this@toPostgresSessionCatalogRow[providerConfig],
         name = this@toPostgresSessionCatalogRow[name]?.takeIf(String::isNotBlank),
         lifecycle = lifecycle,
-        hasError = this@toPostgresSessionCatalogRow[frontierIsError],
         createdAt = this@toPostgresSessionCatalogRow[createdAt],
         updatedAt = this@toPostgresSessionCatalogRow[updatedAt],
     )

@@ -2,7 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -31,7 +31,7 @@ val applicationMenuContentTest by testSuite {
                         title = "Build",
                         role = AgentTabRole.Root,
                         openReady = ready,
-                        completionStatus = null,
+                        completion = null,
                         createdAt = "created",
                         updatedAt = "updated",
                         deleteEnabled = !running,
@@ -99,7 +99,11 @@ val applicationMenuContentTest by testSuite {
         for (state in listOf("Open", "Success", "Failure", "Loading", "Failed")) {
             for (running in listOf(false, true)) {
                 val ready = state != "Loading" && state != "Failed"
-                val outcome = AgentCompletionOutcome.entries.firstOrNull { it.name == state }
+                val outcome = when (state) {
+                    "Success" -> AgentStateValue.Completed.Success
+                    "Failure" -> AgentStateValue.Completed.Failure(null, false)
+                    else -> null
+                }
                 val calls = mutableListOf<String>()
                 val statusLabels = if (running) listOf("Running", "Awaiting reply") else emptyList()
                 val entries = applicationTabMenuEntries(
@@ -107,7 +111,7 @@ val applicationMenuContentTest by testSuite {
                     title = "Worker",
                     role = AgentTabRole.Subagent(parentId = AgentId(42), rootId = AgentId(42)),
                     openReady = ready,
-                    completionStatus = outcome,
+                    completion = outcome,
                     createdAt = "created",
                     updatedAt = "updated",
                     deleteEnabled = !running,
@@ -135,8 +139,8 @@ val applicationMenuContentTest by testSuite {
                     }
                 }
                 val completionToken = when (outcome) {
-                    AgentCompletionOutcome.Success -> "Completed"
-                    AgentCompletionOutcome.Failure -> "Failed"
+                    AgentStateValue.Completed.Success -> "Completed"
+                    is AgentStateValue.Completed.Failure -> "Failed"
                     null -> "Open"
                 }
                 val info = buildList {

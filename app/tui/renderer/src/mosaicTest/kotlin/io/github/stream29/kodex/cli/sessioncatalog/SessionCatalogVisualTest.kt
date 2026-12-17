@@ -16,7 +16,7 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
@@ -105,7 +105,7 @@ val sessionCatalogVisualTest by testSuite {
                 AgentId(4),
                 "Worker",
                 isChild = true,
-                completionStatus = AgentCompletionOutcome.Success,
+                completion = AgentStateValue.Completed.Success,
                 hasPendingAsk = true,
                 awaitingEvent = true,
             ).sessionBrowserLabel(80, now).text,
@@ -181,7 +181,7 @@ val sessionCatalogVisualTest by testSuite {
 
             var childAnchor by mutableStateOf<TuiPopupAnchor?>(null)
             var childResult by mutableStateOf("none")
-            val childEntry = catalogRow(AgentId(9), "completed", isChild = true, completionStatus = AgentCompletionOutcome.Success)
+            val childEntry = catalogRow(AgentId(9), "completed", isChild = true, completion = AgentStateValue.Completed.Success)
             runMosaicTest {
                 setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {

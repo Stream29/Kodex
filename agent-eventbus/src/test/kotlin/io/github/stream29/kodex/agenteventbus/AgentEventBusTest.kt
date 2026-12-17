@@ -252,7 +252,7 @@ private class AskUserFixture(
     }
     private val agents = object : AgentReadService {
         override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? =
-            if (agentId == this@AskUserFixture.agentId) StoredAgent(agentId, agentId, null, completed = false) else null
+            if (agentId == this@AskUserFixture.agentId) StoredAgent(agentId, agentId, null) else null
 
         override suspend fun getAgentCwd(agentId: AgentId): AgentCwd? =
             settings.cwd.takeIf { agentId == this@AskUserFixture.agentId }

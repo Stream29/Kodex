@@ -284,7 +284,7 @@ internal class SubagentsSidebarViewModelImpl(
         val current = observed ?: return
         if (!isCurrent(current) || state.value !== from) return
         val row = from.visibleRow(target) ?: return
-        if (!row.isChild || (row.completionStatus == null) != (outcome != null)) return
+        if (!row.isChild || (row.completion == null) != (outcome != null)) return
         changeCompletion(target, outcome)
     }
 }
@@ -336,6 +336,6 @@ private fun SubagentSummary.toRow(title: String) = SessionCatalogRow(
     createdAt = createdAt,
     runnerKind = if (providerConfig is AgentProviderConfig.Acp) SessionRunnerKind.Acp else SessionRunnerKind.Responses,
     clientConfigId = (providerConfig as? AgentProviderConfig.Acp)?.clientConfigId,
-    completionStatus = completionStatus,
+    completion = state.completion,
     isChild = parentAgentId != null,
 )

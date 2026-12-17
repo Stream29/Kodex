@@ -18,7 +18,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellat
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
+import io.github.stream29.kodex.agentstate.contract.AgentState
+import java.sql.Connection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -310,13 +311,12 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(listOf(pendingAsk), storage.getAskUsersAt(storage.currentHead().headIndex))
             assertTrue(storage.getAskUsersAt(storage.currentHead().headIndex).single().isPending)
             db.transaction {
-                val status = AgentsTable.select(AgentsTable.completionStatus).where { AgentsTable.agentId eq child.value }
-                    .single()[AgentsTable.completionStatus]
-                assertEquals("failure", status)
+                val result = checkNotNull((connection.connection as Connection).readEffectiveCompletion(child))
+                assertEquals(AgentState.Completed.Failure(reason, false), result.state)
                 val payload = WakeupOutboxTable.select(WakeupOutboxTable.payloadJson)
                     .where { WakeupOutboxTable.agentId eq 0 }.single()[WakeupOutboxTable.payloadJson]
                 val notification = TurnControlJson.decodeFromString(TurnControl.serializer(), payload) as TurnControl.Steer
-                assertEquals("agent:1:completed:0", notification.sourceEventId)
+                assertEquals("completion-commit:${result.commitId}", notification.sourceEventId)
                 assertEquals(AgentId(0), notification.ownerAgentId)
                 assertEquals(
                     listOf(
@@ -324,19 +324,19 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                             child,
                             AgentCompletionOutcome.Failure,
                             reason,
-                            completionEventId = "agent:1:completed:0",
+                            completionEventId = "agent:1:completed",
                         ),
                     ),
                     notification.events,
                 )
             }
 
-            // A subsequent StableError on an already-completed subagent keeps its terminal outcome and sends no duplicate parent notice.
+            // A second failure is a new occurrence even when its outcome is unchanged.
             val (_, secondTurn) = storage.beginTurn()
             storage.commitIfAt(secondTurn.revertClock, secondTurn.turnClock, null, listOf(StableError("repeat error")))
             db.transaction {
-                assertEquals("failure", AgentsTable.select(AgentsTable.completionStatus).where { AgentsTable.agentId eq child.value }.single()[AgentsTable.completionStatus])
-                assertEquals(1, WakeupOutboxTable.select(WakeupOutboxTable.id).where { WakeupOutboxTable.agentId eq 0 }.toList().size)
+                assertEquals(AgentState.Completed.Failure("repeat error", false), (connection.connection as Connection).readAgentState(child))
+                assertEquals(2, WakeupOutboxTable.select(WakeupOutboxTable.id).where { WakeupOutboxTable.agentId eq 0 }.toList().size)
             }
 
             // Reopening and then hitting StableError transitions Open -> Failure and emits a new parent notification.
@@ -344,21 +344,21 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             val (_, thirdTurn) = storage.beginTurn()
             storage.commitIfAt(thirdTurn.revertClock, thirdTurn.turnClock, null, listOf(StableError("after reopen")))
             db.transaction {
-                assertEquals("failure", AgentsTable.select(AgentsTable.completionStatus).where { AgentsTable.agentId eq child.value }.single()[AgentsTable.completionStatus])
-                assertEquals(1L, AgentsTable.select(AgentsTable.completionEpoch).where { AgentsTable.agentId eq child.value }.single()[AgentsTable.completionEpoch])
+                val result = checkNotNull((connection.connection as Connection).readEffectiveCompletion(child))
+                assertEquals(AgentState.Completed.Failure("after reopen", false), result.state)
                 val payloads = WakeupOutboxTable.select(WakeupOutboxTable.payloadJson)
                     .where { WakeupOutboxTable.agentId eq 0 }
                     .orderBy(WakeupOutboxTable.id to SortOrder.ASC)
                     .map { TurnControlJson.decodeFromString(TurnControl.serializer(), it[WakeupOutboxTable.payloadJson]) as TurnControl.Steer }
-                assertEquals(2, payloads.size)
-                assertEquals("agent:1:completed:1", payloads.last().sourceEventId)
+                assertEquals(3, payloads.size)
+                assertEquals("completion-commit:${result.commitId}", payloads.last().sourceEventId)
                 assertEquals(
                     listOf(
                         StableSubagentCompletedEvent(
                             child,
                             AgentCompletionOutcome.Failure,
                             "after reopen",
-                            completionEventId = "agent:1:completed:1",
+                            completionEventId = "agent:1:completed",
                         ),
                     ),
                     payloads.last().events,
@@ -384,7 +384,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
 
             val failure = assertFailsWith<IllegalStateException> {
                 db.transaction {
-                    AgentsTable.update({ AgentsTable.agentId eq childId.value }) { it[completionStatus] = "success" }
+                    markAgentCompletedInTransaction(childId, AgentCompletionOutcome.Success, null, db.config.schema)
                     assertEquals(listOf(cancelled), cancelPendingAskUsersInTransaction(childId, reason, timestamp))
                     error("injected child completion failure")
                 }
@@ -393,21 +393,19 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(before, storage.currentHead())
             assertEquals(listOf(pending), storage.getAskUsersAt(before.headIndex))
             assertFalse(db.transaction {
-                AgentsTable.select(AgentsTable.completionStatus).where { AgentsTable.agentId eq childId.value }
-                    .single()[AgentsTable.completionStatus] != null
+                (connection.connection as Connection).readAgentState(childId) is AgentState.Completed
             })
 
             db.transaction {
-                AgentsTable.update({ AgentsTable.agentId eq childId.value }) { it[completionStatus] = "success" }
+                markAgentCompletedInTransaction(childId, AgentCompletionOutcome.Success, null, db.config.schema)
                 assertEquals(listOf(cancelled), cancelPendingAskUsersInTransaction(childId, reason, timestamp))
                 assertTrue(cancelPendingAskUsersInTransaction(childId, reason).isEmpty())
             }
-            val after = before.copy(headIndex = before.headIndex + 1)
+            val after = before.copy(headIndex = before.headIndex + 2)
             assertEquals(after, storage.currentHead())
             assertEquals(listOf(cancelled), storage.getAskUsersAt(after.headIndex))
             assertTrue(db.transaction {
-                AgentsTable.select(AgentsTable.completionStatus).where { AgentsTable.agentId eq childId.value }
-                    .single()[AgentsTable.completionStatus] == "success"
+                (connection.connection as Connection).readAgentState(childId) == AgentState.Completed.Success
             })
             assertEquals(before.headIndex, storage.latestIndexFlow.value)
             assertTrue(storage.cancelPendingAskUsers(reason).isEmpty())
@@ -913,19 +911,8 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             val rootStorage = PostgresAgentStorage.open(db, root)
             val childStorage = PostgresAgentStorage.open(db, child)
 
-            fun readAgentCols(id: AgentId) = db.transaction {
-                val row = AgentsTable.select(
-                    AgentsTable.completionStatus,
-                    AgentsTable.frontierKind,
-                    AgentsTable.lastErrorTurnClock,
-                    AgentsTable.hasPendingAsk,
-                ).where { AgentsTable.agentId eq id.value }.single()
-                listOf(
-                    row[AgentsTable.completionStatus],
-                    row[AgentsTable.frontierKind],
-                    row[AgentsTable.lastErrorTurnClock],
-                    row[AgentsTable.hasPendingAsk],
-                )
+            fun readAgentStateAndAsk(id: AgentId) = db.transaction {
+                (connection.connection as Connection).readAgentState(id) to latestAskUserEntries(id.value).any { it.isPending }
             }
 
             // Single-entry StableError enforcement on commitInitial, patchSettingsIfAt, and settlePendingIfAt.
@@ -948,7 +935,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 arguments = AwaitEventArguments("wait", timeoutSeconds = 60),
             )
             rootStorage.addPendingIfAt(turn1.revertClock, turn1.turnClock, patchPending, Clock.System.now())
-            assertEquals(listOf(null, ExecutionFrontierKind.ToolPending.wireName, null, false), readAgentCols(root))
+            assertEquals(AgentState.ToolPending(listOf(patchPending)) to false, readAgentStateAndAsk(root))
             assertFailsWith<IllegalArgumentException> {
                 rootStorage.settlePendingIfAt(
                     turn1.revertClock,
@@ -969,7 +956,8 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 pendingDrafts = listOf(PendingToolDraft.Ready(patchPending), PendingToolDraft.Await(awaitIntent)),
             )
             val rootAsk = rootStorage.createAskUser(questions, deliveryMode = AskUserDeliveryMode.SynchronousCli)
-            assertEquals(listOf(null, ExecutionFrontierKind.ToolPending.wireName, null, true), readAgentCols(root))
+            val (mixed, hasAsk) = readAgentStateAndAsk(root)
+            assertTrue(mixed is AgentState.ToolPending && patchPending in mixed.events && hasAsk)
             assertEquals(1, db.transaction { exec("SELECT count(*) FROM event_awaits WHERE agent_id = 0 AND consumed_at IS NULL") { it.next(); it.getInt(1) } })
             assertEquals(1, db.transaction { exec("SELECT count(*) FROM scheduled_jobs WHERE kind = 'await.expire'") { it.next(); it.getInt(1) } })
 
@@ -982,7 +970,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 Clock.System.now(),
             )
             assertEquals(turn1.turnClock, rootStorage.lastErrorTurnClock())
-            assertEquals(listOf(null, ExecutionFrontierKind.Error.wireName, turn1.turnClock.value, true), readAgentCols(root))
+            assertEquals(AgentState.Completed.Failure("root boom", false) to true, readAgentStateAndAsk(root))
             assertEquals(0, db.transaction { exec("SELECT count(*) FROM event_awaits WHERE agent_id = 0 AND consumed_at IS NULL") { it.next(); it.getInt(1) } })
             assertEquals(0, db.transaction { exec("SELECT count(*) FROM scheduled_jobs WHERE kind = 'await.expire'") { it.next(); it.getInt(1) } })
             assertEquals(0, db.transaction { exec("SELECT count(*) FROM dynamic_events WHERE starts_with(event_id, 'await:')") { it.next(); it.getInt(1) } })
@@ -992,21 +980,18 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             val (_, turn2) = rootStorage.beginTurn()
             rootStorage.addPendingIfAt(turn2.revertClock, turn2.turnClock, patchPending, Clock.System.now())
             assertNull(rootStorage.lastErrorTurnClock())
-            assertEquals(listOf(null, ExecutionFrontierKind.ToolPending.wireName, null, true), readAgentCols(root))
+            assertEquals(AgentState.ToolPending(listOf(patchPending)) to true, readAgentStateAndAsk(root))
             rootStorage.settlePendingIfAt(turn2.revertClock, turn2.turnClock, patchPending, completed = null)
             assertNull(rootStorage.lastErrorTurnClock())
-            assertEquals(listOf(null, ExecutionFrontierKind.Error.wireName, null, true), readAgentCols(root))
+            assertEquals(AgentState.Completed.Failure("root boom", false) to true, readAgentStateAndAsk(root))
 
-            // Answering AskUser on an archived root clears sessions.archived_at atomically (roots cannot carry completion_status);
+            // Answering AskUser on an archived root clears archived_at atomically;
             // duplicate answer throws AskUserAlreadyAnswered and does not unarchive after re-archiving.
-            assertEquals("23514", assertFailsWith<PostgresFailure> {
-                db.transaction { AgentsTable.update({ AgentsTable.agentId eq 0 }) { it[completionStatus] = "success" } }
-            }.sqlState)
             db.transaction {
                 SessionsTable.update({ SessionsTable.rootAgentId eq 0 }) { it[archivedAt] = Instant.parse("2026-12-10T00:00:00Z") }
             }
             rootStorage.answerAskUser(rootAsk.askId, answer)
-            assertEquals(listOf(null, ExecutionFrontierKind.Error.wireName, null, false), readAgentCols(root))
+            assertEquals(AgentState.Completed.Failure("root boom", false) to false, readAgentStateAndAsk(root))
             assertNull(db.transaction {
                 SessionsTable.select(SessionsTable.archivedAt).where { SessionsTable.rootAgentId eq 0 }.single()[SessionsTable.archivedAt]
             })
@@ -1023,17 +1008,17 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             val (_, childTurn) = childStorage.beginTurn()
             childStorage.commitIfAt(childTurn.revertClock, childTurn.turnClock, null, listOf(pgSettings("child-work"), message("child work")))
             db.transaction {
-                AgentsTable.update({ AgentsTable.agentId eq 1 }) { it[completionStatus] = "success" }
+                markAgentCompletedInTransaction(child, AgentCompletionOutcome.Success, null, db.config.schema)
             }
             val childAsk = childStorage.createAskUser(questions, deliveryMode = AskUserDeliveryMode.SynchronousCli)
-            assertEquals(listOf("success", ExecutionFrontierKind.UserMessage.wireName, null, true), readAgentCols(child))
+            assertEquals(AgentState.Completed.Success to true, readAgentStateAndAsk(child))
             childStorage.answerAskUser(childAsk.askId, answer)
-            assertEquals(listOf(null, ExecutionFrontierKind.UserMessage.wireName, null, false), readAgentCols(child))
+            assertEquals(AgentState.Resuming to false, readAgentStateAndAsk(child))
             assertNotNull(db.transaction {
                 SessionsTable.select(SessionsTable.archivedAt).where { SessionsTable.rootAgentId eq 0 }.single()[SessionsTable.archivedAt]
             })
             childStorage.revertTo(childTurn.revertClock, childTurn.turnClock, -1)
-            assertEquals(listOf(null, ExecutionFrontierKind.Empty.wireName, null, false), readAgentCols(child))
+            assertEquals(AgentState.Empty to false, readAgentStateAndAsk(child))
         }
     }
 

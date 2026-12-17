@@ -76,6 +76,9 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.SubagentSummary
+import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.rpc.models.SubagentsQuery
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -269,7 +272,7 @@ class UnifiedApplicationViewModelTest {
             assertNull(ready.groups[0].rows.single().lifecycle)
             assertFalse(ready.groups[0].rows.single().archived)
             assertEquals(listOf("Work #3", "Work #6"), ready.groups[1].rows.map { it.title })
-            assertEquals(AgentCompletionOutcome.Success, ready.groups[1].rows.first().completionStatus)
+            assertEquals(AgentStateValue.Completed.Success, ready.groups[1].rows.first().completion)
             assertNull(ready.groups[1].rows.first().lifecycle)
             assertFalse(ready.groups[1].rows.first().archived)
             assertTrue(ready.groups[1].rows.last().offline)
@@ -308,7 +311,7 @@ class UnifiedApplicationViewModelTest {
         var pending: CompletableDeferred<Unit>? = null
         val port = TestSubagentsPort { _, query ->
             val snapshot = SubagentsSnapshot(
-                children.filter { query.includeCompleted || !it.completed }, null,
+                children.filter { query.includeCompleted || it.state.completion == null }, null,
                 hiddenIdleCount = 17,
             )
             pending?.await()
@@ -332,7 +335,7 @@ class UnifiedApplicationViewModelTest {
             assertEquals(setOf(collapsed), assertIs<SubagentsSidebarState.Ready>(sidebar.state.value).collapsedEnvironments)
 
             children = waiting.map {
-                it.copy(completionStatus = AgentCompletionOutcome.Success)
+                it.copy(state = AgentStateValue.Completed.Success)
             }
             port.frames.emit(SubagentsCatalogEvent.Refresh(2L))
             runCurrent()
@@ -340,7 +343,7 @@ class UnifiedApplicationViewModelTest {
             runCurrent()
             val completion = assertIs<SubagentsSidebarState.Ready>(sidebar.state.value)
             assertEquals(waiting.map { it.agentId }, completion.groups.flatMap { it.rows }.map { it.rootAgentId })
-            assertTrue(completion.groups.flatMap { it.rows }.all { !it.running && it.completionStatus == AgentCompletionOutcome.Success })
+            assertTrue(completion.groups.flatMap { it.rows }.all { !it.running && it.completion == AgentStateValue.Completed.Success })
 
             val latch = CompletableDeferred<Unit>()
             pending = latch
@@ -873,13 +876,15 @@ private fun subagent(
     name = name,
     cwd = subagentSettings().cwd,
     providerConfig = subagentSettings().runner.providerConfig,
-    running = status == TaskSessionStatus.Running,
+    state = when {
+        hasError || status == TaskSessionStatus.Error -> AgentStateValue.Completed.Failure(null, false)
+        awaitingEvent -> AgentStateValue.AwaitPending(listOf(PendingAwait("pending", arguments = AwaitEventArguments("wait", 5))))
+        completed -> AgentStateValue.Completed.Success
+        else -> AgentStateValue.Empty
+    }.let { if (status == TaskSessionStatus.Running) AgentStateValue.Running(it) else it },
     hasPendingAsk = hasPendingAsk,
-    awaitingEvent = awaitingEvent,
-    completionStatus = AgentCompletionOutcome.Success.takeIf { completed && parent != null },
     updatedAt = null,
     online = true,
-    hasError = hasError || status == TaskSessionStatus.Error,
 )
 
 private class TestSubagentsPort(private val load: suspend (AgentId, SubagentsQuery) -> SubagentsSnapshot) : SubagentsCatalogPort {
@@ -1062,7 +1067,7 @@ private class FakeAgent(
     override val runtimeConfiguration = FakeRuntimeConfiguration()
     override val requestUserInput: RequestUserInputViewModel get() = error("Unused")
     override val terminals: AgentTerminalRegistry get() = error("Unused")
-    override val state = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.AssistantFinal)
+    override val state = MutableStateFlow(AgentStateSnapshot(AgentStateValue.Completed.Success, canResume = true, canCompact = true))
     override val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
     override val head = MutableStateFlow(TimelineHead(RevertClock(0), 0))
     override val tokenCount = MutableStateFlow<Long?>(null)

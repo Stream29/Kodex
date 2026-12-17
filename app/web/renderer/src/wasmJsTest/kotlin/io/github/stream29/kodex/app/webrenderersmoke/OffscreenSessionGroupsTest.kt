@@ -25,7 +25,7 @@ import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.ui.compose.rememberComposeApplicationPopupRenderer
@@ -746,7 +746,7 @@ internal fun androidx.compose.ui.semantics.SemanticsNode.collectDescendantTexts(
 internal fun catalogFixtureRow(
     id: AgentId, name: String, environmentId: String = "", archived: Boolean = false,
     running: Boolean = false, updatedAt: Instant? = null, createdAt: Instant? = null,
-    hasError: Boolean = false, completionStatus: AgentCompletionOutcome? = null,
+    hasError: Boolean = false, completion: AgentStateValue.Completed? = null,
     isChild: Boolean = false, hasPendingAsk: Boolean = false, awaitingEvent: Boolean = false,
     lifecycle: SessionLifecycle? = if (isChild) null else if (archived) SessionLifecycle.Archived(Instant.DISTANT_PAST) else SessionLifecycle.Active,
 ) = SessionCatalogRow(
@@ -762,7 +762,7 @@ internal fun catalogFixtureRow(
     offline = false,
     updatedAt = updatedAt,
     createdAt = createdAt,
-    completionStatus = completionStatus,
+    completion = completion,
     isChild = isChild,
 )
 

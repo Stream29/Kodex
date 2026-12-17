@@ -17,6 +17,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -175,7 +176,7 @@ val offscreenApplicationMenusTest by testSuite {
             scene.settle(waitForIdle = false) { operations.size == 4 && operations.last() == "complete:62:Success" }
             assertTrue(closed.isEmpty(), "Completing a child tab must not close the tab")
 
-            child.completionStatus.value = AgentCompletionOutcome.Failure
+            child.completion.value = AgentStateValue.Completed.Failure(null, false)
             scene.contextDescription("Close tab: Child fixture")
             scene.settle(waitForIdle = false) { scene.hasText("Status: Failed, Running") && scene.hasText("Reopen") }
             scene.click("Reopen")

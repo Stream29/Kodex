@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentsession.contract
 
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -28,8 +29,9 @@ public data class StoredAgentSummary(
     public val providerConfig: AgentProviderConfig,
     public val updatedAt: Instant?,
     public val createdAt: Instant? = null,
-    public val hasError: Boolean = false,
-    public val awaitingEvent: Boolean = false,
+    public val state: AgentState,
     public val hasPendingAsk: Boolean = false,
 ) {
+    public val hasError: Boolean get() = state is AgentState.Completed.Failure
+    public val awaitingEvent: Boolean get() = state is AgentState.AwaitPending
 }

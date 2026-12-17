@@ -776,7 +776,7 @@ private val silentFinal = StableAssistantMessage(emptyList(), phase = MessagePha
 
 private suspend fun TestHost.assertAssistantFinal() {
     val frontier = currentFrontier()
-    assertEquals(AgentState.AssistantFinal, storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex))
+    assertEquals(AgentState.Completed.Success, storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex))
 }
 
 private suspend fun ProviderWire.messageChunk(sessionId: String, text: String, updateType: String = "agent_message_chunk") {

@@ -8,7 +8,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
-import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
@@ -233,13 +232,10 @@ val cloudBackendEndToEndTestStorageIsolation by testSuite(
                             dbA.transaction {
                                 AgentsTable.insert {
                                     it[agentId] = seededAgentId.value
-                                    it[rootAgentId] = seededAgentId.value
+                                    it[sessionType] = "Root.Active"
                                     it[cwdEnvironment] = cwd.environmentId
                                     it[cwdPath] = cwd.path
                                     it[providerConfig] = providerCfg
-                                }
-                                SessionsTable.insert {
-                                    it[rootAgentId] = seededAgentId.value
                                 }
                             }
                         }

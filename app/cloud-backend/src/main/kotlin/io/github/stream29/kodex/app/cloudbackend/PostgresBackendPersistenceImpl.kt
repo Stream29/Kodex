@@ -136,7 +136,7 @@ public suspend fun createPostgresBackendPersistence(
     )
     val effectiveDependencies = activeBridge.wrapDependencies(
         dependencies, acpBridges, loadAgentPath = loadAgentPath,
-        readCompletionStatus = { sessions.getAgentRecord(it)?.completionStatus },
+        readAgentState = { sessions.readAgentState(it) },
         shellRepository = shellRepository,
     )
     val listenHub = PostgresListenHub(database = database, scope = persistenceScope)

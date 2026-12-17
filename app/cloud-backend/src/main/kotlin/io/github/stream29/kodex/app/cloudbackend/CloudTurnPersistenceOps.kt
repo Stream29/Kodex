@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstorage.postgres.agentState
+import io.github.stream29.kodex.agentstorage.postgres.agentStateJoinSql
+
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
@@ -37,15 +41,11 @@ import java.sql.Connection
 private val turnPersistenceLogger = KotlinLogging.logger {}
 private val NonMainTrackWireTypes: Array<String> = AgentCommitType.NonMainTrackTypes.map { it.wireName }.toTypedArray()
 
-private fun String.toWatchdogAgentPhase(): WatchdogAgentPhase = when (this) {
-    "empty", "assistant_final", "await_pending", "error",
-    -> WatchdogAgentPhase.Parked
-
-    "tool_pending" -> WatchdogAgentPhase.ToolPending
-
-    "user_message", "assistant_commentary", "tool_completed", "resuming",
-    -> WatchdogAgentPhase.NeedsResume
-    else -> error("Unknown history phase: $this")
+private fun AgentState.toWatchdogAgentPhase(): WatchdogAgentPhase = when (this) {
+    AgentState.Empty, is AgentState.Completed, is AgentState.AwaitPending -> WatchdogAgentPhase.Parked
+    is AgentState.ToolPending -> WatchdogAgentPhase.ToolPending
+    AgentState.UserMessage, AgentState.AssistantCommentary, AgentState.ToolCompleted,
+    AgentState.Resuming -> WatchdogAgentPhase.NeedsResume
 }
 
 internal suspend fun readCloudAgentFrontier(
@@ -82,14 +82,14 @@ public suspend fun inspectPostgresAgentSnapshot(
             """
             SELECT a.revert_clock,
                    a.turn_clock,
-                   agent_history_frontier(a.agent_id),
                    (
                        SELECT max(c.commit_index)
                        FROM agent_commits c
                        WHERE c.agent_id = a.agent_id
                          AND NOT (c.type = ANY(?))
-                   ) AS main_track_index
+                   ) AS main_track_index, agent_state.*
             FROM agents a
+            ${agentStateJoinSql("a.agent_id")}
             WHERE a.agent_id = ?
             """.trimIndent(),
         ).use { statement ->
@@ -99,14 +99,14 @@ public suspend fun inspectPostgresAgentSnapshot(
                 if (!rows.next()) return@suspendTransaction null
                 val revertClock = RevertClock(rows.getLong(1))
                 val turnClock = TurnClock(rows.getLong(2))
-                val frontierKind = rows.getString(3)
-                val rawMainIndex = rows.getInt(4)
+                val state = rows.agentState()
+                val rawMainIndex = rows.getInt(3)
                 val mainTrackIndex = if (rows.wasNull()) -1 else rawMainIndex
                 val frontier = MainTrackFrontier(revertClock, turnClock, mainTrackIndex)
                 TurnAgentSnapshot(
                     frontier = frontier,
-                    phase = frontierKind.toWatchdogAgentPhase(),
-                    isError = frontierKind == "error",
+                    phase = state.toWatchdogAgentPhase(),
+                    isError = state is AgentState.Completed.Failure,
                     lastErrorTurnClock = latestErrorTurnClock(agentId.value, revertClock),
                 )
             }

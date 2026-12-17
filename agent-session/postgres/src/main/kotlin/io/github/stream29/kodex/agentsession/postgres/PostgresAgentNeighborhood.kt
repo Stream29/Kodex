@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentsession.postgres
 
-import io.github.stream29.kodex.agentstorage.postgres.completionOutcomeSql
+import io.github.stream29.kodex.agentstorage.postgres.agentState
+import io.github.stream29.kodex.agentstorage.postgres.agentStateJoinSql
 
 import io.github.stream29.kodex.agentstorage.postgres.pendingAskSql
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionType
@@ -10,7 +11,6 @@ import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
@@ -46,16 +46,20 @@ internal fun JdbcTransaction.readAgentNeighborhood(
             ), args AS (
                 SELECT ?::integer[] AS running, ?::boolean AS include_completed,
                        ?::boolean AS include_children, ?::integer AS idle_limit
+            ), child_states AS MATERIALIZED (
+                SELECT a.agent_id, agent_history_frontier(a.agent_id) AS phase
+                FROM selected CROSS JOIN args CROSS JOIN agents a
+                WHERE args.include_children AND a.parent_agent_id = selected.agent_id
             ), children AS (
                 SELECT a.agent_id,
                        (
                            NOT ${pendingAskSql("a.agent_id")}
                            AND NOT (a.agent_id = ANY(args.running))
-                           AND agent_history_frontier(a.agent_id) NOT IN ('await_pending', 'error')
+                           AND a.phase NOT IN ('await_pending', 'error')
                        ) AS tail
-                FROM selected CROSS JOIN args JOIN agents a
-                    ON a.parent_agent_id = selected.agent_id
-                WHERE args.include_children AND (args.include_completed OR ${completionOutcomeSql("a.agent_id")} IS NULL)
+                FROM child_states a CROSS JOIN args
+                WHERE args.include_completed OR a.agent_id = ANY(args.running)
+                   OR a.phase NOT IN ('assistant_final', 'error')
             ), ordered_tail AS (
                 SELECT c.agent_id, activity.created_at AS updated_at
                 FROM children c
@@ -76,32 +80,35 @@ internal fun JdbcTransaction.readAgentNeighborhood(
             SELECT a.agent_id,
                    ${rootAgentIdSql("a.agent_id")},
                    a.parent_agent_id,
-                   ${completionOutcomeSql("a.agent_id", "CASE WHEN a.agent_id = selected.agent_id THEN selected.head_index ELSE 2147483647 END")},
                    a.cwd_environment,
                    a.cwd_path,
                    a.provider_config,
                    a.name,
                    activity.created_at,
                    origin.created_at,
-                   agent_history_frontier(a.agent_id, CASE WHEN a.agent_id = selected.agent_id THEN selected.head_index ELSE 2147483647 END),
-                   ${pendingAskSql("a.agent_id", "CASE WHEN a.agent_id = selected.agent_id THEN selected.head_index ELSE 2147483647 END")},
+                   ${pendingAskSql("a.agent_id", "boundary.head_index")},
                    (SELECT count(*) FROM children WHERE tail) - (SELECT count(*) FROM ordered_tail),
                    selected.is_root,
                    selected.root_archived_at,
-                   selected.session_type
+                   selected.session_type,
+                   agent_state.*
             FROM selected
             LEFT JOIN chosen ON TRUE
             LEFT JOIN agents a ON a.agent_id = chosen.agent_id
+            CROSS JOIN LATERAL (
+                SELECT CASE WHEN a.agent_id = selected.agent_id THEN selected.head_index ELSE 2147483647 END AS head_index
+            ) boundary
+            ${agentStateJoinSql("a.agent_id", "boundary.head_index")}
             LEFT JOIN LATERAL (
                 SELECT created_at FROM agent_commits
                 WHERE agent_id = a.agent_id
-                  AND commit_index <= CASE WHEN a.agent_id = selected.agent_id THEN selected.head_index ELSE 2147483647 END
+                  AND commit_index <= boundary.head_index
                 ORDER BY commit_index DESC, ordinal DESC LIMIT 1
             ) activity ON TRUE
             LEFT JOIN LATERAL (
                 SELECT created_at FROM agent_commits
                 WHERE agent_id = a.agent_id
-                  AND commit_index <= CASE WHEN a.agent_id = selected.agent_id THEN selected.head_index ELSE 2147483647 END
+                  AND commit_index <= boundary.head_index
                 ORDER BY commit_index ASC, ordinal ASC LIMIT 1
             ) origin ON TRUE
             ORDER BY activity.created_at DESC NULLS LAST, a.agent_id DESC
@@ -118,13 +125,13 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                 val children = mutableListOf<StoredAgentSummary>()
                 var parent: StoredAgentSummary? = null
                 var selected: StoredAgentSummary? = null
-                val hidden = rows.getLong(13).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                val selectedIsRoot = rows.getBoolean(14)
-                val rootArchivedAt = rows.getObject(15, OffsetDateTime::class.java)?.toInstant()?.let {
+                val hidden = rows.getLong(11).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                val selectedIsRoot = rows.getBoolean(12)
+                val rootArchivedAt = rows.getObject(13, OffsetDateTime::class.java)?.toInstant()?.let {
                     Instant.fromEpochSeconds(it.epochSecond, it.nano)
                 }
                 val selectedSessionLifecycle = if (selectedIsRoot) {
-                    PostgresSessionType.fromWireName(rows.getString(16)).rootLifecycle(rootArchivedAt)
+                    PostgresSessionType.fromWireName(rows.getString(14)).rootLifecycle(rootArchivedAt)
                 } else {
                     null
                 }
@@ -132,10 +139,10 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                     val id = rows.getInt(1)
                     if (rows.wasNull()) continue
                     val parentId = rows.getInt(3).let { if (rows.wasNull()) null else AgentId(it) }
-                    val updatedAt = rows.getObject(9, OffsetDateTime::class.java)?.toInstant()?.let {
+                    val updatedAt = rows.getObject(8, OffsetDateTime::class.java)?.toInstant()?.let {
                         Instant.fromEpochSeconds(it.epochSecond, it.nano)
                     }
-                    val createdAt = rows.getObject(10, OffsetDateTime::class.java)?.toInstant()?.let {
+                    val createdAt = rows.getObject(9, OffsetDateTime::class.java)?.toInstant()?.let {
                         Instant.fromEpochSeconds(it.epochSecond, it.nano)
                     }
                     val summary = StoredAgentSummary(
@@ -143,16 +150,14 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                             AgentId(id),
                             AgentId(rows.getInt(2)),
                             parentId,
-                            rows.getString(4)?.let(AgentCompletionOutcome::fromWireName),
                         ),
-                        name = rows.getString(8)?.takeIf(String::isNotBlank),
-                        cwd = AgentCwd(rows.getString(5), rows.getString(6)),
-                        providerConfig = OpenAiJsonCodec.decodeFromString(AgentProviderConfig.serializer(), rows.getString(7)),
+                        name = rows.getString(7)?.takeIf(String::isNotBlank),
+                        cwd = AgentCwd(rows.getString(4), rows.getString(5)),
+                        providerConfig = OpenAiJsonCodec.decodeFromString(AgentProviderConfig.serializer(), rows.getString(6)),
                         updatedAt = updatedAt,
                         createdAt = createdAt,
-                        hasError = rows.getString(11) == "error",
-                        awaitingEvent = rows.getString(11) == "await_pending",
-                        hasPendingAsk = rows.getBoolean(12),
+                        state = rows.agentState(),
+                        hasPendingAsk = rows.getBoolean(10),
                     )
                     when {
                         id == agentId.value -> selected = summary

@@ -428,7 +428,7 @@ class AcpLlmProviderCompactionContinuationTest {
                 assertEquals(listOf(input), history.filterIsInstance<StableUserMessage>())
                 assertTrue(history.none { it is StableError })
                 val frontier = host.currentFrontier()
-                assertEquals(AgentState.AssistantFinal, host.storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex))
+                assertEquals(AgentState.Completed.Success, host.storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex))
             }
         }
     }

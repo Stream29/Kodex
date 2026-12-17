@@ -2,7 +2,6 @@ package io.github.stream29.kodex.agentstorage.postgres
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
@@ -20,6 +19,8 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
+import kotlin.time.toKotlinInstant
+import java.time.OffsetDateTime
 
 private fun PostgresDatabase.scalarLongV9(sql: String): Long =
     jdbcDataSource.connection.use { conn ->
@@ -160,8 +161,27 @@ val v8ToV9MigrationTest by testSuite {
             }
 
             // Verify catalog rows and revised D5-1 backfill.
+            data class CatalogEntry(
+                val lifecycle: SessionLifecycle,
+                val hasError: Boolean,
+                val createdAt: Instant?,
+                val updatedAt: Instant?,
+            )
             val catalogByRoot = db.transaction {
-                SessionCatalogViewTable.selectAll().map { it.toPostgresSessionCatalogRow() }.associateBy { it.rootAgentId.value }
+                checkNotNull(exec("SELECT root_agent_id, session_lifecycle, archived_at, frontier_is_error, created_at, updated_at FROM session_catalog_view") { rows ->
+                    fun instant(column: Int) = rows.getObject(column, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant()
+                    buildMap {
+                        while (rows.next()) {
+                            val lifecycle = when (val value = rows.getString(2)) {
+                                "active" -> SessionLifecycle.Active
+                                "scheduled" -> SessionLifecycle.Scheduled
+                                "archived" -> SessionLifecycle.Archived(checkNotNull(instant(3)))
+                                else -> error("Invalid v9 lifecycle: $value")
+                            }
+                            put(rows.getInt(1), CatalogEntry(lifecycle, rows.getBoolean(4), instant(5), instant(6)))
+                        }
+                    }
+                })
             }
             assertEquals(SessionLifecycle.Scheduled, catalogByRoot.getValue(1).lifecycle)
             assertEquals(t1, catalogByRoot.getValue(1).updatedAt)
@@ -193,31 +213,24 @@ val v8ToV9MigrationTest by testSuite {
             // Verify agent-level projection columns, root completion clearing, and child completion preservation.
             data class AgentProjection(val completion: String?, val frontier: String, val errorClock: Long?, val pendingAsk: Boolean)
             val agents = db.transaction {
-                AgentsTable.select(
-                    AgentsTable.agentId,
-                    AgentsTable.completionStatus,
-                    AgentsTable.frontierKind,
-                    AgentsTable.lastErrorTurnClock,
-                    AgentsTable.hasPendingAsk,
-                ).associate { row ->
-                    row[AgentsTable.agentId] to AgentProjection(
-                        completion = row[AgentsTable.completionStatus],
-                        frontier = row[AgentsTable.frontierKind],
-                        errorClock = row[AgentsTable.lastErrorTurnClock],
-                        pendingAsk = row[AgentsTable.hasPendingAsk],
-                    )
-                }
+                checkNotNull(exec("SELECT agent_id, completion_status, frontier_kind, last_error_turn_clock, has_pending_ask FROM agents") { rows ->
+                    buildMap {
+                        while (rows.next()) put(rows.getInt(1), AgentProjection(
+                            rows.getString(2), rows.getString(3), rows.getLong(4).let { if (rows.wasNull()) null else it }, rows.getBoolean(5),
+                        ))
+                    }
+                })
             }
-            assertEquals(AgentProjection(null, ExecutionFrontierKind.AssistantFinal.wireName, null, false), agents[1])
-            assertEquals(AgentProjection(null, ExecutionFrontierKind.AssistantFinal.wireName, null, false), agents[2])
-            assertEquals(AgentProjection(null, ExecutionFrontierKind.Error.wireName, null, false), agents[3])
-            assertEquals(AgentProjection(null, ExecutionFrontierKind.AssistantFinal.wireName, null, false), agents[4])
-            assertEquals(AgentProjection(null, ExecutionFrontierKind.Error.wireName, null, false), agents[5])
-            assertEquals(AgentProjection(null, ExecutionFrontierKind.AwaitPending.wireName, null, true), agents[6])
-            assertEquals(AgentProjection("success", ExecutionFrontierKind.AssistantFinal.wireName, null, false), agents[7])
-            assertEquals(AgentProjection("failure", ExecutionFrontierKind.Error.wireName, null, false), agents[8])
-            assertEquals(AgentProjection(null, ExecutionFrontierKind.ToolPending.wireName, null, false), agents[9])
-            assertEquals(AgentProjection(null, ExecutionFrontierKind.Empty.wireName, null, false), agents[10])
+            assertEquals(AgentProjection(null, "assistant_final", null, false), agents[1])
+            assertEquals(AgentProjection(null, "assistant_final", null, false), agents[2])
+            assertEquals(AgentProjection(null, "error", null, false), agents[3])
+            assertEquals(AgentProjection(null, "assistant_final", null, false), agents[4])
+            assertEquals(AgentProjection(null, "error", null, false), agents[5])
+            assertEquals(AgentProjection(null, "await_pending", null, true), agents[6])
+            assertEquals(AgentProjection("success", "assistant_final", null, false), agents[7])
+            assertEquals(AgentProjection("failure", "error", null, false), agents[8])
+            assertEquals(AgentProjection(null, "tool_pending", null, false), agents[9])
+            assertEquals(AgentProjection(null, "empty", null, false), agents[10])
 
             // Verify dirty pending repair on root 5 and child 8, continuation invalidation, and await-timeout cleanup.
             val storage5 = PostgresAgentStorage(db, AgentId(5))

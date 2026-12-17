@@ -11,7 +11,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
 import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
@@ -158,7 +160,8 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
             val childId = AgentId(2)
             val storage = InMemoryKodexAgentStorage.empty(childId)
             var storageReads = 0
-            val agents = WakeupTestAgents(StoredAgent(childId, parentId, parentId, completed = true)) { id ->
+            storage.completeChild()
+            val agents = WakeupTestAgents(StoredAgent(childId, parentId, parentId)) { id ->
                 assertEquals(childId, id)
                 storageReads++
                 storage
@@ -190,7 +193,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                 val storage = InMemoryKodexAgentStorage.empty(childId)
                 val readingStorage = CompletableDeferred<Unit>()
                 val finishRead = CompletableDeferred<Unit>()
-                val agents = WakeupTestAgents(StoredAgent(childId, parentId, parentId, completed = false)) { id ->
+                val agents = WakeupTestAgents(StoredAgent(childId, parentId, parentId)) { id ->
                     assertEquals(childId, id)
                     readingStorage.complete(Unit)
                     finishRead.await()
@@ -210,7 +213,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                     runCurrent()
                     assertTrue(readingStorage.isCompleted)
                     assertFalse(dispatch.isCompleted)
-                    if (deleted) agents.deleteChild(childId) else agents.completeChild(childId)
+                    if (deleted) agents.deleteChild(childId) else storage.completeChild()
                     finishRead.complete(Unit)
                     dispatch.await()
                     val commands = store.listControlsWithVersion(childId).commands
@@ -232,7 +235,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
         runTest {
             val rootId = AgentId(1)
             val ownerId = AgentId(2)
-            val agents = WakeupTestAgents(rootAgent(rootId), StoredAgent(ownerId, rootId, rootId, completed = false))
+            val agents = WakeupTestAgents(rootAgent(rootId), StoredAgent(ownerId, rootId, rootId))
             val wakeups = mutableListOf<AgentId>()
             InMemoryTurnStore(nowMs = { 1_000L }, onWakeup = { wakeups += it }).use { store ->
                 val submission = AgentControlSubmission(agents, store)
@@ -266,7 +269,11 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
             val parentId = AgentId(1)
             val childId = AgentId(2)
             val missingId = AgentId(3)
-            val agents = WakeupTestAgents(StoredAgent(childId, parentId, parentId, completed = true))
+            val storage = InMemoryKodexAgentStorage.empty(childId)
+            storage.completeChild()
+            val agents = WakeupTestAgents(StoredAgent(childId, parentId, parentId)) { id ->
+                storage.takeIf { id == childId }
+            }
             val wakeups = mutableListOf<AgentId>()
             InMemoryTurnStore(onWakeup = { wakeups += it }).use { store ->
                 val submission = AgentControlSubmission(agents, store)
@@ -352,7 +359,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                 val content = listOf(ContentItem.InputText("queued"))
                 assertFailsWith<IllegalArgumentException> { controls.submitSteer(missingId, StableUserMessage(content)) }
                 controls.submitSteer(agentId, StableUserMessage(content))
-                val schedule = ownerControl(agentId, DynamicEventId.Fired(7L, 1L), head.revertClock, StableScheduleEvent(7L, "nightly"))
+                val schedule = ownerControl(agentId, DynamicEventId.Fired(7L, 1L).encode(), head.revertClock, StableScheduleEvent(7L, "nightly"))
                 val completion = completionControl(agentId, childId, head.revertClock)
                 for (control in listOf(schedule, completion)) {
                     assertEquals(
@@ -382,12 +389,6 @@ private class WakeupTestAgents(
 ) : AgentReadService {
     private val records = initialRecords.associateBy(StoredAgent::agentId).toMutableMap()
 
-    fun completeChild(id: AgentId) {
-        records[id] = records.getValue(id).copy(
-            completionStatus = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Success,
-        )
-    }
-
     fun deleteChild(id: AgentId) {
         records.remove(id)
     }
@@ -397,26 +398,34 @@ private class WakeupTestAgents(
     override suspend fun getAgentStorage(agentId: AgentId): KodexAgentStorage? = readStorage(agentId)
 }
 
-private fun rootAgent(id: AgentId) = StoredAgent(id, id, parentAgentId = null, completed = false)
+private suspend fun InMemoryKodexAgentStorage.completeChild() {
+    val frontier = currentMainTrackFrontier()
+    commitIfAt(
+        frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
+        listOf(StableAgentCompleted(AgentCompletionOutcome.Success)),
+    )
+}
+
+private fun rootAgent(id: AgentId) = StoredAgent(id, id, parentAgentId = null)
 
 private fun userMessage(text: String) = StableUserMessage(listOf(ContentItem.InputText(text)))
 
-private fun ownerControl(owner: AgentId, source: DynamicEventId, epoch: RevertClock?, body: AgentCommit.Steerable) =
+private fun ownerControl(owner: AgentId, source: String, epoch: RevertClock?, body: AgentCommit.Steerable) =
     TurnControl.Steer(
-        commandId = ownerEventCommandId(source.encode(), owner),
+        commandId = ownerEventCommandId(source, owner),
         targetEpoch = epoch,
         events = listOf(body),
-        sourceEventId = source.encode(),
+        sourceEventId = source,
         ownerAgentId = owner,
     )
 
 private fun completionControl(owner: AgentId, child: AgentId, epoch: RevertClock): TurnControl.Steer {
-    val source = DynamicEventId.Completed(child, 0L)
-    return ownerControl(owner, source, epoch, StableSubagentCompletedEvent(child, completionEventId = source.encode()))
+    val address = DynamicEventId.Completed(child).encode()
+    return ownerControl(owner, "completion-commit:1", epoch, StableSubagentCompletedEvent(child, completionEventId = address))
 }
 
 private fun terminalControl(owner: AgentId, body: StableTerminalExitedEvent) =
-    ownerControl(owner, DynamicEventId.Exited(requireNotNull(body.terminalId)), null, body)
+    ownerControl(owner, DynamicEventId.Exited(requireNotNull(body.terminalId)).encode(), null, body)
 
 private fun terminalEvent(status: Status, exitCode: Int? = null) = StableTerminalExitedEvent(
     terminalId = EnvironmentTerminalRef.random(),

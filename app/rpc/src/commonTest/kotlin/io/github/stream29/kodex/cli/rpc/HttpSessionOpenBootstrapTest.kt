@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.rpc.models.AgentStateValue
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
@@ -442,7 +444,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                     withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
                     val ready = assertNotNull(tab.agent.value)
                     assertEquals(SessionLifecycle.Archived(archivedAt), tab.sessionLifecycle.value)
-                    assertNull(tab.completionStatus.value)
+                    assertNull(tab.completion.value)
                     assertEquals(0, http.count("A66"))
                     assertFailsWith<BusinessCallException> { registry.reopenAgent(tab.agentId) }
                     assertEquals(1, http.count("A66"))
@@ -472,13 +474,13 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 }
                 assertEquals(AgentTabRole.Resolving, tab.role.value)
                 assertNull(tab.sessionLifecycle.value)
-                assertNull(tab.completionStatus.value)
+                assertNull(tab.completion.value)
                 metadataGate.release.complete(Unit)
                 withTimeout(5.seconds) {
                     tab.sessionLifecycle.first { it == SessionLifecycle.Scheduled }
                 }
                 assertEquals(AgentTabRole.Root, tab.role.value)
-                assertNull(tab.completionStatus.value)
+                assertNull(tab.completion.value)
             }
         }
 
@@ -750,9 +752,7 @@ private class GatedSessionHttp(
                     rootAgentId = id,
                     name = if (id == SessionAId) "Alpha Session" else "Beta Session",
                     cwd = (settingsCommit.commit as KodexAgentSettings).cwd,
-                    running = false,
-                    hasError = hasError,
-                    completionStatus = null,
+                    state = if (hasError) AgentStateValue.Completed.Failure(null, false) else AgentStateValue.Empty,
                     lifecycle = sessionLifecycle,
                 )
             })
@@ -764,7 +764,8 @@ private class GatedSessionHttp(
                     if (id == SessionAId) capturedRows else secondTimeline,
                     tab = TabLookup.Found(
                         id, id, null, if (id == SessionAId) "Alpha Session" else "Beta Session",
-                        (settingsCommit.commit as KodexAgentSettings).cwd, sessionLifecycle, null, false, hasError,
+                        (settingsCommit.commit as KodexAgentSettings).cwd, sessionLifecycle,
+                        if (hasError) AgentStateValue.Completed.Failure(null, false) else AgentStateValue.Empty,
                     ),
                 )
                 if (route == A.snapshot) fixture.snapshot(body as AgentSnapshotQuery)

@@ -44,7 +44,8 @@ import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
@@ -189,8 +190,8 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                             assertEquals("While streaming", group.messages.single().message)
                             releaseStream.complete(Unit)
                             val finalHead = agent.observeHead(agentId).first { head ->
-                                agent.snapshot(agentId, AgentSnapshotQuery.Core(head)).core.state ==
-                                    AgentStateSnapshot.AssistantFinal
+                                agent.snapshot(agentId, AgentSnapshotQuery.Core(head)).core.state.value ==
+                                    AgentStateValue.Completed.Success
                             }
                             agent.observeTurnState(agentId).first { it == TurnState.NotActive }
 
@@ -288,11 +289,11 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         )
                         val childId = childSpawn.agentId
                         agent.observeHead(childId).first { head ->
-                            agent.snapshot(childId, AgentSnapshotQuery.Core(head)).core.state ==
-                                AgentStateSnapshot.AssistantFinal
+                            agent.snapshot(childId, AgentSnapshotQuery.Core(head)).core.state.value ==
+                                AgentStateValue.Completed.Success
                         }
                         val storage = assertIs<MutableKodexAgentStorage>(backend.sessionRepository.getAgentStorage(childId))
-                        // An open AskUser pauses subagent incomplete auto-resume so the child parks cleanly before completion.
+                        // Explicit completion preserves independently pending questions and waits.
                         val parkedAsk = backend.agent.createAskUser(
                             childId,
                             BusinessRequests.CreateAsk(RequestUserInputArgs(listOf(RequestUserInputQuestion("parked", "Question", "Proceed?")))),
@@ -316,23 +317,21 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                             }.reportedError?.code,
                         )
 
-                        val leaseId = "fixture-park-lease"
-                        val (_, frontier) = storage.beginTurn(leaseId)
+                        val (_, frontier) = storage.beginTurn()
                         val parkedIndex = storage.commitIfAt(
                             frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
                             listOf(UnstableSnapshot(listOf(PendingAwait("parked", arguments = AwaitEventArguments("Wait for deadline", 60),
                                 timeoutAt = kotlin.time.Clock.System.now() + 60.seconds)))),
-                            expectedLeaseId = leaseId,
                         )
-                        storage.stopTurn(frontier.turnClock, leaseId)
+                        storage.stopTurn(frontier.turnClock)
                         agent.completeAgent(childId, BusinessRequests.CompleteAgent())
-                        assertTrue(checkNotNull(backend.sessionRepository.getAgentRecord(childId)).completed)
+                        assertEquals(AgentState.Completed.Success, backend.sessionRepository.readAgentState(childId))
                         val storedAsk = storage.getAskUsersAt(Int.MAX_VALUE).single()
                         assertEquals(parkedAsk.askId, storedAsk.askId)
                         assertTrue(storedAsk.isPending)
                         assertNull(storedAsk.cancelled)
                         assertEquals(1, storage.getUnstableAtOrNull(storage.latestIndex())?.size)
-                        assertEquals(parkedIndex, storage.currentHead().headIndex)
+                        assertEquals(parkedIndex + 1, storage.currentHead().headIndex)
                         assertEquals(TurnState.NotActive, agent.observeTurnState(childId).first())
 
                         // 3. Fork creates an independent root session.

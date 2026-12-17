@@ -41,12 +41,12 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         assertEquals(AgentState.UserMessage, sparseSpy.testState())
         val compactedAt = source.appendTestCommits(StableContextCompaction(encryptedContent = "compact"))
         source.appendTestCommits(StableRetry(2, "observation"))
-        assertEquals(AgentState.Compacted, sparseSpy.testState())
+        assertEquals(AgentState.Resuming, sparseSpy.testState())
         source.appendTestCommits(StableError("terminal failure"))
-        assertEquals(AgentState.Error, sparseSpy.testState())
+        assertTrue(sparseSpy.testState() is AgentState.Completed.Failure)
         val clock = source.currentHead().revertClock
         assertEquals(AgentState.UserMessage, sparseSpy.getStateAt(clock, userAt))
-        assertEquals(AgentState.Compacted, sparseSpy.getStateAt(clock, compactedAt))
+        assertEquals(AgentState.Resuming, sparseSpy.getStateAt(clock, compactedAt))
 
         val emptyError = testStateStorage()
         val emptyClock = emptyError.currentHead().revertClock
@@ -71,10 +71,10 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
             timeline.appendTestCommits(StableError("after commentary")) to AgentState.AssistantCommentary,
             timeline.appendTestCommits(StablePlanUpdate("plan-err", arguments = UpdatePlanArgs(plan = emptyList()))) to AgentState.ToolCompleted,
             timeline.appendTestCommits(StableError("after tool")) to AgentState.ToolCompleted,
-            timeline.appendTestCommits(StableSummaryCompaction("summary")) to AgentState.Compacted,
-            timeline.appendTestCommits(StableError("after summary")) to AgentState.Compacted,
-            timeline.appendTestCommits(StableContextCompaction(encryptedContent = "opaque")) to AgentState.Compacted,
-            timeline.appendTestCommits(StableError("after native")) to AgentState.Compacted,
+            timeline.appendTestCommits(StableSummaryCompaction("summary")) to AgentState.Resuming,
+            timeline.appendTestCommits(StableError("after summary")) to AgentState.Resuming,
+            timeline.appendTestCommits(StableContextCompaction(encryptedContent = "opaque")) to AgentState.Resuming,
+            timeline.appendTestCommits(StableError("after native")) to AgentState.Resuming,
         )
         timeline.appendTestCommits(StableRetry(1, "obs"))
 
@@ -91,7 +91,7 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         for (pos in listOf(finalAt, finalErr1, finalErr2)) {
             maxBound = pos
             val pred = boundedSpy.errorPredecessorAt(tClock, pos)
-            assertEquals(AgentState.AssistantFinal, pred)
+            assertEquals(AgentState.Completed.Success, pred)
             assertFalse(pred.canResumeFromErrorPredecessor)
             assertTrue(pred.canCompactFromErrorPredecessor)
         }
@@ -121,8 +121,8 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         val errorAt = storage.appendTestCommits(StableContextCompaction(encryptedContent = "c2"), StableError("fail"))
         val clock = storage.currentHead().revertClock
         assertEquals(AgentState.ToolCompleted, storage.getStateAt(clock, toolAt))
-        assertEquals(AgentState.Compacted, storage.getStateAt(clock, compactAt))
-        assertEquals(AgentState.Error, storage.getStateAt(clock, errorAt))
+        assertEquals(AgentState.Resuming, storage.getStateAt(clock, compactAt))
+        assertEquals(AgentState.Completed.Failure("fail", false), storage.getStateAt(clock, errorAt))
 
         val q = testUserMessage("Question")
         val a = testAssistantMessage("Answer")
@@ -130,7 +130,7 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
             null,
             testStateStorage().getCommitExact(0) + listOf(IndexedAgentCommit(2, q, Instant.DISTANT_PAST), IndexedAgentCommit(3, a, Instant.DISTANT_PAST)),
         )
-        assertEquals(AgentState.AssistantFinal, fork.testState())
+        assertEquals(AgentState.Completed.Success, fork.testState())
         val rows = fork.getCommitsIn(0..3, AgentCommitType.IndexTypes)
         assertEquals(listOf(2, 3), rows.map { it.index })
         assertEquals(listOf(q, a), rows.map { it.commit })
@@ -165,7 +165,7 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
             val nextAt = state.consumeSteer(listOf(dev, ans))
             assertEquals(listOf(dev, ans), storage.groupAt(nextAt))
             assertEquals(emptyList(), storage.recordsOf(AgentCommitType.UnstableSnapshot))
-            assertEquals(AgentState.AssistantFinal, storage.testState())
+            assertEquals(AgentState.Completed.Success, storage.testState())
 
             val initial = storage.getSettingsAt(nextAt)
             val turnClock = storage.currentMainTrackFrontier().turnClock
@@ -285,7 +285,7 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
             assertEquals(listOf(StableServerToolSearch(call, output), answer), paired.groupAt(at + 1).take(2))
         }
         assertEquals(emptyList(), paired.recordsOf(AgentCommitType.UnstableSnapshot))
-        assertEquals(AgentState.AssistantFinal, paired.testState())
+        assertEquals(AgentState.Completed.Success, paired.testState())
 
         val unpaired = testStateStorage()
         val q = testUserMessage("Search tools.")

@@ -905,11 +905,10 @@ private fun installSubscriptionFixture(): JsAny = installSubscriptionFixture(
     const selected = {
         agentId: 37, parentAgentId: null, rootAgentId: 37, name: 'Disconnect fixture session',
         cwd, providerConfig: { type: 'responses', ...providerConfig },
-        running: false, completionStatus: null, updatedAt: null, online: true,
-        hasPendingAsk: false, awaitingEvent: false, hasError: false,
+        state: { type: 'empty' }, updatedAt: null, online: true, hasPendingAsk: false,
     };
     const core = {
-        state: { type: 'empty' },
+        state: { value: selected.state },
         settings: { cwd, name: selected.name, runner: { type: 'responses', providerConfig } },
         settingsCommitIndex: 0, previousSettingsCwd: null, ask: null, pending: [],
         llmRequestMeta: null, latestResponseTpsSample: null, lastStreamInvalidatingIndex: null,
@@ -1028,10 +1027,10 @@ private fun installSubscriptionFixture(): JsAny = installSubscriptionFixture(
                 const { agentIds } = query();
                 if (agentIds.length !== 1 || agentIds[0] !== selected.agentId) break;
                 count('G121');
-                const { agentId, rootAgentId, parentAgentId, name, completionStatus, running, hasError } = selected;
+                const { agentId, rootAgentId, parentAgentId, name } = selected;
                 return json({ entries: [{
                     type: 'found', agentId, rootAgentId, parentAgentId, name, cwd, lifecycle,
-                    completionStatus, running, hasError,
+                    state: selected.state,
                 }] });
             }
             case '/api/session-catalog/agents/37/subagents': {

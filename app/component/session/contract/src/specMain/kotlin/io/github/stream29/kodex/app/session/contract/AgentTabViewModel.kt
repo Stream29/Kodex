@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.app.session.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -38,9 +38,9 @@ public interface AgentTabViewModel : AgentSettingsViewModel, AutoCloseable {
     public val lifecycle: StateFlow<PersistedSessionLifecycleState>
     /** Persisted root Session lifecycle (`Active | Scheduled | Archived(at)`), or null for subagents and before first metadata load. */
     public val sessionLifecycle: StateFlow<SessionLifecycle?> get() = noSessionLifecycle
-    /** Persisted subagent completion (`null` for root Sessions and Open subagents), independent of local binding and runtime turn. */
-    public val completionStatus: StateFlow<AgentCompletionOutcome?> get() = noCompletion
-    /** Whether this Agent's current frontier holds an unresolved error, independent of completion/archive. */
+    /** Result at the current durable position, for either a root or a child. */
+    public val completion: StateFlow<AgentStateValue.Completed?> get() = noCompletion
+    /** Includes a directory hint until metadata arrives. */
     public val hasError: StateFlow<Boolean> get() = noError
     /** Live display name of the immediate parent, where applicable. */
     public val parentNameFlow: StateFlow<String?> get() = noParentName
@@ -75,6 +75,6 @@ public interface AgentTabViewModel : AgentSettingsViewModel, AutoCloseable {
 }
 
 private val noSessionLifecycle: StateFlow<SessionLifecycle?> = MutableStateFlow(null)
-private val noCompletion: StateFlow<AgentCompletionOutcome?> = MutableStateFlow(null)
+private val noCompletion: StateFlow<AgentStateValue.Completed?> = MutableStateFlow(null)
 private val noError: StateFlow<Boolean> = MutableStateFlow(false)
 private val noParentName: StateFlow<String?> = MutableStateFlow(null)

@@ -763,7 +763,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                     val commits = storage.acpHistory().map { it.commit }
                     assertEquals(listOf(StableScheduleEvent(7, "Scheduled work")), commits.filterIsInstance<StableScheduleEvent>())
                     assertEquals(
-                        listOf(StableSubagentCompletedEvent(child, completionEventId = DynamicEventId.Completed(child, 0L).encode())),
+                        listOf(StableSubagentCompletedEvent(child, completionEventId = DynamicEventId.Completed(child).encode())),
                         commits.filterIsInstance<StableSubagentCompletedEvent>(),
                     )
                     assertEquals(listOf(exit), commits.filterIsInstance<StableTerminalExitedEvent>())
@@ -966,20 +966,11 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
         }
     }
 
-    test("completed children still receive background wakeups without reopening and soft-reopen on explicit resume and submit") {
+    test("completed children receive background wakeups and produce new results after resume and submit") {
         val inferences = AtomicInteger()
-        val parentTimeline = CompletableDeferred<PostgresAgentStorage>()
-        val parentTarget = CompletableDeferred<Pair<io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository, AgentId>>()
         withDualCloudBackend(stackFixture(), adminPool = adminPool(), enableWakeupWorkerB = false, clientA = {
             wakeupTestClient { prompt ->
                 inferences.incrementAndGet()
-                val (repo, parentId) = parentTarget.await()
-                // Hold the reopened child at an explicit wait rather than triggering completion recovery.
-                if (repo.getAgentRecord(parentId)?.completed == false) {
-                    parentTimeline.await().createAskUser(RequestUserInputArgs(
-                        listOf(RequestUserInputQuestion("confirm", "Confirm", "Continue?")),
-                    ))
-                }
                 emitAll(assistantFinalFlow("Handled $prompt"))
             }
         }) { ctx ->
@@ -990,12 +981,10 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             val parent = repo.createChild(root, settings.cwd, settings.runner.providerConfig).agentId
             val parentStorage = PostgresAgentStorage.open(ctx.database, parent)
             parentStorage.initialize(settings)
-            parentTarget.complete(repo to parent)
-            parentTimeline.complete(parentStorage)
             val grandchild = repo.createChild(parent, settings.cwd, settings.runner.providerConfig).agentId
             assertTrue(repo.markChildCompleted(parent).transitioned)
-            assertTrue(assertNotNull(repo.getAgentRecord(parent)).completed)
-            assertFalse(assertNotNull(repo.getAgentRecord(root)).completed)
+            assertEquals(AgentState.Completed.Success, repo.readAgentState(parent))
+            assertFalse(assertNotNull(repo.readAgentState(root)) is AgentState.Completed)
 
             val grandchildStorage = PostgresAgentStorage.open(ctx.database, grandchild)
             grandchildStorage.initialize(settings)
@@ -1014,7 +1003,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             val pending = assertIs<PendingAwait>(grandchildStorage.getUnstableAtOrNull(parkedIdx).orEmpty().single())
             val pendingAwaitId = assertNotNull(pending.awaitId)
             assertTrue(repo.markChildCompleted(grandchild).transitioned)
-            assertTrue(assertNotNull(repo.getAgentRecord(grandchild)).completed)
+            assertEquals(AgentState.Completed.Success, repo.readAgentState(grandchild))
 
             val turns = ctx.nodeA.turnStore
             val lateControls = listOf(
@@ -1059,7 +1048,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 outboxWorker.closeAndJoin()
                 outboxWorkerScope.cancel()
             }
-            assertTrue(assertNotNull(repo.getAgentRecord(parent)).completed)
+            assertEquals(AgentState.Completed.Success, repo.readAgentState(parent))
             val parentCommandIds = turns.listControlsWithVersion(parent).commands.map(TurnControl::commandId)
             assertTrue("late-completion" in parentCommandIds, parentCommandIds.toString())
             assertTrue("late-terminal" in parentCommandIds, parentCommandIds.toString())
@@ -1069,7 +1058,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             )
             assertEquals(listOf(pending), grandchildStorage.getUnstableAtOrNull(grandchildStorage.latestIndex()))
 
-            // Completed child processes background wakeups (including grandchild's outbox notice) without reopening or completion reminder.
+            // Background input starts new work; its final answer supplies the next result.
             handleCloudTurnWakeup(parent, turns, repo, turnScope = this)
             withTimeout(10.seconds) {
                 while (
@@ -1087,7 +1076,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             turns.awaitIdle(parent)
             val inferencesBeforeResume = inferences.get()
             assertTrue(inferencesBeforeResume >= 1)
-            assertTrue(assertNotNull(repo.getAgentRecord(parent)).completed)
+            assertEquals(AgentState.Completed.Success, repo.readAgentState(parent))
 
             // Seed a resumable user prompt and verify explicit interactive resume soft-reopens the child.
             parentStorage.seedCommits(StableUserMessage(listOf(ContentItem.InputText("unfinished child task"))))
@@ -1096,7 +1085,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             turns.startTurn(parent, leaseId)
             val resume = TurnControlRequests.AtEpoch(UUID.randomUUID().toString(), frontier.revertClock)
             ctx.nodeA.services.agent.resume(parent, resume)
-            assertFalse(assertNotNull(repo.getAgentRecord(parent)).completed)
+            assertFalse(assertNotNull(repo.readAgentState(parent)) is AgentState.Completed)
             handleCloudTurnWakeup(parent, turns, repo, turnScope = this)
             assertEquals(leaseId, turns.activeLease(parent))
             assertEquals(resume.commandId, assertIs<TurnControl.Resume>(turns.listControlsWithVersion(parent).commands.single()).commandId)
@@ -1107,15 +1096,15 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             turns.awaitIdle(parent)
             assertEquals(inferencesBeforeResume + 1, inferences.get())
 
-            assertTrue(repo.markChildCompleted(parent).transitioned)
+            assertFalse(repo.markChildCompleted(parent).transitioned)
             ctx.nodeA.submit(parent, "explicit child input")
-            assertFalse(assertNotNull(repo.getAgentRecord(parent)).completed)
             handleCloudTurnWakeup(parent, turns, repo, turnScope = this)
             ctx.awaitWakeupFinal(parent, "Handled explicit child input")
             turns.awaitIdle(parent)
             assertEquals(inferencesBeforeResume + 2, inferences.get())
             assertEquals(parent, assertNotNull(repo.getAgentRecord(grandchild)).parentAgentId)
-            assertTrue(assertNotNull(repo.getAgentRecord(grandchild)).completed)
+            assertEquals(AgentState.Completed.Success, repo.readAgentState(parent))
+            assertEquals(AgentState.Completed.Success, repo.readAgentState(grandchild))
             assertEquals(TurnState.NotActive, turns.getTurnState(parent))
         }
     }
@@ -1344,7 +1333,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 val childId = withContext(Dispatchers.IO) {
                     ctx.database.transaction {
                         val nextId = AgentsTable.insertReturning(listOf(AgentsTable.agentId)) {
-                            it[rootAgentId] = agentId.value
+                            it[sessionType] = "Subagent"
                             it[parentAgentId] = agentId.value
                             it[cwdEnvironment] = TurnControlDaemonId.value
                             it[cwdPath] = "/scenario-1"

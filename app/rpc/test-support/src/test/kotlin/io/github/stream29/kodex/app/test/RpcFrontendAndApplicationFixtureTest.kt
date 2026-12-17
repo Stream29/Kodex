@@ -19,7 +19,7 @@ import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
@@ -55,7 +55,7 @@ val rpcFrontendAndApplicationFixtureTest by testSuite(compartment = { TestCompar
                 val persisted = assertNotNull(draft.submit(rev))
                 val agent = persisted.agent.filterNotNull().first()
                 assertEquals(AgentTabRole.Root, persisted.role.value)
-                agent.state.first { it == AgentStateSnapshot.AssistantFinal }
+                agent.state.first { it.value == AgentStateValue.Completed.Success }
                 agent.turnState.first { it == TurnState.NotActive }
 
                 val head = services.agent.observeHead(persisted.agentId).first()
@@ -167,7 +167,7 @@ val rpcFrontendAndApplicationFixtureTest by testSuite(compartment = { TestCompar
                         vm.submitNewSession(vm.newSession.composer.state.value.revision),
                     ).tab
                     val agent = tab.agent.filterNotNull().first()
-                    agent.state.first { it == AgentStateSnapshot.AssistantFinal }
+                    agent.state.first { it.value == AgentStateValue.Completed.Success }
                     agent.turnState.first { it == TurnState.NotActive }
 
                     val (recordedStopHook, stopPayloadJson) = recordedHooks

@@ -8,7 +8,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.encode
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -25,7 +24,6 @@ import io.github.stream29.kodex.agentstorage.postgres.eventrouter.retireEventsIn
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
 import io.github.stream29.kodex.agentstorage.postgres.normalizeToPostgresMicros
 import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
-import io.github.stream29.kodex.agentstorage.postgres.readEffectiveCompletion
 import io.github.stream29.kodex.agentstorage.postgres.reopenAgentInTransaction
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
@@ -111,7 +109,7 @@ internal object PostgresAgentRecords {
             )
             .where { AgentsTable.agentId eq agentId.value }
             .singleOrNull()
-            ?.let { row -> lookupRootAgentId(agentId)?.let { root -> row.toStoredAgent(root, completionOutcome(agentId)) } }
+            ?.let { row -> lookupRootAgentId(agentId)?.let { root -> row.toStoredAgent(root) } }
 
     fun JdbcTransaction.createRoot(
         cwd: AgentCwd,
@@ -178,7 +176,7 @@ internal object PostgresAgentRecords {
             .where { AgentsTable.agentId eq parentAgentId.value }
             .forUpdate()
             .singleOrNull()
-            ?.let { row -> lookupRootAgentId(parentAgentId)?.let { root -> row.toStoredAgent(root, completionOutcome(parentAgentId)) } }
+            ?.let { row -> lookupRootAgentId(parentAgentId)?.let { root -> row.toStoredAgent(root) } }
             ?: return null
         if (locked.rootAgentId != initialRootId) {
             throw LockOrderDriftException("Parent Agent $parentAgentId root changed from $initialRootId to ${locked.rootAgentId.value}.")
@@ -302,8 +300,7 @@ internal object PostgresAgentRecords {
                 }
                 if (plan.agentIds.any { id ->
                         val child = lockedAgents[id]
-                        child == null || child.parentAgentId == null || child.turnClock.value != 0L ||
-                            completionOutcome(child.agentId) != null
+                        child == null || child.parentAgentId == null || child.turnClock.value != 0L
                     }
                 ) {
                     return@retireEventsInStrictOrder false
@@ -325,12 +322,8 @@ internal object PostgresAgentRecords {
         reopenAgentInTransaction(agentId)
 }
 
-private fun JdbcTransaction.completionOutcome(agentId: AgentId): AgentCompletionOutcome? =
-    (connection.connection as Connection).readEffectiveCompletion(agentId)?.outcome
-
-private fun ResultRow.toStoredAgent(rootId: AgentId, outcome: AgentCompletionOutcome? = null): StoredAgent = StoredAgent(
+private fun ResultRow.toStoredAgent(rootId: AgentId): StoredAgent = StoredAgent(
     agentId = AgentId(this[AgentsTable.agentId]),
     rootAgentId = rootId,
     parentAgentId = this[AgentsTable.parentAgentId]?.let(::AgentId),
-    completionStatus = outcome,
 )

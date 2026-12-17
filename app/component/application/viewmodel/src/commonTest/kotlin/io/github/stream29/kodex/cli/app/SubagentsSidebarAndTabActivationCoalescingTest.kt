@@ -42,6 +42,7 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.SubagentSummary
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.SubagentsQuery
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import kotlinx.coroutines.CancellationException
@@ -501,13 +502,10 @@ private fun sampleChild(id: Int, name: String) = SubagentSummary(
     name = name,
     cwd = AgentCwd("env-1", "/repo"),
     providerConfig = AgentProviderConfig.Responses("p", OpenAiModelId("m")),
-    running = false,
+    state = AgentStateValue.Empty,
     hasPendingAsk = false,
-    awaitingEvent = false,
-    completionStatus = null,
     updatedAt = null,
     online = true,
-    hasError = false,
 )
 
 private fun sampleSettings() = KodexAgentSettings(

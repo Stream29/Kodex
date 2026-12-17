@@ -5,12 +5,14 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
 import io.github.stream29.kodex.agentstorage.cleanmodels.encode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentReopened
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -32,6 +34,7 @@ import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventRe
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.lockDynamicEventsAscending
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.outboxReadyChannel
 import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
+import io.github.stream29.kodex.agentstorage.postgres.markAgentCompletedInTransaction
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -175,24 +178,24 @@ val postgresAskUserAnswerTransactionTest by testSuite(compartment = { TestCompar
     }
 
     for (mode in AskUserDeliveryMode.entries) {
-        test("root $mode answer unarchives without touching completion_status; duplicate answer after re-archive is a no-op") {
+        test("root $mode answer unarchives without changing execution state; duplicate answer after re-archive is a no-op") {
             withPostgresAgent { db, storage ->
                 val ask = storage.createAskUser(pgQuestions, deliveryMode = mode)
                 db.transaction {
-                    exec("UPDATE sessions SET archived_at = TIMESTAMPTZ '2026-01-01T00:00:00Z' WHERE root_agent_id = 17")
+                    exec("UPDATE agents SET session_type = 'Root.Archived', archived_at = TIMESTAMPTZ '2026-01-01T00:00:00Z' WHERE agent_id = 17")
                 }
 
                 val transaction = postgresAskUserAnswerTransaction()
                 assertEquals(pgResponse, transaction.answer(storage, ask.askId, pgResponse).answer?.response)
-                assertEquals(null to null, db.readRootStatus(AgentId(17)))
+                assertEquals("empty" to null, db.readRootStatus(AgentId(17)))
 
                 // Re-archive; answering the same askId again must throw without mutating archived_at.
                 db.transaction {
-                    exec("UPDATE sessions SET archived_at = TIMESTAMPTZ '2026-01-02T00:00:00Z' WHERE root_agent_id = 17")
+                    exec("UPDATE agents SET session_type = 'Root.Archived', archived_at = TIMESTAMPTZ '2026-01-02T00:00:00Z' WHERE agent_id = 17")
                 }
                 assertFailsWith<AskUserAlreadyAnswered> { transaction.answer(storage, ask.askId, pgResponse) }
                 val (statusAfterDup, archivedAfterDup) = db.readRootStatus(AgentId(17))
-                assertNull(statusAfterDup)
+                assertEquals("empty", statusAfterDup)
                 assertNotNull(archivedAfterDup)
             }
         }
@@ -203,8 +206,8 @@ val postgresAskUserAnswerTransactionTest by testSuite(compartment = { TestCompar
             db.transaction {
                 exec(
                     """
-                    INSERT INTO agents (agent_id, root_agent_id, parent_agent_id, cwd_environment, cwd_path, provider_config)
-                    VALUES (18, 17, 17, 'test-env', '/work', '{"type":"acp","clientConfigId":"test-acp"}')
+                    INSERT INTO agents (agent_id, session_type, parent_agent_id, name, cwd_environment, cwd_path, provider_config)
+                    VALUES (18, 'Subagent', 17, 'child', 'test-env', '/work', '{"type":"acp","clientConfigId":"test-acp"}')
                     """.trimIndent(),
                 )
             }
@@ -212,20 +215,22 @@ val postgresAskUserAnswerTransactionTest by testSuite(compartment = { TestCompar
             childStorage.initialize(pgTestSettings("child"))
             val ask = childStorage.createAskUser(pgQuestions, deliveryMode = AskUserDeliveryMode.SteerTurn)
             db.transaction {
-                exec("UPDATE agents SET completion_status = 'success' WHERE agent_id = 18")
-                exec("UPDATE sessions SET archived_at = TIMESTAMPTZ '2026-01-01T00:00:00Z' WHERE root_agent_id = 17")
+                val result = markAgentCompletedInTransaction(childStorage.agentId, AgentCompletionOutcome.Success, null, db.config.schema)
+                assertTrue(assertNotNull(result).transitioned)
+                exec("UPDATE agents SET session_type = 'Root.Archived', archived_at = TIMESTAMPTZ '2026-01-01T00:00:00Z' WHERE agent_id = 17")
             }
 
             val transaction = postgresAskUserAnswerTransaction()
             assertEquals(pgResponse, transaction.answer(childStorage, ask.askId, pgResponse).answer?.response)
 
             val childStatus = db.suspendTransaction {
-                exec("SELECT completion_status FROM agents WHERE agent_id = 18") { rows ->
+                exec("SELECT agent_history_frontier(18)") { rows ->
                     check(rows.next())
                     rows.getString(1)
                 }
             }
-            assertNull(childStatus)
+            assertEquals("resuming", childStatus)
+            assertEquals(StableAgentReopened(), childStorage.getCommitExact(childStorage.latestIndex() - 1).single().commit)
             val (_, rootArchivedAt) = db.readRootStatus(AgentId(17))
             assertNotNull(rootArchivedAt, "Child answer must not unarchive the root session")
         }
@@ -252,12 +257,11 @@ private suspend fun PostgresDatabase.event(id: String) = suspendTransaction {
     lockDynamicEventsAscending(listOf(id)).getValue(id)
 }
 
-private suspend fun PostgresDatabase.readRootStatus(rootAgentId: AgentId): Pair<String?, String?> = suspendTransaction {
+private suspend fun PostgresDatabase.readRootStatus(rootAgentId: AgentId): Pair<String, String?> = suspendTransaction {
     checkNotNull(exec(
         """
-        SELECT a.completion_status, s.archived_at::text
-        FROM agents a JOIN sessions s ON s.root_agent_id = a.agent_id
-        WHERE a.agent_id = ${rootAgentId.value}
+        SELECT agent_history_frontier(agent_id), archived_at::text
+        FROM agents WHERE agent_id = ${rootAgentId.value} AND parent_agent_id IS NULL
         """.trimIndent(),
     ) { rows ->
         check(rows.next())
@@ -315,11 +319,10 @@ private suspend fun withPostgresAgent(block: suspend (PostgresDatabase, Postgres
                 db.transaction {
                     exec(
                         """
-                        INSERT INTO agents (agent_id, root_agent_id, cwd_environment, cwd_path, provider_config)
-                        VALUES (17, 17, 'test-env', '/work', '{"type":"acp","clientConfigId":"test-acp"}')
+                        INSERT INTO agents (agent_id, session_type, name, cwd_environment, cwd_path, provider_config)
+                        VALUES (17, 'Root.Active', 'root', 'test-env', '/work', '{"type":"acp","clientConfigId":"test-acp"}')
                         """.trimIndent(),
                     )
-                    exec("INSERT INTO sessions (root_agent_id) VALUES (17)")
                 }
                 val storage = PostgresAgentStorage.open(db, AgentId(17))
                 storage.initialize(pgTestSettings("root"))

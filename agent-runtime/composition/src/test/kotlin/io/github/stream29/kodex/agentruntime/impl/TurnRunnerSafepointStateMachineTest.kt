@@ -814,10 +814,10 @@ private fun projectPhase(state: AgentState): ObservedPhase = when (state) {
     is AgentState.ToolPending -> ObservedPhase.ToolPending
     is AgentState.AwaitPending -> ObservedPhase.AwaitPending
     AgentState.ToolCompleted -> ObservedPhase.ToolCompleted
-    AgentState.AssistantFinal -> ObservedPhase.AssistantFinal
+    AgentState.Completed.Success -> ObservedPhase.AssistantFinal
     AgentState.AssistantCommentary -> error("Unexpected AssistantCommentary in safepoint suite")
-    AgentState.Compacted -> error("Unexpected Compacted in safepoint suite")
-    AgentState.Error -> ObservedPhase.Error
+    AgentState.Resuming -> error("Unexpected Resuming in safepoint suite")
+    is AgentState.Completed.Failure -> ObservedPhase.Error
 }
 
 private fun pendingPlanForTest(id: String) = PendingPlanUpdate(

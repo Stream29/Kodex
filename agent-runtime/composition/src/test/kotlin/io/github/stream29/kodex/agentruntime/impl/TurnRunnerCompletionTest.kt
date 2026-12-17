@@ -17,7 +17,7 @@ import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
@@ -74,25 +74,20 @@ import kotlin.time.Instant
 private val completionRequired = ResumeReason.SubagentCompletionRequired
 
 val turnRunnerCompletionTest by testSuite {
-    test("ACP samples again after a final answer, then a silent completion finishes without error") {
+    test("ACP parks immediately after a committed final answer") {
         coroutineScope {
             val turns = mutableListOf<ProviderTurn>()
-            var outcome: AgentCompletionOutcome? = null
             val provider = ScriptedProvider { turn ->
                 turns += turn
-                when (turns.size) {
-                    1 -> append(listOf(finalAnswer()))
-                    2 -> outcome = AgentCompletionOutcome.Success
-                    else -> error("Completed ACP child must not sample again")
-                }
+                check(turns.size == 1) { "Completed ACP child must not sample again" }
+                append(listOf(finalAnswer()))
                 RequestFinish.Finish
             }
             fixture(storage = acpStorage(), acpFactory = AcpProviderFactory { _, _, _, _ -> provider },
-                isSubagent = true, readCompletionStatus = { outcome },
+                isSubagent = true,
             ) { f ->
                 f.drain(steer("finish the task"))
-                assertEquals(listOf(null, completionRequired), turns.map { it.resumeReason })
-                assertEquals(null, turns.last().beforeInputsIndex)
+                assertEquals(null, turns.single().resumeReason)
                 f.assertCompletionQuiet()
             }
         }
@@ -103,7 +98,7 @@ val turnRunnerCompletionTest by testSuite {
             var samples = 0
             val acp = ScriptedProvider { ++samples; RequestFinish.Skipped }
             fixture(storage = acpStorage(), acpFactory = AcpProviderFactory { _, _, _, _ -> acp },
-                isSubagent = true, readCompletionStatus = { null },
+                isSubagent = true, readAgentState = { null },
             ) { f ->
                 f.drain(TurnControl.Resume("empty"), steer("skip this request"))
                 assertEquals(1, samples)
@@ -112,7 +107,7 @@ val turnRunnerCompletionTest by testSuite {
         }
     }
 
-    test("ordinary root finish and subsequent empty wake do not query completion status") {
+    test("ordinary root finish and subsequent empty wake do not reread agent state") {
         coroutineScope {
             var reads = 0
             var samples = 0
@@ -120,7 +115,7 @@ val turnRunnerCompletionTest by testSuite {
                 ++samples
                 append(listOf(finalAnswer()))
                 RequestFinish.Finish
-            }, readCompletionStatus = { ++reads; null }) { f ->
+            }, readAgentState = { ++reads; null }) { f ->
                 f.drain(steer("root input"))
                 f.drain()
                 assertEquals(1, samples)
@@ -135,7 +130,7 @@ val turnRunnerCompletionTest by testSuite {
             val reasons = mutableListOf<ResumeReason?>()
             val order = mutableListOf<String>()
             var readsAfterFinish = 0
-            var outcome: AgentCompletionOutcome? = null
+            var outcome: AgentState? = null
             lateinit var f: RuntimeFixture
             val provider = compactingProvider { turn ->
                 reasons += turn.resumeReason
@@ -147,21 +142,21 @@ val turnRunnerCompletionTest by testSuite {
                     2 -> {
                         if (mode == "compact_and_resume") {
                             order += "resume sample"
-                            append(listOf(finalAnswer()))
+                            append(listOf(unfinishedAnswer()))
                         } else {
                             order += "completion sample"
-                            outcome = AgentCompletionOutcome.Success
+                            outcome = AgentState.Completed.Success
                         }
                     }
                     3 -> {
                         order += "completion sample"
-                        outcome = AgentCompletionOutcome.Success
+                        outcome = AgentState.Completed.Success
                     }
                     else -> error("Unexpected sampling")
                 }
                 RequestFinish.Finish
             }.also { it.onCompact = { order += "compact" } }
-            fixture(provider, isSubagent = true, readCompletionStatus = {
+            fixture(provider, isSubagent = true, readAgentState = {
                 if (mode != "aborted" && reasons.size == 1 && ++readsAfterFinish == 2) {
                     f.store.enqueueControl(testAgent, TurnControl.Compact("compact-before-send", null))
                     if (mode == "compact_and_resume") {
@@ -194,22 +189,22 @@ val turnRunnerCompletionTest by testSuite {
     test("a real finish survives queued compaction and execution reconfiguration") {
         coroutineScope {
             val reasons = mutableListOf<ResumeReason?>()
-            var outcome: AgentCompletionOutcome? = null
+            var outcome: AgentState? = null
             lateinit var f: RuntimeFixture
             val provider = compactingProvider { turn ->
                 reasons += turn.resumeReason
                 when (reasons.size) {
                     1 -> {
-                        append(listOf(finalAnswer()))
+                        append(listOf(unfinishedAnswer()))
                         f.store.enqueueControl(testAgent, TurnControl.Compact("after-finish", null))
                         f.store.enqueueControl(testAgent, reconfigureCompletionTest())
                     }
-                    2 -> outcome = AgentCompletionOutcome.Success
+                    2 -> outcome = AgentState.Completed.Success
                     else -> error("Unexpected sampling")
                 }
                 RequestFinish.Finish
             }
-            fixture(provider, isSubagent = true, readCompletionStatus = { outcome }) { runtime ->
+            fixture(provider, isSubagent = true, readAgentState = { outcome }) { runtime ->
                 f = runtime
                 f.drain(steer("initial"))
                 assertEquals(listOf(null, completionRequired), reasons)
@@ -223,7 +218,7 @@ val turnRunnerCompletionTest by testSuite {
         for (input in listOf("ask", "await", "steer")) coroutineScope {
             val turns = mutableListOf<ProviderTurn>()
             var readsAfterFinish = 0
-            var outcome: AgentCompletionOutcome? = null
+            var outcome: AgentState? = null
             lateinit var f: RuntimeFixture
             val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("next", "Next step", "Which next step?")))
             val await = pendingAwait("parked")
@@ -231,12 +226,12 @@ val turnRunnerCompletionTest by testSuite {
             fixture(ScriptedProvider { turn ->
                 turns += turn
                 when (turns.size) {
-                    1 -> append(listOf(finalAnswer()))
-                    2 -> outcome = AgentCompletionOutcome.Success
+                    1 -> append(listOf(unfinishedAnswer()))
+                    2 -> outcome = AgentState.Completed.Success
                     else -> error("Unexpected sampling")
                 }
                 RequestFinish.Finish
-            }, isSubagent = true, readCompletionStatus = {
+            }, isSubagent = true, readAgentState = {
                 if (turns.size == 1) when (++readsAfterFinish) {
                     1 -> if (input == "await") {
                         val activeLease = (f.store.getTurnState(testAgent) as TurnState.Active).leaseId.value
@@ -273,13 +268,13 @@ val turnRunnerCompletionTest by testSuite {
     test("only a deferred completion request retains its reason across a concurrent reconfiguration") {
         for (acp in listOf(false, true)) for (result in listOf(RequestFinish.Deferred, RequestFinish.Continue)) coroutineScope {
             val turns = mutableListOf<ProviderTurn>()
-            var outcome: AgentCompletionOutcome? = null
+            var outcome: AgentState? = null
             lateinit var f: RuntimeFixture
             val provider = ScriptedProvider { turn ->
                 turns += turn
                 when (turns.size) {
                     1 -> {
-                        append(listOf(finalAnswer()))
+                        append(listOf(unfinishedAnswer()))
                         RequestFinish.Finish
                     }
                     2 -> {
@@ -293,7 +288,7 @@ val turnRunnerCompletionTest by testSuite {
                         result
                     }
                     3 -> {
-                        outcome = AgentCompletionOutcome.Success
+                        outcome = AgentState.Completed.Success
                         RequestFinish.Finish
                     }
                     else -> error("Unexpected sampling")
@@ -301,7 +296,7 @@ val turnRunnerCompletionTest by testSuite {
             }
             fixture(provider, storage = if (acp) acpStorage() else InMemoryKodexAgentStorage(testSettings, testAgent),
                 acpFactory = if (acp) AcpProviderFactory { _, _, _, _ -> provider } else null,
-                isSubagent = true, readCompletionStatus = { outcome },
+                isSubagent = true, readAgentState = { outcome },
             ) { runtime ->
                 f = runtime
                 f.drain(steer("initial"))
@@ -329,7 +324,7 @@ val turnRunnerCompletionTest by testSuite {
                         else -> error("Unexpected sampling")
                     }
                 }
-                fixture(provider, isSubagent = true, readCompletionStatus = { null }) { runtime ->
+                fixture(provider, isSubagent = true, readAgentState = { null }) { runtime ->
                     f = runtime
                     f.drain(steer("initial"))
                     assertEquals(16, samples)
@@ -344,7 +339,7 @@ val turnRunnerCompletionTest by testSuite {
                     ++samples
                     RequestFinish.Deferred
                 }
-                fixture(provider, isSubagent = true, readCompletionStatus = { null }) { f ->
+                fixture(provider, isSubagent = true, readAgentState = { null }) { f ->
                     val failure = assertFailsWith<IllegalStateException> { f.drain(steer("initial")) }
                     assertTrue(failure.message.orEmpty().contains("no progress"))
                     assertEquals(8, samples)
@@ -356,7 +351,7 @@ val turnRunnerCompletionTest by testSuite {
     test("deferred completion reminder never arms ordinary continuation if completed or ask opens during reconfiguration") {
         for (interrupter in listOf("complete", "ask")) coroutineScope {
             val turns = mutableListOf<ProviderTurn>()
-            var outcome: AgentCompletionOutcome? = null
+            var outcome: AgentState? = null
             lateinit var f: RuntimeFixture
             val askQuestions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q1", "Check", "Proceed?")))
             val hooks = object : ExecutionReconfigureHooks by ExecutionReconfigureHooks.NoOp {
@@ -366,7 +361,7 @@ val turnRunnerCompletionTest by testSuite {
                     applied: KodexAgentSettings,
                     continuationReused: Boolean,
                 ) {
-                    if (interrupter == "complete") outcome = AgentCompletionOutcome.Success
+                    if (interrupter == "complete") outcome = AgentState.Completed.Success
                     else f.storage.createAskUser(askQuestions)
                 }
             }
@@ -374,7 +369,7 @@ val turnRunnerCompletionTest by testSuite {
                 turns += turn
                 when (turns.size) {
                     1 -> {
-                        append(listOf(finalAnswer()))
+                        append(listOf(unfinishedAnswer()))
                         RequestFinish.Finish
                     }
                     2 -> {
@@ -389,7 +384,7 @@ val turnRunnerCompletionTest by testSuite {
                     else -> error("Deferred reminder must not fall back to an ordinary continuation sample ($interrupter)")
                 }
             }
-            fixture(provider, reconfigureHooks = hooks, isSubagent = true, readCompletionStatus = { outcome }) { runtime ->
+            fixture(provider, reconfigureHooks = hooks, isSubagent = true, readAgentState = { outcome }) { runtime ->
                 f = runtime
                 f.drain(steer("initial"))
                 assertEquals(listOf(null, completionRequired), turns.map { it.resumeReason })
@@ -401,13 +396,13 @@ val turnRunnerCompletionTest by testSuite {
     test("R10: reconfigure settling an await revokes any pending completion reminder and resumes with ExecutionReconfigured") {
         coroutineScope {
             val turns = mutableListOf<ProviderTurn>()
-            var outcome: AgentCompletionOutcome? = null
+            var outcome: AgentState? = null
             lateinit var f: RuntimeFixture
             val provider = ScriptedProvider { turn ->
                 turns += turn
                 when (turns.size) {
                     1 -> {
-                        append(listOf(finalAnswer()))
+                        append(listOf(unfinishedAnswer()))
                         RequestFinish.Finish
                     }
                     2 -> {
@@ -417,14 +412,14 @@ val turnRunnerCompletionTest by testSuite {
                         RequestFinish.Deferred
                     }
                     3 -> {
-                        outcome = AgentCompletionOutcome.Success
+                        outcome = AgentState.Completed.Success
                         append(listOf(finalAnswer()))
                         RequestFinish.Finish
                     }
                     else -> error("Unexpected extra sample after reminder revocation")
                 }
             }
-            fixture(provider, isSubagent = true, readCompletionStatus = { outcome }) { runtime ->
+            fixture(provider, isSubagent = true, readAgentState = { outcome }) { runtime ->
                 f = runtime
                 f.drain(steer("initial"))
                 assertEquals(
@@ -467,7 +462,7 @@ val turnRunnerCompletionTest by testSuite {
                         }
                         val runtime = runtimeForTest(
                             storage, store, catalog, client, provider = provider,
-                            isSubagent = true, readCompletionStatus = { null },
+                            isSubagent = true, readAgentState = { null },
                         )
                         rawStore.enqueueControl(testAgent, steer("ask and finish"))
                         runtime.drainControls()
@@ -487,7 +482,7 @@ val turnRunnerCompletionTest by testSuite {
                 f.store.enqueueControl(testAgent, TurnControl.Compact("compact-after-clear", null))
                 RequestFinish.Finish
             }
-            fixture(provider, isSubagent = true, readCompletionStatus = { null }) { runtime ->
+            fixture(provider, isSubagent = true, readAgentState = { null }) { runtime ->
                 f = runtime
                 f.drain(steer("initial"))
                 assertEquals(1, samples)
@@ -501,13 +496,13 @@ val turnRunnerCompletionTest by testSuite {
         coroutineScope {
             val enteredReminder = CompletableDeferred<Unit>()
             val finishReminder = CompletableDeferred<Unit>()
-            var outcome: AgentCompletionOutcome? = null
+            var outcome: AgentState? = null
             val reasons = mutableListOf<ResumeReason?>()
             val provider = ScriptedProvider { turn ->
                 reasons += turn.resumeReason
                 when (reasons.size) {
                     1 -> {
-                        append(listOf(finalAnswer()))
+                        append(listOf(unfinishedAnswer()))
                         RequestFinish.Finish
                     }
                     2 -> {
@@ -519,11 +514,11 @@ val turnRunnerCompletionTest by testSuite {
                     else -> error("Completed subagent must not trigger a second reminder")
                 }
             }
-            fixture(provider, isSubagent = true, readCompletionStatus = { outcome }) { f ->
+            fixture(provider, isSubagent = true, readAgentState = { outcome }) { f ->
                 val worker = async { f.drain(steer("initial")) }
                 try {
                     withTimeout(5_000) { enteredReminder.await() }
-                    outcome = AgentCompletionOutcome.Success
+                    outcome = AgentState.Completed.Success
                 } finally {
                     finishReminder.complete(Unit)
                 }
@@ -536,17 +531,17 @@ val turnRunnerCompletionTest by testSuite {
 
     test("an already completed subagent still samples from Steer, background events, Resume, and Continue without reminder") {
         for (initiallyCompleted in listOf(true, false)) coroutineScope {
-            var outcome = AgentCompletionOutcome.Failure.takeIf { initiallyCompleted }
+            var outcome = AgentState.Completed.Failure("failed", cancelled = false).takeIf { initiallyCompleted }
             val turns = mutableListOf<ProviderTurn>()
             fixture(ScriptedProvider { turn ->
                 turns += turn
-                outcome = AgentCompletionOutcome.Failure
+                outcome = AgentState.Completed.Failure("failed", cancelled = false)
                 if (turns.size == 1) RequestFinish.Continue
                 else {
                     append(listOf(finalAnswer()))
                     RequestFinish.Finish
                 }
-            }, isSubagent = true, readCompletionStatus = { outcome }) { f ->
+            }, isSubagent = true, readAgentState = { outcome }) { f ->
                 f.storage.append(steer("existing replayable input").events.single())
                 val background = TurnControl.Steer("bg-child", events = listOf(StableSubagentCompletedEvent(AgentId(202))))
                 f.drain(steer("ordinary input"))
@@ -570,7 +565,7 @@ val turnRunnerCompletionTest by testSuite {
     test("completion, Stop, and execution failure never close the ACP bridge registry") {
         for (mode in listOf("idle_complete", "stop", "execution_failure")) coroutineScope {
             val backing = acpStorage()
-            var outcome: AgentCompletionOutcome? = if (mode == "idle_complete") AgentCompletionOutcome.Success else null
+            var outcome: AgentState? = if (mode == "idle_complete") AgentState.Completed.Success else null
             val storage = object : MutableKodexAgentStorage by backing {
                 override suspend fun commitIfAt(
                     revertClock: RevertClock,
@@ -586,7 +581,7 @@ val turnRunnerCompletionTest by testSuite {
                     revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough, expectedLeaseId, pendingDrafts, sourceEventIds,
                 ).also {
                     // Simulate a subagent concurrently marked completed when StableError lands.
-                    if (commits.any { it is StableError }) outcome = AgentCompletionOutcome.Failure
+                    if (commits.any { it is StableError }) outcome = AgentState.Completed.Failure("failed", cancelled = false)
                 }
             }
             val entered = CompletableDeferred<Unit>()
@@ -599,7 +594,7 @@ val turnRunnerCompletionTest by testSuite {
                         RequestFinish.Finish
                     }
                     else -> if (turn.resumeReason != completionRequired) {
-                        append(listOf(finalAnswer()))
+                        append(listOf(unfinishedAnswer()))
                         RequestFinish.Finish
                     } else {
                         entered.complete(Unit)
@@ -614,7 +609,7 @@ val turnRunnerCompletionTest by testSuite {
                 acpFactory = AcpProviderFactory { _, _, _, _ -> provider },
                 acpBridgeRegistry = registry,
                 isSubagent = true,
-                readCompletionStatus = { outcome },
+                readAgentState = { outcome },
             ) { f ->
                 if (mode == "idle_complete") {
                     f.drain(steer("completed subagent still runs"))
@@ -649,6 +644,10 @@ internal fun acpStorage() =
 
 internal fun finalAnswer() = StableAssistantMessage(
     listOf(ContentItem.OutputText("finished model output")), phase = MessagePhase.FinalAnswer,
+)
+
+private fun unfinishedAnswer() = StableAssistantMessage(
+    listOf(ContentItem.OutputText("work in progress")), phase = MessagePhase.Commentary,
 )
 
 internal suspend fun RuntimeFixture.drain(vararg commands: TurnControl) {

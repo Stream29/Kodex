@@ -84,19 +84,14 @@ val v9MigrationConservationTest by testSuite {
             assertEquals(1L, db.scalarLongV10(
                 "SELECT count(*) FROM dynamic_events WHERE event_id = 'agent:2:completed:0' AND occurred_at IS NOT NULL",
             ))
-            val reopened = db.transaction { reopenAgentWithEpochInTransaction(AgentId(2)) }
-            assertTrue(reopened.transitioned)
-            assertEquals("agent:2:completed:1", reopened.completionEventId)
-            val retry = db.transaction { reopenAgentWithEpochInTransaction(AgentId(2)) }
-            assertFalse(retry.transitioned)
-            assertEquals(reopened.completionEventId, retry.completionEventId)
-            assertEquals(4L, db.scalarLongV10("SELECT count(*) FROM dynamic_events"))
-            assertEquals(3L, db.scalarLongV10("SELECT count(*) FROM event_interests"))
-            assertEquals(3L, db.scalarLongV10(
+            // Check the v10 migration output before any runtime command modifies it.
+            assertEquals(3L, db.scalarLongV10("SELECT count(*) FROM dynamic_events"))
+            assertEquals(2L, db.scalarLongV10("SELECT count(*) FROM event_interests"))
+            assertEquals(2L, db.scalarLongV10(
                 """SELECT count(*) FROM dynamic_events JOIN event_interests USING (event_id)
                    WHERE occurred_at IS NULL AND owner_agent_id = 1 AND (
                        (event_id = 'agent:1:ask:7:3:resolved' AND owner_epoch = 7)
-                       OR (event_id IN ('schedule:1:fired:1', 'agent:2:completed:1') AND owner_epoch IS NULL)
+                       OR (event_id = 'schedule:1:fired:1' AND owner_epoch IS NULL)
                    )""",
             ))
             assertEquals(0L, db.scalarLongV10("SELECT count(*) FROM pg_wakeup_outbox"))

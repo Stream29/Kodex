@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import kotlinx.serialization.SerialName
@@ -137,10 +137,11 @@ public sealed interface TabLookup {
         public val name: String?,
         public val cwd: AgentCwd,
         public val lifecycle: SessionLifecycle?,
-        public val completionStatus: AgentCompletionOutcome?,
-        public val running: Boolean,
-        public val hasError: Boolean,
-    ) : TabLookup
+        public val state: AgentStateValue,
+    ) : TabLookup {
+        public val running: Boolean get() = state is AgentStateValue.Running
+        public val hasError: Boolean get() = state.hasError
+    }
 
     @Serializable
     @SerialName("not_found")

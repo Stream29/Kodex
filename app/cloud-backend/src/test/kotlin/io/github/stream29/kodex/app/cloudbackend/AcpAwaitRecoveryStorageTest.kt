@@ -81,13 +81,10 @@ private suspend fun withAcpRecovery(
             assertEquals(17, (connection.connection as Connection).metaData.databaseMajorVersion)
             AgentsTable.insert {
                 it[agentId] = agent.value
-                it[rootAgentId] = agent.value
+                it[sessionType] = "Root.Active"
                 it[cwdEnvironment] = TurnControlDaemonId.value
                 it[cwdPath] = cwd.path
                 it[providerConfig] = config
-            }
-            SessionsTable.insert {
-                it[rootAgentId] = agent.value
             }
         }
         val storage = PostgresAgentStorage.open(db, agent)

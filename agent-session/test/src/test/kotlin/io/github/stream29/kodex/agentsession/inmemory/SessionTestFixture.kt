@@ -32,4 +32,4 @@ internal suspend fun InMemoryKodexSessionRepository.createInitialized(settings: 
     create(settings.cwd, settings.runner.providerConfig).also { checkNotNull(storageOrNull(it)).initialize(settings) }
 
 internal suspend fun KodexAgentStorage.projectState() =
-    currentMainTrackFrontier().let { getStateAt(it.revertClock, it.mainTrackIndex) }
+    currentHead().let { getStateAt(it.revertClock, it.headIndex) }

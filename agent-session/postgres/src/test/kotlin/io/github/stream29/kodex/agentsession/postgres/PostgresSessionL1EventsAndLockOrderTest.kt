@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentsession.postgres
 
+import io.github.stream29.kodex.agentstate.contract.AgentState
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
@@ -106,57 +108,51 @@ private fun JdbcTransaction.schedule(root: AgentId): String {
 }
 
 val postgresSessionL1EventsAndLockOrderTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("only a real reopen advances the child epoch; revert preserves it and fork starts at zero") {
+    test("reopen keeps the stable completion address; revert and fork project the retained history") {
         withRepository { db, repo ->
             val root = repo.create(cwd, provider)
             val child = repo.createChild(root, cwd, provider)
             val id = child.agentId
             val storage = db.initialized(id)
-            assertEquals(0L, child.completionEpoch)
+            val initialState = repo.readAgentState(id)
             val first = repo.completeAgent(id, AgentCompletionOutcome.Success, null)
             assertTrue(first.transitioned)
-            assertEquals(0L, first.completionEpoch)
-            assertEquals("agent:${id.value}:completed:0", first.completionEventId)
+            assertEquals("agent:${id.value}:completed", first.completionEventId)
             assertEquals(first.copy(transitioned = false), repo.completeAgent(id, AgentCompletionOutcome.Failure, "ignored"))
             val reopened = repo.reopenAgentWithResult(id)
             assertTrue(reopened.transitioned)
-            assertEquals(1L, reopened.completionEpoch)
-            assertEquals("agent:${id.value}:completed:1", reopened.completionEventId)
+            assertEquals(AgentState.Resuming, repo.readAgentState(id))
+            assertEquals(first.completionEventId, reopened.completionEventId)
             assertFalse(repo.reopenAgentWithResult(id).transitioned)
             db.transaction {
-                assertEquals(listOf(root.value.toString()), strings(
+                assertEquals(emptyList(), strings(
                     "SELECT owner_agent_id FROM event_interests WHERE event_id = '${reopened.completionEventId}'",
                 ))
-                assertEquals(listOf(assertNotNull(first.completionEventId)), strings("SELECT event_id FROM dynamic_events WHERE occurred_at IS NOT NULL"))
+                assertEquals(strings("SELECT 'completion-commit:' || id FROM agent_commits WHERE type = 'agent_completed'"), strings("SELECT event_id FROM dynamic_events WHERE occurred_at IS NOT NULL"))
             }
             storage.createAskUser(questions)
             val at = storage.currentMainTrackFrontier()
             storage.revertTo(at.revertClock, at.turnClock, 0)
-            assertEquals(1L, assertNotNull(repo.getAgentRecord(id)).completionEpoch)
+            assertEquals(initialState, repo.readAgentState(id))
             val fork = assertNotNull(repo.createAgentFork(id, untilExclusive = null))
-            assertEquals(0L, assertNotNull(repo.getAgentRecord(fork.rootAgentId)).completionEpoch)
+            assertEquals(initialState, repo.readAgentState(fork.rootAgentId))
             assertEquals(reopened.completionEventId, repo.completeAgent(id, AgentCompletionOutcome.Success, null).completionEventId)
         }
     }
 
-    test("exhausted child generation rejects interactive admission before calling Redis") {
-        withRepository { db, repo ->
+    test("interactive admission reopens a completed child on the same address") {
+        withRepository { _, repo ->
             val root = repo.create(cwd, provider)
             val child = repo.createChild(root, cwd, provider).agentId
             repo.completeAgent(child, AgentCompletionOutcome.Success, null)
-            db.transaction { exec("UPDATE agents SET completion_epoch = ${Long.MAX_VALUE} WHERE agent_id = ${child.value}") }
             var redisCalls = 0
-            val failure = assertFailsWith<DynamicEventException> {
-                repo.admitInteractiveControl(child) {
-                    redisCalls++
-                    ControlAdmission.Accepted
-                }
+            val result = repo.admitInteractiveControl(child) {
+                redisCalls++
+                ControlAdmission.Accepted
             }
-            assertEquals(0, redisCalls)
-            assertEquals(DynamicEventErrorCode.GenerationExhausted, failure.code)
-            val record = assertNotNull(repo.getAgentRecord(child))
-            assertEquals(Long.MAX_VALUE, record.completionEpoch)
-            assertEquals(AgentCompletionOutcome.Success, record.completionStatus)
+            assertEquals(1, redisCalls)
+            assertEquals(DynamicEventId.Completed(child).encode(), assertNotNull(result).reopenedCompletionEventId)
+            assertEquals(AgentState.Resuming, repo.readAgentState(child))
         }
     }
 
@@ -168,7 +164,7 @@ val postgresSessionL1EventsAndLockOrderTest by testSuite(compartment = { TestCom
             val grandchild = repo.createChild(child, cwd, provider).agentId
             val targets = listOf(child, grandchild).flatMap { id ->
                 listOf(
-                    DynamicEventId.Completed(id, 0L).encode(),
+                    DynamicEventId.Completed(id).encode(),
                     DynamicEventId.Stopped(id, io.github.stream29.kodex.agentstorage.contract.TurnClock(1)).encode(),
                 )
             }
@@ -192,7 +188,7 @@ val postgresSessionL1EventsAndLockOrderTest by testSuite(compartment = { TestCom
             val root = repo.create(cwd, provider)
             val child = repo.createChild(root, cwd, provider).agentId
             val ask = db.initialized(root).createAskUser(questions)
-            val completed = DynamicEventId.Completed(child, 0L).encode()
+            val completed = DynamicEventId.Completed(child).encode()
             val resolved = DynamicEventId.Resolved(root, RevertClock(1), ask.askId).encode()
             val fired = db.transaction { schedule(root) }
             db.waitFor(root, completed)
@@ -240,8 +236,8 @@ val postgresSessionL1EventsAndLockOrderTest by testSuite(compartment = { TestCom
                     val b = peer.create(cwd, provider)
                     val childA = repo.createChild(a, cwd, provider).agentId
                     val childB = peer.createChild(b, cwd, provider).agentId
-                    db.waitFor(a, DynamicEventId.Completed(childB, 0).encode())
-                    db.waitFor(b, DynamicEventId.Completed(childA, 0).encode())
+                    db.waitFor(a, DynamicEventId.Completed(childB).encode())
+                    db.waitFor(b, DynamicEventId.Completed(childA).encode())
                     val sibling = repo.createChild(a, cwd, provider).agentId
                     repo.completeAgent(sibling, AgentCompletionOutcome.Success, null)
                     withTimeout(15_000) {

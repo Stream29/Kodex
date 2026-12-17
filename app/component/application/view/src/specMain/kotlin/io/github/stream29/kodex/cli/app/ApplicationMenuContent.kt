@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.app
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
@@ -76,7 +77,7 @@ public expect fun applicationTabMenuEntries(
     title: String,
     role: AgentTabRole,
     openReady: Boolean,
-    completionStatus: AgentCompletionOutcome?,
+    completion: AgentStateValue.Completed?,
     createdAt: String?,
     updatedAt: String?,
     deleteEnabled: Boolean,

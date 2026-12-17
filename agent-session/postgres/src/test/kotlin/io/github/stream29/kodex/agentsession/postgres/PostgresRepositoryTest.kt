@@ -17,7 +17,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -334,8 +334,8 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     assertEquals(acpProvider, children.getValue(acp.agentId).providerConfig)
                     assertEquals(childCwd, children.getValue(child.agentId).cwd)
                     assertEquals("worker", children.getValue(child.agentId).name)
-                    assertTrue(children.getValue(child.agentId).identity.completed)
-                    assertFalse(children.getValue(acp.agentId).identity.completed)
+                    assertEquals(AgentState.Completed.Success, children.getValue(child.agentId).state)
+                    assertFalse(children.getValue(acp.agentId).state is AgentState.Completed)
                     val nested = assertNotNull(repo.readAgentNeighborhood(child.agentId))
                     assertEquals(listOf(grandchild), nested.children.map { it.identity })
                     assertNull(nested.selectedSessionLifecycle)
@@ -345,7 +345,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     assertEquals(child.agentId, repo.readAgentNeighborhood(grandchild.agentId)?.parent?.identity?.agentId)
                     assertEquals("worker", repo.readAgentNeighborhood(grandchild.agentId)?.parent?.name)
 
-                    // G106: completed children with pending ask, await_pending, or error are active buckets and must NOT be truncated by idleLimit = 0.
+                    // Pending asks, waits and errors survive an idle limit of zero.
                     val askChild = repo.createChild(root, cwd, Provider)
                     val awaitChild = repo.createChild(root, cwd, Provider)
                     val askQuestions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Confirm", "Ready?")))
@@ -355,6 +355,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     repo.completeAgent(askChild.agentId, AgentCompletionOutcome.Success, null)
 
                     val awaitChildStorage = repo.fixtureStorage(awaitChild.agentId)
+                    repo.completeAgent(awaitChild.agentId, AgentCompletionOutcome.Success, null)
                     val (_, awaitTurn) = awaitChildStorage.beginTurn()
                     awaitChildStorage.commitIfAt(
                         awaitTurn.revertClock,
@@ -372,8 +373,6 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                             ),
                         ),
                     )
-                    repo.completeAgent(awaitChild.agentId, AgentCompletionOutcome.Success, null)
-
                     val errorChildStorage = repo.fixtureStorage(acp.agentId)
                     val (_, acpTurn) = errorChildStorage.beginTurn()
                     errorChildStorage.commitIfAt(acpTurn.revertClock, acpTurn.turnClock, null, listOf(StableError("acp boom")))
@@ -382,17 +381,16 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     assertEquals(setOf(acp.agentId, askChild.agentId, awaitChild.agentId), capped.children.map { it.identity.agentId }.toSet())
                     val cappedById = capped.children.associateBy { it.identity.agentId }
                     assertTrue(cappedById.getValue(acp.agentId).hasError)
-                    assertTrue(cappedById.getValue(acp.agentId).identity.completed)
-                    assertEquals(ExecutionFrontierKind.Error, cappedById.getValue(acp.agentId).frontierKind)
+                    assertEquals(AgentState.Completed.Failure("acp boom", false), cappedById.getValue(acp.agentId).state)
                     assertTrue(cappedById.getValue(askChild.agentId).hasPendingAsk)
-                    assertTrue(cappedById.getValue(askChild.agentId).identity.completed)
+                    assertEquals(AgentState.Completed.Success, cappedById.getValue(askChild.agentId).state)
                     assertTrue(cappedById.getValue(awaitChild.agentId).awaitingEvent)
-                    assertTrue(cappedById.getValue(awaitChild.agentId).identity.completed)
+                    assertIs<AgentState.AwaitPending>(cappedById.getValue(awaitChild.agentId).state)
                     assertEquals(1, capped.hiddenIdleCount)
 
                     // includeCompleted = false excludes completed children before tail bucketing.
                     val openOnlyCapped = assertNotNull(repo.readAgentNeighborhood(root, includeCompleted = false, idleLimit = 0))
-                    assertTrue(openOnlyCapped.children.isEmpty())
+                    assertEquals(listOf(awaitChild.agentId), openOnlyCapped.children.map { it.identity.agentId })
                     assertEquals(0, openOnlyCapped.hiddenIdleCount)
 
                     // Root selectedSessionLifecycle reflects Active / Archived / Scheduled, while subagents always report null.
@@ -1005,12 +1003,12 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                                 ControlAdmission.Accepted,
                                 reopenedAgent = true,
                                 unarchivedSession = false,
-                                reopenedCompletionEventId = "agent:${child.agentId.value}:completed:1",
+                                reopenedCompletionEventId = "agent:${child.agentId.value}:completed",
                             ),
                             childAccepted,
                         )
                         assertTrue(repo.getEntry(root).lifecycle.isArchived)
-                        assertNull(repo.getAgentRecord(child.agentId)?.completionStatus)
+                        assertEquals(AgentState.Resuming, repo.readAgentState(child.agentId))
                         assertNotNull(repo.unarchiveSession(root))
 
                         // spawnSubagent uses touchSessionCatalogTimestamp and preserves parent's last_error_turn_clock.
@@ -1133,7 +1131,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                                 completeJob.await()
                             }
                         }
-                        assertEquals(AgentCompletionOutcome.Success, repo.getAgentRecord(child.agentId)?.completionStatus)
+                        assertEquals(AgentState.Completed.Success, repo.readAgentState(child.agentId))
                         assertTrue(storage.getAskUsersAt(Int.MAX_VALUE).single().isPending)
                         assertTrue(db.transaction {
                             AgentsTable.select(AgentsTable.hasPendingAsk).where { AgentsTable.agentId eq child.agentId.value }.single()[AgentsTable.hasPendingAsk]

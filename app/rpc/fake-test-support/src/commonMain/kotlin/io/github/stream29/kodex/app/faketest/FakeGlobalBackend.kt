@@ -729,9 +729,7 @@ internal class FakeGlobalBackend(
                         name = entry.name,
                         cwd = entry.cwd,
                         lifecycle = entry.lifecycle.takeIf { agent.parentAgentId == null },
-                        completionStatus = agent.completionStatus,
-                        running = entry.running,
-                        hasError = entry.hasError,
+                        state = agent.currentState(),
                     )
                 })
             }
@@ -747,8 +745,9 @@ internal class FakeGlobalBackend(
             suspend fun summary(agent: FakeAgent) = kernel.summaryLocked(agent, online)
             val parent = selected.parentAgentId?.let(kernel.agents::get)?.let { summary(it) }
             val children = kernel.agents.values.filter {
-                it.parentAgentId == agentId && (query.includeCompleted || !it.completed)
+                it.parentAgentId == agentId
             }.map { summary(it) }
+                .filter { query.includeCompleted || it.running || it.state.completion == null }
                 .sortedWith(
                     compareBy<SubagentSummary> { it.status }
                         .thenByDescending { it.updatedAt }

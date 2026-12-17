@@ -2,14 +2,13 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.agentstorage.postgres.completionOutcomeSql
-
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.postgres.decodeScheduleTriggerAndRecord
 import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.postgres.agentState
+import io.github.stream29.kodex.agentstorage.postgres.agentStateJoinSql
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionType
@@ -36,6 +35,8 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.rpc.models.SubagentSummary
+import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.server.toAgentStateValue
 import io.github.stream29.kodex.rpc.models.SubagentsQuery
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.rpc.server.toSubagentSummary
@@ -298,10 +299,10 @@ internal class PostgresUnifiedSessionCatalog(
                 prepareStatement(
                     """
                     SELECT r.id, ${rootAgentIdSql("a.agent_id")}, a.parent_agent_id, a.cwd_environment, a.cwd_path,
-                           ${completionOutcomeSql("a.agent_id")}, agent_history_frontier(a.agent_id), a.name, a.archived_at,
-                           a.session_type
+                           a.name, a.archived_at, a.session_type, agent_state.*
                     FROM unnest(?::integer[]) WITH ORDINALITY AS r(id, seq)
                     LEFT JOIN agents a ON a.agent_id = r.id
+                    ${agentStateJoinSql("a.agent_id")}
                     ORDER BY r.seq
                     """.trimIndent(),
                 ).use { statement ->
@@ -396,12 +397,10 @@ private fun ResultSet.tab(running: Set<AgentId>): TabLookup {
         agentId = agent,
         rootAgentId = AgentId(root),
         parentAgentId = parent,
-        name = getString(8)?.takeIf(String::isNotBlank),
+        name = getString(6)?.takeIf(String::isNotBlank),
         cwd = AgentCwd(getString(4), getString(5)),
-        lifecycle = if (parent == null) PostgresSessionType.fromWireName(getString(10)).rootLifecycle(instant(9)) else null,
-        completionStatus = getString(6)?.let(AgentCompletionOutcome::fromWireName),
-        running = agent in running,
-        hasError = getString(7) == "error",
+        lifecycle = if (parent == null) PostgresSessionType.fromWireName(getString(8)).rootLifecycle(instant(7)) else null,
+        state = agentState().toAgentStateValue().let { if (agent in running) AgentStateValue.Running(it) else it },
     )
 }
 

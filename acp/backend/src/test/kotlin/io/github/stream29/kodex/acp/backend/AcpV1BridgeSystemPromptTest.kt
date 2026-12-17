@@ -360,21 +360,16 @@ class AcpV1BridgeSystemPromptTest {
     }
 
     @Test
-    fun childPromptAppendsSharedAncestryAndRequiresShellCompletionAfterTheFinalReply() {
+    fun childPromptAppendsSharedAncestryAndExplainsAutomaticCompletion() {
         val agentPath = listOf(1, 2)
         val hierarchy = subagentHierarchyInstructions(agentPath)
         val root = renderAcpSystemPromptAppend(listOf(1))
         val child = renderAcpSystemPromptAppend(agentPath)
         assertEquals(
-            "$root\n\n$hierarchy\n\n" +
-                "Send your full final reply first. Then run `kodex agent complete --success` or " +
-                "`kodex agent complete --failure --reason \"<reason>\"` in your shell tool. " +
-                "Completion marks your delegated task and notifies your parent without stopping running work or closing the ACP session. " +
-                "A text-only reply does not notify your parent. " +
-                "Omit `--agent` so the command uses your own invocation.",
+            "$root\n\n$hierarchy",
             child,
         )
-        assertFalse("Before sending your final summary" in child)
+        assertContains(child, "A final response records success and notifies Agent #1.")
         assertContains(hierarchy, "subagent #2, delegated by Agent #1")
         assertContains(hierarchy, "1 → 2")
         assertContains(hierarchy, "Work from the task you received and match its language; the parent conversation is not part of your history.")

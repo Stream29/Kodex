@@ -38,12 +38,11 @@ val postgresAcpClientConfigStoreTest by testSuite(compartment = { TestCompartmen
                     conn.createStatement().use {
                         it.execute(
                             """
-                            INSERT INTO agents(agent_id, root_agent_id, parent_agent_id, cwd_environment, cwd_path, provider_config) VALUES
-                            (1, 1, NULL, 'root-env', '/root', '{"type":"responses","providerId":"test-provider","model":"model"}'),
-                            (2, 1, 1, 'acp-env', '/child', '{"type":"acp","clientConfigId":"completed-child"}'),
-                            (3, 1, 1, 'acp-env', '/other', '{"type":"acp","clientConfigId":"archived-root-child"}'),
-                            (4, 4, NULL, 'acp-env', '/archived-root', '{"type":"acp","clientConfigId":"archived-root"}');
-                            INSERT INTO sessions(root_agent_id) VALUES (1), (4)
+                            INSERT INTO agents(agent_id, session_type, parent_agent_id, cwd_environment, cwd_path, provider_config) VALUES
+                            (1, 'Root.Active', NULL, 'root-env', '/root', '{"type":"responses","providerId":"test-provider","model":"model"}'),
+                            (2, 'Subagent', 1, 'acp-env', '/child', '{"type":"acp","clientConfigId":"completed-child"}'),
+                            (3, 'Subagent', 1, 'acp-env', '/other', '{"type":"acp","clientConfigId":"archived-root-child"}'),
+                            (4, 'Root.Active', NULL, 'acp-env', '/archived-root', '{"type":"acp","clientConfigId":"archived-root"}')
                             """.trimIndent(),
                         )
                     }
@@ -63,7 +62,10 @@ val postgresAcpClientConfigStoreTest by testSuite(compartment = { TestCompartmen
                 // Completing a subagent does NOT release ACP config protection.
                 source.connection.use { conn ->
                     conn.createStatement().use {
-                        it.executeUpdate("UPDATE agents SET completion_status = 'success' WHERE agent_id = 2")
+                        it.executeUpdate(
+                            """INSERT INTO agent_commits(agent_id, commit_index, ordinal, type, created_at, payload_json)
+                               VALUES (2, 0, 0, 'agent_completed', now(), '{"outcome":"success"}')""",
+                        )
                     }
                 }
                 assertFailsWith<AcpClientConfigConflict> { store.deleteClientConfig("completed-child") }
@@ -72,7 +74,7 @@ val postgresAcpClientConfigStoreTest by testSuite(compartment = { TestCompartmen
                 // Archiving owning roots does NOT release ACP config protection for either root or child bindings.
                 source.connection.use { conn ->
                     conn.createStatement().use {
-                        it.executeUpdate("UPDATE sessions SET archived_at = now() WHERE root_agent_id IN (1, 4)")
+                        it.executeUpdate("UPDATE agents SET session_type = 'Root.Archived', archived_at = now() WHERE agent_id IN (1, 4)")
                     }
                 }
                 assertFailsWith<AcpClientConfigConflict> { store.deleteClientConfig("completed-child") }

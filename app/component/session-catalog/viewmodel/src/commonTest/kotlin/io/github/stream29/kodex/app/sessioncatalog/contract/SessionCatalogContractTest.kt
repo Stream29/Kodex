@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -225,7 +225,7 @@ val sessionCatalogContractTest by testSuite {
                         assertEquals(updatedAt, idleWithTime.updatedAt)
                         assertEquals(lifecycle.isArchived, idleWithTime.archived)
                         assertEquals(lifecycle.isScheduled, idleWithTime.hasSchedule)
-                        assertNull(idleWithTime.completionStatus)
+                        assertNull(idleWithTime.completion)
 
                         val runningWithTime = idleWithTime.copy(running = true)
                         assertNull(runningWithTime.visibleUpdatedAt)
@@ -248,38 +248,21 @@ val sessionCatalogContractTest by testSuite {
             lifecycle = null,
             running = false,
             hasPendingAsk = false,
-            awaitingEvent = true,
-            hasError = true,
             offline = false,
             updatedAt = updatedAt,
             createdAt = createdAt,
-            completionStatus = AgentCompletionOutcome.Success,
+            completion = AgentStateValue.Completed.Success,
             isChild = true,
         )
         assertNull(child.lifecycle)
         assertFalse(child.archived)
         assertFalse(child.hasSchedule)
-        assertTrue(child.awaitingEvent)
-        assertTrue(child.hasError)
-        assertEquals(AgentCompletionOutcome.Success, child.completionStatus)
+        assertFalse(child.awaitingEvent)
+        assertFalse(child.hasError)
+        assertEquals(AgentStateValue.Completed.Success, child.completion)
         assertFailsWith<IllegalArgumentException> {
             child.copy(lifecycle = SessionLifecycle.Active)
         }
-        assertFailsWith<IllegalArgumentException> {
-            SessionCatalogRow(
-                rootAgentId = AgentId(12),
-                name = "Root",
-                cwd = "/repo",
-                environmentId = "macbook",
-                lifecycle = SessionLifecycle.Active,
-                running = false,
-                hasPendingAsk = false,
-                offline = false,
-                updatedAt = updatedAt,
-                createdAt = createdAt,
-                completionStatus = AgentCompletionOutcome.Success,
-                isChild = false,
-            )
-        }
+        assertEquals("Completed", child.copy(isChild = false, lifecycle = SessionLifecycle.Active).completionLabel)
     }
 }

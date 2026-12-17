@@ -67,7 +67,7 @@ class SchedulesCatalogViewModelTest {
         assertEquals(awaiting.createdAt, flagged.createdAt)
         assertEquals(awaiting.updatedAt, flagged.updatedAt)
         vm.open(awaiting.rootAgentId)
-        assertNull(actions.opened.single().completionStatus)
+        assertNull(actions.opened.single().completion)
         assertTrue(actions.opened.single().awaitingEvent)
         assertTrue(actions.opened.single().hasError)
         assertEquals(awaiting.createdAt, actions.opened.single().createdAt)

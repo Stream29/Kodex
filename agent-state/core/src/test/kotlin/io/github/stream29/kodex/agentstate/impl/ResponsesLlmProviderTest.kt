@@ -472,7 +472,7 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
             val group = wsStorage.groupAt(resIdx)
             assertEquals(listOf(StableWebSearchCall(webSearch), StableAssistantMessage(assistantMsg.content, phase = MessagePhase.FinalAnswer)), group.take(2))
             assertTrue(group.none { it is UnstableSnapshot })
-            assertEquals(AgentState.AssistantFinal, wsStorage.testState())
+            assertEquals(AgentState.Completed.Success, wsStorage.testState())
             assertEquals(listOf(webSearch, assistantMsg), ModelHistoryProjection().project(wsStorage.activeMessageWindowAt(resIdx)).takeLast(2))
         }
     }
@@ -490,7 +490,7 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
         }
 
         for ((scenario, output, phase) in listOf(
-            Triple("a final answer", listOf(providerAnswer), AgentState.AssistantFinal),
+            Triple("a final answer", listOf(providerAnswer), AgentState.Completed.Success),
             Triple("reasoning only", listOf(reasoning), AgentState.AssistantCommentary),
             Triple("empty output", emptyList(), AgentState.UserMessage),
         )) {

@@ -18,7 +18,6 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -473,13 +472,10 @@ private class TelemetryFixture(
         database.transaction {
             AgentsTable.insert {
                 it[agentId] = id.value
-                it[rootAgentId] = id.value
+                it[sessionType] = "Root.Active"
                 it[cwdEnvironment] = cwd.environmentId
                 it[cwdPath] = cwd.path
                 it[providerConfig] = config
-            }
-            SessionsTable.insert {
-                it[rootAgentId] = id.value
             }
         }
         PostgresAgentStorage.open(database, id).initialize(KodexAgentSettings(cwd = cwd, runner = AgentRunnerSettings.Responses(config)))

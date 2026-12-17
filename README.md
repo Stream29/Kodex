@@ -37,7 +37,7 @@ kodex agent fork --agent 12
 ```
 
 `session spawn` optionally submits a first message. Its receipt includes the
-`root_agent_id` for Agent commands and the `session_id` for Session management.
+`root_agent_id`. Use that ID with `--agent` to manage the Session or its root Agent.
 `submit` and `resume` return when the backend accepts the work, not when it
 finishes. Inside an Agent shell, `spawn` inherits the calling Session's model
 configuration and, if the execution environment is unchanged, its working directory.
@@ -46,15 +46,20 @@ requires `--cwd <env_name>:<path>` (using a name from `kodex environment list`) 
 more than one is online. Without `--cwd`, a new standalone session starts in the
 selected daemon's home, not the CLI or backend directory.
 
+Read `state` in `agent status` or `session list` to see execution progress.
+A root Agent and a subagent use the same execution states. A scheduled Session
+can finish a run with a failure and still be scheduled. Archiving a Session
+does not stop a running turn.
+
 `agent fork` copies the explicitly selected root or child Agent's current effective
 history into a new independent Session. The JSON result contains the new
-`session_id` and `root_agent_id`. Forking does not start a turn. When replacing
+`root_agent_id`. Forking does not start a turn. When replacing
 `session fork` in a script, pass the source Agent ID to `--agent`, not the old
 `--session` value. There is no `session fork` alias.
 
 Successful calls print `{"ok":true,"result":...}`. Execution failures return a
 nonzero exit code and one JSON error on stdout. If the result is `unknown`, check
-what happened before retrying. `session delete --session ID` is permanent and
+what happened before retrying. `session delete --agent ID` is permanent and
 does not ask for confirmation. Run `kodex session --help` and `kodex agent --help`
 for the full argument lists.
 
@@ -131,6 +136,13 @@ stop event IDs for individual turns; terminal commands return `exited_event_id`;
 and Ask receipts return `resolved_event_id`. Repeat `--event` to wait for any one
 of several events. Outside an Agent invocation, omit `--timeout` to wait indefinitely.
 
+To wait for a result, use the `completion_event_id` from the Agent receipt.
+The address `agent:<id>:completed` stays the same across runs. If the Agent
+already has a current result, the wait returns it. Otherwise it waits for the
+next result. To wait for a new result after reopening a subagent, register
+the wait after reopening it. A turn can stop while waiting for an external
+event, so a stop event alone does not mean that the work succeeded.
+
 Inspect the JSON result even on exit code `0`: a timeout or retired event is not
 a successful occurrence. Reconnecting does not reset the deadline. Managed ACP
 can wait for its own notifications with `--timeout` and no explicit target.
@@ -150,82 +162,23 @@ read-only statement, with a one-second execution budget and bounded output.
 Check `truncated` before treating a successful result as complete. Browser
 frontend credentials do not grant SQL access.
 
-## Reimplementation and Abstraction
+## Execution state and history
 
-### Storage
+PostgreSQL stores Agent identity and Session type in `agents`. Each Agent's
+`agent_commits` records its own history. [AgentState](agent-state/contract/src/specMain/kotlin/io/github/stream29/kodex/agentstate/contract/AgentState.kt)
+reconstructs a position from the latest state change and pending snapshot at or
+before the requested index. A rewind invalidates reads using the old `revertClock`.
+Only a live query can wrap the position in `Running(position)`. Looking at an
+earlier position while a turn runs still shows the state and pending work then.
 
-Six timelines are persisted in the file system in flat JSON:
-- stable index events and compaction points;
-- completed provider and tool work;
-- request settings;
-- timestamps;
-- context-token counts;
-- unfinished interactions.
-
-All the timelines are simply indexed with integers.
-For each timeline, there is a directory contains `1.json`, `3.json`, etc.
-The index follows "happens-before" semantics.
-As we get the `latestIndex()` and `floor()` the index to a specific point in time,
-a snapshot is determined without blocking writing the storage.
-
-For almost all the situations, only the latest parts of a timeline are parsed and loaded.
-Parsing the whole timeline is avoided.
-
-### Agent State Atomic Transition
-
-`AgentState` provides a set of atomic transitions that can be applied to the state of an agent:
-- `requestResponseApi(): RequestFinish`
-- `compact(CompactionTrigger, CompactionReason, CompactionPhase)`
-- `injectHistory(List<StableIndexEvent.Steerable>)`
-- `appendUserMessage(List<ContentItem>)`
-- `completeToolCall(StableEvent.CompletedTool)`
-- `updateSettings(AgentSettings)`
-
-And the union of `AgentStateValue` is exposed as `StateFlow`:
-
-```kotlin
-sealed interface AgentStateValue {
-    data object Empty : AgentStateValue
-    data object UserMessage : AgentStateValue
-    data object AssistantMessage : AgentStateValue
-    data class ToolPending(val events: List<PendingToolEvent>) : AgentStateValue
-    data object ToolCompleted : AgentStateValue
-    data object ExternalWrite : AgentStateValue
-    sealed interface RequestResponse : AgentStateValue {
-        data object Started : RequestResponse
-        data class Message(val events: SharedFlow<ResponsesStreamEvent>) : RequestResponse
-        data class AgentMessage(val events: SharedFlow<ResponsesStreamEvent>) : RequestResponse
-        data class Reasoning(val events: SharedFlow<ResponsesStreamEvent>) : RequestResponse
-        data class ToolCall(val events: SharedFlow<ResponsesStreamEvent>) : RequestResponse
-        data class Unknown(val events: SharedFlow<ResponsesStreamEvent>) : RequestResponse
-    }
-    data object Compacting : AgentStateValue
-}
-```
-
-### Handle Effects by Runtime Layers
-
-`AgentRuntime.resume()` is the aspect of the runtime that handles effects.
-It is implemented as a stack of layers:
-
-```text
-turn hooks
-  -> tool dispatch
-    -> steer delivery
-      -> compaction and response continuation
-        -> AgentState atomic operations
-```
-
-Each layer is a decorator of its inner layer and wraps `resume()` and owns one kind of effect.
-For example, the Tool Dispatch layer handles tool calls:
-
-```kotlin
-override suspend fun resume() {
-    innerLayer.resume()
-    while (stateValue is ToolPending) {
-        completePendingTools()
-        innerLayer.resume()
-    }
-    // Let the outer layers handle the rest.
-}
-```
+- `ToolPending` includes at least one ordinary tool. Once only external waits
+  remain, `AwaitPending` lets the runtime release the turn. When all tools settle,
+  `ToolCompleted` allows inference to continue.
+- A final reply yields `Completed.Success`. A terminal error or cancellation yields
+  `Completed.Failure` with the reason and a cancellation flag. A subagent can also
+  record an explicit result with `agent complete` or reopen with `agent reopen`.
+  Continuing execution preserves prior results.
+- A subagent's direct parent receives one notification per new result commit.
+  Two successive successes have different commit IDs. Redelivery of the same
+  commit, replaying history, or restoring success after compaction produces no
+  extra notification. A root Agent delivers its result to the user.

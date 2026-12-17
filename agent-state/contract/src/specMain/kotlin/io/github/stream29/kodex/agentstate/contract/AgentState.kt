@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentstate.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
@@ -87,18 +88,38 @@ public suspend fun KodexAgentStorage.getStateAndPendingAt(revertClock: RevertClo
     val pendingCommit = getLastCommitsIn(
         range, AgentCommitType.UnstableTypes, limit = 1, expectedRevertClock = revertClock,
     ).lastOrNull()
-    val pending = (pendingCommit?.commit as? UnstableSnapshot)?.events.orEmpty()
     val latestState = getLastCommitsIn(
         range, AgentCommitType.StateHistoryTypes, limit = 1, expectedRevertClock = revertClock,
     ).lastOrNull()
+    return projectAgentState(latestState, pendingCommit)
+}
+
+/** Both records must be the latest on their own track at the same history boundary. */
+public fun projectAgentState(
+    latestState: IndexedAgentCommit?,
+    pendingCommit: IndexedAgentCommit?,
+): AgentStateAndPending = projectAgentState(
+    latestState?.commit?.commitType,
+    latestState?.index ?: -1,
+    pendingCommit?.index ?: -1,
+    (pendingCommit?.commit as UnstableSnapshot?)?.events.orEmpty(),
+) { checkNotNull(latestState).commit }
+
+/** Batch readers need no assistant text, media or tool output to identify those phases. */
+public fun projectAgentState(
+    stateType: AgentCommitType?,
+    stateIndex: Int,
+    pendingIndex: Int,
+    pending: List<PendingRecord>,
+    statePayload: () -> AgentCommit,
+): AgentStateAndPending {
     val state = if (pending.isNotEmpty() &&
-        (latestState == null || latestState.commit.commitType !in PendingSealingTypes ||
-            checkNotNull(pendingCommit).index > latestState.index)
+        (stateType !in PendingSealingTypes || pendingIndex > stateIndex)
     ) {
         if (pending.any { it !is PendingAwaitRecord }) AgentState.ToolPending(pending)
         else AgentState.AwaitPending(pending.filterIsInstance<PendingAwaitRecord>())
     } else {
-        stateFromCommit(latestState?.commit)
+        stateFromCommit(stateType, statePayload)
     }
     return AgentStateAndPending(state, pending)
 }
@@ -107,24 +128,31 @@ private val PendingSealingTypes = setOf(
     AgentCommitType.Error, AgentCommitType.TurnAborted, AgentCommitType.AgentCompleted,
 )
 
-private fun stateFromCommit(commit: AgentCommit?): AgentState = when (commit) {
+private fun stateFromCommit(commit: AgentCommit?): AgentState =
+    stateFromCommit(commit?.commitType) { checkNotNull(commit) }
+
+private fun stateFromCommit(type: AgentCommitType?, payload: () -> AgentCommit): AgentState = when (type) {
     null -> AgentState.Empty
-    is StableAgentCompleted -> when (commit.outcome) {
-        AgentCompletionOutcome.Success -> AgentState.Completed.Success
-        AgentCompletionOutcome.Failure -> AgentState.Completed.Failure(commit.reason, false)
+    AgentCommitType.AgentCompleted -> (payload() as StableAgentCompleted).let {
+        when (it.outcome) {
+            AgentCompletionOutcome.Success -> AgentState.Completed.Success
+            AgentCompletionOutcome.Failure -> AgentState.Completed.Failure(it.reason, false)
+        }
     }
-    is StableError -> AgentState.Completed.Failure(commit.message, commit.stopCommandId != null)
-    is StableTurnAborted -> AgentState.Completed.Failure(commit.message ?: commit.rawStopReason, commit.reason == TurnAbortReason.Cancelled)
-    is StableContextCompaction -> if (commit.resume) AgentState.Resuming else AgentState.Completed.Success
-    is StableSummaryCompaction -> if (commit.resume) AgentState.Resuming else AgentState.Completed.Success
-    else -> when (commit.commitType) {
-        AgentCommitType.AssistantMessageFinal -> AgentState.Completed.Success
-        AgentCommitType.AssistantMessageCommentary, AgentCommitType.DeveloperMessage, AgentCommitType.Reasoning ->
-            AgentState.AssistantCommentary
-        AgentCommitType.AgentReopened -> AgentState.Resuming
-        in AgentCommitType.InboundSteerTypes -> AgentState.UserMessage
-        else -> AgentState.ToolCompleted
+    AgentCommitType.Error -> (payload() as StableError).let {
+        AgentState.Completed.Failure(it.message, it.stopCommandId != null)
     }
+    AgentCommitType.TurnAborted -> (payload() as StableTurnAborted).let {
+        AgentState.Completed.Failure(it.message ?: it.rawStopReason, it.reason == TurnAbortReason.Cancelled)
+    }
+    AgentCommitType.CompactionReplay -> if ((payload() as StableContextCompaction).resume) AgentState.Resuming else AgentState.Completed.Success
+    AgentCommitType.SummaryCompaction -> if ((payload() as StableSummaryCompaction).resume) AgentState.Resuming else AgentState.Completed.Success
+    AgentCommitType.AssistantMessageFinal -> AgentState.Completed.Success
+    AgentCommitType.AssistantMessageCommentary, AgentCommitType.DeveloperMessage, AgentCommitType.Reasoning ->
+        AgentState.AssistantCommentary
+    AgentCommitType.AgentReopened -> AgentState.Resuming
+    in AgentCommitType.InboundSteerTypes -> AgentState.UserMessage
+    else -> AgentState.ToolCompleted
 }
 
 /**

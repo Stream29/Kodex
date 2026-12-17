@@ -72,7 +72,7 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
             val handoff = assertNotNull(storage.switchHandoffAt(result.commitIndex, storage.currentHead().revertClock))
             assertEquals(SwitchMode.Clip, handoff.mode)
             assertEquals(listOf(HistoryPosition(raw, 1)), handoff.clipped)
-            assertEquals(AgentState.AssistantFinal, storage.testState())
+            assertEquals(AgentState.Completed.Success, storage.testState())
             assertEquals(longResult, storage.groupAt(raw)[1])
         }
         withTestExecution(
@@ -123,7 +123,7 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
                 assertTrue(work.toResponseHistoryItems().single() in calls.single().input)
                 val checkpoint = storage.groupAt(switched.commitIndex).filterIsInstance<StableSummaryCompaction>().single()
                 assertEquals(failed, checkpoint.handoff?.readHistory)
-                assertEquals(AgentState.AssistantFinal, storage.testState())
+                assertEquals(AgentState.Completed.Success, storage.testState())
                 request()
                 assertEquals(2, calls.size)
                 val history = calls.last().input.withoutRenderedPrefix()

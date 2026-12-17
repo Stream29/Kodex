@@ -531,7 +531,7 @@ val wakeupOutboxWorkerTest by testSuite(compartment = { TestCompartment.RealTime
             val manualScope = CoroutineScope(Job().apply { cancel() })
 
             // Create an already-expired occurred event referenced by a dead-lettered outbox row.
-            val eventId = DynamicEventId.Completed(child, 0L).encode()
+            val eventId = DynamicEventId.Completed(child).encode()
             val expiredTime = now - 60.seconds
             db.transaction {
                 emitDynamicEventInTx(
@@ -540,7 +540,7 @@ val wakeupOutboxWorkerTest by testSuite(compartment = { TestCompartment.RealTime
                     payload = DynamicEventRecordPayload(
                         ownerAgentId = null,
                         authScope = DynamicEventAuthScope(rootAgentId = root, agentId = child, parentAgentId = root),
-                        body = DynamicEventBody.SubagentCompleted(child, root, 0L, AgentCompletionOutcome.Success, null),
+                        body = DynamicEventBody.SubagentCompleted(child, root, AgentCompletionOutcome.Success, null),
                     ),
                     now = expiredTime,
                     eventRetention = 1.seconds,

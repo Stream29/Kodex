@@ -8,6 +8,12 @@ import kotlinx.serialization.Serializable
 /** Execution state at one history position. The live Turn stream supplies active output markers. */
 @Serializable
 public sealed interface AgentStateValue {
+    /** The durable position beneath the live turn, including its result or pending records. */
+    public val durablePosition: AgentStateValue get() = if (this is Running) position else this
+    public val completion: Completed? get() = durablePosition as? Completed
+    public val hasError: Boolean get() = completion is Completed.Failure
+    public val awaitingEvent: Boolean get() = durablePosition is AwaitPending
+
     @Serializable
     @SerialName("empty")
     public data object Empty : AgentStateValue

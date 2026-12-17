@@ -91,7 +91,7 @@ val agentRuntimeRunningTurnTest by testSuite {
                 first.drainControls()
                 val firstAt = storage.currentMainTrackFrontier()
                 val firstSettings = storage.getSettingsAt(firstAt.mainTrackIndex)
-                assertEquals(AgentState.AssistantFinal, storage.projectState())
+                assertEquals(AgentState.Completed.Success, storage.projectState())
                 assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
 
                 val second = checkNotNull(repo.newRuntime(id))
@@ -138,7 +138,7 @@ val agentRuntimeRunningTurnTest by testSuite {
                 assertEquals("retired-call", invalid.callId)
                 assertTrue("unsupported tool call" in invalid.message)
                 assertEquals(2, requests)
-                assertEquals(AgentState.AssistantFinal, storage.projectState())
+                assertEquals(AgentState.Completed.Success, storage.projectState())
             }
         }
     }
@@ -291,7 +291,7 @@ val agentRuntimeRunningTurnTest by testSuite {
                         finish.complete(Unit)
                         turn.await()
                         assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
-                        assertEquals(AgentState.AssistantFinal, storage.projectState())
+                        assertEquals(AgentState.Completed.Success, storage.projectState())
                         assertTrue(metadata.single().contains("\"trigger\":\"auto\""))
                         assertTrue(metadata.single().contains("\"reason\":\"context_limit\""))
                         assertTrue(metadata.single().contains("\"phase\":\"$phase\""))
@@ -372,7 +372,7 @@ val agentRuntimeRunningTurnTest by testSuite {
                     assertFailsWith<CancellationException> { turn.await() }
                     assertEquals(before, repo.turnStore.listControlsWithVersion(id))
                     assertEquals(listOf(queued), before.commands)
-                    assertEquals(AgentState.Error, storage.projectState())
+                    assertTrue(assertIs<AgentState.Completed.Failure>(storage.projectState()).cancelled)
                     assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
                 } finally {
                     finishCleanup.complete(Unit)
@@ -456,7 +456,7 @@ val agentRuntimeRunningTurnTest by testSuite {
 
                 assertEquals(1, requests)
                 assertTrue(repo.turnStore.listControlsWithVersion(id).commands.isEmpty())
-                assertEquals(AgentState.AssistantFinal, storage.projectState())
+                assertEquals(AgentState.Completed.Success, storage.projectState())
                 val history = storage.getCommitsIn(0..storage.latestIndex()).map { it.commit }
                 val recovered = history.filterIsInstance<StableSpawnTerminal>().single { it.callId == pending.callId }
                 assertIs<StableSpawnTerminalResult.Failure>(recovered.result)

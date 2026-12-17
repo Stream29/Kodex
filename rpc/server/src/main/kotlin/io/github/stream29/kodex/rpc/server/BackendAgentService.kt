@@ -470,16 +470,24 @@ public fun StoredAgentSummary.toSubagentSummary(
     name = name,
     cwd = cwd,
     providerConfig = providerConfig,
-    running = identity.agentId in activeAgentIds,
-    // The core carries execution results for every Agent. This field describes child delegation only.
-    completionStatus = identity.completionStatus.takeIf { identity.parentAgentId != null },
+    state = state.toAgentStateValue().let { if (identity.agentId in activeAgentIds) AgentStateValue.Running(it) else it },
     updatedAt = updatedAt,
     online = cwd.environmentId in onlineEnvironments,
     createdAt = createdAt,
     hasPendingAsk = hasPendingAsk,
-    awaitingEvent = awaitingEvent,
-    hasError = hasError,
 )
+
+public fun AgentState.toAgentStateValue(): AgentStateValue = when (this) {
+    AgentState.Empty -> AgentStateValue.Empty
+    AgentState.UserMessage -> AgentStateValue.UserMessage
+    AgentState.AssistantCommentary -> AgentStateValue.AssistantMessage
+    AgentState.Completed.Success -> AgentStateValue.Completed.Success
+    is AgentState.Completed.Failure -> AgentStateValue.Completed.Failure(reason, cancelled)
+    is AgentState.ToolPending -> AgentStateValue.ToolPending(events)
+    is AgentState.AwaitPending -> AgentStateValue.AwaitPending(events)
+    AgentState.ToolCompleted -> AgentStateValue.ToolCompleted
+    AgentState.Resuming -> AgentStateValue.Resuming
+}
 
 private suspend fun AgentStateAndPending.toSnapshot(
     storage: KodexAgentStorage,
@@ -487,20 +495,9 @@ private suspend fun AgentStateAndPending.toSnapshot(
     commitIndex: Int,
 ): AgentStateSnapshot {
     val phase = state
-    val value = when (phase) {
-        AgentState.Empty -> AgentStateValue.Empty
-        AgentState.UserMessage -> AgentStateValue.UserMessage
-        AgentState.AssistantCommentary -> AgentStateValue.AssistantMessage
-        AgentState.Completed.Success -> AgentStateValue.Completed.Success
-        is AgentState.Completed.Failure -> AgentStateValue.Completed.Failure(phase.reason, phase.cancelled)
-        is AgentState.ToolPending -> AgentStateValue.ToolPending(phase.events)
-        is AgentState.AwaitPending -> AgentStateValue.AwaitPending(phase.events)
-        AgentState.ToolCompleted -> AgentStateValue.ToolCompleted
-        AgentState.Resuming -> AgentStateValue.Resuming
-    }
     val predecessor = if (phase is AgentState.Completed.Failure) storage.errorPredecessorAt(revertClock, commitIndex) else null
     return AgentStateSnapshot(
-        value, pending,
+        phase.toAgentStateValue(), pending,
         canResume = predecessor?.canResumeFromErrorPredecessor ?: phase.canResume,
         canCompact = predecessor?.canCompactFromErrorPredecessor ?: phase.canCompact,
     )

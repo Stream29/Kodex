@@ -369,7 +369,7 @@ val turnRunnerTest by testSuite {
                 assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
                 assertTrue(f.errors.isEmpty())
                 val after = f.storage.currentHead()
-                assertEquals(AgentState.AssistantFinal, f.storage.getStateAt(after.revertClock, after.headIndex))
+                assertEquals(AgentState.Completed.Success, f.storage.getStateAt(after.revertClock, after.headIndex))
             }
         }
     }
@@ -378,7 +378,7 @@ val turnRunnerTest by testSuite {
         fixture(ScriptedProvider { error("A parked Error must not sample without runnable input") }) { f ->
             f.storage.append(StableError("previous turn failed"))
             val before = f.storage.currentHead()
-            assertEquals(AgentState.Error, f.storage.getStateAt(before.revertClock, before.headIndex))
+            assertIs<AgentState.Completed.Failure>(f.storage.getStateAt(before.revertClock, before.headIndex))
             f.runtime.drainControls()
             assertEquals(before, f.storage.currentHead())
             assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
@@ -389,7 +389,7 @@ val turnRunnerTest by testSuite {
             val after = f.storage.currentHead()
             val runner = assertIs<AgentRunnerSettings.Responses>(f.storage.getSettingsAt(after.headIndex).runner)
             assertEquals(model, runner.providerConfig.model)
-            assertEquals(AgentState.Error, f.storage.getStateAt(after.revertClock, after.headIndex))
+            assertIs<AgentState.Completed.Failure>(f.storage.getStateAt(after.revertClock, after.headIndex))
             assertTrue(f.store.listControlsWithVersion(testAgent).commands.isEmpty())
             assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
             assertTrue(f.errors.isEmpty())
@@ -697,7 +697,7 @@ val turnRunnerTest by testSuite {
                 f.store.enqueueControl(testAgent, TurnControl.Resume("recovery", interruptedAtIndex = input))
                 f.runtime.drainControls()
                 val head = f.storage.currentHead()
-                assertEquals(AgentState.AssistantFinal, f.storage.getStateAt(head.revertClock, head.headIndex))
+                assertEquals(AgentState.Completed.Success, f.storage.getStateAt(head.revertClock, head.headIndex))
             }
         }
     }

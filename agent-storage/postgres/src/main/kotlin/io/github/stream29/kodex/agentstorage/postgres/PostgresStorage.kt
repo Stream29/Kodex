@@ -156,7 +156,6 @@ public fun correlatedLatestCommitIndexExpression(): org.jetbrains.exposed.v1.cor
 private val NonMainTrackWireTypes = AgentCommitType.NonMainTrackTypes.map { it.wireName }
 private val ReplayDriftWireTypes =
     (AgentCommitType.CleanEventTypes intersect AgentCommitType.NonMainTrackTypes).map { it.wireName }
-private val StateHistoryWireTypes = AgentCommitType.StateHistoryTypes.map { it.wireName }
 
 private fun JdbcTransaction.readTimelineHeadFor(sqlAgentId: Int): TimelineHead =
     timelineHeadOrNull(sqlAgentId) ?: throw NoSuchElementException("Missing agent $sqlAgentId.")
@@ -187,33 +186,6 @@ internal fun latestSnapshot(sqlAgentId: Int, type: AgentCommitType): AgentCommit
         .limit(1)
         .singleOrNull()
         ?.let { type.decodePayloadJson(it[AgentCommitsTable.payloadJson], OpenAiJsonCodec) }
-
-internal fun latestStateHistoryCommit(sqlAgentId: Int): Pair<Int, AgentCommitType>? =
-    AgentCommitsTable
-        .select(AgentCommitsTable.commitIndex, AgentCommitsTable.type)
-        .where { (AgentCommitsTable.agentId eq sqlAgentId) and (AgentCommitsTable.type inList StateHistoryWireTypes) }
-        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.ordinal to SortOrder.DESC)
-        .limit(1)
-        .singleOrNull()
-        ?.let { it[AgentCommitsTable.commitIndex] to AgentCommitType.fromWireName(it[AgentCommitsTable.type]) }
-
-internal fun latestPendingSnapshotWithIndex(sqlAgentId: Int): Pair<Int, List<PendingRecord>>? =
-    AgentCommitsTable
-        .select(AgentCommitsTable.commitIndex, AgentCommitsTable.payloadJson)
-        .where {
-            (AgentCommitsTable.agentId eq sqlAgentId) and
-                (AgentCommitsTable.type eq AgentCommitType.UnstableSnapshot.wireName)
-        }
-        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.ordinal to SortOrder.DESC)
-        .limit(1)
-        .singleOrNull()
-        ?.let { row ->
-            val snapshot = AgentCommitType.UnstableSnapshot.decodePayloadJson(
-                row[AgentCommitsTable.payloadJson],
-                OpenAiJsonCodec,
-            ) as UnstableSnapshot
-            row[AgentCommitsTable.commitIndex] to snapshot.events
-        }
 
 public fun latestAskUserEntries(sqlAgentId: Int): List<AskUserEntry> =
     (latestSnapshot(sqlAgentId, AgentCommitType.AskUserSnapshot) as? AskUserSnapshot)?.entries.orEmpty()
@@ -832,7 +804,7 @@ public class PostgresAgentStorage private constructor(
                     )
                 }
             }
-            if (containsCompletion) publishBatchCompletionInTx(schema, locked, index, effectiveCommits, timestamp)
+            if (containsCompletion) publishBatchCompletionInTx(schema, locked, effectiveCommits, timestamp)
             outcome
         }
     }

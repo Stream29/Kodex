@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.cli.sessioncatalog
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
@@ -13,7 +13,7 @@ internal fun catalogRow(
     environmentId: String = "",
     isChild: Boolean = false,
     lifecycle: SessionLifecycle? = if (isChild) null else SessionLifecycle.Active,
-    completionStatus: AgentCompletionOutcome? = null,
+    completion: AgentStateValue.Completed? = null,
     hasError: Boolean = false,
     running: Boolean = false,
     hasPendingAsk: Boolean = false,
@@ -26,7 +26,7 @@ internal fun catalogRow(
     cwd = null,
     environmentId = environmentId,
     lifecycle = lifecycle,
-    completionStatus = completionStatus,
+    completion = completion,
     hasError = hasError,
     running = running,
     hasPendingAsk = hasPendingAsk,

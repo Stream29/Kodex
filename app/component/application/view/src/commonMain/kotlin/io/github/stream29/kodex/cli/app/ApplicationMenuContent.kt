@@ -32,7 +32,7 @@ public actual fun applicationTabMenuEntries(
     title: String,
     role: AgentTabRole,
     openReady: Boolean,
-    completionStatus: AgentCompletionOutcome?,
+    completion: AgentStateValue.Completed?,
     createdAt: String?,
     updatedAt: String?,
     deleteEnabled: Boolean,
@@ -64,13 +64,12 @@ public actual fun applicationTabMenuEntries(
                     is SessionLifecycle.Archived -> add("Archived")
                     null -> Unit
                 }
-                is AgentTabRole.Subagent -> add(
-                    when (completionStatus) {
-                        AgentCompletionOutcome.Success -> "Completed"
-                        AgentCompletionOutcome.Failure -> "Failed"
-                        null -> "Open"
-                    },
-                )
+                is AgentTabRole.Subagent -> if (completion == null) add("Open")
+            }
+            when (completion) {
+                AgentStateValue.Completed.Success -> add("Completed")
+                is AgentStateValue.Completed.Failure -> add("Failed")
+                null -> Unit
             }
             statusLabels.forEach { token -> if (token.isNotBlank() && token !in this) add(token) }
         }
@@ -101,7 +100,7 @@ public actual fun applicationTabMenuEntries(
             if (deleteEnabled) onDelete()
         })
     } else {
-        if (completionStatus == null) {
+        if (completion == null) {
             add(ApplicationMenuEntry.Action("complete-success", "Complete as successful") {
                 onComplete(AgentCompletionOutcome.Success)
             })
@@ -178,7 +177,7 @@ public actual fun ApplicationTabMenuContent(
     val isRoot = role == AgentTabRole.Root
     val name = current.target.name.collectAsState().value
     val sessionLifecycle = if (isRoot) current.target.sessionLifecycle.collectAsState().value else null
-    val completion = if (role is AgentTabRole.Subagent) current.target.completionStatus.collectAsState().value else null
+    val completion = current.target.completion.collectAsState().value
     val tabHasError = current.target.hasError.collectAsState().value
     val turnState = binding?.turnState?.collectAsState()?.value
     val agentState = binding?.state?.collectAsState()?.value
@@ -189,11 +188,10 @@ public actual fun ApplicationTabMenuContent(
             running -> add("Running")
         }
         if (askState is RequestUserInputState.Pending) add("Awaiting reply")
-        when (agentState?.value) {
+        when (agentState?.value?.durablePosition) {
             is AgentStateValue.AwaitPending -> add("Awaiting event")
             is AgentStateValue.ToolPending -> add("Pending tools")
-            is AgentStateValue.Completed.Failure -> add("Error")
-            else -> if (tabHasError) add("Error")
+            else -> if (tabHasError && completion == null) add("Error")
         }
     }
     val canRead = openReady && role != AgentTabRole.Resolving
@@ -204,7 +202,7 @@ public actual fun ApplicationTabMenuContent(
         title = name,
         role = role,
         openReady = openReady,
-        completionStatus = completion,
+        completion = completion,
         createdAt = created,
         updatedAt = updated,
         deleteEnabled = deleteEnabled && !running,
@@ -212,12 +210,12 @@ public actual fun ApplicationTabMenuContent(
         onRename = { if (isCurrent() && isRoot) onRename(current) },
         onClose = { if (isCurrent()) onClose(current) },
         onComplete = { outcome ->
-            if (isCurrent() && role is AgentTabRole.Subagent && current.target.completionStatus.value == null) {
+            if (isCurrent() && role is AgentTabRole.Subagent && current.target.completion.value == null) {
                 onComplete(current, outcome)
             }
         },
         onReopen = {
-            if (isCurrent() && role is AgentTabRole.Subagent && current.target.completionStatus.value != null) {
+            if (isCurrent() && role is AgentTabRole.Subagent && current.target.completion.value != null) {
                 onReopen(current)
             }
         },

@@ -248,7 +248,7 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
                                 assertEquals(RequestFinish.Finish, running.await().getOrThrow())
                             }
                             assertEquals(accepted.headIndex + if (cancelled) 0 else 1, storage.latestIndex())
-                            assertEquals(if (cancelled) AgentState.UserMessage else AgentState.AssistantFinal, storage.testState())
+                            assertEquals(if (cancelled) AgentState.UserMessage else AgentState.Completed.Success, storage.testState())
                             assertEquals(current.instructions, requests.single().instructions)
 
                             assertEquals(RequestFinish.Finish, request())
@@ -395,7 +395,7 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
                                 listOf(StableContextCompaction(encryptedContent = "checkpoint", retainedItems = listOf(StableUserMessage(content))), committed, LlmRequestMeta.Compaction(0), StableContinuationInvalid("compaction")),
                                 storage.groupAt(checkpoint),
                             )
-                            assertEquals(AgentState.Compacted, storage.testState())
+                            assertEquals(AgentState.Resuming, storage.testState())
                             assertCompactionRequest(latest, content, requests.last())
 
                             val after = committed.copy(name = "after")

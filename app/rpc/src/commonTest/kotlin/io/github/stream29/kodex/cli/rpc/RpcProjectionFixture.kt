@@ -23,6 +23,7 @@ import io.github.stream29.kodex.rpc.models.AgentCoreView
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.Metadata
 import io.github.stream29.kodex.rpc.models.SubagentSummary
 import io.github.stream29.kodex.rpc.models.Tps
@@ -32,7 +33,7 @@ internal class RpcProjectionFixture(
     override val agentId: AgentId,
     private val head: TimelineHead,
     commits: List<IndexedAgentCommit>,
-    private val state: AgentStateSnapshot = AgentStateSnapshot.AssistantFinal,
+    private val state: AgentStateSnapshot = AgentStateSnapshot(AgentStateValue.Completed.Success, canResume = true, canCompact = true),
     private val tab: TabLookup.Found? = null,
     private val lastCompactionIndex: Int? = null,
     private val parentName: String? = null,
@@ -71,7 +72,7 @@ internal class RpcProjectionFixture(
         val config = current.commit as KodexAgentSettings
         val response = visible.lastOrNull { it.commit is LlmRequestMeta.Response }?.commit as? LlmRequestMeta.Response
         val core = AgentCoreView(
-            state = state,
+            state = if (query is AgentSnapshotQuery.Open && tab != null) state.copy(value = tab.state) else state,
             settings = config,
             settingsCommitIndex = current.index,
             previousSettingsCwd = (settings.lastOrNull { it.index < current.index }?.commit as? KodexAgentSettings)?.cwd,
@@ -88,11 +89,11 @@ internal class RpcProjectionFixture(
         if (query is AgentSnapshotQuery.Core) return AgentSnapshotResult.Core(at, core)
         val selected = SubagentSummary(
             agentId, tab?.parentAgentId, tab?.rootAgentId ?: agentId, if (tab == null) config.name else tab.name,
-            config.cwd, config.runner.providerConfig, tab?.running ?: false, tab?.completionStatus,
-            core.updatedAt, online = true, hasError = tab?.hasError ?: (state is AgentStateSnapshot.Error),
+            config.cwd, config.runner.providerConfig, core.state.value,
+            core.updatedAt, online = true,
         )
         val parent = selected.parentAgentId?.let {
-            selected.copy(agentId = it, parentAgentId = null, name = parentName, completionStatus = null)
+            selected.copy(agentId = it, parentAgentId = null, name = parentName, state = AgentStateValue.Empty)
         }
         val lifecycle = if (tab == null) SessionLifecycle.Active else tab.lifecycle
         return AgentSnapshotResult.Open(

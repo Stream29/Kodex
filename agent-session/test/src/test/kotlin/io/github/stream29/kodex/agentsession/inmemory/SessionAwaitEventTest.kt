@@ -325,7 +325,7 @@ val sessionAwaitEventTest by testSuite {
                 assertEquals(phase, storage.projectState())
                 release.complete(Unit)
                 worker.await()
-                assertEquals(AgentState.AssistantFinal, storage.projectState())
+                assertEquals(AgentState.Completed.Success, storage.projectState())
                 assertTrue(storage.currentMainTrackFrontier().mainTrackIndex > record.index)
                 commandOutput()
                 assertFinished()
@@ -552,7 +552,7 @@ private class SessionFixture(
 
     suspend fun assertFinished(requestCount: Int = 2) {
         assertEquals(requestCount, requests.size)
-        assertEquals(AgentState.AssistantFinal, storage.projectState())
+        assertEquals(AgentState.Completed.Success, storage.projectState())
         assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
         assertTrue(controls().isEmpty())
         assertNoErrors()

@@ -13,6 +13,11 @@ import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
 import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.getStateAt
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentReopened
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
@@ -438,13 +443,7 @@ internal class StatelessTestSessionRepository(
             val affected = mutex.withLock {
                 val record = records[agentIdValue]
                 if (record != null) {
-                    val reopened = record.parentAgentId != null && record.completed
-                    if (reopened) {
-                        records[agentIdValue] = record.copy(
-                            completionStatus = null,
-                            completionEpoch = record.completionEpoch + 1L,
-                        )
-                    }
+                    val reopened = raw.reopenIfCompleted()
                     val unarchived = record.parentAgentId == null && archivedAt.remove(agentIdValue) != null
                     cwds[record.rootAgentId].takeIf { reopened || unarchived }
                 } else {
@@ -470,10 +469,11 @@ internal class StatelessTestSessionRepository(
     ) {
         val settings = if (parentAgentId == null) initialSettings.copy(name = "") else initialSettings
         val raw = InMemoryKodexAgentStorage(settings, agentId)
+        if (completed) raw.recordCompletion(AgentCompletionOutcome.Success, null)
         val wrapped = NotifyingStorage(agentId, raw)
         mutex.withLock {
             if (agentId.value >= nextId) nextId = agentId.value + 1
-            records[agentId] = StoredAgent(agentId, rootAgentId, parentAgentId, completed)
+            records[agentId] = StoredAgent(agentId, rootAgentId, parentAgentId)
             storages[agentId] = wrapped
             cwds[agentId] = initialSettings.cwd
             providers[agentId] = initialSettings.runner.providerConfig
@@ -494,6 +494,8 @@ internal class StatelessTestSessionRepository(
     }
 
     override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? = mutex.withLock { records[agentId] }
+
+    override suspend fun readAgentState(agentId: AgentId): AgentState? = rawStorageOrNull(agentId)?.currentAgentState()
 
     override suspend fun getAgentCwd(agentId: AgentId): AgentCwd? = mutex.withLock { cwds[agentId] }
 
@@ -527,9 +529,7 @@ internal class StatelessTestSessionRepository(
                     name = row.name,
                     cwd = row.cwd,
                     lifecycle = if (record.parentAgentId == null) lifecycle(id) else null,
-                    completionStatus = record.completionStatus,
-                    running = id in active,
-                    hasError = row.hasError,
+                    state = row.state.toAgentStateValue().let { if (id in active) AgentStateValue.Running(it) else it },
                 )
             })
         }
@@ -570,7 +570,7 @@ internal class StatelessTestSessionRepository(
         val id = mutex.withLock {
             val allocated = AgentId(nextId++)
             val raw = InMemoryKodexAgentStorage.empty(allocated, cwd, providerConfig)
-            records[allocated] = StoredAgent(allocated, allocated, null, completed = false)
+            records[allocated] = StoredAgent(allocated, allocated, null)
             storages[allocated] = NotifyingStorage(allocated, raw)
             cwds[allocated] = cwd
             providers[allocated] = providerConfig
@@ -651,13 +651,9 @@ internal class StatelessTestSessionRepository(
             if (admission != ControlAdmission.Accepted) {
                 return@withLock InteractiveControlAdmissionResult(admission) to null
             }
-            val (reopened, reopenedEventId) = if (record.parentAgentId != null && record.completed) {
-                val updated = record.copy(completionStatus = null, completionEpoch = record.completionEpoch + 1L)
-                records[agentId] = updated
-                true to updated.completionEventId
-            } else {
-                false to null
-            }
+            val resumed = storages.getValue(agentId).raw.reopenIfCompleted()
+            val reopened = record.parentAgentId != null && resumed
+            val reopenedEventId = record.completionEventId.takeIf { reopened }
             val unarchived = record.parentAgentId == null && archivedAt.remove(agentId) != null
             val affected = cwds[record.rootAgentId].takeIf { reopened || unarchived }
             InteractiveControlAdmissionResult(
@@ -681,7 +677,7 @@ internal class StatelessTestSessionRepository(
             val parent = records[parentAgentId] ?: error("Parent agent $parentAgentId not found.")
             val id = AgentId(nextId++)
             val raw = InMemoryKodexAgentStorage(settings, id)
-            val record = StoredAgent(id, parent.rootAgentId, parentAgentId, completed = false)
+            val record = StoredAgent(id, parent.rootAgentId, parentAgentId)
             records[id] = record
             storages[id] = NotifyingStorage(id, raw)
             cwds[id] = settings.cwd
@@ -704,27 +700,24 @@ internal class StatelessTestSessionRepository(
             val parentId = requireNotNull(child.parentAgentId) {
                 "Root Session $agentId cannot be completed."
             }
-            val transitioned = !child.completed
-            val actual = child.completionStatus ?: outcome
-            val completionEpoch = child.completionEpoch
-            val completionEventId = DynamicEventId.Completed(agentId, completionEpoch).encode()
-            records[agentId] = child.copy(completionStatus = actual)
-            if (transitioned) {
+            val (actual, source) = storages.getValue(agentId).raw.recordCompletion(outcome, reason)
+            val completionEventId = child.completionEventId
+            if (source != null) {
                 val epoch = storages.getValue(parentId).currentHead().revertClock
                 turnStore.enqueueControl(
                     parentId,
                     TurnControl.Steer(
-                        commandId = "event:$completionEventId",
+                        commandId = "event:$source",
                         targetEpoch = epoch,
                         events = listOf(StableSubagentCompletedEvent(agentId, outcome, reason, completionEventId)),
-                        sourceEventId = completionEventId,
+                        sourceEventId = source,
                         ownerAgentId = parentId,
                     ),
                     ControlDeduplicationScope.System,
                 )
             }
-            AgentCompletionResult(actual, transitioned, completionEpoch, completionEventId) to
-                cwds[child.rootAgentId].takeIf { transitioned }
+            AgentCompletionResult(actual, source != null, completionEventId) to
+                cwds[child.rootAgentId].takeIf { source != null }
         }
         cwd?.let { onGroupsChanged(setOf(it)) }
         return result
@@ -737,12 +730,10 @@ internal class StatelessTestSessionRepository(
         val (result, cwd) = mutex.withLock {
             val record = records[agentId] ?: return AgentReopenResult(false)
             require(record.parentAgentId != null) { "Root Session $agentId cannot be reopened." }
-            if (!record.completed) {
-                return AgentReopenResult(false, record.completionEpoch, record.completionEventId)
+            if (!storages.getValue(agentId).raw.reopenIfCompleted()) {
+                return AgentReopenResult(false, record.completionEventId)
             }
-            val updated = record.copy(completionStatus = null, completionEpoch = record.completionEpoch + 1L)
-            records[agentId] = updated
-            AgentReopenResult(true, updated.completionEpoch, updated.completionEventId) to cwds.getValue(record.rootAgentId)
+            AgentReopenResult(true, record.completionEventId) to cwds.getValue(record.rootAgentId)
         }
         onGroupsChanged(setOf(cwd))
         return result
@@ -813,7 +804,7 @@ internal class StatelessTestSessionRepository(
         val createdAt = if (latest >= 0) storage.getCommitAtOrAfter(0)?.createdAt else null
         val updatedAt = if (latest >= 0) storage.getCommitAtOrBefore(latest)?.createdAt else null
         val running = turnStore.getTurnState(rootAgentId) is TurnState.Active
-        val hasError = snapshot.raw.currentFrontierKind().isError
+        val position = snapshot.raw.currentAgentState()
         val entryLifecycle = SessionLifecycle.fromFacts(snapshot.archivedAt, snapshot.hasSchedule)
         return object : KodexSessionEntry {
             override val rootAgentId: AgentId = rootAgentId
@@ -821,7 +812,7 @@ internal class StatelessTestSessionRepository(
             override val createdAt: Instant? = createdAt
             override val lastActivityAt: Instant? = updatedAt
             override val lifecycle: SessionLifecycle = entryLifecycle
-            override val hasError: Boolean = hasError
+            override val state: AgentState = position
             override val running: Boolean = running
             override val cwd: AgentCwd = settings?.cwd ?: snapshot.cwd
             override val providerConfig: AgentProviderConfig = settings?.runner?.providerConfig ?: snapshot.provider
@@ -844,7 +835,7 @@ internal class StatelessTestSessionRepository(
         fun project(row: StoredAgentSummary) = row.toSubagentSummary(active, onlineEnvironments)
         val limit = query.idleLimit ?: 20
         var idle = 0
-        val page = neighbors.children.filter { query.includeCompleted || !it.identity.completed }.map(::project).sortedWith(
+        val page = neighbors.children.filter { query.includeCompleted || it.state !is AgentState.Completed }.map(::project).sortedWith(
             compareBy<SubagentSummary> { it.status }.thenByDescending { it.updatedAt }.thenByDescending { it.agentId },
         ).filter { it.status != TaskSessionStatus.Idle || idle++ < limit }
         return SubagentsSnapshot(
@@ -891,13 +882,37 @@ internal class FixtureReadScope(
     }
 }
 
+internal suspend fun InMemoryKodexAgentStorage.currentAgentState(): AgentState =
+    currentHead().let { getStateAt(it.revertClock, it.headIndex) }
+
+internal suspend fun InMemoryKodexAgentStorage.reopenIfCompleted(): Boolean {
+    if (currentAgentState() !is AgentState.Completed) return false
+    val f = currentMainTrackFrontier()
+    commitIfAt(f.revertClock, f.turnClock, f.mainTrackIndex, listOf(StableAgentReopened()))
+    return true
+}
+
+internal suspend fun InMemoryKodexAgentStorage.recordCompletion(
+    outcome: AgentCompletionOutcome, reason: String?,
+): Pair<AgentCompletionOutcome, String?> {
+    when (currentAgentState()) {
+        AgentState.Completed.Success -> return AgentCompletionOutcome.Success to null
+        is AgentState.Completed.Failure -> return AgentCompletionOutcome.Failure to null
+        else -> Unit
+    }
+    val f = currentMainTrackFrontier()
+    val index = commitIfAt(f.revertClock, f.turnClock, f.mainTrackIndex, listOf(StableAgentCompleted(outcome, reason)))
+    return outcome to "completion:$agentId:${f.revertClock.value}:$index"
+}
+
 internal suspend fun InMemoryKodexAgentStorage.summary(
     record: StoredAgent,
     rootName: String?,
     cwd: AgentCwd,
     provider: AgentProviderConfig,
 ): StoredAgentSummary {
-    val latest = latestIndex()
+    val head = currentHead()
+    val latest = head.headIndex
     val settings = if (latest >= 0) getSettingsAtOrNull(latest) else null
     return StoredAgentSummary(
         identity = record,
@@ -906,7 +921,7 @@ internal suspend fun InMemoryKodexAgentStorage.summary(
         providerConfig = settings?.runner?.providerConfig ?: provider,
         updatedAt = getCommitAtOrBefore(latest)?.createdAt,
         createdAt = getCommitAtOrAfter(0)?.createdAt,
-        frontierKind = currentFrontierKind(),
+        state = getStateAt(head.revertClock, latest),
         hasPendingAsk = hasPendingAsk(),
     )
 }
@@ -1005,7 +1020,6 @@ internal class InMemoryBackendPersistence(
             .sortedWith(compareByDescending<KodexSessionEntry> { it.lastActivityAt }.thenByDescending { it.rootAgentId })
             .map {
                 val raw = sessions.rawStorageOrNull(it.rootAgentId)
-                val frontier = raw?.currentFrontierKind()
                 UnifiedSessionEntry(
                     rootAgentId = it.rootAgentId,
                     name = it.name,
@@ -1014,7 +1028,7 @@ internal class InMemoryBackendPersistence(
                     lifecycle = it.lifecycle,
                     running = it.running,
                     hasPendingAsk = raw?.hasPendingAsk() == true,
-                    awaitingEvent = frontier?.isAwaitPending == true,
+                    awaitingEvent = it.state is AgentState.AwaitPending,
                     hasError = it.hasError,
                     environmentOnline = it.cwd.environmentId in online,
                     createdAt = it.createdAt,
@@ -1050,7 +1064,7 @@ internal class InMemoryBackendPersistence(
                 environmentOnline = entry.cwd.environmentId in online,
                 sessionRunning = entry.running,
                 sessionHasPendingAsk = raw?.hasPendingAsk() == true,
-                sessionAwaitingEvent = raw?.currentFrontierKind()?.isAwaitPending == true,
+                sessionAwaitingEvent = entry.state is AgentState.AwaitPending,
                 sessionHasError = entry.hasError,
                 createdAt = entry.createdAt,
                 updatedAt = entry.lastActivityAt,

@@ -6,10 +6,13 @@ import io.github.stream29.kodex.agentsession.contract.SessionCatalogNotifier
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.archiveRootSession
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.unarchiveRootSession
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionCatalogRow
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
+import io.github.stream29.kodex.agentstorage.postgres.readAgentState
+import io.github.stream29.kodex.agentstorage.postgres.readAgentStates
 import io.github.stream29.kodex.agentstorage.postgres.toPostgresSessionCatalogRow
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import kotlinx.coroutines.CoroutineDispatcher
@@ -23,6 +26,7 @@ import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.jdbc.select
+import java.sql.Connection
 import kotlin.time.Clock
 
 internal class PostgresSessionProjections(
@@ -53,26 +57,30 @@ internal class PostgresSessionProjections(
     }
 
     suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> {
-        val rows = database.suspendTransaction(dispatcher) {
+        val (rows, states) = database.suspendTransaction(dispatcher) {
+            exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             requireOpen()
-            SessionCatalogViewTable.select(SessionCatalogViewTable.columns)
+            val entries = SessionCatalogViewTable.select(catalogColumns)
                 .where { if (includeArchived) Op.TRUE else SessionCatalogViewTable.archivedAt.isNull() }
                 .orderBy(SessionCatalogViewTable.rootAgentId to SortOrder.ASC)
                 .map { it.toPostgresSessionCatalogRow() }
+            entries to (connection.connection as Connection).readAgentStates(entries.map { it.rootAgentId })
         }
         val running = runningAgents()
-        return rows.map { toEntry(it, running) }
+        return rows.map { toEntry(it, states.getValue(it.rootAgentId), running) }
     }
 
     suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry {
-        val row = database.suspendTransaction(dispatcher) {
+        val (row, state) = database.suspendTransaction(dispatcher) {
+            exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             requireOpen()
             requireRoot(rootAgentId)
-            SessionCatalogViewTable.select(SessionCatalogViewTable.columns)
+            val entry = SessionCatalogViewTable.select(catalogColumns)
                 .where { SessionCatalogViewTable.rootAgentId eq rootAgentId.value }
                 .single().toPostgresSessionCatalogRow()
+            entry to checkNotNull((connection.connection as Connection).readAgentState(rootAgentId))
         }
-        return toEntry(row, runningAgents(listOf(rootAgentId)))
+        return toEntry(row, state, runningAgents(listOf(rootAgentId)))
     }
 
     suspend fun runningAgents(agentIds: Collection<AgentId>? = null): Set<AgentId> =
@@ -96,14 +104,14 @@ internal class PostgresSessionProjections(
         return result
     }
 
-    private fun toEntry(row: PostgresSessionCatalogRow, runningAgents: Set<AgentId>): KodexSessionEntry =
+    private fun toEntry(row: PostgresSessionCatalogRow, position: AgentState, runningAgents: Set<AgentId>): KodexSessionEntry =
         object : KodexSessionEntry {
             override val rootAgentId = row.rootAgentId
             override val name = row.name
             override val createdAt = row.createdAt
             override val lastActivityAt = row.updatedAt
             override val lifecycle = row.lifecycle
-            override val hasError = row.hasError
+            override val state = position
             override val running = rootAgentId in runningAgents
             override val cwd = row.cwd
             override val providerConfig = row.providerConfig
@@ -118,3 +126,5 @@ internal class PostgresSessionProjections(
             }
         }
 }
+
+private val catalogColumns = SessionCatalogViewTable.columns - SessionCatalogViewTable.frontierIsError

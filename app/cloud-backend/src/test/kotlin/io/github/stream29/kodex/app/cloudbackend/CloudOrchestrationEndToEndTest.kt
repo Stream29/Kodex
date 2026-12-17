@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstate.contract.AgentState
+
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -510,9 +512,9 @@ val cloudAcpNewSessionTest by testSuite(
                         }
                         val completed = StableSubagentCompletedEvent(
                             child,
-                            completionEventId = DynamicEventId.Completed(child, 0L).encode(),
+                            completionEventId = DynamicEventId.Completed(child).encode(),
                         )
-                        assertTrue(assertNotNull(repository.getAgentRecord(child)).completed)
+                        assertTrue(repository.readAgentState(child) is AgentState.Completed)
                         val completionPrompt = peer.requests.receive()
                         assertEquals(parentOpen.bridgeId, completionPrompt.bridgeId)
                         assertEquals(listOf("[${completed.notice}]"), completionPrompt.texts)

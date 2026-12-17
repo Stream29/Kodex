@@ -84,14 +84,6 @@ internal fun renderAcpSystemPromptAppend(agentPath: List<Int>): String = buildSt
     if (agentPath.size >= 2) {
         append("\n\n")
         append(subagentHierarchyInstructions(agentPath))
-        append("\n\n")
-        append(
-            "Send your full final reply first. Then run `kodex agent complete --success` or " +
-                "`kodex agent complete --failure --reason \"<reason>\"` in your shell tool. " +
-                "Completion marks your delegated task and notifies your parent without stopping running work or closing the ACP session. " +
-                "A text-only reply does not notify your parent. " +
-                "Omit `--agent` so the command uses your own invocation.",
-        )
     }
 }
 

@@ -13,7 +13,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.Validation
-import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.server.toAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
@@ -172,26 +173,18 @@ internal class CloudCliBackend(
         val head = agent.getHead(agentId)
         val settings = storage.getSettingsAt(head.headIndex)
         val meta = storage.getLlmRequestMetaAtOrNull(head.headIndex)
-        val state = storage.getStateAt(head.revertClock, head.headIndex)
+        val position = storage.getStateAt(head.revertClock, head.headIndex).toAgentStateValue()
         val status = agent.getAgentStatusSnapshot(agentId)
         val isRoot = status.parentAgentId == null
-        val completion = when (state) {
-            AgentState.Completed.Success -> AgentCompletionOutcome.Success
-            is AgentState.Completed.Failure -> AgentCompletionOutcome.Failure
-            else -> null
-        }
         val lifecycle = if (isRoot) services.sessionRepository.getEntry(agentId).lifecycle else null
         if (storage.currentHead().revertClock != head.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
         return CliAgentSnapshot(
             latestIndex = head.headIndex,
             settings = settings.copy(name = services.sessionRepository.getAgentName(agentId).orEmpty()),
-            running = status.active,
+            state = if (status.active) AgentStateValue.Running(position) else position,
             tokenMeta = meta,
-            completionStatus = completion,
             lifecycle = lifecycle,
-            hasError = state is AgentState.Completed.Failure,
             revertClock = head.revertClock,
-            active = status.active,
             turnClock = status.turnClock.value,
             currentStopEventId = status.currentStopEventId,
             lastStopEventId = status.lastStopEventId,

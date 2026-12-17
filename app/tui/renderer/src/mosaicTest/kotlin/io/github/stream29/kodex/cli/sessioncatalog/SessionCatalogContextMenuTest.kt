@@ -17,6 +17,7 @@ import com.jakewharton.mosaic.ui.unit.IntOffset
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
@@ -143,7 +144,7 @@ val sessionCatalogContextMenuTest by testSuite {
                 rootAgentId = AgentId(8),
                 name = "Done child",
                 isChild = true,
-                completionStatus = AgentCompletionOutcome.Success,
+                completion = AgentStateValue.Completed.Success,
             ),
             moveDown = 0,
             expectedSelection = "reopen",

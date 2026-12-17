@@ -660,7 +660,8 @@ private suspend fun withExecutionFixture(
             Global.listTaskSessions.id -> UnifiedTasksSnapshot(emptyList())
             Global.listAcpClientConfigs.id -> listOf(profile)
             Global.readTabs.id -> TabsSnapshot((body as TabsQuery).agentIds.map { id ->
-                TabLookup.Found(id, id, null, settings.name, settings.cwd, SessionLifecycle.Active, null, false, false)
+                TabLookup.Found(id, id, null, settings.name, settings.cwd, SessionLifecycle.Active,
+                    io.github.stream29.kodex.rpc.models.AgentStateValue.Empty)
             })
             Stateless.reopenAgent.id -> io.github.stream29.kodex.rpc.models.AgentReopenReceipt(
                 (parameters as BusinessParameters.Agent).agentId, true,

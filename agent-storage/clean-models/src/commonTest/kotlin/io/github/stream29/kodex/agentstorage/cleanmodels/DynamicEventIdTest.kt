@@ -33,8 +33,8 @@ val dynamicEventIdTest by testSuite {
             DynamicEventId.Exited(v8Ref) to "terminal:${v8Ref.value}:exited",
             DynamicEventId.Resolved(AgentId(0), RevertClock(0L), AskId(0)) to "agent:0:ask:0:0:resolved",
             DynamicEventId.Resolved(AgentId(42), RevertClock(7L), AskId(3)) to "agent:42:ask:7:3:resolved",
-            DynamicEventId.Completed(AgentId(0), 0L) to "agent:0:completed:0",
-            DynamicEventId.Completed(AgentId(43), Long.MAX_VALUE) to "agent:43:completed:${Long.MAX_VALUE}",
+            DynamicEventId.Completed(AgentId(0)) to "agent:0:completed",
+            DynamicEventId.Completed(AgentId(43)) to "agent:43:completed",
             DynamicEventId.Stopped(AgentId(42), TurnClock(1L)) to "agent:42:stopped:1",
             DynamicEventId.Stopped(AgentId(42), TurnClock(Long.MAX_VALUE)) to "agent:42:stopped:${Long.MAX_VALUE}",
             DynamicEventId.Fired(8L, 12L) to "schedule:8:fired:12",
@@ -84,7 +84,6 @@ val dynamicEventIdTest by testSuite {
         assertFailsWith<IllegalArgumentException> { AwaitId(0L) }
         assertFailsWith<IllegalArgumentException> { AwaitId(-1L) }
         assertFailsWith<IllegalArgumentException> { DynamicEventId.Resolved(AgentId(1), RevertClock(-1L), AskId(1)) }
-        assertFailsWith<IllegalArgumentException> { DynamicEventId.Completed(AgentId(1), -1L) }
         assertFailsWith<IllegalArgumentException> { DynamicEventId.Stopped(AgentId(1), TurnClock(0L)) }
         assertFailsWith<IllegalArgumentException> { DynamicEventId.Fired(0L, 1L) }
         assertFailsWith<IllegalArgumentException> { DynamicEventId.Fired(1L, 0L) }
@@ -106,7 +105,7 @@ val dynamicEventIdTest by testSuite {
         val completed = StableSubagentCompletedEvent(
             childAgentId = AgentId(5),
             outcome = AgentCompletionOutcome.Success,
-            completionEventId = "agent:5:completed:0",
+            completionEventId = "agent:5:completed",
         )
         assertEquals(
             completed,

@@ -22,7 +22,7 @@ internal fun BoxScope.SessionTabContextMenuPopup(
         MosaicSessionTabMenuPlacement(anchor, clickPosition),
         applicationTabMenuEntries(
             agentId = target.agentId, title = target.name.value, role = target.role.value, openReady = true,
-            completionStatus = null, createdAt = createdAt, updatedAt = updatedAt,
+            completion = null, createdAt = createdAt, updatedAt = updatedAt,
             deleteEnabled = true, onCopyText = null, onRename = onRename, onClose = onClose,
             onReopen = {}, onDelete = onDelete,
             sessionLifecycle = target.sessionLifecycle.value,

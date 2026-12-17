@@ -11,7 +11,6 @@ import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
@@ -56,7 +55,7 @@ val turnTerminalCompletionTest by testSuite {
             val siblingSpawn = PendingSpawnTerminal(sibling.callId, arguments = sibling.arguments)
             val firstStarted = CompletableDeferred<Unit>()
             val releaseFirst = CompletableDeferred<Unit>()
-            var outcome: AgentCompletionOutcome? = null
+            var outcome: AgentState? = null
             val terminal = OrthogonalTerminalClient().apply {
                 start = { args, allocatedId ->
                     if (args.name == first.arguments.name) {
@@ -78,7 +77,7 @@ val turnTerminalCompletionTest by testSuite {
                     execClient = terminal,
                     clock = testClock(),
                     isSubagent = true,
-                    readCompletionStatus = { outcome },
+                    readAgentState = { outcome },
                 ) { f ->
                     val ask = f.storage.createAskUser(
                         RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Pending", "Still waiting?"))),
@@ -87,7 +86,7 @@ val turnTerminalCompletionTest by testSuite {
                     try {
                         withTimeout(5_000) { firstStarted.await() }
                         // Subagent completes while tool 1 is starting; completion must have zero runtime side effects.
-                        outcome = AgentCompletionOutcome.Success
+                        outcome = AgentState.Completed.Success
                     } finally {
                         releaseFirst.complete(Unit)
                     }
@@ -124,7 +123,7 @@ val turnTerminalCompletionTest by testSuite {
                     execClient = terminal,
                     clock = testClock(),
                     isSubagent = true,
-                    readCompletionStatus = { AgentCompletionOutcome.Success },
+                    readAgentState = { AgentState.Completed.Success },
                 ) { f ->
                     f.storage.append(UnstableSnapshot(listOf(awaited)))
                     val control = when (wake) {
@@ -178,7 +177,7 @@ val turnTerminalCompletionTest by testSuite {
                     provider,
                     clock = testClock(),
                     isSubagent = true,
-                    readCompletionStatus = { AgentCompletionOutcome.Success },
+                    readAgentState = { AgentState.Completed.Success },
                 ) { f ->
                     val ask = f.storage.createAskUser(
                         RequestUserInputArgs(listOf(RequestUserInputQuestion("q1", "Open", "Keep open?"))),
@@ -219,7 +218,7 @@ val turnTerminalCompletionTest by testSuite {
                     execClient = terminal,
                     clock = testClock(),
                     isSubagent = true,
-                    readCompletionStatus = { AgentCompletionOutcome.Success },
+                    readAgentState = { AgentState.Completed.Success },
                 ) { f ->
                     f.storage.append(UnstableSnapshot(listOf(awaited)))
                     val epoch = f.storage.currentHead().revertClock

@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentsession.postgres
 
+import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstorage.postgres.readAgentState
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
@@ -166,6 +168,9 @@ public class PostgresKodexSessionRepository internal constructor(
     }
 
     public override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? = dbTransaction { get(agentId) }
+
+    public override suspend fun readAgentState(agentId: AgentId): AgentState? =
+        dbTransaction { (connection.connection as Connection).readAgentState(agentId) }
 
     public override suspend fun getAgentStorage(agentId: AgentId): KodexAgentStorage? =
         openAgentStorage(agentId) {}
@@ -557,7 +562,7 @@ public class PostgresKodexSessionRepository internal constructor(
     }
 
     private val runtimeDependencies = dependencies.agent.let { base ->
-        if (base.readCompletionStatus != null) base
+        if (base.readAgentState != null) base
         else KodexAgentDependencies(
             client = base.client,
             modelCatalog = base.modelCatalog,
@@ -572,7 +577,7 @@ public class PostgresKodexSessionRepository internal constructor(
             modelResolver = base.modelResolver,
             acpProviderFactory = base.acpProviderFactory,
             loadAgentPath = base.loadAgentPath,
-            readCompletionStatus = { id -> getAgentRecord(id)?.completionStatus },
+            readAgentState = ::readAgentState,
             availableShellsProvider = base.availableShellsProvider,
         )
     }

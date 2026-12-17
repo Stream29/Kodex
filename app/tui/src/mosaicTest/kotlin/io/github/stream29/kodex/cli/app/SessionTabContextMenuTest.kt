@@ -114,7 +114,7 @@ val sessionTabContextMenuTest by testSuite {
                             io.github.stream29.kodex.cli.sessiontabbar.MosaicSessionTabMenuPlacement(anchor, null),
                             applicationTabMenuEntries(
                                 AgentId(17), "Running root", role = AgentTabRole.Root, openReady = true,
-                                completionStatus = null, createdAt = null, updatedAt = null, deleteEnabled = false,
+                                completion = null, createdAt = null, updatedAt = null, deleteEnabled = false,
                                 onCopyText = null, onRename = { action = "rename" }, onClose = { action = "close" },
                                 onReopen = {}, onDelete = { action = "delete" },
                                 sessionLifecycle = SessionLifecycle.Scheduled,
@@ -156,7 +156,7 @@ val sessionTabContextMenuTest by testSuite {
                         io.github.stream29.kodex.cli.sessiontabbar.MosaicSessionTabMenuPlacement(anchor, null),
                         applicationTabMenuEntries(
                             AgentId(21), "Child worker", role = AgentTabRole.Subagent(AgentId(17), AgentId(17)), openReady = true,
-                            completionStatus = null, createdAt = null, updatedAt = null, deleteEnabled = false,
+                            completion = null, createdAt = null, updatedAt = null, deleteEnabled = false,
                             onCopyText = null, onRename = { action = "rename" }, onClose = { action = "close" },
                             onReopen = { action = "reopen" }, onDelete = { action = "delete" },
                             onComplete = { action = "complete-${it.name}" },

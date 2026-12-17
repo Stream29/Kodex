@@ -86,7 +86,7 @@ val dynamicEventLedgerAndWaitConsumerTest by testSuite(compartment = { TestCompa
                 insertTestSession(200)
             }
 
-            val completedAEventId = DynamicEventId.Completed(childA, 0L).encode()
+            val completedAEventId = DynamicEventId.Completed(childA).encode()
             val now = Clock.System.now()
 
             // Register Tree A's pending Completed event + Tree B's cross-tree managed built-in wait watching it (with expiry).
@@ -377,7 +377,7 @@ val dynamicEventLedgerAndWaitConsumerTest by testSuite(compartment = { TestCompa
                 insertTestAgent(301, root = 300, parent = 300)
             }
             val now = Clock.System.now()
-            val eventId = DynamicEventId.Completed(child, 0L).encode()
+            val eventId = DynamicEventId.Completed(child).encode()
 
             val (builtinAwaitId, expiringAwaitId, externalAwaitId) = db.transaction {
                 ensurePendingDynamicEventInTx(eventId)
@@ -420,7 +420,7 @@ val dynamicEventLedgerAndWaitConsumerTest by testSuite(compartment = { TestCompa
                     payload = DynamicEventRecordPayload(
                         ownerAgentId = null,
                         authScope = DynamicEventAuthScope(rootAgentId = root, agentId = child, parentAgentId = root),
-                        body = DynamicEventBody.SubagentCompleted(child, root, 0L, AgentCompletionOutcome.Success, null),
+                        body = DynamicEventBody.SubagentCompleted(child, root, AgentCompletionOutcome.Success, null),
                     ),
                     now = now,
                 )
@@ -523,8 +523,8 @@ val dynamicEventLedgerAndWaitConsumerTest by testSuite(compartment = { TestCompa
             // + a THIRD W hitting a Wait-only foreign event (ownerAgentId = foreignRoot != root).
             // Expected: ALL 3 Ws resolve & consume; child1 Owner body written EXACTLY ONCE (source_event_id set);
             // foreign event writes ZERO Owner body on root; late Owner Steer for child1 is deduplicated!
-            val evChild1 = DynamicEventId.Completed(child1, 0L).encode()
-            val evForeign = DynamicEventId.Completed(foreignChild, 0L).encode()
+            val evChild1 = DynamicEventId.Completed(child1).encode()
+            val evForeign = DynamicEventId.Completed(foreignChild).encode()
             val (w1a, w1b, wForeign) = db.transaction {
                 ensurePendingDynamicEventInTx(evChild1)
                 registerOwnerInterestInTx(evChild1, ownerAgentId = root)
@@ -550,7 +550,7 @@ val dynamicEventLedgerAndWaitConsumerTest by testSuite(compartment = { TestCompa
                     payload = DynamicEventRecordPayload(
                         ownerAgentId = root,
                         authScope = DynamicEventAuthScope(rootAgentId = root, agentId = child1, parentAgentId = root),
-                        body = DynamicEventBody.SubagentCompleted(child1, root, 0L, AgentCompletionOutcome.Success, null),
+                        body = DynamicEventBody.SubagentCompleted(child1, root, AgentCompletionOutcome.Success, null),
                     ),
                     now = now,
                 )
@@ -560,7 +560,7 @@ val dynamicEventLedgerAndWaitConsumerTest by testSuite(compartment = { TestCompa
                     payload = DynamicEventRecordPayload(
                         ownerAgentId = foreignRoot,
                         authScope = DynamicEventAuthScope(rootAgentId = foreignRoot, agentId = foreignChild, parentAgentId = foreignRoot),
-                        body = DynamicEventBody.SubagentCompleted(foreignChild, foreignRoot, 0L, AgentCompletionOutcome.Success, null),
+                        body = DynamicEventBody.SubagentCompleted(foreignChild, foreignRoot, AgentCompletionOutcome.Success, null),
                     ),
                     now = now,
                 )
@@ -605,7 +605,7 @@ val dynamicEventLedgerAndWaitConsumerTest by testSuite(compartment = { TestCompa
 
             // Scenario 2: Owner-first arrival order (Owner Steer for child2 arrives BEFORE Wait settles):
             // Owner commit lands with source_event_id = evChild2 -> settling W later must NOT write a second body!
-            val evChild2 = DynamicEventId.Completed(child2, 0L).encode()
+            val evChild2 = DynamicEventId.Completed(child2).encode()
             val stop = DynamicEventId.Stopped(root, turn1.turnClock).encode()
             val (w2, wStop, wTimeout) = db.transaction {
                 lockSingleAgentInTree(root)
@@ -630,7 +630,7 @@ val dynamicEventLedgerAndWaitConsumerTest by testSuite(compartment = { TestCompa
                     payload = DynamicEventRecordPayload(
                         ownerAgentId = root,
                         authScope = DynamicEventAuthScope(rootAgentId = root, agentId = child2, parentAgentId = root),
-                        body = DynamicEventBody.SubagentCompleted(child2, root, 0L, AgentCompletionOutcome.Success, null),
+                        body = DynamicEventBody.SubagentCompleted(child2, root, AgentCompletionOutcome.Success, null),
                     ),
                     now = now,
                 )

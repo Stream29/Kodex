@@ -33,7 +33,6 @@ import io.github.stream29.kodex.agentstate.contract.canPark
 import io.github.stream29.kodex.agentstate.contract.canResumeFromErrorPredecessor
 import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
 import io.github.stream29.kodex.agentstate.contract.getStateAt
-import io.github.stream29.kodex.agentstate.contract.isLatestStateTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentReopened
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstate.impl.TurnExecutionObservation
@@ -658,7 +657,7 @@ private class ComposedRuntime(
         }
     }
 
-    private suspend fun isCompleted(): Boolean = dependencies.readCompletionStatus?.invoke(agentId) != null
+    private suspend fun isCompleted(): Boolean = dependencies.readAgentState?.invoke(agentId) is AgentState.Completed
 
     private fun Throwable.failureMessage(): String =
         message?.takeIf { it.isNotEmpty() } ?: openAiFailureSummary(this)
@@ -1393,8 +1392,7 @@ private class ComposedRuntime(
                     continue
                 }
 
-                val reminderEligiblePhase = phase != AgentState.Empty && phase !is AgentState.ToolPending &&
-                    phase !is AgentState.AwaitPending && phase !is AgentState.Completed.Failure
+                val reminderEligiblePhase = phase.canRequestLlm
                 if (completionReminderPending && !reminderEligiblePhase) {
                     completionReminderPending = false
                 }
@@ -1491,8 +1489,7 @@ private class ComposedRuntime(
                                 beforeInputs = null
                                 dispatchTools = hasNewTools
                                 obligation = ContinuationObligation.None
-                                completedLlmFinish = next != AgentState.Empty && next !is AgentState.Completed.Failure &&
-                                    !storage.isLatestStateTurnAborted(after.revertClock, after.mainTrackIndex)
+                                completedLlmFinish = next.canRequestLlm
                             }
                             RequestFinish.Skipped -> {
                                 completionReminderPending = false
@@ -1530,10 +1527,7 @@ private class ComposedRuntime(
                                 beforeInputs = null
                                 dispatchTools = hasNewTools
                                 obligation = ContinuationObligation.None
-                                if (isSubagent) {
-                                    completedLlmFinish = next != AgentState.Empty && next !is AgentState.Completed.Failure &&
-                                        !storage.isLatestStateTurnAborted(after.revertClock, after.mainTrackIndex)
-                                }
+                                completedLlmFinish = isSubagent && next.canRequestLlm
                             }
                         }
                     }

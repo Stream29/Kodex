@@ -17,6 +17,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionGroup
@@ -52,7 +53,7 @@ val offscreenSubagentsSidebarTest by testSuite(compartment = { TestCompartment.R
             "Previous work",
             rawEnvironment,
             isChild = true,
-            completionStatus = AgentCompletionOutcome.Failure,
+            completion = AgentStateValue.Completed.Failure(null, false),
             hasError = true,
         )
         val initial = SubagentsSidebarState.Ready(root, null, listOf(TaskSessionGroup(TaskSessionStatus.Idle, listOf(row, failed))),

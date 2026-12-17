@@ -217,39 +217,49 @@ private fun T21bBackendFixture.checkControlAdmissionAndEntities(
         assertEquals(parent, childReceipt.field("parent_agent_id").toInt())
         assertEquals(parent, childReceipt.field("root_agent_id").toInt())
         assertEquals("true", childReceipt.field("submitted"))
-        eventuallyGroup3("child initial message is committed and parent turn settles") {
-            commitCount(child, "t21b-child-input") == 1 && turnIdle(parent)
+        eventuallyGroup3("child final is delivered to its parent and both turns settle") {
+            commitCount(child, "t21b-child-input") == 1 && turnIdle(child) && turnIdle(parent) &&
+                sql("SELECT count(*) FROM agent_commits WHERE agent_id=$parent AND type='event_subagent_completed'") == "1"
         }
         assertEquals(first, submit(parent, id, epoch, prompt), "A retired lease must not reset command deduplication")
         assertEquals("1", sql("SELECT count(*) FROM agents WHERE parent_agent_id=$parent"))
-        assertEquals("1", sql("SELECT count(*) FROM agents WHERE agent_id=$child AND root_agent_id=$parent"))
+        assertEquals("1", sql("SELECT count(*) FROM agents WHERE agent_id=$child AND parent_agent_id=$parent AND session_type='Subagent'"))
         assertEquals(1, commitCount(parent, prompt, "user_message"))
         assertEquals(0, commitCount(parent, "t21b-conflicting-steer", "user_message"))
         assertEquals("1", sql("SELECT count(*) FROM agent_commits WHERE agent_id=$parent AND type='event_subagent_created'"))
 
         val completionId = childReceipt.field("completion_event_id")
-        assertEquals("agent:$child:completed:0", completionId)
+        assertEquals("agent:$child:completed", completionId)
+        assertEquals("assistant_final", sql("SELECT agent_history_frontier($child)"))
+        postCliText("agent", "reopen", "--agent", "$child").receipt()
+        assertEquals("resuming", sql("SELECT agent_history_frontier($child)"))
         val wait = parkMailboxWait(peer, parent, epoch, "t21b-wait-for-child", Group3LongWaitSeconds, completionId)
         val complete = postCliText("agent", "complete", "--success", "--agent", "$child").receipt()
         assertEquals("$child", complete.field("agent_id"))
         assertEquals("success", complete.field("outcome"))
         assertEquals(completionId, complete.field("completion_event_id"))
         // The receipt is synchronous: the completion row must already be visible.
-        assertEquals("success", sql("SELECT completion_status FROM agents WHERE agent_id=$child"))
-        eventuallyGroup3("exactly one child-completion notice reaches the parent and both turns settle") {
-            sql("SELECT count(*) FROM agent_commits WHERE agent_id=$parent AND type='event_subagent_completed'") == "1" &&
+        assertEquals("assistant_final", sql("SELECT agent_history_frontier($child)"))
+        eventuallyGroup3("each child result reaches the parent exactly once and both turns settle") {
+            sql("SELECT count(*) FROM agent_commits WHERE agent_id=$parent AND type='event_subagent_completed'") == "2" &&
                 commitCount(parent, wait.callId, "tool_await_event") == 1 && turnIdle(parent) && turnIdle(child)
         }
-        assertEquals(completionId, sql(
-            "SELECT source_event_id FROM agent_commits WHERE agent_id=$parent AND type='event_subagent_completed'",
+        assertEquals("2", sql(
+            """
+            SELECT count(DISTINCT result.id) FROM agent_commits notice
+            JOIN agent_commits result ON notice.source_event_id = 'completion-commit:' || result.id
+            WHERE notice.agent_id=$parent AND notice.type='event_subagent_completed'
+              AND notice.payload_json::jsonb->>'completion_event_id'='$completionId'
+              AND result.agent_id=$child AND result.type IN ('assistant_message_final', 'agent_completed')
+            """.trimIndent(),
         ))
         assertMailboxSettled(parent, wait, completionId)
 
-        val rootCount = sql("SELECT count(*) FROM sessions").toInt()
+        val rootCount = sql("SELECT count(*) FROM agents WHERE parent_agent_id IS NULL").toInt()
         val fork = postCliText("agent", "fork", "--agent", "$parent").receipt().field("root_agent_id").toInt()
         assertNotEquals(parent, fork)
-        assertEquals(rootCount + 1, sql("SELECT count(*) FROM sessions").toInt())
-        assertEquals("1", sql("SELECT count(*) FROM agents WHERE agent_id=$fork AND root_agent_id=$fork AND parent_agent_id IS NULL"))
+        assertEquals(rootCount + 1, sql("SELECT count(*) FROM agents WHERE parent_agent_id IS NULL").toInt())
+        assertEquals("1", sql("SELECT count(*) FROM agents WHERE agent_id=$fork AND session_type='Root.Active' AND parent_agent_id IS NULL"))
         assertEquals(1, commitCount(fork, prompt, "user_message"))
     } finally {
         gate.release.complete(Unit)
@@ -375,7 +385,7 @@ private fun T21bBackendFixture.actorState(agent: Int): JsonObject {
     val current = head(agent)
     return request(
         "GET", "/api/agents/$agent/history/state?revertClock=${current.field("revertClock")}&commitIndex=${current.field("headIndex")}",
-    ).expect(200).objectJson()
+    ).expect(200).objectJson().getValue("value").jsonObject
 }
 
 private fun T21bBackendFixture.checkRevert(peer: Group3Peer, cwd: String, provider: String) {

@@ -57,6 +57,7 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
@@ -81,13 +82,10 @@ import kotlin.time.Duration.Companion.seconds
 internal data class CliAgentSnapshot(
     val latestIndex: Int,
     val settings: KodexAgentSettings,
-    val running: Boolean,
+    val state: AgentStateValue,
     val tokenMeta: LlmRequestMeta? = null,
-    val completionStatus: AgentCompletionOutcome? = null,
     val lifecycle: SessionLifecycle? = null,
-    val hasError: Boolean = false,
     val revertClock: RevertClock = RevertClock(1L),
-    val active: Boolean = running,
     val turnClock: Long = 0L,
     val currentStopEventId: String? = null,
     val lastStopEventId: String? = null,
@@ -366,8 +364,7 @@ internal data class CliAgentStatusOutput(
     @SerialName("reasoning_effort") val reasoningEffort: ReasoningEffort? = null,
     @SerialName("service_tier") val serviceTier: ServiceTier? = null,
     @SerialName("request_user_input_mode") val requestUserInputMode: RequestUserInputMode,
-    val running: Boolean,
-    val active: Boolean = running,
+    val state: AgentStateValue,
     @SerialName("turn_clock") val turnClock: Long = 0L,
     @SerialName("current_stop_event_id") val currentStopEventId: String? = null,
     @SerialName("last_stop_event_id") val lastStopEventId: String? = null,
@@ -375,8 +372,6 @@ internal data class CliAgentStatusOutput(
     @SerialName("completion_event_id") val completionEventId: String? = null,
     @SerialName("latest_index") val latestIndex: Int,
     val lifecycle: SessionLifecycle? = null,
-    @SerialName("completion_status") val completionStatus: AgentCompletionOutcome? = null,
-    @SerialName("has_error") val hasError: Boolean = false,
     val now: String,
     @SerialName("context_window") val contextWindow: CliContextWindowSummary? = null,
 )

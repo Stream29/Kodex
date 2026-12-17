@@ -43,6 +43,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
@@ -169,10 +170,12 @@ class FakeRpcSupportTest {
                 return storage.commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, commits.toList())
             }
             val emptyErr = append(StableError("empty err"))
+            storage.beginTurn()
             val finalErr = append(
                 StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = null),
                 StableError("final err"),
             )
+            storage.beginTurn()
             val compactedErr = append(
                 StableSummaryCompaction("summary"),
                 StableError("compacted err"),
@@ -180,15 +183,15 @@ class FakeRpcSupportTest {
             append(StableUserMessage(listOf(ContentItem.InputText("later"))))
 
             assertEquals(
-                AgentStateSnapshot.Error(canResume = false, canCompact = false),
+                AgentStateSnapshot(AgentStateValue.Completed.Failure("empty err", false), canResume = false, canCompact = false),
                 backend.agent.snapshot(root, AgentSnapshotQuery.Core(TimelineHead(epoch, emptyErr))).core.state,
             )
             assertEquals(
-                AgentStateSnapshot.Error(canResume = false, canCompact = true),
+                AgentStateSnapshot(AgentStateValue.Completed.Failure("final err", false), canResume = false, canCompact = true),
                 backend.agent.snapshot(root, AgentSnapshotQuery.Core(TimelineHead(epoch, finalErr))).core.state,
             )
             assertEquals(
-                AgentStateSnapshot.Error(canResume = true, canCompact = true),
+                AgentStateSnapshot(AgentStateValue.Completed.Failure("compacted err", false), canResume = true, canCompact = true),
                 backend.agent.snapshot(root, AgentSnapshotQuery.Core(TimelineHead(epoch, compactedErr))).core.state,
             )
             assertEquals(

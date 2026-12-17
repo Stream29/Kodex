@@ -47,7 +47,7 @@ public actual fun sessionCatalogMenuActions(
         }
     } else {
         onSetCompletion?.let { completionAction ->
-            if (row.completionStatus == null) {
+            if (row.completion == null) {
                 add(SessionCatalogMenuAction("Complete as successful", { completionAction(id, AgentCompletionOutcome.Success) }))
                 add(SessionCatalogMenuAction("Complete as failed", { completionAction(id, AgentCompletionOutcome.Failure) }, destructive = true))
             } else {
@@ -72,19 +72,12 @@ public actual fun sessionCatalogMenuInformationLines(
                 is SessionLifecycle.Archived -> add("Archived")
                 null -> Unit
             }
-        } else {
-            add(
-                when (row.completionStatus) {
-                    AgentCompletionOutcome.Success -> "Completed"
-                    AgentCompletionOutcome.Failure -> "Failed"
-                    null -> "Open"
-                },
-            )
-        }
+        } else if (row.completion == null) add("Open")
+        row.completionLabel?.let { add(it) }
         if (row.running) add("Running")
         if (row.hasPendingAsk) add("Awaiting reply")
         if (row.awaitingEvent) add("Awaiting event")
-        if (row.hasError) add("Error")
+        if (row.hasError && row.completion == null) add("Error")
         if (row.offline) add("Offline")
     }
     if (status.isNotEmpty()) add("Status: ${status.joinToString(", ")}")

@@ -2,7 +2,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.agentstorage.postgres.readEffectiveCompletion
+import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstorage.postgres.readAgentState
 import java.sql.Connection
 
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
@@ -61,7 +62,7 @@ internal class AgentCliHostLiveness(
                     .singleOrNull()
                     ?.let {
                         AgentCliHostAgent(
-                            (connection.connection as Connection).readEffectiveCompletion(agentId) != null,
+                            (connection.connection as Connection).readAgentState(agentId) is AgentState.Completed,
                             it[AgentsTable.cwdEnvironment],
                             it[AgentsTable.providerConfig] is AgentProviderConfig.Acp,
                         )

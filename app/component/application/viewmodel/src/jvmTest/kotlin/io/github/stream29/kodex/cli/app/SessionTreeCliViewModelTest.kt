@@ -45,9 +45,9 @@ val sessionTreeCliViewModelTest by testSuite {
                 }
                     .pages.getValue(key).entries.single()
                 assertTrue(archived.archived)
-                assertNull(archived.completionStatus)
+                assertNull(archived.completion)
                 session.sessionLifecycle.first { it?.isArchived == true }
-                assertNull(session.completionStatus.value)
+                assertNull(session.completion.value)
                 assertFalse(vm.completeAgent(session, AgentCompletionOutcome.Failure))
                 assertFalse(vm.reopenAgent(session))
                 val binding = assertNotNull(session.agent.value)
@@ -75,7 +75,7 @@ val sessionTreeCliViewModelTest by testSuite {
                 val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = group.cwd)
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
                 assertTrue(row.archived)
-                assertNull(row.completionStatus)
+                assertNull(row.completion)
             }
             assertFalse(vm.archiveSession(session, closeTab = true))
             assertFalse(vm.unarchiveSession(session))

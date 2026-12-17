@@ -74,14 +74,14 @@ public actual fun ApplicationMenusContent(
         onClose = { request -> if (consumeTab(request)) command { viewModel.closeTab(request.target) } },
         onComplete = { request, outcome ->
             tabCommand(request) { tab ->
-                if (tab.role.value is AgentTabRole.Subagent && tab.completionStatus.value == null) {
+                if (tab.role.value is AgentTabRole.Subagent && tab.completion.value == null) {
                     viewModel.completeAgent(tab, outcome)
                 }
             }
         },
         onReopen = { request ->
             tabCommand(request) { tab ->
-                if (tab.role.value is AgentTabRole.Subagent && tab.completionStatus.value != null) {
+                if (tab.role.value is AgentTabRole.Subagent && tab.completion.value != null) {
                     viewModel.reopenAgent(tab)
                 }
             }

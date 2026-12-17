@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -34,13 +33,7 @@ public data class SubagentsSnapshot(
     }
 }
 
-/**
- * Summary of one Agent in a neighborhood snapshot (`children`, `parent`, or `selected`).
- *
- * Completion applies exclusively to subagents (`parentAgentId != null`); root entries always carry
- * `completionStatus = null`. Activity facts ([hasPendingAsk], [running], [awaitingEvent], [hasError])
- * are orthogonal to [completionStatus], and [status] is deterministically derived from them.
- */
+/** The selected Agent, its parent and its children share the same execution model. */
 @Serializable
 public data class SubagentSummary(
     public val agentId: AgentId,
@@ -49,20 +42,15 @@ public data class SubagentSummary(
     public val name: String?,
     public val cwd: AgentCwd,
     public val providerConfig: AgentProviderConfig,
-    public val running: Boolean,
-    public val completionStatus: AgentCompletionOutcome? = null,
+    public val state: AgentStateValue,
     public val updatedAt: Instant?,
     public val online: Boolean,
     public val createdAt: Instant? = null,
     public val hasPendingAsk: Boolean = false,
-    public val awaitingEvent: Boolean = false,
-    public val hasError: Boolean = false,
 ) {
-    init {
-        require(parentAgentId != null || completionStatus == null) {
-            "Root Agent $agentId cannot carry completionStatus."
-        }
-    }
+    public val running: Boolean get() = state is AgentStateValue.Running
+    public val awaitingEvent: Boolean get() = state.awaitingEvent
+    public val hasError: Boolean get() = state.hasError
 
     /** First matching status bucket in priority order, derived strictly from independent activity facts. */
     public val status: TaskSessionStatus
@@ -72,6 +60,4 @@ public data class SubagentSummary(
             awaitingEvent = awaitingEvent,
             hasError = hasError,
         )
-
-    public val completed: Boolean get() = completionStatus != null
 }

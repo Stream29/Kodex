@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.webrenderersmoke
 import androidx.compose.runtime.*
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -156,7 +157,7 @@ internal open class NavigationAgentTab(
     override val agent = MutableStateFlow<AgentViewModel?>(agent)
     override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
     override val sessionLifecycle = MutableStateFlow<SessionLifecycle?>(if (role == AgentTabRole.Root) SessionLifecycle.Active else null)
-    override val completionStatus = MutableStateFlow<AgentCompletionOutcome?>(null)
+    override val completion = MutableStateFlow<AgentStateValue.Completed?>(null)
     override val hasError = MutableStateFlow(false)
     var closeCount = 0
     override fun close() { closeCount++ }

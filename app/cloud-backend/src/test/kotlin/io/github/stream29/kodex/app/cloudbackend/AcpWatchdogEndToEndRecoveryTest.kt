@@ -380,7 +380,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 val failedHistory = storage.getCommitsIn(0..failedHead, AgentCommitType.All).map { it.commit }
                 assertEquals(StableError(alert.trim()), failedHistory.filterIsInstance<StableError>().single())
                 assertTrue(failedHistory.none { it is StableAssistantMessage })
-                assertEquals(AgentState.Error, currentState())
+                assertIs<AgentState.Completed.Failure>(currentState())
                 assertEquals(WatchdogAgentPhase.Parked, storage.watchdogSnapshot().phase)
                 advanceTimeBy(leaseTtlMs + 1)
                 assertEquals(0, watchdog.reconcileExpired())
@@ -393,7 +393,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                     ExecutionConfigurationIntent.Target(runner = ExecutionRunnerTarget.Responses(model, providerId = provider.providerId)),
                 ))
                 runtime.drainControls()
-                assertEquals(AgentState.Error, currentState())
+                assertIs<AgentState.Completed.Failure>(currentState())
                 assertTrue(responsesRequests.isEmpty())
                 val switchCommits = storage.getCommitsIn((failedHead + 1)..storage.latestIndex(), AgentCommitType.All).map { it.commit }
                 val switchedSettings = switchCommits.filterIsInstance<KodexAgentSettings>().single()
@@ -411,7 +411,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 }
                 assertEquals(input.content, userMessages.single().content)
                 assertTrue(replay.none { "⚠" in it.toString() || "StableError" in it.toString() })
-                assertEquals(AgentState.AssistantFinal, currentState())
+                assertEquals(AgentState.Completed.Success, currentState())
                 val final = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.All)
                     .map { it.commit }.filterIsInstance<StableAssistantMessage>().single()
                 assertEquals(MessagePhase.FinalAnswer, final.phase)
@@ -747,7 +747,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                     val history = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.All).map { it.commit }
                     assertTrue(history.none { it is StableError })
                     val frontier = storage.currentMainTrackFrontier()
-                    assertEquals(AgentState.AssistantFinal, storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex))
+                    assertEquals(AgentState.Completed.Success, storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex))
                 } finally {
                     bridges.close()
                     dependencies.close()
@@ -856,7 +856,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                     val history = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.All).map { it.commit }
                     assertTrue(history.none { it is StableError })
                     val frontier = storage.currentMainTrackFrontier()
-                    assertEquals(AgentState.AssistantFinal, storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex))
+                    assertEquals(AgentState.Completed.Success, storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex))
                 } finally {
                     bridges.close()
                     dependencies.close()
@@ -865,7 +865,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
             }
 
             // Part 2: Two consecutive -32603 errors (both with immediate EOF) settle a single StableError,
-            // park in AgentState.Error / WatchdogAgentPhase.Parked with zero Watchdog spin across expired leases,
+            // park in AgentState.Completed.Failure with zero Watchdog spin across expired leases,
             // and still accept ReconfigureExecution + Resume afterwards.
             run {
                 val agentId = AgentId(26962)
@@ -971,7 +971,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                     assertTrue("2 attempts" in errors.single().message, errors.single().message)
                     assertTrue("-32603" in errors.single().message, errors.single().message)
                     assertFalse('\u0000' in errors.single().message)
-                    assertEquals(AgentState.Error, currentState())
+                    assertIs<AgentState.Completed.Failure>(currentState())
                     assertEquals(WatchdogAgentPhase.Parked, storage.watchdogSnapshot().phase)
                     assertEquals(TurnState.NotActive, turnStore.getTurnState(agentId))
 
@@ -992,14 +992,14 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                         ),
                     )
                     runtime.drainControls()
-                    assertEquals(AgentState.Error, currentState())
+                    assertIs<AgentState.Completed.Failure>(currentState())
                     assertEquals(2, openIndex)
 
                     turnStore.enqueueControl(agentId, TurnControl.Resume("resume-after-exhaust", storage.currentHead().revertClock))
                     runtime.drainControls()
                     assertEquals(3, openIndex)
                     assertEquals(1, promptsSeen.size)
-                    assertEquals(AgentState.AssistantFinal, currentState())
+                    assertEquals(AgentState.Completed.Success, currentState())
                 } finally {
                     bridges.close()
                     dependencies.close()
@@ -1008,7 +1008,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
             }
 
             // Part 3: Inner 30 s RPC timeout on Attempt 1 AND 45 s total budget timeout on Attempt 2
-            // both park in AgentState.Error / WatchdogAgentPhase.Parked with zero Watchdog spin.
+            // both park in AgentState.Completed.Failure with zero Watchdog spin.
             for (scenario in listOf("inner_30s", "outer_45s")) {
                 val agentId = AgentId(if (scenario == "inner_30s") 26963 else 26964)
                 var openIndex = 0
@@ -1118,7 +1118,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                         assertTrue("45000" in errors.single().message, errors.single().message)
                     }
                     val frontier = storage.currentMainTrackFrontier()
-                    assertEquals(AgentState.Error, storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex), scenario)
+                    assertIs<AgentState.Completed.Failure>(storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex), scenario)
                     assertEquals(WatchdogAgentPhase.Parked, storage.watchdogSnapshot().phase, scenario)
 
                     repeat(3) {
@@ -1148,15 +1148,15 @@ private suspend fun InMemoryKodexAgentStorage.watchdogSnapshot(): TurnAgentSnaps
     val frontier = currentMainTrackFrontier()
     val state = getStateAt(frontier.revertClock, frontier.mainTrackIndex)
     val phase = when (state) {
-        AgentState.Empty, AgentState.AssistantFinal, is AgentState.AwaitPending, AgentState.Compacted,
-        AgentState.Error -> WatchdogAgentPhase.Parked
+        AgentState.Empty, is AgentState.Completed, is AgentState.AwaitPending -> WatchdogAgentPhase.Parked
+        AgentState.Resuming -> WatchdogAgentPhase.NeedsResume
         is AgentState.ToolPending -> WatchdogAgentPhase.ToolPending
         AgentState.UserMessage, AgentState.AssistantCommentary, AgentState.ToolCompleted -> WatchdogAgentPhase.NeedsResume
     }
     return TurnAgentSnapshot(
         frontier = frontier,
         phase = phase,
-        isError = state == AgentState.Error,
+        isError = state is AgentState.Completed.Failure,
         lastErrorTurnClock = lastErrorTurnClock(),
     )
 }

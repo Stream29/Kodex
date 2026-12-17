@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstate.contract.AgentState
+
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -1112,13 +1114,13 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                     assertEquals(child, own.agent.completeAgent(child, BusinessRequests.CompleteAgent()).agentId)
                 }
                 notice.await()
-                assertTrue(assertNotNull(f.repo.getAgentRecord(child)).completed)
+                assertTrue(f.repo.readAgentState(child) is AgentState.Completed)
                 assertFalse(stopped.isCompleted)
                 assertEquals(
                     "completed-child",
                     op.submit(child, TurnControlRequests.Submit("completed-child", listOf(ContentItem.InputText("reopen child")))).commandId,
                 )
-                assertFalse(assertNotNull(f.repo.getAgentRecord(child)).completed)
+                assertFalse(assertNotNull(f.repo.readAgentState(child)) is AgentState.Completed)
                 reopenedEntered.await()
                 val lease = assertIs<TurnState.Active>(op.observeTurnState(child).first()).leaseId
                 assertEquals(StopResult.Requested, op.stop(child, AgentControlStopRequest(lease)))

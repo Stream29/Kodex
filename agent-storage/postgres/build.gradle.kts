@@ -18,6 +18,7 @@ kotlin.sourceSets.named("test") {
 }
 
 dependencies {
+    api(project(":agent-state-contract"))
     api(project(":agent-storage-core"))
     api(project(":scheduler-contract"))
     api(project(":scheduler-postgres"))

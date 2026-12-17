@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentstate.contract.AgentState
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.backend.AcpClientConfigConflict
@@ -197,12 +199,12 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(listOf(AgentId(90)), global.getSessionCatalog(true).filter { it.lifecycle.isArchived }.map { it.rootAgentId })
             assertEquals(listOf(AgentId(12)), global.getSessionCatalog(false).map { it.rootAgentId })
             val completed = agent.completeAgent(AgentId(91), BusinessRequests.CompleteAgent())
-            assertEquals(DynamicEventId.Completed(AgentId(91), 0L).encode(), completed.completionEventId)
-            assertTrue(checkNotNull(persistenceRef).sessions.getAgentRecord(AgentId(91))!!.completed)
+            assertEquals(DynamicEventId.Completed(AgentId(91)).encode(), completed.completionEventId)
+            assertEquals(AgentState.Completed.Success, checkNotNull(persistenceRef).sessions.readAgentState(AgentId(91)))
             val reopened = agent.reopenAgent(AgentId(91))
             assertTrue(reopened.reopened)
-            assertEquals(DynamicEventId.Completed(AgentId(91), 1L).encode(), reopened.completionEventId)
-            assertFalse(checkNotNull(persistenceRef).sessions.getAgentRecord(AgentId(91))!!.completed)
+            assertEquals(completed.completionEventId, reopened.completionEventId)
+            assertEquals(AgentState.Resuming, checkNotNull(persistenceRef).sessions.readAgentState(AgentId(91)))
             assertTrue(global.getSessionCatalog(true).single { it.rootAgentId == AgentId(90) }.lifecycle.isArchived)
             assertFalse(global.unarchiveSession(AgentId(90)).lifecycle.isArchived)
             val delivered = async(start = CoroutineStart.UNDISPATCHED) {
@@ -414,7 +416,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(head, agent.observeHead(agentId).first())
             val core = agent.snapshot(agentId, AgentSnapshotQuery.Core(head)).core
             assertEquals(0, core.settingsCommitIndex)
-            assertEquals(AgentStateSnapshot.Empty, core.state)
+            assertEquals(AgentStateSnapshot(io.github.stream29.kodex.rpc.models.AgentStateValue.Empty), core.state)
             assertEquals(
                 BusinessErrorCode.INVALID_REQUEST,
                 assertFailsWith<AgentOperationRejected> {

@@ -156,7 +156,7 @@ val globalBusinessLiveTest by testSuite(
                             val child = sessions.createChild(root, cwd, provider).agentId
                             val idle = refreshed { it.children.any { row -> row.agentId == child } }.children.single()
                             assertEquals(TaskSessionStatus.Idle, idle.status)
-                            assertFalse(idle.running || idle.completed)
+                            assertFalse(idle.running || idle.state.completion != null)
                             assertTrue(idle.online)
                             assertEquals(root, g.listSubagents(child).parent?.agentId)
                             assertNull(g.listSubagents(child).selectedSessionLifecycle)
@@ -192,13 +192,13 @@ val globalBusinessLiveTest by testSuite(
                             storage.seedCommits(AskUserSnapshot(emptyList()), UnstableSnapshot(emptyList()))
                             refreshed { it.children.single().status == TaskSessionStatus.Running }
                             assertEquals(child, services.agent.completeAgent(child, CompleteAgent(null)).agentId)
-                            with(refreshed { it.children.single().completed }.children.single()) {
+                            with(refreshed { it.children.single().state.completion != null }.children.single()) {
                                 assertTrue(running)
                                 assertEquals(TaskSessionStatus.Running, status)
                             }
                             sessions.turnStore.releaseAndWake(child, lease)
                             with(g.listSubagents(root).children.single()) {
-                                assertTrue(completed)
+                                assertNotNull(state.completion)
                                 assertFalse(running)
                                 assertEquals(TaskSessionStatus.Idle, status)
                             }

@@ -36,6 +36,7 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.navigationevent.NavigationEventInfo
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
@@ -239,7 +240,7 @@ internal fun CatalogRow(
         },
     ) {
         SidebarSessionTitle(entry.title, entry.running, time)
-        SidebarCompletionLabel(entry.completionLabel, entry.completionStatus)
+        SidebarCompletionLabel(entry.completionLabel, entry.completion)
         SidebarSessionStatus(
             awaitingReply = entry.hasPendingAsk,
             archived = entry.archived,
@@ -341,10 +342,10 @@ internal fun SidebarMenuRow(
 }
 
 @Composable
-internal fun SidebarCompletionLabel(label: String?, outcome: AgentCompletionOutcome?) {
+internal fun SidebarCompletionLabel(label: String?, completion: AgentStateValue.Completed?) {
     if (label != null) {
         val colors = MaterialTheme.colorScheme
-        Text(label, color = if (outcome == AgentCompletionOutcome.Failure) colors.error else colors.onSurfaceVariant,
+        Text(label, color = if (completion is AgentStateValue.Completed.Failure) colors.error else colors.onSurfaceVariant,
             style = MaterialTheme.typography.bodySmall)
     }
 }

@@ -132,13 +132,8 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             assertTrue(commits.columns.contains(PostgresAgentSqlColumn("source_event_id", "TEXT", true)))
             val agents = schema.relations.single { it.name == "agents" }
             assertTrue(agents.columns.contains(PostgresAgentSqlColumn("turn_clock", "BIGINT", false)))
-            assertTrue(agents.columns.contains(PostgresAgentSqlColumn("completion_status", "TEXT", true)))
-            assertTrue(agents.columns.contains(PostgresAgentSqlColumn("completion_epoch", "BIGINT", false)))
-            assertTrue(agents.columns.contains(PostgresAgentSqlColumn("stopped_through", "BIGINT", false)))
-            assertTrue(agents.columns.contains(PostgresAgentSqlColumn("active_lease_id", "TEXT", true)))
-            assertTrue(agents.columns.contains(PostgresAgentSqlColumn("frontier_kind", "TEXT", false)))
-            assertTrue(agents.columns.contains(PostgresAgentSqlColumn("last_error_turn_clock", "BIGINT", true)))
-            assertTrue(agents.columns.contains(PostgresAgentSqlColumn("has_pending_ask", "BOOLEAN", false)))
+            assertTrue(agents.columns.contains(PostgresAgentSqlColumn("session_type", "TEXT", false)))
+            assertFalse(agents.columns.any { it.name in setOf("completion_status", "completion_epoch", "frontier_kind") })
             val actualAgentsCols = db.transaction {
                 exec(
                     """
@@ -260,12 +255,12 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             val engine = PostgresAgentSql(db)
 
             val ok = engine.query(
-                "SELECT a.agent_id, a.completion_status, c.cwd_environment, c.name, (SELECT payload_json::json#>>'{cwd,path}' FROM agent_commits WHERE agent_id = a.agent_id LIMIT 1) AS cwd " +
+                "SELECT a.agent_id, a.parent_agent_id, c.cwd_environment, c.name, (SELECT payload_json::json#>>'{cwd,path}' FROM agent_commits WHERE agent_id = a.agent_id LIMIT 1) AS cwd " +
                     "FROM agents AS a JOIN session_catalog_view AS c ON c.root_agent_id = a.agent_id",
             )
             assertNull(ok.error, ok.toString())
             assertEquals(false, ok.truncated)
-            assertEquals(listOf("agent_id", "completion_status", "cwd_environment", "name", "cwd"), ok.columns)
+            assertEquals(listOf("agent_id", "parent_agent_id", "cwd_environment", "name", "cwd"), ok.columns)
             assertEquals(
                 listOf(
                     listOf(
@@ -313,7 +308,7 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             )
             assertEquals(
                 PostgresAgentSqlError.DENIED,
-                engine.query("UPDATE agents SET completion_status = 'success' WHERE agent_id = 12").error?.code,
+                engine.query("UPDATE agents SET name = 'demo' WHERE agent_id = 12").error?.code,
             )
             assertEquals(
                 PostgresAgentSqlError.DENIED,

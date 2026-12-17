@@ -1,8 +1,7 @@
 package io.github.stream29.kodex.agentsession.contract
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
-
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
 import io.github.stream29.kodex.agentstorage.cleanmodels.encode
@@ -31,8 +30,8 @@ public interface KodexSessionEntry {
     /** Mutually exclusive root Session container lifecycle (`Active | Scheduled | Archived`). */
     public val lifecycle: SessionLifecycle
 
-    /** Whether the root Agent's current durable execution frontier is `Error`. */
-    public val hasError: Boolean
+    public val state: AgentState
+    public val hasError: Boolean get() = state is AgentState.Completed.Failure
 
     /** Whether the root held a Turn lease when this entry was read. */
     public val running: Boolean
@@ -52,18 +51,12 @@ public data class StoredAgent(
     public val agentId: AgentId,
     public val rootAgentId: AgentId,
     public val parentAgentId: AgentId?,
-    public val completionStatus: AgentCompletionOutcome?,
 ) {
-    public val completed: Boolean get() = completionStatus != null
-
     /**
      * Stable address for observing completion (`agent:<id>:completed`).
      */
-    public val completionEventId: String?
+    public val completionEventId: String
         get() = DynamicEventId.Completed(agentId).encode()
-
-    public constructor(agentId: AgentId, rootAgentId: AgentId, parentAgentId: AgentId?, completed: Boolean) :
-        this(agentId, rootAgentId, parentAgentId, AgentCompletionOutcome.Success.takeIf { completed })
 }
 
 /** An unopened, independent Session and its source settings at the captured fork boundary. */
@@ -83,6 +76,9 @@ public sealed class AgentForkRejected(message: String) : IllegalArgumentExceptio
 public interface KodexSessionRepository : CoroutineScope, SessionApplicationService {
     /** Authoritative [TurnStore] shared by sessions managed by this repository. */
     public val turnStore: TurnStore
+
+    /** Current durable position without opening a runtime. Only a missing Agent returns null. */
+    public suspend fun readAgentState(agentId: AgentId): AgentState?
 
     /** Constructs an uncached runner, or returns null if the Agent has been deleted. */
     public suspend fun newRuntime(agentId: AgentId): AgentRuntime?
