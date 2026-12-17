@@ -16,6 +16,7 @@
     <section id="kodex-boot-fallback" class="boot-fallback" aria-live="polite">
         <div class="auth-card">
             <h1 id="boot-fallback-title">Kodex Web</h1>
+            <div id="boot-fallback-progress" role="progressbar" aria-labelledby="boot-fallback-message" hidden></div>
             <p id="boot-fallback-message" role="status">Starting Kodex Web…</p>
             <div class="boot-fallback-actions">
                 <a id="boot-fallback-reload" class="fallback-link" href="./?kodex-recover=1">Reload Kodex Web</a>
@@ -92,6 +93,7 @@
         (() => {
             const fallback = document.getElementById("kodex-boot-fallback");
             const messageEl = document.getElementById("boot-fallback-message");
+            const progress = document.getElementById("boot-fallback-progress");
             const reloadLink = document.getElementById("boot-fallback-reload");
             const currentUrl = new URL(location.href);
             const isRecovering = currentUrl.searchParams.get("kodex-recover") === "1";
@@ -105,6 +107,35 @@
             let appMounted = false;
             let moduleFailed = false;
             let recoveryAttempted = false;
+
+            // One reveal deadline across script loading, session lookup, renderer and fonts.
+            const progressDelayMs = 300;
+            let progressAt;
+            let progressTimer;
+
+            function showLoading(message) {
+                if (appMounted || moduleFailed) return;
+                gateVisible = false;
+                fallback.hidden = false;
+                if (message) {
+                    messageEl.setAttribute("role", "status");
+                    messageEl.textContent = message;
+                }
+                if (!progress.hidden || progressTimer !== undefined) return;
+                progressAt = performance.now() + progressDelayMs;
+                progressTimer = setTimeout(() => {
+                    progressTimer = undefined;
+                    progress.hidden = false;
+                }, progressDelayMs);
+            }
+
+            function stopProgress() {
+                clearTimeout(progressTimer);
+                progressTimer = undefined;
+                progress.hidden = true;
+            }
+
+            showLoading();
 
             function notifySwRevalidate(reason, badAssetUrl) {
                 try {
@@ -127,6 +158,7 @@
 
             function showFallbackError(text) {
                 if (!fallback || appMounted) return;
+                stopProgress();
                 fallback.hidden = false;
                 if (messageEl) {
                     messageEl.setAttribute("role", "alert");
@@ -170,12 +202,15 @@
                 isRecovering: () => isRecovering,
                 hasDevice: () => hasDevice,
                 state: () => ({ gateReady, gateVisible, appMounted, moduleFailed, isRecovering }),
+                showLoading,
+                remainingProgressDelayMs: () => Math.max(0, Math.ceil(progressAt - performance.now())),
                 markGateReady: () => {
                     gateReady = true;
                 },
                 markGateVisible: () => {
                     gateReady = true;
                     gateVisible = true;
+                    stopProgress();
                     if (fallback) fallback.hidden = true;
                 },
                 markModuleFailure: (diagnostic) => {
@@ -188,6 +223,7 @@
                     gateReady = true;
                     gateVisible = false;
                     appMounted = true;
+                    stopProgress();
                     if (fallback) fallback.hidden = true;
                 },
                 recoverOnce,

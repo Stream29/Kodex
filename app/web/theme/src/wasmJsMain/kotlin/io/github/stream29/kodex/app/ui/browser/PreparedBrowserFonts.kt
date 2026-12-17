@@ -896,10 +896,7 @@ internal class DocumentBrowserFontOwner(
         }
     }
 
-    /**
-     * Executes a single-flight font loading attempt starting its user-visible wait clock right now
-     * (independent of any pre-mount gate/auth or speculative preload duration).
-     */
+    /** Continue the shell's visible wait on first mount. A font retry starts a new wait. */
     suspend fun loadInto(
         resolver: FontFamily.Resolver,
         onState: (BrowserFontState) -> Unit,
@@ -959,7 +956,12 @@ internal class DocumentBrowserFontOwner(
                 receivedByFile[kind.ordinal] = cached.byteLength.toLong()
             }
         }
-        var progressVisible = false
+        val revealDelayMs = if (attempt == 1) {
+            remainingBootProgressDelayMs(progressDelayMs.toDouble()).toLong()
+        } else {
+            progressDelayMs
+        }
+        var progressVisible = revealDelayMs <= 0L
         var stage = "Loading interface fonts…"
         var finishedLoading = false
 
@@ -992,10 +994,8 @@ internal class DocumentBrowserFontOwner(
 
         try {
             coroutineScope {
-                val visibleDelayJob = launch {
-                    if (progressDelayMs > 0L) {
-                        delay(progressDelayMs)
-                    }
+                val visibleDelayJob = if (progressVisible) null else launch {
+                    delay(revealDelayMs)
                     if (!finishedLoading && attempt == currentAttempt && currentState !is BrowserFontState.Ready) {
                         progressVisible = true
                         emitLoadingNow()
@@ -1075,11 +1075,10 @@ internal class DocumentBrowserFontOwner(
                     handOffDomFontsAndReleaseComposeBuffers(scSpec)
 
                     finishedLoading = true
-                    visibleDelayJob.cancel()
                     cancelPendingFrame()
                     emitIfCurrent(BrowserFontState.Ready(builtSet.sansFamily, builtSet.monoFamily))
                 } finally {
-                    visibleDelayJob.cancel()
+                    visibleDelayJob?.cancel()
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -1239,6 +1238,9 @@ internal class DocumentBrowserFontOwner(
 }
 
 internal val defaultDocumentBrowserFontOwner: DocumentBrowserFontOwner = DocumentBrowserFontOwner()
+
+@JsFun("(fallback) => globalThis.__kodexBootGuard?.remainingProgressDelayMs?.() ?? fallback")
+private external fun remainingBootProgressDelayMs(fallback: Double): Double
 
 private external interface BrowserAssetMetaJs : JsAny {
     val path: String

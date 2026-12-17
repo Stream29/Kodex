@@ -1708,6 +1708,8 @@ function issueHandoffAndAdmit(gen, status) {
         });
     }
     authAdmitted = true;
+    // Start a fresh wait after interactive sign-in, even if the renderer can mount immediately.
+    bootGuard?.showLoading?.(appAwaitingReady ? "Initializing renderer…" : "Loading Kodex Web…");
     tryCompleteAdmission();
 }
 
@@ -2129,6 +2131,7 @@ globalThis.kodexBrowserAuth = {
     isCurrentGeneration: (generation) => generation === authGeneration,
     markAppAwaitingReady: () => {
         appAwaitingReady = true;
+        if (authAdmitted) bootGuard?.showLoading?.("Initializing renderer…");
     },
     registerAppMount,
     reportModuleFailure,
@@ -2188,4 +2191,5 @@ globalThis.kodexBrowserAuth = {
     },
 };
 
+bootGuard?.showLoading?.("Checking Kodex session…");
 void probe(true);
