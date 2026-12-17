@@ -11,8 +11,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolE
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.WorkspacePreviewState
-import io.github.stream29.kodex.app.application.contract.WorkspaceFilePayload
 import io.github.stream29.kodex.app.application.contract.WorkspaceFileTarget
+import io.github.stream29.kodex.app.application.contract.WorkspaceInlineImage
 import io.github.stream29.kodex.app.application.contract.WorkspaceReviewPatch
 import io.github.stream29.kodex.app.application.contract.WorkspaceSaveState
 import io.github.stream29.kodex.app.application.contract.resolveWorkspaceFileReference
@@ -33,20 +33,23 @@ internal val LocalMarkdownRecordedImages = compositionLocalOf<MarkdownRecordedIm
 internal class MarkdownImageWorkspace(
     val owner: Any,
     val resolve: (String) -> WorkspaceFileTarget?,
-    val read: suspend (WorkspaceFileTarget) -> WorkspaceFilePayload,
+    val read: suspend (WorkspaceFileTarget, String?) -> WorkspaceInlineImage?,
     val open: (WorkspaceFileTarget) -> Unit,
+    val refreshVisibleImages: Boolean,
 )
 
 internal fun markdownImageWorkspace(
     owner: Any,
     target: WorkspaceFileTarget,
-    read: suspend (WorkspaceFileTarget) -> WorkspaceFilePayload,
+    read: suspend (WorkspaceFileTarget, String?) -> WorkspaceInlineImage?,
     open: (WorkspaceFileTarget) -> Unit,
+    refreshVisibleImages: Boolean = false,
 ): MarkdownImageWorkspace = MarkdownImageWorkspace(
     owner,
     { reference -> resolveWorkspaceFileReference(target.rootDirectory, reference)?.let { target.copy(path = it) } },
     read,
     open,
+    refreshVisibleImages,
 )
 
 internal data class MarkdownRecordedImages(
@@ -157,7 +160,7 @@ internal fun WithWorkspaceConversationPreview(
     val cwd = settings.cwd
     val imageTarget = WorkspaceFileTarget(cwd.environmentId, committedEnvironmentName(cwd.environmentId), cwd.path, "")
     val images = remember(agent, preview, imageTarget) {
-        markdownImageWorkspace(agent, imageTarget, preview::readInlineImage, preview::openFile)
+        markdownImageWorkspace(agent, imageTarget, preview::readInlineImage, preview::openFile, refreshVisibleImages = true)
     }
     CompositionLocalProvider(
         LocalWorkspaceConversationPreview provides actions,

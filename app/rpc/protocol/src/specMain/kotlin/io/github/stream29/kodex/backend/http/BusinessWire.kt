@@ -19,6 +19,9 @@ public const val WorkspaceFileContentPath: String = "/api/workspace/files/conten
 public const val WorkspaceFileSizeHeader: String = "X-Kodex-File-Size"
 public const val WorkspaceFilePathHeader: String = "X-Kodex-File-Path"
 public const val WorkspaceFileSha256Header: String = "X-Kodex-File-Sha256"
+/** Opt in to metadata versioning; an empty value requests the initial version. A match returns 204. */
+public const val WorkspaceFileIfVersionParameter: String = "ifVersion"
+public const val WorkspaceFileVersionHeader: String = "X-Kodex-File-Version"
 
 public const val BusinessJsonContentType: String = "application/json"
 public const val BusinessSseContentType: String = "text/event-stream; charset=utf-8"

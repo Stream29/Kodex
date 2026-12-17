@@ -21,14 +21,18 @@ public interface WorkspaceFilesPort {
         maxBytes: Long? = null,
     ): WorkspaceFilePayload
 
-    /** Reads a preview only when its actual target is accepted by the inline caller. */
+    /**
+     * Reads an accepted image target. An empty [ifVersion] requests a version; null is a one-off read.
+     * A null result means a previously supplied version still matches.
+     */
     public suspend fun readInlineImage(
         environmentId: String,
         path: String,
         acceptsCanonicalPath: (String) -> Boolean,
-    ): WorkspaceFilePayload = readFile(environmentId, path).also {
+        ifVersion: String?,
+    ): WorkspaceInlineImage? = WorkspaceInlineImage(readFile(environmentId, path).also {
         require(acceptsCanonicalPath(it.canonicalPath)) { "The image resolves outside the workspace directory." }
-    }
+    }, version = null)
 
     /** Replace the exact file read, only if its original bytes still match [expectedSha256]. */
     public suspend fun writeText(
@@ -46,6 +50,8 @@ public interface WorkspaceFilesPort {
         workingDirectory: String? = null,
     ): WorkspaceOpenLocalResult
 }
+
+public data class WorkspaceInlineImage(val payload: WorkspaceFilePayload, val version: String?)
 
 public sealed interface WorkspaceFileWriteResult {
     public data class Written(

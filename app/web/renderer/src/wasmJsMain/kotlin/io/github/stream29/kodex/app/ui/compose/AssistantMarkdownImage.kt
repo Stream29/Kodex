@@ -26,10 +26,14 @@ import androidx.compose.ui.unit.em
 import com.mikepenz.markdown.model.ReferenceLinkHandler
 import com.mikepenz.markdown.utils.resolveImageAlt
 import com.mikepenz.markdown.utils.resolveImageLink
+import io.github.stream29.kodex.app.application.contract.WorkspaceFileKind
 import io.github.stream29.kodex.app.application.contract.WorkspaceFileTarget
 import io.github.stream29.kodex.utils.images.detectImageInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.await
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
 import org.intellij.markdown.MarkdownElementTypes
 import org.intellij.markdown.ast.ASTNode
@@ -125,22 +129,44 @@ internal fun AssistantMarkdownImage(image: MarkdownImage, inline: Boolean) {
         val visible = position.visibility == MermaidVisibility.Visible
         // Once invisible, drop both the bitmap and the in-flight read, not just its drawing.
         var bitmap by remember(visible, attempt) { mutableStateOf<ImageBitmap?>(null) }
-        if (source != null && visible && allowed && failure == null) {
+        val refresh = file != null && workspace?.refreshVisibleImages == true
+        if (source != null && visible && allowed && (refresh || failure == null)) {
             LaunchedEffect(attempt) {
-                try {
-                    val loaded = withTimeoutOrNull(20_000) {
-                        loadMarkdownBitmap(source, workspace, recorded)
-                    } ?: error("Image request timed out.")
-                    ensureActive()
-                    if (aspectRatio == null) viewport?.beforeResize(position)
-                    aspectRatio = loaded.width.toFloat() / loaded.height
-                    bitmap = loaded
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    ensureActive()
-                    failure = error.message?.takeIf(String::isNotBlank) ?: "Image unavailable."
-                }
+                // A version belongs to this visible bitmap, never to a previous viewport or source.
+                var version: String? = if (refresh) "" else null
+                do {
+                    var receivedVersion: String? = null
+                    try {
+                        withTimeoutOrNull<Unit>(20_000) {
+                            val next = if (file != null) checkNotNull(workspace).read(file.target, version) else null
+                            if (file == null || next != null) {
+                                val loaded = if (next != null) {
+                                    receivedVersion = next.version
+                                    val payload = next.payload
+                                    require(payload.kind == WorkspaceFileKind.Image && payload.binaryContent != null) {
+                                        payload.reason ?: "This file is not a supported image."
+                                    }
+                                    checkNotNull(payload.binaryContent).decodeToImageBitmap().requireDisplayable()
+                                } else loadMarkdownBitmap(source, recorded)
+                                coroutineContext.ensureActive()
+                                val ratio = loaded.width.toFloat() / loaded.height
+                                if (aspectRatio != ratio) viewport?.beforeResize(position)
+                                aspectRatio = ratio
+                                bitmap = loaded
+                                failure = null
+                                if (refresh) version = receivedVersion.orEmpty()
+                            }
+                        } ?: error("Image request timed out.")
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        ensureActive()
+                        bitmap = null
+                        if (refresh) version = receivedVersion.orEmpty()
+                        failure = error.message?.takeIf(String::isNotBlank) ?: "Image unavailable."
+                    }
+                    if (refresh) delay(3_000)
+                } while (refresh && isActive)
             }
         }
         val picture = bitmap
@@ -201,14 +227,10 @@ internal fun AssistantMarkdownImage(image: MarkdownImage, inline: Boolean) {
 
 private suspend fun loadMarkdownBitmap(
     source: MarkdownImage.Source,
-    workspace: MarkdownImageWorkspace?,
     recorded: MarkdownRecordedImages?,
-): ImageBitmap {
-    val bitmap = when (source) {
-        is MarkdownImage.Source.Workspace -> {
-            val file = checkNotNull(workspace).read(source.target)
-            checkNotNull(file.binaryContent).decodeToImageBitmap()
-        }
+): ImageBitmap =
+    when (source) {
+        is MarkdownImage.Source.Workspace -> error("Expected a recorded, embedded or external image.")
         is MarkdownImage.Source.Recorded -> {
             val history = checkNotNull(recorded)
             val data = history.read(history.generation, source.index, source.attachmentIndex)
@@ -217,9 +239,10 @@ private suspend fun loadMarkdownBitmap(
         }
         is MarkdownImage.Source.Embedded -> decodeRecordedImage(source.dataUrl)
         is MarkdownImage.Source.Https -> readExternalImage(source.url)
-    }
-    check(bitmap.width > 0 && bitmap.height > 0) { "The image could not be displayed." }
-    return bitmap
+    }.requireDisplayable()
+
+private fun ImageBitmap.requireDisplayable(): ImageBitmap = apply {
+    check(width > 0 && height > 0) { "The image could not be displayed." }
 }
 
 private const val InlineImageMaxBytes = 4 * 1024 * 1024

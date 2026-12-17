@@ -8,10 +8,12 @@ import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.WorkspaceFileConflictReasonWire
 import io.github.stream29.kodex.backend.http.WorkspaceFileConflictWire
 import io.github.stream29.kodex.backend.http.WorkspaceFileContentPath
+import io.github.stream29.kodex.backend.http.WorkspaceFileIfVersionParameter
 import io.github.stream29.kodex.backend.http.WorkspaceFileKindWire
 import io.github.stream29.kodex.backend.http.WorkspaceFilePathHeader
 import io.github.stream29.kodex.backend.http.WorkspaceFileSizeHeader
 import io.github.stream29.kodex.backend.http.WorkspaceFileStatWire
+import io.github.stream29.kodex.backend.http.WorkspaceFileVersionHeader
 import io.github.stream29.kodex.backend.http.WorkspaceFileWrittenWire
 import io.github.stream29.kodex.backend.http.WorkspaceTextMaxBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
@@ -28,6 +30,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.encodeURLParameter
 import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.header
+import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondBytesWriter
 import io.ktor.server.routing.RoutingCall
@@ -44,14 +47,20 @@ import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.security.MessageDigest
 
 internal fun CloudBusinessRoutes.registerWorkspaceContent(currentHub: () -> EnvironmentConnectionHub?) {
     val files = CloudWorkspaceFiles(currentHub)
     binary("WorkspaceFileRead", WorkspaceFileContentPath, HttpMethod.Get) { observation ->
-        val (id, target) = workspaceTarget("maxBytes", allowWorkingDirectory = true)
+        val (id, target) = workspaceTarget("maxBytes", WorkspaceFileIfVersionParameter, allowWorkingDirectory = true)
         val limit = request.queryParameters["maxBytes"]?.let {
             BusinessDecimal.longOrNull(it)?.takeIf { n -> n > 0 }
                 ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected a positive maxBytes.")
+        }
+        val knownVersion = request.queryParameters[WorkspaceFileIfVersionParameter]?.also { version ->
+            if (version.isNotEmpty() && (version.length != 64 || version.any { it !in '0'..'9' && it !in 'a'..'f' })) {
+                rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected a workspace file version.")
+            }
         }
         val gateway = files.gateway(id)
         // E3 only returns the canonical path after the body. Stat reads metadata, never file contents.
@@ -69,7 +78,16 @@ internal fun CloudBusinessRoutes.registerWorkspaceContent(currentHub: () -> Envi
         }
         val size = checkNotNull(stat.sizeBytes)
         if (limit != null && size > limit) tooLarge(stat)
-        streamWorkspaceFile(gateway, target, stat, size, limit, observation)
+        val version = if (knownVersion != null) stat.metadataVersion() else null
+        if (version != null && version == knownVersion) {
+            fileMetadata(stat)
+            response.header(WorkspaceFileVersionHeader, version)
+            observation.respond(this, 0, successfulStatus = HttpStatusCode.NoContent.value) {
+                respond(HttpStatusCode.NoContent)
+            }
+            return@binary
+        }
+        streamWorkspaceFile(gateway, target, stat, size, limit, version, observation)
     }
     binary("WorkspaceFileWrite", WorkspaceFileContentPath, HttpMethod.Put) { observation ->
         val (id, target) = workspaceTarget("expectedSha256", allowWorkingDirectory = false)
@@ -124,9 +142,12 @@ internal fun CloudBusinessRoutes.registerWorkspaceContent(currentHub: () -> Envi
     }
 }
 
-private fun RoutingCall.workspaceTarget(option: String, allowWorkingDirectory: Boolean): Pair<String, EnvironmentOperation.StatFile> {
+private fun RoutingCall.workspaceTarget(
+    vararg options: String,
+    allowWorkingDirectory: Boolean,
+): Pair<String, EnvironmentOperation.StatFile> {
     val query = request.queryParameters
-    val allowed = setOf("environmentId", "path", option) + if (allowWorkingDirectory) setOf("workingDirectory") else emptySet()
+    val allowed = setOf("environmentId", "path", *options) + if (allowWorkingDirectory) setOf("workingDirectory") else emptySet()
     for ((name, values) in query.entries()) {
         if (name !in allowed || values.size != 1) {
             rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Unexpected or repeated workspace file parameter.")
@@ -162,6 +183,14 @@ private fun RoutingCall.fileMetadata(stat: FileStat) {
     response.header(WorkspaceFileSizeHeader, checkNotNull(stat.sizeBytes).toString())
 }
 
+private fun FileStat.metadataVersion(): String? {
+    // Do not claim an unchanged version if the device cannot supply a modification time.
+    val modified = lastModifiedNanos ?: return null
+    val fields = listOf(canonicalPath, fileKey, modified.toString(), checkNotNull(sizeBytes).toString())
+    val input = fields.joinToString("") { field -> if (field == null) "-" else "${field.length}:$field" }
+    return MessageDigest.getInstance("SHA-256").digest(input.encodeToByteArray()).toHexString()
+}
+
 private fun RoutingCall.tooLarge(stat: FileStat): Nothing {
     fileMetadata(stat)
     rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "File exceeds the requested byte limit.")
@@ -173,6 +202,7 @@ private suspend fun RoutingCall.streamWorkspaceFile(
     stat: FileStat,
     size: Long,
     limit: Long?,
+    version: String?,
     observation: BusinessObservation,
 ) = supervisorScope {
     val call = this@streamWorkspaceFile
@@ -195,7 +225,9 @@ private suspend fun RoutingCall.streamWorkspaceFile(
             is FileReadOutcome.RevisionMismatch -> error("Unconditional workspace read rejected.")
             is FileReadOutcome.Completed -> check(
                 result.stat.canonicalPath == stat.canonicalPath && result.bytesTransferred == size &&
-                    result.stat.sizeBytes == size && (result.stat.sha256 == null || result.stat.sha256 == result.sha256),
+                    result.stat.sizeBytes == size && (result.stat.sha256 == null || result.stat.sha256 == result.sha256) &&
+                    (version == null || (result.stat.lastModifiedNanos == stat.lastModifiedNanos &&
+                        result.stat.fileKey == stat.fileKey)),
             ) { "Workspace file changed between stat and read." }
         }
     }
@@ -217,6 +249,7 @@ private suspend fun RoutingCall.streamWorkspaceFile(
             body.onAwait { }
         }
         call.fileMetadata(stat)
+        if (version != null) call.response.header(WorkspaceFileVersionHeader, version)
         call.response.header("X-Content-Type-Options", "nosniff")
         call.response.header(HttpHeaders.ContentDisposition, "attachment")
         observation.observeTransport(call, currentCoroutineContext().job)

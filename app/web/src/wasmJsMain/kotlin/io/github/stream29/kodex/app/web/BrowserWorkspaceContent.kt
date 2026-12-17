@@ -9,6 +9,7 @@ import io.github.stream29.kodex.app.application.contract.WorkspaceFilePayload
 import io.github.stream29.kodex.app.application.contract.WorkspaceFileStat
 import io.github.stream29.kodex.app.application.contract.WorkspaceFileUnavailableException
 import io.github.stream29.kodex.app.application.contract.WorkspaceFileWriteResult
+import io.github.stream29.kodex.app.application.contract.WorkspaceInlineImage
 import io.github.stream29.kodex.backend.http.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.await
@@ -31,20 +32,35 @@ internal class BrowserWorkspaceContent(
         path: String,
         workingDirectory: String?,
         maxBytes: Long?,
+    ): WorkspaceFilePayload = checkNotNull(readVersioned(environmentId, path, workingDirectory, maxBytes)).payload
+
+    suspend fun readVersioned(
+        environmentId: String,
+        path: String,
+        workingDirectory: String?,
+        maxBytes: Long?,
         acceptsCanonicalPath: ((String) -> Boolean)? = null,
-    ): WorkspaceFilePayload {
+        ifVersion: String? = null,
+    ): WorkspaceInlineImage? {
         val limit = minOf(maxBytes ?: WorkspacePreviewMaxBytes, WorkspacePreviewMaxBytes)
         require(limit > 0)
-        val url = contentUrl(environmentId, path, workingDirectory) + "&maxBytes=$limit"
-        val result = exchange<WorkspaceFilePayload?>(url, null) { response ->
+        val url = contentUrl(environmentId, path, workingDirectory) + "&maxBytes=$limit" +
+            (ifVersion?.let { "&$WorkspaceFileIfVersionParameter=${encodeParam(it)}" } ?: "")
+        return exchange(url, null) { response ->
             val status = status(response)
             val size = header(response, WorkspaceFileSizeHeader)?.toLongOrNull()
             val name = header(response, WorkspaceFilePathHeader)?.let(::decodePath)?.takeIf { it.isNotBlank() }
-            if (name != null && acceptsCanonicalPath?.invoke(name) == false) {
+            require(name == null || acceptsCanonicalPath?.invoke(name) != false) {
+                "The image resolves outside the workspace directory."
+            }
+            val version = header(response, WorkspaceFileVersionHeader)
+            if (status == 204) {
+                check(ifVersion?.isSha256() == true && version == ifVersion &&
+                    name != null && size != null && size in 0..limit) { "Invalid unchanged workspace file response." }
                 return@exchange null
             }
             if (status == 413 && name != null && size != null && size > limit) {
-                return@exchange workspaceFileTooLarge(name, size, limit)
+                return@exchange WorkspaceInlineImage(workspaceFileTooLarge(name, size, limit), version = null)
             }
             if (status != 200) {
                 val error = readBusinessError(response)
@@ -65,12 +81,13 @@ internal class BrowserWorkspaceContent(
             // A matching byte count is not EOF. The backend can still reset the stream on digest mismatch.
             val raw = readBytes(response, size.toInt()).await()
             val bytes = ByteArray(size.toInt()) { byteAt(raw, it).toByte() }
-            val preview = workspaceFilePreview(name, bytes, limit)
-            if (preview.kind == WorkspaceFileKind.Text || preview.kind == WorkspaceFileKind.Markdown) {
-                preview.copy(contentSha256 = SHA256().digest(bytes).toHexString())
-            } else preview
+            val preview = workspaceFilePreview(name, bytes, limit).let {
+                if (acceptsCanonicalPath == null && (it.kind == WorkspaceFileKind.Text || it.kind == WorkspaceFileKind.Markdown)) {
+                    it.copy(contentSha256 = SHA256().digest(bytes).toHexString())
+                } else it
+            }
+            WorkspaceInlineImage(preview, version?.takeIf { ifVersion != null && it.isSha256() })
         }
-        return requireNotNull(result) { "The image resolves outside the workspace directory." }
     }
 
     suspend fun write(

@@ -6,6 +6,7 @@ import io.github.stream29.kodex.app.application.contract.WorkspaceEntryKind
 import io.github.stream29.kodex.app.application.contract.WorkspaceFilePayload
 import io.github.stream29.kodex.app.application.contract.WorkspaceFileWriteResult
 import io.github.stream29.kodex.app.application.contract.WorkspaceFilesPort
+import io.github.stream29.kodex.app.application.contract.WorkspaceInlineImage
 import io.github.stream29.kodex.app.application.contract.WorkspaceOpenLocalResult
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
@@ -58,7 +59,8 @@ internal class BrowserWorkspaceFilesPort(
         environmentId: String,
         path: String,
         acceptsCanonicalPath: (String) -> Boolean,
-    ): WorkspaceFilePayload = content.read(environmentId, path, null, null, acceptsCanonicalPath)
+        ifVersion: String?,
+    ): WorkspaceInlineImage? = content.readVersioned(environmentId, path, null, null, acceptsCanonicalPath, ifVersion)
 
     override suspend fun writeText(
         environmentId: String,

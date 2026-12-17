@@ -89,7 +89,8 @@ public class GeminiLlmProvider(
             var frontier = host.currentFrontier()
             val storage = host.storage
             val settings = storage.geminiSettings(frontier)
-            val through = storage.geminiContentHead(frontier)
+            val historyThrough = storage.geminiContentHead(frontier)
+            var replayThrough = historyThrough
             val binding = binding(settings)
             val context = requestContext(settings, prefix, binding)
             if (turn.resumeReason == ResumeReason.RecoveryAfterDisconnect && turn.beforeInputsIndex == null &&
@@ -97,12 +98,12 @@ public class GeminiLlmProvider(
             ) {
                 error("A Gemini request may have been sent without a durable result; it was not resent. Send new input to continue.")
             }
-            val rows = storage.geminiWindow(through, frontier.revertClock)
+            val rows = storage.geminiWindow(historyThrough, frontier.revertClock)
             val scope = context.scope(storage, frontier, settings, binding.target)
             val synthetic = if (turn.resumeReason == ResumeReason.SubagentCompletionRequired && turn.beforeInputsIndex == null)
                 listOf(geminiUser(renderSubagentCompletionRequiredPrompt("`await_event`"))) else emptyList()
             val requiresRead = rows.any { (it.commit as? StableSummaryCompaction)?.handoff?.readHistory == true }
-            val priorRecovery = storage.switchHandoffAt(through, frontier.revertClock)
+            val priorRecovery = storage.switchHandoffAt(historyThrough, frontier.revertClock)
                 ?.takeIf { it.reason == "gemini_context_recovery" && it.through != null }
             val recoveredSinceInput = priorRecovery?.through?.let { boundary ->
                 rows.none { it.position > boundary && it.commit.commitType in AgentCommitType.InboundSteerTypes }
@@ -110,11 +111,11 @@ public class GeminiLlmProvider(
             val exhausted = recoveredSinceInput && priorRecovery.mode == SwitchMode.Compact
             val direct = if (requiresRead && !canRead(storage)) null else safeProjection(rows, scope)
             val underlying = if (direct == null) {
-                val readable = readPlaintextCommitsForHandoff(storage, through, frontier.revertClock)
+                val readable = readPlaintextCommitsForHandoff(storage, historyThrough, frontier.revertClock)
                 safeProjection(indexed(readable), null)
             } else null
             val full = (direct ?: underlying)?.plus(synthetic)
-            val source = SwitchReplaySource(storage, through, frontier.revertClock) {
+            val source = SwitchReplaySource(storage, historyThrough, frontier.revertClock) {
                 val current = host.currentFrontier()
                 if (current != frontier) throw MainTrackFrontierMismatchException(frontier.turnClock, frontier.mainTrackIndex, current)
             }
@@ -125,12 +126,12 @@ public class GeminiLlmProvider(
                 val checkpoint = checkNotNull(recoveryCheckpoint(source, context, preferRead = !requiresRead && !recoveredSinceInput)) {
                     GeminiRecoveryBudgetMessage
                 }
-                host.installGeminiWindow(frontier, settings, through, checkpoint)
+                host.installGeminiWindow(frontier, settings, replayThrough, checkpoint)
                 continue
             }
             if (full.isEmpty()) return if (attempted) RequestFinish.Finish else RequestFinish.Skipped
             val candidate = if (binding.target.store && synthetic.isEmpty() && direct != null)
-                storage.geminiCursor(through, frontier.revertClock, scope, rows) else null
+                storage.geminiCursor(historyThrough, frontier.revertClock, scope, rows) else null
             var previous = candidate?.second?.interactionId
             var input = candidate?.let { (position, _) -> safeProjection(rows, scope, after = position) }
                 ?.takeIf { it.isNotEmpty() } ?: full.also { previous = null }
@@ -146,7 +147,7 @@ public class GeminiLlmProvider(
             )
             if (host.hasValidPreemptingControl()) return if (attempted) RequestFinish.Continue else RequestFinish.Deferred
             source.requireCurrent()
-            host.commit(frontier, listOf(StableResponsesObservation(receipt("DispatchPending"))), replayThrough = through)
+            host.commit(frontier, listOf(StableResponsesObservation(receipt("DispatchPending"))), replayThrough = replayThrough)
             attempted = true
             var exposedText = false
             val response = try {
@@ -173,7 +174,7 @@ public class GeminiLlmProvider(
                             // The service explicitly rejected the previous ID. Retire it durably
                             // before the only ID-less retry, so a cold restart cannot reuse it.
                             val invalidated = host.commit(
-                                frontier, listOf(StableContinuationInvalid("gemini_id_rejected")), replayThrough = through,
+                                frontier, listOf(StableContinuationInvalid("gemini_id_rejected")), replayThrough = replayThrough,
                             )
                             val current = host.currentFrontier()
                             val expected = frontier.copy(mainTrackIndex = invalidated)
@@ -181,6 +182,9 @@ public class GeminiLlmProvider(
                                 throw MainTrackFrontierMismatchException(expected.turnClock, expected.mainTrackIndex, current)
                             }
                             frontier = current
+                            // The fenced write only retired the cursor; the sampled history is unchanged.
+                            // Advance to that commit, not to a fresh head that may contain new input.
+                            replayThrough = invalidated
                             previous = null
                             input = full
                         }
@@ -190,14 +194,14 @@ public class GeminiLlmProvider(
                 }
             } catch (failure: GeminiInteractionsException) {
                 if (failure.kind == GeminiInteractionsErrorKind.OUTCOME_UNKNOWN || exposedText) throw failure
-                host.commit(frontier, listOf(StableResponsesObservation(receipt("Rejected"))), replayThrough = through)
+                host.commit(frontier, listOf(StableResponsesObservation(receipt("Rejected"))), replayThrough = replayThrough)
                 if (failure.kind != GeminiInteractionsErrorKind.CONTEXT_WINDOW_EXCEEDED ||
                     exhausted
                 ) throw failure
                 val checkpoint = checkNotNull(recoveryCheckpoint(source, context, preferRead = !requiresRead && !recoveredSinceInput)) {
                     GeminiRecoveryBudgetMessage
                 }
-                host.installGeminiWindow(frontier, settings, through, checkpoint)
+                host.installGeminiWindow(frontier, settings, replayThrough, checkpoint)
                 continue
             }
             val requiresTools = response.status == GeminiInteractionsStatus.REQUIRES_ACTION
@@ -235,14 +239,14 @@ public class GeminiLlmProvider(
             )
             val batch = projected.commits + listOf(meta, cursor)
             try {
-                host.commitModelResponse(frontier, batch, drafts.takeIf { it.isNotEmpty() }, replayThrough = through)
+                host.commitModelResponse(frontier, batch, drafts.takeIf { it.isNotEmpty() }, replayThrough = replayThrough)
             } catch (failure: Exception) {
                 if (failure is CancellationException || failure is RevertClockMismatchException ||
                     failure is MainTrackFrontierMismatchException || failure.isProviderWriteOwnershipLost()
                 ) throw failure
                 val observed = try {
                     storage.getCommitsIn(
-                        (through + 1)..Int.MAX_VALUE, setOf(AgentCommitType.LlmRequestMetaResponse), frontier.revertClock,
+                        (replayThrough + 1)..Int.MAX_VALUE, setOf(AgentCommitType.LlmRequestMetaResponse), frontier.revertClock,
                     ).singleOrNull { (it.commit as? LlmRequestMeta.Response)?.diagnostics?.responses?.logicalRequestId == logicalId }
                 } catch (readFailure: Exception) {
                     if (readFailure is CancellationException) throw readFailure
@@ -566,7 +570,7 @@ private suspend fun KodexAgentStorage.unconfirmedGemini(frontier: MainTrackFront
 private suspend fun ProviderHost.installGeminiWindow(
     frontier: MainTrackFrontier,
     settings: KodexAgentSettings,
-    through: Int,
+    replayThrough: Int,
     checkpoint: StableSummaryCompaction,
 ): Int {
     val next = settings.nextContextWindow()
@@ -574,5 +578,5 @@ private suspend fun ProviderHost.installGeminiWindow(
     return commit(frontier, listOf(
         checkpoint, next, LlmRequestMeta.Compaction(0), StableContinuationInvalid("gemini_context_recovery"),
         StableSwitchHandoff(mode, 0, through = checkpoint.handoff?.through, accepted = true, reason = "gemini_context_recovery"),
-    ), replayThrough = through)
+    ), replayThrough = replayThrough)
 }
