@@ -471,7 +471,8 @@ public fun StoredAgentSummary.toSubagentSummary(
     cwd = cwd,
     providerConfig = providerConfig,
     running = identity.agentId in activeAgentIds,
-    completionStatus = identity.completionStatus,
+    // The core carries execution results for every Agent. This field describes child delegation only.
+    completionStatus = identity.completionStatus.takeIf { identity.parentAgentId != null },
     updatedAt = updatedAt,
     online = cwd.environmentId in onlineEnvironments,
     createdAt = createdAt,
