@@ -8,7 +8,6 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.backend.http.BusinessCallException
-import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
@@ -168,7 +167,7 @@ val cloudEnvironmentConnectAssetsTest by testSuite(compartment = { TestCompartme
                 val decoded = Json.decodeFromString<EnvironmentCliManifest>(body.decodeToString())
                 assertEquals(1, decoded.schemaVersion)
                 assertEquals("0.9.1", decoded.version)
-                assertEquals(businessProtocolVersion(decoded.version), decoded.businessProtocol)
+                assertEquals(decoded.version, decoded.businessProtocol)
                 // Existing deployed thin launchers validate manifest.business_protocol against [0-9A-Za-z][0-9A-Za-z._-]{0,63}.
                 assertTrue(Regex("[0-9A-Za-z][0-9A-Za-z._-]{0,63}").matches(decoded.businessProtocol))
                 assertEquals(setOf("linux-x64", "windows-x64"), decoded.targets.keys)

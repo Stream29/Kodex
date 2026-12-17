@@ -4,7 +4,6 @@ import com.github.ajalt.clikt.core.main as cliktMain
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
-import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
@@ -69,7 +68,7 @@ private class LoopbackServe(private val origin: String) : ServeCommand() {
                                     },
                                 ) { services ->
                                     withCloudBackendServer(
-                                        protocolVersion = businessProtocolVersion(CloudBackendBuildInfo.version),
+                                        protocolVersion = CloudBackendBuildInfo.version,
                                         config = serverConfig, database = database, tokenStore = tokens,
                                         services = services, environmentBridge = bridge, sharedRedis = redis,
                                         checkRedisReady = { redis.ping() }, turnStore = turns,

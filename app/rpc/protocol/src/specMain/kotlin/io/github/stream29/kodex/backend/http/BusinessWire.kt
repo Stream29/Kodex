@@ -20,15 +20,6 @@ public const val WorkspaceFileSizeHeader: String = "X-Kodex-File-Size"
 public const val WorkspaceFilePathHeader: String = "X-Kodex-File-Path"
 public const val WorkspaceFileSha256Header: String = "X-Kodex-File-Sha256"
 
-/**
- * Formats the full `X-Kodex-Protocol` wire version enforced by the backend's HTTP 426 gate.
- * [BusinessWireRevision] is generated from `kodex.businessWireRevision` in gradle.properties.
- *
- * Uses `-bw<rev>` (strictly within `[0-9A-Za-z._-]`) so already-deployed thin `kodex` launchers
- * accept `manifest.business_protocol` during auto-update and query parameters stay URL-safe.
- */
-public fun businessProtocolVersion(applicationVersion: String): String =
-    "$applicationVersion-bw$BusinessWireRevision"
 public const val BusinessJsonContentType: String = "application/json"
 public const val BusinessSseContentType: String = "text/event-stream; charset=utf-8"
 public const val BusinessCacheControl: String = "no-store"

@@ -879,9 +879,6 @@ abstract class AssembleWebShellTask : DefaultTask() {
     abstract val applicationVersion: Property<String>
 
     @get:Input
-    abstract val protocolVersion: Property<String>
-
-    @get:Input
     abstract val rendererVersion: Property<String>
 
     @get:OutputDirectory
@@ -898,7 +895,7 @@ abstract class AssembleWebShellTask : DefaultTask() {
         val themeFonts = WebShellBuildSupport.parseFontFingerprints(themeFontFingerprints.get().asFile)
         val katexFonts = WebShellBuildSupport.parseFontFingerprints(katexFontFingerprints.get().asFile)
         val application = applicationVersion.get()
-        val protocol = protocolVersion.get()
+        val protocol = application
 
         val templateBytes = indexTemplate.get().asFile.readBytes()
         val templateText = templateBytes.toString(Charsets.UTF_8)
@@ -1461,9 +1458,6 @@ val productionWebpackTask = tasks.named("wasmJsBrowserProductionWebpack") {
 }
 val rawBrowserDistributionTask = tasks.named<Sync>("wasmJsBrowserDistribution")
 
-val webProtocolVersion = releaseVersion.zip(
-    providers.gradleProperty("kodex.businessWireRevision").map { it.trim().toInt() },
-) { release, rev -> "$release-bw$rev" }
 val assembleWebShell = tasks.register<AssembleWebShellTask>("assembleWebShell") {
     dependsOn(rawBrowserDistributionTask, productionWebpackTask)
     rawDistribution.set(rawWebDistributionDir)
@@ -1474,7 +1468,6 @@ val assembleWebShell = tasks.register<AssembleWebShellTask>("assembleWebShell") 
     indexTemplate.set(layout.projectDirectory.file("src/wasmJsMain/resources/index.html"))
     workerSource.set(layout.projectDirectory.file("src/wasmJsMain/resources/sw.js"))
     applicationVersion.set(releaseVersion)
-    protocolVersion.set(webProtocolVersion)
     rendererVersion.set(WebShellBuildSupport.RendererVersion)
     outputDirectory.set(layout.buildDirectory.dir("dist/wasmJs/productionExecutable"))
 }
@@ -1488,7 +1481,7 @@ val verifyWebMathAssets = tasks.register<VerifyWebMathAssetsTask>("verifyWebMath
     composeNoticesDirectory.set(webCompatibilityNotices.flatMap { it.destination })
     themeFontFingerprints.set(fingerprintThemeFonts.flatMap { it.outputFile })
     katexFontFingerprints.set(fingerprintKatexFonts.flatMap { it.outputFile })
-    expectedProtocolVersion.set(webProtocolVersion)
+    expectedProtocolVersion.set(releaseVersion)
     verificationReport.set(layout.buildDirectory.file("reports/web/web-assets-verified.txt"))
 }
 

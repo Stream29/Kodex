@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
-import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.env.protocol.AllowInsecureLoopbackEnvironmentVariable
 import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
@@ -133,7 +132,7 @@ internal suspend fun <R> withCloudNativeBusinessClient(
     withBearerBusinessHttpClient(
         normalizeCloudBackendUrl(backendUrl),
         validateBackendTokenValue(token),
-        protocolVersion = businessProtocolVersion(GeneratedKodexApplicationVersion),
+        protocolVersion = GeneratedKodexApplicationVersion,
         createClient = ::createPlatformHttpClient,
         allowInsecureLoopback = allowCliLoopback(),
         block = block,
@@ -162,7 +161,7 @@ internal suspend fun preflightCloudBackendSession(
                 http,
                 endpoint.httpBaseUrl,
                 validatedToken,
-                businessProtocolVersion(GeneratedKodexApplicationVersion),
+                GeneratedKodexApplicationVersion,
             )
         }
     } finally {

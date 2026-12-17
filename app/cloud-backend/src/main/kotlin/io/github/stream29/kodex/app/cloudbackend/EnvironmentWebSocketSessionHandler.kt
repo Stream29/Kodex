@@ -3,7 +3,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.env.protocol.AcpBinaryEncoding
 import io.github.stream29.kodex.env.protocol.AcpBinaryFragmentAssembler
 import io.github.stream29.kodex.env.protocol.AcpBinaryFrameDecodeResult
@@ -449,7 +448,7 @@ internal class LiveAgentSession(
 internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
     session: DefaultWebSocketServerSession,
     tokenContext: AuthenticatedTokenContext,
-    expectedProtocolVersion: String = businessProtocolVersion(CloudBackendBuildInfo.version),
+    expectedProtocolVersion: String = CloudBackendBuildInfo.version,
 ) {
     val firstRead = withTimeoutOrNull(HandshakeTimeoutMillis) {
         session.incoming.receiveCatching()

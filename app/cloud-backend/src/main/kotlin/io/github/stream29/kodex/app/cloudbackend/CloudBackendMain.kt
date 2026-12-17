@@ -28,7 +28,6 @@ import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.verifyReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
-import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.client.OpenAiClient
@@ -523,7 +522,7 @@ internal open class ServeCommand(
                                             },
                                         ) { services ->
                                             withCloudBackendServerInternal(
-                                                protocolVersion = businessProtocolVersion(CloudBackendBuildInfo.version),
+                                                protocolVersion = CloudBackendBuildInfo.version,
                                                 config = serverConfig,
                                                 database = database,
                                                 tokenStore = tokenStore,

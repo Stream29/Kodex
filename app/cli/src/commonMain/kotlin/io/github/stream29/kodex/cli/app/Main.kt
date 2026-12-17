@@ -5,7 +5,6 @@ import io.github.oshai.kotlinlogging.KotlinLoggingConfiguration
 import io.github.oshai.kotlinlogging.Level
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.contract.CliParseResult
@@ -30,7 +29,7 @@ public actual fun main(args: Array<String>) {
                 },
                 remoteOutput = ::writeCliText,
                 remote = CliRemote(
-                    protocolVersion = businessProtocolVersion(GeneratedKodexApplicationVersion),
+                    protocolVersion = GeneratedKodexApplicationVersion,
                     env = ::environmentVariable,
                     withInterrupt = ::withCliInterrupt,
                 ),
