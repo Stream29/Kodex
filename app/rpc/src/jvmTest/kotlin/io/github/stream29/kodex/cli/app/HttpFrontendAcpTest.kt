@@ -231,7 +231,6 @@ val httpFrontendAcpTest by testSuite {
                 updatedAt = Instant.fromEpochMilliseconds(0),
             ),
         )
-        val referencedIds = mutableSetOf<String>()
         var nextListGate: Pair<CompletableDeferred<Unit>, CompletableDeferred<List<AcpClientConfig>>>? = null
         val client = object : BusinessHttpClient {
             @Suppress("UNCHECKED_CAST")
@@ -290,14 +289,6 @@ val httpFrontendAcpTest by testSuite {
                 }
                 Global.deleteAcpClientConfig -> {
                     val req = body as BusinessRequests.DeleteAcpClientConfig
-                    if (req.id in referencedIds) {
-                        throw BusinessCallException(
-                            BusinessCallFailure.Reported(
-                                BusinessError(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, "ref-conflict", BusinessEffect.NotApplied),
-                            ),
-                            route.id,
-                        )
-                    }
                     profiles.remove(req.id) != null
                 }
                 else -> error("Unexpected call ${route.id}")

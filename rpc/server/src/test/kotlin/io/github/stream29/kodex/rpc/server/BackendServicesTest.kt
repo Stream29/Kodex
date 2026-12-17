@@ -636,11 +636,10 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("global ACP client upsert and delete map only AcpClientConfigConflict to 409 while unrelated IllegalStateException propagates") {
-        var activeRefs = setOf<String>()
+    test("only ACP client environment changes map to 409; unrelated upsert and delete failures propagate") {
         var injectedUpsertFailure: IllegalStateException? = null
         var injectedDeleteFailure: IllegalStateException? = null
-        val backingStore = InMemoryAcpClientConfigStore(hasActiveSessionReference = { it in activeRefs })
+        val backingStore = InMemoryAcpClientConfigStore()
         val store = object : AcpClientConfigStore {
             override suspend fun listClientConfigs(): List<AcpClientConfig> = backingStore.listClientConfigs()
             override suspend fun getClientConfig(id: String): AcpClientConfig? = backingStore.getClientConfig(id)
@@ -719,17 +718,6 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertEquals("database pool exhausted", upsertUnexpected.message)
                 assertTrue(generateSequence<Throwable>(upsertUnexpected) { it.cause }.none { it is GlobalOperationRejected })
                 injectedUpsertFailure = null
-
-                // Referenced delete maps AcpClientConfigConflict to ACP_CLIENT_CONFIG_CONFLICT / NotApplied.
-                activeRefs = setOf("acp-1")
-                val deleteConflict = assertFailsWith<IllegalArgumentException> {
-                    global.deleteAcpClientConfig("acp-1")
-                }
-                val deleteMarker = deleteConflict.unwrapGlobalMarker()
-                assertEquals(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, deleteMarker.code)
-                assertEquals(BusinessEffect.NotApplied, deleteMarker.effect)
-                assertIs<AcpClientConfigConflict>(deleteMarker.cause)
-                activeRefs = emptySet()
 
                 // Unrelated IllegalStateException on delete must propagate unwrapped (never mapped to 409).
                 injectedDeleteFailure = IllegalStateException("storage read-only")

@@ -691,7 +691,7 @@ public actual fun ProvidersSettingsDialogHost(
                 UiColumn {
                     UiText("Delete '${dialog.provider.label}'?")
                     UiProse(
-                        "New sessions can use another available provider. Session titles, web search, and image generation routed to this provider will be disabled. Existing sessions bound to it require a manual switch.",
+                        "Session history stays available. Switch affected sessions and subagents to another provider before continuing. Session titles, web search, and image generation routed to this provider will be disabled.",
                         UiTextRole.Supporting,
                     )
                     dialog.error?.let { UiProse(it, UiTextRole.Error) }
@@ -726,7 +726,7 @@ public actual fun ProvidersSettingsDialogHost(
                 UiColumn {
                     UiText("Delete ACP client '${dialog.client.name}'?")
                     UiText(
-                        "Existing sessions bound to this client will require switching to another provider.",
+                        "Session history stays available. Switch affected sessions and subagents to another client or provider before continuing.",
                         UiTextRole.Supporting,
                     )
                     dialog.error?.let { UiProse(it, UiTextRole.Error) }

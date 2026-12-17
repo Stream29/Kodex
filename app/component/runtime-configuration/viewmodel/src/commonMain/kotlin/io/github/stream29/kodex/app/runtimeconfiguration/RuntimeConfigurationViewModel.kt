@@ -55,7 +55,7 @@ private class DefaultRuntimeConfigurationViewModel(
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun observeRunner() = dependencies.liveAcpConfigOptions?.let { options ->
         val live = combine(dependencies.runner, mutableControls.subscriptionCount) { runner, count ->
-            count > 0 && runner is RuntimeRunnerConfiguration.Acp
+            count > 0 && runner is RuntimeRunnerConfiguration.Acp && runner.unavailableReason == null
         }.distinctUntilChanged().flatMapLatest { displayed ->
             if (displayed) options else flowOf(emptyList<AcpConfigOption>())
         }

@@ -330,17 +330,7 @@ public class BackendGlobalService internal constructor(
     }
 
     public suspend fun deleteAcpClientConfig(id: String): Boolean = inBackend {
-        val service = persistence.acpClientConfigService.requireAcpClientConfigService()
-        try {
-            service.deleteClientConfig(id)
-        } catch (failure: AcpClientConfigConflict) {
-            throw globalRejection(
-                BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT,
-                failure.message?.takeIf(String::isNotBlank) ?: "ACP client profile cannot be deleted.",
-                BusinessEffect.NotApplied,
-                cause = failure,
-            )
-        }
+        persistence.acpClientConfigService.requireAcpClientConfigService().deleteClientConfig(id)
     }
 
     public suspend fun probeAcpClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig = inBackend {

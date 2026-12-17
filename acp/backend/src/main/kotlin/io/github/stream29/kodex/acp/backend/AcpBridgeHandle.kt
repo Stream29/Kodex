@@ -104,7 +104,7 @@ internal sealed interface AcpPromptOutcome {
 /** Thrown when the configured ACP client profile was deleted or cannot be resolved. */
 public class AcpClientUnavailableException(
     public val clientConfigId: String,
-    message: String = "ACP client profile '$clientConfigId' is unavailable.",
+    message: String = "ACP client profile '$clientConfigId' was not found. Switch to an available ACP client or Responses provider.",
 ) : IllegalStateException(message)
 
 /** Last reported option inventory for one external session, not the shared ACP client catalog. */

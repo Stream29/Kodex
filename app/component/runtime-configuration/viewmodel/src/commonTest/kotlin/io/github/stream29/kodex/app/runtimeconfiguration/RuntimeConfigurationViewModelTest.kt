@@ -430,7 +430,7 @@ val runtimeConfigurationViewModelTest by testSuite(compartment = { TestCompartme
             deps.runner.value = runner.copy(unavailableReason = ExecutionUnavailableReason.AcpClientUnavailable("agy"))
             runCurrent()
             val unavailable = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.single())
-            assertEquals("Antigravity (unavailable)", unavailable.triggerLabel)
+            assertEquals("ACP agy (unavailable)", unavailable.triggerLabel)
             assertTrue(unavailable.warning)
             assertTrue(unavailable.enabled)
             assertEquals(listOf("Relay"), unavailable.roots.map { it.label })
@@ -525,7 +525,7 @@ val runtimeConfigurationViewModelTest by testSuite(compartment = { TestCompartme
             val vm = createRuntimeConfigurationViewModel(deps, backgroundScope)
             runCurrent()
             val cascade = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.first())
-            assertEquals("Provider unavailable / gpt-5.4 high", cascade.triggerLabel)
+            assertEquals("deleted-provider (unavailable) / gpt-5.4 high", cascade.triggerLabel)
             assertTrue(cascade.enabled)
             assertEquals(listOf("Relay"), cascade.roots.map { it.label })
             vm.close()
@@ -702,7 +702,7 @@ val runtimeConfigurationViewModelTest by testSuite(compartment = { TestCompartme
         assertEquals("Relay / gpt-5.6-sol custom flex", formatResponsesTriggerLabel("Relay", true, model, ReasoningEffort.Custom("custom"), ServiceTier.Flex))
         assertEquals("gpt-5.6-sol max ultrafast", formatResponsesTriggerLabel("   ", true, model, ReasoningEffort.Max, ServiceTier.Ultrafast))
         assertEquals(
-            "Provider unavailable / gpt-5.6-sol max fast",
+            "deleted (unavailable) / gpt-5.6-sol max fast",
             formatResponsesTriggerLabel(
                 "Relay",
                 true,

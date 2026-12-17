@@ -698,17 +698,12 @@ private fun executionWarningDetail(
         is RuntimeRunnerConfiguration.Responses -> runner.unavailableReason ?: reason as? ExecutionUnavailableReason.ProviderUnavailable
         null -> reason
     } ?: return null
-    val clientName = (effectiveReason as? ExecutionUnavailableReason.AcpClientUnavailable)?.let {
-        runtime?.acpClientName(it.clientConfigId)
+    return when (effectiveReason) {
+        is ExecutionUnavailableReason.ProviderUnavailable ->
+            "Bound provider '${effectiveReason.providerId}' is unavailable. Select another provider to continue."
+        is ExecutionUnavailableReason.AcpClientUnavailable ->
+            "Bound ACP client '${effectiveReason.clientConfigId}' is unavailable. Select another client or provider to continue."
     }
-    return executionUnavailableDetail(effectiveReason, clientName)
-}
-
-private fun executionUnavailableDetail(reason: ExecutionUnavailableReason, acpClientName: String?): String = when (reason) {
-    is ExecutionUnavailableReason.ProviderUnavailable ->
-        "Bound provider '${reason.providerId}' is unavailable. Select another provider to continue."
-    is ExecutionUnavailableReason.AcpClientUnavailable ->
-        "Bound ACP client '${acpClientName ?: reason.clientConfigId}' is unavailable. Select another provider to continue."
 }
 
 private fun RuntimeConfigurationState.acpClientName(clientConfigId: String): String? =

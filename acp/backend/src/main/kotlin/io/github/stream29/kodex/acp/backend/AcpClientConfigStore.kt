@@ -136,37 +136,9 @@ public class PostgresAcpClientConfigStore(
 
     override suspend fun deleteClientConfig(id: String): Boolean = withContext(Dispatchers.IO) {
         dataSource.connection.use { conn ->
-            val prevAutoCommit = conn.autoCommit
-            conn.autoCommit = false
-            try {
-                // Check the current provider binding across all persisted Agents (including archived
-                // Sessions and completed subagents) without enforcing a hard FK on historical Revert/Fork.
-                val hasCurrentReference = conn.prepareStatement(
-                    """
-                    SELECT 1 FROM agents a
-                    WHERE a.provider_config->>'type' = 'acp' AND a.provider_config->>'clientConfigId' = ?
-                    LIMIT 1
-                    """.trimIndent(),
-                ).use { ps ->
-                    ps.setString(1, id)
-                    ps.executeQuery().use { it.next() }
-                }
-                if (hasCurrentReference) {
-                    throw AcpClientConfigConflict(
-                        "The ACP client configuration is still referenced by an existing Agent (including archived Sessions and completed subagents). Switch its configuration or delete the owning Session first.",
-                    )
-                }
-                val deleted = conn.prepareStatement("DELETE FROM acp_client_configs WHERE config_id = ?").use { ps ->
-                    ps.setString(1, id)
-                    ps.executeUpdate() > 0
-                }
-                conn.commit()
-                deleted
-            } catch (failure: Throwable) {
-                runCatching { conn.rollback() }.onFailure(failure::addSuppressed)
-                throw failure
-            } finally {
-                conn.autoCommit = prevAutoCommit
+            conn.prepareStatement("DELETE FROM acp_client_configs WHERE config_id = ?").use { ps ->
+                ps.setString(1, id)
+                ps.executeUpdate() > 0
             }
         }
     }

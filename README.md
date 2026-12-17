@@ -77,43 +77,46 @@ For `ask get`, `ask answer`, and `ask wait`, pass the full `ask_id`
 result. If creation's outcome is unknown, inspect `ask list` or `ask get`
 before creating another question.
 
-### ACP prompts
+### Switching ACP clients and Responses providers
+
+You can delete a client or provider even if a root Agent, an archived Session
+or a subagent still references it. Deletion preserves the original ID in the
+Agent's current configuration and history. You can still list the Session,
+open its history and switch the same Agent to an available target.
+
+Use `kodex agent config get` to inspect the binding. To switch to ACP, choose
+a client in the Agent's environment. Replace the example IDs with your own.
 
 ```sh
-kodex acp submit --session 7 --command-id change-plan-1 --message 'Use the smaller test case.'
-kodex acp status --session 7 --command-id change-plan-1
+kodex agent config get --agent 12
+kodex acp client list
+kodex agent config set --agent 12 --acp-client "$CLIENT_ID"
 ```
 
-Submitting to an eligible running ACP session requests cancellation and starts
-the new prompt only after the old turn finishes. The command returns a receipt,
-not a guarantee that the new prompt has started. `waiting_old` means the
-replacement was accepted; `queued` is the ordinary FIFO path (for example, when
-the session is still attaching or waiting for an answer). Use `kodex ask answer`
-for a structured answer and `kodex acp stop` to stop without sending a replacement.
+For Responses, use `kodex provider list` and `kodex agent config set --help`
+to choose a provider and model. A configuration receipt confirms acceptance;
+check the effective configuration before resuming. Both runners use
+`kodex agent submit`, `kodex agent status` and `kodex agent stop`.
 
-For scripts that may lose the first reply, choose a unique `--command-id`
-before submitting. Check its receipt with `status` before retrying. Reuse the
-ID only for the same input within the 24-hour receipt window. If delivery is
-unknown, check the session history rather than sending a new command.
-The original HTTP prompt route preserves FIFO behavior for older clients.
+Trying to run with a missing client or provider reports an error identifying
+the missing target. Kodex never silently switches the Agent to another one.
+New Sessions and subagents cannot select or inherit a missing target.
 
 ### Schedules
 
 ```sh
 kodex schedule create --agent 12 --delay-seconds 300 --description 'Check the build'
 kodex schedule list --agent 12
-kodex schedule list --acp-session 7
 kodex schedule list --all
 kodex schedule update 42 --cron '0 9 * * 1-5' --description 'Weekday reminder'
 kodex schedule delete 42
 ```
 
-`schedule list --all` requires Operator access and returns built-in and ACP
-schedules with session metadata. It cannot be combined with `--agent` or
-`--acp-session`. For `create` and `list`, choose a target with one of those flags
-or use the current target from `KODEX_AGENT_ID` or `KODEX_ACP_SESSION_ID`.
+`schedule list --all` requires Operator access and returns Responses and ACP
+schedules with session metadata. It cannot be combined with `--agent`.
+For `create` and `list`, pass `--agent` or use the current Agent.
 An Operator may edit or delete any schedule; a scoped CLI credential may only
-edit or delete schedules for its bound Agent or ACP session. `schedule update`
+edit or delete schedules for its bound Agent. `schedule update`
 needs at least one field and leaves omitted fields unchanged. Use exactly one of `--at`
 (an ISO-8601 instant), `--delay-seconds` (a positive number of seconds), and
 `--cron` to replace the trigger. Five-field cron expressions are evaluated in

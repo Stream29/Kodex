@@ -572,8 +572,14 @@ private class ComposedRuntime(
 
     private suspend fun resolveProvider(frontier: MainTrackFrontier): AgentLlmProvider {
         val settings = storage.getSettingsAt(frontier.mainTrackIndex)
-        return resolveProvider(settings.cwd, settings.runner.providerConfig)
-            ?: throw RejectedControl("TARGET_UNAVAILABLE", "No provider is configured for the current binding.")
+        val config = settings.runner.providerConfig
+        return resolveProvider(settings.cwd, config)
+            ?: throw RejectedControl("TARGET_UNAVAILABLE", config.unavailableMessage())
+    }
+
+    private fun AgentProviderConfig.unavailableMessage(): String = when (this) {
+        is AgentProviderConfig.Acp -> "ACP client '$clientConfigId' is unavailable."
+        is AgentProviderConfig.Responses -> "Responses provider '$providerId' is unavailable."
     }
 
     private suspend fun failActiveTurn(
@@ -737,7 +743,9 @@ private class ComposedRuntime(
                     responsesOptions = accepted.normalizedResponsesOptions,
                 )
                 val targetProvider = resolveProvider(normalizedRequest.cwd, normalizedRequest.providerConfig)
-                    ?: return SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable)
+                    ?: return SwitchLlmResult.Rejected(
+                        SwitchLlmRejection.TargetUnavailable, normalizedRequest.providerConfig.unavailableMessage(),
+                    )
                 val settlementPreparer = SwitchPendingSettlementPreparer { _, pending ->
                     preparedPending = pending
                     nonNotifyUnfinishedTerminals.clear()
@@ -1794,7 +1802,11 @@ private class ComposedRuntime(
             val responsesPatch = intent.responsesPatchOrNull()
             val entry = if (previous.runner is AgentRunnerSettings.Acp && responsesPatch != null) {
                 executionReconfigureHooks.resolveResponsesEntry(responsesPatch)
-                    ?: throw RejectedControl(SwitchLlmRejection.TargetUnavailable.name, "No compatible Responses target.")
+                    ?: throw RejectedControl(
+                        SwitchLlmRejection.TargetUnavailable.name,
+                        responsesPatch.providerId?.let { "Responses provider '$it' is unavailable or incompatible." }
+                            ?: "No compatible Responses target.",
+                    )
             } else null
             val request = previous.resolveIntent(intent, frontier.revertClock, defaultResponsesProviderId, entry)
                 ?: throw RejectedControl("INVALID_PAYLOAD", "Execution intent is not applicable to the current runner.")

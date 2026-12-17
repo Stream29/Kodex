@@ -452,7 +452,7 @@ class FakeRpcSupportTest {
                 usageStates.await(),
             )
 
-            // Active session referencing the client blocks deletion with 409 conflict until the session is deleted.
+            // Removing a client leaves the referencing session in place.
             val spawned = assertIs<SessionSpawnResult.Created>(
                 backend.global.spawnSession(
                     SessionSpawnRequest(
@@ -461,16 +461,9 @@ class FakeRpcSupportTest {
                     ),
                 ),
             )
-            val deleteConflict = assertFailsWith<BusinessCallException> {
-                backend.global.deleteAcpClientConfig(created.id)
-            }
-            assertEquals(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, deleteConflict.reportedError?.code)
-            assertEquals(BusinessEffect.NotApplied, deleteConflict.reportedError?.effect)
-            assertEquals(1, backend.global.listAcpClientConfigs().size)
-
-            assertTrue(backend.global.deleteSession(spawned.rootAgentId))
             assertTrue(backend.global.deleteAcpClientConfig(created.id))
             assertTrue(backend.global.listAcpClientConfigs().isEmpty())
+            assertTrue(backend.global.deleteSession(spawned.rootAgentId))
         }
     }
 }

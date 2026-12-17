@@ -189,9 +189,8 @@ class BusinessRoutesGoldenTest {
             BusinessRequests.UpsertAcpClientConfig(name = "Custom", environmentId = "env", command = "acp-cli"),
             BusinessJson.decode(upsert, minimal),
         )
-        for (route in listOf(upsertAcpClientConfig, deleteAcpClientConfig)) {
-            assertTrue(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT in route.domainErrors)
-        }
+        assertTrue(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT in upsertAcpClientConfig.domainErrors)
+        assertTrue(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT !in deleteAcpClientConfig.domainErrors)
     }
 
     @Test

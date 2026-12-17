@@ -35,9 +35,8 @@ import kotlin.time.Duration.Companion.seconds
 
 class AcpClientConfigServiceTest {
     @Test
-    fun inMemoryStoreEnforcesLaunchIdentityAndActiveSessionGuards() = runTest {
-        var activeRefs = setOf<String>()
-        val store = InMemoryAcpClientConfigStore(hasActiveSessionReference = { it in activeRefs })
+    fun inMemoryStoreEnforcesLaunchIdentityAndReportsDeletion() = runTest {
+        val store = InMemoryAcpClientConfigStore()
 
         val created = store.upsertClientConfig(
             id = "codex-1",
@@ -153,10 +152,6 @@ class AcpClientConfigServiceTest {
         assertTrue(backToOriginal.cachedConfigOptions.isEmpty())
         assertNotNull(store.cacheClientConfigOptions(updated, opts))
 
-        // Active session reference blocks delete until cleared.
-        activeRefs = setOf("codex-1")
-        assertFailsWith<AcpClientConfigConflict> { store.deleteClientConfig("codex-1") }
-        activeRefs = emptySet()
         assertTrue(store.deleteClientConfig("codex-1"))
         assertFalse(store.deleteClientConfig("codex-1"))
     }

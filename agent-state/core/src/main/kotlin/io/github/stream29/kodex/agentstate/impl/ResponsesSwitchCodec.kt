@@ -169,10 +169,13 @@ internal class ResponsesSwitchCodec(
         continuation: ContinuationCursor,
         target: SwitchLlmRequest,
     ): Boolean {
-        return continuation is ContinuationCursor.Responses &&
-            continuation.matchesResponsesBinding(source.runner.providerConfig, source.cwd) &&
-            continuation.matchesResponsesBinding(target.providerConfig, target.cwd) &&
-            (providerResolver?.invoke(continuation.providerId)?.protocol ?: defaultProtocol).supportsContinuation
+        if (continuation !is ContinuationCursor.Responses ||
+            !continuation.matchesResponsesBinding(source.runner.providerConfig, source.cwd) ||
+            !continuation.matchesResponsesBinding(target.providerConfig, target.cwd)
+        ) return false
+        val resolve = providerResolver ?: return defaultProtocol.supportsContinuation
+        val binding = resolve(continuation.providerId) ?: throw ProviderUnavailableException(continuation.providerId)
+        return binding.protocol.supportsContinuation
     }
 
     override suspend fun validateReplay(
@@ -447,7 +450,13 @@ internal class ResponsesSwitchCodec(
     ): Boolean {
         if (originProviderId == targetProviderId) return true
         if (originProviderId == null) return false
-        val origin = providerResolver?.invoke(originProviderId)?.target ?: return false
+        // The origin is only an alias hint. A deleted origin must not veto target-side history recovery.
+        val origin = try {
+            providerResolver?.invoke(originProviderId)?.target ?: return false
+        } catch (failure: ProviderUnavailableException) {
+            if (failure.providerId != originProviderId) throw failure
+            return false
+        }
         // A second provider alias may use the same upstream and encryption scope, even
         // though it must not inherit the original binding's continuation cursor.
         return origin.baseUrl.trimEnd('/') == target.baseUrl.trimEnd('/') &&

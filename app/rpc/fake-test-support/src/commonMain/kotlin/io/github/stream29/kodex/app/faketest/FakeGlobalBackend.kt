@@ -406,7 +406,7 @@ internal class FakeGlobalBackend(
 
         unary(G.listAcpClientConfigs) { _, _ -> acpClientsFlow.value }
         unary(G.upsertAcpClientConfig) { _, b -> upsertAcpClientConfig(b) }
-        unary(G.deleteAcpClientConfig) { _, b -> deleteAcpClientConfig(b.id, kernel) }
+        unary(G.deleteAcpClientConfig) { _, b -> deleteAcpClientConfig(b.id) }
         unary(G.probeAcpClientConfigOptions) { _, b ->
             registryMutex.withLock {
                 acpClientsFlow.value.firstOrNull { it.id == b.id } ?: rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
@@ -608,11 +608,8 @@ internal class FakeGlobalBackend(
             config
         }
 
-    private suspend fun deleteAcpClientConfig(id: String, kernel: FakeAgentBackend): Boolean =
+    private suspend fun deleteAcpClientConfig(id: String): Boolean =
         registryMutex.withLock {
-            if (kernel.hasAcpClientReference(id)) {
-                rejectFakeRoute(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT)
-            }
             acpClientsFlow.getAndUpdate { list -> list.filterNot { it.id == id } }.any { it.id == id }
         }
 

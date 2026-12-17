@@ -957,7 +957,11 @@ private suspend fun foldSpawnOptions(
         val providerId = spawn.providerId ?: base?.providerId
         val entry = backend.getProviderCatalogs().firstOrNull {
             (providerId == null || providerId == it.provider.id) && ProviderCapability.Llm in it.provider.capabilities
-        } ?: throw CliOperationRejected("provider_unavailable", "No matching Responses provider is available.")
+        } ?: throw CliOperationRejected(
+            "provider_unavailable",
+            providerId?.let { "Responses provider '$it' is unavailable or has LLM disabled." }
+                ?: "No matching Responses provider is available.",
+        )
         entry.chooseResponses(base, spawn.model, spawn.reasoningEffort, spawn.serviceTier)
             ?: throw CliOperationRejected("invalid_configuration", "Unsupported model, reasoning effort or service tier for '${entry.provider.id}'.")
     }

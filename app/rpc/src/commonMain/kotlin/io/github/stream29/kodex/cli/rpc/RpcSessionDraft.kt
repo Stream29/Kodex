@@ -13,6 +13,7 @@ import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.session.contract.DraftProviderSelection
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.llmProviderFor
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.cli.agent.createComposerDraft
@@ -316,6 +317,7 @@ public actual class RpcSessionDraft actual constructor(
             val defaults = global.settings.value.newSession
             val provider = (providerFor(defaults, capturedLocation) as? DraftProviderSelection.Selected)?.configuration ?: return null
             if (provider is AgentProviderConfig.Acp && !canUseAcp(cwd, provider)) return null
+            if (provider is AgentProviderSelection.Responses && providerCatalog.value.llmProviderFor(provider.providerId) == null) return null
             // Drop an obsolete target before leaving for G45. Closing that earlier tab while
             // creation is in flight must not discard the receipt for a different root.
             val previous = pendingFirstSubmit.updateAndGet { it?.takeIf { pending -> pending.matches(capturedLocation, defaults) } }
@@ -328,7 +330,9 @@ public actual class RpcSessionDraft actual constructor(
                     cwd = cwd,
                     providerConfig = when (provider) {
                         is AgentProviderConfig.Acp -> provider
-                        is AgentProviderSelection.Responses -> provider.takeIf { capturedLocation.providerOverride != null }
+                        is AgentProviderSelection.Responses -> provider.takeIf {
+                            it.providerId != null || capturedLocation.providerOverride != null
+                        }
                     },
                 ))
                 when (result) {

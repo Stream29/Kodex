@@ -786,7 +786,7 @@ val cloudAcpNewSessionTest by testSuite(
         }
     }
 
-    test("in-place ACP client launch edit, cross-env 409, referenced-delete 409, mid-probe launch change, and CLI diagnostics work end-to-end") {
+    test("in-place ACP client launch edit, cross-env 409, referenced client deletion, mid-probe launch change, and CLI diagnostics work end-to-end") {
         withTimeout(60.seconds) {
             withLiveTlsCloudBackend(adminPool(), sharedRedis()) { ctx ->
                 val envA = EnvironmentId("acp-edit-env-a")
@@ -933,35 +933,22 @@ val cloudAcpNewSessionTest by testSuite(
                             assertEquals(midProbeOpen.bridgeId, peerA.bridgeCloses.receive().bridgeId)
                             assertTrue(api.global.listAcpClientConfigs().single().cachedConfigOptions.isEmpty())
 
-                            // 6) G104 referenced-delete 409 over HTTP and CLI, then clean delete after session deletion.
+                            // 6) A live reference permits deletion. Repeating it is a no-op and the session still exists.
                             val referencingRoot = api.global.spawnTestSession(
                                 cwd = "/fixture",
                                 environmentId = envA.value,
                                 providerConfig = AgentProviderConfig.Acp("acp-edit-1"),
                             )
-                            val deleteConflictHttp = ctx.postAcpCommand(
+                            val deleted = cli.run("acp", "client", "delete", "--id", "acp-edit-1")
+                            assertEquals(0, deleted.exitCode, deleted.body)
+                            val repeated = ctx.postAcpCommand(
                                 operator,
                                 "acp/clients/delete",
                                 BusinessRequests.DeleteAcpClientConfig("acp-edit-1"),
                             )
-                            val deleteConflictBody = deleteConflictHttp.bodyAsText()
-                            assertEquals(HttpStatusCode.Conflict.value, deleteConflictHttp.status.value, deleteConflictBody)
-                            val deleteConflictErr = OrchestrationJson.decodeFromString<BusinessError>(deleteConflictBody)
-                            assertEquals(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, deleteConflictErr.code)
-                            assertEquals(BusinessEffect.NotApplied, deleteConflictErr.effect)
-                            assertTrue(deleteConflictErr.requestId.isNotBlank())
-                            val deleteDetails = assertNotNull(deleteConflictErr.details).jsonObject
-                            assertTrue(deleteDetails["message"]?.jsonPrimitive?.content.orEmpty().isNotBlank(), deleteConflictBody)
-                            assertTrue(deleteDetails["cause"]?.jsonPrimitive?.content.orEmpty().isNotBlank(), deleteConflictBody)
-
-                            val deleteConflictCli = cli.run("acp", "client", "delete", "--id", "acp-edit-1")
-                            assertEquals(HttpStatusCode.Conflict, deleteConflictCli.status, deleteConflictCli.body)
-                            assertEquals(1, deleteConflictCli.exitCode, deleteConflictCli.body)
-                            assertTrue(deleteConflictCli.body.startsWith("ACP_CLIENT_CONFIG_CONFLICT (HTTP 409): "), deleteConflictCli.body)
-                            assertEquals(1, api.global.listAcpClientConfigs().size)
-
+                            assertEquals(HttpStatusCode.OK.value, repeated.status.value, repeated.bodyAsText())
+                            assertFalse(api.global.deleteAcpClientConfig("acp-edit-1"))
                             assertTrue(api.global.deleteSession(referencingRoot))
-                            assertTrue(api.global.deleteAcpClientConfig("acp-edit-1"))
                             assertTrue(api.global.listAcpClientConfigs().isEmpty())
                         }
                     }

@@ -127,8 +127,7 @@ public object GlobalBusinessRoutes {
         errors = arrayOf(INVALID_REQUEST, ACP_CLIENT_CONFIG_CONFLICT))
         .post(BusinessRequests.UpsertAcpClientConfig.serializer(), AcpClientConfig.serializer(), W)
     public val deleteAcpClientConfig: BusinessHttpRoute<Unit, BusinessRequests.DeleteAcpClientConfig, Boolean> =
-        g("G104", GlobalBusiness::deleteAcpClientConfig, "/acp/clients/delete", AcpConfig,
-        errors = arrayOf(ACP_CLIENT_CONFIG_CONFLICT))
+        g("G104", GlobalBusiness::deleteAcpClientConfig, "/acp/clients/delete", AcpConfig)
         .post(BusinessRequests.DeleteAcpClientConfig.serializer(), Boolean.serializer(), W)
     public val probeAcpClientConfigOptions: BusinessHttpRoute<Unit, BusinessRequests.ProbeAcpClientConfig, AcpClientConfig> =
         g("G105", GlobalBusiness::probeAcpClientConfigOptions, "/acp/clients/probe", AcpConfig,

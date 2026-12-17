@@ -860,16 +860,12 @@ val providersSettingsViewModelTest by testSuite {
                 assertEquals(1, probeCalls)
                 assertEquals(1, vm.state.value.acpClients.single().cachedConfigOptions.size)
 
-                // Referenced client delete failure keeps DeleteAcpClient dialog open with conflict diagnostic.
-                ds.referencedAcpClientIds += "acp-1"
                 vm.requestDeleteAcpClient("acp-1")
                 val delDlg = assertIs<ProvidersDialog.DeleteAcpClient>(vm.state.value.dialog)
                 vm.confirmDeleteAcpClient(delDlg.token)
                 runCurrent()
-                val failedDel = assertIs<ProvidersDialog.DeleteAcpClient>(vm.state.value.dialog)
-                assertFalse(failedDel.deleting)
-                assertContains(assertNotNull(failedDel.error), "referenced")
-                assertEquals(1, vm.state.value.acpClients.size)
+                assertEquals(ProvidersDialog.Hidden, vm.state.value.dialog)
+                assertTrue(vm.state.value.acpClients.isEmpty())
             } finally {
                 vm.close()
             }
@@ -1040,7 +1036,6 @@ private class FakeProvidersDataSource : ProvidersSettingsDataSource {
     val usageRefreshes = mutableListOf<String>()
     val consumedResets = mutableListOf<Pair<String, String>>()
     val acpClientsData = mutableListOf<AcpClientConfig>()
-    val referencedAcpClientIds = mutableSetOf<String>()
     val deletedAcpClients = mutableListOf<String>()
     val acpUsageRefreshes = mutableListOf<Pair<String, Long?>>()
     var acpUsageRefresh: suspend (String, Long?) -> Unit = { _, _ -> }
@@ -1225,21 +1220,6 @@ private class FakeProvidersDataSource : ProvidersSettingsDataSource {
     }
 
     override suspend fun deleteAcpClientConfig(id: String): Boolean {
-        if (id in referencedAcpClientIds) {
-            throw BusinessCallException(
-                BusinessCallFailure.Reported(
-                    BusinessError(
-                        code = BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT,
-                        requestId = "test-acp-delete-conflict",
-                        effect = BusinessEffect.NotApplied,
-                        details = buildJsonObject {
-                            put("message", "ACP client profile '$id' is referenced by an existing session.")
-                        },
-                    ),
-                ),
-                "deleteAcpClientConfig",
-            )
-        }
         deletedAcpClients += id
         acpClientsData.removeAll { it.id == id }
         return true

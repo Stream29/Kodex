@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
+import java.util.concurrent.CopyOnWriteArraySet
 
 public data class AcpEnvironmentDescriptor(
     public val environmentId: String,
@@ -69,6 +70,12 @@ public class AcpClientConfigService(
     private val usageCoordinator: AcpClientConfigUsageCoordinator? = null,
 ) {
     private val catalogNonce = MutableStateFlow(1L)
+    private val deletionListeners = CopyOnWriteArraySet<(String) -> Unit>()
+
+    internal fun onClientDeleted(listener: (String) -> Unit): AutoCloseable {
+        deletionListeners.add(listener)
+        return AutoCloseable { deletionListeners.remove(listener) }
+    }
 
     public fun streamCatalogNonce(): Flow<Long> = catalogNonce.asStateFlow()
 
@@ -139,7 +146,10 @@ public class AcpClientConfigService(
                 withContext(NonCancellable) { delete() }
             }
         } finally {
-            if (deleted) notifyCatalogChanged()
+            if (deleted) {
+                notifyCatalogChanged()
+                deletionListeners.forEach { it(id) }
+            }
         }
     }
 

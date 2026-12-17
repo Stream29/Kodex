@@ -160,11 +160,9 @@ public actual class RpcGlobalEditor actual constructor(
             }
 
             override suspend fun deleteAcpClientConfig(id: String): Boolean =
-                rpc.deleteAcpClientConfig(id).also { deleted ->
-                    if (deleted) {
-                        global.applyDeletedAcpClient(id)
-                        global.refreshAcpClientsAsync(rpc)
-                    }
+                rpc.deleteAcpClientConfig(id).also {
+                    global.applyDeletedAcpClient(id)
+                    global.refreshAcpClientsAsync(rpc)
                 }
 
             override suspend fun probeAcpClientConfigOptions(id: String): AcpClientConfig =

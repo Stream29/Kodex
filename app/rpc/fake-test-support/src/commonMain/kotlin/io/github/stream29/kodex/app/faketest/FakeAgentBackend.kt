@@ -59,6 +59,7 @@ import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.llmProviderFor
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch
 import io.github.stream29.kodex.agentturn.contract.runnerChangeOrNull
 import io.github.stream29.kodex.agentturn.contract.workspaceOrNull
@@ -216,7 +217,7 @@ internal class FakeAgentBackend(
     }
 
     internal fun creationProvider(requested: AgentProviderSelection?, inherited: AgentProviderConfig?): AgentProviderConfig? {
-        if (requested == null && inherited != null) return inherited
+        if (requested == null && inherited != null) return inherited.takeIf(::providerAvailable)
         val defaults = backendSettings.value.newSession.providerConfig
         return when (val selected = requested ?: defaults) {
             is AgentProviderConfig.Acp -> selected
@@ -225,7 +226,12 @@ internal class FakeAgentBackend(
                     ?: (defaults as? AgentProviderSelection.Responses)?.providerId ?: defaultResponsesProviderId()
                 id?.takeIf(String::isNotBlank)?.let(selected::bind)
             }
-        }
+        }?.takeIf(::providerAvailable)
+    }
+
+    private fun providerAvailable(provider: AgentProviderConfig): Boolean = when (provider) {
+        is AgentProviderConfig.Responses -> responsesCatalogs().llmProviderFor(provider.providerId) != null
+        is AgentProviderConfig.Acp -> acpClientsFlow.value.any { it.id == provider.clientConfigId }
     }
 
     internal fun providerMatchesEnvironment(provider: AgentProviderConfig, cwd: AgentCwd): Boolean =
@@ -233,11 +239,11 @@ internal class FakeAgentBackend(
             it.id == provider.clientConfigId && it.environmentId == cwd.environmentId
         }
 
-    internal suspend fun hasAcpClientReference(clientConfigId: String): Boolean = mutex.withLock {
-        agents.values.any { agent ->
-            !agent.deleted &&
-                (agent.storage.getSettingsAtOrNull(agent.storage.latestIndex())?.runner?.providerConfig as? AgentProviderConfig.Acp)
-                    ?.clientConfigId == clientConfigId
+    private fun requireAvailableProvider(provider: AgentProviderConfig) {
+        if (providerAvailable(provider)) return
+        when (provider) {
+            is AgentProviderConfig.Responses -> controlFailure("ProviderUnavailable", "Provider '${provider.providerId}' is unavailable.")
+            is AgentProviderConfig.Acp -> controlFailure("AcpClientUnavailable", "ACP client '${provider.clientConfigId}' is unavailable.")
         }
     }
 
@@ -499,6 +505,7 @@ internal class FakeAgentBackend(
             val base = parent.storage.getSettingsAtOrNull(Int.MAX_VALUE) ?: fakeTestSettings(request.name)
             val cwd = request.cwd ?: base.cwd
             val provider = creationProvider(request.providerConfig, base.runner.providerConfig)
+                ?.takeIf { providerMatchesEnvironment(it, cwd) }
                 ?: return SubagentSpawnResult.Rejected(SubagentSpawnRejection.ProviderUnavailable)
             val id = AgentId(nextAgentId++)
             val settings = base.copy(
@@ -752,6 +759,7 @@ internal class FakeAgentBackend(
                 if (!storage.getStateAt(epoch, index).canCompact) {
                     controlFailure("PRECONDITION_FAILED", "Cannot compact with empty history or pending work.")
                 }
+                requireAvailableProvider(requireSettings(agent).runner.providerConfig)
                 // There is no provider compactor in this fixture.
             }
             is TurnControl.ClearPending -> {
@@ -782,14 +790,18 @@ internal class FakeAgentBackend(
                 val current = requireSettings(agent)
                 val next = current.applyIntent(command.intent)
                     ?: controlFailure("Unsupported", "The execution configuration is not supported.")
-                if (command.intent.runnerChangeOrNull() !is ExecutionRunnerTarget.Acp &&
+                val change = command.intent.runnerChangeOrNull()
+                if (change !is ExecutionRunnerTarget.Acp &&
                     next.runner is AgentRunnerSettings.Acp &&
                     next.cwd.environmentId != current.cwd.environmentId
                 ) {
                     controlFailure("AcpEnvironmentMismatch", "A workspace patch cannot move an ACP client to another environment.")
                 }
-                if (!providerMatchesEnvironment(next.runner.providerConfig, next.cwd)) {
-                    controlFailure("AcpEnvironmentMismatch", "The ACP client is configured for a different environment.")
+                if (change != null) {
+                    requireAvailableProvider(next.runner.providerConfig)
+                    if (!providerMatchesEnvironment(next.runner.providerConfig, next.cwd)) {
+                        controlFailure("AcpEnvironmentMismatch", "The ACP client is configured for a different environment.")
+                    }
                 }
                 if (command.intent.workspaceOrNull() != null && next.cwd != current.cwd) {
                     val normalized = normalizeWorkspace(current.cwd, next.cwd)
@@ -829,6 +841,7 @@ internal class FakeAgentBackend(
     }
 
     private suspend fun produceResponse(agent: FakeAgent, lease: TurnState.Active) {
+        requireAvailableProvider(requireSettings(agent).runner.providerConfig)
         val content = agent.turnMutex.withLock {
             val frontier = agent.storage.currentMainTrackFrontier()
             FakeStreamingContent(TurnStream(
@@ -913,7 +926,8 @@ internal class FakeAgentBackend(
             is ExecutionRunnerTarget -> change.bind(fallback)
             is RunnerPatch.ResponsesPatch -> {
                 val id = change.providerId ?: fallback ?: return null
-                val entry = responsesCatalogs().firstOrNull { it.provider.id == id } ?: return null
+                val entry = responsesCatalogs().llmProviderFor(id)
+                    ?: controlFailure("ProviderUnavailable", "Provider '$id' is unavailable.")
                 val old = responses?.providerConfig
                 val selected = entry.chooseResponses(
                     old?.toSelection(), change.model, change.reasoningEffort, change.serviceTier,

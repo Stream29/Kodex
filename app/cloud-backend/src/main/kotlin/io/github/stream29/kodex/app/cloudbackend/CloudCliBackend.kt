@@ -237,8 +237,16 @@ internal class CloudCliBackend(
                 }
                 AgentProviderConfig.Acp(id, overrides)
             }
-            responsesPatch != null -> services.providerStore.resolveResponses(old as? AgentProviderConfig.Responses, responsesPatch)
-                ?: throw CliOperationRejected("Unsupported", "No available provider supports the requested Responses configuration.")
+            responsesPatch != null -> {
+                val previousResponses = old as? AgentProviderConfig.Responses
+                val id = responsesPatch.providerId ?: previousResponses?.providerId
+                services.providerStore.resolveResponses(previousResponses, responsesPatch)
+                    ?: throw CliOperationRejected(
+                        "Unsupported",
+                        id?.let { "Responses provider '$it' is unavailable or does not support the requested configuration." }
+                            ?: "No available provider supports the requested Responses configuration.",
+                    )
+            }
             else -> old
         }
         val validator = CloudExecutionTargetValidator(

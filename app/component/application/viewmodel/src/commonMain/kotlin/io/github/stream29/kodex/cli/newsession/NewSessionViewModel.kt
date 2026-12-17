@@ -10,8 +10,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.app.runtimeconfiguration.*
 import io.github.stream29.kodex.app.session.contract.*
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
-import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.llmProviderFor
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
@@ -72,11 +73,11 @@ private class DefaultNewSessionViewModel(
         }
     }.stateIn(local, SharingStarted.Eagerly, onlineClients.value)
 
-    override val submissionBlock = combine(settings, onlineClients, environments, ::submissionBlock)
-        .stateIn(local, SharingStarted.Eagerly, submissionBlock(settings.value, onlineClients.value, environments.value))
+    override val submissionBlock = combine(settings, onlineClients, environments, providerCatalog, ::submissionBlock)
+        .stateIn(local, SharingStarted.Eagerly, submissionBlock(settings.value, onlineClients.value, environments.value, providerCatalog.value))
 
-    private val runner = combine(settings, menuClients, probe, ::projectRunner)
-        .stateIn(local, SharingStarted.Eagerly, projectRunner(settings.value, menuClients.value, null))
+    private val runner = combine(settings, menuClients, probe, providerCatalog, ::projectRunner)
+        .stateIn(local, SharingStarted.Eagerly, projectRunner(settings.value, menuClients.value, null, providerCatalog.value))
 
     override val runtimeConfiguration = createRuntimeConfigurationViewModel(
         object : RuntimeConfigurationDependencies {
@@ -187,9 +188,7 @@ private class DefaultNewSessionViewModel(
         effort: ReasoningEffort? = null,
         tier: ServiceTier? = null,
     ) = draft.editResponses({ it }) { current ->
-        val entry = providerCatalog.value.firstOrNull {
-            ProviderCapability.Llm in it.provider.capabilities && (current.providerId == null || it.provider.id == current.providerId)
-        }
+        val entry = providerCatalog.value.llmProviderFor(current.providerId)
         val selected = requireNotNull(entry?.chooseResponses(
             current.copy(providerId = entry.provider.id), model ?: current.model, effort, tier,
         )) { "Choose a supported model, reasoning effort and service tier." }
@@ -217,7 +216,7 @@ private class DefaultNewSessionViewModel(
         if (providerId == null) {
             updateModelConfiguration(model, reasoningEffort, serviceTier)
         } else {
-            val entry = providerCatalog.value.firstOrNull { it.provider.id == providerId }
+            val entry = providerCatalog.value.llmProviderFor(providerId)
             val selected = requireNotNull(entry?.chooseResponses(model = model, reasoningEffort = reasoningEffort, serviceTier = serviceTier)) {
                 "The selected model, reasoning effort or service tier is no longer available."
             }
@@ -247,10 +246,13 @@ private class DefaultNewSessionViewModel(
 
     private fun projectRunner(
         settings: NewSessionDraftSettings, configs: List<AcpClientConfig>?, probe: Probe?,
+        catalog: List<ProviderCatalogEntry>,
     ): RuntimeRunnerConfiguration = when (val provider = settings.providerConfig) {
         null -> RuntimeRunnerConfiguration.Unselected(settings.cwd?.environmentId.orEmpty())
         is AgentProviderSelection.Responses -> RuntimeRunnerConfiguration.Responses(
             provider.providerId, provider.model, provider.reasoningEffort, provider.serviceTier, settings.requestUserInputMode,
+            unavailableReason = provider.providerId?.takeIf { catalog.llmProviderFor(it) == null }
+                ?.let { ExecutionUnavailableReason.ProviderUnavailable(it) },
         )
         is AgentProviderConfig.Acp -> {
             val client = configs?.firstOrNull { it.id == provider.clientConfigId && it.environmentId == settings.cwd?.environmentId }
@@ -282,10 +284,14 @@ private fun List<EnvironmentDescriptor>.isOnline(id: String) =
 
 private fun submissionBlock(
     settings: NewSessionDraftSettings, clients: List<AcpClientConfig>?, environments: List<EnvironmentDescriptor>,
+    catalog: List<ProviderCatalogEntry>,
 ): String? {
     val provider = settings.providerConfig ?: return SelectProviderToSend
     val cwd = settings.cwd
     if (cwd == null) return "Select an online workspace to send."
+    if (provider is AgentProviderSelection.Responses && catalog.llmProviderFor(provider.providerId) == null) {
+        return "No matching Responses provider is available. $SelectProviderToSend"
+    }
     if (provider is AgentProviderConfig.Acp && clients.orEmpty().none {
             it.id == provider.clientConfigId && it.environmentId == cwd.environmentId && it.online
         }) return "The selected ACP provider is offline or unavailable. $SelectProviderToSend"

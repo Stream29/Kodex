@@ -139,6 +139,10 @@ public data class ProviderCatalogEntry(
     public val catalogStatus: ModelCatalogStatus,
 )
 
+/** Only an automatic selection (null) may use the first LLM provider. */
+public fun List<ProviderCatalogEntry>.llmProviderFor(providerId: String?): ProviderCatalogEntry? =
+    firstOrNull { (providerId == null || it.provider.id == providerId) && ProviderCapability.Llm in it.provider.capabilities }
+
 /** Effective published models derived by applying [ProviderSummary.modelOverrides] to [ProviderCatalogEntry.baseModels]. */
 public val ProviderCatalogEntry.models: List<ModelInfo>
     get() = baseModels.map { applyModelOverrides(provider.modelOverrides, it) }

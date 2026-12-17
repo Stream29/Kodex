@@ -66,6 +66,7 @@ public class DefaultAcpBridgeRegistry(
         // A prompt can settle the durable cursor/settings after the last ACP update.
         val settledOperations = MutableStateFlow(0L)
         var pins = 0
+        var retireOnRelease = false
         var idleLease: Job? = null
     }
 
@@ -80,6 +81,7 @@ public class DefaultAcpBridgeRegistry(
     private val entries = MutableStateFlow<Map<AcpBridgeKey, Entry>>(emptyMap())
     private val disconnectedThrough = mutableMapOf<String, Long>()
     private var closed = false
+    private val deletionSubscription = configService.onClientDeleted(::retireClient)
     private val ownerCompletion = scope.coroutineContext[Job]?.invokeOnCompletion { shutdown() }
 
     internal val timeSource: TimeSource.WithComparableMarks =
@@ -110,7 +112,11 @@ public class DefaultAcpBridgeRegistry(
 
     internal suspend fun resolveClient(key: AcpBridgeKey): AcpClientConfig {
         val id = key.clientConfigId
-        val client = configService.getClientConfig(id) ?: throw AcpClientUnavailableException(id)
+        val client = configService.getClientConfig(id) ?: run {
+            // The deletion may have happened on another worker.
+            retireClient(id)
+            throw AcpClientUnavailableException(id)
+        }
         require(client.environmentId == key.cwd.environmentId) {
             "ACP client '$id' is not bound to environment '${key.cwd.environmentId}'."
         }
@@ -205,12 +211,7 @@ public class DefaultAcpBridgeRegistry(
         try {
             return entry.promptMutex.withLock {
                 requireCurrent(key, entry)
-                val client = try {
-                    resolveClient(key)
-                } catch (unavailable: AcpClientUnavailableException) {
-                    entry.handle.closeBridge()
-                    throw unavailable
-                }
+                val client = resolveClient(key)
                 requireCurrent(key, entry)
                 val handle = entry.handle
                 if (!handle.isAttachedTo(client, key.cwd, externalSessionId)) {
@@ -291,12 +292,22 @@ public class DefaultAcpBridgeRegistry(
     }
 
     private fun shutdown() {
+        deletionSubscription.close()
         val removed = synchronized(lock) {
             closed = true
             disconnectedThrough.clear()
             detachEntries { _, _ -> true }
         }
         removed.forEach { it.handle.close() }
+    }
+
+    private fun retireClient(clientId: String) {
+        // An in-flight prompt owns its launch snapshot. Queued operations resolve again under promptMutex.
+        removeEntries { key, entry ->
+            if (key.clientConfigId != clientId) return@removeEntries false
+            entry.retireOnRelease = true
+            entry.pins == 0
+        }.forEach { it.handle.close() }
     }
 
     private fun removeEntries(predicate: (AcpBridgeKey, Entry) -> Boolean): List<Entry> =
@@ -319,7 +330,13 @@ public class DefaultAcpBridgeRegistry(
         disconnectedThrough[environmentId]?.let { generation <= it } == true
 
     private suspend fun <T> withEntry(key: AcpBridgeKey, block: suspend (Entry) -> T): T {
-        val entry = acquire(key)
+        val entry = try {
+            acquire(key)
+        } catch (offline: AcpEnvironmentOfflineException) {
+            // A missing registration cannot be fixed by reconnecting the environment.
+            resolveClient(key)
+            throw offline
+        }
         try {
             return block(entry)
         } finally {
@@ -369,6 +386,10 @@ public class DefaultAcpBridgeRegistry(
             entry.pins--
             entry.settledOperations.value++
             if (entries.value[key] !== entry || entry.pins != 0) return
+            if (entry.retireOnRelease) {
+                entries.value = entries.value - key
+                return@synchronized null
+            }
             scope.launch(start = CoroutineStart.LAZY) {
                 delay(idleTtl)
                 val timer = currentCoroutineContext()[Job]
@@ -383,6 +404,6 @@ public class DefaultAcpBridgeRegistry(
                 if (expired) entry.handle.close()
             }.also { entry.idleLease = it }
         }
-        lease.start()
+        if (lease == null) entry.handle.close() else lease.start()
     }
 }

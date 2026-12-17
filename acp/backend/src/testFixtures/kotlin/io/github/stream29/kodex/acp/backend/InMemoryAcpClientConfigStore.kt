@@ -9,9 +9,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlin.time.Clock
 
 /** In-memory [AcpClientConfigStore] for tests. */
-public class InMemoryAcpClientConfigStore(
-    private val hasActiveSessionReference: (String) -> Boolean = { false },
-) : AcpClientConfigStore {
+public class InMemoryAcpClientConfigStore : AcpClientConfigStore {
     private val mutex = Mutex()
     private val configs = linkedMapOf<String, AcpClientConfig>()
 
@@ -53,11 +51,6 @@ public class InMemoryAcpClientConfigStore(
     }
 
     override suspend fun deleteClientConfig(id: String): Boolean = mutex.withLock {
-        if (hasActiveSessionReference(id)) {
-            throw AcpClientConfigConflict(
-                "The ACP client configuration is still referenced by an existing Agent (including archived Sessions and completed subagents). Switch its configuration or delete the owning Session first.",
-            )
-        }
         configs.remove(id) != null
     }
 

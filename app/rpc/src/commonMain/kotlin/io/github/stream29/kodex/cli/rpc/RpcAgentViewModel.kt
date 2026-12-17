@@ -37,8 +37,8 @@ import io.github.stream29.kodex.app.runtimeconfiguration.configurationMessage
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.app.session.contract.SelectProviderToSend
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
-import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.llmProviderFor
 import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -691,9 +691,7 @@ private fun projectAcpClients(clients: List<AcpClientConfig>?, environments: Lis
 
 private fun boundModels(settings: KodexAgentSettings, catalogs: List<ProviderCatalogEntry>): List<ModelInfo> {
     val provider = settings.runner.providerConfig as? AgentProviderConfig.Responses ?: return emptyList()
-    return catalogs.firstOrNull {
-        it.provider.id == provider.providerId && ProviderCapability.Llm in it.provider.capabilities
-    }?.models.orEmpty()
+    return catalogs.llmProviderFor(provider.providerId)?.models.orEmpty()
 }
 
 private fun computeExecutionUnavailable(
@@ -703,8 +701,7 @@ private fun computeExecutionUnavailable(
 ): ExecutionUnavailableReason? = when (runner) {
     is AgentProviderConfig.Responses -> {
         val providerId = runner.providerId
-        val provider = catalogs.firstOrNull { it.provider.id == providerId }?.provider
-        if (provider == null || ProviderCapability.Llm !in provider.capabilities) {
+        if (catalogs.llmProviderFor(providerId) == null) {
             ExecutionUnavailableReason.ProviderUnavailable(providerId)
         } else {
             null

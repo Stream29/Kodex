@@ -75,7 +75,7 @@ public actual fun formatResponsesTriggerLabel(
 ): String {
     val base = "${model.value} ${reasoning.wireName}" + if (tier == ServiceTier.Default) "" else " ${tier.label()}"
     return when {
-        unavailableReason != null -> "Provider unavailable / $base"
+        unavailableReason != null -> "${unavailableReason.providerId} (unavailable) / $base"
         showProviderPrefix && !providerLabel.isNullOrBlank() -> "$providerLabel / $base"
         else -> base
     }
@@ -267,7 +267,7 @@ private fun acpTriggerLabel(
     offline: Boolean,
 ): String {
     val name = runner.clientName?.takeIf(String::isNotBlank) ?: client?.name?.takeIf(String::isNotBlank) ?: "Provider"
-    if (unavailable) return "$name (unavailable)"
+    if (unavailable) return "ACP ${runner.clientConfigId} (unavailable)"
     if (offline) return "$name (offline)"
     val summary = acpOptions(client, runner).map { option ->
         val value = option.effectiveValue(client, runner)

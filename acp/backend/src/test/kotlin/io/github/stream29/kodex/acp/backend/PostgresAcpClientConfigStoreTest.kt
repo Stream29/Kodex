@@ -18,7 +18,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 val postgresAcpClientConfigStoreTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("current ACP bindings protect their config across completed subagents and archived roots until switched or deleted") {
+    test("deleting ACP clients preserves bindings on completed subagents and archived roots") {
         val schema = "acp_refs_${UUID.randomUUID().toString().replace("-", "")}"
         val source = PGSimpleDataSource().apply {
             serverNames = arrayOf(checkNotNull(System.getenv("KODEX_TEST_PG_HOST")))
@@ -49,65 +49,33 @@ val postgresAcpClientConfigStoreTest by testSuite(compartment = { TestCompartmen
                     conn.commit()
                 }
                 val store = PostgresAcpClientConfigStore(source)
-                for (id in listOf("completed-child", "archived-root-child", "archived-root")) {
+                val ids = listOf("completed-child", "archived-root-child", "archived-root")
+                for (id in ids) {
                     store.upsertClientConfig(id, id, "acp-env", "acp", emptyList(), emptyMap())
-                    val conflict = assertFailsWith<AcpClientConfigConflict> { store.deleteClientConfig(id) }
-                    val message = conflict.message.orEmpty()
-                    assertFalse("active Agent" in message, message)
-                    assertFalse("active sessions" in message, message)
-                    assertTrue("archived" in message && "completed" in message, message)
-                    assertNotNull(store.getClientConfig(id))
                 }
 
-                // Completing a subagent does NOT release ACP config protection.
                 source.connection.use { conn ->
                     conn.createStatement().use {
                         it.executeUpdate(
                             """INSERT INTO agent_commits(agent_id, commit_index, ordinal, type, created_at, payload_json)
                                VALUES (2, 0, 0, 'agent_completed', now(), '{"outcome":"success"}')""",
                         )
-                    }
-                }
-                assertFailsWith<AcpClientConfigConflict> { store.deleteClientConfig("completed-child") }
-                assertNotNull(store.getClientConfig("completed-child"))
-
-                // Archiving owning roots does NOT release ACP config protection for either root or child bindings.
-                source.connection.use { conn ->
-                    conn.createStatement().use {
                         it.executeUpdate("UPDATE agents SET session_type = 'Root.Archived', archived_at = now() WHERE agent_id IN (1, 4)")
                     }
                 }
-                assertFailsWith<AcpClientConfigConflict> { store.deleteClientConfig("completed-child") }
-                assertFailsWith<AcpClientConfigConflict> { store.deleteClientConfig("archived-root-child") }
-                assertFailsWith<AcpClientConfigConflict> { store.deleteClientConfig("archived-root") }
-
-                // Switching a completed subagent away from the ACP config releases protection for that config.
+                for (id in ids) {
+                    assertTrue(store.deleteClientConfig(id))
+                    assertNull(store.getClientConfig(id))
+                }
                 source.connection.use { conn ->
                     conn.createStatement().use {
-                        it.executeUpdate(
-                            """
-                            UPDATE agents
-                            SET provider_config = '{"type":"responses","providerId":"test-provider","model":"model"}'::jsonb
-                            WHERE agent_id = 2
-                            """.trimIndent(),
-                        )
+                        it.executeQuery(
+                            "SELECT provider_config->>'clientConfigId' FROM agents WHERE agent_id IN (2, 3, 4) ORDER BY agent_id",
+                        ).use { rows ->
+                            assertEquals(ids, buildList { while (rows.next()) add(rows.getString(1)) })
+                        }
                     }
                 }
-                assertTrue(store.deleteClientConfig("completed-child"))
-                assertNull(store.getClientConfig("completed-child"))
-                assertFailsWith<AcpClientConfigConflict> { store.deleteClientConfig("archived-root-child") }
-                assertFailsWith<AcpClientConfigConflict> { store.deleteClientConfig("archived-root") }
-
-                // Deleting the owning Sessions releases the remaining ACP config bindings.
-                source.connection.use { conn ->
-                    conn.createStatement().use {
-                        it.executeUpdate("DELETE FROM agents WHERE agent_id IN (1, 4)")
-                    }
-                }
-                assertTrue(store.deleteClientConfig("archived-root-child"))
-                assertNull(store.getClientConfig("archived-root-child"))
-                assertTrue(store.deleteClientConfig("archived-root"))
-                assertNull(store.getClientConfig("archived-root"))
             } finally {
                 admin.createStatement().use { it.execute("DROP SCHEMA $schema CASCADE") }
             }
