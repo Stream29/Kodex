@@ -45,7 +45,6 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.PlanItemArg
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
@@ -391,7 +390,6 @@ private enum class FailureKind {
     RevertClockMismatch,
     MainTrackFrontierMismatch,
     PendingRecordMismatch,
-    AskUserDisabled,
     AskUserEntryNotFound,
     AskUserAlreadyAnswered,
     AskUserAlreadyCancelled,
@@ -654,8 +652,6 @@ private class StorageReferenceOracle {
                 val expected = resolveOptionalRevertClock(action.revertTarget)
                 when {
                     expected != null && expected.value != revertClock -> ActionOutcome.Failure(FailureKind.RevertClockMismatch)
-                    latestSettings()?.requestUserInputMode != RequestUserInputMode.AskUser ->
-                        ActionOutcome.Failure(FailureKind.AskUserDisabled)
                     else -> {
                         val entries = latestAskUsers()
                         val nextAskId = (entries.maxOfOrNull { it.askId.value } ?: 0) + 1
@@ -855,7 +851,6 @@ private class SutRunner(val fixture: StorageContractFixture) {
                 is RevertClockMismatchException -> ActionOutcome.Failure(FailureKind.RevertClockMismatch)
                 is MainTrackFrontierMismatchException -> ActionOutcome.Failure(FailureKind.MainTrackFrontierMismatch)
                 is PendingRecordMismatchException -> ActionOutcome.Failure(FailureKind.PendingRecordMismatch)
-                is AskUserDisabledException -> ActionOutcome.Failure(FailureKind.AskUserDisabled)
                 is AskUserEntryNotFound -> ActionOutcome.Failure(FailureKind.AskUserEntryNotFound)
                 is AskUserAlreadyAnswered -> ActionOutcome.Failure(FailureKind.AskUserAlreadyAnswered)
                 is AskUserAlreadyCancelled -> ActionOutcome.Failure(FailureKind.AskUserAlreadyCancelled)
@@ -2295,47 +2290,22 @@ internal fun TestSuiteScope.registerAgentStorageContract(
         }
     }
 
-    test("createAskUser atomically rejects uninitialized and NoQuestion timelines without allocating AskId or writing snapshots") {
+    test("createAskUser rejects a stale epoch without allocating AskId or writing snapshots") {
         val fixture = fixtureFactory().invoke()
         try {
             val storage = fixture.primary
-            assertFailsWith<AskUserDisabledException> {
-                storage.createAskUser(ContractQuestions, contractTs(1L))
-            }
-            assertEquals(-1, storage.currentHead().headIndex)
-            assertEquals(emptyList(), storage.getAskUsersAt(Int.MAX_VALUE))
-
-            val askSettings = contractSettings("ask-gate")
-            storage.commitInitial(storage.currentHead().revertClock, listOf(askSettings), contractTs(2L))
+            storage.commitInitial(storage.currentHead().revertClock, listOf(contractSettings("ask-epoch")), contractTs(2L))
             val first = storage.createAskUser(ContractQuestions, contractTs(3L))
             assertEquals(AskId(1), first.askId)
 
-            val (_, turn) = storage.beginTurn()
-            storage.commitIfAt(
-                turn.revertClock,
-                turn.turnClock,
-                null,
-                listOf(askSettings.copy(requestUserInputMode = RequestUserInputMode.NoQuestion)),
-                contractTs(4L),
-            )
             val headBeforeReject = storage.currentHead()
             assertFailsWith<RevertClockMismatchException> {
                 storage.createAskUser(ContractQuestions, contractTs(5L), expectedRevertClock = RevertClock(headBeforeReject.revertClock.value + 1))
             }
-            assertFailsWith<AskUserDisabledException> {
-                storage.createAskUser(ContractQuestions, contractTs(6L), expectedRevertClock = headBeforeReject.revertClock)
-            }
             assertEquals(headBeforeReject, storage.currentHead())
             assertEquals(listOf(first), storage.getAskUsersAt(headBeforeReject.headIndex))
 
-            storage.commitIfAt(
-                turn.revertClock,
-                turn.turnClock,
-                null,
-                listOf(askSettings.copy(requestUserInputMode = RequestUserInputMode.AskUser)),
-                contractTs(7L),
-            )
-            val second = storage.createAskUser(ContractQuestions, contractTs(8L))
+            val second = storage.createAskUser(ContractQuestions, contractTs(8L), expectedRevertClock = headBeforeReject.revertClock)
             assertEquals(AskId(2), second.askId)
         } finally {
             fixture.close()

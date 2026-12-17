@@ -34,7 +34,7 @@ internal class BackendSubagentSpawner(
             return reject(SubagentSpawnRejection.CreationRejected)
         }
         val settings = when (val decision = creation.resolve(
-            parent, request.cwd, request.providerConfig, request.requestUserInputMode, models,
+            parent, request.cwd, request.providerConfig, models,
         )) {
             is AgentCreation.Ready -> decision.settings
             is AgentCreation.Rejected -> return reject(decision.reason.toSubagentRejection())

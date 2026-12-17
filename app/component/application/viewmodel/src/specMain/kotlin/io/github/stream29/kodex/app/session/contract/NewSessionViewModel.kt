@@ -10,14 +10,12 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationVie
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import kotlinx.coroutines.flow.StateFlow
 
 /** Editable creation inputs, not a committed Agent settings snapshot. */
 public data class NewSessionDraftSettings(
     public val cwd: AgentCwd?,
     public val providerSelection: DraftProviderSelection,
-    public val requestUserInputMode: RequestUserInputMode = RequestUserInputMode.AskUser,
 ) {
     public val providerConfig: AgentProviderSelection?
         get() = (providerSelection as? DraftProviderSelection.Selected)?.configuration

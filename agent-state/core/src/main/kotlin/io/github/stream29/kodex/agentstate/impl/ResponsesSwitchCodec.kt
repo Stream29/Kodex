@@ -62,35 +62,24 @@ internal data class ResponsesReplayCursor(
 )
 
 /**
- * Resolves whether a Responses continuation cursor and its post-continuation suffix qualify for
- * incremental replay or turnState reuse under [settings] and [usePreviousResponseId].
+ * Resolves an eligible stored Responses chain. Legacy turnState is not a stored chain and
+ * cannot prove its original route; only the live Turn session can reuse routing state.
  * Shared by [ResponsesLlmProvider] and [ResponsesSwitchCodec].
  */
 internal fun resolveResponsesReplayCursor(
     cursor: ContinuationCursor,
-    continuationTurnId: String?,
     suffix: List<AgentCommit>,
     settings: KodexAgentSettings,
     usePreviousResponseId: Boolean,
 ): ResponsesReplayCursor? {
-    var responsesCursor = (cursor as? ContinuationCursor.Responses)
+    val responsesCursor = (cursor as? ContinuationCursor.Responses)
         ?.takeIf { it.matchesResponsesBinding(settings.runner.providerConfig, settings.cwd) }
         ?: return null
     if (suffix.any { it.commitType in AgentCommitType.ContinuationInvalidatingTypes || it is StableServerToolSearch }) {
         return null
     }
-    if (!usePreviousResponseId) {
-        if (responsesCursor.turnState.isNullOrBlank()) return null
-        responsesCursor = responsesCursor.copy(previousResponseId = null)
-    }
-    if (responsesCursor.turnState != null && continuationTurnId != settings.turnId) {
-        if (responsesCursor.previousResponseId.isNullOrBlank()) return null
-        responsesCursor = responsesCursor.copy(turnState = null)
-    }
-    if (responsesCursor.previousResponseId.isNullOrBlank() && responsesCursor.turnState.isNullOrBlank()) {
-        return null
-    }
-    return ResponsesReplayCursor(responsesCursor, suffix)
+    if (!usePreviousResponseId || responsesCursor.previousResponseId.isNullOrBlank()) return null
+    return ResponsesReplayCursor(responsesCursor.copy(turnState = null), suffix)
 }
 
 /**
@@ -171,7 +160,9 @@ internal class ResponsesSwitchCodec(
         continuation: ContinuationCursor,
         target: SwitchLlmRequest,
     ): Boolean {
+        if (!storeResponses) return false
         if (continuation !is ContinuationCursor.Responses ||
+            continuation.previousResponseId.isNullOrBlank() ||
             !continuation.matchesResponsesBinding(source.runner.providerConfig, source.cwd) ||
             !continuation.matchesResponsesBinding(target.providerConfig, target.cwd)
         ) return false
@@ -260,7 +251,6 @@ internal class ResponsesSwitchCodec(
         val cursor = replay.incremental?.takeIf { protocol.supportsContinuation }?.let { inc ->
             resolveResponsesReplayCursor(
                 cursor = inc.continuation,
-                continuationTurnId = inc.continuationTurnId,
                 suffix = inc.suffix,
                 settings = targetSettings,
                 usePreviousResponseId = storeResponses,
@@ -273,7 +263,8 @@ internal class ResponsesSwitchCodec(
             tools.any { it is ResponsesApiTool && it.name == "spawn_terminal" }
         val needsHistoryTool = replay.window.any { it is CompactionCheckpoint && it.handoff?.readHistory == true }
         val checkpoints = replay.window.filterIsInstance<StableContextCompaction>()
-        val readable = checkpoints.isEmpty() || (protocol.supportsContinuation &&
+        val unreadable = prior?.unreadableNativeCheckpoint == true
+        val readable = checkpoints.isEmpty() || (!unreadable && protocol.supportsContinuation &&
             checkpoints.all { it.encryptedContent.isNotBlank() } &&
             canReadNativeCheckpoint(nativeCheckpointProviderId, config.providerId, resolved.target))
         val full = if (needsHistoryTool && !canReadHistory) {
@@ -281,7 +272,7 @@ internal class ResponsesSwitchCodec(
             null
         } else if (!readable) {
             failure = SwitchReplayFailure.UnreadableNativeCheckpoint
-            reasons += "Provider '${config.providerId}' cannot replay the encrypted native checkpoint"
+            reasons += "Provider '${config.providerId}' cannot replay the active encrypted checkpoint"
             null
         } else try {
             cost(replay.window)
@@ -346,7 +337,7 @@ internal class ResponsesSwitchCodec(
             it.commitType in AgentCommitType.InboundSteerTypes
         }
         val mode = resolved.compactionMode
-        if (tryIntermediate && !compressionUsed && mode != ResponsesCompactionMode.Disabled &&
+        if (tryIntermediate && !compressionUsed && (mode != ResponsesCompactionMode.Disabled || unreadable) &&
             (prior == null || prior.mode < SwitchMode.Compact)
         ) {
             val retained = source.storage.buildCompactionRetainedItems(source.throughIndex, source.revertClock).let { items ->
@@ -355,13 +346,18 @@ internal class ResponsesSwitchCodec(
                         .takeLast(required.size) == required) items else required
             }
             val boundary = SwitchBoundary(through)
-            val invoke: (suspend () -> CompactionCheckpoint)? = when (mode) {
+            // Ordinary self-heal already permits one plaintext reconstruction for an
+            // explicitly rejected checkpoint. Never pass the offending opaque item to /compact.
+            val recoveryMode = if (unreadable) {
+                (mode as? ResponsesCompactionMode.LocalSummary) ?: ResponsesCompactionMode.LocalSummary()
+            } else mode
+            val invoke: (suspend () -> CompactionCheckpoint)? = when (recoveryMode) {
                 is ResponsesCompactionMode.LocalSummary -> {
                     val history = if (checkpoints.isNotEmpty() || needsHistoryTool) {
                         readPlaintextCommitsForHandoff(source.storage, source.throughIndex, source.revertClock) +
                             replay.window.drop(replay.persisted.size)
                     } else replay.window
-                    val model = mode.summaryModel ?: config.model
+                    val model = recoveryMode.summaryModel ?: config.model
                     val deepSeek = protocol == OpenAiResponsesProtocol.DeepSeekResponses
                     val row = if (deepSeek) exactModelOrNull(
                         resolved.baseModels ?: protocol.builtInCatalog, model, resolved.modelOverrides,
@@ -518,7 +514,7 @@ internal class ResponsesSwitchCodec(
         return reject()
     }
 
-    private suspend fun canReadNativeCheckpoint(
+    internal suspend fun canReadNativeCheckpoint(
         originProviderId: String?,
         targetProviderId: String,
         target: ProviderTarget,
@@ -552,6 +548,7 @@ private fun AgentCommit.recoveryFact(): String? = when (this) {
         (it as? AgentMessageInputContent.InputText)?.text ?: "[encrypted content unavailable]"
     }
     is StableTerminalExitedEvent -> "Terminal $name: $status, exit=$exitCode"
+    is StableSubagentAskEvent -> notice
     is StableSubagentCompletedEvent -> notice
     is StableSubagentCreatedEvent -> notice
     is StableAcpToolCall -> "External tool $toolCallId ($title): $status"

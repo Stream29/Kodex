@@ -549,6 +549,7 @@ private class DefaultProvidersSettingsViewModel(
                         capabilities = draft.capabilities,
                         compactionStrategy = compactionStrategy,
                         imageModel = imageModel,
+                        geminiStore = draft.geminiStore.takeIf { draft.protocol == ProviderProtocol.GeminiInteractions },
                     ),
                 )
                 if (!active) return@launch
@@ -603,7 +604,7 @@ private class DefaultProvidersSettingsViewModel(
             setEditConnectionError(token, "Provider label is required.", generationConflict = false)
             return
         }
-        val baseUrl = if (draft.protocol.isApiKey) {
+        val baseUrl = if (draft.protocol.isApiKey && draft.protocol != ProviderProtocol.GeminiInteractions) {
             val trimmed = draft.baseUrl.trim()
             if (trimmed.isEmpty()) {
                 setEditConnectionError(token, "Base URL is required.", generationConflict = false)
@@ -630,6 +631,7 @@ private class DefaultProvidersSettingsViewModel(
                         label = label,
                         baseUrl = baseUrl,
                         apiKey = apiKey,
+                        geminiStore = draft.geminiStore.takeIf { draft.protocol == ProviderProtocol.GeminiInteractions },
                     ),
                 )
                 if (!active) return@launch
@@ -1884,6 +1886,7 @@ private fun ProviderSummary.toConnectionDraft(): ConnectionDraft = ConnectionDra
     label = label,
     baseUrl = baseUrl.orEmpty(),
     apiKey = "",
+    geminiStore = geminiStore ?: true,
 )
 
 private fun ProviderModelOverrideRule.toRuleDraft(): RuleDraft = RuleDraft(

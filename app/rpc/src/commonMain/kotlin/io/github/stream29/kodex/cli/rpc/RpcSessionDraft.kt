@@ -14,6 +14,8 @@ import io.github.stream29.kodex.app.session.contract.DraftProviderSelection
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.llmProviderFor
+import io.github.stream29.kodex.app.settings.contract.chooseGemini
+import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.cli.agent.createComposerDraft
@@ -101,7 +103,6 @@ public actual class RpcSessionDraft actual constructor(
         NewSessionDraftSettings(
             cwd = loc.cwd,
             providerSelection = providerFor(defaults, loc),
-            requestUserInputMode = defaults.requestUserInputMode,
         )
 
     actual override val composer: ComposerViewModel = createComposerDraft(ComposerOwnerId("session-draft"), composerScope)
@@ -140,7 +141,7 @@ public actual class RpcSessionDraft actual constructor(
 
     private fun providerFor(defaults: KodexNewSessionSettings, location: DraftLocation): DraftProviderSelection =
         location.providerOverride ?: when (val provider = defaults.providerConfig) {
-            is AgentProviderSelection.Responses -> DraftProviderSelection.Selected(provider)
+            is AgentProviderSelection.Responses, is AgentProviderConfig.Gemini -> DraftProviderSelection.Selected(provider)
             is AgentProviderConfig.Acp -> if (defaults.defaultEnvironmentId == location.environmentId) {
                 DraftProviderSelection.Selected(provider)
             } else DraftProviderSelection.Unselected
@@ -225,6 +226,7 @@ public actual class RpcSessionDraft actual constructor(
         checkOpen()
         val selection: AgentProviderSelection = when (configuration) {
             is AgentProviderConfig.Acp -> configuration
+            is AgentProviderConfig.Gemini -> configuration
             is AgentProviderConfig.Responses -> configuration.toSelection()
         }
         location.update {
@@ -317,7 +319,10 @@ public actual class RpcSessionDraft actual constructor(
             val defaults = global.settings.value.newSession
             val provider = (providerFor(defaults, capturedLocation) as? DraftProviderSelection.Selected)?.configuration ?: return null
             if (provider is AgentProviderConfig.Acp && !canUseAcp(cwd, provider)) return null
-            if (provider is AgentProviderSelection.Responses && providerCatalog.value.llmProviderFor(provider.providerId) == null) return null
+            if (provider is AgentProviderSelection.Responses && providerCatalog.value.responsesProviderFor(provider.providerId) == null) return null
+            if (provider is AgentProviderConfig.Gemini &&
+                providerCatalog.value.llmProviderFor(provider.providerId)?.chooseGemini(provider.model) == null
+            ) return null
             // Drop an obsolete target before leaving for G45. Closing that earlier tab while
             // creation is in flight must not discard the receipt for a different root.
             val previous = pendingFirstSubmit.updateAndGet { it?.takeIf { pending -> pending.matches(capturedLocation, defaults) } }
@@ -329,7 +334,7 @@ public actual class RpcSessionDraft actual constructor(
                 val result = backend.spawnSession(SessionSpawnRequest(
                     cwd = cwd,
                     providerConfig = when (provider) {
-                        is AgentProviderConfig.Acp -> provider
+                        is AgentProviderConfig.Acp, is AgentProviderConfig.Gemini -> provider
                         is AgentProviderSelection.Responses -> provider.takeIf {
                             it.providerId != null || capturedLocation.providerOverride != null
                         }
@@ -359,7 +364,7 @@ public actual class RpcSessionDraft actual constructor(
             if (!pendingFirstSubmit.compareAndSet(intent, null)) return persisted
             val current = location.value
             if (!intent.matches(current) || !composer.clear(intent.draftRevision)) return persisted
-            if (provider is AgentProviderSelection.Responses) {
+            if (provider !is AgentProviderConfig.Acp) {
                 val next = current.next(current.environmentId, defaultPath(current.environmentId))
                 if (location.compareAndSet(current, next)) composerScope.launch { resolveHome(next) }
             }

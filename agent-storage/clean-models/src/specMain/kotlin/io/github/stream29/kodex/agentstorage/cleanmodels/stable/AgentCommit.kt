@@ -88,6 +88,9 @@ public enum class AgentCommitType(
     @SerialName("event_subagent_completed")
     EventSubagentCompleted("event_subagent_completed", AgentCommitFamily.Index),
 
+    @SerialName("event_subagent_ask")
+    EventSubagentAsk("event_subagent_ask", AgentCommitFamily.Index),
+
     @SerialName("tool_spawn_terminal")
     ToolSpawnTerminal("tool_spawn_terminal", AgentCommitFamily.Work),
 
@@ -180,6 +183,9 @@ public enum class AgentCommitType(
     @SerialName("responses_observation")
     ResponsesObservation("responses_observation", AgentCommitFamily.Observation),
 
+    @SerialName("gemini_model_steps")
+    GeminiModelSteps("gemini_model_steps", AgentCommitFamily.Observation),
+
     @SerialName("error")
     Error("error", AgentCommitFamily.Index),
 
@@ -220,6 +226,7 @@ public enum class AgentCommitType(
             EventAskUser,
             EventSchedule,
             EventSubagentCompleted,
+            EventSubagentAsk,
             EventTerminalExited,
             AssistantMessageCommentary,
             AssistantMessageFinal,
@@ -260,6 +267,7 @@ public enum class AgentCommitType(
             EventSchedule,
             EventTerminalExited,
             EventSubagentCompleted,
+            EventSubagentAsk,
         )
 
         public val LlmRequestMetaTypes: Set<AgentCommitType> =
@@ -328,6 +336,7 @@ public sealed interface AgentCommit {
             is StableTerminalExitedEvent -> AgentCommitType.EventTerminalExited
             is StableSubagentCreatedEvent -> AgentCommitType.EventSubagentCreated
             is StableSubagentCompletedEvent -> AgentCommitType.EventSubagentCompleted
+            is StableSubagentAskEvent -> AgentCommitType.EventSubagentAsk
             is StableAssistantMessage -> when (phase) {
                 MessagePhase.Commentary -> AgentCommitType.AssistantMessageCommentary
                 MessagePhase.FinalAnswer, null -> AgentCommitType.AssistantMessageFinal
@@ -364,6 +373,7 @@ public sealed interface AgentCommit {
             is StableContinuationInvalid -> AgentCommitType.ContinuationInvalid
             is StableRetry -> AgentCommitType.Retry
             is StableResponsesObservation -> AgentCommitType.ResponsesObservation
+            is StableGeminiModelSteps -> AgentCommitType.GeminiModelSteps
             is StableError -> AgentCommitType.Error
             is StableMessageCommit -> AgentCommitType.MessageCommit
         }
@@ -435,6 +445,7 @@ public fun AgentCommit.encodePayloadJson(json: Json = OpenAiJsonCodec): String =
         is ContinuationCommit -> json.encodeToString(ContinuationCommit.serializer(), this)
         is StableRetry -> json.encodeToString(StableRetry.serializer(), this)
         is StableResponsesObservation -> json.encodeToString(StableResponsesObservation.serializer(), this)
+        is StableGeminiModelSteps -> json.encodeToString(StableGeminiModelSteps.serializer(), this)
         is StableMessageCommit -> json.encodeToString(StableMessageCommit.serializer(), this)
     }
 
@@ -465,6 +476,7 @@ public fun AgentCommitType.decodePayloadJson(
         AgentCommitType.ContinuationInvalid -> json.decodeFromString(StableContinuationInvalid.serializer(), payloadJson)
         AgentCommitType.Retry -> json.decodeFromString(StableRetry.serializer(), payloadJson)
         AgentCommitType.ResponsesObservation -> json.decodeFromString(StableResponsesObservation.serializer(), payloadJson)
+        AgentCommitType.GeminiModelSteps -> json.decodeFromString(StableGeminiModelSteps.serializer(), payloadJson)
         AgentCommitType.MessageCommit -> json.decodeFromString(StableMessageCommit.serializer(), payloadJson)
         else -> error("Unhandled AgentCommitType: $this")
     }

@@ -36,6 +36,7 @@ import io.github.stream29.kodex.openai.client.OpenAiTransportObserver
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.rpc.server.StreamingContentReader
+import io.github.stream29.kodex.rpc.server.BackendStopping
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTlsConfig
@@ -499,7 +500,9 @@ internal open class ServeCommand(
                                         )
                                         withBackendServicesWithPersistence(
                                             createClient = effectiveCreateClient,
-                                            checkAdmission = { check(!shutdownSignal.isCompleted) { "Backend is stopping." } },
+                                            checkAdmission = {
+                                                if (shutdownSignal.isCompleted) throw BackendStopping()
+                                            },
                                             turnStore = turnStore,
                                             mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore, settings),
                                             providerRepository = PostgresProviderRepository(database),

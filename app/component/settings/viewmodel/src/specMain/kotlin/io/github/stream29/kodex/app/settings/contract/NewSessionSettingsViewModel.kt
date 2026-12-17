@@ -73,16 +73,6 @@ public interface NewSessionDefaultsDependencies {
         providerConfig: AgentProviderSelection,
     ): Unit
 
-    /**
-     * Freezes the questions field baseline.
-     * @throws CancellationException if synchronous admission is cancelled.
-     * @throws Exception if synchronous admission fails.
-     */
-    public fun admitRequestUserInputMode(
-        expected: RequestUserInputMode,
-        requested: RequestUserInputMode,
-    )
-
     /** Records synchronous non-cancellation failure in shared authority; must not throw. */
     public fun reportFailure(failure: Throwable): Unit
 
@@ -124,12 +114,6 @@ public interface NewSessionSettingsViewModel : AutoCloseable {
      * @throws CancellationException if synchronous admission is cancelled.
      */
     public fun updateServiceTier(expectedRevision: Long, serviceTier: ServiceTier): Unit
-
-    /**
-     * Admits a questions change against the execution group baseline.
-     * @throws CancellationException if synchronous admission is cancelled.
-     */
-    public fun updateRequestUserInputMode(expectedRevision: Long, mode: RequestUserInputMode): Unit
 
     /** Acknowledges shared failure while active; closed child does nothing. */
     public fun dismissOperationFailure(): Unit

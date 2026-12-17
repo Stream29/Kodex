@@ -15,6 +15,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEve
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableGeminiModelSteps
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
@@ -22,6 +23,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesO
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
@@ -107,6 +109,7 @@ internal fun AgentCommit.toHistoryItemDescriptor(
         is StableTerminalExitedEvent,
         is StableSubagentCreatedEvent,
         is StableSubagentCompletedEvent,
+        is StableSubagentAskEvent,
             -> HistoryItemKind.Message
 
         is StableAskUserEvent -> HistoryItemKind.RequestUserInput
@@ -121,7 +124,7 @@ internal fun AgentCommit.toHistoryItemDescriptor(
         is ExpandableToolCommit -> HistoryItemKind.Tool
 
         is KodexAgentSettings, is LlmRequestMeta, is UnstableSnapshot, is AskUserSnapshot,
-        is ContinuationCommit, is StableSwitchHandoff, is StableResponsesObservation ->
+        is ContinuationCommit, is StableSwitchHandoff, is StableResponsesObservation, is StableGeminiModelSteps ->
             throw IllegalArgumentException("Commit ${commitType.wireName} is not a history row.")
     },
 )
@@ -138,6 +141,8 @@ internal class HistoryItemLoadContext(
     private val creation: CreationLookup? = null,
     private val head: TimelineHead = agentState.projection.currentHead(),
 ) {
+    val agentId get() = agentState.projection.agentId
+
     fun launch(
         start: CoroutineStart = CoroutineStart.DEFAULT,
         block: suspend () -> Unit,

@@ -33,6 +33,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
@@ -46,7 +47,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDra
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserCreation
-import io.github.stream29.kodex.agentstorage.contract.AskUserDisabledException
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.BoundPendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.contract.BuiltinAwaitBatchSettlementResult
@@ -69,7 +69,6 @@ import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
 import io.github.stream29.kodex.scheduler.postgres.withJobs
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -1492,6 +1491,10 @@ public class PostgresAgentStorage private constructor(
         )
     }
 
+    public override suspend fun isPendingSubagentAsk(event: StableSubagentAskEvent): Boolean = reads.read {
+        (connection.connection as Connection).isPendingSubagentAsk(agentId, event)
+    }
+
     public override suspend fun createAskUser(
         questions: RequestUserInputArgs,
         timestamp: Instant,
@@ -1521,16 +1524,12 @@ public class PostgresAgentStorage private constructor(
         expectedRevertClock: RevertClock?,
         source: AskUserSource?,
         result: JdbcTransaction.(AskUserEntry, RevertClock, String?) -> T,
-    ): T = writeTimeline { locked ->
+    ): T = writeTimeline(lockParentAscending = true) { locked ->
         expectedRevertClock?.let { checkRevertClock(it, locked.revertClock) }
         val entries = latestAskUserEntries(sqlAgentId)
         if (source != null) {
             val existing = entries.firstOrNull { it.source == source }
             if (existing != null) return@writeTimeline WriteOutcome(null, result(existing, locked.revertClock, null))
-        }
-        val settings = latestSnapshot(sqlAgentId, AgentCommitType.SettingsSnapshot) as? KodexAgentSettings
-        if (settings?.requestUserInputMode != RequestUserInputMode.AskUser) {
-            throw AskUserDisabledException(agentId)
         }
         val normalizedTimestamp = (timestamp ?: pgClockTimestamp()).normalizeToPostgresMicros()
         val maxAskId = AgentsTable.select(AgentsTable.askClock)
@@ -1547,6 +1546,7 @@ public class PostgresAgentStorage private constructor(
         if (deliveryMode == AskUserDeliveryMode.SteerTurn) {
             registerOwnerInterestInTx(eventId, ownerAgentId = agentId, ownerEpoch = locked.revertClock)
         }
+        enqueueSubagentAskInTx(schema, locked, entry.askId, locked.revertClock, normalizedTimestamp)
         WriteOutcome(outcome.head, result(entry, locked.revertClock, eventId), outcome.catalogChanged, outcome.changedTypes)
     }
 
@@ -1661,7 +1661,7 @@ public class PostgresAgentStorage private constructor(
         expectedLeaseId: String?,
     ): TimelineHead {
         require(commitIndex >= -1) { "Revert boundary $commitIndex must be >= -1." }
-        return writeTimeline { locked ->
+        return writeTimeline(lockParentAscending = true) { locked ->
             checkWriteFrontier(locked, expectedRevertClock, expectedTurnClock, expectedLeaseId)
             if (locked.revertClock.value == Long.MAX_VALUE) {
                 throw DynamicEventException(DynamicEventErrorCode.GenerationExhausted, "Agent $agentId revert clock is exhausted.")
@@ -1823,6 +1823,7 @@ public class PostgresAgentStorage private constructor(
                     val newAskEventId = DynamicEventId.Resolved(agentId, nextClock, entry.askId).encode()
                     ensurePendingDynamicEventInTx(newAskEventId)
                     registerOwnerInterestInTx(newAskEventId, ownerAgentId = agentId, ownerEpoch = nextClock)
+                    enqueueSubagentAskInTx(schema, locked, entry.askId, nextClock, pgNow)
                 }
             }
 

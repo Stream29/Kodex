@@ -3,12 +3,14 @@ package io.github.stream29.kodex.agentstorage.postgres.eventrouter
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.postgres.LockOrderDriftException
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.RowLockMode
 import io.github.stream29.kodex.agentstorage.postgres.TreeLockMode
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeLocks
+import io.github.stream29.kodex.agentstorage.postgres.isPendingSubagentAsk
 import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
 import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
@@ -253,7 +255,13 @@ public class WakeupOutboxWorker(
 
         val outcome = try {
             withTimeoutOrNull(deliveryTimeout) {
-                deliverOverride?.invoke(entry, decoded) ?: deliverToTurnStore(entry, decoded)
+                val ask = (decoded as? TurnControl.Steer)?.events?.singleOrNull() as? StableSubagentAskEvent
+                if (ask != null && !database.suspendTransaction { waitConnection.isPendingSubagentAsk(entry.agentId, ask) }) {
+                    // An answer, cancellation or revert won before admission. Discard the obsolete notice.
+                    WakeupDeliveryOutcome.Admitted
+                } else {
+                    deliverOverride?.invoke(entry, decoded) ?: deliverToTurnStore(entry, decoded)
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled

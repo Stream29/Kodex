@@ -9,6 +9,7 @@ plugins {
 kotlin {
     sourceSets.named("specMain").dependencies {
         implementation(libs.clikt.core)
+        implementation(project(":app-rpc-protocol"))
     }
     sourceSets.jvmTest.dependencies {
         implementation(project(":mcp-contract"))

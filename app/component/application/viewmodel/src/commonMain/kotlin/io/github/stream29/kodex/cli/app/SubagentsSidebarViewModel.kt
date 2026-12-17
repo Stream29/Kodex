@@ -334,7 +334,11 @@ private fun SubagentSummary.toRow(title: String) = SessionCatalogRow(
     offline = !online,
     updatedAt = updatedAt,
     createdAt = createdAt,
-    runnerKind = if (providerConfig is AgentProviderConfig.Acp) SessionRunnerKind.Acp else SessionRunnerKind.Responses,
+    runnerKind = when (providerConfig) {
+        is AgentProviderConfig.Acp -> SessionRunnerKind.Acp
+        is AgentProviderConfig.Gemini -> SessionRunnerKind.Gemini
+        is AgentProviderConfig.Responses -> SessionRunnerKind.Responses
+    },
     clientConfigId = (providerConfig as? AgentProviderConfig.Acp)?.clientConfigId,
     completion = state.completion,
     isChild = parentAgentId != null,

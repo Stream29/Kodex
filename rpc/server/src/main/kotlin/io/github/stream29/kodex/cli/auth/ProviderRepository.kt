@@ -45,6 +45,7 @@ public data class StoredProvider(
     public val generation: Long,
     public val createdAt: Instant,
     public val updatedAt: Instant,
+    public val geminiStore: Boolean? = null,
 ) {
     override fun toString(): String = "StoredProvider(id=$id, protocol=$protocol, generation=$generation)"
 
@@ -56,7 +57,7 @@ public data class StoredProvider(
         capabilities = capabilities,
         compactionStrategy = compactionStrategy,
         baseUrl = baseUrl,
-        apiKeyMasked = apiKey?.let(::maskApiKey),
+        apiKeyMasked = apiKey?.let { if (protocol == ProviderProtocol.GeminiInteractions) "****" else maskApiKey(it) },
         imageModel = imageModel,
         extraModelIds = extraModelIds,
         modelOverrides = modelOverrides,
@@ -68,6 +69,7 @@ public data class StoredProvider(
         lastRefreshAt = lastRefreshAt,
         generation = generation,
         updatedAt = updatedAt,
+        geminiStore = geminiStore,
     )
 
     /** Builds a per-request [ProviderTarget], or `null` if credentials are unavailable/unhealthy. */
@@ -88,7 +90,7 @@ public data class StoredProvider(
                     bearerToken = accessToken,
                     chatGptAccountId = resolvedAccountId,
                     accountBaseUrl = defaultChatGptAccountBaseUrl,
-                    protocol = protocol.responsesProtocol,
+                    protocol = checkNotNull(protocol.responsesProtocol),
                 )
             }
         }
@@ -100,9 +102,10 @@ public data class StoredProvider(
                 bearerToken = key,
                 chatGptAccountId = null,
                 accountBaseUrl = null,
-                protocol = protocol.responsesProtocol,
+                protocol = checkNotNull(protocol.responsesProtocol),
             )
         }
+        ProviderProtocol.GeminiInteractions -> null
     }
 
     /** Resolves an LLM [ProviderExecutionTarget], or `null` if `Llm` is disabled or target unavailable. */
@@ -218,6 +221,14 @@ public interface ProviderRepository {
 public fun StoredProvider.validatePatch(request: UpdateProviderRequest): ProviderMutationResult.Invalid? {
     val caps = request.capabilities ?: capabilities
     return try {
+        if (protocol == ProviderProtocol.GeminiInteractions) {
+            val baseUrl = request.baseUrl
+            require(baseUrl == null || baseUrl.trim() == protocol.defaultBaseUrl) {
+                "Gemini Interactions only supports the official Google endpoint."
+            }
+        } else {
+            require(request.geminiStore == null) { "Interaction storage is only configurable for Gemini Interactions." }
+        }
         protocol.validateConfiguration(
             caps,
             request.compactionStrategy ?: compactionStrategy,

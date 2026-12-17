@@ -19,6 +19,7 @@ internal class RequestUserInputHistoryItemViewModelImpl(
             RequestUserInputHistoryItemState.Ready(
                 event = event,
                 elapsed = descriptor.elapsed,
+                agentId = context.agentId,
             )
         } catch (failure: Throwable) {
             RequestUserInputHistoryItemState.Failed(context.reportFailure(descriptor, failure))

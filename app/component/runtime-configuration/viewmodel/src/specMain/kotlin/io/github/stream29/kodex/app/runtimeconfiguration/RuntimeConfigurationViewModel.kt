@@ -8,7 +8,6 @@ import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,7 +23,6 @@ public data class RuntimeConfiguration(
     public val model: OpenAiModelId,
     public val reasoning: ReasoningEffort,
     public val tier: ServiceTier,
-    public val requestUserInputMode: RequestUserInputMode,
     public val providerId: String? = null,
 )
 
@@ -38,7 +36,12 @@ public sealed interface RuntimeRunnerConfiguration {
         public val model: OpenAiModelId,
         public val reasoning: ReasoningEffort,
         public val tier: ServiceTier,
-        public val requestUserInputMode: RequestUserInputMode,
+        public val unavailableReason: ExecutionUnavailableReason.ProviderUnavailable? = null,
+    ) : RuntimeRunnerConfiguration
+
+    public data class Gemini(
+        public val providerId: String,
+        public val model: OpenAiModelId,
         public val unavailableReason: ExecutionUnavailableReason.ProviderUnavailable? = null,
     ) : RuntimeRunnerConfiguration
 
@@ -117,13 +120,8 @@ public interface RuntimeConfigurationDependencies {
         configOverrides: Map<String, String>,
     ): RuntimeConfigurationResult = throw UnsupportedOperationException("ACP provider selection is not bound to this owner.")
 
-    /**
-     * Updates only questions mode on the bound owner's latest settings.
-     * @throws IllegalStateException The bound owner is stale, closed or unavailable.
-     * @throws kotlinx.coroutines.CancellationException The caller or target wait was cancelled.
-     * @throws Exception The bound owner's update failed; propagate the existing failure unchanged.
-     */
-    public suspend fun updateRequestUserInputMode(mode: RequestUserInputMode): Unit
+    public suspend fun selectGeminiConfiguration(providerId: String, model: OpenAiModelId): RuntimeConfigurationResult =
+        throw UnsupportedOperationException("Gemini provider selection is not bound to this owner.")
 
     /**
      * Updates one dynamic ACP session config option (`configId -> value`).
@@ -167,6 +165,7 @@ public data class RuntimeConfigurationProviderOption(
     public val models: List<RuntimeConfigurationModelOption>,
     public val health: ProviderHealth = ProviderHealth.Active,
     public val defaultModel: OpenAiModelId? = null,
+    public val geminiStore: Boolean? = null,
 )
 
 /**
@@ -194,7 +193,6 @@ public data class RuntimeConfigurationState(
                 model = it.model,
                 reasoning = it.reasoning,
                 tier = it.tier,
-                requestUserInputMode = it.requestUserInputMode,
                 providerId = it.providerId,
             )
         }
@@ -238,14 +236,6 @@ public interface RuntimeConfigurationViewModel : AutoCloseable {
         effort: ReasoningEffort,
         tier: ServiceTier,
     ): RuntimeConfigurationResult
-
-    /**
-     * Submits mode alone once. After close, returns without invoking the port.
-     * @throws IllegalStateException The bound owner rejects a stale, closed or unavailable target.
-     * @throws kotlinx.coroutines.CancellationException An active call's caller or local wait is cancelled.
-     * @throws Exception The dependency update fails; propagated unchanged without retry/reporting.
-     */
-    public suspend fun updateRequestUserInputMode(mode: RequestUserInputMode): Unit
 
     /**
      * Submits one ACP config option change once. After close, returns without invoking the port.

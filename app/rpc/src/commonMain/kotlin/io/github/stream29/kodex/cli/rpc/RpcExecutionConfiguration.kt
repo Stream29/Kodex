@@ -50,6 +50,7 @@ internal fun ReconfigureAgentExecutionRequest.executionIntent(current: KodexAgen
 internal fun KodexAgentSettings.executionTarget(cwd: AgentCwd?, provider: AgentProviderConfig): ExecutionConfigurationIntent.Target {
     val target = when (provider) {
         is AgentProviderConfig.Acp -> ExecutionRunnerTarget.Acp(provider.clientConfigId, provider.configOverrides)
+        is AgentProviderConfig.Gemini -> ExecutionRunnerTarget.Gemini(provider.providerId, provider.model)
         is AgentProviderConfig.Responses -> {
             val preferences = (runner as? AgentRunnerSettings.Responses)?.takeIf {
                 it.providerConfig.providerId == provider.providerId && it.providerConfig.model == provider.model
@@ -128,8 +129,10 @@ private suspend fun KodexAgentSettings.matchesExecution(
 ): Boolean {
     val responses = runner as? AgentRunnerSettings.Responses
     val acp = runner as? AgentRunnerSettings.Acp
+    val gemini = runner as? AgentRunnerSettings.Gemini
     fun matchesRunner(target: ExecutionRunnerTarget): Boolean = when (target) {
         is ExecutionRunnerTarget.Acp -> acp?.providerConfig == AgentProviderConfig.Acp(target.clientConfigId, target.configOverrides)
+        is ExecutionRunnerTarget.Gemini -> gemini?.providerConfig == AgentProviderConfig.Gemini(target.providerId, target.model)
         is ExecutionRunnerTarget.Responses -> responses != null &&
             responses.providerConfig.model == target.model &&
             (target.providerId == null || responses.providerConfig.providerId == target.providerId) &&
@@ -157,6 +160,7 @@ private suspend fun KodexAgentSettings.matchesExecution(
         null -> true
         is ExecutionRunnerTarget -> matchesRunner(change)
         is RunnerPatch.ResponsesPatch -> responses != null && change.applyTo(responses) == responses
+        is RunnerPatch.GeminiPatch -> gemini?.providerConfig?.model == change.model
         is RunnerPatch.AcpOptions -> acp != null && change.overrides.all { (id, value) ->
             acp.providerConfig.configOverrides[id] == value
         }

@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
@@ -70,6 +71,9 @@ public data class SealedAcpWaitConsumptionResult(
  * batch built-in wait settlement, and authoritative wait inspection/termination.
  */
 public interface DynamicEventAgentStorage : MutableKodexAgentStorage {
+    /** True only for a currently pending Ask from a direct child on the event's generation. */
+    public suspend fun isPendingSubagentAsk(event: StableSubagentAskEvent): Boolean
+
     public suspend fun bindPendingSpawnTerminalIfAt(
         revertClock: RevertClock,
         turnClock: TurnClock,

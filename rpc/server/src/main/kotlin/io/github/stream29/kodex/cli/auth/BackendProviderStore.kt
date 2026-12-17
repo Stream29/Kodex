@@ -13,6 +13,9 @@ import io.github.stream29.kodex.rpc.models.BackendSettings
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
+import io.github.stream29.kodex.agentstate.contract.GeminiExecutionTarget
+import io.github.stream29.kodex.app.settings.contract.builtInModels
+import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.models
@@ -29,6 +32,7 @@ import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.openai.normalizeEffort
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.BackendSettingsStore
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.openai.BuiltInModelCatalog
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
@@ -89,7 +93,11 @@ import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
 private val BackendSettings.preferredLlmProviderId: String?
-    get() = (newSession.providerConfig as? AgentProviderSelection.Responses)?.providerId
+    get() = when (val config = newSession.providerConfig) {
+        is AgentProviderSelection.Responses -> config.providerId
+        is AgentProviderConfig.Gemini -> config.providerId
+        is AgentProviderConfig.Acp -> null
+    }
 
 private val ProviderStoreLogger = KotlinLogging.logger {}
 // Alpha Search support is verified independently of membership in the Responses catalog.
@@ -175,8 +183,9 @@ public class BackendProviderStore(
             val snapshot = snapshots[record.id]
             val base = snapshot?.models ?: if (ProviderCapability.Llm in record.capabilities) {
                 enrichModelCatalog(
-                    record.protocol.responsesProtocol.builtInCatalog, record.extraModelIds,
-                    enrichWithBuiltIn = record.protocol != ProviderProtocol.DeepSeekResponses,
+                    record.protocol.builtInModels(), record.extraModelIds,
+                    enrichWithBuiltIn = record.protocol != ProviderProtocol.DeepSeekResponses &&
+                        record.protocol != ProviderProtocol.GeminiInteractions,
                 )
             } else emptyList()
             ProviderCatalogEntry(
@@ -201,15 +210,33 @@ public class BackendProviderStore(
         target.copy(baseModels = catalog.models)
     }
 
-    internal suspend fun resolveCreationCatalog(providerId: String?): ProviderCatalogEntry? = writes.withLock {
-        creationCatalog(providerId)
+    public suspend fun resolveGeminiExecutionTarget(providerId: String): GeminiExecutionTarget? = writes.withLock {
+        val record = loadedRecords[providerId]
+            ?.takeIf { it.protocol == ProviderProtocol.GeminiInteractions && ProviderCapability.Llm in it.capabilities }
+            ?: return@withLock null
+        val key = record.apiKey?.takeIf(String::isNotBlank) ?: return@withLock null
+        GeminiExecutionTarget(
+            providerId = record.id,
+            apiKey = key,
+            store = checkNotNull(record.geminiStore),
+            baseModels = record.protocol.builtInModels(),
+            modelOverrides = record.modelOverrides,
+        )
     }
 
-    private fun creationCatalog(providerId: String?): ProviderCatalogEntry? {
-        fun StoredProvider.isUsable(): Boolean =
-            toLlmExecutionTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl) != null
+    internal suspend fun resolveCreationCatalog(providerId: String?): ProviderCatalogEntry? = writes.withLock {
+        creationCatalog(providerId, responsesOnly = providerId == null)
+    }
+
+    private fun creationCatalog(providerId: String?, responsesOnly: Boolean = false): ProviderCatalogEntry? {
+        fun StoredProvider.isUsable(): Boolean = if (protocol == ProviderProtocol.GeminiInteractions) {
+            !responsesOnly && ProviderCapability.Llm in capabilities && !apiKey.isNullOrBlank()
+        } else toLlmExecutionTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl) != null
         val record = (if (providerId != null) loadedRecords[providerId]?.takeIf { it.isUsable() }
             else loadedRecords.values.firstOrNull { it.isUsable() }) ?: return null
+        if (record.protocol == ProviderProtocol.GeminiInteractions) {
+            return mutableProviderCatalogs.value.firstOrNull { it.provider.id == record.id }
+        }
         val snapshot = catalogManager.snapshots.value[record.id] ?: return null
         return ProviderCatalogEntry(record.toSummary(), snapshot.models, snapshot.status)
     }
@@ -220,7 +247,7 @@ public class BackendProviderStore(
     ): AgentProviderConfig.Responses? = writes.withLock {
         val old = previous?.toSelection()
             ?: settingsStore.settings.value.newSession.providerConfig as? AgentProviderSelection.Responses
-        val entry = creationCatalog(patch.providerId ?: old?.providerId) ?: return@withLock null
+        val entry = creationCatalog(patch.providerId ?: old?.providerId, responsesOnly = true) ?: return@withLock null
         entry.chooseResponses(
             old = old,
             model = patch.model ?: previous?.takeIf { it.providerId == entry.provider.id }?.model,
@@ -229,8 +256,14 @@ public class BackendProviderStore(
         )?.bind(entry.provider.id)
     }
 
-    internal suspend fun resolveDefaultExecutionLlmProviderId(): String? =
-        resolveCreationCatalog(settingsStore.settings.value.preferredLlmProviderId)?.provider?.id
+    public suspend fun resolveGemini(config: AgentProviderConfig.Gemini): AgentProviderConfig.Gemini? = writes.withLock {
+        creationCatalog(config.providerId)?.chooseGemini(config.model)
+    }
+
+    internal suspend fun resolveDefaultExecutionLlmProviderId(): String? = writes.withLock {
+        val preferred = (settingsStore.settings.value.newSession.providerConfig as? AgentProviderSelection.Responses)?.providerId
+        creationCatalog(preferred, responsesOnly = true)?.provider?.id
+    }
 
     internal suspend fun resolveWebSearchTarget(onIncompatible: (String) -> Nothing): WebSearchTarget? = writes.withLock {
         val id = settingsStore.settings.value.toolRouting.webSearchProviderId ?: return@withLock null
@@ -239,7 +272,7 @@ public class BackendProviderStore(
         val target = record.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl) ?: return@withLock null
         when (record.protocol) {
             ProviderProtocol.ChatGptOAuth -> WebSearchTarget(target, DefaultWebSearchModel, ReasoningEffort.Medium)
-            ProviderProtocol.CodexApi -> null
+            ProviderProtocol.CodexApi, ProviderProtocol.GeminiInteractions -> null
             ProviderProtocol.DeepSeekResponses -> {
                 val models = if (ProviderCapability.Llm in record.capabilities) {
                     catalogManager.snapshots.value[id]?.models.orEmpty()
@@ -314,6 +347,10 @@ public class BackendProviderStore(
                 selection = entries[candidate.providerId]?.chooseResponses(
                     model = candidate.model, reasoningEffort = candidate.reasoningEffort, serviceTier = candidate.serviceTier,
                 ) ?: invalid("Invalid new session provider, model, reasoning effort or service tier.")
+            }
+            is AgentProviderConfig.Gemini -> if (changed) {
+                selection = entries[candidate.providerId]?.chooseGemini(candidate.model)
+                    ?: invalid("Invalid Gemini Interactions provider or model.")
             }
         }
         val title = settings.sessionTitle
@@ -406,7 +443,7 @@ public class BackendProviderStore(
     ): StoredProvider = providerMutations.withLock {
         childScope.ensureActive()
         currentCoroutineContext().ensureActive()
-        val hadAnyLlmBefore = repository.hasLlmProvider()
+        val hadResponsesLlmBefore = repository.hasResponsesLlmProvider()
         val now = clock.now()
         val payload = CredentialWritePayload.fromTokens(tokens, now)
         val committed = when (target) {
@@ -415,7 +452,7 @@ public class BackendProviderStore(
                 ?: throw IllegalStateException("The target OAuth provider no longer exists.")
         }
         loadAndSyncProviders()
-        reconcileSettingsReferences(bindFirstTitle = !hadAnyLlmBefore)
+        reconcileSettingsReferences(bindFirstTitle = !hadResponsesLlmBefore)
         committed
     }
 
@@ -423,21 +460,21 @@ public class BackendProviderStore(
 
     public suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary = providerMutations.withLock {
         childScope.ensureActive()
-        val hadAnyLlmBefore = repository.hasLlmProvider()
+        val hadResponsesLlmBefore = repository.hasResponsesLlmProvider()
         val result = repository.upsertApiKey(request, clock.now())
         val record = unwrapMutation(result, request.id ?: request.label)
         loadAndSyncProviders()
-        reconcileSettingsReferences(bindFirstTitle = !hadAnyLlmBefore)
+        reconcileSettingsReferences(bindFirstTitle = !hadResponsesLlmBefore)
         record.toSummary()
     }
 
     public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary = providerMutations.withLock {
         childScope.ensureActive()
-        val hadAnyLlmBefore = repository.hasLlmProvider()
+        val hadResponsesLlmBefore = repository.hasResponsesLlmProvider()
         val result = repository.updateProvider(request, clock.now())
         val record = unwrapMutation(result, request.id)
         loadAndSyncProviders()
-        reconcileSettingsReferences(bindFirstTitle = !hadAnyLlmBefore)
+        reconcileSettingsReferences(bindFirstTitle = !hadResponsesLlmBefore)
         record.toSummary()
     }
 
@@ -450,13 +487,19 @@ public class BackendProviderStore(
         deleted
     }
 
-    private suspend fun ProviderRepository.hasLlmProvider(): Boolean =
-        listAll().any { ProviderCapability.Llm in it.capabilities }
+    private suspend fun ProviderRepository.hasResponsesLlmProvider(): Boolean =
+        listAll().any { ProviderCapability.Llm in it.capabilities && it.protocol.responsesProtocol != null }
 
     public suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult {
         childScope.ensureActive()
         val record = writes.withLock { loadedRecords[providerId] }
             ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
+        if (record.protocol == ProviderProtocol.GeminiInteractions) {
+            return TestProviderConnectionResult(
+                ok = false,
+                message = "Gemini Interactions uses a built-in model catalog. Start a Gemini session to verify the key.",
+            )
+        }
         val target = record.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
             ?: return TestProviderConnectionResult(
                 ok = false,
@@ -595,7 +638,7 @@ public class BackendProviderStore(
                         target = target,
                         extraModelIds = record.extraModelIds,
                         enrichWithBuiltIn = record.protocol != ProviderProtocol.DeepSeekResponses,
-                        fallbackModels = record.protocol.responsesProtocol.builtInCatalog,
+                        fallbackModels = record.protocol.builtInModels(),
                     )
                 }
                 if (record.protocol == ProviderProtocol.ChatGptOAuth) {
@@ -632,7 +675,8 @@ public class BackendProviderStore(
      * Enforces Section 2.1 reference closure atomically:
      * - `toolRouting.webSearchProviderId` / `imageProviderId` -> `null` when provider deleted or capability disabled
      * - Title provider ID -> `null` when deleted or LLM capability disabled
-     * - Responses new-session provider ID -> first remaining LLM provider (or `null`)
+     * - Responses new-session provider ID -> first remaining Responses LLM provider (or `null`)
+     * - Deleted Gemini defaults -> another Gemini if available, otherwise normal Responses defaults
      */
     private suspend fun reconcileSettingsReferences(bindFirstTitle: Boolean = false) {
         val entries = providerCatalogs.value
@@ -647,17 +691,21 @@ public class BackendProviderStore(
                 snapshot[id]?.let { ProviderCapability.Image in it.capabilities } == true
             }
             val currentProvider = current.newSession.providerConfig
-            val validNewSession = if (currentProvider is AgentProviderSelection.Responses) {
-                val bound = llms.firstOrNull { it.provider.id == currentProvider.providerId }
-                bound?.chooseResponses(old = currentProvider)
-                    ?: llms.firstNotNullOfOrNull { it.chooseResponses() }
+            val validNewSession = when (currentProvider) {
+                is AgentProviderSelection.Responses -> llms.firstOrNull { it.provider.id == currentProvider.providerId }
+                    ?.chooseResponses(old = currentProvider) ?: llms.firstNotNullOfOrNull { it.chooseResponses() }
                     ?: currentProvider.copy(providerId = null)
-            } else currentProvider
+                is AgentProviderConfig.Gemini -> llms.firstOrNull { it.provider.id == currentProvider.providerId }
+                    ?.chooseGemini(currentProvider.model) ?: llms.firstNotNullOfOrNull { it.chooseGemini() }
+                    ?: llms.firstNotNullOfOrNull { it.chooseResponses() }
+                    ?: KodexNewSessionSettings().providerConfig
+                is AgentProviderConfig.Acp -> currentProvider
+            }
             val title = current.sessionTitle
-            val titleProvider = llms.firstOrNull { it.provider.id == title.providerId }
+            val titleProtocol = llms.firstOrNull { it.provider.id == title.providerId }?.provider?.protocol?.responsesProtocol
             val validSessionTitle = when {
-                titleProvider != null -> title.copy(
-                    reasoningEffort = titleProvider.provider.protocol.responsesProtocol.normalizeEffort(title.reasoningEffort),
+                titleProtocol != null -> title.copy(
+                    reasoningEffort = titleProtocol.normalizeEffort(title.reasoningEffort),
                 )
                 title.providerId == null && bindFirstTitle -> {
                     val choice = llms.firstNotNullOfOrNull { it.chooseResponses(forTitle = true) }

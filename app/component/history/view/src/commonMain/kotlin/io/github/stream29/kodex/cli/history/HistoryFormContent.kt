@@ -23,7 +23,7 @@ public actual fun StableAskUserEvent.requestUserInputHistoryRows(
     if (arguments.questions.isEmpty()) {
         add(
             RequestUserInputHistoryRowModel(
-                value = "Ask the user" + elapsed.historySuffix(),
+                value = "Answered question" + elapsed.historySuffix(),
                 role = RequestUserInputHistoryRowRole.Header,
             ),
         )

@@ -6,7 +6,6 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationVie
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuOption
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
-import io.github.stream29.kodex.app.runtimeconfiguration.formatRequestUserInputModeLabel
 import io.github.stream29.kodex.app.runtimeconfiguration.formatResponsesTriggerLabel
 import io.github.stream29.kodex.app.runtimeconfiguration.projectRuntimeMenuControls
 import io.github.stream29.kodex.app.runtimeconfiguration.toMenuOptions
@@ -93,6 +92,3 @@ public actual fun runtimeConfigurationLabel(model: OpenAiModelId, reasoning: Rea
         reasoning = reasoning,
         tier = tier,
     )
-
-public actual fun runtimeRequestUserInputModeLabel(mode: RequestUserInputMode): String =
-    formatRequestUserInputModeLabel(mode)

@@ -287,7 +287,8 @@ internal fun HttpClientConfig<*>.installOpenAiRetry(retry: OpenAiClientRetryConf
             val failure = response.request.attributes.getOrNull(JsonHttpFailureKey)
             val catalogBackoff = request.attributes.getOrNull(EndpointKey) == ResponsesEndpoint.Models &&
                 response.status == HttpStatusCode.TooManyRequests && failure?.retryAfter != null
-            if (catalogBackoff || failure?.bodyLimitExceeded == true ||
+            if (request.attributes.contains(NoAmbiguousResponsesRetryKey) && response.status.value != 429 ||
+                catalogBackoff || failure?.bodyLimitExceeded == true ||
                 failure?.failureDiagnostic?.reason?.isTerminalNonRetryable() == true) {
                 false
             } else {
@@ -301,6 +302,9 @@ internal fun HttpClientConfig<*>.installOpenAiRetry(retry: OpenAiClientRetryConf
             }
         }
         retryOnExceptionIf { request, cause ->
+            if (request.attributes.contains(NoAmbiguousResponsesRetryKey) && cause.openAiHttpStatus() != 429) {
+                return@retryOnExceptionIf false
+            }
             val state = request.attributes.getOrNull(RemoteCompactionRetryBudgetKey)
             val retryable = cause.isRetryableOpenAiException(retry)
             if (retryable && state != null) {
@@ -322,6 +326,8 @@ internal fun HttpClientConfig<*>.installOpenAiRetry(retry: OpenAiClientRetryConf
     }
     install(OpenAiPolicyGuard)
 }
+
+private val NoAmbiguousResponsesRetryKey = AttributeKey<Unit>("NoAmbiguousResponsesRetry")
 
 internal fun HttpClientConfig<*>.configureOpenAiClient(config: OpenAiClientConfig) {
     installOpenAiRetry(config.retry)
@@ -587,6 +593,7 @@ public class OpenAiClient internal constructor(
         ) { (prepared, zstdAvailable) ->
             authenticate(target, endpoint = ResponsesEndpoint.Responses)
             url(endpoint(target, "responses"))
+            attributes.put(NoAmbiguousResponsesRetryKey, Unit)
             attributes.put(OpenAiRequestModeKey, requestMode)
             request.clientMetadata?.installationId?.let { headers[HeaderCodexInstallationId] = it }
             request.clientMetadata?.turnMetadata?.let { headers[HeaderCodexTurnMetadata] = it }

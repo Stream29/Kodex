@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillScope
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillSource
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import kotlinx.io.files.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -17,7 +16,6 @@ class AcpStaticContextProjectionTest {
     fun staticCoreProjectionIgnoresHostLoadedDocsAndDynamicRuntimeFields() {
         val base = AgentContextPrefix(
             cwd = "/repo",
-            requestUserInputMode = RequestUserInputMode.AskUser,
             agentPath = listOf(1, 5),
             availableShells = listOf("bash"),
         )
@@ -34,7 +32,6 @@ class AcpStaticContextProjectionTest {
                     source = SkillSource("test", SkillScope.User, Path("/skills")),
                 ),
             ),
-            requestUserInputMode = RequestUserInputMode.NoQuestion,
             availableShells = listOf("bash", "python"),
         )
         val rendered = renderAcpSystemPromptAppend(populated)

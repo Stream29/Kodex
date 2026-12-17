@@ -9,6 +9,7 @@ import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.businessDiagnostic
 import io.github.stream29.kodex.app.cloudbackend.forDiagnosticLog
@@ -369,7 +370,11 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
             CliProviderListOutput.serializer(),
             CliProviderListOutput(
                 toolRouting = settings.toolRouting,
-                defaultProviderId = (settings.newSession.providerConfig as? AgentProviderSelection.Responses)?.providerId,
+                defaultProviderId = when (val config = settings.newSession.providerConfig) {
+                    is AgentProviderSelection.Responses -> config.providerId
+                    is AgentProviderConfig.Gemini -> config.providerId
+                    is AgentProviderConfig.Acp -> null
+                },
                 providers = providers,
             ),
         )
@@ -426,6 +431,17 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
     }
     command(CliCommandId.ProviderAddCodexApi, addApiKeyProvider(ProviderProtocol.CodexApi))
     command(CliCommandId.ProviderAddDeepSeekResponses, addApiKeyProvider(ProviderProtocol.DeepSeekResponses))
+    command(CliCommandId.ProviderAddGeminiInteractions) { args ->
+        args.operands(0)
+        val label = args.option("--label")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Missing or blank --label.")
+        val secret = args.stdin?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("API key must not be blank.")
+        val store = args.option("--store")?.let { it.toBooleanStrictOrNull() ?: cliUsage("--store must be true or false.") }
+        cliJson(ProviderSummary.serializer(), backend.upsertApiKeyProvider(
+            UpsertApiKeyProviderRequest(
+                label = label, protocol = ProviderProtocol.GeminiInteractions, apiKey = secret, geminiStore = store,
+            ),
+        ))
+    }
 
     command(CliCommandId.ProviderUpdate) { args ->
         args.operands(1)
@@ -510,6 +526,9 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
                 imageModel = imageModelPatch,
                 extraModelIds = extraModelIds,
                 modelOverrides = modelOverrides,
+                geminiStore = args.option("--store")?.let {
+                    it.toBooleanStrictOrNull() ?: cliUsage("--store must be true or false.")
+                },
             ),
         )
         cliJson(ProviderSummary.serializer(), updated)

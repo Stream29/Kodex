@@ -209,7 +209,7 @@ public actual fun SessionTreeCliScreen(
         return renderedWindow != null && selectedWindow == renderedWindow &&
             width > SessionSidebarSplitterColumns && clampSessionSidebarResize(columns, opposite, width) != null &&
             viewModel.popup.value == ApplicationPopupState.Closed && overlays.menu == null &&
-            !runtimeDropdowns.model.expanded && !runtimeDropdowns.requestUserInputMode.expanded
+            !runtimeDropdowns.model.expanded
     }
 
     fun openMenu(menu: ApplicationOverlayMenu) {

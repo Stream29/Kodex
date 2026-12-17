@@ -36,11 +36,9 @@ import io.github.stream29.kodex.cli.settings.PopupMenuBackground
 @Stable
 public actual class RuntimeConfigurationDropdowns private constructor(
     public actual val model: TuiDropdownState,
-    public actual val requestUserInputMode: TuiDropdownState,
 ) {
     internal fun stateFor(controlId: String): TuiDropdownState = when (controlId) {
         RuntimeMenuControl.ProviderModelId -> model
-        "questions_mode" -> requestUserInputMode
         else -> error("Unknown runtime menu control: $controlId")
     }
 
@@ -51,8 +49,7 @@ public actual class RuntimeConfigurationDropdowns private constructor(
         @Composable
         public actual fun remember(owner: Any?, onOpenInteractiveOverlay: () -> Unit): RuntimeConfigurationDropdowns = key(owner) {
             val model = rememberTuiDropdownState(onOpenInteractiveOverlay)
-            val mode = rememberTuiDropdownState(onOpenInteractiveOverlay)
-            remember(model, mode) { RuntimeConfigurationDropdowns(model, mode) }
+            remember(model) { RuntimeConfigurationDropdowns(model) }
         }
     }
 }
@@ -63,6 +60,9 @@ internal fun RuntimeConfigurationState.withExecutionUnavailable(
     if (reason == null) return this
     return when (val current = runner) {
         is RuntimeRunnerConfiguration.Responses ->
+            if (current.unavailableReason != null || reason !is ExecutionUnavailableReason.ProviderUnavailable) this
+            else copy(runner = current.copy(unavailableReason = reason))
+        is RuntimeRunnerConfiguration.Gemini ->
             if (current.unavailableReason != null || reason !is ExecutionUnavailableReason.ProviderUnavailable) this
             else copy(runner = current.copy(unavailableReason = reason))
         is RuntimeRunnerConfiguration.Acp ->
@@ -158,9 +158,6 @@ private fun BoxScope.RuntimeConfigurationMenus(menu: RuntimeConfigurationMenu, d
     LaunchedEffect(dropdowns, activeControlIds) {
         if (RuntimeMenuControl.ProviderModelId !in activeControlIds && dropdowns.model.expanded) {
             dropdowns.model.dismiss()
-        }
-        if ("questions_mode" !in activeControlIds && dropdowns.requestUserInputMode.expanded) {
-            dropdowns.requestUserInputMode.dismiss()
         }
     }
     menu.controls.forEach { control ->

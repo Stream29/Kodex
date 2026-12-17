@@ -19,13 +19,18 @@ public fun TurnControl.canonicalIdentity(): String {
 private fun ExecutionConfigurationIntent.orderedIncludes(): ExecutionConfigurationIntent = when (this) {
     is ExecutionConfigurationIntent.Target -> copy(runner = runner.orderedIncludes())
     is ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch -> copy(include = include?.sortedBy { it.name }?.toSet())
-    is ExecutionConfigurationIntent.RunnerPatch.AcpOptions, is ExecutionConfigurationIntent.Workspace -> this
+    is ExecutionConfigurationIntent.RunnerPatch.AcpOptions,
+    is ExecutionConfigurationIntent.RunnerPatch.GeminiPatch,
+    is ExecutionConfigurationIntent.Workspace -> this
 }
 
 private fun ExecutionRunnerChange.orderedIncludes(): ExecutionRunnerChange = when (this) {
     is ExecutionRunnerTarget.Responses -> copy(include = include.sortedBy { it.name }.toSet())
     is ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch -> copy(include = include?.sortedBy { it.name }?.toSet())
-    is ExecutionRunnerTarget.Acp, is ExecutionConfigurationIntent.RunnerPatch.AcpOptions -> this
+    is ExecutionRunnerTarget.Acp,
+    is ExecutionRunnerTarget.Gemini,
+    is ExecutionConfigurationIntent.RunnerPatch.AcpOptions,
+    is ExecutionConfigurationIntent.RunnerPatch.GeminiPatch -> this
 }
 
 private fun JsonElement.orderedObjects(): JsonElement = when (this) {

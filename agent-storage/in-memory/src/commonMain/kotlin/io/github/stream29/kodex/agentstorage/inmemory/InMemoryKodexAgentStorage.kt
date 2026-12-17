@@ -33,7 +33,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDra
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserCreation
-import io.github.stream29.kodex.agentstorage.contract.AskUserDisabledException
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -49,7 +48,6 @@ import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
@@ -619,9 +617,6 @@ public actual class InMemoryKodexAgentStorage private constructor(
         val entries = askUsers()
         if (source != null) {
             entries.firstOrNull { it.source == source }?.let { return@access AskUserCreation(it, created = false) }
-        }
-        if (latestSettings()?.requestUserInputMode != RequestUserInputMode.AskUser) {
-            throw AskUserDisabledException(agentId)
         }
         check(askClock < Long.MAX_VALUE) { "Agent storage AskId is exhausted." }
         val entry = AskUserEntry(AskId(askClock + 1), questions, createdAt = timestamp, deliveryMode = deliveryMode, source = source)

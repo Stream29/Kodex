@@ -31,6 +31,15 @@ public sealed interface ContinuationCursor {
     }
 
     @Serializable
+    @SerialName("gemini_interactions")
+    public data class Gemini(
+        public val interactionId: String,
+        public val scope: String,
+        /** Digest of the exact durable input and output projected through the cursor row. */
+        public val historyDigest: String,
+    ) : ContinuationCursor
+
+    @Serializable
     @SerialName("acp")
     public data class Acp(
         public val clientConfigId: String,

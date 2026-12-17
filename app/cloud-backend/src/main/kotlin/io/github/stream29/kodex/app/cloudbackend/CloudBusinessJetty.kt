@@ -175,17 +175,22 @@ internal fun ApplicationCall.trackBusinessDisconnect() {
     val request = jettyRequestOrNull() ?: return
     val closed = AtomicBoolean(false)
     attributes.put(PeerClosed, closed)
-    request.addFailureListener { cause -> if (cause.isPeerClose()) closed.set(true) }
+    request.addFailureListener { cause -> if (cause.isClosedBusinessTransport()) closed.set(true) }
 }
 
-private fun Throwable.isPeerClose(): Boolean = generateSequence(this) { it.cause?.takeUnless { next -> next === it } }
-    .take(16).any { it is org.eclipse.jetty.io.EofException || it is java.nio.channels.ClosedChannelException ||
+internal fun Throwable.businessFailureCauses(): Sequence<Throwable> =
+    generateSequence(this) { it.cause }.take(16)
+
+// Use only at a transport boundary. An EOF from an application source is not this evidence.
+internal fun Throwable.isClosedBusinessTransport(): Boolean = businessFailureCauses()
+    .any { it is org.eclipse.jetty.io.EofException || it is java.nio.channels.ClosedChannelException ||
         it is java.io.EOFException || it is io.ktor.utils.io.ClosedByteChannelException }
 
 internal fun ApplicationCall.peerClosed(): Boolean = attributes.getOrNull(PeerClosed)?.get() == true
 
 internal fun ApplicationCall.isDisconnectedWrite(failure: Throwable): Boolean =
-    peerClosed() && (failure.isPeerClose() || failure is io.ktor.util.cio.ChannelWriteException)
+    peerClosed() && (failure.isClosedBusinessTransport() ||
+        failure.businessFailureCauses().any { it is io.ktor.util.cio.ChannelWriteException })
 
 internal fun ApplicationCall.observeJettyWriteFailure(observe: (Throwable) -> Unit) {
     jettyRequestOrNull()?.addHttpStreamWrapper { stream ->
@@ -193,7 +198,7 @@ internal fun ApplicationCall.observeJettyWriteFailure(observe: (Throwable) -> Un
             // Jetty may fail the socket write after the content producer has already returned.
             private fun observeFailure(callback: Callback): Callback = object : Callback.Nested(callback) {
                 override fun failed(failure: Throwable) {
-                    if (failure.isPeerClose()) attributes.getOrNull(PeerClosed)?.set(true)
+                    if (failure.isClosedBusinessTransport()) attributes.getOrNull(PeerClosed)?.set(true)
                     observe(failure)
                     super.failed(failure)
                 }

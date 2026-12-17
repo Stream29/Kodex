@@ -14,6 +14,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCom
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentReopened
@@ -191,7 +192,7 @@ internal class HistoryIndexViewModelImpl(
                     loadLatestPage(head, head.headIndex)
                 } else {
                     val commits = readPage(head, Span(scannedThrough + 1, head.headIndex), null)
-                    LoadedIndexPage(commits.mapNotNull { it.toHistoryIndexEntryOrNull() }, oldestScannedFrom)
+                    LoadedIndexPage(commits.mapNotNull { it.toHistoryIndexEntryOrNull(projection.agentId) }, oldestScannedFrom)
                 }
                 if (generation != current.generation) return
                 scannedThrough = head.headIndex
@@ -236,7 +237,7 @@ internal class HistoryIndexViewModelImpl(
             val indexes = commits.map { it.index }.distinct()
             val oldest = if (indexes.size <= HistoryIndexPageSize) 0 else indexes[1]
             val entries = commits.asSequence().dropWhile { it.index < oldest }
-                .mapNotNull { it.toHistoryIndexEntryOrNull() }.toList()
+                .mapNotNull { it.toHistoryIndexEntryOrNull(projection.agentId) }.toList()
             if (entries.isNotEmpty() || oldest == 0) return LoadedIndexPage(entries, oldest)
             // No visible row can trigger prefetch when a whole page consists of silent seals.
             last = oldest - 1
@@ -267,7 +268,7 @@ private fun formatIndexReadFailure(cause: Throwable): String = buildString {
     }
 }.ifBlank { cause.toString() }
 
-private fun IndexedAgentCommit.toHistoryIndexEntryOrNull(): HistoryIndexEntry? {
+private fun IndexedAgentCommit.toHistoryIndexEntryOrNull(agentId: AgentId): HistoryIndexEntry? {
     val event = commit as? IndexCommit ?: return null
     if (event is StableAssistantMessage && event.isSilentTurnSeal()) return null
     val kind = event.toHistoryIndexEntryKind()
@@ -277,7 +278,7 @@ private fun IndexedAgentCommit.toHistoryIndexEntryOrNull(): HistoryIndexEntry? {
         content = event.toHistoryIndexDetail(),
         requestUserInput = event as? StableAskUserEvent,
         plan = event as? PlanCommit,
-        titleOverride = event.toHistoryIndexTitleOverride(),
+        titleOverride = event.toHistoryIndexTitleOverride(agentId),
     )
     return HistoryIndexEntry(
         index = index,
@@ -301,7 +302,7 @@ private fun IndexCommit.toHistoryIndexEntryKind(): HistoryIndexEntryKind = when 
     }
     is StableDeveloperMessage -> HistoryIndexEntryKind.DeveloperMessage
     is StableAgentMessage, is StableSubagentCreatedEvent, is StableSubagentCompletedEvent -> HistoryIndexEntryKind.AgentMessage
-    is StableAskUserEvent -> HistoryIndexEntryKind.RequestUserInput
+    is StableAskUserEvent, is StableSubagentAskEvent -> HistoryIndexEntryKind.RequestUserInput
     is PlanCommit -> HistoryIndexEntryKind.PlanUpdate
     is StableTurnAborted -> HistoryIndexEntryKind.TurnAborted
     is StableError -> HistoryIndexEntryKind.TurnAborted
@@ -311,9 +312,11 @@ private fun IndexCommit.toHistoryIndexEntryKind(): HistoryIndexEntryKind = when 
     is StableAgentReopened -> HistoryIndexEntryKind.AgentMessage
 }
 
-private fun IndexCommit.toHistoryIndexTitleOverride(): String? = when (this) {
+private fun IndexCommit.toHistoryIndexTitleOverride(agentId: AgentId): String? = when (this) {
     is StableSubagentCreatedEvent -> "Subagent created"
     is StableSubagentCompletedEvent -> if (outcome == AgentCompletionOutcome.Failure) "Subagent failed" else "Subagent completed"
+    is StableSubagentAskEvent -> "Ask ${childAgentId.value}:${askId.value} · from subagent"
+    is StableAskUserEvent -> "Ask ${agentId.value}:${askId.value} · answered"
     is StableError -> "Turn failed"
     is AgentLifecycleCommit -> historyTitle
     is StableUserMessage -> if (authorAgentId != null || authorName != null) {
@@ -344,6 +347,7 @@ private fun IndexCommit.toHistoryIndexSummary(): String = when (this) {
     is StableScheduleEvent -> "Schedule #$scheduleId: $description".toSummary()
     is StableSubagentCreatedEvent -> "Subagent ${subagentIndexIdentity(childAgentId, childName)} created".toSummary()
     is StableSubagentCompletedEvent -> notice.toSummary()
+    is StableSubagentAskEvent -> "${childAgentId.value}:${askId.value}".toSummary()
     is StableError -> message.toSummary()
     is StableAgentCompleted -> (reason ?: historyTitle).toSummary()
     is StableAgentReopened -> historyTitle
@@ -376,6 +380,7 @@ private fun IndexCommit.toHistoryIndexDetail(): String = when (this) {
     is StableScheduleEvent -> "Schedule #$scheduleId\n\n$description".toDetail()
     is StableSubagentCreatedEvent -> "Subagent ${subagentIndexIdentity(childAgentId, childName)} created".toDetail()
     is StableSubagentCompletedEvent -> notice
+    is StableSubagentAskEvent -> notice
     is StableError -> message
     is StableAgentCompleted -> reason ?: historyTitle
     is StableAgentReopened -> historyTitle

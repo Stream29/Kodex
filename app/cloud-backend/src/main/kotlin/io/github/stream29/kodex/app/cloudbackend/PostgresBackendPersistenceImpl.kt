@@ -42,6 +42,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
 import io.github.stream29.kodex.rpc.server.BackendEnvironmentShells
 import io.github.stream29.kodex.rpc.server.BackendPersistence
+import io.github.stream29.kodex.rpc.server.BackendStopping
 import io.github.stream29.kodex.rpc.server.AgentInvocationVerifier
 import io.github.stream29.kodex.scheduler.contract.EngineOptions
 import io.github.stream29.kodex.scheduler.contract.SchedulerEngine
@@ -69,6 +70,7 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -153,6 +155,12 @@ public suspend fun createPostgresBackendPersistence(
                 CloudExecutionTargetValidator(
                     activeBridge, acpClientConfigService::getClientConfig,
                     resolveResponses = { previous, patch -> effectiveDependencies.resolveResponses?.invoke(previous, patch) },
+                    resolveGemini = { config ->
+                        config.takeIf {
+                            effectiveDependencies.geminiProviderResolver?.invoke(it.providerId)
+                                ?.baseModels?.any { model -> model.slug == it.model } == true
+                        }
+                    },
                 ),
                 activeBridge,
                 acpBridges,
@@ -327,13 +335,8 @@ internal class PostgresBackendPersistence(
             }
     }
 
-    private fun ensureOpen() {
-        persistenceScope.ensureActive()
-        check(!stopping) { "Backend is stopping." }
-    }
-
     override fun ensureAdmission() {
-        ensureOpen()
+        if (stopping || !persistenceScope.isActive) throw BackendStopping()
         checkAdmission()
     }
 

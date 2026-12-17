@@ -5,9 +5,10 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.chooseGemini
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.app.settings.contract.availableReasoningEfforts
 import io.github.stream29.kodex.app.settings.contract.availableServiceTiers
@@ -103,13 +104,11 @@ private class DefaultRuntimeConfigurationViewModel(
         when (selection) {
             is RuntimeMenuSelection.ResponsesModel ->
                 dependencies.updateModelConfiguration(selection.providerId, selection.model, selection.effort, selection.tier)
+            is RuntimeMenuSelection.GeminiModel ->
+                dependencies.selectGeminiConfiguration(selection.providerId, selection.model)
             is RuntimeMenuSelection.AcpConfiguration ->
                 dependencies.selectAcpConfiguration(selection.clientConfigId, selection.configOverrides)
             is RuntimeMenuSelection.AcpOption -> dependencies.applyAcpConfigOption(selection.configId, selection.value)
-            is RuntimeMenuSelection.QuestionsMode -> {
-                dependencies.updateRequestUserInputMode(selection.mode)
-                RuntimeConfigurationResult.Applied
-            }
             RuntimeMenuSelection.RetryAcpProbe -> {
                 dependencies.retryAcpProbe()
                 RuntimeConfigurationResult.Applied
@@ -124,10 +123,6 @@ private class DefaultRuntimeConfigurationViewModel(
         tier: ServiceTier,
     ): RuntimeConfigurationResult =
         select(RuntimeMenuSelection.ResponsesModel(providerId, model, effort, tier))
-
-    override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) {
-        select(RuntimeMenuSelection.QuestionsMode(mode))
-    }
 
     override suspend fun updateAcpConfigOption(configId: String, value: String) {
         select(RuntimeMenuSelection.AcpOption(configId, value))
@@ -173,14 +168,20 @@ private fun project(
                 label = entry.provider.label,
                 protocol = entry.provider.protocol,
                 models = entry.baseModels.distinctBy { it.slug }.mapNotNull { row ->
+                    if (entry.provider.protocol == ProviderProtocol.GeminiInteractions) {
+                        return@mapNotNull entry.chooseGemini(row.slug)?.let {
+                            RuntimeConfigurationModelOption(row.slug, emptyList(), emptyList())
+                        }
+                    }
                     val efforts = entry.availableReasoningEfforts(row.slug)
                     val tiers = entry.availableServiceTiers(row.slug)
                     if (efforts.isEmpty() || tiers.isEmpty()) null else RuntimeConfigurationModelOption(
                         row.slug, efforts, tiers, entry.chooseResponses(model = row.slug)?.reasoningEffort,
                     )
                 },
-                defaultModel = entry.chooseResponses()?.model,
+                defaultModel = entry.chooseGemini()?.model ?: entry.chooseResponses()?.model,
                 health = entry.provider.health,
+                geminiStore = entry.provider.geminiStore,
             )
         }
     val activeModelOptions = responses?.let {

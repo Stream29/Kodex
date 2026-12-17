@@ -317,6 +317,8 @@ private const val CheckReadOnlySql = """
              AND has_function_privilege(p.oid, 'EXECUTE')
        )
        AND current_schema() = ? AND NOT has_schema_privilege(current_schema(), 'CREATE')
+       AND pg_catalog.row_security_active('agent_commits'::regclass)
+       AND NOT pg_catalog.has_table_privilege('agent_commits'::regclass, 'INSERT')
        AND NOT EXISTS (
            SELECT FROM pg_catalog.pg_class c
            WHERE c.relnamespace = current_schema()::regnamespace
@@ -451,6 +453,8 @@ private val SchemaGuide = PostgresAgentSqlSchemaResult(
         "error" to listOf("$.message"),
         "message_commit" to listOf("$.message"),
         "event_terminal_exited" to listOf("$.session_id", "$.exit_code"),
+        "event_subagent_ask" to listOf("$.child_agent_id", "$.ask_id", "$.expected_epoch"),
+        "ask_user_snapshot" to listOf("$[*].ask_id", "$[*].answer", "$[*].cancelled"),
         "llm_request_meta_response" to listOf(
             "$.total_tokens", "$.output_tokens", "$.elapsed_ns", "$.ttft_ns", "$.retries",
         ) + responsesPaths,

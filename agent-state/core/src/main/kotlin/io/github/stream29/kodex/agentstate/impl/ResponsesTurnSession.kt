@@ -30,6 +30,9 @@ internal data class ResponsesTurnScopeIdentity(
     val cwd: AgentCwd,
     val revertClock: Long,
     val turnClock: Long,
+    val credentialDigest: String = "",
+    val turnId: String = "",
+    val model: String = "",
 )
 
 /**
@@ -76,6 +79,7 @@ internal class ResponsesTurnSession(
     private var pendingCandidate: ResponsesTurnCandidate? = null
     private var nextRequestToken: Long = 0L
     private var activeRequestToken: Long? = null
+    private var confirmedTurnState: String? = null
     private var healedEncryptedCompactionInTurn: Boolean = false
 
     fun isOwnedBy(candidateClient: OpenAiClient): Boolean = client === candidateClient
@@ -83,9 +87,7 @@ internal class ResponsesTurnSession(
     fun hasHealedEncryptedCompaction(): Boolean = synchronized(lock) { healedEncryptedCompactionInTurn }
 
     fun markHealedEncryptedCompaction() {
-        synchronized(lock) {
-            healedEncryptedCompactionInTurn = true
-        }
+        synchronized(lock) { healedEncryptedCompactionInTurn = true }
     }
 
     val currentBaselineForTest: ResponsesTurnBaseline?
@@ -97,9 +99,8 @@ internal class ResponsesTurnSession(
     /**
      * Begins a single logical sampling attempt within this Turn.
      *
-     * If [scopeIdentity] changed (endpoint, providerId, accountId, protocol, windowId,
-     * cwd, revertClock, or turnClock), resets and closes any existing connection before
-     * returning the new request token.
+     * A changed execution route, credential, Turn or window invalidates both the
+     * connection baseline and the confirmed routing state before the next request.
      */
     fun beginRequest(scopeIdentity: ResponsesTurnScopeIdentity): Long {
         val toReset: OpenAiResponsesTurnSession?
@@ -110,6 +111,7 @@ internal class ResponsesTurnSession(
             if (scopeChanged) {
                 baseline = null
                 pendingCandidate = null
+                confirmedTurnState = null
                 toReset = transportSession
             } else {
                 toReset = null
@@ -121,6 +123,10 @@ internal class ResponsesTurnSession(
         }
         toReset?.resetConnection()
         return token
+    }
+
+    fun turnStateFor(requestToken: Long): String? = synchronized(lock) {
+        confirmedTurnState.takeIf { !closed && activeRequestToken == requestToken }
     }
 
     /**
@@ -172,7 +178,6 @@ internal class ResponsesTurnSession(
         context: OpenAiResponsesWebSocketContext,
     ): OpenAiResponsesWireSelection = synchronized(lock) {
         if (closed || activeRequestToken != requestToken) {
-            baseline = null
             return@synchronized OpenAiResponsesWireSelection.Full
         }
         val current = baseline ?: return@synchronized OpenAiResponsesWireSelection.Full
@@ -205,10 +210,10 @@ internal class ResponsesTurnSession(
     /** Stages a candidate after `response.completed` without publishing it as baseline yet. */
     fun stageCandidate(candidate: ResponsesTurnCandidate): Boolean = synchronized(lock) {
         val transport = transportSession
-        if (closed ||
-            activeRequestToken != candidate.requestToken ||
-            lastScopeIdentity != candidate.scopeIdentity ||
-            candidate.responseId.isBlank() ||
+        if (closed || activeRequestToken != candidate.requestToken || lastScopeIdentity != candidate.scopeIdentity) {
+            return@synchronized false
+        }
+        if (candidate.responseId.isBlank() ||
             transport == null ||
             !transport.isConnectionOpen ||
             transport.currentConnectionGeneration != candidate.connectionGeneration
@@ -225,43 +230,35 @@ internal class ResponsesTurnSession(
      * Publishes a previously staged [candidate] as the active [ResponsesTurnBaseline]
      * only after durable storage commit succeeds on the same live connection generation.
      */
-    fun confirmCandidate(requestToken: Long, candidate: ResponsesTurnCandidate): Boolean = synchronized(lock) {
+    fun confirmRequest(
+        requestToken: Long,
+        expected: MainTrackFrontier,
+        candidate: ResponsesTurnCandidate?,
+        turnState: String?,
+    ) = synchronized(lock) {
+        if (closed || activeRequestToken != requestToken) return@synchronized
+        confirmedTurnState = turnState
         val transport = transportSession
-        if (closed ||
-            activeRequestToken != requestToken ||
-            pendingCandidate != candidate ||
-            lastScopeIdentity != candidate.scopeIdentity ||
-            transport == null ||
-            !transport.isConnectionOpen ||
-            transport.currentConnectionGeneration != candidate.connectionGeneration
-        ) {
-            pendingCandidate = null
-            baseline = null
-            if (activeRequestToken == requestToken) {
-                activeRequestToken = null
-            }
-            return@synchronized false
-        }
+        baseline = if (candidate != null && pendingCandidate === candidate &&
+            candidate.expectedFrontier == expected && candidate.requestToken == requestToken &&
+            lastScopeIdentity == candidate.scopeIdentity && transport?.isConnectionOpen == true &&
+            transport.currentConnectionGeneration == candidate.connectionGeneration
+        ) ResponsesTurnBaseline(
+            candidate.scopeIdentity, candidate.connectionGeneration, candidate.fullRequest,
+            candidate.responseId, candidate.outputItems,
+        ) else null
         pendingCandidate = null
-        baseline = ResponsesTurnBaseline(
-            scopeIdentity = candidate.scopeIdentity,
-            connectionGeneration = candidate.connectionGeneration,
-            lastRequest = candidate.fullRequest,
-            lastResponseId = candidate.responseId,
-            lastOutputItems = candidate.outputItems,
-        )
         activeRequestToken = null
-        true
     }
 
-    /** Clears any staged candidate and active baseline after a failed, aborted, or non-WS request. */
+    /** Clears transport state after a failed or aborted request. */
     fun finishWithoutBaseline(requestToken: Long) {
         synchronized(lock) {
+            if (activeRequestToken != requestToken) return
             pendingCandidate = null
             baseline = null
-            if (activeRequestToken == requestToken) {
-                activeRequestToken = null
-            }
+            confirmedTurnState = null
+            activeRequestToken = null
         }
     }
 
@@ -274,6 +271,7 @@ internal class ResponsesTurnSession(
         synchronized(lock) {
             pendingCandidate = null
             baseline = null
+            confirmedTurnState = null
         }
     }
 
@@ -281,6 +279,7 @@ internal class ResponsesTurnSession(
         val transport = synchronized(lock) {
             baseline = null
             pendingCandidate = null
+            confirmedTurnState = null
             activeRequestToken = null
             transportSession
         }
@@ -292,6 +291,7 @@ internal class ResponsesTurnSession(
             closed = true
             baseline = null
             pendingCandidate = null
+            confirmedTurnState = null
             activeRequestToken = null
             val current = transportSession
             transportSession = null

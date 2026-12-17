@@ -4,6 +4,19 @@ import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+
+/** Private wire steps, followed at the same index by [readableMessageCount] ordinary assistant commits. */
+@Serializable
+@SerialName("gemini_model_steps")
+public data class StableGeminiModelSteps(
+    public val scope: String,
+    public val steps: List<JsonObject>,
+    public val callIds: List<String>,
+    public val readableMessageCount: Int,
+) : AgentCommit {
+    public override fun toString(): String = "StableGeminiModelSteps(<private>)"
+}
 
 /** Stable reasoning backed by the provider-facing OpenAI item. */
 @Serializable

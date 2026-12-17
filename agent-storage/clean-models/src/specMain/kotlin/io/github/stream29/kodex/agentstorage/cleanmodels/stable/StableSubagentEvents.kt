@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ResponseItem
@@ -22,6 +24,25 @@ public data class StableSubagentCreatedEvent(
 
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(ResponseItem.Message(role = MessageRole.Developer, content = listOf(ContentItem.InputText(modelNotice))))
+}
+
+/** A new question for the direct parent. The corresponding Ask lives on the child's timeline. */
+@Serializable
+@SerialName("event_subagent_ask")
+public data class StableSubagentAskEvent(
+    @SerialName("child_agent_id") public val childAgentId: AgentId,
+    @SerialName("ask_id") public val askId: AskId,
+    @SerialName("expected_epoch") public val expectedEpoch: RevertClock,
+) : IndexCommit, AgentCommit.Steerable {
+    public val askAddress: String get() = "$childAgentId:$askId"
+
+    public val notice: String get() =
+        "Subagent #$childAgentId asked you a question (Ask $askAddress, epoch ${expectedEpoch.value}). " +
+            "Read it with `kodex ask get $askAddress` and answer with " +
+            "`kodex ask answer $askAddress --expected-epoch ${expectedEpoch.value} --json ...`."
+
+    public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
+        listOf(ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText(notice))))
 }
 
 /** Notification and History Index anchor for the direct parent, not a result or acceptance. */

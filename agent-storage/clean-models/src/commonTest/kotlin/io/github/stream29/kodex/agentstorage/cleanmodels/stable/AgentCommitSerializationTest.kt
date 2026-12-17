@@ -12,7 +12,6 @@ import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ServiceTier
@@ -116,6 +115,7 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.EventTerminalExited to ("event_terminal_exited" to AgentCommitFamily.Work),
             AgentCommitType.EventSubagentCreated to ("event_subagent_created" to AgentCommitFamily.Index),
             AgentCommitType.EventSubagentCompleted to ("event_subagent_completed" to AgentCommitFamily.Index),
+            AgentCommitType.EventSubagentAsk to ("event_subagent_ask" to AgentCommitFamily.Index),
             AgentCommitType.ToolSpawnTerminal to ("tool_spawn_terminal" to AgentCommitFamily.Work),
             AgentCommitType.ToolAwaitEvent to ("tool_await_event" to AgentCommitFamily.Work),
             AgentCommitType.ToolPatch to ("tool_patch" to AgentCommitFamily.Work),
@@ -322,10 +322,9 @@ val agentCommitSerializationTest by testSuite {
 
         val decoded = OpenAiJsonCodec.decodeFromString(
             KodexAgentSettings.serializer(),
-            """{"cwd":{"environmentId":"env-1","path":"."},"runner":{"type":"responses","providerConfig":{"providerId":"test-provider","model":"test-model"}}}""",
+            """{"cwd":{"environmentId":"env-1","path":"."},"runner":{"type":"responses","providerConfig":{"providerId":"test-provider","model":"test-model"}},"requestUserInputMode":"no_question"}""",
         )
         assertEquals(AgentCwd("env-1", "."), decoded.cwd)
-        assertEquals(RequestUserInputMode.AskUser, decoded.requestUserInputMode)
         for (cwd in listOf("""{"environmentId":"","path":"."}""", """{"environmentId":"env-1","path":" "}""")) {
             assertFailsWith<IllegalArgumentException> {
                 OpenAiJsonCodec.decodeFromString<KodexAgentSettings>(

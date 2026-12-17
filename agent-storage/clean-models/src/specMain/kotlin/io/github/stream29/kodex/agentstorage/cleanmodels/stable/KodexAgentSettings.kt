@@ -6,15 +6,16 @@ import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ReasoningContext
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ReasoningSummary
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseInclude
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.ThreadGoal
 import io.github.stream29.kodex.openai.ToolChoice
 import io.github.stream29.kodex.openai.UpdatePlanArgs
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonIgnoreUnknownKeys
 
 /**
  * Self-contained agent-thread settings visible at an agent state index.
@@ -24,6 +25,8 @@ import kotlinx.serialization.Serializable
  * are 100% self-contained.
  */
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
+@JsonIgnoreUnknownKeys
 @SerialName("settings")
 public data class KodexAgentSettings(
     public val cwd: AgentCwd,
@@ -52,7 +55,6 @@ public data class KodexAgentSettings(
     /** Context-window id represented by this settings snapshot. */
     public val windowId: String = "",
     public val autoCompactionTokenLimit: Long? = null,
-    public val requestUserInputMode: RequestUserInputMode = RequestUserInputMode.AskUser,
     public val plan: UpdatePlanArgs = UpdatePlanArgs(plan = emptyList()),
     public val goal: ThreadGoal? = null,
     public val instructions: String = "",
@@ -91,6 +93,17 @@ public sealed interface AgentProviderConfig {
     }
 
     @Serializable
+    @SerialName("gemini_interactions")
+    public data class Gemini(
+        public val providerId: String,
+        public val model: OpenAiModelId,
+    ) : AgentProviderConfig, AgentProviderSelection {
+        init {
+            require(providerId.isNotBlank()) { "Gemini providerId must not be blank." }
+        }
+    }
+
+    @Serializable
     @SerialName("acp")
     public data class Acp(
         public val clientConfigId: String,
@@ -123,6 +136,7 @@ public sealed interface AgentRunnerSettings {
         public fun fresh(providerConfig: AgentProviderConfig): AgentRunnerSettings =
             when (providerConfig) {
                 is AgentProviderConfig.Responses -> Responses(providerConfig)
+                is AgentProviderConfig.Gemini -> Gemini(providerConfig)
                 is AgentProviderConfig.Acp -> Acp(providerConfig)
             }
     }
@@ -150,6 +164,10 @@ public sealed interface AgentRunnerSettings {
     }
 
     @Serializable
+    @SerialName("gemini_interactions")
+    public data class Gemini(override val providerConfig: AgentProviderConfig.Gemini) : AgentRunnerSettings
+
+    @Serializable
     @SerialName("acp")
     public data class Acp(
         override val providerConfig: AgentProviderConfig.Acp,
@@ -161,6 +179,7 @@ public sealed interface AgentRunnerSettings {
 public val AgentRunnerSettings.wireKind: String
     get() = when (this) {
         is AgentRunnerSettings.Responses -> "responses"
+        is AgentRunnerSettings.Gemini -> "gemini_interactions"
         is AgentRunnerSettings.Acp -> "acp"
     }
 

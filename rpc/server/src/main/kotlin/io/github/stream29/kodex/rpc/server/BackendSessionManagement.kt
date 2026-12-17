@@ -67,7 +67,7 @@ public class BackendSessionManagement internal constructor(
             readCreationSource(repository, it.agentId) ?: return invalidSource
         }
         val settings = when (val resolved = creation.resolve(
-            inherited, request.cwd, request.providerConfig, request.requestUserInputMode, modelsForProvider,
+            inherited, request.cwd, request.providerConfig, modelsForProvider,
         )) {
             is AgentCreation.Ready -> resolved.settings
             is AgentCreation.Rejected -> return SessionSpawnResult.Rejected(resolved.reason)

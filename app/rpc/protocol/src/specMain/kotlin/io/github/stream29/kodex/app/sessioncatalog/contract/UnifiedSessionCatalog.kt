@@ -12,6 +12,7 @@ import kotlin.time.Instant
 public enum class SessionRunnerKind {
     @SerialName("responses") Responses,
     @SerialName("acp") Acp,
+    @SerialName("gemini_interactions") Gemini,
 }
 
 /** Declaration order is the order of the Tasks groups. */

@@ -23,6 +23,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCom
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableGeminiModelSteps
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
@@ -36,6 +37,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEv
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
@@ -91,6 +93,7 @@ public actual fun HistoryEventContent(
             is StableScheduleEvent,
             is StableSubagentCreatedEvent,
             is StableSubagentCompletedEvent,
+            is StableSubagentAskEvent,
                 ->
                 HistoryMessageContentInternal(
                     this,
@@ -144,7 +147,7 @@ public actual fun HistoryEventContent(
             is StableReadMedia -> renderReadMedia()
             is PlanCommit -> HistoryPlanContent(this, renderer)
             is KodexAgentSettings, is LlmRequestMeta, is UnstableSnapshot, is AskUserSnapshot,
-            is ContinuationCommit, is StableSwitchHandoff, is StableResponsesObservation ->
+            is ContinuationCommit, is StableSwitchHandoff, is StableResponsesObservation, is StableGeminiModelSteps ->
                 throw IllegalArgumentException("Commit ${commitType.wireName} is not a history row.")
         } }
     }

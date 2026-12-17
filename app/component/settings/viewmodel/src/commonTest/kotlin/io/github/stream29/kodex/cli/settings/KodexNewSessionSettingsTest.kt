@@ -5,7 +5,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
@@ -26,9 +25,8 @@ val kodexNewSessionSettingsTest by testSuite {
         assertEquals(OpenAiModelId("gpt-6.2-sol"), provider.model)
         assertEquals(ReasoningEffort.Medium, provider.reasoningEffort)
         assertEquals(ServiceTier.Default, provider.serviceTier)
-        assertEquals(RequestUserInputMode.AskUser, defaults.requestUserInputMode)
         assertEquals("io.github.stream29.kodex.cli.settings.KodexNewSessionSettings", serializer.descriptor.serialName)
-        val golden = """{"defaultEnvironmentId":null,"providerConfig":{"type":"responses","providerId":null,"model":"gpt-6.2-sol","reasoningEffort":"medium","serviceTier":"default"},"requestUserInputMode":"ask_user"}"""
+        val golden = """{"defaultEnvironmentId":null,"providerConfig":{"type":"responses","providerId":null,"model":"gpt-6.2-sol","reasoningEffort":"medium","serviceTier":"default"}}"""
         assertEquals(golden, json.encodeToString(serializer, defaults))
         assertEquals(defaults, json.decodeFromString(serializer, golden))
         assertEquals(defaults, json.decodeFromString(serializer, "{}"))
@@ -43,7 +41,7 @@ val kodexNewSessionSettingsTest by testSuite {
                 serviceTier = ServiceTier.Ultrafast,
             ),
         )
-        val golden = """{"defaultEnvironmentId":null,"providerConfig":{"type":"responses","providerId":"prov-relay","model":"gpt-6-astra","reasoningEffort":"medium","serviceTier":"ultrafast"},"requestUserInputMode":"ask_user"}"""
+        val golden = """{"defaultEnvironmentId":null,"providerConfig":{"type":"responses","providerId":"prov-relay","model":"gpt-6-astra","reasoningEffort":"medium","serviceTier":"ultrafast"}}"""
         assertEquals(golden, json.encodeToString(serializer, configured))
         assertEquals(configured, json.decodeFromString(serializer, golden))
         assertEquals(
@@ -52,7 +50,7 @@ val kodexNewSessionSettingsTest by testSuite {
         )
     }
 
-    test("configured values and missing question mode retain the original behavior") {
+    test("legacy question mode does not change defaults or survive encoding") {
         val serializer = KodexNewSessionSettings.serializer()
         val configured = KodexNewSessionSettings(
             providerConfig = AgentProviderSelection.Responses(
@@ -60,14 +58,13 @@ val kodexNewSessionSettingsTest by testSuite {
                 reasoningEffort = ReasoningEffort.High,
                 serviceTier = ServiceTier.Fast,
             ),
-            requestUserInputMode = RequestUserInputMode.NoQuestion,
         )
-        val golden = """{"defaultEnvironmentId":null,"providerConfig":{"type":"responses","providerId":null,"model":"selected","reasoningEffort":"high","serviceTier":"priority"},"requestUserInputMode":"no_question"}"""
+        val golden = """{"defaultEnvironmentId":null,"providerConfig":{"type":"responses","providerId":null,"model":"selected","reasoningEffort":"high","serviceTier":"priority"}}"""
         assertEquals(golden, json.encodeToString(serializer, configured))
         assertEquals(configured, json.decodeFromString(serializer, golden))
         assertEquals(
-            configured.copy(requestUserInputMode = RequestUserInputMode.AskUser),
-            json.decodeFromString(serializer, """{"providerConfig":{"type":"responses","model":"selected","reasoningEffort":"high","serviceTier":"priority"}}"""),
+            configured,
+            json.decodeFromString(serializer, """{"providerConfig":{"type":"responses","model":"selected","reasoningEffort":"high","serviceTier":"priority"},"requestUserInputMode":"no_question"}"""),
         )
         assertFailsWith<IllegalArgumentException> { OpenAiModelId(" ") }
     }
@@ -78,7 +75,7 @@ val kodexNewSessionSettingsTest by testSuite {
             defaultEnvironmentId = "remote",
             providerConfig = AgentProviderConfig.Acp("client", mapOf("mode" to "review")),
         )
-        val golden = """{"defaultEnvironmentId":"remote","providerConfig":{"type":"acp","clientConfigId":"client","configOverrides":{"mode":"review"}},"requestUserInputMode":"ask_user"}"""
+        val golden = """{"defaultEnvironmentId":"remote","providerConfig":{"type":"acp","clientConfigId":"client","configOverrides":{"mode":"review"}}}"""
         assertEquals(golden, json.encodeToString(serializer, configured))
         assertEquals(configured, json.decodeFromString(serializer, golden))
     }

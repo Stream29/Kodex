@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
+import io.github.stream29.kodex.agentstate.contract.GeminiExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstate.contract.AgentState
@@ -54,6 +55,7 @@ public class KodexAgentDependencies(
     public val readAgentState: (suspend (AgentId) -> AgentState?)? = null,
     /** Reads the currently available shell names for a bound environment without triggering daemon RPCs. */
     public val availableShellsProvider: (suspend (environmentId: String) -> List<String>)? = null,
+    public val geminiProviderResolver: (suspend (providerId: String) -> GeminiExecutionTarget?)? = null,
 ) : AutoCloseable {
     /**
      * Stops higher-level consumers before closing the OpenAI client they use.

@@ -36,6 +36,7 @@ import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentReopened
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
+import io.github.stream29.kodex.agentstate.impl.GeminiLlmProvider
 import io.github.stream29.kodex.agentstate.impl.TurnExecutionObservation
 import io.github.stream29.kodex.agentstate.impl.TurnExecutionObserver
 import io.github.stream29.kodex.agentstate.impl.clearInterruptedPending
@@ -62,6 +63,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuati
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
@@ -208,20 +210,32 @@ private class ComposedRuntime(
             prefixResolver.resolve(settings, agentId, includeWorkspaceDocs)
         }
 
+    private fun responsesProvider(): AgentLlmProvider =
+        responsesOverride ?: ResponsesLlmProvider(
+            client = dependencies.client,
+            toolSpecs = fixedTools.tools.map { it.spec } + dependencies.additionalToolSpecs,
+            providerResolver = dependencies.providerResolver,
+            contextBudgetTokens = { config, sessionLimit ->
+                (dependencies.modelResolver?.invoke(config.providerId, config.model) ?: dependencies.modelCatalog.resolve(config.model))
+                    .compactionThreshold(sessionLimit)
+            },
+            prefixSource = prefixSource,
+            clock = dependencies.clock,
+        )
+
     private suspend fun resolveProvider(cwd: AgentCwd, config: AgentProviderConfig): AgentLlmProvider? =
         when (config) {
             is AgentProviderConfig.Acp -> dependencies.acpProviderFactory?.create(agentId, cwd, config, dependencies)
-            is AgentProviderConfig.Responses -> responsesOverride ?: ResponsesLlmProvider(
-                client = dependencies.client,
-                toolSpecs = fixedTools.tools.map { it.spec } + dependencies.additionalToolSpecs,
-                providerResolver = dependencies.providerResolver,
-                contextBudgetTokens = { config, sessionLimit ->
-                    (dependencies.modelResolver?.invoke(config.providerId, config.model) ?: dependencies.modelCatalog.resolve(config.model))
-                        .compactionThreshold(sessionLimit)
-                },
-                prefixSource = prefixSource,
-                clock = dependencies.clock,
-            )
+            is AgentProviderConfig.Responses -> responsesProvider()
+            is AgentProviderConfig.Gemini -> dependencies.geminiProviderResolver?.let { resolver ->
+                GeminiLlmProvider(
+                    resolveTarget = resolver,
+                    toolSpecs = fixedTools.tools.map { it.spec } + dependencies.additionalToolSpecs,
+                    prefixSource = prefixSource,
+                    localTools = responsesProvider(),
+                    clock = dependencies.clock,
+                )
+            }
         }
 
     override suspend fun drainControls(onLeaseAcquired: () -> Unit): Unit = supervisorScope {
@@ -586,6 +600,7 @@ private class ComposedRuntime(
     private fun AgentProviderConfig.unavailableMessage(): String = when (this) {
         is AgentProviderConfig.Acp -> "ACP client '$clientConfigId' is unavailable."
         is AgentProviderConfig.Responses -> "Responses provider '$providerId' is unavailable."
+        is AgentProviderConfig.Gemini -> "Gemini provider '$providerId' is unavailable."
     }
 
     private suspend fun failActiveTurn(
@@ -1146,12 +1161,15 @@ private class ComposedRuntime(
                         obligation = ContinuationObligation.SettledWork
                         continue
                     }
-                    val containsObjectiveEvent = command.containsObjectiveEventSteer()
+                    // Read before ACK/dequeue: a storage failure must not discard the pending control.
+                    val liveSteer = if (validEpoch && command is TurnControl.Steer) {
+                        storage.liveSubagentAskSteer(command)
+                    } else null
+                    val containsObjectiveEvent = liveSteer.containsObjectiveEventSteer()
                     // ACP checks device availability without attaching or consuming user input first.
-                    // Commands carrying objective events (TerminalExited/SubagentCompleted/ScheduleEvent/AskUserEvent)
-                    // persist durably without requiring a provider first.
+                    // Objective events persist durably without requiring a provider first.
                     val unavailable = try {
-                        if (validEpoch && command is TurnControl.Steer && command.events.isNotEmpty() &&
+                        if (liveSteer != null && liveSteer.events.isNotEmpty() &&
                             frontier.mainTrackIndex >= 0 && !containsObjectiveEvent
                         ) {
                             val preflightProvider = provider(frontier)
@@ -1225,7 +1243,8 @@ private class ComposedRuntime(
                         if (unavailable != null) throw unavailable
                         when (command) {
                             is TurnControl.Steer -> {
-                                if (command.events.isEmpty()) continue
+                                val steerEvents = checkNotNull(liveSteer).events
+                                if (steerEvents.isEmpty()) continue
                                 if (frontier.mainTrackIndex < 0) {
                                     throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
                                 }
@@ -1240,16 +1259,16 @@ private class ComposedRuntime(
                                 if (head.revertClock != frontier.revertClock) {
                                     throw RevertClockMismatchException(frontier.revertClock, head.revertClock)
                                 }
-                                val candidateRefs = command.events.terminalExitCandidateRefs()
+                                val candidateRefs = steerEvents.terminalExitCandidateRefs()
                                 val alreadyAbsorbedRefs = if (candidateRefs.isEmpty()) {
                                     emptySet()
                                 } else {
                                     storage.findAbsorbedTerminalRefs(frontier.revertClock, head.headIndex, candidateRefs)
                                 }
                                 val liveEvents = if (alreadyAbsorbedRefs.isEmpty()) {
-                                    command.events
+                                    steerEvents
                                 } else {
-                                    command.events.filterNot {
+                                    steerEvents.filterNot {
                                         it is StableTerminalExitedEvent && it.terminalId in alreadyAbsorbedRefs
                                     }
                                 }
@@ -1262,13 +1281,16 @@ private class ComposedRuntime(
                                     preWriteIndex = clearStalePendingUnderError(phase, frontier).mainTrackIndex
                                 }
                                 val steerSourceIds = command.sourceEventId?.let { mapOf(0 to it) }.orEmpty()
+                                val interruptedBySubagentAsk = liveEvents.any { it is StableSubagentAskEvent }
                                 if (phase is AgentState.AwaitPending && storage is DynamicEventAgentStorage) {
                                     // Single atomic PG transaction: settle all batch waits + append non-duplicate inbound Steer (§五.2).
+                                    // A child Ask interrupts the tool call, not the original event targets.
                                     settleAwaits(
                                         events = phase.events,
                                         now = dependencies.clock.now(),
                                         trailingCommits = liveEvents,
                                         trailingSourceEventIds = steerSourceIds,
+                                        preserveInterruptedTargets = interruptedBySubagentAsk,
                                     ) { false }
                                     completedLlmFinish = false
                                     completionReminderPending = false
@@ -1680,7 +1702,7 @@ private class ComposedRuntime(
 
         private fun TurnControl?.containsObjectiveEventSteer(): Boolean =
             this is TurnControl.Steer && events.any {
-                it is StableTerminalExitedEvent || it is StableSubagentCompletedEvent ||
+                it is StableTerminalExitedEvent || it is StableSubagentCompletedEvent || it is StableSubagentAskEvent ||
                     it is StableScheduleEvent || it is StableAskUserEvent
             }
 
@@ -1702,6 +1724,7 @@ private class ComposedRuntime(
             triggerOutcome: EventOutcome? = null,
             trailingCommits: List<AgentCommit> = emptyList(),
             trailingSourceEventIds: Map<Int, String> = emptyMap(),
+            preserveInterruptedTargets: Boolean = false,
             timedOut: (PendingAwaitRecord) -> Boolean,
         ): Set<EnvironmentTerminalRef> {
             if (storage is DynamicEventAgentStorage) {
@@ -1724,11 +1747,16 @@ private class ComposedRuntime(
                     buildCompletedCommit = { record, outcome, pgNow ->
                         when (record) {
                             is PendingAwait -> {
+                                val output = outcome.awaitOutput(pgNow)
                                 StableAwait(
                                     record.callId,
                                     record.itemId,
                                     record.arguments,
-                                    StableAwaitEventResult.Output(outcome.awaitOutput(pgNow)),
+                                    StableAwaitEventResult.Output(
+                                        if (output.interrupted && preserveInterruptedTargets) {
+                                            output.copy(eventIds = record.arguments.eventIds)
+                                        } else output,
+                                    ),
                                 )
                             }
                             is PendingSpawnTerminalAwait -> {
@@ -1887,7 +1915,7 @@ private class ComposedRuntime(
             val previous = storage.getSettingsAt(frontier.mainTrackIndex)
             val intent = command.intent
             val responsesPatch = intent.responsesPatchOrNull()
-            val entry = if (previous.runner is AgentRunnerSettings.Acp && responsesPatch != null) {
+            val entry = if (previous.runner !is AgentRunnerSettings.Responses && responsesPatch != null) {
                 executionReconfigureHooks.resolveResponsesEntry(responsesPatch)
                     ?: throw RejectedControl(
                         SwitchLlmRejection.TargetUnavailable.name,

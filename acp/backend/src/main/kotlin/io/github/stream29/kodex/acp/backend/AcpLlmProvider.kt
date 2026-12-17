@@ -38,7 +38,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -47,7 +49,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRe
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
-import io.github.stream29.kodex.agentstorage.contract.AskUserDisabledException
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
@@ -70,7 +71,6 @@ import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -95,6 +95,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.longOrNull
+import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.ComparableTimeMark
@@ -107,7 +108,12 @@ private val AcpProviderLogger = KotlinLogging.logger {}
 private val ActiveToolStatuses = setOf("pending", "in_progress", "running")
 private val NativeAskStatuses = setOf("pending", "in_progress")
 private const val ExternalMissing = "external_session_missing"
-private const val NativeAskRejected = "native_ask_rejected"
+
+private val AgyAlertRetryDelaysMs = longArrayOf(1_000L, 2_000L)
+
+// Runtime creates a new host for each turn and may resolve a fresh provider between requests.
+// Do not occupy the transport-session slot, which Responses may need after a runner switch.
+private val agyAlertRetriesByTurn = WeakHashMap<ProviderHost, Int>()
 
 private typealias SettingsPatch = (KodexAgentSettings) -> KodexAgentSettings?
 
@@ -118,7 +124,8 @@ public const val AcpSettledWorkContinuationPrompt: String =
     "The pending wait or tool operation has settled; continue the task in the conversation's language."
 
 public const val AcpInterruptedWorkContinuationPrompt: String =
-    "The previous turn was interrupted before completion; continue the task in the conversation's language."
+    "The previous work was interrupted before completion. Before retrying any operation whose outcome is unclear, " +
+        "check its actual result. Do not repeat completed work. Continue in the conversation's language."
 
 private val AgyWireAlertFrame = Regex("""^\r?\n⚠\uFE0F?[ \t]+\S[^\r\n]*\r?\n$""")
 private val AgyKnownAlertText = Regex(
@@ -128,6 +135,15 @@ private val AgyKnownAlertText = Regex(
 
 private fun isAgyWireAlertFrame(s: CharSequence): Boolean = AgyWireAlertFrame.matches(s)
 private fun isAgyAlertSegment(s: CharSequence): Boolean = isAgyWireAlertFrame(s) || AgyKnownAlertText.matches(s)
+
+private fun isTransientAgyAlert(segmentAlert: String): Boolean =
+    when (segmentAlert.removePrefix("⚠").removePrefix("\uFE0F").trimStart()) {
+        "NOT_FOUND (code 404): Requested entity was not found.",
+        "There was a network issue connecting to the server, please try again." -> true
+        else -> false
+    }
+
+private class AgyAlertResumeUnavailable(alert: String, cause: Throwable? = null) : IllegalStateException(alert, cause)
 
 /** Resolves the durable ACP cursor for this binding at the supplied main-track frontier. */
 public suspend fun KodexAgentStorage.activeAcpContinuation(
@@ -567,9 +583,9 @@ public class AcpLlmProvider internal constructor(
                 val inboundParts = formatSteerAsPromptParts(
                     readInboundRange(w, frozenFrontier.mainTrackIndex, frozenFrontier.revertClock),
                 )
-                buildBusinessParts(inboundParts, turn, settings.requestUserInputMode) ?: return RequestFinish.Skipped
+                buildBusinessParts(inboundParts, turn) ?: return RequestFinish.Skipped
             } else {
-                buildBusinessParts(checkNotNull(coldPlan).directParts, turn, settings.requestUserInputMode)
+                buildBusinessParts(checkNotNull(coldPlan).directParts, turn)
                     ?: return RequestFinish.Skipped
             }
 
@@ -635,7 +651,7 @@ public class AcpLlmProvider internal constructor(
                         if (host.hasValidPreemptingControl()) return@withBridgeChecked RequestFinish.Deferred
                         val refreshedCold = planColdStart(frozenFrontier, b)
                         coldPlan = refreshedCold
-                        businessParts = buildBusinessParts(refreshedCold.directParts, turn, settings.requestUserInputMode)
+                        businessParts = buildBusinessParts(refreshedCold.directParts, turn)
                             ?: return@withBridgeChecked RequestFinish.Skipped
                         attachWithRecovery(
                             host = host,
@@ -691,7 +707,7 @@ public class AcpLlmProvider internal constructor(
                 }
                 // Never publish a stream or send a prompt for a turn that lost ownership on attach.
                 var enteredPrompt = false
-                val executionResult = try {
+                try {
                     currentCoroutineContext().ensureActive()
                     host.requireActiveTurn()
                     requireCurrent()
@@ -701,45 +717,77 @@ public class AcpLlmProvider internal constructor(
                         if (created) handle.closeAttachmentIfMatches(attachedIdentity, planned = true)
                         return@withBridgeChecked RequestFinish.Deferred
                     }
-                    host.withStreamingOutput {
-                        enteredPrompt = true
-                        PromptOutput(
-                            host = host,
-                            handle = handle,
-                            client = client,
-                            registry = registry,
-                            requireCurrent = requireCurrent,
-                            sink = this,
-                            continuation = continuation,
-                            isAgy = isAgy,
-                            created = created,
-                            attachedIdentity = attachedIdentity,
-                            prefixPlan = prefixPlan,
-                            expectedModelTarget = expectedModelTarget,
-                            expectedModelSource = expectedModelSource,
-                            legacyNullWatermarkPendingInvalidation = legacyNullWatermarkActive && created,
-                            frozenFrontier = frozenFrontier,
-                            previousWatermark = previousWatermark,
-                            nextWatermark = nextWatermark,
-                        ).execute(parts)
+                    var resumeAfterAlert: String? = null
+                    var executionResult: PromptExecutionOutcome
+                    while (true) {
+                        val priorAlert = resumeAfterAlert
+                        executionResult = host.withStreamingOutput {
+                            enteredPrompt = true
+                            PromptOutput(
+                                host = host,
+                                handle = handle,
+                                client = client,
+                                registry = registry,
+                                requireCurrent = requireCurrent,
+                                sink = this,
+                                continuation = continuation,
+                                isAgy = isAgy,
+                                created = priorAlert == null && created,
+                                attachedIdentity = attachedIdentity,
+                                prefixPlan = prefixPlan.takeIf { priorAlert == null },
+                                expectedModelTarget = expectedModelTarget,
+                                expectedModelSource = expectedModelSource,
+                                legacyNullWatermarkPendingInvalidation = priorAlert == null && legacyNullWatermarkActive && created,
+                                frozenFrontier = frozenFrontier,
+                                previousWatermark = if (priorAlert == null) previousWatermark else nextWatermark,
+                                nextWatermark = nextWatermark,
+                                resumeAfterAlert = priorAlert,
+                            ).execute(
+                                if (priorAlert == null) parts
+                                else listOf(AcpPromptPart.Text(AcpInterruptedWorkContinuationPrompt)),
+                            )
+                        }
+                        // Planned quarantine/pre-send retirement preserves SteerTurn asks.
+                        if (executionResult.disconnectedUnexpectedly) cancelDisconnectedAsks(host)
+                        val alert = executionResult.transientAlert ?: break
+
+                        host.requireActiveTurn()
+                        if (host.hasValidPreemptingControl()) return@withBridgeChecked RequestFinish.Continue
+                        if (executionResult.disconnectedUnexpectedly) throw AgyAlertResumeUnavailable(alert)
+                        val retry = synchronized(agyAlertRetriesByTurn) {
+                            val used = agyAlertRetriesByTurn[host] ?: 0
+                            if (used >= AgyAlertRetryDelaysMs.size) null
+                            else (used + 1).also { agyAlertRetriesByTurn[host] = it }
+                        } ?: throw IllegalStateException(alert)
+                        host.append(listOf(StableRetry(retry, alert)))
+                        val wait = try {
+                            runPreemptible(host, handle, client, requireCurrent, checkPreemption = true) {
+                                delay(AgyAlertRetryDelaysMs[retry - 1])
+                            }
+                        } catch (unavailable: RecoverableTurnInterruptionException) {
+                            host.requireActiveTurn()
+                            if (unavailable is AcpEnvironmentOfflineException) {
+                                unavailable.suppressCleanup { cancelDisconnectedAsks(host) }
+                            }
+                            if (host.hasValidPreemptingControl()) return@withBridgeChecked RequestFinish.Continue
+                            throw AgyAlertResumeUnavailable(alert, unavailable)
+                        }
+                        if (wait is PreemptibleOutcome.Preempted) return@withBridgeChecked RequestFinish.Continue
+                        resumeAfterAlert = alert
                     }
+                    if (resumeAfterAlert != null && executionResult.finish == RequestFinish.Deferred) {
+                        RequestFinish.Continue // The initial prompt already ran.
+                    } else executionResult.finish
                 } catch (failure: Throwable) {
                     if (created && !enteredPrompt) {
                         handle.closeAttachmentIfMatches(attachedIdentity, planned = true)
                     }
                     throw failure
                 }
-                // Only unexpected physical disconnect triggers WaiterDisconnected Ask cleanup;
-                // planned quarantine/pre-send retirements preserve SteerTurn asks.
-                if (executionResult.disconnectedUnexpectedly) {
-                    cancelDisconnectedAsks(host)
-                }
-                executionResult.finish
             }
         } catch (failure: Exception) {
             if (failure !is AcpCancelTimeoutException &&
-                failure !is AcpNonRecoverableAttachException &&
-                failure !is AskUserDisabledException && (
+                failure !is AcpNonRecoverableAttachException && (
                     failure is CancellationException || failure is TurnCancellingException ||
                         failure is RecoverableTurnInterruptionException || failure.isExternalSessionMissing() ||
                         (!failure.isProviderWriteOwnershipLost() && AcpBridgeHandle.isDisconnectError(failure))
@@ -753,13 +801,10 @@ public class AcpLlmProvider internal constructor(
         }
     }
 
-    private suspend fun cancelDisconnectedAsks(host: ProviderHost) = withContext(NonCancellable) {
-        (host as? AskUserWaiterCleanup)?.cancelPendingAskUsers(AskUserCancellationReason.WaiterDisconnected)
-    }
-
     private data class PromptExecutionOutcome(
         val finish: RequestFinish,
         val disconnectedUnexpectedly: Boolean,
+        val transientAlert: String? = null,
     )
 
     private class PromptOutput(
@@ -773,13 +818,14 @@ public class AcpLlmProvider internal constructor(
         private val isAgy: Boolean,
         private val created: Boolean,
         private val attachedIdentity: Any?,
-        private val prefixPlan: AcpPromptPrefixPlan,
+        private val prefixPlan: AcpPromptPrefixPlan?,
         private val expectedModelTarget: String?,
         private val expectedModelSource: AcpConfigOptionSource?,
         private val legacyNullWatermarkPendingInvalidation: Boolean,
         private val frozenFrontier: MainTrackFrontier,
         private val previousWatermark: Int?,
         private val nextWatermark: Int,
+        private val resumeAfterAlert: String?,
     ) {
         private sealed interface PendingAlert {
             // Can still be ordinary text if this message continues.
@@ -800,6 +846,14 @@ public class AcpLlmProvider internal constructor(
         private var latestUsage: AcpContextUsage? = null
         private var hasNativeAsk = false
         private var hasPromptProgress = false
+
+        private fun requireResumeAttachment() {
+            if (resumeAfterAlert != null &&
+                (attachedIdentity == null || handle.currentAttachmentIdentity(cursor.externalSessionId) !== attachedIdentity)
+            ) {
+                throw AgyAlertResumeUnavailable(resumeAfterAlert)
+            }
+        }
 
         private suspend fun durablyQuarantine() {
             outputWriteMutex.withLock {
@@ -868,9 +922,10 @@ public class AcpLlmProvider internal constructor(
                                 beforePrompt = {
                                     currentCoroutineContext().ensureActive()
                                     host.requireActiveTurn()
-                                    requireCurrent()
-                                    handle.requireTransportReady(cursor.externalSessionId)
                                     if (host.hasValidPreemptingControl()) return@prompt false
+                                    requireCurrent()
+                                    requireResumeAttachment()
+                                    handle.requireTransportReady(cursor.externalSessionId)
                                     handle.requireAgyReadyBeforeSend(
                                         client = client,
                                         externalSessionId = cursor.externalSessionId,
@@ -931,9 +986,10 @@ public class AcpLlmProvider internal constructor(
                                 beforeSendFinalCheck = {
                                     currentCoroutineContext().ensureActive()
                                     host.requireActiveTurn()
-                                    requireCurrent()
-                                    handle.requireTransportReady(cursor.externalSessionId)
                                     if (host.hasValidPreemptingControl()) return@prompt false
+                                    requireCurrent()
+                                    requireResumeAttachment()
+                                    handle.requireTransportReady(cursor.externalSessionId)
                                     handle.requireAgyReadyBeforeSend(
                                         client = client,
                                         externalSessionId = cursor.externalSessionId,
@@ -944,6 +1000,10 @@ public class AcpLlmProvider internal constructor(
                                     true
                                 },
                                 beforeWireSend = {
+                                    if (resumeAfterAlert != null) {
+                                        requireCurrent()
+                                        requireResumeAttachment()
+                                    }
                                     handle.requireAgyReadyBeforeSend(
                                         client = client,
                                         externalSessionId = cursor.externalSessionId,
@@ -954,7 +1014,7 @@ public class AcpLlmProvider internal constructor(
                                 },
                                 onSendEntered = {
                                     sendEntered = true
-                                    handle.markPromptPrefixSent(attachedIdentity, prefixPlan)
+                                    prefixPlan?.let { handle.markPromptPrefixSent(attachedIdentity, it) }
                                 },
                                 onUpdate = { updates.trySend(it) },
                                 onQuarantineRequired = { durablyQuarantine() },
@@ -1018,8 +1078,8 @@ public class AcpLlmProvider internal constructor(
                                 throw quarantineFailure
                             }
                         }
-                        val finish = try {
-                            finishPrompt(promptOutcome.result, cooperativeCancelled).also {
+                        val transientAlert = try {
+                            finishPrompt(promptOutcome.result, cooperativeCancelled, n == 0 && !needsDirtyQuarantine).also {
                                 currentCoroutineContext().ensureActive()
                                 if (cooperativeCancelled) host.requireActiveTurn()
                                 seal(cooperativeCancelled && !promptOutcome.disconnectedUnexpectedly)
@@ -1032,8 +1092,11 @@ public class AcpLlmProvider internal constructor(
                             }
                         }
                         PromptExecutionOutcome(
-                            finish = finish,
+                            finish = if (cooperativeCancelled || transientAlert != null) {
+                                RequestFinish.Continue
+                            } else RequestFinish.Finish,
                             disconnectedUnexpectedly = promptOutcome.disconnectedUnexpectedly,
+                            transientAlert = transientAlert,
                         )
                     }
 
@@ -1056,9 +1119,8 @@ public class AcpLlmProvider internal constructor(
                 )
             } catch (failure: Exception) {
                 failure.suppressCleanup { seal() }
-                val askDisabled = failure is AskUserDisabledException
-                val missing = !askDisabled && failure.isExternalSessionMissing()
-                val disconnected = !askDisabled && !missing &&
+                val missing = failure.isExternalSessionMissing()
+                val disconnected = !missing &&
                     failure !is AcpCancelTimeoutException &&
                     failure !is AcpNonRecoverableAttachException && (
                         failure is RecoverableTurnInterruptionException ||
@@ -1071,17 +1133,16 @@ public class AcpLlmProvider internal constructor(
                             // Mutually exclusive with flush/retirePendingTools so continuation cannot overwrite rollback.
                             failure.suppressCleanup { rollbackIfUnattempted() }
                         } else if (sendEntered && bound) {
-                            // sendLine was entered (PossiblySent): retain nextWatermark conservatively unless missing/rejected/quarantined.
-                            if (missing || askDisabled) {
-                                val reason = if (askDisabled) NativeAskRejected else ExternalMissing
+                            // sendLine was entered (PossiblySent): retain nextWatermark conservatively unless missing/quarantined.
+                            if (missing) {
                                 failure.suppressCleanup {
                                     outputWriteMutex.withLock {
                                         cursorQuarantined = true
-                                        host.append(listOf(StableContinuationInvalid(reason)))
+                                        host.append(listOf(StableContinuationInvalid(ExternalMissing)))
                                     }
                                 }
                             }
-                            val allowCursor = !missing && !askDisabled && !cursorQuarantined
+                            val allowCursor = !missing && !cursorQuarantined
                             failure.suppressCleanup {
                                 flush(finalMessage = false, retainCursor = allowCursor, publishEnd = false)
                             }
@@ -1093,12 +1154,21 @@ public class AcpLlmProvider internal constructor(
                         }
                     } finally {
                         closeUnattemptedCreated()
-                        if (askDisabled) {
-                            failure.suppressCleanup { handle.closeAttachmentIfMatches(attachedIdentity, planned = true) }
-                        } else if (missing || disconnected) {
+                        if (missing || disconnected) {
                             failure.suppressCleanup { handle.closeAttachmentIfMatches(attachedIdentity, planned = false) }
                         }
                     }
+                }
+                if (!sendEntered && resumeAfterAlert != null && (disconnected || failure is AgyAlertResumeUnavailable)) {
+                    host.requireActiveTurn()
+                    if (host.hasValidPreemptingControl()) {
+                        return PromptExecutionOutcome(RequestFinish.Continue, disconnectedUnexpectedly = disconnected)
+                    }
+                    if (disconnected) {
+                        failure.suppressCleanup { cancelDisconnectedAsks(host) }
+                    }
+                    throw if (failure is AgyAlertResumeUnavailable) failure
+                    else AgyAlertResumeUnavailable(resumeAfterAlert, failure)
                 }
                 if (disconnected && failure !is RecoverableTurnInterruptionException) {
                     throw RecoverableTurnInterruptionException(failure.acpDiagnostic(), failure)
@@ -1165,7 +1235,12 @@ public class AcpLlmProvider internal constructor(
             }
         }
 
-        private suspend fun finishPrompt(result: AcpV1PromptResult, cooperativeCancelled: Boolean): RequestFinish {
+        /** Returns a retryable wire alert only after settling this prompt; other errors still throw. */
+        private suspend fun finishPrompt(
+            result: AcpV1PromptResult,
+            cooperativeCancelled: Boolean,
+            allowAlertResume: Boolean,
+        ): String? {
             val stopReason = result.stopReason.withoutNul()
             val preempted = cooperativeCancelled && stopReason == "cancelled"
             val allowCursor = !cursorQuarantined
@@ -1212,8 +1287,11 @@ public class AcpLlmProvider internal constructor(
                 retainCursor = allowCursor,
                 patchSettings = observedConfigPatch(),
             )
-            if (error != null) throw IllegalStateException(error)
-            return if (preempted) RequestFinish.Continue else RequestFinish.Finish
+            if (error == null) return null
+            if (allowAlertResume && stopReason == "end_turn" && segmentAlert != null && isTransientAgyAlert(segmentAlert)) {
+                return segmentAlert
+            }
+            throw IllegalStateException(error)
         }
 
         private suspend fun addText(next: Part, delta: String) {
@@ -1612,11 +1690,10 @@ public class AcpLlmProvider internal constructor(
     public companion object {
         public fun continuationPrompt(
             reason: ResumeReason = ResumeReason.RecoveryAfterDisconnect,
-            requestUserInputMode: RequestUserInputMode = RequestUserInputMode.AskUser,
         ): String = when (reason) {
             ResumeReason.UserRequested -> "Continue where you left off in the conversation's language and review the latest session state."
             ResumeReason.RecoveryAfterDisconnect -> AcpRecoveryContinuationPrompt
-            ResumeReason.SubagentCompletionRequired -> renderAcpSubagentCompletionRequiredPrompt(requestUserInputMode)
+            ResumeReason.SubagentCompletionRequired -> renderAcpSubagentCompletionRequiredPrompt()
             ResumeReason.ExecutionReconfigured ->
                 "The execution configuration was updated mid-turn (for example, the working directory, runner, " +
                     "or ACP options). Continue the task under the new configuration in the conversation's language."
@@ -1624,22 +1701,25 @@ public class AcpLlmProvider internal constructor(
     }
 }
 
+private suspend fun cancelDisconnectedAsks(host: ProviderHost) = withContext(NonCancellable) {
+    (host as? AskUserWaiterCleanup)?.cancelPendingAskUsers(AskUserCancellationReason.WaiterDisconnected)
+}
+
 private fun buildBusinessParts(
     inboundParts: List<AcpPromptPart>,
     turn: ProviderTurn,
-    requestUserInputMode: RequestUserInputMode,
 ): List<AcpPromptPart>? {
     val reason = turn.resumeReason
     if (inboundParts.isNotEmpty()) {
         return buildList {
             if (reason == ResumeReason.ExecutionReconfigured || reason == ResumeReason.SubagentCompletionRequired) {
-                add(AcpPromptPart.Text(AcpLlmProvider.continuationPrompt(reason, requestUserInputMode)))
+                add(AcpPromptPart.Text(AcpLlmProvider.continuationPrompt(reason)))
             }
             addAll(inboundParts)
         }
     }
     if (reason != null) {
-        return listOf(AcpPromptPart.Text(AcpLlmProvider.continuationPrompt(reason, requestUserInputMode)))
+        return listOf(AcpPromptPart.Text(AcpLlmProvider.continuationPrompt(reason)))
     }
     return when (turn.continuationObligation) {
         ContinuationObligation.SettledWork -> listOf(AcpPromptPart.Text(AcpSettledWorkContinuationPrompt))
@@ -1730,6 +1810,7 @@ internal fun formatSteerAsPromptParts(events: List<AgentCommit.Steerable>): List
             is StableScheduleEvent ->
                 add(AcpPromptPart.Text("[Scheduled event #${event.scheduleId}]\n${event.description}"))
             is StableSubagentCompletedEvent -> add(AcpPromptPart.Text("[${event.notice}]"))
+            is StableSubagentAskEvent -> add(AcpPromptPart.Text("[${event.notice}]"))
             is StableTerminalExitedEvent -> add(AcpPromptPart.Text("[${event.notice}]"))
             is StableAgentMessage -> {
                 val text = event.content.filterIsInstance<AgentMessageInputContent.InputText>().joinToString("\n") { it.text }

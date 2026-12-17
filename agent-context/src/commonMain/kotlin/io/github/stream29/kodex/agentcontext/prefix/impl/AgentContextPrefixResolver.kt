@@ -17,7 +17,6 @@ import io.github.stream29.kodex.agentcontext.skill.rank
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.io.files.Path
 
@@ -52,7 +51,6 @@ public actual class AgentContextPrefixResolver actual constructor(
         return resolveRemotePrefix(
             cwd = cwd.path,
             sessionMeta = AgentSessionMeta(agentId = agentId, name = settings.name),
-            requestUserInputMode = settings.requestUserInputMode,
             scan = scan,
             agentPath = agentPath,
             availableShells = availableShells,
@@ -62,7 +60,6 @@ public actual class AgentContextPrefixResolver actual constructor(
     private fun resolveRemotePrefix(
         cwd: String,
         sessionMeta: AgentSessionMeta,
-        requestUserInputMode: RequestUserInputMode,
         scan: RemoteContextScan?,
         agentPath: List<Int>,
         availableShells: List<String>,
@@ -140,7 +137,6 @@ public actual class AgentContextPrefixResolver actual constructor(
             ),
             availableSkills = sortedSkills,
             sessionMeta = sessionMeta,
-            requestUserInputMode = requestUserInputMode,
             offlineContext = scan as? RemoteContextScan.Offline,
             qualifiedCwd = scan?.qualifiedCwd,
             workingDirectoryMissing = scan is RemoteContextScan.WorkingDirectoryMissing,

@@ -169,8 +169,7 @@ BEGIN
                     'model', COALESCE(backend_json::jsonb#>'{newSession,model}', '"gpt-5.6-sol"'::jsonb),
                     'reasoningEffort', backend_json::jsonb#>'{newSession,reasoningEffort}',
                     'serviceTier', backend_json::jsonb#>'{newSession,serviceTier}'
-                )),
-                'requestUserInputMode', COALESCE(backend_json::jsonb#>'{newSession,requestUserInputMode}', '"ask_user"'::jsonb)
+                ))
             )
         )::text
         WHERE jsonb_typeof(backend_json::jsonb->'newSession') = 'object';

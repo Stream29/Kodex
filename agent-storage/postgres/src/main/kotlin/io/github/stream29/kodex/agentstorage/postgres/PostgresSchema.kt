@@ -87,6 +87,7 @@ private val CloudColumns = mapOf(
     "cloud_providers" to arrayOf(
         "id:text!", "label:text!", "protocol:text!", "capabilities_json:text!", "compaction_strategy_json:text!",
         "base_url:text", "api_key:text", "image_model:text", "extra_models_json:text!", "model_overrides_json:text!",
+        "gemini_store:bool",
         "account_id:text", "email:text", "subscription_plan:text", "access_token:text", "refresh_token:text",
         "id_token:text", "expires_at:timestamptz", "last_refresh_at:timestamptz", "health:text!", "last_error:text",
         "generation:int8!", "created_at:timestamptz!", "updated_at:timestamptz!",
@@ -517,17 +518,10 @@ private fun coreDdlForSchema(schema: String): List<String> {
             WHERE a.parent_agent_id IS NULL
             """.trimIndent(),
         )
-        // The constant join prevents view writes without blocking predicate pushdown.
-        add(
-            """
-            CREATE VIEW $s.agent_timeline_preview_view AS
-            SELECT agent_id, commit_index, type, created_at,
-                   octet_length(payload_json) AS payload_bytes,
-                   left(regexp_replace(payload_json, 'data:image/[^;"''[:space:]]+;base64,[A-Za-z0-9+/=]+',
-                                       '[data:image redacted]', 'gi'), 1200) AS preview
-            FROM $s.agent_commits CROSS JOIN (SELECT 1) AS read_only
-            """.trimIndent(),
-        )
+        val commitPrivacyDdl = checkNotNull(
+            PostgresSchemaCatalog::class.java.getResource("/agent-commits-private-payload.sql"),
+        ).readText()
+        add("SET LOCAL search_path TO $s, pg_catalog, pg_temp;\n$commitPrivacyDdl")
         val cloudDdl = checkNotNull(PostgresSchemaCatalog::class.java.getResource("/cloud-v11.sql")).readText()
         add("SET LOCAL search_path TO $s, pg_temp;\n$cloudDdl")
         add("REVOKE ALL PRIVILEGES ON TABLE $privateTableList FROM PUBLIC")
@@ -543,7 +537,7 @@ internal fun quotePostgresIdentifier(identifier: String): String {
 }
 
 /** Target PostgreSQL schema version for the Cloud JVM Backend store. */
-public const val PostgresSchemaVersion: Int = 12
+public const val PostgresSchemaVersion: Int = 13
 
 /** Creates the core schema on a fresh schema; refuses to overwrite existing Kodex relations. */
 public fun initializeKodexPostgresSchema(database: PostgresDatabase) {
@@ -662,6 +656,26 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
         "agent_id:int4", "commit_index:int4", "type:text", "created_at:timestamptz",
         "payload_bytes:int4", "preview:text",
     )
+    connection.prepareStatement(
+        """
+        SELECT c.relrowsecurity
+          AND EXISTS (
+            SELECT 1 FROM pg_catalog.pg_policy p WHERE p.polrelid = c.oid
+              AND p.polname = 'agent_commits_private_payload' AND NOT p.polpermissive AND p.polcmd = 'r'
+          )
+          AND v.reloptions @> ARRAY['security_invoker=true', 'security_barrier=true']
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_class v ON v.relnamespace = c.relnamespace
+        WHERE c.relnamespace = ? AND c.relname = 'agent_commits' AND v.relname = 'agent_timeline_preview_view'
+        """.trimIndent(),
+    ).use { statement ->
+        statement.setLong(1, namespaceOid)
+        statement.executeQuery().use { rows ->
+            check(rows.next() && rows.getBoolean(1)) {
+                "PostgreSQL agent commit privacy is missing. Run the v12-to-v13 maintenance migration."
+            }
+        }
+    }
     requireCompression("agent_commits", "payload_json", "l")
 
     requireConstraint("agents", "PRIMARY KEY (agent_id)")
@@ -752,7 +766,8 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
     requireConstraint("cloud_webauthn_credentials", "PRIMARY KEY (credential_id)")
     requireConstraint("cloud_providers", "PRIMARY KEY (id)")
     requireConstraint("cloud_providers", "UNIQUE (label)")
-    requireCheck("cloud_providers", "chk_cloud_providers_protocol", listOf("'chatgpt_oauth'", "'codex_api'", "'deepseek_responses'"))
+    requireCheck("cloud_providers", "chk_cloud_providers_protocol", listOf("'chatgpt_oauth'", "'codex_api'", "'deepseek_responses'", "'gemini_interactions'"))
+    requireCheck("cloud_providers", "chk_cloud_providers_gemini_store", listOf("gemini_store", "'gemini_interactions'"))
     requireCheck("cloud_providers", "chk_cloud_providers_health", listOf("'active'", "'refresh_failed'"))
     requireCheck("cloud_providers", "chk_cloud_providers_credentials", listOf("api_key", "access_token", "refresh_token"))
     requireConstraint("cloud_settings", "PRIMARY KEY (singleton_key)")

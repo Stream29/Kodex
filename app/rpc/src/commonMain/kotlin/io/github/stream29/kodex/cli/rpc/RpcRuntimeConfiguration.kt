@@ -18,7 +18,11 @@ internal fun createBoundRuntimeConfigurationViewModel(
         val settings = target.settings.value
         return when (val provider = settings.runner.providerConfig) {
             is AgentProviderConfig.Responses -> RuntimeRunnerConfiguration.Responses(
-                provider.providerId, provider.model, provider.reasoningEffort, provider.serviceTier, settings.requestUserInputMode,
+                provider.providerId, provider.model, provider.reasoningEffort, provider.serviceTier,
+                target.executionUnavailable.value as? ExecutionUnavailableReason.ProviderUnavailable,
+            )
+            is AgentProviderConfig.Gemini -> RuntimeRunnerConfiguration.Gemini(
+                provider.providerId, provider.model,
                 target.executionUnavailable.value as? ExecutionUnavailableReason.ProviderUnavailable,
             )
             is AgentProviderConfig.Acp -> {
@@ -58,8 +62,8 @@ internal fun createBoundRuntimeConfigurationViewModel(
                 clientConfigId: String, configOverrides: Map<String, String>,
             ): RuntimeConfigurationResult = target.selectAcpConfiguration(clientConfigId, configOverrides)
 
-            override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode): Unit =
-                target.updateRequestUserInputMode(mode)
+            override suspend fun selectGeminiConfiguration(providerId: String, model: OpenAiModelId): RuntimeConfigurationResult =
+                target.selectGeminiConfiguration(providerId, model)
 
             override suspend fun applyAcpConfigOption(configId: String, value: String): RuntimeConfigurationResult =
                 target.applyAcpConfigOption(configId, value)

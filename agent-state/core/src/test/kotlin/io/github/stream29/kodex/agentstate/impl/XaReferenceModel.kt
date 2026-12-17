@@ -44,7 +44,7 @@ internal enum class TrackKind { HState, HMeta, P, A, O }
 /** Independent five-track classifier defined over concrete [AgentCommit] variants (never calls production `commitType.track`). */
 internal fun classifyTrack(commit: AgentCommit): TrackKind = when (commit) {
     is StableUserMessage, is StableAskUserEvent, is StableScheduleEvent, is StableTerminalExitedEvent,
-    is StableSubagentCreatedEvent, is StableSubagentCompletedEvent, is StableAssistantMessage,
+    is StableSubagentCreatedEvent, is StableSubagentCompletedEvent, is StableSubagentAskEvent, is StableAssistantMessage,
     is StableDeveloperMessage, is StableAgentMessage, is StablePlanUpdate, is StableAcpPlanUpdate,
     is StableContextCompaction, is StableSummaryCompaction, is StableTurnAborted, is StableReasoning,
     is StableSpawnTerminal, is StableAwait, is StablePatch, is StableReadMedia, is StableFallbackJsonTool,
@@ -55,7 +55,7 @@ internal fun classifyTrack(commit: AgentCommit): TrackKind = when (commit) {
     is UnstableSnapshot -> TrackKind.P
     is AskUserSnapshot -> TrackKind.A
     is LlmRequestMeta.Usage, is LlmRequestMeta.Initialization, is LlmRequestMeta.Compaction,
-    is LlmRequestMeta.Response, is StableRetry, is StableMessageCommit, is StableResponsesObservation,
+    is LlmRequestMeta.Response, is StableRetry, is StableMessageCommit, is StableResponsesObservation, is StableGeminiModelSteps,
     -> TrackKind.O
 }
 
@@ -307,16 +307,11 @@ internal class XaOracleModel {
             is XaAction.CommitObservationOnly -> { appendGroup(listOf(buildObservationCommit(action.kind))); lastOutcome = "commit_obs:$headIndex" }
             XaAction.AttemptStaleTurnClockWrite -> lastOutcome = if (turnClock > 0L) "stale_turn_fenced" else "stale_turn_noop"
             is XaAction.CreateAskUser -> {
-                val currentSettings = settingsAt(headIndex)
-                if (currentSettings == null || currentSettings.requestUserInputMode != RequestUserInputMode.AskUser) {
-                    lastOutcome = "ask_disabled"
-                } else {
-                    val existing = currentAskUsers()
-                    val nextId = (existing.maxOfOrNull { it.askId.value } ?: 0) + 1
-                    val created = AskUserEntry(askId = AskId(nextId), questions = oracleAskQuestions(nextId), createdAt = OracleTimestamp, deliveryMode = action.deliveryMode)
-                    appendGroup(listOf(AskUserSnapshot(existing + created)))
-                    lastOutcome = "ask_created:${created.askId.value}"
-                }
+                val existing = currentAskUsers()
+                val nextId = (existing.maxOfOrNull { it.askId.value } ?: 0) + 1
+                val created = AskUserEntry(askId = AskId(nextId), questions = oracleAskQuestions(nextId), createdAt = OracleTimestamp, deliveryMode = action.deliveryMode)
+                appendGroup(listOf(AskUserSnapshot(existing + created)))
+                lastOutcome = "ask_created:${created.askId.value}"
             }
             is XaAction.AnswerAskUser -> {
                 val existing = currentAskUsers()
@@ -548,7 +543,7 @@ internal class XaOracleModel {
     private fun projectNonPendingState(latestState: AgentCommit?): AgentState = when (latestState) {
         null -> AgentState.Empty
         is StableUserMessage, is StableAgentMessage, is StableAskUserEvent,
-        is StableScheduleEvent, is StableTerminalExitedEvent, is StableSubagentCompletedEvent,
+        is StableScheduleEvent, is StableTerminalExitedEvent, is StableSubagentCompletedEvent, is StableSubagentAskEvent,
         -> AgentState.UserMessage
         is StableAssistantMessage -> if (latestState.phase == MessagePhase.Commentary) AgentState.AssistantCommentary else AgentState.Completed.Success
         is StableError -> AgentState.Completed.Failure(latestState.message, latestState.stopCommandId != null)
@@ -594,6 +589,7 @@ internal class XaOracleModel {
     private fun canReuseContinuation(source: KodexAgentSettings, cursor: ContinuationCursor, request: SwitchLlmRequest): Boolean = when (val t = request.providerConfig) {
         is AgentProviderConfig.Responses -> cursor is ContinuationCursor.Responses && matchesResponses(cursor, source.runner.providerConfig, source.cwd) && matchesResponses(cursor, t, request.cwd)
         is AgentProviderConfig.Acp -> cursor is ContinuationCursor.Acp && cursor.clientConfigId == t.clientConfigId && cursor.cwd == request.cwd
+        is AgentProviderConfig.Gemini -> cursor is ContinuationCursor.Gemini && source.runner.providerConfig == t && source.cwd == request.cwd
     }
 
     private fun matchesResponses(c: ContinuationCursor.Responses, cfg: AgentProviderConfig, cwd: AgentCwd): Boolean =
@@ -602,6 +598,7 @@ internal class XaOracleModel {
     private fun computeSwitchedSettings(source: KodexAgentSettings, request: SwitchLlmRequest): KodexAgentSettings {
         val nextRunner = when (val target = request.providerConfig) {
             is AgentProviderConfig.Acp -> AgentRunnerSettings.Acp(target)
+            is AgentProviderConfig.Gemini -> AgentRunnerSettings.Gemini(target)
             is AgentProviderConfig.Responses -> {
                 val existing = source.runner as? AgentRunnerSettings.Responses
                 val sameBinding = existing?.takeIf { source.cwd == request.cwd && it.providerConfig.providerId == target.providerId }
@@ -635,6 +632,7 @@ internal fun buildMainTrackBatch(kind: MainTrackBatchKind, revertClock: Long, se
         val cursor = when (val runner = settings?.runner) {
             is AgentRunnerSettings.Responses -> ContinuationCursor.Responses(runner.providerConfig.providerId, runner.providerConfig.model, settings.cwd, "ts-${kind.tag}", "resp-${kind.tag}")
             is AgentRunnerSettings.Acp -> ContinuationCursor.Acp(runner.providerConfig.clientConfigId, settings.cwd, "acp-session-${kind.tag}")
+            is AgentRunnerSettings.Gemini -> ContinuationCursor.Gemini("gemini-${kind.tag}", "scope", "history")
             null -> ContinuationCursor.Responses(ProviderAConfig.providerId, ProviderAConfig.model, CwdA, "ts-${kind.tag}", "resp-${kind.tag}")
         }
         listOf(StableUserMessage(listOf(ContentItem.InputText("user-cont-${kind.tag}"))), StableContinuation(cursor, revertClock), LlmRequestMeta.Usage(64L))

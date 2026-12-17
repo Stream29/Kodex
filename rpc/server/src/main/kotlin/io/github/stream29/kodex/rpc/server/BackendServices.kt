@@ -215,6 +215,7 @@ internal suspend fun <R> withBackendServicesCore(
                 clock = clock,
                 turnStore = turnStore,
                 providerResolver = { providerId -> providerStore.resolveLlmExecutionTarget(providerId) },
+                geminiProviderResolver = providerStore::resolveGeminiExecutionTarget,
                 resolveResponses = providerStore::resolveResponses,
                 modelResolver = { providerId, model -> providerStore.resolveModelInfo(providerId, model) },
             )

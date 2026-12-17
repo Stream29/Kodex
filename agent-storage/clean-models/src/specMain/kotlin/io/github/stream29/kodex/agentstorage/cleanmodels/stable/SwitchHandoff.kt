@@ -38,6 +38,8 @@ public data class StableSwitchHandoff(
     /** A rejected request or interrupted summary must resume selection, not send the old view. */
     public val selecting: Boolean = false,
     public val upstreamRejected: Boolean = false,
+    /** The original native checkpoint cannot be used again when interrupted selection resumes. */
+    public val unreadableNativeCheckpoint: Boolean = false,
 ) : AgentCommit {
     init {
         require(retriesRemaining >= 0)

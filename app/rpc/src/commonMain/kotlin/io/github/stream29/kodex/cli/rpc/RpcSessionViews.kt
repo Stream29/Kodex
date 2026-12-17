@@ -32,7 +32,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
@@ -773,8 +772,6 @@ public actual class RpcAgentTab internal constructor(
         currentAgent().updateReasoningEffort(reasoningEffort)
     actual override suspend fun updateServiceTier(serviceTier: ServiceTier): Unit =
         currentAgent().updateServiceTier(serviceTier)
-    actual override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode): Unit =
-        currentAgent().updateRequestUserInputMode(mode)
     actual override suspend fun updateModelConfiguration(
         model: OpenAiModelId,
         reasoningEffort: ReasoningEffort,

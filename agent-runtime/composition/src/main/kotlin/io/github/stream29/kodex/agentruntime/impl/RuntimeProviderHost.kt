@@ -23,6 +23,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
@@ -218,6 +219,14 @@ internal suspend fun KodexAgentStorage.hasValidPreemptingHead(
     knownPhase: AgentState? = null,
 ): Boolean = isPreemptingControl(validHead(commands, frontier, knownPhase))
 
+internal suspend fun KodexAgentStorage.liveSubagentAskSteer(command: TurnControl.Steer): TurnControl.Steer {
+    if (command.events.none { it is StableSubagentAskEvent }) return command
+    val dynamic = this as? DynamicEventAgentStorage
+    return command.copy(events = command.events.filter { event ->
+        event !is StableSubagentAskEvent || dynamic?.isPendingSubagentAsk(event) == true
+    })
+}
+
 private suspend fun KodexAgentStorage.validHead(
     commands: List<TurnControl>,
     frontier: MainTrackFrontier,
@@ -233,8 +242,11 @@ private suspend fun KodexAgentStorage.validHead(
     val candidateTerminalRefs = HashSet<EnvironmentTerminalRef>()
     val candidateSourceEventIds = HashSet<String>()
     val candidateBuiltinAwaitIds = HashSet<AwaitId>()
-    for (command in commands) {
-        if (command.targetEpoch != null && command.targetEpoch != frontier.revertClock) continue
+    val checkedPrefix = ArrayList<TurnControl>()
+    for (queued in commands) {
+        if (queued.targetEpoch != null && queued.targetEpoch != frontier.revertClock) continue
+        val command = if (queued is TurnControl.Steer) liveSubagentAskSteer(queued) else queued
+        checkedPrefix += command
         if (command is TurnControl.AwaitTimeout && command.callId !in activeAwaitCallIds) continue
         if (command is TurnControl.BuiltinAwaitEvent) {
             if (command.callId !in activeAwaitCallIds) {
@@ -290,7 +302,7 @@ private suspend fun KodexAgentStorage.validHead(
         }
     }
     return effectivePreemptingHead(
-            commands = commands,
+            commands = checkedPrefix,
             revertClock = frontier.revertClock,
             activeAwaitCallIds = activeAwaitCallIds,
             absorbedTerminalRefs = absorbedTerminalRefs,
@@ -690,11 +702,19 @@ internal class RuntimeProviderHost(
         replayThrough: Int?,
     ): Int = commitStrict(expected, commits, replayThrough, cleanup = false)
 
+    override suspend fun commitModelResponse(
+        expected: MainTrackFrontier,
+        commits: List<AgentCommit>,
+        pendingDrafts: List<PendingToolDraft>?,
+        replayThrough: Int?,
+    ): Int = commitStrict(expected, commits, replayThrough, cleanup = false, pendingDrafts = pendingDrafts)
+
     private suspend fun commitStrict(
         expected: MainTrackFrontier,
         commits: List<AgentCommit>,
         replayThrough: Int?,
         cleanup: Boolean,
+        pendingDrafts: List<PendingToolDraft>? = null,
     ): Int {
         require(replayThrough == null || !cleanup) {
             "Cleanup host does not permit replay-fenced commits."
@@ -722,6 +742,7 @@ internal class RuntimeProviderHost(
                 timestamp = clock.now(),
                 replayThrough = replayThrough,
                 expectedLeaseId = leaseId.value,
+                pendingDrafts = pendingDrafts,
                 sourceEventIds = sourceEventIds,
             )
             // PG commit is durable; isolate post-commit display/head/callback publication so cancellation

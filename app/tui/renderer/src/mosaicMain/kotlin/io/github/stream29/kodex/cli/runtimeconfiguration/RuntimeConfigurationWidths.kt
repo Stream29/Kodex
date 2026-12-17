@@ -20,7 +20,6 @@ internal fun runtimeConfigurationButtonWidths(
             model = configuration.model,
             reasoning = configuration.reasoning,
             tier = configuration.tier,
-            requestUserInputMode = configuration.requestUserInputMode,
         ),
     ),
 )
@@ -39,7 +38,6 @@ internal fun runtimeConfigurationButtonWidths(
             model = runner.providerConfig.model,
             reasoning = runner.reasoning.effort,
             tier = runner.providerConfig.serviceTier,
-            requestUserInputMode = settings.requestUserInputMode,
             providerId = runner.providerConfig.providerId,
         ),
     )
@@ -52,6 +50,9 @@ internal fun runtimeConfigurationButtonWidths(
             ),
         ),
     )
+    is AgentRunnerSettings.Gemini -> runtimeConfigurationButtonWidths(RuntimeConfigurationState(
+        runner = RuntimeRunnerConfiguration.Gemini(runner.providerConfig.providerId, runner.providerConfig.model),
+    ))
 }
 
 internal fun runtimeConfigurationButtonWidths(settings: NewSessionDraftSettings): List<Int> =
@@ -60,11 +61,13 @@ internal fun runtimeConfigurationButtonWidths(settings: NewSessionDraftSettings)
             model = runner.model,
             reasoning = runner.reasoningEffort,
             tier = runner.serviceTier,
-            requestUserInputMode = settings.requestUserInputMode,
             providerId = runner.providerId,
         ))
         is AgentProviderConfig.Acp -> runtimeConfigurationButtonWidths(RuntimeConfigurationState(
             runner = RuntimeRunnerConfiguration.Acp(runner.clientConfigId, configOverrides = runner.configOverrides),
+        ))
+        is AgentProviderConfig.Gemini -> runtimeConfigurationButtonWidths(RuntimeConfigurationState(
+            runner = RuntimeRunnerConfiguration.Gemini(runner.providerId, runner.model),
         ))
         null -> runtimeConfigurationButtonWidths(RuntimeConfigurationState(
             runner = RuntimeRunnerConfiguration.Unselected(settings.cwd?.environmentId.orEmpty()),

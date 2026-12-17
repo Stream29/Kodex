@@ -1,4 +1,4 @@
-CREATE FUNCTION agent_history_frontier(target integer, through_index integer DEFAULT 2147483647)
+CREATE OR REPLACE FUNCTION agent_history_frontier(target integer, through_index integer DEFAULT 2147483647)
 RETURNS text LANGUAGE sql STABLE PARALLEL SAFE SET search_path FROM CURRENT AS $body$
     SELECT CASE
         WHEN p.events <> '[]'::jsonb AND
@@ -15,7 +15,7 @@ RETURNS text LANGUAGE sql STABLE PARALLEL SAFE SET search_path FROM CURRENT AS $
         WHEN h.type IN ('compaction_replay', 'summary_compaction') THEN
             CASE WHEN h.payload_json::jsonb->>'resume' = 'false' THEN 'assistant_final' ELSE 'resuming' END
         WHEN h.type IN ('user_message', 'agent_message', 'event_ask_user', 'event_schedule',
-                        'event_terminal_exited', 'event_subagent_completed') THEN 'user_message'
+                        'event_terminal_exited', 'event_subagent_completed', 'event_subagent_ask') THEN 'user_message'
         WHEN h.type IN ('assistant_message_commentary', 'developer_message', 'reasoning') THEN 'assistant_commentary'
         WHEN h.type IS NOT NULL THEN 'tool_completed'
         ELSE 'empty'
@@ -26,7 +26,7 @@ RETURNS text LANGUAGE sql STABLE PARALLEL SAFE SET search_path FROM CURRENT AS $
         FROM agent_commits c WHERE c.agent_id = target AND c.commit_index <= through_index
         AND c.type IN ('error', 'turn_aborted', 'agent_completed', 'agent_reopened', 'assistant_message_final', 'compaction_replay',
                        'summary_compaction', 'user_message', 'agent_message', 'event_ask_user',
-                       'event_schedule', 'event_terminal_exited', 'event_subagent_completed',
+                       'event_schedule', 'event_terminal_exited', 'event_subagent_completed', 'event_subagent_ask',
                        'assistant_message_commentary', 'developer_message', 'reasoning', 'plan_update',
                        'acp_plan_update', 'tool_spawn_terminal', 'tool_await_event', 'tool_patch',
                        'tool_read_media', 'fallback_json_tool', 'acp_tool_call', 'tool_invalid_call',

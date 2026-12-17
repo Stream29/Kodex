@@ -77,6 +77,13 @@ public sealed interface ExecutionConfigurationIntent {
             )
         }
 
+        /** Changes only the Gemini model on the current native binding at dequeue. */
+        @Serializable
+        @SerialName("patch_gemini")
+        public data class GeminiPatch(
+            public val model: OpenAiModelId,
+        ) : RunnerPatch
+
         /** A null map value removes that option override. Unlisted keys are unchanged. */
         @Serializable
         @SerialName("acp_options")
@@ -156,6 +163,13 @@ public sealed interface ExecutionRunnerTarget : ExecutionRunnerChange {
         public val include: Set<ResponseInclude> = emptySet(),
         public val text: TextControls = TextControls(),
         public val promptCacheKey: String? = null,
+    ) : ExecutionRunnerTarget
+
+    @Serializable
+    @SerialName("gemini_interactions")
+    public data class Gemini(
+        public val providerId: String,
+        public val model: OpenAiModelId,
     ) : ExecutionRunnerTarget
 
     @Serializable

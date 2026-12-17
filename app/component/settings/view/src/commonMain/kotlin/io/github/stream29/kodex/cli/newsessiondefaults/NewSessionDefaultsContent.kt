@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.app.settings.contract.NewSessionSettingsViewModel
+import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
 import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.settings.ProviderChoice
 import io.github.stream29.kodex.cli.settings.settingsLabel
@@ -22,6 +23,7 @@ public actual fun NewSessionDefaultsContent(
         UiColumn {
             renderer.Section("Model behavior") {
                 val responses = state.settings.providerConfig as? AgentProviderSelection.Responses
+                val gemini = state.settings.providerConfig as? AgentProviderConfig.Gemini
                 val staged = state.pendingResponses
                 val unselected = state.pendingEnvironment != null && staged == null
                 val acpId = (state.settings.providerConfig as? AgentProviderConfig.Acp)?.clientConfigId.takeUnless { unselected || staged != null }
@@ -50,7 +52,7 @@ public actual fun NewSessionDefaultsContent(
                     fieldKey = DefaultsChoiceField.Provider.name,
                     providers = state.providerOptions,
                     acpClients = state.acpClients,
-                    responsesId = if (staged == null) responses?.providerId else staged.providerId.takeUnless { staged.automatic },
+                    responsesId = if (staged == null) responses?.providerId ?: gemini?.providerId else staged.providerId.takeUnless { staged.automatic },
                     acpId = acpId,
                     unselected = unselected,
                     boundUnavailable = state.selectedProviderUnavailable,
@@ -59,20 +61,23 @@ public actual fun NewSessionDefaultsContent(
                     selectAcp = { viewModel.selectAcpClient(state.revision, it) },
                     selectAutomatic = { viewModel.updateProvider(state.revision, null) },
                 )
-                if (responses != null || staged != null) {
+                val selectedModel = staged?.model ?: responses?.model ?: gemini?.model
+                if (selectedModel != null) {
                     renderer.Choice(
                         fieldKey = DefaultsChoiceField.Model.name,
                         label = "Model",
                         options = state.modelOptions.map { UiChoiceOption(it.value, it.value) },
-                        selectedKey = (staged?.model ?: requireNotNull(responses).model).value,
+                        selectedKey = selectedModel.value,
                         onSelect = { selected ->
                             state.modelOptions.firstOrNull { it.value == selected }?.let {
                                 viewModel.updateModel(state.revision, it)
                             }
                         },
                         enabled = state.active && state.modelOptions.isNotEmpty(),
-                        supportingText = null,
+                        supportingText = if (gemini != null && staged == null) GeminiStorageDisclosure else null,
                     )
+                }
+                if (responses != null || staged != null) {
                     renderer.Choice(
                         fieldKey = DefaultsChoiceField.Reasoning.name,
                         label = "Reasoning",
@@ -100,19 +105,6 @@ public actual fun NewSessionDefaultsContent(
                         supportingText = null,
                     )
                 }
-                renderer.Choice(
-                    fieldKey = DefaultsChoiceField.Questions.name,
-                    label = "Questions",
-                    options = RequestUserInputMode.entries.map { UiChoiceOption(it.name, it.settingsLabel()) },
-                    selectedKey = state.settings.requestUserInputMode.name,
-                    onSelect = { selected ->
-                        RequestUserInputMode.entries.firstOrNull { it.name == selected }?.let {
-                            viewModel.updateRequestUserInputMode(state.revision, it)
-                        }
-                    },
-                    enabled = state.active,
-                    supportingText = "Controls whether the agent may pause to ask for input.",
-                )
             }
         }
     }

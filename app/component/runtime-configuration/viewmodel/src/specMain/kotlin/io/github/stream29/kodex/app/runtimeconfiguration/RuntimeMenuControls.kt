@@ -3,7 +3,6 @@ package io.github.stream29.kodex.app.runtimeconfiguration
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 
 /**
@@ -19,9 +18,9 @@ public sealed interface RuntimeMenuSelection {
         public val tier: ServiceTier,
     ) : RuntimeMenuSelection
 
-    /** Questions policy (`RequestUserInputMode`) selection. */
-    public data class QuestionsMode(
-        public val mode: RequestUserInputMode,
+    public data class GeminiModel(
+        public val providerId: String,
+        public val model: OpenAiModelId,
     ) : RuntimeMenuSelection
 
     /** Dynamic ACP session config option update (`configId -> value`). */
@@ -83,8 +82,7 @@ public data class RuntimePickerChoice(
 )
 
 /**
- * Bottom-bar and config-panel controls: one provider cascade for all runners, with a Questions
- * picker when Responses is selected.
+ * Bottom-bar and config-panel controls for runner configuration.
  */
 public sealed interface RuntimeMenuControl {
     public val id: String
@@ -132,6 +130,3 @@ public expect fun formatResponsesTriggerLabel(
     tier: ServiceTier,
     unavailableReason: ExecutionUnavailableReason.ProviderUnavailable? = null,
 ): String
-
-/** Formats a [RequestUserInputMode] label shared by triggers and picker choices. */
-public expect fun formatRequestUserInputModeLabel(mode: RequestUserInputMode): String

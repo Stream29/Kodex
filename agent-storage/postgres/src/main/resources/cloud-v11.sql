@@ -81,11 +81,12 @@ CREATE TABLE IF NOT EXISTS cloud_providers (
     id TEXT PRIMARY KEY,
     label TEXT NOT NULL CONSTRAINT uq_cloud_providers_label UNIQUE,
     protocol TEXT NOT NULL CONSTRAINT chk_cloud_providers_protocol
-        CHECK (protocol IN ('chatgpt_oauth', 'codex_api', 'deepseek_responses')),
+        CHECK (protocol IN ('chatgpt_oauth', 'codex_api', 'deepseek_responses', 'gemini_interactions')),
     capabilities_json TEXT NOT NULL,
     compaction_strategy_json TEXT NOT NULL,
     base_url TEXT,
     api_key TEXT,
+    gemini_store BOOLEAN,
     image_model TEXT,
     extra_models_json TEXT NOT NULL DEFAULT '[]',
     model_overrides_json TEXT NOT NULL DEFAULT '[]',
@@ -106,9 +107,13 @@ CREATE TABLE IF NOT EXISTS cloud_providers (
     CONSTRAINT chk_cloud_providers_credentials CHECK (
         (protocol = 'chatgpt_oauth' AND base_url IS NULL AND api_key IS NULL
             AND access_token IS NOT NULL AND refresh_token IS NOT NULL AND last_refresh_at IS NOT NULL)
-        OR (protocol IN ('codex_api', 'deepseek_responses') AND base_url IS NOT NULL AND api_key IS NOT NULL
+        OR (protocol IN ('codex_api', 'deepseek_responses', 'gemini_interactions') AND base_url IS NOT NULL AND api_key IS NOT NULL
             AND access_token IS NULL AND refresh_token IS NULL AND id_token IS NULL AND expires_at IS NULL
             AND last_refresh_at IS NULL AND account_id IS NULL AND email IS NULL AND subscription_plan IS NULL)
+    ),
+    CONSTRAINT chk_cloud_providers_gemini_store CHECK (
+        (protocol = 'gemini_interactions') = (gemini_store IS NOT NULL)
+        AND (protocol <> 'gemini_interactions' OR base_url = 'https://generativelanguage.googleapis.com/v1beta')
     )
 );
 

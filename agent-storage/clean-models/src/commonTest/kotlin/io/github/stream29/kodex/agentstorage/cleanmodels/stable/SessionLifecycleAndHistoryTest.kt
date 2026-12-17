@@ -77,6 +77,7 @@ val sessionLifecycleAndHistoryTest by testSuite {
                 AgentCommitType.EventSchedule,
                 AgentCommitType.EventTerminalExited,
                 AgentCommitType.EventSubagentCompleted,
+                AgentCommitType.EventSubagentAsk,
             ),
             AgentCommitType.InboundSteerTypes,
         )

@@ -696,6 +696,7 @@ private fun executionWarningDetail(
         is RuntimeRunnerConfiguration.Unselected -> return null
         is RuntimeRunnerConfiguration.Acp -> runner.unavailableReason ?: reason as? ExecutionUnavailableReason.AcpClientUnavailable
         is RuntimeRunnerConfiguration.Responses -> runner.unavailableReason ?: reason as? ExecutionUnavailableReason.ProviderUnavailable
+        is RuntimeRunnerConfiguration.Gemini -> runner.unavailableReason ?: reason as? ExecutionUnavailableReason.ProviderUnavailable
         null -> reason
     } ?: return null
     return when (effectiveReason) {
@@ -719,6 +720,7 @@ internal fun sessionHeaderModelSummary(
     is AgentRunnerSettings.Responses -> runtimeConfigurationLabel(
         runner.providerConfig.model, runner.reasoning.effort, runner.providerConfig.serviceTier,
     )
+    is AgentRunnerSettings.Gemini -> runner.providerConfig.model.value
     is AgentRunnerSettings.Acp -> {
         val id = runner.providerConfig.clientConfigId
         val client = runtimeConfiguration?.acpClients?.firstOrNull { it.id == id }

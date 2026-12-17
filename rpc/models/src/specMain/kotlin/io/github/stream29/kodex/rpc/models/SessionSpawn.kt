@@ -4,7 +4,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import kotlinx.serialization.Serializable
 
 /** A claimed invocation must match a live Agent owner on the backend accepting the request. */
@@ -16,7 +15,6 @@ public data class SessionSpawnSource(public val agentId: AgentId, public val inv
 public data class SessionSpawnRequest(
     public val cwd: AgentCwd? = null,
     public val providerConfig: AgentProviderSelection? = null,
-    public val requestUserInputMode: RequestUserInputMode? = null,
     public val source: SessionSpawnSource? = null,
 )
 

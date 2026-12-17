@@ -425,6 +425,7 @@ private fun ResultSet.readPages(
             runnerKind = when (provider) {
                 is AgentProviderConfig.Acp -> SessionRunnerKind.Acp
                 is AgentProviderConfig.Responses -> SessionRunnerKind.Responses
+                is AgentProviderConfig.Gemini -> SessionRunnerKind.Gemini
             },
             environmentId = environmentId,
             cwd = getString(5),

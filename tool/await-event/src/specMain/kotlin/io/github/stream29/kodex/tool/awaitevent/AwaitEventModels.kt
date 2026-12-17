@@ -205,6 +205,9 @@ public data class AwaitEventOutput(
     @SerialName("delivery_failed_reason") public val deliveryFailedReason: String? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("interrupted") public val interrupted: Boolean = false,
+    /** Original explicit targets, still usable after a mailbox interruption. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("event_ids") public val eventIds: List<String>? = null,
 )
 
 @Serializable

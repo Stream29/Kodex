@@ -28,6 +28,8 @@ import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
+import io.github.stream29.kodex.app.settings.contract.builtInModels
 import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiAction
@@ -49,7 +51,6 @@ import io.github.stream29.kodex.openai.ModelFieldSource
 import io.github.stream29.kodex.openai.ModelOverrideWarning
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
-import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.openai.matchesModelPattern
 import io.github.stream29.kodex.openai.parseHumanTokenCount
 import io.github.stream29.kodex.openai.projectEffectiveModel
@@ -336,6 +337,18 @@ private fun ProviderDetailContent(
         // 1. Connection
         renderer.Section("Connection") {
             when (provider.protocol) {
+                ProviderProtocol.GeminiInteractions -> {
+                    UiText("Protocol: Gemini Interactions (official Google API)", UiTextRole.Supporting)
+                    UiText("Remote interaction storage: ${if (provider.geminiStore == true) "On" else "Off"}")
+                    UiProse(GeminiStorageDisclosure, UiTextRole.Supporting)
+                    renderer.Action(
+                        label = "Edit connection…",
+                        onClick = { viewModel.openEditConnection(provider.id) },
+                        enabled = !state.detailUpdating,
+                        autoFocus = false,
+                        role = UiActionRole.Normal,
+                    )
+                }
                 ProviderProtocol.CodexApi, ProviderProtocol.DeepSeekResponses -> {
                     UiText("Protocol: ${provider.protocol.displayLabel()}", UiTextRole.Supporting)
                     UiText("Base URL: ${provider.baseUrl ?: "(not set)"}")
@@ -486,47 +499,49 @@ private fun ProviderDetailContent(
         // 4. Models (visible only when LLM is enabled)
         if (llmEnabled) {
             renderer.Section("Models") {
-                ModelCatalogStatusContent(
-                    state = ModelCatalogSettingsState(
-                        status = entry.catalogStatus,
-                        refreshing = refreshState?.refreshing == true,
-                        lastRefreshOutcome = refreshState?.lastOutcome,
-                        retryAfterAt = refreshState?.retryAfterAt,
-                        statusLoadDiagnostic = refreshState?.error,
-                    ),
-                    onRefresh = { viewModel.refreshProviderModels(provider.id) },
-                )
-
-                // Extra model IDs
-                renderer.SectionHeader("Extra model IDs") {
-                    renderer.Action(
-                        label = "+ Add model ID",
-                        onClick = { viewModel.openAddExtraModel(provider.id) },
-                        enabled = !state.detailUpdating,
-                        autoFocus = false,
-                        role = UiActionRole.Normal,
-                    )
-                }
-                if (provider.extraModelIds.isEmpty()) {
-                    UiText(
-                        "No extra model IDs configured. Add exact model slugs not returned by /models.",
-                        UiTextRole.Supporting,
-                    )
+                if (provider.protocol == ProviderProtocol.GeminiInteractions) {
+                    UiText("Built-in Gemini Interactions catalog", UiTextRole.Supporting)
                 } else {
-                    for (modelId in provider.extraModelIds) {
-                        key(modelId.value) {
-                            renderer.Entry(
-                                label = modelId.value,
-                                supportingText = "Appended to base catalog. Click to remove.",
-                                trailingText = "Remove",
-                                enabled = !state.detailUpdating,
-                            ) {
-                                viewModel.removeExtraModelId(provider.id, modelId)
+                    ModelCatalogStatusContent(
+                        state = ModelCatalogSettingsState(
+                            status = entry.catalogStatus,
+                            refreshing = refreshState?.refreshing == true,
+                            lastRefreshOutcome = refreshState?.lastOutcome,
+                            retryAfterAt = refreshState?.retryAfterAt,
+                            statusLoadDiagnostic = refreshState?.error,
+                        ),
+                        onRefresh = { viewModel.refreshProviderModels(provider.id) },
+                    )
+
+                    renderer.SectionHeader("Extra model IDs") {
+                        renderer.Action(
+                            label = "+ Add model ID",
+                            onClick = { viewModel.openAddExtraModel(provider.id) },
+                            enabled = !state.detailUpdating,
+                            autoFocus = false,
+                            role = UiActionRole.Normal,
+                        )
+                    }
+                    if (provider.extraModelIds.isEmpty()) {
+                        UiText(
+                            "No extra model IDs configured. Add exact model slugs not returned by /models.",
+                            UiTextRole.Supporting,
+                        )
+                    } else {
+                        for (modelId in provider.extraModelIds) {
+                            key(modelId.value) {
+                                renderer.Entry(
+                                    label = modelId.value,
+                                    supportingText = "Appended to base catalog. Click to remove.",
+                                    trailingText = "Remove",
+                                    enabled = !state.detailUpdating,
+                                ) {
+                                    viewModel.removeExtraModelId(provider.id, modelId)
+                                }
                             }
                         }
                     }
                 }
-
                 // Override rules
                 renderer.SectionHeader("Override rules") {
                     renderer.Action(
@@ -564,7 +579,7 @@ private fun ProviderDetailContent(
                         baseModel = base,
                         rules = provider.modelOverrides,
                         catalogSource = entry.catalogStatus.source,
-                        builtInCatalog = provider.protocol.responsesProtocol.builtInCatalog,
+                        builtInCatalog = provider.protocol.builtInModels(),
                     )
                 }
                 val changedProjections = projections.filter { it.hasOverrideChange }
@@ -795,7 +810,11 @@ private fun AddApiKeyModal(
                     viewModel.updateAddApiKeyDraft(dialog.token) { it.copy(label = value) }
                 },
             )
-            renderer.TextField(
+            if (draft.protocol == ProviderProtocol.GeminiInteractions) {
+                renderer.GeminiStorageChoice(draft.geminiStore, editable) { store ->
+                    viewModel.updateAddApiKeyDraft(dialog.token) { it.copy(geminiStore = store) }
+                }
+            } else renderer.TextField(
                 token = "add-api-key-baseurl-${dialog.token}",
                 label = "Base URL",
                 value = draft.baseUrl,
@@ -900,7 +919,11 @@ private fun EditConnectionModal(
                 },
             )
             if (draft.protocol.isApiKey) {
-                renderer.TextField(
+                if (draft.protocol == ProviderProtocol.GeminiInteractions) {
+                    renderer.GeminiStorageChoice(draft.geminiStore, editable) { store ->
+                        viewModel.updateConnectionDraft(dialog.token) { it.copy(geminiStore = store) }
+                    }
+                } else renderer.TextField(
                     token = "edit-conn-baseurl-${dialog.token}-${dialog.expectedGeneration}",
                     label = "Base URL",
                     value = draft.baseUrl,
@@ -1199,13 +1222,13 @@ private fun RuleLivePreviewSection(
                     baseModel = base,
                     rules = baselineRules,
                     catalogSource = entry.catalogStatus.source,
-                    builtInCatalog = entry.provider.protocol.responsesProtocol.builtInCatalog,
+                    builtInCatalog = entry.provider.protocol.builtInModels(),
                 )
                 val after = projectEffectiveModel(
                     baseModel = base,
                     rules = previewRules,
                     catalogSource = entry.catalogStatus.source,
-                    builtInCatalog = entry.provider.protocol.responsesProtocol.builtInCatalog,
+                    builtInCatalog = entry.provider.protocol.builtInModels(),
                 )
                 UiText("${base.slug.value}: ${formatProjectionDiff(before, after)}")
                 for (warning in after.warnings) {
@@ -1438,6 +1461,20 @@ private fun buildSummaryModelOptions(
 private fun ProviderSummary.overviewIdentity(): String = when (protocol) {
     ProviderProtocol.ChatGptOAuth -> oauthIdentityLabel()
     ProviderProtocol.CodexApi, ProviderProtocol.DeepSeekResponses -> extractUrlHost(baseUrl) ?: protocol.displayLabel()
+    ProviderProtocol.GeminiInteractions -> "Official Google API"
+}
+
+@Composable
+private fun SettingsRenderer.GeminiStorageChoice(store: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+    Item(label = "Google interaction storage", supportingText = GeminiStorageDisclosure, enabled = enabled) {
+        InlineToggle(
+            label = "Store interactions at Google",
+            contentDescription = "Store interactions at Google",
+            checked = store,
+            onChange = onChange,
+            enabled = enabled,
+        )
+    }
 }
 
 private fun ProviderSummary.overviewBadge(entry: ProviderCatalogEntry): String {

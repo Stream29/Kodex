@@ -3,15 +3,17 @@ package io.github.stream29.kodex.app.runtimeconfiguration
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 
 public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): List<RuntimeMenuControl> {
     if (state.closed) return emptyList()
     val runner = state.runner
     val responses = runner as? RuntimeRunnerConfiguration.Responses
+    val gemini = runner as? RuntimeRunnerConfiguration.Gemini
     val acp = runner as? RuntimeRunnerConfiguration.Acp
     val environmentId = state.effectiveEnvironmentId.ifEmpty {
         (runner as? RuntimeRunnerConfiguration.Unselected)?.environmentId.orEmpty()
@@ -32,10 +34,17 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
         is RuntimeRunnerConfiguration.Acp -> acpTriggerLabel(
             runner, activeClient ?: state.acpClients.firstOrNull { it.id == runner.clientConfigId }, acpUnavailable, acpOffline,
         )
+        is RuntimeRunnerConfiguration.Gemini -> {
+            val provider = state.providerOptions.firstOrNull { it.providerId == runner.providerId }
+            val storage = provider?.geminiStore?.let { if (it) " · Google storage on" else " · Google storage off" }.orEmpty()
+            if (runner.unavailableReason != null) "${runner.model.value} (unavailable)" else runner.model.value + storage
+        }
         is RuntimeRunnerConfiguration.Unselected -> "Select provider"
     }
     val roots = buildList {
-        state.providerOptions.forEach { add(buildResponsesRoot(it, responses)) }
+        state.providerOptions.forEach {
+            add(if (it.protocol == ProviderProtocol.GeminiInteractions) buildGeminiRoot(it, gemini) else buildResponsesRoot(it, responses))
+        }
         clients.forEach { client ->
             add(buildAcpRoot(client, acp?.takeIf { it.clientConfigId == client.id }))
         }
@@ -47,10 +56,35 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
             triggerLabel = triggerLabel,
             roots = roots,
             warning = runner is RuntimeRunnerConfiguration.Unselected || responses?.unavailableReason != null ||
-                acpUnavailable || acpOffline || acp?.probeError != null,
+                gemini?.unavailableReason != null || acpUnavailable || acpOffline || acp?.probeError != null,
         ))
-        if (responses != null) add(questionsControl(responses.requestUserInputMode))
     }
+}
+
+private fun buildGeminiRoot(
+    provider: RuntimeConfigurationProviderOption,
+    runner: RuntimeRunnerConfiguration.Gemini?,
+): RuntimeMenuOption.Branch {
+    val active = runner?.takeIf { it.providerId == provider.providerId }
+    val storage = provider.geminiStore?.let { if (it) " (Google storage on)" else " (Google storage off)" }.orEmpty()
+    return RuntimeMenuOption.Branch(
+        key = provider.providerId,
+        label = provider.label + storage,
+        selected = active != null,
+        initialChildKey = active?.model ?: provider.defaultModel ?: provider.providerId,
+        enabled = provider.models.isNotEmpty(),
+        children = {
+            provider.models.map { row ->
+                RuntimeMenuOption.Leaf(
+                    key = row.model,
+                    label = row.model.value,
+                    selected = active?.model == row.model,
+                    selection = RuntimeMenuSelection.GeminiModel(provider.providerId, row.model),
+                    description = GeminiStorageDisclosure,
+                )
+            }
+        },
+    )
 }
 
 public actual fun RuntimeMenuControl.Picker.toMenuOptions(): List<RuntimeMenuOption.Leaf> =
@@ -81,11 +115,6 @@ public actual fun formatResponsesTriggerLabel(
     }
 }
 
-public actual fun formatRequestUserInputModeLabel(mode: RequestUserInputMode): String = when (mode) {
-    RequestUserInputMode.AskUser -> "ask user"
-    RequestUserInputMode.NoQuestion -> "no question"
-}
-
 private fun buildResponsesRoot(
     provider: RuntimeConfigurationProviderOption,
     responses: RuntimeRunnerConfiguration.Responses?,
@@ -104,22 +133,6 @@ private fun buildResponsesRoot(
         enabled = first != null,
     )
 }
-
-private fun questionsControl(current: RequestUserInputMode): RuntimeMenuControl.Picker =
-    RuntimeMenuControl.Picker(
-        id = "questions_mode",
-        fieldLabel = "Questions",
-        triggerLabel = formatRequestUserInputModeLabel(current),
-        choices = RequestUserInputMode.entries.map { mode ->
-            RuntimePickerChoice(
-                key = mode.name,
-                label = formatRequestUserInputModeLabel(mode),
-                selected = mode == current,
-                selection = RuntimeMenuSelection.QuestionsMode(mode),
-            )
-        },
-        enabled = true,
-    )
 
 private fun buildModelBranches(
     providerId: String,

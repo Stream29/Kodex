@@ -30,6 +30,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
+import io.github.stream29.kodex.rpc.server.BackendStopping
 import io.github.stream29.kodex.rpc.server.CloudAccessOperations
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
 import io.ktor.http.ContentType
@@ -80,6 +81,8 @@ internal class BusinessRejected(
 
 internal fun rejectBusiness(code: BusinessErrorCode, message: String? = null, cause: Throwable? = null): Nothing =
     throw BusinessRejected(code, BusinessEffect.NotApplied, message = message, cause = cause)
+
+private class BusinessResponseInterrupted(cause: Throwable) : Exception(cause)
 
 internal fun interface BusinessAuthenticator {
     suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity
@@ -184,7 +187,7 @@ internal class CloudBusinessRoutes(
             }
             val status = HttpStatusCode.fromValue(spec.successStatus)
             if (status == HttpStatusCode.NoContent) {
-                observation.respond(call, 0) { respond(status) }
+                observation.respond(call, 0, successfulStatus = status.value) { respond(status) }
             } else {
                 val json = spec.encodeValue(value)
                 val responseBytes = spec.budget.responseBytes
@@ -192,7 +195,7 @@ internal class CloudBusinessRoutes(
                     throw BusinessRejected(BusinessErrorCode.RESPONSE_LIMIT, message = "Response exceeds $responseBytes bytes.")
                 }
                 val payload = json.encodeToByteArray()
-                observation.respond(call, payload.size.toLong()) {
+                observation.respond(call, payload.size.toLong(), successfulStatus = status.value) {
                     respond(BusinessJsonContent(payload, status, { abortBusinessTransport(it) }, observation::writeCompleted))
                 }
             }
@@ -248,20 +251,17 @@ internal class CloudBusinessRoutes(
                 try {
                     observation.inContext { call.serve(observation) }
                 } catch (failure: CancellationException) {
-                    observation.finish(BusinessOutcome.Cancelled, call.response.status()?.value)
+                    if (observation.isWriteInterrupted(call, failure)) observation.finishInterrupted(call)
+                    else observation.finish(BusinessOutcome.Cancelled, call.response.status()?.value)
                     throw failure
                 } catch (failure: Exception) {
-                    val committed = call.response.isCommitted
-                    if (observation.writingResponse && call.isDisconnectedWrite(failure)) {
-                        observation.finish(BusinessOutcome.Cancelled, call.response.status()?.value)
+                    if (observation.isWriteInterrupted(call, failure)) {
+                        observation.finishInterrupted(call)
                         return@handle
                     }
                     val error = observation.classifyBusinessFailure(failure)
-                    if (sse) {
-                        observation.finishFailure(failure, error, if (committed) call.response.status()?.value else error.code.status)
-                    }
                     try {
-                        if (!committed) {
+                        if (!call.response.isCommitted && !call.peerClosed()) {
                             val payload = BusinessJson.encode(BusinessError.serializer(), error).encodeToByteArray()
                             observation.respond(call, payload.size.toLong()) {
                                 call.respondBytes(
@@ -269,11 +269,26 @@ internal class CloudBusinessRoutes(
                                 )
                             }
                         }
+                    } catch (cancelled: CancellationException) {
+                        observation.isWriteInterrupted(call, cancelled)
+                        throw cancelled
+                    } catch (writeFailure: Exception) {
+                        if (!observation.isWriteInterrupted(call, writeFailure)) {
+                            businessFailureLogger.error(writeFailure.forDiagnosticLog()) {
+                                "$id could not write business error response (requestId=$requestId)"
+                            }
+                            runCatching { call.abortBusinessTransport(writeFailure) }.onFailure {
+                                businessFailureLogger.debug(it.forDiagnosticLog()) {
+                                    "$id could not abort the response transport (requestId=$requestId)"
+                                }
+                            }
+                        }
                     } finally {
                         observation.finishFailure(failure, error, call.response.status()?.value ?: error.code.status)
                     }
                 } finally {
-                    observation.finish(observation.responseOutcome(call.peerClosed()), call.response.status()?.value)
+                    if (observation.isWriteInterrupted(call)) observation.finishInterrupted(call)
+                    else observation.finish(observation.responseOutcome(), call.response.status()?.value)
                 }
             }
         }
@@ -363,17 +378,15 @@ private class BusinessJsonContent(
     override val contentLength: Long = payload.size.toLong()
     override suspend fun writeTo(channel: ByteWriteChannel) {
         val writeStart = TimeSource.Monotonic.markNow()
-        var writeFailure: Throwable? = null
         try {
             channel.writeBusinessBytes(payload)
         } catch (failure: Exception) {
-            writeFailure = failure
+            onWriteComplete(writeStart.elapsedNow().inWholeMilliseconds, failure)
             channel.cancel(failure)
-            abort(failure)
+            runCatching { abort(failure) }.onFailure { if (it !== failure) failure.addSuppressed(it) }
             throw failure
-        } finally {
-            onWriteComplete(writeStart.elapsedNow().inWholeMilliseconds, writeFailure)
         }
+        onWriteComplete(writeStart.elapsedNow().inWholeMilliseconds, null)
     }
 }
 
@@ -406,7 +419,7 @@ internal data class BusinessIoTiming(
     val write: Duration = BusinessSseWriteTimeout,
 )
 
-internal enum class BusinessStage { Auth, Admission, Handler, Daemon, FirstSse, SseTerminalWrite, End }
+internal enum class BusinessStage { Auth, Admission, Handler, Daemon, FirstSse, SseTerminalWrite, ResponseWrite, End }
 internal enum class BusinessOutcome { Ok, Error, Timeout, Revoked, Expired, SlowWriter, Eof, Cancelled }
 
 internal data class BusinessObservationEvent(
@@ -428,6 +441,7 @@ internal data class BusinessObservationEvent(
     val writeToMs: Long? = null,
     val respondMs: Long? = null,
     val writeFailure: String? = null,
+    val effect: BusinessEffect? = null,
 )
 
 private val businessLogger = KotlinLogging.logger {}
@@ -436,15 +450,19 @@ private fun formatBusinessObservation(event: BusinessObservationEvent, slow: Boo
     "business operation=${event.operation} route=${event.route} requestId=${event.requestId} " +
         "stage=${event.stage} outcome=${event.outcome} elapsedMs=${event.elapsedMs} status=${event.status} code=${event.code}" +
         (event.sseLimit?.let { " sseLimit=$it" } ?: "") +
-        if (event.stage == BusinessStage.End && event.proto != null &&
-            (event.outcome != BusinessOutcome.Ok || slow)
-        ) {
-            " proto=${event.proto} enc=${event.enc ?: "identity"} " +
-                "responseBytes=${event.responseBytes ?: 0} writeToMs=${event.writeToMs ?: 0} " +
-                "respondMs=${event.respondMs ?: 0} writeFailure=${event.writeFailure ?: "none"}"
-        } else {
-            ""
+        (event.effect?.let { " effect=${it.wireName()}" } ?: "") +
+        when {
+            event.stage == BusinessStage.ResponseWrite -> " writeFailure=${event.writeFailure}"
+            event.stage == BusinessStage.End && event.proto != null &&
+                (event.outcome != BusinessOutcome.Ok || slow) ->
+                " proto=${event.proto} enc=${event.enc ?: "identity"} " +
+                    "responseBytes=${event.responseBytes ?: 0} writeToMs=${event.writeToMs ?: 0} " +
+                    "respondMs=${event.respondMs ?: 0} writeFailure=${event.writeFailure ?: "none"}"
+            else -> ""
         }
+
+private fun BusinessEffect.wireName(): String =
+    if (this == BusinessEffect.NotApplied) "not_applied" else name.lowercase()
 
 internal fun logBusinessObservation(event: BusinessObservationEvent) {
     val slow = event.elapsedMs >= 1_000L || (event.respondMs ?: 0L) >= 1_000L
@@ -461,6 +479,7 @@ internal fun logBusinessObservation(event: BusinessObservationEvent) {
         BusinessStage.Handler,
         BusinessStage.Daemon,
         BusinessStage.FirstSse -> businessLogger.debug { formatBusinessObservation(event, slow) }
+        BusinessStage.ResponseWrite -> businessLogger.info { formatBusinessObservation(event, slow) }
         BusinessStage.End -> when {
             event.outcome != BusinessOutcome.Ok &&
                 event.outcome != BusinessOutcome.Eof &&
@@ -501,8 +520,9 @@ internal class BusinessObservation(
     private var responseByteCount: Long? = null
     private var writeDurationMs: Long? = null
     private var responseDurationMs: Long? = null
-    private var writerFailure: String? = null
-    private val jettyWriteFailure = AtomicReference<String?>(null)
+    private val writerFailure = AtomicReference<Throwable?>(null)
+    private val writeInterrupted = AtomicReference<Throwable?>(null)
+    private var successfulResponseStatus: Int? = null
     private var observingJettyWrite = false
     private val telemetry = CloudTelemetry.active()
     private val serverSpan = telemetry?.tracer?.spanBuilder("HTTP $method $pathTemplate")
@@ -530,35 +550,51 @@ internal class BusinessObservation(
     }
 
     fun observeWriteFailure(failure: Throwable) {
-        if (writerFailure == null) {
-            writerFailure = failure.businessDiagnostic().singleLineDiagnostic()
+        if (failure.isClosedBusinessTransport()) {
+            recordWriteInterruption(failure)
+        } else if (writerFailure.compareAndSet(null, failure)) {
             businessFailureLogger.debug(failure.forDiagnosticLog()) { "$operation response write failed (requestId=$requestId)" }
+        }
+    }
+
+    private fun recordWriteInterruption(failure: Throwable) {
+        if (writeInterrupted.compareAndSet(null, failure)) {
+            record(BusinessStage.ResponseWrite, BusinessOutcome.Cancelled, start, writeFailure = failure)
         }
     }
 
     fun observeTransport(call: RoutingCall, streamJob: Job? = null) {
         if (!observingJettyWrite) {
             call.observeJettyWriteFailure { failure ->
+                observeWriteFailure(failure)
                 // Jetty delivers a reset during a pending write to its callback instead of the
                 // request failure listener. The SSE producer may already be waiting for an update.
                 streamJob?.cancel(CancellationException("Client disconnected", failure))
-                if (jettyWriteFailure.compareAndSet(null, failure.businessDiagnostic().singleLineDiagnostic())) {
-                    businessFailureLogger.debug(failure.forDiagnosticLog()) { "$operation Jetty write failed (requestId=$requestId)" }
-                }
             }
             observingJettyWrite = true
         }
     }
 
-    suspend fun respond(call: RoutingCall, bytes: Long, send: suspend () -> Unit) {
+    suspend fun respond(
+        call: RoutingCall,
+        bytes: Long?,
+        successfulStatus: Int? = null,
+        writeOnly: Boolean = true,
+        send: suspend () -> Unit,
+    ) {
         observeTransport(call)
-        if (proto == null) return send()
+        successfulResponseStatus = successfulStatus
         responseByteCount = bytes
         val begin = TimeSource.Monotonic.markNow()
         try {
             send()
-        } catch (failure: ChannelWriteException) {
-            observeWriteFailure(failure)
+        } catch (failure: Exception) {
+            if (writeOnly && (failure.isClosedBusinessTransport() || call.isDisconnectedWrite(failure))) {
+                recordWriteInterruption(failure)
+                if (failure !is CancellationException) throw BusinessResponseInterrupted(failure)
+            } else if (writeOnly && failure !is CancellationException) {
+                observeWriteFailure(failure)
+            }
             throw failure
         } finally {
             responseDurationMs = begin.elapsedNow().inWholeMilliseconds
@@ -566,13 +602,28 @@ internal class BusinessObservation(
         }
     }
 
-    val writingResponse: Boolean get() = observingJettyWrite
-
-    fun responseOutcome(peerClosed: Boolean = false): BusinessOutcome = when {
-        peerClosed && observingJettyWrite -> BusinessOutcome.Cancelled
-        jettyWriteFailure.get() != null || writerFailure != null -> BusinessOutcome.Error
-        else -> BusinessOutcome.Ok
+    fun isWriteInterrupted(call: RoutingCall, failure: Exception? = null): Boolean {
+        if (!observingJettyWrite) return false
+        if (failure == null) return writeInterrupted.get() != null
+        val interruption = writeInterrupted.get()
+        if (failure.businessFailureCauses().any { it is BusinessResponseInterrupted || it === interruption }) return true
+        if (!call.peerClosed()) return false
+        // A concurrent business exception must not be replaced by a generic peer-close signal.
+        if (failure !is CancellationException &&
+            failure.businessFailureCauses().none { it is ChannelWriteException }) return false
+        recordWriteInterruption(failure)
+        return true
     }
+
+    fun finishInterrupted(call: RoutingCall) {
+        finish(
+            if (successfulResponseStatus != null) BusinessOutcome.Ok else BusinessOutcome.Cancelled,
+            call.response.status()?.value,
+        )
+    }
+
+    fun responseOutcome(): BusinessOutcome =
+        if (writerFailure.get() != null) BusinessOutcome.Error else BusinessOutcome.Ok
 
     fun commandAdmitted() { admitted = true }
 
@@ -598,10 +649,16 @@ internal class BusinessObservation(
         record(BusinessStage.FirstSse, BusinessOutcome.Ok, handshake ?: start, 200)
     }
 
-    fun finish(outcome: BusinessOutcome, status: Int?, code: BusinessErrorCode? = null, sseLimit: BusinessSseLimitReason? = null) {
+    fun finish(
+        outcome: BusinessOutcome,
+        status: Int?,
+        code: BusinessErrorCode? = null,
+        sseLimit: BusinessSseLimitReason? = null,
+        effect: BusinessEffect? = null,
+    ) {
         if (!terminal) {
             terminal = true
-            record(BusinessStage.End, outcome, start, status, code, sseLimit)
+            record(BusinessStage.End, outcome, start, status, code, sseLimit, effect)
             status?.let { serverSpan?.setAttribute("http.response.status_code", it.toLong()) }
             if (status != null && status >= 500) serverSpan?.setStatus(StatusCode.ERROR)
             serverSpan?.setAttribute("kodex.outcome", outcome.name.lowercase())
@@ -633,6 +690,7 @@ internal class BusinessObservation(
             status,
             error.code,
             (failure as? BusinessRejected)?.sseLimit,
+            error.effect,
         )
     }
 
@@ -664,6 +722,8 @@ internal class BusinessObservation(
     private fun record(
         stage: BusinessStage, outcome: BusinessOutcome, since: TimeMark,
         status: Int? = null, code: BusinessErrorCode? = null, sseLimit: BusinessSseLimitReason? = null,
+        effect: BusinessEffect? = null,
+        writeFailure: Throwable? = null,
     ) {
         if (serverSpan?.isRecording == true) {
             val attributes = io.opentelemetry.api.common.Attributes.builder()
@@ -671,6 +731,7 @@ internal class BusinessObservation(
                 .put("kodex.outcome", outcome.name.lowercase())
             status?.let { attributes.put("http.response.status_code", it.toLong()) }
             code?.let { attributes.put("error.code", it.name.lowercase()) }
+            effect?.let { attributes.put("kodex.effect", it.wireName()) }
             serverSpan.addEvent("business.observation", attributes.build())
         }
         val event = BusinessObservationEvent(
@@ -691,9 +752,10 @@ internal class BusinessObservation(
                 responseBytes = if (stage == BusinessStage.End) responseByteCount else null,
                 writeToMs = if (stage == BusinessStage.End) writeDurationMs else null,
                 respondMs = if (stage == BusinessStage.End) responseDurationMs else null,
-                writeFailure = if (stage == BusinessStage.End && outcome != BusinessOutcome.Ok) {
-                    jettyWriteFailure.get() ?: writerFailure ?: "none"
-                } else null,
+                writeFailure = (writeFailure ?: if (stage == BusinessStage.End) {
+                    writeInterrupted.get() ?: writerFailure.get()
+                } else null)?.businessDiagnostic()?.singleLineDiagnostic(),
+                effect = effect,
         )
         if (telemetry != null && spanContext != null) {
             telemetry.observe(event, spanContext, handshake?.elapsedNow()?.inWholeNanoseconds?.div(1e9))
@@ -725,6 +787,8 @@ internal fun classifyBusinessException(
 ): BusinessError {
     val rejection = if (failure is IllegalArgumentException) failure.cause as? GlobalOperationRejected else null
     val (code, domainEffect) = when (failure) {
+        is BackendStopping -> BusinessErrorCode.UNAVAILABLE to
+            if (failure.operationNotStarted) BusinessEffect.NotApplied else BusinessEffect.Unknown
         is BusinessRejected -> failure.code to failure.effect
         is BusinessSubscriptionStopped -> failure.reason.code to null
         is PostgresFailure -> BusinessErrorCode.UNAVAILABLE to null

@@ -137,11 +137,15 @@ public fun ProviderProtocol.displayLabel(): String = when (this) {
     ProviderProtocol.ChatGptOAuth -> "ChatGPT OAuth"
     ProviderProtocol.CodexApi -> "Codex API"
     ProviderProtocol.DeepSeekResponses -> "DeepSeek Responses"
+    ProviderProtocol.GeminiInteractions -> "Gemini Interactions"
 }
 
 public fun ProviderProtocol.compactionKinds(): List<CompactionStrategyKind> =
-    if (this == ProviderProtocol.DeepSeekResponses) CompactionStrategyKind.entries - CompactionStrategyKind.RemoteV2
-    else CompactionStrategyKind.entries
+    when (this) {
+        ProviderProtocol.GeminiInteractions -> listOf(CompactionStrategyKind.Disabled)
+        ProviderProtocol.DeepSeekResponses -> CompactionStrategyKind.entries - CompactionStrategyKind.RemoteV2
+        else -> CompactionStrategyKind.entries
+    }
 
 /** The opening action fixes the protocol for the lifetime of the dialog. */
 public data class AddApiKeyDraft(
@@ -150,9 +154,12 @@ public data class AddApiKeyDraft(
     public val baseUrl: String = protocol.defaultBaseUrl.orEmpty(),
     public val apiKey: String = "",
     public val capabilities: Set<ProviderCapability> = setOf(ProviderCapability.Llm),
-    public val compactionKind: CompactionStrategyKind = CompactionStrategyKind.LocalSummary,
+    public val compactionKind: CompactionStrategyKind = if (protocol == ProviderProtocol.GeminiInteractions) {
+        CompactionStrategyKind.Disabled
+    } else CompactionStrategyKind.LocalSummary,
     public val summaryModel: String = "",
     public val imageModel: String = "",
+    public val geminiStore: Boolean = true,
 ) {
     override fun toString(): String = "AddApiKeyDraft(protocol=$protocol)"
 }
@@ -163,6 +170,7 @@ public data class ConnectionDraft(
     public val label: String = "",
     public val baseUrl: String = "",
     public val apiKey: String = "",
+    public val geminiStore: Boolean = true,
 ) {
     override fun toString(): String = "ConnectionDraft(protocol=$protocol)"
 }

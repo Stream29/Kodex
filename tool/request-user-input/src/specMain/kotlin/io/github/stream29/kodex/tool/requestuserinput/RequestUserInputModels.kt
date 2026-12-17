@@ -3,14 +3,14 @@ package io.github.stream29.kodex.tool.requestuserinput
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-/** Arguments for creating a structured user-input prompt (`kodex ask create` / `AgentRuntimeRpc.createAskUser`). */
+/** Arguments for `kodex ask create`: the user's input is requested by root Agents, the direct parent's by subagents. */
 @Serializable
 public data class RequestUserInputArgs(
     public val questions: List<RequestUserInputQuestion>,
     /**
      * Retained optional metadata for wire compatibility. This host does not
      * install an auto-resolution timer or generate answers on timeout; every
-     * question waits for explicit user input even when this value is supplied.
+     * question requires an explicit answer even when this value is supplied.
      * New requests should omit it.
      */
     @SerialName("autoResolutionMs")

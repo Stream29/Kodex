@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.openai.normalizeEffort
@@ -20,7 +21,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.availableReasoningEfforts
 import io.github.stream29.kodex.openai.availableServiceTiers
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
@@ -41,7 +41,6 @@ internal fun resolveAgentCreation(
     defaults: KodexNewSessionSettings,
     requestedCwd: AgentCwd?,
     requestedProvider: AgentProviderSelection?,
-    requestedInputMode: RequestUserInputMode?,
     soleOnlineEnvironment: String?,
     acpConfig: AcpClientConfig?,
     responsesProviderId: String?,
@@ -62,8 +61,16 @@ internal fun resolveAgentCreation(
             if (requestedProvider == null && source != null) config
             else config.copy(configOverrides = acpConfig.defaults + config.configOverrides)
         }
+        is AgentProviderConfig.Gemini -> {
+            val entry = catalog?.takeIf { it.provider.id == config.providerId }
+                ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
+            entry.chooseGemini(config.model) ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+        }
         is AgentProviderSelection.Responses -> {
             val id = responsesProviderId ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
+            if (catalog != null && catalog.provider.protocol.responsesProtocol == null) {
+                return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+            }
             if (catalog?.provider?.protocol == ProviderProtocol.DeepSeekResponses) {
                 catalog.chooseResponses(
                     model = config.model, reasoningEffort = config.reasoningEffort, serviceTier = config.serviceTier,
@@ -99,7 +106,6 @@ internal fun resolveAgentCreation(
         KodexAgentSettings(
             cwd = cwd,
             runner = AgentRunnerSettings.fresh(provider),
-            requestUserInputMode = requestedInputMode ?: source?.requestUserInputMode ?: defaults.requestUserInputMode,
         ),
         DirectoryQuery(
             directoryPath,
@@ -122,9 +128,11 @@ private fun selectProvider(
                 ?: (defaults.providerConfig as? AgentProviderSelection.Responses)?.providerId)
         }
         is AgentProviderConfig.Acp -> requested
+        is AgentProviderConfig.Gemini -> requested
         null -> when (inherited) {
             is AgentProviderConfig.Responses -> inherited.toSelection()
             is AgentProviderConfig.Acp -> inherited
+            is AgentProviderConfig.Gemini -> inherited
             null -> defaults.providerConfig
         }
     }
@@ -149,7 +157,6 @@ internal class AgentCreationResolver(
         source: KodexAgentSettings?,
         cwd: AgentCwd?,
         provider: AgentProviderSelection?,
-        mode: RequestUserInputMode?,
         models: (String?) -> List<ModelInfo>,
     ): AgentCreation {
         val defaults = defaults()
@@ -159,14 +166,18 @@ internal class AgentCreationResolver(
         val config = selectProvider(source, defaults, provider)
         val acp = (config as? AgentProviderConfig.Acp)?.let { acpService?.getClientConfig(it.clientConfigId) }
         val responses = config as? AgentProviderSelection.Responses
-        val catalog = responses?.let { resolveCatalog?.invoke(it.providerId) }
+        val catalog = when (config) {
+            is AgentProviderConfig.Acp -> null
+            is AgentProviderConfig.Gemini -> resolveCatalog?.invoke(config.providerId)
+            is AgentProviderSelection.Responses -> resolveCatalog?.invoke(config.providerId)
+        }
         val providerId = when {
             responses == null || responses.providerId?.isBlank() == true -> null
             resolveCatalog != null -> catalog?.provider?.id
             else -> resolveResponsesProvider(responses.providerId)
         }
         val decision = resolveAgentCreation(
-            source, defaults, cwd, provider, mode, fallbackEnvironment, acp,
+            source, defaults, cwd, provider, fallbackEnvironment, acp,
             providerId, catalog?.models ?: providerId?.let(models).orEmpty(), catalog,
         )
         if (decision !is AgentCreation.Ready) return decision
@@ -195,11 +206,10 @@ internal suspend fun readCreationSource(agents: AgentReadService, agentId: Agent
 internal data class CreationFacts(
     val cwd: AgentCwd,
     val provider: AgentProviderConfig,
-    val inputMode: RequestUserInputMode,
 )
 
 internal fun KodexAgentSettings.creationFacts(): CreationFacts =
-    CreationFacts(cwd, runner.providerConfig, requestUserInputMode)
+    CreationFacts(cwd, runner.providerConfig)
 
 /** The atomic child allocation writes snapshot zero directly. */
 @OptIn(ExperimentalUuidApi::class)

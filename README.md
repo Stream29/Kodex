@@ -66,16 +66,23 @@ for the full argument lists.
 ### Structured questions
 
 See `kodex ask create --help` and `kodex ask answer --help` for JSON fields
-and matching examples. Use `--json` or `--stdin`, not both. By default,
-`ask create` returns a receipt and the answer is delivered to the Agent's
-mailbox. Use `ask create --wait` to receive the answer in the same call;
-`ask wait` only observes an existing question.
+and matching examples. A root Agent asks the user; a subagent asks only
+its direct parent. A parent can ask its own parent or the user in a
+separate question. An answer is never forwarded automatically.
+
+By default, `ask create` returns a receipt and delivers the answer to the
+asking Agent's mailbox. Use `ask create --wait` to receive the answer in
+the same call; `ask wait` only observes an existing question.
+`ask list` in an Agent invocation lists pending questions from direct
+children. Users use `ask list --agent ROOT_ID` to see a root Agent's
+pending questions. Users can inspect child history but cannot answer
+child questions.
 
 For `ask get`, `ask answer`, and `ask wait`, pass the full `ask_id`
 (`AGENT:LOCAL`) without `--agent`. For `ask answer`, also pass
 `--expected-epoch` from the `expected_epoch` in the same receipt or query
-result. If creation's outcome is unknown, inspect `ask list` or `ask get`
-before creating another question.
+result. If creation's outcome is unknown, inspect `ask list --agent
+YOUR_AGENT_ID` or `ask get` before creating another question.
 
 ### Switching ACP clients and Responses providers
 

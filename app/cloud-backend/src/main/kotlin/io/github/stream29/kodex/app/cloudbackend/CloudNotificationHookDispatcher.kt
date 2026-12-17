@@ -288,7 +288,9 @@ internal class CloudNotificationHookDispatcher(
 
     private suspend fun resolveNotification(event: CloudNotificationHookEvent): Notification? {
         val agentId = event.agentId
-        val rootId = agents.getAgentRecord(agentId)?.rootAgentId ?: return null
+        val record = agents.getAgentRecord(agentId) ?: return null
+        if (event is CloudNotificationHookEvent.AskUserCreated && record.parentAgentId != null) return null
+        val rootId = record.rootAgentId
         val storage = agents.getAgentStorage(agentId) ?: return null
         return when (event) {
             is CloudNotificationHookEvent.TurnCompleted -> {

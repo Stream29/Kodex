@@ -11,7 +11,6 @@ import io.github.stream29.kodex.agentcontext.promptdsl.promptXml
 import io.github.stream29.kodex.env.workspace.qualifiedCwdOrNull
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseItem
 import kotlin.time.Clock
 import kotlinx.datetime.TimeZone
@@ -27,7 +26,7 @@ public actual fun AgentContextPrefix.render(): List<ResponseItem.HistoryItem> {
                 text("The daemon reached a context scan limit. Some instructions or skills may be missing.")
             }
         } else null,
-        renderToolCliInstructions(requestUserInputMode),
+        renderToolCliInstructions(),
         renderSharedPersistentInstructions(),
         if (agentPath.size >= 2) subagentHierarchyInstructions(agentPath) else null,
         availableSkills.takeIf { it.isNotEmpty() }?.render(),
@@ -104,10 +103,10 @@ internal fun List<AvailableSkill>.render(): String {
     }
 }
 
-internal fun renderToolCliInstructions(mode: RequestUserInputMode): String =
-    renderSharedKodexCliInstructions() + "\n\n" + renderBuiltInSessionRuntimeInstructions(mode)
+internal fun renderToolCliInstructions(): String =
+    renderSharedKodexCliInstructions() + "\n\n" + renderBuiltInSessionRuntimeInstructions()
 
-internal fun renderBuiltInSessionRuntimeInstructions(mode: RequestUserInputMode): String = buildString {
+internal fun renderBuiltInSessionRuntimeInstructions(): String = buildString {
     appendLine("<built_in_session_runtime_instructions>")
     appendLine(
         "Use the direct model tools advertised in this request. " +
@@ -129,29 +128,16 @@ internal fun renderBuiltInSessionRuntimeInstructions(mode: RequestUserInputMode)
     appendLine(
         "- When work is pending, use `await_event(message, timeout, event_ids?)` with a short, single-line `message` " +
             "and a positive integer `timeout` in seconds. Omit `event_ids` for your own mailbox notifications " +
-            "(background terminal exit, subagent completion, asynchronous answer, or schedule trigger). " +
+            "(background terminal exit, subagent question or completion, asynchronous answer, or schedule trigger). " +
             "For other events, including cross-session events, add the returned event IDs in `event_ids`. " +
             "Any listed event, a mailbox notification, or the timeout can wake you. " +
             "Never run `kodex event await` in `spawn_terminal` or another shell to suspend your own turn. " +
             "End your response instead only when work is complete and you are waiting for the user's next turn.",
     )
-    when (mode) {
-        RequestUserInputMode.AskUser -> {
-            appendLine(
-                "- Use `kodex ask create` to ask asynchronously, then `await_event` for the mailbox answer. " +
-                    "See `kodex ask create --help` for the JSON fields and examples. " +
-                    "If the outcome is unknown, inspect existing questions with `kodex ask list` or `kodex ask get` before creating another. " +
-                    "In scripts, `kodex ask create --wait` returns the answer directly; `kodex ask wait` only observes an existing question.",
-            )
-            appendLine(
-                "- Pass through a user-provided answer with `kodex ask answer ASK-ID --expected-epoch EPOCH --json JSON`; never invent one. " +
-                    "Use the full `ask_id` (`AGENT:LOCAL`) and `expected_epoch` from the same question. See `kodex ask answer --help` for the answer JSON.",
-            )
-        }
-        RequestUserInputMode.NoQuestion -> {
-            appendLine("- User questions are disabled (`NoQuestion` mode): do NOT ask the user questions or invoke external question prompts; proceed autonomously within existing authorization.")
-        }
-    }
+    appendLine(
+        "- Use `kodex ask create` asynchronously and pass its `resolved_event_id` to `await_event` " +
+            "if waiting for that question. Use `kodex ask get` to check the result.",
+    )
     appendLine("- `kodex agent status --agent \"\$KODEX_AGENT_ID\"`: Read UTC time, Agent configuration, and context-window token budget.")
     append("</built_in_session_runtime_instructions>")
 }

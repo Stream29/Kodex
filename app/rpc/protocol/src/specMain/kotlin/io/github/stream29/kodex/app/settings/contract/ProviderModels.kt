@@ -9,6 +9,7 @@ import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.applyModelOverrides
@@ -25,17 +26,34 @@ public enum class ProviderProtocol {
     @SerialName("chatgpt_oauth") ChatGptOAuth,
     @SerialName("codex_api") CodexApi,
     @SerialName("deepseek_responses") DeepSeekResponses,
+    @SerialName("gemini_interactions") GeminiInteractions,
     ;
 
     public val isApiKey: Boolean get() = this != ChatGptOAuth
-    public val defaultBaseUrl: String? get() = if (this == DeepSeekResponses) "https://api.deepseek.com" else null
-    public val responsesProtocol: OpenAiResponsesProtocol
+    public val defaultBaseUrl: String?
+        get() = when (this) {
+            DeepSeekResponses -> "https://api.deepseek.com"
+            GeminiInteractions -> "https://generativelanguage.googleapis.com/v1beta"
+            else -> null
+        }
+    public val responsesProtocol: OpenAiResponsesProtocol?
         get() = when (this) {
             ChatGptOAuth -> OpenAiResponsesProtocol.ChatGptOAuth
             CodexApi -> OpenAiResponsesProtocol.CodexApi
             DeepSeekResponses -> OpenAiResponsesProtocol.DeepSeekResponses
+            GeminiInteractions -> null
         }
 }
+
+public const val GeminiStorageDisclosure: String =
+    "Gemini Interactions sends requests and context to Google even when storage is off. " +
+        "Storage is on by default: Google retains interactions for 1 day on the free tier " +
+        "and 55 days by default on paid tiers (configurable to 7, 14, 28 or 55 days). " +
+        "Turning storage off uses local history instead of a remote interaction ID."
+
+public val GeminiDefaultModel: OpenAiModelId = OpenAiModelId("gemini-4-hydrogen")
+
+public expect fun ProviderProtocol.builtInModels(): List<ModelInfo>
 
 /** Capabilities that may be enabled on a provider within its protocol upper bound. */
 @Serializable
@@ -58,6 +76,7 @@ public fun ProviderProtocol.maxCapabilities(): Set<ProviderCapability> =
             ProviderCapability.Image,
         )
         ProviderProtocol.DeepSeekResponses -> setOf(ProviderCapability.Llm, ProviderCapability.WebSearch)
+        ProviderProtocol.GeminiInteractions -> setOf(ProviderCapability.Llm)
     }
 
 /** Validates a complete configuration, including a patch merged with its stored row. */
@@ -115,6 +134,7 @@ public data class ProviderSummary(
     public val lastRefreshAt: Instant? = null,
     public val generation: Long = 0L,
     public val updatedAt: Instant,
+    public val geminiStore: Boolean? = null,
 ) {
     init {
         require(id.isNotBlank()) { "Provider id must not be blank." }
@@ -143,6 +163,11 @@ public data class ProviderCatalogEntry(
 public fun List<ProviderCatalogEntry>.llmProviderFor(providerId: String?): ProviderCatalogEntry? =
     firstOrNull { (providerId == null || it.provider.id == providerId) && ProviderCapability.Llm in it.provider.capabilities }
 
+public fun List<ProviderCatalogEntry>.responsesProviderFor(providerId: String?): ProviderCatalogEntry? = firstOrNull {
+    (providerId == null || it.provider.id == providerId) &&
+        ProviderCapability.Llm in it.provider.capabilities && it.provider.protocol.responsesProtocol != null
+}
+
 /** Effective published models derived by applying [ProviderSummary.modelOverrides] to [ProviderCatalogEntry.baseModels]. */
 public val ProviderCatalogEntry.models: List<ModelInfo>
     get() = baseModels.map { applyModelOverrides(provider.modelOverrides, it) }
@@ -153,6 +178,8 @@ public fun ProviderCatalogEntry.resolveModel(model: OpenAiModelId): ModelInfo =
 
 public expect fun ProviderCatalogEntry.availableReasoningEfforts(model: OpenAiModelId): List<ReasoningEffort.Known>
 public expect fun ProviderCatalogEntry.availableServiceTiers(model: OpenAiModelId): List<ServiceTier>
+
+public expect fun ProviderCatalogEntry.chooseGemini(model: OpenAiModelId? = null): AgentProviderConfig.Gemini?
 
 /** Returns null if an explicit choice is invalid or no valid default exists. Null patch fields are omitted. */
 public expect fun ProviderCatalogEntry.chooseResponses(
@@ -201,10 +228,14 @@ public data class UpsertApiKeyProviderRequest(
     /** Required when creating; optional (null/omitted) when updating to keep existing API key. */
     public val apiKey: String? = null,
     public val capabilities: Set<ProviderCapability> = setOf(ProviderCapability.Llm),
-    public val compactionStrategy: ProviderCompactionStrategy = ProviderCompactionStrategy.LocalSummary(),
+    public val compactionStrategy: ProviderCompactionStrategy = if (protocol == ProviderProtocol.GeminiInteractions) {
+        ProviderCompactionStrategy.Disabled
+    } else ProviderCompactionStrategy.LocalSummary(),
     public val imageModel: String? = null,
     public val extraModelIds: List<OpenAiModelId> = emptyList(),
     public val modelOverrides: List<ProviderModelOverrideRule> = emptyList(),
+    /** Omit to default on creation; on update omission preserves the stored value. */
+    public val geminiStore: Boolean? = null,
 ) {
     init {
         require(id == null || id.isNotBlank()) { "Provider id must be null or non-blank." }
@@ -217,6 +248,13 @@ public data class UpsertApiKeyProviderRequest(
         require(label.isNotBlank()) { "Provider label must not be blank." }
         require(protocol.isApiKey) { "An API key protocol is required." }
         require(!(baseUrl ?: protocol.defaultBaseUrl).isNullOrBlank()) { "Provider baseUrl must not be blank." }
+        if (protocol == ProviderProtocol.GeminiInteractions) {
+            require(baseUrl == null || baseUrl.trim() == protocol.defaultBaseUrl) {
+                "Gemini Interactions only supports the official Google endpoint."
+            }
+        } else {
+            require(geminiStore == null) { "Interaction storage is only configurable for Gemini Interactions." }
+        }
         require(id != null || !apiKey.isNullOrBlank()) { "An API key is required on creation." }
         require(apiKey == null || apiKey.isNotBlank()) { "API key must not be blank." }
         protocol.validateConfiguration(capabilities, compactionStrategy, imageModel, extraModelIds, modelOverrides)
@@ -239,6 +277,7 @@ public data class UpdateProviderRequest(
     public val imageModel: ProviderImageModelPatch? = null,
     public val extraModelIds: List<OpenAiModelId>? = null,
     public val modelOverrides: List<ProviderModelOverrideRule>? = null,
+    public val geminiStore: Boolean? = null,
 ) {
     init {
         require(id.isNotBlank()) { "Provider id must not be blank." }

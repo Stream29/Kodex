@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.MapSerializer
@@ -45,9 +44,8 @@ class BusinessWireGoldenTest {
         val acp = KodexNewSessionSettings(
             defaultEnvironmentId = "env-remote",
             providerConfig = AgentProviderConfig.Acp("client-1", mapOf("model" to "fixture")),
-            requestUserInputMode = RequestUserInputMode.NoQuestion,
         )
-        val document = """{"defaultEnvironmentId":"env-remote","providerConfig":{"type":"acp","clientConfigId":"client-1","configOverrides":{"model":"fixture"}},"requestUserInputMode":"no_question"}"""
+        val document = """{"defaultEnvironmentId":"env-remote","providerConfig":{"type":"acp","clientConfigId":"client-1","configOverrides":{"model":"fixture"}}}"""
         assertEquals(acp, BusinessJson.decode(serializer, document))
         assertEquals(document, BusinessJson.encode(serializer, acp))
         assertEquals(

@@ -5,7 +5,6 @@ import io.github.stream29.kodex.app.settings.SettingsUpdateQueue
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.settings.createNewSessionDefaultsViewModel
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
-import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.CoroutineScope
 
 public actual fun RpcNewSessionSettings(
@@ -62,8 +61,6 @@ private class RpcNewSessionDefaultsDependencies(
         }
     }
 
-    override fun admitRequestUserInputMode(expected: RequestUserInputMode, requested: RequestUserInputMode) =
-        admit(expected, { it.requestUserInputMode }, { it.copy(requestUserInputMode = requested) })
     override fun reportFailure(failure: Throwable) { global.reportOperationFailure("New session defaults operation failed", failure) }
     override fun dismissFailure() { global.dismissOperationFailure() }
     override fun close() { closed = true; updates.close() }

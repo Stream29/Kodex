@@ -13,6 +13,8 @@ import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.app.settings.contract.llmProviderFor
+import io.github.stream29.kodex.app.settings.contract.chooseGemini
+import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
@@ -104,8 +106,14 @@ private class DefaultNewSessionViewModel(
                 return RuntimeConfigurationResult.Applied
             }
 
-            override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) =
-                this@DefaultNewSessionViewModel.updateRequestUserInputMode(mode)
+            override suspend fun selectGeminiConfiguration(providerId: String, model: OpenAiModelId): RuntimeConfigurationResult {
+                val cwd = checkNotNull(settings.value.cwd) { "Select a workspace first." }
+                val config = checkNotNull(providerCatalog.value.llmProviderFor(providerId)?.chooseGemini(model)) {
+                    "This Gemini provider or model is unavailable."
+                }
+                draft.selectProvider(cwd, config)
+                return RuntimeConfigurationResult.Applied
+            }
 
             override suspend fun updateAcpConfigOption(configId: String, value: String) {
                 val provider = settings.value.providerConfig as? AgentProviderConfig.Acp
@@ -188,7 +196,7 @@ private class DefaultNewSessionViewModel(
         effort: ReasoningEffort? = null,
         tier: ServiceTier? = null,
     ) = draft.editResponses({ it }) { current ->
-        val entry = providerCatalog.value.llmProviderFor(current.providerId)
+        val entry = providerCatalog.value.responsesProviderFor(current.providerId)
         val selected = requireNotNull(entry?.chooseResponses(
             current.copy(providerId = entry.provider.id), model ?: current.model, effort, tier,
         )) { "Choose a supported model, reasoning effort and service tier." }
@@ -205,8 +213,6 @@ private class DefaultNewSessionViewModel(
         editResponses(effort = reasoningEffort)
     override suspend fun updateServiceTier(serviceTier: ServiceTier): Unit =
         editResponses(tier = serviceTier)
-    override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode): Unit =
-        draft.editDefaults({ it.requestUserInputMode }, { it.copy(requestUserInputMode = mode) })
     override suspend fun updateModelConfiguration(model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier): Unit =
         editResponses(model, reasoningEffort, serviceTier)
 
@@ -216,7 +222,7 @@ private class DefaultNewSessionViewModel(
         if (providerId == null) {
             updateModelConfiguration(model, reasoningEffort, serviceTier)
         } else {
-            val entry = providerCatalog.value.llmProviderFor(providerId)
+            val entry = providerCatalog.value.responsesProviderFor(providerId)
             val selected = requireNotNull(entry?.chooseResponses(model = model, reasoningEffort = reasoningEffort, serviceTier = serviceTier)) {
                 "The selected model, reasoning effort or service tier is no longer available."
             }
@@ -250,9 +256,14 @@ private class DefaultNewSessionViewModel(
     ): RuntimeRunnerConfiguration = when (val provider = settings.providerConfig) {
         null -> RuntimeRunnerConfiguration.Unselected(settings.cwd?.environmentId.orEmpty())
         is AgentProviderSelection.Responses -> RuntimeRunnerConfiguration.Responses(
-            provider.providerId, provider.model, provider.reasoningEffort, provider.serviceTier, settings.requestUserInputMode,
-            unavailableReason = provider.providerId?.takeIf { catalog.llmProviderFor(it) == null }
+            provider.providerId, provider.model, provider.reasoningEffort, provider.serviceTier,
+            unavailableReason = provider.providerId?.takeIf { catalog.responsesProviderFor(it) == null }
                 ?.let { ExecutionUnavailableReason.ProviderUnavailable(it) },
+        )
+        is AgentProviderConfig.Gemini -> RuntimeRunnerConfiguration.Gemini(
+            provider.providerId, provider.model,
+            unavailableReason = if (catalog.llmProviderFor(provider.providerId)?.chooseGemini(provider.model) == null)
+                ExecutionUnavailableReason.ProviderUnavailable(provider.providerId) else null,
         )
         is AgentProviderConfig.Acp -> {
             val client = configs?.firstOrNull { it.id == provider.clientConfigId && it.environmentId == settings.cwd?.environmentId }
@@ -289,8 +300,11 @@ private fun submissionBlock(
     val provider = settings.providerConfig ?: return SelectProviderToSend
     val cwd = settings.cwd
     if (cwd == null) return "Select an online workspace to send."
-    if (provider is AgentProviderSelection.Responses && catalog.llmProviderFor(provider.providerId) == null) {
+    if (provider is AgentProviderSelection.Responses && catalog.responsesProviderFor(provider.providerId) == null) {
         return "No matching Responses provider is available. $SelectProviderToSend"
+    }
+    if (provider is AgentProviderConfig.Gemini && catalog.llmProviderFor(provider.providerId)?.chooseGemini(provider.model) == null) {
+        return "The selected Gemini provider or model is unavailable. $SelectProviderToSend"
     }
     if (provider is AgentProviderConfig.Acp && clients.orEmpty().none {
             it.id == provider.clientConfigId && it.environmentId == cwd.environmentId && it.online

@@ -8,11 +8,6 @@ import kotlin.test.assertEquals
 private val json = OpenAiJsonCodec
 
 val agentModelsSerializationTest by testSuite {
-    test("request user input modes use stable wire names") {
-        assertEquals("\"ask_user\"", json.encodeToString(RequestUserInputMode.AskUser))
-        assertEquals("\"no_question\"", json.encodeToString(RequestUserInputMode.NoQuestion))
-    }
-
     test("thread goal uses Rust camel case status and fields") {
         val encoded = json.encodeToString(
             ThreadGoal(

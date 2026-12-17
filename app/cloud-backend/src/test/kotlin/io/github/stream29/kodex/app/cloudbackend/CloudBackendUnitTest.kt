@@ -14,12 +14,12 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
+import io.github.stream29.kodex.app.settings.contract.builtInModels
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.builtInCatalog
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -103,7 +103,7 @@ val cloudBackendUnitTest by testSuite {
 
     test("execution validation preserves explicit options and rejects invalid provider choices") {
         fun catalog(id: String, protocol: ProviderProtocol): ProviderCatalogEntry {
-            val models = protocol.responsesProtocol.builtInCatalog
+            val models = protocol.builtInModels()
             return ProviderCatalogEntry(
                 ProviderSummary(
                     id, id, protocol, setOf(ProviderCapability.Llm), ProviderCompactionStrategy.LocalSummary(),
@@ -120,6 +120,7 @@ val cloudBackendUnitTest by testSuite {
         val validator = CloudExecutionTargetValidator(
             bridge = CloudEnvironmentRuntimeBridge(),
             findAcpClient = { null },
+            resolveGemini = { null },
             resolveResponses = { old, patch ->
                 val id = patch.providerId ?: old?.providerId ?: "ds"
                 catalogs[id]?.chooseResponses(old?.toSelection(), patch.model, patch.reasoningEffort, patch.serviceTier)?.bind(id)

@@ -124,16 +124,12 @@ internal class XaSut(
             }
             is XaAction.CreateAskUser -> {
                 val count = if (storage.currentHead().headIndex >= 0) storage.getAskUsersAt(storage.currentHead().headIndex).size else 0
-                lastOutcome = runCatching {
-                    val epoch = if (currentLeaseId != null) {
-                        host.requireActiveTurn()
-                        host.currentFrontier().revertClock
-                    } else storage.currentHead().revertClock
-                    storage.createAskUser(oracleAskQuestions(count + 1L), OracleTimestamp, action.deliveryMode, epoch)
-                }.fold(
-                    onSuccess = { "ask_created:${it.askId.value}" },
-                    onFailure = { err -> if (err is AskUserDisabledException) "ask_disabled" else throw err },
-                )
+                val epoch = if (currentLeaseId != null) {
+                    host.requireActiveTurn()
+                    host.currentFrontier().revertClock
+                } else storage.currentHead().revertClock
+                val entry = storage.createAskUser(oracleAskQuestions(count + 1L), OracleTimestamp, action.deliveryMode, epoch)
+                lastOutcome = "ask_created:${entry.askId.value}"
             }
             is XaAction.AnswerAskUser -> {
                 val targetId = AskId(action.slot + 1)

@@ -100,7 +100,7 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
         lease.ensureActive()
         response.header("X-Accel-Buffering", "no")
         observation.observeTransport(this@writeBusinessStream, coroutineContext.job)
-        respond(object : OutgoingContent.WriteChannelContent() {
+        val content = object : OutgoingContent.WriteChannelContent() {
             override val contentType: ContentType = ContentType.parse(BusinessSseContentType)
             override val status: HttpStatusCode = HttpStatusCode.OK
 
@@ -154,6 +154,7 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
                     channel.cancel(failure)
                     abortBusinessTransport(failure)
                 } catch (failure: CancellationException) {
+                    observation.isWriteInterrupted(this@writeBusinessStream, failure)
                     channel.cancel(failure)
                     throw failure
                 } catch (failure: BusinessFrameWriteFailure) {
@@ -170,6 +171,7 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
                             channel.writeFrame(it.bytes, timing.write)
                         }
                     } catch (cancelled: CancellationException) {
+                        observation.isWriteInterrupted(this@writeBusinessStream, cancelled)
                         channel.cancel(cancelled)
                         throw cancelled
                     } catch (writeFailure: Exception) {
@@ -183,7 +185,8 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
                     }
                 }
             }
-        })
+        }
+        observation.respond(this@writeBusinessStream, bytes = null) { respond(content) }
     } finally {
         pendingFirst?.close()
         reader.cancel()

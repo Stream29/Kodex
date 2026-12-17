@@ -401,12 +401,6 @@ public class AskUserAlreadyAnswered(askId: AskId) : IllegalStateException("ask_u
 /** Thrown when answering a question that has been cancelled. */
 public class AskUserAlreadyCancelled(askId: AskId) : IllegalStateException("ask_user #$askId has been cancelled.")
 
-/** Thrown when creating an ask_user entry while asking the user is disabled for this agent. */
-public class AskUserDisabledException(public val agentId: AgentId? = null) : IllegalStateException(
-    agentId?.let { "Asking the user is disabled for agent ${it.value}." }
-        ?: "Asking the user is disabled for this agent.",
-)
-
 /** An attempted replacement or settlement did not match a record in the latest pending snapshot. */
 public class PendingRecordMismatchException : IllegalStateException("The pending record is no longer current.")
 

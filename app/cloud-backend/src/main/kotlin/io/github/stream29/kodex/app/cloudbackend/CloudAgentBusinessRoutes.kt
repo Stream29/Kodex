@@ -16,7 +16,6 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
-import io.github.stream29.kodex.rpc.server.AgentAskDisabled
 import io.github.stream29.kodex.rpc.server.AgentHistoryBoundaryInvalid
 import io.github.stream29.kodex.rpc.server.AgentImageInputUnsupported
 import io.github.stream29.kodex.rpc.server.AgentOperationRejected
@@ -55,7 +54,7 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     registerStatelessAgentSubscriptions(agent)
 
     agentUnary(S.submit) { p, b -> withVerifiedCaller { agent.submit(p.agentId, b) } }
-    agentUnary(S.submitAskUserAnswer) { p, b -> agent.submitAskUserAnswer(p.agentId, p.askId, b) }
+    agentUnary(S.submitAskUserAnswer) { p, b -> withVerifiedCaller { agent.submitAskUserAnswer(p.agentId, p.askId, b) } }
     agentUnary(S.resume) { p, b -> agent.resume(p.agentId, b) }
     agentUnary(S.compact) { p, b -> agent.compact(p.agentId, b) }
     agentUnary(S.switchLlm) { p, b -> agent.switchLlm(p.agentId, b) }
@@ -116,7 +115,6 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): 
         is AgentNotFound, is AgentNotActive -> AGENT_NOT_FOUND to BusinessEffect.NotApplied
         is SessionNotFound -> SESSION_NOT_FOUND to BusinessEffect.NotApplied
         is AgentOperationRejected -> this.code to BusinessEffect.NotApplied
-        is AgentAskDisabled -> ASK_DISABLED to BusinessEffect.NotApplied
         is AskAnswerRejected -> when {
             alreadyAnswered -> ASK_ALREADY_ANSWERED
             alreadyCancelled -> ASK_ALREADY_CANCELLED

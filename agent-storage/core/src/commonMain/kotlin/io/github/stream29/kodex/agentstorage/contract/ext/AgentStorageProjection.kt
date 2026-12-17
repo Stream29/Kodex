@@ -113,19 +113,14 @@ private suspend fun KodexAgentStorage.latestActiveContinuationWithIndexOrThrow(
 ): IndexedContinuation<ContinuationCursor>? {
     if (throughIndex < 0) return null
     val expected = RevertClock(revertClock)
-    val contextStart = getLastCommitsIn(0..throughIndex, AgentCommitType.CompactionCheckpointTypes, 1, expected)
-        .lastOrNull()
-        ?.index ?: 0
-    val latest = getLastCommitsIn(contextStart..throughIndex, AgentCommitType.ContinuationTypes, 1, expected)
+    val latest = getLastCommitsIn(0..throughIndex, AgentCommitType.ContinuationTypes, 1, expected)
         .lastOrNull() ?: return null
     val continuation = latest.commit as? StableContinuation ?: return null
     if (continuation.revertClock != revertClock) return null
-    if (latest.index < throughIndex && countCommitsIn(
-            (latest.index + 1)..throughIndex,
-            AgentCommitType.ContinuationInvalidatingTypes,
-            expected,
-        ) > 0
-    ) return null
+    val invalidating = getLastCommitsIn(
+        latest.index..throughIndex, ContinuationAndCheckpointInvalidatingTypes, 1, expected,
+    ).lastOrNull()
+    if (invalidating != null && invalidating.position > latest.position) return null
     return IndexedContinuation(
         index = latest.index,
         cursor = continuation.cursor,

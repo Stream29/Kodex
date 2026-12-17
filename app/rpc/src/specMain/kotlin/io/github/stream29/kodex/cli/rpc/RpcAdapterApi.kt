@@ -51,7 +51,6 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.contract.SuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
@@ -231,7 +230,6 @@ public expect class RpcAgentTab : AgentTabViewModel {
     override suspend fun updateWorkingDirectory(workingDirectory: String): Unit
     override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit
     override suspend fun updateServiceTier(serviceTier: ServiceTier): Unit
-    override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode): Unit
     override suspend fun updateModelConfiguration(
         model: OpenAiModelId,
         reasoningEffort: ReasoningEffort,

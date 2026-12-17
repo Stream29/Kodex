@@ -25,6 +25,15 @@ public data class ProviderExecutionTarget(
     public val protocol: OpenAiResponsesProtocol get() = target.protocol
 }
 
+/** Private, resolved runtime target for the fixed Google Gemini Interactions endpoint. */
+public class GeminiExecutionTarget(
+    public val providerId: String,
+    public val apiKey: String,
+    public val store: Boolean,
+    public val baseModels: List<ModelInfo>? = null,
+    public val modelOverrides: List<ProviderModelOverrideRule> = emptyList(),
+)
+
 /** Thrown when the bound LLM provider is unavailable or has its `llm` capability disabled. */
 public class ProviderUnavailableException(
     public val providerId: String,

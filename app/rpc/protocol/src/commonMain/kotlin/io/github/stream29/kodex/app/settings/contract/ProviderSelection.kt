@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.settings.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.ModelInfo
@@ -10,6 +11,7 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.availableReasoningEfforts
 import io.github.stream29.kodex.openai.availableServiceTiers
+import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.openai.exactModelOrNull
 import io.github.stream29.kodex.openai.normalizeEffort
 import io.github.stream29.kodex.openai.validateExtraModelIds
@@ -32,6 +34,10 @@ public actual fun ProviderProtocol.validateConfiguration(
     require(this != ProviderProtocol.DeepSeekResponses || strategy != ProviderCompactionStrategy.RemoteV2) {
         "DeepSeek Responses does not support remote compaction."
     }
+    if (this == ProviderProtocol.GeminiInteractions) {
+        require(strategy == ProviderCompactionStrategy.Disabled) { "Gemini Interactions does not support provider compaction." }
+        require(extraModelIds.isEmpty()) { "Additional Gemini models are not supported by this catalog." }
+    }
     if (strategy is ProviderCompactionStrategy.LocalSummary) {
         require(strategy.summaryModel?.value?.isBlank() != true) { "Summary model must not be blank." }
     }
@@ -39,13 +45,28 @@ public actual fun ProviderProtocol.validateConfiguration(
     validateModelOverrideRules(modelOverrides)
 }
 
+private val GeminiModels = listOf(ModelInfo(slug = GeminiDefaultModel, displayName = "Gemini 4 Hydrogen"))
+
+public actual fun ProviderProtocol.builtInModels(): List<ModelInfo> = when (this) {
+    ProviderProtocol.GeminiInteractions -> GeminiModels
+    else -> checkNotNull(responsesProtocol).builtInCatalog
+}
+
+public actual fun ProviderCatalogEntry.chooseGemini(model: OpenAiModelId?): AgentProviderConfig.Gemini? {
+    if (provider.protocol != ProviderProtocol.GeminiInteractions || ProviderCapability.Llm !in provider.capabilities) return null
+    val row = exactModelOrNull(baseModels, model ?: GeminiDefaultModel) ?: return null
+    return AgentProviderConfig.Gemini(provider.id, row.slug)
+}
+
 public actual fun ProviderCatalogEntry.availableReasoningEfforts(model: OpenAiModelId): List<ReasoningEffort.Known> =
-    exactModelOrNull(baseModels, model, provider.modelOverrides)
-        ?.availableReasoningEfforts(provider.protocol.responsesProtocol).orEmpty()
+    provider.protocol.responsesProtocol?.let { protocol ->
+        exactModelOrNull(baseModels, model, provider.modelOverrides)?.availableReasoningEfforts(protocol)
+    }.orEmpty()
 
 public actual fun ProviderCatalogEntry.availableServiceTiers(model: OpenAiModelId): List<ServiceTier> =
-    exactModelOrNull(baseModels, model, provider.modelOverrides)
-        ?.availableServiceTiers(provider.protocol.responsesProtocol).orEmpty()
+    provider.protocol.responsesProtocol?.let { protocol ->
+        exactModelOrNull(baseModels, model, provider.modelOverrides)?.availableServiceTiers(protocol)
+    }.orEmpty()
 
 public actual fun ProviderCatalogEntry.chooseResponses(
     old: AgentProviderSelection.Responses?,
@@ -55,7 +76,7 @@ public actual fun ProviderCatalogEntry.chooseResponses(
     forTitle: Boolean,
 ): AgentProviderSelection.Responses? {
     if (ProviderCapability.Llm !in provider.capabilities) return null
-    val protocol = provider.protocol.responsesProtocol
+    val protocol = provider.protocol.responsesProtocol ?: return null
     val deepSeek = provider.protocol == ProviderProtocol.DeepSeekResponses
     val defaults = if (forTitle) SessionTitleSettings().let {
         AgentProviderSelection.Responses(model = it.model, reasoningEffort = it.reasoningEffort)

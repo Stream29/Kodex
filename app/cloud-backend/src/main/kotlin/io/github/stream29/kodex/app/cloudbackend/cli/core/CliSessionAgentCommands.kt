@@ -37,8 +37,11 @@ import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.CallerIdentity
 import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
 import io.github.stream29.kodex.app.settings.contract.resolveModel
+import io.github.stream29.kodex.app.settings.contract.builtInModels
+import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -51,14 +54,12 @@ import io.github.stream29.kodex.env.workspace.matchCwdEnvironment
 import io.github.stream29.kodex.env.workspace.parseQualifiedCwd
 import io.github.stream29.kodex.cli.contract.CliContract
 import io.github.stream29.kodex.cli.contract.CliNamespace
-import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.normalizeEffort
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ReasoningEffortSerializer
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchQuery
 import io.github.stream29.kodex.openai.ServiceTier
@@ -307,9 +308,8 @@ private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.AskList) { args ->
         args.operands(0)
-        val target = agentOrDefaultTarget(args)
-        val (entries, epoch) = backend.listAskUsersWithEpoch(target)
-        cliJson(JsonArray(entries.map { projectAskUserEntryJson(target, it, epoch) }))
+        val entries = backend.listAskUsers(args.option("--agent")?.let { args.requiredAgentId() })
+        cliJson(JsonArray(entries.map { projectAskUserEntryJson(it.agentId, it.entry, it.epoch) }))
     }
 
     command(CliCommandId.AskGet) { args ->
@@ -453,7 +453,6 @@ private fun CliHandlers.registerSessionCommands(backend: CliCoreBackend) {
                 SessionSpawnRequest(
                     cwd = cwd,
                     providerConfig = provider,
-                    requestUserInputMode = spawn.requestUserInputMode,
                     source = source,
                 ),
             )) {
@@ -553,7 +552,6 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
                     message = message,
                     cwd = cwd,
                     providerConfig = provider,
-                    requestUserInputMode = spawn.requestUserInputMode,
                 ),
             )) {
                 is SubagentSpawnResult.Created -> buildJsonObject {
@@ -616,6 +614,11 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
                     put("model", CliJson.encodeToJsonElement(OpenAiModelId.serializer(), config.model))
                     put("reasoning_effort", CliJson.encodeToJsonElement(ReasoningEffortSerializer, config.reasoningEffort))
                     put("service_tier", config.serviceTier.requestValue)
+                })
+                is AgentRunnerSettings.Gemini -> put("gemini", buildJsonObject {
+                    val config = runner.providerConfig
+                    put("provider_id", config.providerId)
+                    put("model", CliJson.encodeToJsonElement(OpenAiModelId.serializer(), config.model))
                 })
                 is AgentRunnerSettings.Acp -> put("acp", buildJsonObject {
                     put("client_config_id", runner.providerConfig.clientConfigId)
@@ -862,9 +865,8 @@ private data class ParsedSpawnArgs(
     val model: OpenAiModelId?,
     val reasoningEffort: ReasoningEffort?,
     val serviceTier: ServiceTier?,
-    val requestUserInputMode: RequestUserInputMode?,
 ) {
-    val hasResponsesOptions: Boolean
+    val hasProviderOptions: Boolean
         get() = providerId != null || model != null || reasoningEffort != null || serviceTier != null
     val hasAcpOptions: Boolean
         get() = acpClientConfigId != null || acpConfigOverrides.isNotEmpty()
@@ -905,17 +907,10 @@ private fun parseSpawnArguments(args: CliArguments): ParsedSpawnArgs {
     val tier = args.option("--service-tier")?.let { raw ->
         ServiceTier.entries.firstOrNull { it.requestValue == raw } ?: cliUsage("Invalid --service-tier '$raw'.")
     }
-    val askMode = args.option("--request-user-input-mode")?.let { raw ->
-        try {
-            CliJson.decodeFromJsonElement(RequestUserInputMode.serializer(), JsonPrimitive(raw))
-        } catch (_: IllegalArgumentException) {
-            cliUsage("Invalid --request-user-input-mode '$raw'.")
-        }
-    }
-    val parsed = ParsedSpawnArgs(cwd, providerId, acpClientId, acpOverrides, model, effort, tier, askMode)
-    if (parsed.hasResponsesOptions && parsed.hasAcpOptions) {
+    val parsed = ParsedSpawnArgs(cwd, providerId, acpClientId, acpOverrides, model, effort, tier)
+    if (parsed.hasProviderOptions && parsed.hasAcpOptions) {
         cliUsage(
-            "Responses options (--provider, --model, --reasoning-effort, --service-tier) " +
+            "Provider and model options (--provider, --model, --reasoning-effort, --service-tier) " +
                 "cannot be used with ACP options (--acp-client, --acp-config).",
         )
     }
@@ -957,12 +952,13 @@ private suspend fun foldSpawnOptions(
             AgentCwd(environmentId, path)
         }
     }
-    if (!spawn.hasResponsesOptions && !spawn.hasAcpOptions) return cwd to null
+    if (!spawn.hasProviderOptions && !spawn.hasAcpOptions) return cwd to null
 
     setPhase("resolve_configuration")
     suspend fun baseProvider(): AgentProviderSelection =
         if (source == null) loadDefaults().providerConfig else when (val config = loadCaller(source).runner.providerConfig) {
             is AgentProviderConfig.Responses -> config.toSelection()
+            is AgentProviderConfig.Gemini -> config
             is AgentProviderConfig.Acp -> config
         }
 
@@ -975,18 +971,37 @@ private suspend fun foldSpawnOptions(
         val inherited = base?.takeIf { it.clientConfigId == clientId }?.configOverrides.orEmpty()
         AgentProviderConfig.Acp(clientId, inherited + spawn.acpConfigOverrides.toMap())
     } else {
-        val base = baseProvider() as? AgentProviderSelection.Responses
-            ?: loadDefaults().providerConfig as? AgentProviderSelection.Responses
-        val providerId = spawn.providerId ?: base?.providerId
+        val inherited = baseProvider()
+        val base = if (inherited is AgentProviderConfig.Acp) loadDefaults().providerConfig else inherited
+        val providerId = spawn.providerId ?: when (base) {
+            is AgentProviderConfig.Acp -> null
+            is AgentProviderConfig.Gemini -> base.providerId
+            is AgentProviderSelection.Responses -> base.providerId
+        }
         val entry = backend.getProviderCatalogs().firstOrNull {
-            (providerId == null || providerId == it.provider.id) && ProviderCapability.Llm in it.provider.capabilities
+            val matches = if (providerId != null) it.provider.id == providerId
+                else base !is AgentProviderSelection.Responses || it.provider.protocol.responsesProtocol != null
+            matches && ProviderCapability.Llm in it.provider.capabilities
         } ?: throw CliOperationRejected(
             "provider_unavailable",
-            providerId?.let { "Responses provider '$it' is unavailable or has LLM disabled." }
-                ?: "No matching Responses provider is available.",
+            providerId?.let { "Provider '$it' is unavailable or has LLM disabled." }
+                ?: "No matching LLM provider is available.",
         )
-        entry.chooseResponses(base, spawn.model, spawn.reasoningEffort, spawn.serviceTier)
-            ?: throw CliOperationRejected("invalid_configuration", "Unsupported model, reasoning effort or service tier for '${entry.provider.id}'.")
+        if (entry.provider.protocol == ProviderProtocol.GeminiInteractions) {
+            if (spawn.reasoningEffort != null || spawn.serviceTier != null) {
+                throw CliOperationRejected(
+                    "invalid_configuration",
+                    "Gemini Interactions does not support --reasoning-effort or --service-tier.",
+                )
+            }
+            val inheritedModel = (base as? AgentProviderConfig.Gemini)
+                ?.takeIf { it.providerId == entry.provider.id }?.model
+            entry.chooseGemini(spawn.model ?: inheritedModel)
+                ?: throw CliOperationRejected("invalid_configuration", "Unsupported model for '${entry.provider.id}'.")
+        } else {
+            entry.chooseResponses(base as? AgentProviderSelection.Responses, spawn.model, spawn.reasoningEffort, spawn.serviceTier)
+                ?: throw CliOperationRejected("invalid_configuration", "Unsupported model, reasoning effort or service tier for '${entry.provider.id}'.")
+        }
     }
     return cwd to provider
 }
@@ -995,44 +1010,42 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
     val snapshot = backend.readAgentSnapshot(agentId)
     val settings = snapshot.settings
     val provider = settings.runner.providerConfig
-    val contextWindow = when (provider) {
-        is AgentProviderConfig.Responses -> {
-            val catalogs = backend.getProviderCatalogs()
-            val entry = catalogs.firstOrNull { it.provider.id == provider.providerId }
-            val modelInfo = entry?.resolveModel(provider.model)
-                ?: backend.listProviders().firstOrNull { it.id == provider.providerId }?.let {
-                    resolveModelInfo(it.protocol.responsesProtocol.builtInCatalog, provider.model, it.modelOverrides)
-                }
-            val effective = modelInfo?.effectiveContextWindow()
-            if (effective != null && effective > 0L) {
-                val used = snapshot.tokenMeta?.totalTokens
-                val remaining = used?.let {
-                    modelInfo.contextWindowTokenStatus(it, settings.autoCompactionTokenLimit).tokensUntilCompaction
-                }
-                val percent = remaining?.let { ((it * 100L) / effective).toInt().coerceIn(0, 100) }
-                CliContextWindowSummary(
-                    effectiveWindowTokens = effective,
-                    usedTokens = used,
-                    remainingTokens = remaining,
-                    remainingPercent = percent,
-                )
-            } else null
-        }
-        is AgentProviderConfig.Acp -> null
-    }
     val responses = provider as? AgentProviderConfig.Responses
+    val gemini = provider as? AgentProviderConfig.Gemini
     val acp = provider as? AgentProviderConfig.Acp
+    val providerId = responses?.providerId ?: gemini?.providerId
+    val model = responses?.model ?: gemini?.model
+    val contextWindow = if (providerId != null && model != null) {
+        val entry = backend.getProviderCatalogs().firstOrNull { it.provider.id == providerId }
+        val modelInfo = entry?.resolveModel(model)
+            ?: backend.listProviders().firstOrNull { it.id == providerId }?.let {
+                resolveModelInfo(it.protocol.builtInModels(), model, it.modelOverrides)
+            }
+        val effective = modelInfo?.effectiveContextWindow()
+        if (effective != null && effective > 0L) {
+            val used = snapshot.tokenMeta?.totalTokens
+            val remaining = used?.let {
+                modelInfo.contextWindowTokenStatus(it, settings.autoCompactionTokenLimit).tokensUntilCompaction
+            }
+            val percent = remaining?.let { ((it * 100L) / effective).toInt().coerceIn(0, 100) }
+            CliContextWindowSummary(
+                effectiveWindowTokens = effective,
+                usedTokens = used,
+                remainingTokens = remaining,
+                remainingPercent = percent,
+            )
+        } else null
+    } else null
     return CliAgentStatusOutput(
         agentId = agentId,
         name = settings.name,
         cwd = displayAgentCwd(backend, settings.cwd),
         runnerKind = settings.runner.wireKind,
-        providerId = responses?.providerId,
+        providerId = providerId,
         clientConfigId = acp?.clientConfigId,
-        model = responses?.model,
+        model = model,
         reasoningEffort = responses?.reasoningEffort,
         serviceTier = responses?.serviceTier,
-        requestUserInputMode = settings.requestUserInputMode,
         state = snapshot.state,
         turnClock = snapshot.turnClock,
         currentStopEventId = snapshot.currentStopEventId,

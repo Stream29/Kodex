@@ -43,7 +43,7 @@ public sealed interface RuntimeMenuEntry {
     }
 }
 
-/** One rendered runtime control trigger (provider cascade or Questions picker). */
+/** One rendered runtime control trigger. */
 public data class RuntimeMenuControlEntry(
     public val id: String,
     public val fieldLabel: String,
@@ -60,10 +60,6 @@ public data class RuntimeConfigurationMenu(
         get() = controls.firstOrNull { it.id == RuntimeMenuControl.ProviderModelId }?.triggerLabel.orEmpty()
     public val models: List<RuntimeMenuEntry>
         get() = controls.firstOrNull { it.id == RuntimeMenuControl.ProviderModelId }?.roots.orEmpty()
-    public val modeLabel: String
-        get() = controls.firstOrNull { it.id == "questions_mode" }?.triggerLabel.orEmpty()
-    public val modes: List<RuntimeMenuEntry>
-        get() = controls.firstOrNull { it.id == "questions_mode" }?.roots.orEmpty()
 }
 
 /**
@@ -87,5 +83,3 @@ public expect fun runtimeConfigurationMenu(
 
 /** Exact trigger text, also shared with Native host measurements. Only Default omits its suffix. */
 public expect fun runtimeConfigurationLabel(model: OpenAiModelId, reasoning: ReasoningEffort, tier: ServiceTier): String
-
-public expect fun runtimeRequestUserInputModeLabel(mode: RequestUserInputMode): String

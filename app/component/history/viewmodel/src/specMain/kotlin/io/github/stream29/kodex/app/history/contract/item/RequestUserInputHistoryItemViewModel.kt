@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.history.contract.item
 
 import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import kotlinx.coroutines.flow.StateFlow
@@ -25,6 +26,7 @@ public sealed interface RequestUserInputHistoryItemState {
     public data class Ready(
         public val event: StableAskUserEvent,
         public val elapsed: Duration,
+        public val agentId: AgentId,
     ) : RequestUserInputHistoryItemState {
         init {
             requireHistoryItemElapsed(elapsed)

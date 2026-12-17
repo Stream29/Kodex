@@ -12,7 +12,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -76,13 +75,6 @@ public interface ExecutionSettingsEditor {
      * @throws Exception when the settings write fails; cancellation stops the caller's wait.
      */
     public suspend fun updateServiceTier(serviceTier: ServiceTier): Unit
-
-    /**
-     * @throws CancellationException when the owner/binding is closed or the caller stops waiting.
-     * @throws IllegalStateException when the edited baseline changed.
-     * @throws Exception when the settings write fails; cancellation stops the caller's wait.
-     */
-    public suspend fun updateRequestUserInputMode(mode: RequestUserInputMode): Unit
 
     /**
      * Atomically updates the three fields selected by the runtime model menu.

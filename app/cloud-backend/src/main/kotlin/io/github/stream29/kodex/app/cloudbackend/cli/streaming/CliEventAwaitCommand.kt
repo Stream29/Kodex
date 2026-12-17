@@ -17,7 +17,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.CliResumeCursor
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.cli.contract.CliCommandId
-import io.github.stream29.kodex.rpc.server.AgentAskDisabled
 import io.github.stream29.kodex.rpc.server.AgentOperationRejected
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.*
@@ -61,7 +60,6 @@ private fun Exception.waitFailure(): CliResult.Text = cliBusinessFailure(when (t
     is DynamicEventException -> BusinessErrorCode.valueOf(code.wireCode)
     is AgentOperationRejected -> code
     is AgentNotFound -> BusinessErrorCode.AGENT_NOT_FOUND
-    is AgentAskDisabled -> BusinessErrorCode.ASK_DISABLED
     is RevertClockMismatchException -> BusinessErrorCode.REVERT_CLOCK_MISMATCH
     else -> {
         logger.warn(this) { "Wait service unavailable" }

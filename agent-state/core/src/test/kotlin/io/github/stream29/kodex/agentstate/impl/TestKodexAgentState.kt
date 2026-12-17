@@ -77,6 +77,19 @@ internal class TestProviderHost(
         return storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits, clock.now(), replayThrough)
     }
 
+    override suspend fun commitModelResponse(
+        expected: MainTrackFrontier,
+        commits: List<AgentCommit>,
+        pendingDrafts: List<PendingToolDraft>?,
+        replayThrough: Int?,
+    ): Int {
+        requireActiveTurn()
+        return storage.commitIfAt(
+            expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits, clock.now(), replayThrough,
+            pendingDrafts = pendingDrafts,
+        )
+    }
+
     override suspend fun append(
         commits: List<AgentCommit>,
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,

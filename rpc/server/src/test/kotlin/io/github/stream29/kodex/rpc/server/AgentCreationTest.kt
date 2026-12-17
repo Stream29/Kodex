@@ -12,7 +12,6 @@ import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ReasoningEffortPreset
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import kotlin.test.*
@@ -30,7 +29,6 @@ private val acpBConfig = AgentProviderConfig.Acp(acpB.id, mapOf("mode" to "expli
 private fun source(config: AgentProviderConfig) = KodexAgentSettings(
     rootCwd,
     runner = AgentRunnerSettings.fresh(config),
-    requestUserInputMode = RequestUserInputMode.NoQuestion,
     turnId = "source-turn",
 )
 
@@ -44,12 +42,11 @@ val agentCreationTest by testSuite {
         test(name) {
             val selection = (requested as? AgentProviderConfig.Responses)?.toSelection() ?: requested as? AgentProviderConfig.Acp
             val actual = assertIs<AgentCreation.Ready>(resolveAgentCreation(
-                source(base), KodexNewSessionSettings(), childCwd, selection, null, null, profile, responses.providerId, emptyList(),
+                source(base), KodexNewSessionSettings(), childCwd, selection, null, profile, responses.providerId, emptyList(),
             ))
             assertEquals(childCwd, actual.settings.cwd)
             assertEquals("", actual.directory.launchBaseDirectory)
             assertEquals(AgentRunnerSettings.fresh(requested ?: base), actual.settings.runner)
-            assertEquals(RequestUserInputMode.NoQuestion, actual.settings.requestUserInputMode)
             assertEquals("", actual.settings.turnId)
         }
     }
@@ -58,14 +55,14 @@ val agentCreationTest by testSuite {
         for (requested in listOf(null, acpAConfig)) {
             assertEquals(
                 AgentCreation.Rejected(SessionSpawnRejection.InvalidConfiguration),
-                resolveAgentCreation(source(acpAConfig), KodexNewSessionSettings(), childCwd, requested, null, null, acpA, null, emptyList()),
+                resolveAgentCreation(source(acpAConfig), KodexNewSessionSettings(), childCwd, requested, null, acpA, null, emptyList()),
             )
         }
     }
 
     test("relative paths use the direct source only on the same environment; absolute and home paths may cross") {
         fun decide(cwd: AgentCwd) =
-            resolveAgentCreation(source(responses), KodexNewSessionSettings(), cwd, null, null, null, null, responses.providerId, emptyList())
+            resolveAgentCreation(source(responses), KodexNewSessionSettings(), cwd, null, null, null, responses.providerId, emptyList())
         assertEquals(rootCwd.path, assertIs<AgentCreation.Ready>(decide(rootCwd.copy(path = "sub"))).directory.launchBaseDirectory)
         assertEquals(AgentCreation.Rejected(SessionSpawnRejection.InvalidDirectory), decide(childCwd.copy(path = "sub")))
         for (path in listOf("/child", "~", "~/child")) {
@@ -74,22 +71,21 @@ val agentCreationTest by testSuite {
     }
 
     test("no-source default ACP uses its own environment and home; only a sole online environment can supply an absent default") {
-        val defaults = KodexNewSessionSettings("beta", AgentProviderConfig.Acp(acpB.id), RequestUserInputMode.NoQuestion)
+        val defaults = KodexNewSessionSettings("beta", AgentProviderConfig.Acp(acpB.id))
         val resolved = assertIs<AgentCreation.Ready>(resolveAgentCreation(
-            null, defaults, null, null, RequestUserInputMode.AskUser, "alpha", acpB, null, emptyList(),
+            null, defaults, null, null, "alpha", acpB, null, emptyList(),
         ))
         assertEquals(AgentCwd("beta", "~"), resolved.settings.cwd)
         assertEquals(AgentProviderConfig.Acp(acpB.id, acpB.defaults), resolved.settings.runner.providerConfig)
-        assertEquals(RequestUserInputMode.AskUser, resolved.settings.requestUserInputMode)
         assertEquals(
             AgentCwd("only-online", "~"),
             assertIs<AgentCreation.Ready>(resolveAgentCreation(
-                null, KodexNewSessionSettings(), null, null, null, "only-online", null, responses.providerId, emptyList(),
+                null, KodexNewSessionSettings(), null, null, "only-online", null, responses.providerId, emptyList(),
             )).settings.cwd,
         )
         assertEquals(
             AgentCreation.Rejected(SessionSpawnRejection.EnvironmentRequired),
-            resolveAgentCreation(null, KodexNewSessionSettings(), null, null, null, null, null, null, emptyList()),
+            resolveAgentCreation(null, KodexNewSessionSettings(), null, null, null, null, null, emptyList()),
         )
     }
 
@@ -107,7 +103,7 @@ val agentCreationTest by testSuite {
             ),
         )
         fun decide(config: AgentProviderConfig.Responses, exists: Boolean = true, catalog: List<ModelInfo> = listOf(model, noAutoModel)) = resolveAgentCreation(
-            source(responses), KodexNewSessionSettings(), childCwd, config.toSelection(), null, null, null,
+            source(responses), KodexNewSessionSettings(), childCwd, config.toSelection(), null, null,
             config.providerId.takeIf { exists }, catalog,
         )
         assertIs<AgentCreation.Ready>(decide(responses))
@@ -135,7 +131,7 @@ val agentCreationTest by testSuite {
         })
         val modelOnly = AgentProviderSelection.Responses(model = OpenAiModelId("model-only"), reasoningEffort = ReasoningEffort.High)
         suspend fun decide(base: KodexAgentSettings?, selection: AgentProviderSelection? = null) =
-            resolver.resolve(base, rootCwd, selection, null) { emptyList() }
+            resolver.resolve(base, rootCwd, selection) { emptyList() }
 
         assertEquals("server-default", (assertIs<AgentCreation.Ready>(decide(null)).settings.runner.providerConfig as AgentProviderConfig.Responses).providerId)
         assertEquals(responses, assertIs<AgentCreation.Ready>(decide(source(responses))).settings.runner.providerConfig)

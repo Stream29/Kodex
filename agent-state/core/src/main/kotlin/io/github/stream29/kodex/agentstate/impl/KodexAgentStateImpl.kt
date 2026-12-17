@@ -382,6 +382,7 @@ private suspend fun KodexAgentStorage.lastTypeAt(
 private fun KodexAgentSettings.switchRunner(request: SwitchLlmRequest): AgentRunnerSettings =
     when (val target = request.providerConfig) {
         is AgentProviderConfig.Acp -> AgentRunnerSettings.Acp(target)
+        is AgentProviderConfig.Gemini -> AgentRunnerSettings.Gemini(target)
         is AgentProviderConfig.Responses -> {
             val source = runner as? AgentRunnerSettings.Responses
             val sameBinding = source?.takeIf {

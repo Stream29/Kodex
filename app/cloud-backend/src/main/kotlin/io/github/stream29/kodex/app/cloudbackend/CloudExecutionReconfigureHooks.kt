@@ -27,6 +27,7 @@ internal class CloudExecutionTargetValidator(
     private val bridge: CloudEnvironmentRuntimeBridge,
     private val findAcpClient: suspend (String) -> AcpClientConfig?,
     val resolveResponses: suspend (AgentProviderConfig.Responses?, ResponsesPatch) -> AgentProviderConfig.Responses?,
+    private val resolveGemini: suspend (AgentProviderConfig.Gemini) -> AgentProviderConfig.Gemini? = { null },
 ) {
     suspend fun validate(
         previous: KodexAgentSettings,
@@ -47,6 +48,10 @@ internal class CloudExecutionTargetValidator(
                 val previousClient = (previous.runner.providerConfig as? AgentProviderConfig.Acp)?.clientConfigId
                 if (previousClient == client.id) config else config.copy(configOverrides = client.defaults + config.configOverrides)
             }
+            is AgentProviderConfig.Gemini -> resolveGemini(config) ?: return Validation.Rejected(
+                SwitchLlmRejection.Unsupported,
+                "Gemini provider '${config.providerId}' is unavailable or does not support model '${config.model.value}'.",
+            )
             is AgentProviderConfig.Responses -> {
                 val old = previous.runner.providerConfig as? AgentProviderConfig.Responses
                 val patch = ResponsesPatch(

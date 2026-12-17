@@ -25,7 +25,6 @@ internal suspend inline fun <T> mapRevertMismatch(
 public class AgentTurnBusy(message: String) : IllegalStateException(message)
 public class AgentHistoryBoundaryInvalid(message: String) : IllegalArgumentException(message)
 public class AgentWorkingDirectoryInvalid(message: String) : IllegalArgumentException(message)
-public class AgentAskDisabled(message: String) : IllegalStateException(message)
 public class AgentProviderUnavailable(message: String) : IllegalStateException(message)
 public class AgentProviderFailed(message: String) : IllegalStateException(message)
 public class AgentImageInputUnsupported(message: String) : IllegalArgumentException(message)

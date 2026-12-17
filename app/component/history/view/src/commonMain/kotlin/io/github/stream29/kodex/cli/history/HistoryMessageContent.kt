@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -184,6 +185,10 @@ internal fun HistoryMessageContentInternal(
                 if (failed) event.errorMessage?.let { message ->
                     if (renderer == null) body(message, false) else renderer.RecordedError(message, HistoryTextStyle.Normal)
                 }
+            }
+            is StableSubagentAskEvent -> {
+                heading("Question from subagent #${event.childAgentId.value}", HistoryHeadingRole.Default)
+                body(event.notice, false)
             }
             is StableTerminalExitedEvent -> {
                 heading(event.terminalExitSummary(), HistoryHeadingRole.Default)

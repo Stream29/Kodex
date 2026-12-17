@@ -6,12 +6,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -33,6 +36,7 @@ import io.github.stream29.kodex.agentstorage.contract.WindowQuery
 import io.github.stream29.kodex.agentstorage.contract.elapsedBetween
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
@@ -303,6 +307,24 @@ internal class AgentHistoryViewModelImpl(
         val result = projection.readAt(AgentHistoryQuery.TurnPatches(head, patchIndex)) as AgentHistoryResult.TurnPatches
         check(contains(generation, patchIndex)) { "The recorded patch is no longer current." }
         return result.patches
+    }
+
+    override suspend fun readRecordedImage(generation: Long, commitIndex: Int, attachmentIndex: Int?): String? {
+        fun isCurrent() = !closed && sourceGeneration == generation && mutableHistoryItems.value.generation == generation
+        if (!isCurrent() || commitIndex < 0) return null
+        val head = projection.currentHead()
+        if (!isCurrent() || head.revertClock.value != generation || commitIndex > head.headIndex) return null
+        val range = Span(commitIndex, commitIndex)
+        val image = if (attachmentIndex == null) {
+            val result = projection.readAt(AgentHistoryQuery.MessageWork(head, range)) as AgentHistoryResult.MessageWork
+            val record = result.commits.singleOrNull()?.commit as? StableReadMedia
+            (record?.result as? StableReadMediaResult.Success)?.output?.imageUrl
+        } else {
+            val result = projection.readAt(AgentHistoryQuery.IndexPage(head, range, limit = 1)) as AgentHistoryResult.IndexPage
+            val record = result.commits.singleOrNull()?.commit as? StableUserMessage
+            (record?.content?.getOrNull(attachmentIndex) as? ContentItem.InputImage)?.imageUrl
+        }
+        return image.takeIf { isCurrent() }
     }
 
     private fun isCurrent(window: HistoryItemWindow): Boolean =

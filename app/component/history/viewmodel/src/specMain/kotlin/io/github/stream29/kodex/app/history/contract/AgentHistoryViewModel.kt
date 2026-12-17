@@ -323,6 +323,9 @@ public interface AgentHistoryViewModel : AutoCloseable {
      */
     public suspend fun readTurnPatches(generation: Long, patchIndex: Int): List<StablePatch> = emptyList()
 
+    /** Resolves an explicit media reference to one recorded commit, never to a device file. */
+    public suspend fun readRecordedImage(generation: Long, commitIndex: Int, attachmentIndex: Int?): String? = null
+
     /**
      * Restores follow intent and loads the latest bounded window before publishing a Latest
      * effect. Requests coalesce to the newest pending navigation even while reads are blocked

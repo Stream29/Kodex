@@ -31,6 +31,9 @@ internal fun KodexAgentSettings.resolveIntent(
             val base = responses ?: responsesEntry?.let { AgentRunnerSettings.Responses(it) } ?: return null
             change.applyTo(base)
         }
+        is RunnerPatch.GeminiPatch -> (runner as? AgentRunnerSettings.Gemini)?.let {
+            it.copy(providerConfig = it.providerConfig.copy(model = change.model))
+        }
         is RunnerPatch.AcpOptions -> {
             if (change.overrides.keys.any(String::isBlank)) {
                 throw RejectedControl("INVALID_PAYLOAD", "Configuration option ID is blank.")
@@ -98,6 +101,9 @@ private fun ExecutionRunnerTarget.bind(providerIdFallback: String?): AgentRunner
     }
     is ExecutionRunnerTarget.Acp -> clientConfigId.takeIf(String::isNotBlank)?.let {
         AgentRunnerSettings.Acp(AgentProviderConfig.Acp(it, configOverrides))
+    }
+    is ExecutionRunnerTarget.Gemini -> providerId.takeIf(String::isNotBlank)?.let {
+        AgentRunnerSettings.Gemini(AgentProviderConfig.Gemini(it, model))
     }
 }
 

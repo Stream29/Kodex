@@ -171,6 +171,7 @@ internal class PostgresProviderRepository(
                     imageModel = ProviderImageModelPatch(imageModel),
                     extraModelIds = request.extraModelIds,
                     modelOverrides = request.modelOverrides,
+                    geminiStore = request.geminiStore,
                 ),
                 now,
                 requiredProtocol = request.protocol,
@@ -186,6 +187,9 @@ internal class PostgresProviderRepository(
                     request.label.trim(), baseUrl, key, request.capabilities, request.compactionStrategy,
                     imageModel, request.extraModelIds, request.modelOverrides,
                 )
+                if (request.protocol == ProviderProtocol.GeminiInteractions) {
+                    it[geminiStore] = request.geminiStore ?: true
+                }
                 it[createdAt] = now
                 it[updatedAt] = now
             }.singleOrNull()?.toStoredProvider() ?: return@providerTransaction ProviderMutationResult.LabelConflict
@@ -240,6 +244,7 @@ internal class PostgresProviderRepository(
                     nextKey, nextCaps, request.compactionStrategy ?: existing.compactionStrategy,
                     nextImageModel, nextExtraModelIds, nextModelOverrides,
                 )
+                it[geminiStore] = request.geminiStore ?: existing.geminiStore
                 it[generation] = request.expectedGeneration + 1L
                 it[updatedAt] = now
             }.singleOrNull()?.toStoredProvider() ?: return@providerTransaction ProviderMutationResult.GenerationConflict
@@ -313,6 +318,7 @@ private fun ResultRow.toStoredProvider(): StoredProvider {
         ),
         baseUrl = this[CloudProvidersTable.baseUrl],
         apiKey = this[CloudProvidersTable.apiKey],
+        geminiStore = this[CloudProvidersTable.geminiStore],
         imageModel = this[CloudProvidersTable.imageModel],
         extraModelIds = ProviderJson.decodeFromString(ExtraModelIdListSerializer, this[CloudProvidersTable.extraModelsJson]),
         modelOverrides = ProviderJson.decodeFromString(ModelOverrideRuleListSerializer, this[CloudProvidersTable.modelOverridesJson]),

@@ -258,6 +258,7 @@ public class CloudEnvironmentRuntimeBridge(
                 ?: provideRemoteContext(agentId, cwd, sources)
         },
         providerResolver = base.providerResolver,
+        geminiProviderResolver = base.geminiProviderResolver,
         resolveResponses = base.resolveResponses,
         modelResolver = base.modelResolver,
     )

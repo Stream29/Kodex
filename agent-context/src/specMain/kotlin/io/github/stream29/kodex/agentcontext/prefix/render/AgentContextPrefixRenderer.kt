@@ -9,8 +9,7 @@ import io.github.stream29.kodex.openai.ResponseItem
  * Emits Developer-role sections for the shared `kodex <domain> <action>` CLI toolset,
  * the built-in `spawn_terminal`, mailbox `await_event`, and `read_media` tools, and
  * [AgentContextPrefix.availableSkills], followed by contextual User-role sections for
- * `AGENTS.md` and `<environment_context>`. [AgentContextPrefix.requestUserInputMode]
- * controls whether the built-in guidance allows questions and documents `kodex ask`.
+ * `AGENTS.md` and `<environment_context>`.
  *
  * The returned items are intentionally never written to agent storage.
  */

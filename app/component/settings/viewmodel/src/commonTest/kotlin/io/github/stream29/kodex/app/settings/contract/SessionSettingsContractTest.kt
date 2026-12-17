@@ -22,7 +22,6 @@ val sessionSettingsContractTest by testSuite {
                 serviceTier = ServiceTier.Default,
             ),
         ),
-        requestUserInputMode = RequestUserInputMode.AskUser,
     )
     test("snapshot constructors enforce authoritative revision, name, environment, and compaction limit invariants") {
         assertFailsWith<IllegalArgumentException> {

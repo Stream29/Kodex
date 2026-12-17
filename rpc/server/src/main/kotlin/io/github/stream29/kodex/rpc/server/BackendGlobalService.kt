@@ -70,6 +70,7 @@ import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
 import io.github.stream29.kodex.rpc.models.WorkspaceFileQuery
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
@@ -79,6 +80,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -104,7 +106,7 @@ public class BackendGlobalService internal constructor(
     private val operations: CoroutineScope = scope.supervisorChildScope()
 
     private fun ensureAdmission() {
-        scope.ensureActive()
+        if (!scope.isActive) throw BackendStopping()
         persistence.ensureAdmission()
     }
 
@@ -115,15 +117,29 @@ public class BackendGlobalService internal constructor(
 
     private suspend fun <T> inBackend(cancelWithCaller: Boolean = false, block: suspend () -> T): T {
         currentCoroutineContext().ensureActive()
-        ensureAdmission()
+        ensureOperationAdmission()
         val operation = operations.async {
-            ensureAdmission()
+            ensureOperationAdmission()
             block()
         }
         try {
             return operation.await()
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            // The owner can stop after the first check but before scheduling, or during work.
+            if (!scope.isActive) throw BackendStopping()
+            throw cancelled
         } finally {
             if (cancelWithCaller) operation.cancel()
+        }
+    }
+
+    private fun ensureOperationAdmission() {
+        try {
+            ensureAdmission()
+        } catch (failure: BackendStopping) {
+            // The operation body has not begun. A later rejection inside it cannot make this claim.
+            throw failure.beforeOperation()
         }
     }
 

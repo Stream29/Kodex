@@ -98,6 +98,7 @@ internal object CloudProvidersTable : Table("cloud_providers") {
     val compactionStrategyJson = text("compaction_strategy_json")
     val baseUrl = text("base_url").nullable()
     val apiKey = text("api_key").nullable()
+    val geminiStore = bool("gemini_store").nullable()
     val imageModel = text("image_model").nullable()
     val extraModelsJson = text("extra_models_json").default("[]")
     val modelOverridesJson = text("model_overrides_json").default("[]")

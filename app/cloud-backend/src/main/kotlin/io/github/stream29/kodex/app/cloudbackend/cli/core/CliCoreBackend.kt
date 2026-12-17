@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.rpc.server.BackendAskReceipt
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -40,7 +41,6 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.ServiceTier
@@ -137,25 +137,13 @@ internal interface CliCoreBackend {
     suspend fun killEnvironmentTerminal(host: AgentCliHostKey?, ref: EnvironmentTerminalRef)
 
     // --- AskUser ---
-    suspend fun createAskUser(
-        agentId: AgentId,
-        arguments: RequestUserInputArgs,
-        deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
-    ): AskUserEntry
     suspend fun createAskUserWithEpoch(
         agentId: AgentId,
         arguments: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SynchronousCli,
     ): Pair<AskUserEntry, RevertClock>
     suspend fun readAskUserAtCurrentEpoch(agentId: AgentId, askId: AskId): Pair<AskUserEntry, RevertClock>?
-    suspend fun readAskUserAtEpoch(
-        agentId: AgentId,
-        askId: AskId,
-        expectedRevertClock: RevertClock,
-    ): AskUserEntry?
-    suspend fun listAskUsers(agentId: AgentId): List<AskUserEntry>
-    suspend fun listAskUsersWithEpoch(agentId: AgentId): Pair<List<AskUserEntry>, RevertClock> =
-        listAskUsers(agentId) to readAgentSnapshot(agentId).revertClock
+    suspend fun listAskUsers(agentId: AgentId?): List<BackendAskReceipt>
     suspend fun submitAskUserAnswer(
         agentId: AgentId,
         askId: AskId,
@@ -366,7 +354,6 @@ internal data class CliAgentStatusOutput(
     val model: OpenAiModelId? = null,
     @SerialName("reasoning_effort") val reasoningEffort: ReasoningEffort? = null,
     @SerialName("service_tier") val serviceTier: ServiceTier? = null,
-    @SerialName("request_user_input_mode") val requestUserInputMode: RequestUserInputMode,
     val state: AgentStateValue,
     @SerialName("turn_clock") val turnClock: Long = 0L,
     @SerialName("current_stop_event_id") val currentStopEventId: String? = null,

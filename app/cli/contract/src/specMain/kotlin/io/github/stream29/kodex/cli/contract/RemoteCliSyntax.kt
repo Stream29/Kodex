@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.contract
 
 import com.github.ajalt.clikt.core.UsageError
+import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
 import io.github.stream29.kodex.cli.contract.CliCommandId.*
 import kotlin.time.Duration.Companion.seconds
 
@@ -26,6 +27,8 @@ private const val eventAwaitHelp =
         "retrying. Do not poll with status, read or sleep.\n\n$eventAwaitExamples"
 
 private val askCreateHelp = """
+    A root Agent asks the user; a subagent asks only its direct parent. An Agent invocation can only create on its own Agent.
+
     Provide one JSON object with either --json JSON or --stdin, not both. The same input works with --wait.
 
     Required: questions is an array of objects. Each question needs string fields id, header, and question. Use a distinct, non-empty id for each question; the answer uses it as a key.
@@ -38,15 +41,17 @@ private val askCreateHelp = """
 
     kodex ask create --json '{"questions":[{"id":"q","header":"Name","question":"Project name?"}]}'
 
-    If the outcome is unknown, check kodex ask list or kodex ask get before creating another question. Use kodex ask wait to observe an existing one.
+    If the outcome is unknown, check kodex ask list --agent YOUR_AGENT_ID or kodex ask get before creating another question. Use kodex ask wait to observe an existing one.
 """.trimIndent()
 
 private val askAnswerHelp = """
+    Only the user can answer a root Agent's question. Only a subagent's direct parent can answer its question.
+
     Use the full ASK-ID (AGENT:LOCAL) from ask_id and the non-negative --expected-epoch from expected_epoch in the same question receipt or kodex ask list/get result.
 
-    Provide one JSON object with either --json JSON or --stdin, not both. Its required answers object is keyed by the question IDs (questions[].id), not ASK-ID. Each value is an object with a required answers array of strings. Pass the user's selected labels or exact free-text answers; do not invent an answer.
+    Provide one JSON object with either --json JSON or --stdin, not both. Its required answers object is keyed by the question IDs (questions[].id), not ASK-ID. Each value is an object with a required answers array of strings.
 
-    Example for question id q (see kodex ask create --help). Replace 3483:7 and 0 with values from the same question, and Atlas with the user's answer:
+    Example for question id q (see kodex ask create --help). Replace 3483:7 and 0 with values from the same question, and Atlas with the answer:
 
     kodex ask answer 3483:7 --expected-epoch 0 --json '{"answers":{"q":{"answers":["Atlas"]}}}'
 
@@ -65,7 +70,7 @@ internal val cliGroupHelp: Map<List<String>, String> = mapOf(
     listOf("event") to "Wait for terminal exits, Agent events, question resolutions or schedule triggers.",
     listOf("hook") to "Manage notification hooks.",
     listOf("mcp") to "Inspect, configure, authenticate, or reconnect MCP servers.",
-    listOf("provider") to "Manage configured LLM and tool Providers (ChatGPT OAuth, Codex API and DeepSeek Responses).",
+    listOf("provider") to "Manage configured LLM and tool Providers (ChatGPT OAuth, Codex API, DeepSeek Responses, and Gemini Interactions).",
     listOf("provider", "models") to "Manage per-provider model catalogs.",
     listOf("schedule") to "Create, list, update, or delete persisted one-shot and recurring cron schedules.",
     listOf("session") to "List and manage independent Sessions.",
@@ -107,7 +112,6 @@ private val spawn = listOf(
     opt("model", "MODEL", "Override the initial model."),
     opt("reasoning-effort", "EFFORT", "Override the initial reasoning effort."),
     opt("service-tier", "TIER", "Override the initial service tier."),
-    opt("request-user-input-mode", "MODE", "Override question mode: ask_user or no_question."),
 )
 private val scheduleTrigger = listOf(
     opt("delay-seconds", "SECONDS", "One-shot delay in positive seconds."),
@@ -189,7 +193,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     )),
     CliLeaf(AgentConfigGet, "Read the current execution workspace and runner configuration.", listOf(agentOrCaller)),
     CliLeaf(AgentConfigSet, "Validate and queue an execution configuration change.", listOf(agentOrCaller) +
-        spawn.filterNot { it.name in setOf("--request-user-input-mode", "--cwd") } +
+        spawn.filterNot { it.name == "--cwd" } +
         opt("cwd", "ENV:DIR", "Set <env_name>:<path>, or resolve a path against the Agent's workspace when the change runs.") +
         opt("unset-acp-config", "KEY", "Remove an ACP config override (repeatable).", repeat = true)) {
         val responses = listOf("--provider", "--model", "--reasoning-effort", "--service-tier").any(::flag)
@@ -226,13 +230,17 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         flag("stdin", "Read one UTF-8 SQL statement from standard input (maximum 64 KiB)."),
         flag("schema", "Print public relations, functions, and query examples without running a query."),
     ), stdin = smallTextStdin) { either("--stdin", "--schema") },
-    CliLeaf(AskCreate, "Create a question. By default, return a receipt with resolved_event_id and expected_epoch " +
-        "and notify the target Agent when answered.", listOf(
-        agentOrCaller, json, stdin, flag("wait", "Wait synchronously and return the answer to this call instead " +
+    CliLeaf(AskCreate, "Ask the user (root) or the direct parent (subagent). Return a receipt with resolved_event_id " +
+        "and expected_epoch unless --wait is set.", listOf(
+        agent.copy(description = "Asking Agent ID. Defaults to the calling Agent; users may only select a root Agent."),
+        json, stdin, flag("wait", "Wait synchronously and return the answer to this call instead " +
             "of notifying the Agent. If this creator stays disconnected past the reconnect grace period, " +
             "the pending question is cancelled."),
     ), epilog = askCreateHelp, stdin = textStdin) { either("--json", "--stdin") },
-    CliLeaf(AskList, "List questions with expected_epoch and resolved_event_id when available.", listOf(agentOrCaller)),
+    CliLeaf(AskList, "List pending questions from direct children, or inspect a particular asking Agent.", listOf(
+        agent.copy(description = "List pending questions for this root (user) or direct child (parent). " +
+            "An Agent can list its own question history by naming itself. Required for users."),
+    )),
     CliLeaf(AskGet, "Inspect a question by its full ASK-ID, including expected_epoch and resolved_event_id when available.", operands = askId) {
         validateAskId(positionals.single())
     },
@@ -365,6 +373,13 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         required("--label", "--stdin")
         nonBlank("--base-url")
     },
+    CliLeaf(ProviderAddGeminiInteractions, "Create an official Gemini Interactions Provider using a Google API key from stdin.", listOf(
+        opt("label", "LABEL", "Unique Provider label."),
+        opt("store", "true|false", "Whether Google stores Gemini interactions (default true)."),
+        flag("stdin", "Read the API key secret from standard input."),
+    ), epilog = GeminiStorageDisclosure, stdin = secretStdin) {
+        required("--label", "--stdin")
+    },
     CliLeaf(ProviderUpdate, "Update Provider settings, capabilities, credentials, or model overrides.", listOf(
         opt("label", "LABEL", "New unique label."),
         opt("base-url", "URL", "New base URL for API key providers."),
@@ -373,6 +388,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         flag("clear-extra-models", "Clear all extra catalog model IDs."),
         flag("clear-model-overrides", "Clear all model override rules."),
         opt("expected-generation", "GEN", "Expected provider generation for CAS (defaults to current generation)."),
+        opt("store", "true|false", "Gemini Interactions only. Omit to keep the current setting. $GeminiStorageDisclosure"),
         flag("clear-custom-models", "Retired: use --clear-extra-models and/or --clear-model-overrides instead.").copy(hidden = true),
     ) + providerSecretOptions + fullProviderModelOptions, providerId, stdin = secretStdin) {
         exclusive("--api-key", "--stdin")
@@ -544,9 +560,6 @@ private fun CliArguments.validateSpawnOptions() {
     listOf("--cwd", "--provider", "--model", "--reasoning-effort", "--service-tier", "--acp-client").forEach { nonBlank(it) }
     values("--acp-config").forEach { value ->
         requireSyntax(value.contains('=') && value.substringBefore('=').isNotBlank()) { "--acp-config requires KEY=VALUE." }
-    }
-    requireSyntax(option("--request-user-input-mode") in setOf(null, "ask_user", "no_question")) {
-        "--request-user-input-mode must be ask_user or no_question."
     }
 }
 

@@ -47,18 +47,21 @@ private class DefaultNewSessionSettingsViewModel(
     ): NewSessionSettingsState {
         val llmEntries = dependencies.providerCatalogs.value.llmCatalogs()
         val responses = value.providerConfig as? AgentProviderSelection.Responses
+        val gemini = value.providerConfig as? AgentProviderConfig.Gemini
         val staged = draft?.takeIf { choice ->
             llmEntries.any { it.provider.id == choice.providerId && choice.model in it.selectableModels() } &&
-                (!choice.automatic || llmEntries.firstOrNull()?.provider?.id == choice.providerId)
+                (!choice.automatic || llmEntries.responsesProviderFor(null)?.provider?.id == choice.providerId)
         }
-        val selectedId = staged?.providerId ?: responses?.providerId
+        val selectedId = staged?.providerId ?: responses?.providerId ?: gemini?.providerId
         val selectedEntry = when {
             selectedId != null -> llmEntries.firstOrNull { it.provider.id == selectedId }
-            responses != null -> llmEntries.firstOrNull()
+            responses != null -> llmEntries.responsesProviderFor(null)
             else -> null
         }
         val model = staged?.model ?: responses?.model
-        val modelOptions = selectedEntry?.selectableModels().orEmpty()
+        val modelOptions = if (gemini != null && staged == null) {
+            selectedEntry?.baseModels.orEmpty().map { it.slug }.filter { selectedEntry?.chooseGemini(it) != null }
+        } else selectedEntry?.selectableModels().orEmpty()
         return NewSessionSettingsState(
             revision = if (draft != staged) revision + 1 else revision,
             settings = value,
@@ -148,11 +151,15 @@ private class DefaultNewSessionSettingsViewModel(
             val id = providerId?.trim()
             if (id != null && id.isEmpty()) return@edit
             val entries = dependencies.providerCatalogs.value.llmCatalogs()
-            if (id == null && entries.isEmpty()) {
+            if (id == null && entries.responsesProviderFor(null) == null) {
                 saveProvider(snapshot, KodexNewSessionSettings().providerConfig)
                 return@edit
             }
-            val target = (if (id == null) entries.firstOrNull() else entries.firstOrNull { it.provider.id == id }) ?: return@edit
+            val target = (if (id == null) entries.responsesProviderFor(null) else entries.llmProviderFor(id)) ?: return@edit
+            if (target.provider.protocol == ProviderProtocol.GeminiInteractions) {
+                target.chooseGemini()?.let { saveProvider(snapshot, it) }
+                return@edit
+            }
             choose(snapshot, target, automatic = id == null)
         }
     }
@@ -183,12 +190,20 @@ private class DefaultNewSessionSettingsViewModel(
         effort: ReasoningEffort? = null,
         tier: ServiceTier? = null,
     ) = edit(revision) { snapshot ->
+        val gemini = snapshot.settings.providerConfig as? AgentProviderConfig.Gemini
+        if (gemini != null && snapshot.pendingResponses == null) {
+            if (model != null) {
+                dependencies.providerCatalogs.value.llmProviderFor(gemini.providerId)?.chooseGemini(model)
+                    ?.let { saveProvider(snapshot, it) }
+            }
+            return@edit
+        }
         val current = snapshot.settings.providerConfig as? AgentProviderSelection.Responses
         val staged = snapshot.pendingResponses
         if (current == null && staged == null) return@edit
         val id = staged?.providerId ?: current?.providerId
         val entries = dependencies.providerCatalogs.value.llmCatalogs()
-        val entry = if (id == null) entries.firstOrNull() else entries.firstOrNull { it.provider.id == id }
+        val entry = entries.responsesProviderFor(id)
         if (entry != null) choose(snapshot, entry, staged?.automatic ?: (id == null), model ?: staged?.model ?: current?.model, effort, tier)
     }
 
@@ -199,10 +214,6 @@ private class DefaultNewSessionSettingsViewModel(
 
     override fun updateServiceTier(expectedRevision: Long, serviceTier: ServiceTier) =
         editResponses(expectedRevision, tier = serviceTier)
-
-    override fun updateRequestUserInputMode(expectedRevision: Long, mode: RequestUserInputMode) {
-        edit(expectedRevision) { dependencies.admitRequestUserInputMode(it.settings.requestUserInputMode, mode) }
-    }
 
     override fun dismissOperationFailure() {
         if (active) dependencies.dismissFailure()

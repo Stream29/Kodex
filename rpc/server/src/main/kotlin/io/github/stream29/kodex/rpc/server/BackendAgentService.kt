@@ -105,6 +105,12 @@ public data class AgentStatusSnapshot(
     public val completionEventId: String?,
 )
 
+public data class BackendAskReceipt(
+    public val agentId: AgentId,
+    public val entry: AskUserEntry,
+    public val epoch: RevertClock,
+)
+
 /** The v0.15 facade. The narrower services own writes; reads never acquire an execution owner. */
 public class BackendAgentService internal constructor(
     private val sessions: SessionApplicationService,
@@ -126,20 +132,23 @@ public class BackendAgentService internal constructor(
     private val access = AgentAccess(sessions, checkAdmission)
     private val streams = RuntimeStreams(access, turnStore, streaming)
     internal val turns = BackendTurnService(access, sessions, controls, invocations)
-    internal val asks = BackendAskUserService(access, answerTransaction, turnStore, onNotification)
+    private val asks = BackendAskUserService(access, sessions, answerTransaction, turnStore, invocations, onNotification)
 
     public suspend fun getHead(agentId: AgentId): TimelineHead = access.storage(agentId).currentHead()
 
     public suspend fun snapshot(agentId: AgentId, query: AgentSnapshotQuery): AgentSnapshotResult {
         access.checkAdmission()
         return when (query) {
-            is AgentSnapshotQuery.Core -> readSnapshot(agentId) { current ->
-                val head = query.atHead
-                current.requireHistoryBoundary(head)
-                if (head.headIndex == -1) notInitialized()
-                val updatedAt = storage.getLastCommitsIn(0..head.headIndex, AgentCommitType.All, 1, head.revertClock)
-                    .lastOrNull()?.createdAt
-                AgentSnapshotResult.Core(head, storage.readCore(head, updatedAt))
+            is AgentSnapshotQuery.Core -> {
+                val userAnswers = access.record(agentId).parentAgentId == null
+                readSnapshot(agentId) { current ->
+                    val head = query.atHead
+                    current.requireHistoryBoundary(head)
+                    if (head.headIndex == -1) notInitialized()
+                    val updatedAt = storage.getLastCommitsIn(0..head.headIndex, AgentCommitType.All, 1, head.revertClock)
+                        .lastOrNull()?.createdAt
+                    AgentSnapshotResult.Core(head, storage.readCore(head, updatedAt, userAnswers))
+                }
             }
             is AgentSnapshotQuery.Open -> {
                 val active = turnStore.listActiveAgents()
@@ -148,10 +157,14 @@ public class BackendAgentService internal constructor(
                 readSnapshot(agentId) { head ->
                     val neighbors = readNeighborhood(agentId, includeChildren = false, activeAgentIds = active)
                         ?: throw AgentNotFound()
-                    val selected = checkNotNull(neighbors.selected).toSubagentSummary(active, online)
+                    val summary = checkNotNull(neighbors.selected)
+                    val selected = summary.toSubagentSummary(active, online)
                     AgentSnapshotResult.Open(
                         head = head,
-                        core = storage.readCore(head, selected.updatedAt, running = agentId in active),
+                        core = storage.readCore(
+                            head, selected.updatedAt, userAnswers = summary.identity.parentAgentId == null,
+                            running = agentId in active,
+                        ),
                         window = storage.readHistoryWindow(query.window, head),
                         metadata = Metadata(
                             selected, neighbors.parent?.toSubagentSummary(active, online), neighbors.selectedSessionLifecycle,
@@ -347,9 +360,6 @@ public class BackendAgentService internal constructor(
         return AgentReopenReceipt(agentId, result.transitioned, result.completionEventId)
     }
 
-    public suspend fun createAskUser(agentId: AgentId, request: BusinessRequests.CreateAsk): AskUserEntry =
-        asks.create(agentId, request.arguments, request.deliveryMode)
-
     public suspend fun createAskUserWithRevertClock(
         agentId: AgentId,
         request: BusinessRequests.CreateAsk,
@@ -358,11 +368,7 @@ public class BackendAgentService internal constructor(
     public suspend fun readAskUserAtCurrentEpoch(agentId: AgentId, askId: AskId): Pair<AskUserEntry, RevertClock>? =
         asks.readEntryAtCurrentEpoch(agentId, askId)
 
-    public suspend fun readAskUserAtEpoch(
-        agentId: AgentId,
-        askId: AskId,
-        expectedRevertClock: RevertClock,
-    ): AskUserEntry? = asks.readEntryAtEpoch(agentId, askId, expectedRevertClock)
+    public suspend fun listAskUsers(agentId: AgentId?): List<BackendAskReceipt> = asks.list(agentId)
 
     public suspend fun submitAskUserAnswer(
         agentId: AgentId, askId: AskId, request: BusinessRequests.SubmitAnswer,
@@ -432,7 +438,9 @@ private suspend fun KodexAgentStorage.readSettings(head: TimelineHead, limit: In
     getLastCommitsIn(0..head.headIndex, AgentCommitType.SettingsTypes, limit, head.revertClock)
         .ifEmpty { notInitialized() }
 
-private suspend fun KodexAgentStorage.readCore(head: TimelineHead, updatedAt: Instant?, running: Boolean = false): AgentCoreView {
+private suspend fun KodexAgentStorage.readCore(
+    head: TimelineHead, updatedAt: Instant?, userAnswers: Boolean, running: Boolean = false,
+): AgentCoreView {
     val clock = head.revertClock
     val index = head.headIndex
     suspend fun latest(types: Set<AgentCommitType>) = getLastCommitsIn(0..index, types, 1, clock).lastOrNull()
@@ -449,7 +457,7 @@ private suspend fun KodexAgentStorage.readCore(head: TimelineHead, updatedAt: In
         settings = current.commit as KodexAgentSettings,
         settingsCommitIndex = current.index,
         previousSettingsCwd = (settings.lastOrNull { it.index < current.index }?.commit as? KodexAgentSettings)?.cwd,
-        ask = latest(AgentCommitType.AskUserTypes)?.commit as? AskUserSnapshot,
+        ask = if (userAnswers) latest(AgentCommitType.AskUserTypes)?.commit as? AskUserSnapshot else null,
         pending = frontier.pending,
         llmRequestMeta = meta,
         latestResponseTpsSample = response?.let { Tps(it.outputTokens, it.elapsedNanoseconds, it.timingScope) },
@@ -474,7 +482,7 @@ public fun StoredAgentSummary.toSubagentSummary(
     updatedAt = updatedAt,
     online = cwd.environmentId in onlineEnvironments,
     createdAt = createdAt,
-    hasPendingAsk = hasPendingAsk,
+    hasPendingAsk = identity.parentAgentId == null && hasPendingAsk,
 )
 
 public fun AgentState.toAgentStateValue(): AgentStateValue = when (this) {

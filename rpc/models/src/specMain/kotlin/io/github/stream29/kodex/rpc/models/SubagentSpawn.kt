@@ -3,7 +3,6 @@ package io.github.stream29.kodex.rpc.models
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
@@ -16,7 +15,6 @@ public data class SubagentSpawnRequest(
     public val message: String,
     public val cwd: AgentCwd? = null,
     public val providerConfig: AgentProviderSelection? = null,
-    public val requestUserInputMode: RequestUserInputMode? = null,
 )
 
 @Serializable

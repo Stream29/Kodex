@@ -203,6 +203,17 @@ public interface ProviderHost {
         replayThrough: Int? = null,
     ): Int
 
+    /** Atomically commits model output and any pending tool drafts at the frontier used for sampling. */
+    public suspend fun commitModelResponse(
+        expected: MainTrackFrontier,
+        commits: List<AgentCommit>,
+        pendingDrafts: List<PendingToolDraft>? = null,
+        replayThrough: Int? = null,
+    ): Int {
+        check(pendingDrafts.isNullOrEmpty()) { "This provider host does not support fenced pending drafts." }
+        return commit(expected, commits, replayThrough)
+    }
+
     /**
      * Appends under both durable clocks, merging any settings patch with the current settings.
      * When [pendingDrafts] is non-null, durable storage materializes unanchored await intents

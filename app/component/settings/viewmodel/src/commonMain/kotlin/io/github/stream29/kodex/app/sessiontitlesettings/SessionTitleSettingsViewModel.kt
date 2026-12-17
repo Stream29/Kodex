@@ -47,7 +47,7 @@ private class DefaultSessionTitleSettingsViewModel(
 
     private fun project(): SessionTitleSettingsState {
         val settings = dependencies.settings.value
-        val entries = dependencies.providerCatalogs.value.llmCatalogs()
+        val entries = dependencies.providerCatalogs.value.llmCatalogs().filter { it.provider.protocol.responsesProtocol != null }
         val staged = pending?.takeIf { (baseline, choice) ->
             baseline == settings && entries.any { it.provider.id == choice.providerId && choice.model in it.selectableModels() }
         }?.second
@@ -94,7 +94,9 @@ private class DefaultSessionTitleSettingsViewModel(
     }
 
     private fun choose(current: SessionTitleSettings, id: String, model: OpenAiModelId? = null, effort: ReasoningEffort? = null) {
-        val target = dependencies.providerCatalogs.value.llmCatalogs().firstOrNull { it.provider.id == id } ?: return
+        val target = dependencies.providerCatalogs.value.llmCatalogs().firstOrNull {
+            it.provider.id == id && it.provider.protocol.responsesProtocol != null
+        } ?: return
         val old = AgentProviderSelection.Responses(current.providerId, current.model, current.reasoningEffort)
         val choice = target.chooseResponses(old, model, effort, forTitle = true)
         if (choice == null) {

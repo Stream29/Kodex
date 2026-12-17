@@ -53,6 +53,7 @@ public object StatelessAgentRoutes {
             AgentBusiness::submitAskUserAnswer,
             "/asks/{askId}/answer",
             BusinessScope.Ask,
+            FORBIDDEN,
             ASK_NOT_FOUND,
             ASK_ALREADY_ANSWERED,
             ASK_ALREADY_CANCELLED,

@@ -39,6 +39,8 @@ import io.github.stream29.kodex.app.session.contract.SelectProviderToSend
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.llmProviderFor
+import io.github.stream29.kodex.app.settings.contract.chooseGemini
+import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
 import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -54,7 +56,6 @@ import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
@@ -387,18 +388,6 @@ internal class RpcAgentViewModel(
         }
     }
 
-    private suspend fun <F> edit(
-        select: (KodexAgentSettings) -> F,
-        replace: (KodexAgentSettings) -> KodexAgentSettings,
-    ) {
-        owner.ensureActive()
-        binding.ensureActive()
-        val epoch = binding.commandEpoch()
-        check(settings.editField(select(settings.value), select, replace) {
-            owner.ensureActive(); binding.ensureActive(); binding.ensureCommandEpoch(epoch)
-        }) { "The edited field changed. Review the latest value." }
-    }
-
     private suspend fun reconfigureResponses(
         transform: (AgentProviderConfig.Responses) -> AgentProviderConfig.Responses,
     ) {
@@ -453,6 +442,9 @@ internal class RpcAgentViewModel(
 
     internal suspend fun selectAcpConfiguration(clientId: String, overrides: Map<String, String>): RuntimeConfigurationResult =
         selectExecution { AgentProviderConfig.Acp(clientId, overrides) }
+
+    internal suspend fun selectGeminiConfiguration(providerId: String, model: OpenAiModelId): RuntimeConfigurationResult =
+        selectExecution { AgentProviderConfig.Gemini(providerId, model) }
 
     internal suspend fun applyAcpConfigOption(configId: String, value: String): RuntimeConfigurationResult =
         executionMutex.withLock {
@@ -598,9 +590,6 @@ internal class RpcAgentViewModel(
     override suspend fun updateServiceTier(serviceTier: ServiceTier): Unit =
         reconfigureResponses { it.copy(serviceTier = serviceTier) }
 
-    override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode): Unit =
-        edit({ it.requestUserInputMode }, { it.copy(requestUserInputMode = mode) })
-
     override suspend fun updateModelConfiguration(
         model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier,
     ): Unit = updateModelConfiguration(null, model, reasoningEffort, serviceTier)
@@ -690,8 +679,11 @@ private fun projectAcpClients(clients: List<AcpClientConfig>?, environments: Lis
     }
 
 private fun boundModels(settings: KodexAgentSettings, catalogs: List<ProviderCatalogEntry>): List<ModelInfo> {
-    val provider = settings.runner.providerConfig as? AgentProviderConfig.Responses ?: return emptyList()
-    return catalogs.llmProviderFor(provider.providerId)?.models.orEmpty()
+    return when (val provider = settings.runner.providerConfig) {
+        is AgentProviderConfig.Responses -> catalogs.responsesProviderFor(provider.providerId)?.models.orEmpty()
+        is AgentProviderConfig.Gemini -> catalogs.llmProviderFor(provider.providerId)?.models.orEmpty()
+        is AgentProviderConfig.Acp -> emptyList()
+    }
 }
 
 private fun computeExecutionUnavailable(
@@ -701,12 +693,15 @@ private fun computeExecutionUnavailable(
 ): ExecutionUnavailableReason? = when (runner) {
     is AgentProviderConfig.Responses -> {
         val providerId = runner.providerId
-        if (catalogs.llmProviderFor(providerId) == null) {
+        if (catalogs.responsesProviderFor(providerId) == null) {
             ExecutionUnavailableReason.ProviderUnavailable(providerId)
         } else {
             null
         }
     }
+    is AgentProviderConfig.Gemini ->
+        if (catalogs.llmProviderFor(runner.providerId)?.chooseGemini(runner.model) == null)
+            ExecutionUnavailableReason.ProviderUnavailable(runner.providerId) else null
     is AgentProviderConfig.Acp -> {
         if (acpClients != null && acpClients.none { it.id == runner.clientConfigId }) {
             ExecutionUnavailableReason.AcpClientUnavailable(runner.clientConfigId)
