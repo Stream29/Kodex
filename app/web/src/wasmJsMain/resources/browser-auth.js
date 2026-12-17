@@ -1140,19 +1140,62 @@ function isConstrainedNetwork() {
     return conn.saveData === true || conn.effectiveType === "slow-2g" || conn.effectiveType === "2g";
 }
 
+// The manifest describes decoded bytes, as does the stream consumed by WebAssembly.
+// Content-Length can instead be the compressed size, or absent altogether.
+const startupWasms = new Map();
+for (const role of ["app-wasm", "skiko-wasm"]) {
+    const asset = shellManifest.assetsByRole.get(role)?.[0];
+    if (asset && Number.isSafeInteger(asset.bytes) && asset.bytes > 0) {
+        startupWasms.set(new URL(asset.url, base).href, { bytes: asset.bytes, loaded: 0 });
+    }
+}
+
+function showWasmProgress() {
+    if (!authAdmitted || appMounted || moduleFailure || startupWasms.size !== 2) return;
+    let loaded = 0;
+    let total = 0;
+    for (const asset of startupWasms.values()) {
+        loaded += asset.loaded;
+        total += asset.bytes;
+    }
+    bootGuard?.showDownload?.(loaded, total);
+}
+
+function fetchStartupAsset(resource, options) {
+    const response = fetch(resource, options);
+    const url = typeof resource === "string" ? resource : resource?.href ?? resource?.url;
+    const asset = startupWasms.get(url);
+    if (!asset || startupWasms.size !== 2 || typeof TransformStream !== "function") return response;
+    // Streaming compilation may fall back to another read. Count only the current
+    // attempt for this URL and ignore any late chunks from the superseded stream.
+    const attempt = { bytes: asset.bytes, loaded: 0 };
+    startupWasms.set(url, attempt);
+    showWasmProgress();
+    return response.then(result => {
+        if (!result.ok || !result.body || typeof result.body.pipeThrough !== "function") return result;
+        const stream = result.body.pipeThrough(new TransformStream({
+            transform(chunk, controller) {
+                controller.enqueue(chunk);
+                if (startupWasms.get(url) !== attempt) return;
+                attempt.loaded += chunk.byteLength;
+                showWasmProgress();
+            },
+        }));
+        return new Response(stream, result);
+    });
+}
+
 function maybePreloadStartupWasms() {
     if (wasmPreloaded || !isProductionManifest || hasAnyQuery || hasDeviceParam || isRecoveringEntry) return;
     if (isConstrainedNetwork() || typeof document?.createElement !== "function" || !document.head?.appendChild) return;
     wasmPreloaded = true;
-    for (const role of ["app-wasm", "skiko-wasm"]) {
-        const asset = shellManifest.assetsByRole.get(role)?.[0];
-        if (!asset) continue;
+    for (const url of startupWasms.keys()) {
         const link = document.createElement("link");
         link.rel = "preload";
         link.as = "fetch";
         link.type = "application/wasm";
         link.crossOrigin = "anonymous";
-        link.href = new URL(asset.url, base).href;
+        link.href = url;
         document.head.appendChild(link);
     }
 }
@@ -1553,6 +1596,7 @@ function surfaceModuleFailure(error) {
 }
 
 function onAppMountedSuccessfully() {
+    startupWasms.clear();
     bootGuard?.markAppMounted?.();
     signalAppAdmission();
     if (isRecoveringEntry && !recoveredFromRecoveryUrl) {
@@ -1710,6 +1754,7 @@ function issueHandoffAndAdmit(gen, status) {
     authAdmitted = true;
     // Start a fresh wait after interactive sign-in, even if the renderer can mount immediately.
     bootGuard?.showLoading?.(appAwaitingReady ? "Initializing renderer…" : "Loading Kodex Web…");
+    if ([...startupWasms.values()].some(asset => asset.loaded > 0)) showWasmProgress();
     tryCompleteAdmission();
 }
 
@@ -2107,6 +2152,7 @@ globalThis.addEventListener?.("pageshow", handlePageShow);
 // Kotlin awaits this on a confirmed browser sign-out or session rejection. Resume the already
 // loaded app only once, after an intentional sign-in/session check; never automatically reload.
 globalThis.kodexBrowserAuth = {
+    fetchStartupAsset,
     baseUrl: base.href.slice(0, -1),
     manifest: isProductionManifest ? Object.freeze({ release: docRelease, protocol: docProtocol, isProduction: true }) : null,
     shellCacheNames: isProductionManifest ? shellCacheNames : null,
@@ -2131,7 +2177,9 @@ globalThis.kodexBrowserAuth = {
     isCurrentGeneration: (generation) => generation === authGeneration,
     markAppAwaitingReady: () => {
         appAwaitingReady = true;
-        if (authAdmitted) bootGuard?.showLoading?.("Initializing renderer…");
+        if (authAdmitted && ![...startupWasms.values()].some(asset => asset.loaded > 0)) {
+            bootGuard?.showLoading?.("Initializing renderer…");
+        }
     },
     registerAppMount,
     reportModuleFailure,

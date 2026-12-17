@@ -15,7 +15,7 @@
     <noscript>Kodex Web requires JavaScript.</noscript>
     <section id="kodex-boot-fallback" class="boot-fallback" aria-live="polite">
         <div class="auth-card">
-            <h1 id="boot-fallback-title">Kodex Web</h1>
+            <h1 id="boot-fallback-title">Kodex Web<span id="boot-fallback-size" aria-hidden="true" hidden></span></h1>
             <div id="boot-fallback-progress" role="progressbar" aria-labelledby="boot-fallback-message" hidden></div>
             <p id="boot-fallback-message" role="status">Starting Kodex Web…</p>
             <div class="boot-fallback-actions">
@@ -94,6 +94,7 @@
             const fallback = document.getElementById("kodex-boot-fallback");
             const messageEl = document.getElementById("boot-fallback-message");
             const progress = document.getElementById("boot-fallback-progress");
+            const size = document.getElementById("boot-fallback-size");
             const reloadLink = document.getElementById("boot-fallback-reload");
             const currentUrl = new URL(location.href);
             const isRecovering = currentUrl.searchParams.get("kodex-recover") === "1";
@@ -112,6 +113,33 @@
             const progressDelayMs = 300;
             let progressAt;
             let progressTimer;
+            let download = null;
+            let frame;
+
+            function paintDownload() {
+                frame = undefined;
+                if (!download || progressTimer !== undefined || appMounted || moduleFailed || gateVisible) return;
+                const { loaded, total } = download;
+                const percent = Math.floor(100 * loaded / total);
+                const mb = bytes => (bytes / 1048576).toFixed(1);
+                const text = `${mb(loaded)} MB / ${mb(total)} MB (${percent}%)`;
+                progress.style.setProperty("--loaded", `${100 * loaded / total}%`);
+                if (size.textContent !== text) {
+                    size.textContent = text;
+                    progress.setAttribute("aria-valuenow", String(percent));
+                    progress.setAttribute("aria-valuetext", text);
+                }
+                size.hidden = progress.hidden = false;
+            }
+
+            function showDownload(loaded, total) {
+                if (appMounted || moduleFailed || gateVisible) return;
+                if (!download || (download.loaded === total) !== (loaded === total)) {
+                    messageEl.textContent = loaded === total ? "Initializing renderer…" : "Loading WebAssembly…";
+                }
+                download = { loaded, total };
+                if (progressTimer === undefined && frame === undefined) frame = requestAnimationFrame(paintDownload);
+            }
 
             function showLoading(message) {
                 if (appMounted || moduleFailed) return;
@@ -121,18 +149,22 @@
                     messageEl.setAttribute("role", "status");
                     messageEl.textContent = message;
                 }
-                if (!progress.hidden || progressTimer !== undefined) return;
+                if (progressAt !== undefined) return;
                 progressAt = performance.now() + progressDelayMs;
                 progressTimer = setTimeout(() => {
                     progressTimer = undefined;
-                    progress.hidden = false;
+                    paintDownload();
                 }, progressDelayMs);
             }
 
             function stopProgress() {
                 clearTimeout(progressTimer);
                 progressTimer = undefined;
-                progress.hidden = true;
+                if (frame !== undefined) cancelAnimationFrame(frame);
+                frame = undefined;
+                download = null;
+                size.hidden = progress.hidden = true;
+                if (gateVisible) progressAt = undefined;
             }
 
             showLoading();
@@ -203,7 +235,8 @@
                 hasDevice: () => hasDevice,
                 state: () => ({ gateReady, gateVisible, appMounted, moduleFailed, isRecovering }),
                 showLoading,
-                remainingProgressDelayMs: () => Math.max(0, Math.ceil(progressAt - performance.now())),
+                showDownload,
+                remainingProgressDelayMs: () => Math.max(0, Math.ceil((progressAt ?? 0) - performance.now())),
                 markGateReady: () => {
                     gateReady = true;
                 },

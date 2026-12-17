@@ -22,6 +22,11 @@ if (config.mode === "production") {
 
     class KodexWasmAssetIdentityPlugin {
         apply(compiler) {
+            // Both generated Wasm loaders call fetch directly. Bind their free identifier
+            // inside the bundle, without replacing window.fetch or fetching a second copy.
+            new compiler.webpack.DefinePlugin({
+                fetch: "(globalThis.kodexBrowserAuth?.fetchStartupAsset ?? globalThis.fetch)",
+            }).apply(compiler);
             compiler.hooks.afterEmit.tapPromise("KodexWasmAssetIdentityPlugin", async (compilation) => {
                 if (compilation.errors && compilation.errors.length > 0) return;
 

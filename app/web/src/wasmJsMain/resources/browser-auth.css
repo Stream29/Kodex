@@ -131,10 +131,21 @@ html, body, #kodex-app {
 }
 
 .boot-fallback:has(#boot-fallback-message[role="status"]) h1 {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    align-items: baseline;
     margin: 0 0 .625rem;
     font-size: .9375rem;
     line-height: 1.375rem;
     font-weight: 600;
+}
+
+#boot-fallback-size {
+    font-size: .75rem;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    color: light-dark(#44474E, #C4C6D0);
 }
 
 #boot-fallback-progress {
@@ -147,22 +158,10 @@ html, body, #kodex-app {
 #boot-fallback-progress::before {
     content: "";
     display: block;
-    width: 40%;
+    width: var(--loaded, 0%);
     height: 100%;
     border-radius: inherit;
     background: light-dark(#315DA8, #AEC6FF);
-    transform: translateX(75%);
-}
-
-@media (prefers-reduced-motion: no-preference) {
-    #boot-fallback-progress::before {
-        animation: boot-loading 1.1s ease-in-out infinite alternate;
-    }
-}
-
-@keyframes boot-loading {
-    from { transform: translateX(0); }
-    to { transform: translateX(150%); }
 }
 
 #boot-fallback-message[role="status"] {
