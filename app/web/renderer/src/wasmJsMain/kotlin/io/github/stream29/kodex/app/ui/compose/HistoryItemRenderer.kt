@@ -50,6 +50,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.openai.ContentItem
@@ -475,6 +477,13 @@ private class ComposeHistoryItemRenderer(
             event, rememberComposeHistoryContentRenderer(elapsed, onCollapse?.let { true }, onCollapse),
             elapsed,
         )
+        if (event is StableReadMedia && event.result is StableReadMediaResult.Success) {
+            val data = (event.result as StableReadMediaResult.Success).output.imageUrl
+            AssistantMarkdownImage(
+                MarkdownImage("read-media", workspaceFileName(event.arguments.path), MarkdownImage.Source.Embedded(data)),
+                inline = false,
+            )
+        }
     }
 }
 
@@ -498,6 +507,7 @@ private class HistoryOriginKey(private val item: HistoryItemViewModel) {
 
 internal sealed interface UserBubblePart {
     data class Text(val value: String) : UserBubblePart
+    data class Image(val value: String) : UserBubblePart
     data class Metadata(val value: String) : UserBubblePart
 }
 
@@ -513,7 +523,9 @@ private fun StableUserMessage.toUserBubbleParts(): List<UserBubblePart> =
         when (part) {
             is ContentItem.InputText -> part.text.takeIf(String::isNotBlank)?.let(UserBubblePart::Text)
             is ContentItem.OutputText -> part.text.takeIf(String::isNotBlank)?.let(UserBubblePart::Text)
-            is ContentItem.InputImage -> UserBubblePart.Metadata(
+            is ContentItem.InputImage -> if (part.imageUrl.startsWith("data:", ignoreCase = true)) {
+                UserBubblePart.Image(part.imageUrl)
+            } else UserBubblePart.Metadata(
                 "Image: ${part.imageUrl.safeUserMediaReference()} ${part.detail?.name?.lowercase() ?: "auto"}",
             )
         }
@@ -573,6 +585,10 @@ internal fun UserMessageBubble(
                                         text = part.value,
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = contentColor,
+                                    )
+                                    is UserBubblePart.Image -> AssistantMarkdownImage(
+                                        MarkdownImage("attachment", "Image attachment", MarkdownImage.Source.Embedded(part.value)),
+                                        inline = false,
                                     )
                                     is UserBubblePart.Metadata -> Text(
                                         text = part.value,

@@ -32,14 +32,9 @@ import androidx.compose.ui.semantics.collectionInfo
 import androidx.compose.ui.semantics.collectionItemInfo
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.LinkAnnotation
-import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mikepenz.markdown.annotator.annotatorSettings
@@ -61,14 +56,10 @@ import com.mikepenz.markdown.m3.markdownColor
 import com.mikepenz.markdown.m3.markdownTypography
 import com.mikepenz.markdown.model.MarkdownTypography
 import com.mikepenz.markdown.model.NoOpImageTransformerImpl
-import com.mikepenz.markdown.model.ReferenceLinkHandler
 import com.mikepenz.markdown.model.markdownAnnotator
 import com.mikepenz.markdown.model.markdownDimens
 import com.mikepenz.markdown.model.markdownInlineContent
 import com.mikepenz.markdown.model.markdownPadding
-import com.mikepenz.markdown.utils.resolveImageAlt
-import com.mikepenz.markdown.utils.resolveImageLink
-import io.github.stream29.kodex.app.application.contract.resolveWorkspaceFileReference
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.ast.findChildOfType
@@ -86,36 +77,15 @@ internal val LocalAssistantMarkdownRaw = staticCompositionLocalOf { false }
 internal val LocalAssistantStreamEligibility = staticCompositionLocalOf<(Boolean?) -> Unit> { {} }
 internal val LocalAssistantMarkdownCache = staticCompositionLocalOf<AssistantMarkdownCache?> { null }
 
-private fun AnnotatedString.Builder.appendAssistantImageReference(
-    source: String,
-    node: ASTNode,
-    links: ReferenceLinkHandler,
-    linkStyles: TextLinkStyles,
-    workspace: ConversationWorkspacePreview?,
-) {
-    val target = node.resolveImageLink(source, links)?.markdownDestination()
-    val path = target?.let { reference ->
-        workspace?.referenceRoot?.let { resolveWorkspaceFileReference(it, reference) }
-    }
-    val label = node.resolveImageAlt(source)?.takeIf { it.isNotBlank() }
-        ?: (path ?: target?.substringBefore('#')?.substringBefore('?'))
-            ?.let(::workspaceFileName)?.takeIf { it.isNotBlank() }
-        ?: "Image"
-    if (target != null && path != null && workspace != null) {
-        withLink(LinkAnnotation.Clickable(target, linkStyles) { workspace.openReference(target) }) { append(label) }
-    } else {
-        append(label)
-    }
-}
-
-private fun assistantMarkdownAnnotator(
-    links: ReferenceLinkHandler,
-    linkStyles: TextLinkStyles,
-    workspace: ConversationWorkspacePreview?,
-) = markdownAnnotator { source, node ->
+private fun assistantMarkdownAnnotator(images: Map<ASTNode, MarkdownImage>) = markdownAnnotator { source, node ->
     when (node.type) {
         MarkdownElementTypes.IMAGE -> {
-            appendAssistantImageReference(source, node, links, linkStyles, workspace)
+            val image = images[node]
+            when {
+                image == null -> append("Image")
+                image.source == null -> append(image.label)
+                else -> appendInlineContent(image.id, image.label)
+            }
             true
         }
         // Keep literal delimiters in code and links, and keep a streaming prefix readable.
@@ -204,6 +174,8 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
     }
     val delegate = LocalUriHandler.current
     val workspace = LocalWorkspaceConversationPreview.current
+    val imageWorkspace = LocalMarkdownImageWorkspace.current
+    val recordedImages = LocalMarkdownRecordedImages.current
     val workspaceReference = workspace?.openReference
     val guarded = remember(delegate, workspaceReference) { AssistantMarkdownUriHandler(delegate, workspaceReference) }
     val colors = MaterialTheme.colorScheme
@@ -220,10 +192,14 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
             } else {
                 val typography = assistantMarkdownTypography()
                 val math = rememberAssistantMarkdownMath(frame, typography)
-                val links = frame.markdownState.referenceLinkHandler
-                val annotator = remember(links, typography.textLink, workspace) {
-                    assistantMarkdownAnnotator(links, typography.textLink, workspace)
+                val images = remember(frame, imageWorkspace, recordedImages) {
+                    if ("![" in frame.source) markdownImages(frame, imageWorkspace, recordedImages) else emptyMap()
                 }
+                val annotator = remember(images) { assistantMarkdownAnnotator(images) }
+                val imageContent = remember(images) {
+                    images.values.filter { it.source != null }.associate { it.id to it.inlineContent() }
+                }
+                val inlineContent = markdownInlineContent(imageContent)
                 Markdown(
                     state = frame.markdownState,
                     colors = markdownColor(
@@ -250,6 +226,7 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
                     ),
                     components = rememberAssistantMarkdownComponents(math),
                     annotator = annotator,
+                    inlineContent = inlineContent,
                     modifier = selection.content.fillMaxWidth(),
                     imageTransformer = NoOpImageTransformerImpl(),
                 )
@@ -396,16 +373,19 @@ private fun AssistantMarkdownMathContent.textComponent(fallback: MarkdownCompone
 private fun rememberAssistantMarkdownComponents(math: AssistantMarkdownMathContent): MarkdownComponents {
     return remember(math) {
         markdownComponents(
-            paragraph = math.textComponent(CurrentComponentsBridge.paragraph),
+            paragraph = math.textComponent { model ->
+                val image = model.node.children.singleOrNull { it.type == MarkdownElementTypes.IMAGE }
+                if (image != null && model.node.children.all { it === image ||
+                        it.getTextInNode(model.content).isBlank()
+                    }
+                ) {
+                    AssistantMarkdownImageNode(model.content, image)
+                } else {
+                    CurrentComponentsBridge.paragraph(model)
+                }
+            },
             image = { model ->
-                val links = LocalReferenceLinkHandler.current
-                val workspace = LocalWorkspaceConversationPreview.current
-                Text(
-                    buildAnnotatedString {
-                        appendAssistantImageReference(model.content, model.node, links, model.typography.textLink, workspace)
-                    },
-                    style = model.typography.paragraph,
-                )
+                AssistantMarkdownImageNode(model.content, model.node)
             },
             heading1 = math.textComponent(CurrentComponentsBridge.heading1),
             heading2 = math.textComponent(CurrentComponentsBridge.heading2),
@@ -463,6 +443,17 @@ private fun rememberAssistantMarkdownComponents(math: AssistantMarkdownMathConte
             },
         )
     }
+}
+
+@Composable
+private fun AssistantMarkdownImageNode(source: String, node: ASTNode) {
+    val links = LocalReferenceLinkHandler.current
+    val workspace = LocalMarkdownImageWorkspace.current
+    val recorded = LocalMarkdownRecordedImages.current
+    val image = remember(source, node, links, workspace, recorded) {
+        node.assistantMarkdownImage(source, links, workspace, recorded)
+    }
+    AssistantMarkdownImage(image, inline = false)
 }
 
 @Composable

@@ -26,14 +26,23 @@ internal class BrowserWorkspaceContent(
     private val observer: (BusinessCallException) -> Unit,
     private val fetch: (JsAny) -> Promise<JsAny> = ::fetchFile,
 ) {
-    suspend fun read(environmentId: String, path: String, workingDirectory: String?, maxBytes: Long?): WorkspaceFilePayload {
+    suspend fun read(
+        environmentId: String,
+        path: String,
+        workingDirectory: String?,
+        maxBytes: Long?,
+        acceptsCanonicalPath: ((String) -> Boolean)? = null,
+    ): WorkspaceFilePayload {
         val limit = minOf(maxBytes ?: WorkspacePreviewMaxBytes, WorkspacePreviewMaxBytes)
         require(limit > 0)
         val url = contentUrl(environmentId, path, workingDirectory) + "&maxBytes=$limit"
-        return exchange(url, null) { response ->
+        val result = exchange<WorkspaceFilePayload?>(url, null) { response ->
             val status = status(response)
             val size = header(response, WorkspaceFileSizeHeader)?.toLongOrNull()
             val name = header(response, WorkspaceFilePathHeader)?.let(::decodePath)?.takeIf { it.isNotBlank() }
+            if (name != null && acceptsCanonicalPath?.invoke(name) == false) {
+                return@exchange null
+            }
             if (status == 413 && name != null && size != null && size > limit) {
                 return@exchange workspaceFileTooLarge(name, size, limit)
             }
@@ -61,6 +70,7 @@ internal class BrowserWorkspaceContent(
                 preview.copy(contentSha256 = SHA256().digest(bytes).toHexString())
             } else preview
         }
+        return requireNotNull(result) { "The image resolves outside the workspace directory." }
     }
 
     suspend fun write(

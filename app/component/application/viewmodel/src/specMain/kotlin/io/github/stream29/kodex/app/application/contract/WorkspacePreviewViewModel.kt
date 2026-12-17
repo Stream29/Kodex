@@ -134,6 +134,9 @@ public interface WorkspacePreviewViewModel {
     public fun openFile(target: WorkspaceFileTarget): Unit =
         openFile(target.environmentId, target.environmentName, target.rootDirectory, target.path)
 
+    /** Reads a current workspace image without replacing the preview slot or its draft. */
+    public suspend fun readInlineImage(target: WorkspaceFileTarget): WorkspaceFilePayload
+
     /** Replaces the slot with the supplied recorded turn, not the currently selected session. */
     public fun openReview(
         sourceAgentId: AgentId,

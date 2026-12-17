@@ -21,6 +21,15 @@ public interface WorkspaceFilesPort {
         maxBytes: Long? = null,
     ): WorkspaceFilePayload
 
+    /** Reads a preview only when its actual target is accepted by the inline caller. */
+    public suspend fun readInlineImage(
+        environmentId: String,
+        path: String,
+        acceptsCanonicalPath: (String) -> Boolean,
+    ): WorkspaceFilePayload = readFile(environmentId, path).also {
+        require(acceptsCanonicalPath(it.canonicalPath)) { "The image resolves outside the workspace directory." }
+    }
+
     /** Replace the exact file read, only if its original bytes still match [expectedSha256]. */
     public suspend fun writeText(
         environmentId: String,

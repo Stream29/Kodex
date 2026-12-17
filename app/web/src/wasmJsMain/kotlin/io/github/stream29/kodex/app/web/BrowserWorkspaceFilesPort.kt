@@ -54,6 +54,12 @@ internal class BrowserWorkspaceFilesPort(
         return content.read(environmentId, path, workingDirectory, maxBytes)
     }
 
+    override suspend fun readInlineImage(
+        environmentId: String,
+        path: String,
+        acceptsCanonicalPath: (String) -> Boolean,
+    ): WorkspaceFilePayload = content.read(environmentId, path, null, null, acceptsCanonicalPath)
+
     override suspend fun writeText(
         environmentId: String,
         canonicalPath: String,

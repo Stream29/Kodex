@@ -218,7 +218,7 @@ internal fun WorkspacePreviewPane(
             } else {
                 state.readOnlyReason?.let { WorkspacePaneMessage(it) }
                 key(state.target, state.documentMode) {
-                    WorkspaceFileBody(state, viewModel::retryFile, htmlPlacement)
+                    WorkspaceFileBody(state, viewModel, htmlPlacement)
                 }
             }
             is WorkspacePreviewState.Review -> if (patch == null) {
@@ -428,12 +428,12 @@ private fun WorkspaceReviewSelector(
 @Composable
 private fun WorkspaceFileBody(
     file: WorkspacePreviewState.File,
-    retry: () -> Unit,
+    viewModel: WorkspacePreviewViewModel,
     htmlPlacement: WorkspaceHtmlPlacement,
 ) {
     when (val load = file.loadState) {
         WorkspaceFileLoadState.Loading -> WorkspacePaneMessage("Loading file…")
-        is WorkspaceFileLoadState.Failed -> WorkspacePaneMessage(load.message, onRetry = retry, error = true)
+        is WorkspaceFileLoadState.Failed -> WorkspacePaneMessage(load.message, onRetry = viewModel::retryFile, error = true)
         is WorkspaceFileLoadState.Loaded -> {
             val payload = load.payload
             when (payload.kind) {
@@ -443,7 +443,15 @@ private fun WorkspaceFileBody(
                 } else {
                     val text = payload.textContent
                     if (text == null) WorkspacePaneMessage("Text is unavailable.")
-                    else key(text) { WorkspaceMarkdownPreview(text) }
+                    else key(text) {
+                        val target = file.target.copy(rootDirectory = workspaceDirectoryName(payload.canonicalPath))
+                        val images = remember(viewModel, target) {
+                            markdownImageWorkspace(target, target, viewModel::readInlineImage, viewModel::openFile)
+                        }
+                        CompositionLocalProvider(LocalMarkdownImageWorkspace provides images) {
+                            WorkspaceMarkdownPreview(text)
+                        }
+                    }
                 }
                 WorkspaceFileKind.Html -> if (file.documentMode == DocumentPreviewMode.Raw) {
                     WorkspaceTextPreview(payload.textContent)
@@ -451,7 +459,8 @@ private fun WorkspaceFileBody(
                     when (val bundle = file.htmlBundleState) {
                         WorkspaceHtmlBundleState.Idle, WorkspaceHtmlBundleState.Loading ->
                             WorkspacePaneMessage("Preparing HTML preview…")
-                        is WorkspaceHtmlBundleState.Failed -> WorkspacePaneMessage(bundle.message, onRetry = retry, error = true)
+                        is WorkspaceHtmlBundleState.Failed ->
+                            WorkspacePaneMessage(bundle.message, onRetry = viewModel::retryFile, error = true)
                         is WorkspaceHtmlBundleState.Loaded -> WorkspaceHtmlPlaceholder(htmlPlacement, Modifier.fillMaxSize())
                     }
                 }
@@ -563,3 +572,12 @@ private fun WorkspaceImagePreview(payload: WorkspaceFilePayload, title: String) 
 
 internal fun workspaceFileName(path: String): String =
     path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { path }
+
+private fun workspaceDirectoryName(path: String): String {
+    val separator = maxOf(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+    return when {
+        separator == 0 || (separator == 2 && path[1] == ':') -> path.take(separator + 1)
+        separator > 0 -> path.take(separator)
+        else -> ""
+    }
+}

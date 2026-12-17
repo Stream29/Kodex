@@ -143,8 +143,11 @@ private suspend fun RoutingCall.respondWorkspaceError(
     details: kotlinx.serialization.json.JsonElement,
 ) {
     val error = BusinessError(code, observation.requestId, BusinessEffect.NotApplied, details)
-    respondWorkspaceJson(observation, HttpStatusCode.fromValue(code.status), BusinessError.serializer(), error)
-    observation.finishFailure(BusinessRejected(code, BusinessEffect.NotApplied), error, code.status)
+    try {
+        respondWorkspaceJson(observation, HttpStatusCode.fromValue(code.status), BusinessError.serializer(), error)
+    } finally {
+        observation.finishFailure(BusinessRejected(code, BusinessEffect.NotApplied), error, code.status)
+    }
 }
 
 private suspend fun <T> RoutingCall.respondWorkspaceJson(
@@ -179,8 +182,13 @@ private suspend fun RoutingCall.streamWorkspaceFile(
         val result = gateway.readFileStream(target.path, target.workingDirectory, maxBytes = limit) { chunk, count ->
             ready.complete(Unit)
             val channel = writer.await()
-            channel.writeFully(chunk, 0, count)
-            channel.flush()
+            try {
+                channel.writeFully(chunk, 0, count)
+                channel.flush()
+            } catch (failure: Exception) {
+                observation.observeWriteFailure(failure)
+                throw failure
+            }
         }.requireValue()
         when (result) {
             is FileReadOutcome.TooLarge -> call.tooLarge(result.stat)
@@ -195,7 +203,12 @@ private suspend fun RoutingCall.streamWorkspaceFile(
         // E3 compares the streamed receipt to both the producer and the daemon before returning.
         body.await()
         currentCoroutineContext().ensureActive()
-        flushAndClose()
+        try {
+            flushAndClose()
+        } catch (failure: Exception) {
+            observation.observeWriteFailure(failure)
+            throw failure
+        }
     }
     try {
         // Preserve business errors before the first byte, including a rejected or empty read.
@@ -207,7 +220,7 @@ private suspend fun RoutingCall.streamWorkspaceFile(
         call.response.header("X-Content-Type-Options", "nosniff")
         call.response.header(HttpHeaders.ContentDisposition, "attachment")
         observation.observeTransport(call, currentCoroutineContext().job)
-        observation.respond(call, size) {
+        observation.respond(call, size, writeOnly = false) {
             // Content-Length would let a client finish before the daemon's digest arrives.
             call.respondBytesWriter(contentType = ContentType.Application.OctetStream) {
                 writer.complete(this)

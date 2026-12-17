@@ -30,6 +30,7 @@ kotlin {
             implementation(project(":app-component-schedules-view"))
             implementation(project(":app-component-session-catalog-view"))
             implementation(project(":utils-external-url"))
+            implementation(project(":utils-image-inspection"))
             implementation(libs.multiplatform.markdown.core)
             implementation(libs.multiplatform.markdown.m3)
             implementation(libs.latex.renderer)

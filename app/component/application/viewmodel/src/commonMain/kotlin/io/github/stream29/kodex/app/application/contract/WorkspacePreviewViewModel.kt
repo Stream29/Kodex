@@ -58,6 +58,20 @@ internal class WorkspacePreviewViewModelImpl(
         if (file.editSession == null) readFile(file.target)
     }
 
+    override suspend fun readInlineImage(target: WorkspaceFileTarget): WorkspaceFilePayload {
+        val root = WorkspacePath.parse(target.rootDirectory)
+        fun isWithinRoot(path: String): Boolean {
+            val file = WorkspacePath.parse(path) ?: return false
+            return root != null && file in root && file.segments.size > root.segments.size
+        }
+        require(isWithinRoot(target.path)) { "The image is outside the workspace directory." }
+        val payload = port.readInlineImage(target.environmentId, target.path, ::isWithinRoot)
+        require(payload.kind == WorkspaceFileKind.Image && payload.binaryContent != null) {
+            payload.reason ?: "This file is not a supported image."
+        }
+        return payload
+    }
+
     override fun beginEdit() {
         if (!acceptsInteraction()) return
         val file = currentFile() ?: return

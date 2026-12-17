@@ -352,6 +352,9 @@ private class ComposeHistoryListRenderer(
         CompositionLocalProvider(
             LocalHistoryEntryFocus provides entryFocus,
             LocalAssistantMarkdownCache provides state.markdownCache,
+            LocalMarkdownRecordedImages provides remember(model, window.generation) {
+                MarkdownRecordedImages(model, window.generation, model::readRecordedImage)
+            },
             state.streamingMarkdownScope(window.generation, streaming?.streamIdentity()),
         ) {
             LazyColumn(

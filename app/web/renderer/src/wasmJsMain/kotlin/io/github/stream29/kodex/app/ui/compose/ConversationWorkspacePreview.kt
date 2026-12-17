@@ -11,6 +11,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolE
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.WorkspacePreviewState
+import io.github.stream29.kodex.app.application.contract.WorkspaceFilePayload
+import io.github.stream29.kodex.app.application.contract.WorkspaceFileTarget
 import io.github.stream29.kodex.app.application.contract.WorkspaceReviewPatch
 import io.github.stream29.kodex.app.application.contract.WorkspaceSaveState
 import io.github.stream29.kodex.app.application.contract.resolveWorkspaceFileReference
@@ -25,6 +27,33 @@ import kotlinx.coroutines.launch
 
 internal val LocalWorkspaceConversationPreview = staticCompositionLocalOf<ConversationWorkspacePreview?> { null }
 internal val LocalWorkspaceHistoryGeneration = compositionLocalOf<Long?> { null }
+internal val LocalMarkdownImageWorkspace = compositionLocalOf<MarkdownImageWorkspace?> { null }
+internal val LocalMarkdownRecordedImages = compositionLocalOf<MarkdownRecordedImages?> { null }
+
+internal class MarkdownImageWorkspace(
+    val owner: Any,
+    val resolve: (String) -> WorkspaceFileTarget?,
+    val read: suspend (WorkspaceFileTarget) -> WorkspaceFilePayload,
+    val open: (WorkspaceFileTarget) -> Unit,
+)
+
+internal fun markdownImageWorkspace(
+    owner: Any,
+    target: WorkspaceFileTarget,
+    read: suspend (WorkspaceFileTarget) -> WorkspaceFilePayload,
+    open: (WorkspaceFileTarget) -> Unit,
+): MarkdownImageWorkspace = MarkdownImageWorkspace(
+    owner,
+    { reference -> resolveWorkspaceFileReference(target.rootDirectory, reference)?.let { target.copy(path = it) } },
+    read,
+    open,
+)
+
+internal data class MarkdownRecordedImages(
+    val owner: Any,
+    val generation: Long,
+    val read: suspend (Long, Int, Int?) -> String?,
+)
 
 internal class ConversationWorkspacePreview(
     val openReference: (String) -> Boolean,
@@ -32,7 +61,6 @@ internal class ConversationWorkspacePreview(
     val loadingPatchIndex: Int?,
     val failure: Pair<Int, String>?,
     val saving: Boolean = false,
-    val referenceRoot: String? = null,
 )
 
 @Composable
@@ -125,9 +153,17 @@ internal fun WithWorkspaceConversationPreview(
         loadingPatchIndex = pending?.first,
         failure = failure,
         saving = previewState.isSaving(),
-        referenceRoot = settings.cwd.path,
     )
-    CompositionLocalProvider(LocalWorkspaceConversationPreview provides actions, content = content)
+    val cwd = settings.cwd
+    val imageTarget = WorkspaceFileTarget(cwd.environmentId, committedEnvironmentName(cwd.environmentId), cwd.path, "")
+    val images = remember(agent, preview, imageTarget) {
+        markdownImageWorkspace(agent, imageTarget, preview::readInlineImage, preview::openFile)
+    }
+    CompositionLocalProvider(
+        LocalWorkspaceConversationPreview provides actions,
+        LocalMarkdownImageWorkspace provides images,
+        content = content,
+    )
 }
 
 @Composable
