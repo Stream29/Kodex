@@ -185,6 +185,10 @@ private fun coreDdlForSchema(schema: String): List<String> {
                         WHEN 'responses' THEN jsonb_typeof(provider_config->'providerId') = 'string'
                             AND btrim(provider_config->>'providerId') <> ''
                             AND provider_config->>'providerId' ~ '[^[:space:]]'
+                        WHEN 'gemini_interactions' THEN jsonb_typeof(provider_config->'providerId') = 'string'
+                            AND provider_config->>'providerId' ~ '[^[:space:]]'
+                            AND jsonb_typeof(provider_config->'model') = 'string'
+                            AND provider_config->>'model' ~ '[^[:space:]]'
                         WHEN 'acp' THEN jsonb_typeof(provider_config->'clientConfigId') = 'string'
                             AND provider_config->>'clientConfigId' ~ '[^[:space:]]'
                         ELSE FALSE
@@ -688,7 +692,7 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
     requireCheck("agents", "agents_turn_clock_check")
     requireCheck("agents", "agents_cwd_environment_check")
     requireCheck("agents", "agents_cwd_path_check")
-    requireCheck("agents", "agents_provider_config_check")
+    requireCheck("agents", "agents_provider_config_check", listOf("'responses'", "'acp'", "'gemini_interactions'", "'model'"))
     requireCheck("agent_commits", "agent_commits_responses_provider_id_check")
     requireConstraint("agent_commits", "PRIMARY KEY (id)")
     requireConstraint("agent_commits", "UNIQUE (agent_id, commit_index, ordinal)")

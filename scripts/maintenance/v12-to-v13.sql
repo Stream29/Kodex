@@ -24,6 +24,23 @@ SELECT version = 12 AS needs_v13 FROM schema_version WHERE singleton \gset
 \if :needs_v13
 LOCK TABLE agents, agent_commits, pg_wakeup_outbox IN ACCESS EXCLUSIVE MODE;
 
+ALTER TABLE agents
+    DROP CONSTRAINT agents_provider_config_check,
+    ADD CONSTRAINT agents_provider_config_check CHECK ((
+        CASE provider_config->>'type'
+            WHEN 'responses' THEN jsonb_typeof(provider_config->'providerId') = 'string'
+                AND btrim(provider_config->>'providerId') <> ''
+                AND provider_config->>'providerId' ~ '[^[:space:]]'
+            WHEN 'gemini_interactions' THEN jsonb_typeof(provider_config->'providerId') = 'string'
+                AND provider_config->>'providerId' ~ '[^[:space:]]'
+                AND jsonb_typeof(provider_config->'model') = 'string'
+                AND provider_config->>'model' ~ '[^[:space:]]'
+            WHEN 'acp' THEN jsonb_typeof(provider_config->'clientConfigId') = 'string'
+                AND provider_config->>'clientConfigId' ~ '[^[:space:]]'
+            ELSE FALSE
+        END
+    ) IS TRUE);
+
 ALTER TABLE cloud_providers
     ADD COLUMN gemini_store BOOLEAN,
     DROP CONSTRAINT chk_cloud_providers_protocol,
