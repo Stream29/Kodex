@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.models
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.backend.http.isBusinessOpaqueReference
 import io.github.stream29.kodex.openai.MessageRole

@@ -20,7 +20,6 @@ import io.github.stream29.kodex.agentstate.contract.AgentStateAndPending
 import io.github.stream29.kodex.agentstate.contract.canResumeFromErrorPredecessor
 import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
 import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
-import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
@@ -152,7 +151,7 @@ public class BackendAgentService internal constructor(
                     val selected = checkNotNull(neighbors.selected).toSubagentSummary(active, online)
                     AgentSnapshotResult.Open(
                         head = head,
-                        core = storage.readCore(head, selected.updatedAt),
+                        core = storage.readCore(head, selected.updatedAt, running = agentId in active),
                         window = storage.readHistoryWindow(query.window, head),
                         metadata = Metadata(
                             selected, neighbors.parent?.toSubagentSummary(active, online), neighbors.selectedSessionLifecycle,
@@ -433,7 +432,7 @@ private suspend fun KodexAgentStorage.readSettings(head: TimelineHead, limit: In
     getLastCommitsIn(0..head.headIndex, AgentCommitType.SettingsTypes, limit, head.revertClock)
         .ifEmpty { notInitialized() }
 
-private suspend fun KodexAgentStorage.readCore(head: TimelineHead, updatedAt: Instant?): AgentCoreView {
+private suspend fun KodexAgentStorage.readCore(head: TimelineHead, updatedAt: Instant?, running: Boolean = false): AgentCoreView {
     val clock = head.revertClock
     val index = head.headIndex
     suspend fun latest(types: Set<AgentCommitType>) = getLastCommitsIn(0..index, types, 1, clock).lastOrNull()
@@ -444,8 +443,9 @@ private suspend fun KodexAgentStorage.readCore(head: TimelineHead, updatedAt: In
     val meta = latest(AgentCommitType.LlmRequestMetaTypes)?.commit as? LlmRequestMeta
     val response = meta as? LlmRequestMeta.Response ?: if (meta == null) null
         else latest(setOf(AgentCommitType.LlmRequestMetaResponse))?.commit as? LlmRequestMeta.Response
+    val state = frontier.toSnapshot(this, clock, index)
     return AgentCoreView(
-        state = frontier.toSnapshot(this, clock, index),
+        state = if (running) AgentStateSnapshot(AgentStateValue.Running(state.value), state.pending) else state,
         settings = current.commit as KodexAgentSettings,
         settingsCommitIndex = current.index,
         previousSettingsCwd = (settings.lastOrNull { it.index < current.index }?.commit as? KodexAgentSettings)?.cwd,

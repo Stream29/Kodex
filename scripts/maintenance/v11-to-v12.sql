@@ -73,42 +73,6 @@ WHERE a.last_error_turn_clock IS NOT NULL AND c.id = (
     ORDER BY e.commit_index DESC, e.ordinal DESC LIMIT 1
 );
 ALTER TABLE agents DROP COLUMN last_error_turn_clock;
--- V11's explicit result is authoritative even when the last provider result
--- disagrees. Do not publish wakeups while copying existing history.
-INSERT INTO agent_commits (agent_id, commit_index, ordinal, type, created_at, payload_json)
-SELECT a.agent_id, coalesce(tail.commit_index, -1) + 1, 0, 'agent_completed',
-       coalesce(ev.occurred_at, tail.created_at, '1970-01-01 00:00:00+00'::timestamptz),
-       jsonb_strip_nulls(jsonb_build_object(
-           'type', 'agent_completed', 'outcome', a.completion_status,
-           'reason', ev.payload_json::jsonb #>> '{body,reason}'
-       ))::text
-FROM agents a
-LEFT JOIN dynamic_events ev ON ev.event_id = format('agent:%s:completed:%s', a.agent_id, a.completion_epoch)
-LEFT JOIN LATERAL (
-    SELECT c.commit_index, c.created_at FROM agent_commits c WHERE c.agent_id = a.agent_id
-    ORDER BY c.commit_index DESC, c.ordinal DESC LIMIT 1
-) tail ON TRUE
-WHERE a.completion_status IS NOT NULL
-ORDER BY a.agent_id;
-
-DO $$
-DECLARE
-    problem integer;
-BEGIN
-    SELECT a.agent_id INTO problem
-    FROM agents a
-    LEFT JOIN LATERAL (
-        SELECT c.payload_json::jsonb->>'outcome' AS outcome
-        FROM agent_commits c
-        WHERE c.agent_id = a.agent_id AND c.type = 'agent_completed'
-        ORDER BY c.commit_index DESC, c.ordinal DESC LIMIT 1
-    ) result ON TRUE
-    WHERE a.completion_status IS NOT NULL AND result.outcome IS DISTINCT FROM a.completion_status
-    ORDER BY a.agent_id LIMIT 1;
-    IF FOUND THEN
-        RAISE EXCEPTION 'Agent %: migrated completion outcome differs from v11 completion_status', problem;
-    END IF;
-END $$;
 \ir v12-completion-waits.sql
 \ir ../../agent-storage/postgres/src/main/resources/agent-history-frontier.sql
 \ir v12-compaction-resume.sql

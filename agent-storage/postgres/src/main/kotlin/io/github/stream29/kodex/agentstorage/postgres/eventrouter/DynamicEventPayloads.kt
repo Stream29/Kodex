@@ -72,7 +72,7 @@ public data class DynamicEventRecordPayload(
      * Converts this occurred event's body into the Owner's main-track steerable commit when
      * [ownerAgentId] is non-null, or `null` for events that never produce an Owner body.
      */
-    public fun toOwnerSteerableOrNull(eventId: String): AgentCommit.Steerable? {
+    public fun toOwnerSteerableOrNull(): AgentCommit.Steerable? {
         if (ownerAgentId == null) return null
         return when (val b = body) {
             is DynamicEventBody.TerminalExited -> StableTerminalExitedEvent(
@@ -145,6 +145,7 @@ public sealed interface DynamicEventBody {
         @SerialName("parent_agent_id") public val parentAgentId: AgentId?,
         public val outcome: AgentCompletionOutcome,
         public val reason: String? = null,
+        @SerialName("source_event_id") public val sourceEventId: String? = null,
     ) : DynamicEventBody
 
     @Serializable
@@ -169,6 +170,11 @@ public sealed interface DynamicEventBody {
     public data class AwaitTimeout(
         @SerialName("await_id") public val awaitId: AwaitId,
     ) : DynamicEventBody
+}
+
+internal fun io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome.Occurred.ownerSourceEventId(): String {
+    val payload = DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), payloadJson)
+    return (payload.body as? DynamicEventBody.SubagentCompleted)?.sourceEventId ?: eventId
 }
 
 /**

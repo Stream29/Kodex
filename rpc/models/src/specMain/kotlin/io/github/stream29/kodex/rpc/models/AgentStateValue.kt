@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.models
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import kotlinx.serialization.SerialName
@@ -23,6 +22,9 @@ public sealed interface AgentStateValue {
 
     @Serializable @SerialName("resuming")
     public data object Resuming : AgentStateValue
+
+    @Serializable @SerialName("running")
+    public data class Running(public val position: AgentStateValue) : AgentStateValue
 
     @Serializable @SerialName("completed")
     public sealed interface Completed : AgentStateValue {

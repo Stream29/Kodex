@@ -61,6 +61,7 @@ public fun Connection.readEffectiveCompletion(agentId: AgentId): EffectiveComple
         SELECT CASE c.type
                    WHEN 'agent_completed' THEN c.payload_json::jsonb->>'reason'
                    WHEN 'error' THEN c.payload_json::jsonb->>'message'
+                   WHEN 'turn_aborted' THEN coalesce(c.payload_json::jsonb->>'message', c.payload_json::jsonb->>'raw_stop_reason')
                END AS reason, c.created_at
         FROM agent_commits c
         WHERE c.agent_id = ?
@@ -128,7 +129,7 @@ internal fun JdbcTransaction.publishCompletionInTx(
         payload = DynamicEventRecordPayload(
             ownerAgentId = parent,
             authScope = DynamicEventAuthScope(source.rootAgentId, source.agentId, parent),
-            body = DynamicEventBody.SubagentCompleted(source.agentId, parent, outcome, reason),
+            body = DynamicEventBody.SubagentCompleted(source.agentId, parent, outcome, reason, sourceEventId = eventId),
         ),
         now = now,
         allowInsertOnEmit = false,

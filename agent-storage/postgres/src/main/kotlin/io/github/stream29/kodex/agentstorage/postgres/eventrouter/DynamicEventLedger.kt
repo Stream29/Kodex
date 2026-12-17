@@ -445,7 +445,7 @@ public fun JdbcTransaction.emitDynamicEventInTx(
     val matchingOwner = payload.ownerAgentId?.let { expectedOwner ->
         owners.singleOrNull { it.first == expectedOwner }
     }
-    val ownerSteerable = if (matchingOwner != null) payload.toOwnerSteerableOrNull(eventId) else null
+    val ownerSteerable = if (matchingOwner != null) payload.toOwnerSteerableOrNull() else null
     val effectiveOwner = if (matchingOwner != null && ownerSteerable != null) matchingOwner.first else null
     val frozenPayload = if (payload.ownerAgentId == effectiveOwner) payload else payload.copy(ownerAgentId = effectiveOwner)
     val encodedPayload = DynamicEventJson.encodeToString(DynamicEventRecordPayload.serializer(), frozenPayload)

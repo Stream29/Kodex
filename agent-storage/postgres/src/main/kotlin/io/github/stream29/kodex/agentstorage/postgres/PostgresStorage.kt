@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.ownerSourceEventId
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
@@ -31,7 +33,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
@@ -252,7 +253,6 @@ private fun JdbcTransaction.resolveBatchSourceEventIds(
                 } else null
             }
             is StableTerminalExitedEvent -> commit.terminalId?.let { DynamicEventId.Exited(it).encode() to false }
-            is StableSubagentCompletedEvent -> commit.completionEventId?.let { it to false }
             else -> null
         }
         val eventId = explicitSourceEventIds[ordinal] ?: inferred?.first ?: continue
@@ -1084,13 +1084,12 @@ public class PostgresAgentStorage private constructor(
         for (commit in trailingCommits) {
             when (commit) {
                 is StableTerminalExitedEvent -> commit.terminalId?.let { candidateSourceIds += DynamicEventId.Exited(it).encode() }
-                is StableSubagentCompletedEvent -> commit.completionEventId?.let { candidateSourceIds += it }
                 else -> Unit
             }
         }
         for (outcome in resolvedOutcomes.values) {
             if (outcome is EventOutcome.Occurred && outcome.ownerAgentId == agentId) {
-                candidateSourceIds += outcome.eventId
+                candidateSourceIds += outcome.ownerSourceEventId()
             }
         }
         val alreadyCommitted = queryCommittedSourceEventIds(sqlAgentId, candidateSourceIds)
@@ -1105,7 +1104,6 @@ public class PostgresAgentStorage private constructor(
         for ((idx, commit) in trailingCommits.withIndex()) {
             val eventId = trailingSourceEventIds[idx] ?: when (commit) {
                 is StableTerminalExitedEvent -> commit.terminalId?.let { DynamicEventId.Exited(it).encode() }
-                is StableSubagentCompletedEvent -> commit.completionEventId
                 else -> null
             }
             if (eventId != null && !emittedSourceIds.add(eventId)) continue
@@ -1117,15 +1115,16 @@ public class PostgresAgentStorage private constructor(
         //    and the body was neither already committed nor absorbed by a tool result / trailing commit (§五.1 item 5).
         for (outcome in resolvedOutcomes.values) {
             if (outcome !is EventOutcome.Occurred || outcome.ownerAgentId != agentId) continue
-            if (outcome.eventId in emittedSourceIds) continue
+            val sourceId = outcome.ownerSourceEventId()
+            if (sourceId in emittedSourceIds) continue
             val decoded = runCatching {
                 DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), outcome.payloadJson)
             }.getOrNull() ?: continue
-            val steerable = decoded.toOwnerSteerableOrNull(outcome.eventId) ?: continue
-            emittedSourceIds += outcome.eventId
+            val steerable = decoded.toOwnerSteerableOrNull() ?: continue
+            emittedSourceIds += sourceId
             val outIdx = effectiveTrailing.size
             effectiveTrailing += steerable
-            effectiveTrailingSourceIds[outIdx] = outcome.eventId
+            effectiveTrailingSourceIds[outIdx] = sourceId
         }
 
         val prefix = listOf<AgentCommit>(UnstableSnapshot(remaining)) + completedTools
@@ -1224,17 +1223,17 @@ public class PostgresAgentStorage private constructor(
         check(row.mode == EventWaitMode.Acp && row.agentId == agentId && row.epoch == revertClock)
         check(row.decodedOutcomeOrNull() == outcome) { "Sealed outcome differs from wait $awaitId" }
         val owner = (outcome as? EventOutcome.Occurred)?.takeIf {
-            it.ownerAgentId == agentId && queryCommittedSourceEventIds(sqlAgentId, setOf(it.eventId)).isEmpty()
+            it.ownerAgentId == agentId && queryCommittedSourceEventIds(sqlAgentId, setOf(it.ownerSourceEventId())).isEmpty()
         }
         val commit = if (owner != null) {
             val payload = DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), owner.payloadJson)
-            checkNotNull(payload.toOwnerSteerableOrNull(owner.eventId))
+            checkNotNull(payload.toOwnerSteerableOrNull())
         } else {
             StableDeveloperMessage(listOf(ContentItem.InputText("event await ${awaitId.value}: ${row.resultJson}")))
         }
         val index = nextIndex(tailUnsafe(sqlAgentId))
         val result = appendBatch(sqlAgentId, locked, index, listOf(commit), timestamp,
-            SealedAcpWaitConsumptionResult(false, index), explicitSourceEventIds = owner?.let { mapOf(0 to it.eventId) }.orEmpty())
+            SealedAcpWaitConsumptionResult(false, index), explicitSourceEventIds = owner?.let { mapOf(0 to it.ownerSourceEventId()) }.orEmpty())
         finishAcpWaits(listOf(row), "CONSUMED")
         result
     }

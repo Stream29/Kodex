@@ -175,7 +175,11 @@ internal class CloudCliBackend(
         val state = storage.getStateAt(head.revertClock, head.headIndex)
         val status = agent.getAgentStatusSnapshot(agentId)
         val isRoot = status.parentAgentId == null
-        val completion = if (isRoot) null else services.sessionRepository.getAgentRecord(agentId)?.completionStatus
+        val completion = when (state) {
+            AgentState.Completed.Success -> AgentCompletionOutcome.Success
+            is AgentState.Completed.Failure -> AgentCompletionOutcome.Failure
+            else -> null
+        }
         val lifecycle = if (isRoot) services.sessionRepository.getEntry(agentId).lifecycle else null
         if (storage.currentHead().revertClock != head.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
         return CliAgentSnapshot(
@@ -192,7 +196,7 @@ internal class CloudCliBackend(
             currentStopEventId = status.currentStopEventId,
             lastStopEventId = status.lastStopEventId,
             nextStopEventId = status.nextStopEventId,
-            completionEventId = if (isRoot) null else status.completionEventId,
+            completionEventId = status.completionEventId,
         )
     }
 

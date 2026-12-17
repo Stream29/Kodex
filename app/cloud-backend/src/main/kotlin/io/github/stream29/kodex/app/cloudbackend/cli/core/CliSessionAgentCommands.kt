@@ -573,8 +573,7 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         executeSessionAgentEnvelope(agentId = target, initialPhase = "status") {
             val status = buildAgentStatus(backend, target)
             val encoded = CliJson.encodeToJsonElement(CliAgentStatusOutput.serializer(), status).jsonObject
-            val excludedKey = if (status.lifecycle != null) "completion_status" else "lifecycle"
-            JsonObject(encoded.filterKeys { it != excludedKey })
+            JsonObject(encoded.filterKeys { it != "lifecycle" || status.lifecycle != null })
         }
     }
 
@@ -1013,7 +1012,7 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
         currentStopEventId = snapshot.currentStopEventId,
         lastStopEventId = snapshot.lastStopEventId,
         nextStopEventId = snapshot.nextStopEventId,
-        completionEventId = if (snapshot.lifecycle != null) null else snapshot.completionEventId,
+        completionEventId = snapshot.completionEventId,
         lifecycle = snapshot.lifecycle,
         completionStatus = snapshot.completionStatus,
         hasError = snapshot.hasError,

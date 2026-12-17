@@ -1432,7 +1432,7 @@ private class ComposedRuntime(
                         )
                     } else {
                         ProviderTurn(
-                            resumeReason = resumeReason,
+                            resumeReason = resumeReason ?: ResumeReason.RecoveryAfterDisconnect.takeIf { phase == AgentState.Resuming },
                             beforeInputsIndex = beforeInputs,
                             continuationObligation = obligation,
                         )
@@ -1506,6 +1506,7 @@ private class ComposedRuntime(
                                 dispatchTools = false
                             }
                             RequestFinish.Skipped -> {
+                                check(next != AgentState.Resuming) { "Provider skipped a durable resume decision." }
                                 resetObligations(resetNoProgress = true)
                             }
                             RequestFinish.Continue -> {
