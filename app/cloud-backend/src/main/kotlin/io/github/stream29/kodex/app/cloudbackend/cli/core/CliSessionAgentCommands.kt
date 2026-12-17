@@ -24,6 +24,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.wireKind
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ManualCompactionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -571,6 +573,27 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         args.operands(0)
         val target = args.requiredAgentId()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "status") {
+            args.option("--compact-command")?.let { commandId ->
+                if (commandId.isBlank()) cliUsage("--compact-command requires a command ID.")
+                val result = backend.readCompactionStatus(target, commandId)
+                val receipt = result.receipt
+                return@executeSessionAgentEnvelope buildJsonObject {
+                    put("agent_id", target.value)
+                    put("command_id", commandId)
+                    if (receipt == null) {
+                        put("status", if (result.queued) "queued" else "unknown")
+                    } else {
+                        val note = receipt.commit as StableMessageCommit
+                        val compaction = checkNotNull(note.compaction)
+                        put("status", CliJson.encodeToJsonElement(ManualCompactionResult.Status.serializer(), compaction.status))
+                        put("message", note.message)
+                        compaction.reason?.let { put("reason", it) }
+                        if (compaction.status == ManualCompactionResult.Status.Committed) {
+                            put("commit_index", receipt.index)
+                        }
+                    }
+                }
+            }
             val status = buildAgentStatus(backend, target)
             val encoded = CliJson.encodeToJsonElement(CliAgentStatusOutput.serializer(), status).jsonObject
             JsonObject(encoded.filterKeys { it != "lifecycle" || status.lifecycle != null })

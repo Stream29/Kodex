@@ -184,7 +184,9 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         validateSpawnOptions()
         either("--message", "--stdin")
     },
-    CliLeaf(AgentStatus, "Read UTC time, Agent state, and remaining context-window budget.", listOf(agent)),
+    CliLeaf(AgentStatus, "Read Agent status or look up a manual compaction by command ID.", listOf(
+        agent, opt("compact-command", "ID", "Read only this compaction result. Unknown does not mean failed; do not resubmit."),
+    )),
     CliLeaf(AgentConfigGet, "Read the current execution workspace and runner configuration.", listOf(agentOrCaller)),
     CliLeaf(AgentConfigSet, "Validate and queue an execution configuration change.", listOf(agentOrCaller) +
         spawn.filterNot { it.name in setOf("--request-user-input-mode", "--cwd") } +
@@ -214,7 +216,9 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     },
     CliLeaf(AgentReopen, "Reopen a completed subagent without starting a turn (use `kodex session unarchive` for root Sessions).", listOf(agentOrCaller)),
     CliLeaf(AgentFork, "Copy the Agent's current effective history into a new independent Session.", listOf(agent)) { required("--agent") },
-    CliLeaf(AgentCompact, "Enqueue context compaction and return its accepted command receipt.", listOf(agent)) { required("--agent") },
+    CliLeaf(AgentCompact, "Enqueue compaction. Check the receipt with agent status --agent ID --compact-command COMMAND_ID.", listOf(agent)) {
+        required("--agent")
+    },
     CliLeaf(AgentClearPending, "Enqueue interruption of pending tool calls and return its accepted command receipt.", listOf(agent)) {
         required("--agent")
     },

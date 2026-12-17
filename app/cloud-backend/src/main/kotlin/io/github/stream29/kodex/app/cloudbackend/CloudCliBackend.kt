@@ -4,6 +4,11 @@ import io.github.stream29.kodex.backend.http.CliOAuthResumeTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCompactionStatus
 
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -288,6 +293,25 @@ internal class CloudCliBackend(
         agent.resume(agentId, TurnControlRequests.AtEpoch(commandId, targetEpoch = null))
     override suspend fun compactAgent(agentId: AgentId, commandId: String) =
         agent.compact(agentId, TurnControlRequests.AtEpoch(commandId, targetEpoch = null))
+
+    override suspend fun readCompactionStatus(agentId: AgentId, commandId: String): CliCompactionStatus {
+        val storage = storage(agentId)
+        val head = agent.getHead(agentId)
+        var end = head.headIndex
+        while (end >= 0) {
+            val notes = storage.getLastCommitsIn(0..end, AgentCommitType.MessageCommitTypes, 64, head.revertClock)
+            if (notes.isEmpty()) break
+            val receipt = notes.lastOrNull { (it.commit as? StableMessageCommit)?.compaction?.commandId == commandId }
+            if (receipt != null) return CliCompactionStatus(receipt)
+            end = notes.first().index - 1
+        }
+        // Dequeue precedes execution. An absent command is not evidence of completion.
+        return CliCompactionStatus(queued = turnStore.listRawControlsWithVersion(agentId).entries.any {
+            val command = (it as? QueuedControlEntry.Valid)?.control
+            command is TurnControl.Compact && command.commandId == commandId
+        })
+    }
+
     override suspend fun clearPendingTools(agentId: AgentId, commandId: String) =
         agent.clearPending(agentId, TurnControlRequests.AtEpoch(commandId, targetEpoch = null))
     override suspend fun getActiveTurnLeaseId(agentId: AgentId) =

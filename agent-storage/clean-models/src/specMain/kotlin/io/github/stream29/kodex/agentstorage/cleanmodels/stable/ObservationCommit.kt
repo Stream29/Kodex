@@ -58,4 +58,23 @@ public data class StableAgentReopened(
 @SerialName("message_commit")
 public data class StableMessageCommit(
     public val message: String,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val compaction: ManualCompactionResult? = null,
 ) : AgentCommit
+
+/** A committed result shares the checkpoint's index and transaction. Other results are notes only. */
+@Serializable
+public data class ManualCompactionResult(
+    @SerialName("command_id") public val commandId: String,
+    public val status: Status,
+    public val reason: String? = null,
+) {
+    @Serializable
+    public enum class Status {
+        @SerialName("committed") Committed,
+        @SerialName("rejected") Rejected,
+        @SerialName("generation_failed") GenerationFailed,
+        @SerialName("commit_failed") CommitFailed,
+    }
+}

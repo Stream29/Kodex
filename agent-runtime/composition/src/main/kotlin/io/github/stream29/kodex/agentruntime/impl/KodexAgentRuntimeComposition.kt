@@ -18,6 +18,7 @@ import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
+import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchCommitPreparation
@@ -46,6 +47,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ManualCompactionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -98,6 +102,8 @@ import io.github.stream29.kodex.agentturn.contract.responsesPatchOrNull
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
+import io.github.stream29.kodex.openai.OpenAiFailureDiagnosticCarrier
+import io.github.stream29.kodex.openai.OpenAiFailureReason
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.openai.compactionThreshold
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
@@ -812,11 +818,88 @@ private class ComposedRuntime(
             return result
         }
 
-        suspend fun compactAt(trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase): Int {
+        private suspend fun compactAt(command: TurnControl.Compact) {
+            var commitFrontier: MainTrackFrontier? = null
+            var committedIndex: Int? = null
+            val manualHost = object : ProviderHost by host {
+                override suspend fun commit(
+                    expected: MainTrackFrontier,
+                    commits: List<AgentCommit>,
+                    replayThrough: Int?,
+                ): Int {
+                    if (commits.none { it is CompactionCheckpoint }) return host.commit(expected, commits, replayThrough)
+                    commitFrontier = expected
+                    val receipt = StableMessageCommit(
+                        "Manual compaction committed.",
+                        ManualCompactionResult(command.commandId, ManualCompactionResult.Status.Committed),
+                    )
+                    return host.commit(expected, commits + receipt, replayThrough).also { committedIndex = it }
+                }
+            }
             host.resetTurnSession()
             host.phase(TurnPhase.Compacting)
-            return host.compactAtSafePoint(provider(), prefixSource, trigger, reason, phase)
-                .also { host.phase(TurnPhase.Running) }
+            try {
+                manualHost.compactAtSafePoint(
+                    provider(), prefixSource, CompactionTrigger.Manual, CompactionReason.UserRequested,
+                    CompactionPhase.StandaloneTurn,
+                )
+            } catch (failure: Exception) {
+                if (failure.isProviderWriteOwnershipLost() || failure is TurnInvalidException ||
+                    failure is TurnCancellingException
+                ) throw failure
+                val expected = commitFrontier
+                if (committedIndex == null && expected != null && failure !is MainTrackFrontierMismatchException) {
+                    // Losing the write receipt does not prove a rollback. The checkpoint and note are atomic.
+                    val latest = host.currentFrontier().mainTrackIndex
+                    if (latest > expected.mainTrackIndex) {
+                        committedIndex = storage.getLastCommitsIn(
+                            (expected.mainTrackIndex + 1)..latest,
+                            AgentCommitType.MessageCommitTypes, expectedRevertClock = expected.revertClock,
+                        ).lastOrNull { (it.commit as? StableMessageCommit)?.compaction?.commandId == command.commandId }?.index
+                    }
+                }
+                if (committedIndex != null) {
+                    logger.warn { "Compaction ${command.commandId} committed at $committedIndex despite a subsequent error." }
+                } else {
+                    val committing = expected != null
+                    val diagnostic = generateSequence<Throwable>(failure) { it.cause }
+                        .firstNotNullOfOrNull { (it as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic }
+                    val reason = when {
+                        failure is MainTrackFrontierMismatchException -> "FrontierChanged"
+                        failure is ProviderUnavailableException -> "ProviderUnavailable"
+                        failure is RejectedControl -> failure.code
+                        else -> diagnostic?.reason?.name ?: diagnostic?.termination?.name
+                    }
+                    val message = when {
+                        committing -> "Could not commit the compaction checkpoint. Check the timeline before retrying."
+                        diagnostic?.reason == OpenAiFailureReason.ContextLengthExceeded ->
+                            "Compaction input exceeds the model context window. Resume or switch to a larger context."
+                        diagnostic?.reason == OpenAiFailureReason.InsufficientQuota ||
+                            diagnostic?.reason == OpenAiFailureReason.SpendLimitExceeded ->
+                            "Compaction provider quota exhausted. Switch to an available provider."
+                        else -> "Could not generate a compaction checkpoint. Check the provider and compaction settings."
+                    }
+                    val status = if (committing) ManualCompactionResult.Status.CommitFailed
+                        else ManualCompactionResult.Status.GenerationFailed
+                    report(
+                        command, if (committing) "COMPACTION_COMMIT_FAILED" else "COMPACTION_GENERATION_FAILED", message,
+                        compaction = ManualCompactionResult(command.commandId, status, reason),
+                    )
+                    if (failure is MainTrackFrontierMismatchException) throw failure
+                }
+            }
+            host.phase(TurnPhase.Running)
+        }
+
+        private suspend fun recordCompactionFailure(result: ManualCompactionResult, message: String) {
+            try {
+                host.append(listOf(StableMessageCommit(message, result)))
+            } catch (failure: Exception) {
+                if (failure.isProviderWriteOwnershipLost() || failure is TurnInvalidException ||
+                    failure is TurnCancellingException || failure is MainTrackFrontierMismatchException
+                ) throw failure
+                logger.warn { "Could not record compaction ${result.commandId} on agent $agentId (${result.status})." }
+            }
         }
 
         private suspend fun requireResumeReplay(phase: AgentState, frontier: MainTrackFrontier) {
@@ -1255,7 +1338,7 @@ private class ComposedRuntime(
                                 if (!phase.canCompact) throw RejectedControl("PRECONDITION_FAILED", "Cannot compact with empty history or pending work.")
                                 requireCompactReplay(phase, frontier)
                                 clearStalePendingUnderError(phase, frontier)
-                                compactAt(CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
+                                compactAt(command)
                                 continue
                             }
                             is TurnControl.ClearPending -> {
@@ -1352,7 +1435,11 @@ private class ComposedRuntime(
                             failActiveTurn(host, leaseId, command.commandId, "turn", "EXECUTION_FAILED", e.failureMessage())
                             return
                         }
-                        report(command, "EXECUTION_FAILED", openAiFailureSummary(e), e)
+                        if (command is TurnControl.Compact) {
+                            report(command, "EXECUTION_FAILED", "Compaction outcome unknown. Check the timeline before retrying.")
+                        } else {
+                            report(command, "EXECUTION_FAILED", openAiFailureSummary(e), e)
+                        }
                         continue
                     }
                 }
@@ -1824,8 +1911,22 @@ private class ComposedRuntime(
             }
         }
 
-        private suspend fun report(command: TurnControl, code: String, message: String, cause: Exception? = null) {
-            if (cause?.cause != null || (cause != null && cause !is RejectedControl)) {
+        private suspend fun report(
+            command: TurnControl,
+            code: String,
+            message: String,
+            cause: Exception? = null,
+            compaction: ManualCompactionResult? = null,
+        ) {
+            if (command is TurnControl.Compact) {
+                if (compaction != null) recordCompactionFailure(compaction, message)
+                else if (code == "PRECONDITION_FAILED" || code == "STALE_EPOCH") {
+                    recordCompactionFailure(
+                        ManualCompactionResult(command.commandId, ManualCompactionResult.Status.Rejected, code), message,
+                    )
+                }
+                logger.warn { "Compaction ${command.commandId} on agent $agentId: $code (${compaction?.reason ?: code})." }
+            } else if (cause?.cause != null || (cause != null && cause !is RejectedControl)) {
                 logger.warn(cause) { "Control ${command.commandId} for agent $agentId failed ($code)." }
             }
             host.requireActiveTurn()

@@ -93,6 +93,8 @@ internal data class CliAgentSnapshot(
     val completionEventId: String? = null,
 )
 
+internal data class CliCompactionStatus(val receipt: IndexedAgentCommit? = null, val queued: Boolean = false)
+
 /**
  * Decoupled server-side port backing `POST /cli` core commands and dynamic MCP dispatch.
  *
@@ -191,6 +193,7 @@ internal interface CliCoreBackend {
     ): TurnControlAccepted
     suspend fun resumeAgent(agentId: AgentId, commandId: String): TurnControlAccepted
     suspend fun compactAgent(agentId: AgentId, commandId: String): TurnControlAccepted
+    suspend fun readCompactionStatus(agentId: AgentId, commandId: String): CliCompactionStatus
     suspend fun clearPendingTools(agentId: AgentId, commandId: String): TurnControlAccepted
     suspend fun getActiveTurnLeaseId(agentId: AgentId): TurnLeaseId?
     suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult
