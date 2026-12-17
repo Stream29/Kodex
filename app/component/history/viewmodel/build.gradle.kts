@@ -21,13 +21,6 @@ kotlin {
             implementation(project(":utils-coroutines"))
             implementation(project(":utils-rpc-exception"))
         }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
-            implementation(project(":openai-json-codec"))
-        }
         commonTest { kotlin.srcDir("src/historyTestFixtures/kotlin") }
-        jvmTest.dependencies {
-            runtimeOnly(libs.slf4j.simple)
-        }
     }
 }

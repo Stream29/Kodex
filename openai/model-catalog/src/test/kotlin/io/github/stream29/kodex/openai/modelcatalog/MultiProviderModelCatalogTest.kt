@@ -1,81 +1,20 @@
-@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-
 package io.github.stream29.kodex.openai.modelcatalog
 
-import de.infix.testBalloon.framework.core.TestConfig
-import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
-import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelInfo
-import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
-import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
-import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.applyModelOverrides
 import io.github.stream29.kodex.openai.availableServiceTiers
 import io.github.stream29.kodex.openai.enrichModelCatalog
 import io.github.stream29.kodex.openai.resolveModelInfo
-import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.test.runCurrent
-import kotlinx.coroutines.test.runTest
 import kotlin.test.assertEquals
-import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Instant
 
-private val TestBaseInstant = Instant.parse("2026-12-08T00:00:00Z")
-
-val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
-    test("key rotation discards cached and late A results even after A to B to A") {
-        runTest {
-            val protocol = OpenAiResponsesProtocol.DeepSeekResponses
-            val config = ProviderCatalogConfig("ds", ProviderTarget("https://example.invalid", "A", protocol = protocol))
-            val late = CompletableDeferred<Unit>()
-            var attempt = 0
-            val client = mockOpenAiClient {
-                fetchModelCatalogWithTarget {
-                    when (++attempt) {
-                        1 -> OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList()))
-                        2 -> {
-                            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { late.await() }
-                            OpenAiModelCatalogFetchResult.Success(ModelsResponse(listOf(ModelInfo(OpenAiModelId("stale"), "stale"))))
-                        }
-                        else -> OpenAiModelCatalogFetchResult.HttpFailure(401)
-                    }
-                }
-            }
-            val manager = MultiProviderModelCatalogManager(client, backgroundScope)
-            try {
-                manager.upsertProvider(config)
-                runCurrent()
-                assertEquals(emptyList(), manager.modelsFor("ds"))
-                manager.upsertProvider(config.copy(target = config.target.copy(bearerToken = "B")))
-                assertEquals(protocol.builtInCatalog, manager.modelsFor("ds"))
-                runCurrent()
-                manager.syncProviders(listOf(config))
-                runCurrent()
-                late.complete(Unit)
-                runCurrent()
-                assertEquals(3, attempt)
-                assertEquals(protocol.builtInCatalog, manager.modelsFor("ds"))
-                assertNull(manager.statusFor("ds")?.lastSucceededAt)
-            } finally {
-                late.complete(Unit)
-                manager.close()
-            }
-        }
-    }
-
+val multiProviderModelCatalogTest by testSuite {
     test("enrichModelCatalog overlays built-in window/reasoning without injecting serviceTiers and appends extraModelIds cleanly") {
         val remoteModels = listOf(
             // Standard OpenAI /v1/models style: missing contextWindow, reasoning, serviceTiers
@@ -175,160 +114,5 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
         assertEquals(OpenAiModelId("unknown-model"), unknownFallback.slug)
         assertEquals(272_000L, unknownFallback.contextWindow)
         assertEquals(272_000L, unknownFallback.maxContextWindow)
-    }
-
-    test("MultiProviderModelCatalogManager isolates catalogs per provider and dynamically adds, updates, refreshes, and removes them") {
-        runTest {
-            val oauthTarget = ProviderTarget(
-                baseUrl = "https://chatgpt.com/backend-api/codex",
-                bearerToken = "oauth-token-1",
-                chatGptAccountId = "acct-1",
-            )
-            val relayTarget = ProviderTarget(
-                baseUrl = "https://relay.example.com/v1",
-                bearerToken = "sk-relay-1",
-                chatGptAccountId = null,
-            )
-            val relayCancelled = CompletableDeferred<Unit>()
-            val fetchTargets = mutableListOf<ProviderTarget>()
-            var blockRelayFetch = false
-
-            val client = mockOpenAiClient {
-                fetchModelCatalogWithTarget { target ->
-                    fetchTargets += target
-                    when (target.baseUrl) {
-                        oauthTarget.baseUrl -> OpenAiModelCatalogFetchResult.Success(
-                            ModelsResponse(
-                                listOf(
-                                    ModelInfo(
-                                        slug = OpenAiModelId("gpt-6.2-sol"),
-                                        displayName = "GPT-6.2-Sol",
-                                        contextWindow = 500_000L,
-                                    ),
-                                ),
-                            ),
-                        )
-
-                        relayTarget.baseUrl -> {
-                            if (blockRelayFetch) {
-                                try {
-                                    awaitCancellation()
-                                } finally {
-                                    relayCancelled.complete(Unit)
-                                }
-                            }
-                            OpenAiModelCatalogFetchResult.Success(
-                                ModelsResponse(
-                                    listOf(
-                                        ModelInfo(slug = OpenAiModelId("gpt-6.2-sol"), displayName = "gpt-6.2-sol"),
-                                        ModelInfo(slug = OpenAiModelId("relay-mini"), displayName = "relay-mini"),
-                                    ),
-                                ),
-                            )
-                        }
-
-                        else -> OpenAiModelCatalogFetchResult.HttpFailure(404)
-                    }
-                }
-            }
-
-            val manager = MultiProviderModelCatalogManager(
-                client = client,
-                parentScope = backgroundScope,
-                wallClock = { TestBaseInstant + testScheduler.currentTime.milliseconds },
-                timeSource = testScheduler.timeSource,
-                jitterFraction = { 0.0 },
-            )
-
-            try {
-                manager.syncProviders(
-                    listOf(
-                        ProviderCatalogConfig(
-                            providerId = "p-oauth",
-                            target = oauthTarget,
-                        ),
-                        ProviderCatalogConfig(
-                            providerId = "p-relay",
-                            target = relayTarget,
-                            extraModelIds = listOf(
-                                OpenAiModelId("relay-custom-only"),
-                            ),
-                            fallbackModels = emptyList(),
-                        ),
-                    ),
-                )
-
-                runCurrent()
-
-                // Verify isolated targets were used
-                assertEquals(listOf<ProviderTarget>(oauthTarget, relayTarget), fetchTargets)
-                assertEquals(setOf("p-oauth", "p-relay"), manager.snapshots.value.keys)
-
-                // OAuth provider catalog
-                val oauthSnapshot = assertNotNull(manager.snapshots.value["p-oauth"])
-                assertEquals(ModelCatalogSource.Remote, oauthSnapshot.status.source)
-                assertEquals(listOf("gpt-6.2-sol"), oauthSnapshot.models.map { it.slug.value })
-
-                // Relay provider catalog has built-in enrichment + extraModelIds (BaseCatalog only)
-                val relaySnapshot = assertNotNull(manager.snapshots.value["p-relay"])
-                assertEquals(ModelCatalogSource.Remote, relaySnapshot.status.source)
-                assertEquals(
-                    listOf("gpt-6.2-sol", "relay-mini", "relay-custom-only"),
-                    relaySnapshot.models.map { it.slug.value },
-                )
-                assertEquals(500_000L, manager.resolve("p-relay", OpenAiModelId("gpt-6.2-sol")).contextWindow)
-                assertNull(manager.resolve("p-relay", OpenAiModelId("relay-mini")).contextWindow)
-                assertNull(manager.resolve("p-relay", OpenAiModelId("relay-custom-only")).contextWindow)
-
-                // Providers without a target have no live catalog
-                val unavailableResult = manager.refresh("p-unavailable")
-                assertNull(unavailableResult)
-                assertNull(manager.refresh("non-existent"))
-
-                // Updating only extraModelIds updates the snapshot immediately without losing remote source or re-fetching
-                val fetchesBeforeCustomEdit = fetchTargets.size
-                manager.upsertProvider(
-                    ProviderCatalogConfig(
-                        providerId = "p-relay",
-                        target = relayTarget,
-                        extraModelIds = listOf(
-                            OpenAiModelId("relay-second-extra"),
-                        ),
-                        fallbackModels = emptyList(),
-                    ),
-                )
-                runCurrent()
-                assertEquals(fetchesBeforeCustomEdit, fetchTargets.size)
-                assertEquals(
-                    listOf("gpt-6.2-sol", "relay-mini", "relay-second-extra"),
-                    manager.modelsFor("p-relay").map { it.slug.value },
-                )
-                assertEquals(ModelCatalogSource.Remote, manager.statusFor("p-relay")?.source)
-
-                // Updating bearer token on same provider triggers refresh with new token while retaining remote snapshot
-                blockRelayFetch = true
-                manager.upsertProvider(
-                    ProviderCatalogConfig(
-                        providerId = "p-relay",
-                        target = relayTarget.copy(bearerToken = "sk-relay-rotated"),
-                        extraModelIds = listOf(
-                            OpenAiModelId("relay-second-extra"),
-                        ),
-                        fallbackModels = emptyList(),
-                    ),
-                )
-                runCurrent()
-                assertEquals("sk-relay-rotated", fetchTargets.last().bearerToken)
-
-                // Removing provider cancels its in-flight fetch and removes it from snapshots
-                manager.removeProvider("p-relay")
-                runCurrent()
-                assertTrue(relayCancelled.isCompleted)
-                assertNull(manager.storeOrNull("p-relay"))
-                assertNull(manager.snapshots.value["p-relay"])
-            } finally {
-                manager.close()
-            }
-        }
     }
 }

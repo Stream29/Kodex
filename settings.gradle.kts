@@ -213,7 +213,6 @@ moduleTree("agent-runtime") {
 moduleTree("agent-session") {
     module("postgres")
     module("contract")
-    module("test")
 }
 
 moduleTree("agent-state") {
@@ -297,8 +296,6 @@ moduleTree("app") {
     }
     moduleTree("rpc") {
         module("protocol")
-        module("test-support")
-        module("fake-test-support")
     }
     moduleTree("tui") {
         module("components")
@@ -316,9 +313,6 @@ moduleTree("env") {
     module("workspace")
 }
 
-moduleTree("integration-test") {
-}
-
 moduleTree("mcp") {
     module("contract")
     module("backend")
@@ -329,7 +323,6 @@ moduleTree("openai") {
         module("backend")
     }
     module("client")
-    module("client-test")
     module("json-codec")
     module("model-catalog")
     module("models")
@@ -338,7 +331,6 @@ moduleTree("openai") {
 moduleTree("rpc") {
     module("browser-client")
     module("client")
-    module("in-memory")
     module("models")
     module("server")
 }

@@ -46,10 +46,6 @@ kotlin {
         commonMain {
             kotlin.srcDir(generateCliVersion.map { it.outputFile.get().asFile.parentFile })
         }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
-            implementation(libs.ktor.client.mock)
-        }
     }
 }
 

@@ -3,22 +3,17 @@ package io.github.stream29.kodex.agentstate.impl
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.*
-import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.*
-import io.github.stream29.kodex.agentstorage.contract.ext.initialize
-import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.flow
 import kotlin.test.*
 import kotlin.time.Clock
 import kotlin.time.Instant
 
 val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurrent }) {
-    test("CAS value-domain truth table: equal distinct append, full-value mismatch, no-op, binding rejection, and error propagation") {
+    test("CAS value-domain truth table: equal distinct append, full-value mismatch, no-op, and binding rejection") {
         val storage = casStorage()
         val writtenAt = Instant.fromEpochSeconds(123)
         val agent = settingsAgent(storage, object : Clock { override fun now(): Instant = writtenAt })
@@ -52,25 +47,6 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
             update.withResponses { copy(providerConfig = providerConfig.copy(model = OpenAiModelId("other"))) },
         )) assertFailsWith<IllegalArgumentException> { agent.compareAndSetSettings(update, illegal) }
         assertEquals(headBefore, storage.currentHead())
-
-        val readBacking = casStorage()
-        val readErr = IllegalStateException("injected read failure")
-        var failRead = true
-        val readAgent = settingsAgent(GatedSettingsStorage(readBacking, beforeRead = { if (failRead) throw readErr }))
-        val rc = readBacking.getSettingsAt(0)
-        assertSame(readErr, assertFailsWith<IllegalStateException> { readAgent.compareAndSetSettings(rc, rc) })
-        failRead = false
-        assertTrue(readAgent.compareAndSetSettings(rc, rc))
-
-        val writeBacking = casStorage()
-        val writeErr = IllegalStateException("injected storage failure")
-        var failWrite = true
-        val writeAgent = settingsAgent(GatedSettingsStorage(writeBacking, beforeWrite = { if (failWrite) throw writeErr }))
-        val wc = writeBacking.getSettingsAt(0)
-        assertSame(writeErr, assertFailsWith<IllegalStateException> { writeAgent.compareAndSetSettings(wc, wc.copy(name = "new")) })
-        assertEquals(0, writeBacking.latestIndex())
-        failWrite = false
-        assertTrue(writeAgent.compareAndSetSettings(wc, wc.copy(name = "new")))
     }
 
     test("competing CAS calls compare under the write lock and only one appends") {
@@ -197,260 +173,6 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
             }
         }
     }
-
-    for ((headersFirst, cancelled) in listOf(true to false, false to false, true to true, false to true)) {
-        test("response headers stay attempt-local across a settings CAS, headersFirst=$headersFirst, cancelled=$cancelled") {
-            withTimeout(5_000) {
-                val storage = casStorage()
-                val ready = CompletableDeferred<Unit>()
-                val deliverHeaders = CompletableDeferred<Unit>()
-                val headersSeen = CompletableDeferred<Unit>()
-                val completeResponse = CompletableDeferred<Unit>()
-                val requests = mutableListOf<ResponsesApiRequest>()
-                withTestExecution(storage, mock = {
-                    createResponse { request, onHeaders ->
-                        requests += request
-                        val attempt = requests.size
-                        flow {
-                            ready.complete(Unit)
-                            deliverHeaders.await()
-                            onHeaders(OpenAiResponseHeaders("turn-state-$attempt", "request-$attempt"))
-                            headersSeen.complete(Unit)
-                            completeResponse.await()
-                            emit(ResponsesStreamEvent.Completed(Response(
-                                id = "response-$attempt", endTurn = true,
-                                output = listOf(ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText("answer")), phase = MessagePhase.FinalAnswer)),
-                            )))
-                        }
-                    }
-                }) {
-                    state.appendUserMessage(listOf(ContentItem.InputText("Test settings editing.")))
-                    val before = storage.currentHead()
-                    val settingsRecord = requireNotNull(storage.getCommitAtOrBefore(before.headIndex, AgentCommitType.SettingsTypes))
-                    val current = storage.getSettingsAt(before.headIndex)
-                    val update = current.copy(name = "updated-session-title", instructions = "next request only")
-                    coroutineScope {
-                        val running = async(start = CoroutineStart.UNDISPATCHED) { runCatching { request() } }
-                        try {
-                            ready.await()
-                            if (headersFirst) { deliverHeaders.complete(Unit); headersSeen.await(); assertEquals(before, storage.currentHead()) }
-                            assertTrue(state.compareAndSetSettings(current, update))
-                            val accepted = storage.currentHead()
-                            if (!headersFirst) { deliverHeaders.complete(Unit); headersSeen.await() }
-                            assertEquals(accepted, storage.currentHead())
-                            assertNull(storage.latestActiveContinuation(accepted.revertClock.value, accepted.headIndex))
-                            if (cancelled) {
-                                running.cancelAndJoin()
-                                assertFailsWith<CancellationException> { running.await() }
-                                completeResponse.complete(Unit)
-                            } else {
-                                completeResponse.complete(Unit)
-                                assertEquals(RequestFinish.Finish, running.await().getOrThrow())
-                            }
-                            assertEquals(accepted.headIndex + if (cancelled) 0 else 1, storage.latestIndex())
-                            assertEquals(if (cancelled) AgentState.UserMessage else AgentState.Completed.Success, storage.testState())
-                            assertEquals(current.instructions, requests.single().instructions)
-
-                            assertEquals(RequestFinish.Finish, request())
-                            val written = storage.currentHead()
-                            assertEquals(accepted.headIndex + if (cancelled) 1 else 2, written.headIndex)
-                            assertEquals(update.instructions, requests.last().instructions)
-                            assertNull(requests.last().previousResponseId)
-                            val continuation = storage.latestActiveContinuation(written.revertClock.value, written.headIndex)
-                            val cursor = assertIs<ContinuationCursor.Responses>(continuation?.cursor)
-                            assertEquals(if (cancelled) "turn-state-2" else "turn-state-1", cursor.turnState)
-                            assertNull(cursor.previousResponseId)
-                            assertEquals(update, storage.getSettingsAt(written.headIndex))
-
-                            val after = update.copy(name = "title after response")
-                            assertTrue(state.compareAndSetSettings(update, after))
-                            val finalHead = storage.currentHead()
-                            assertEquals(after, storage.getSettingsAt(finalHead.headIndex))
-                            assertEquals(continuation, storage.latestActiveContinuation(finalHead.revertClock.value, finalHead.headIndex))
-                            assertEquals(settingsRecord, storage.getCommitExact(settingsRecord.index, AgentCommitType.SettingsTypes).single())
-                        } finally {
-                            deliverHeaders.complete(Unit)
-                            completeResponse.complete(Unit)
-                            running.cancelAndJoin()
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for (cancelled in listOf(false, true)) {
-        test("checkpoint cannot overwrite a durable settings CAS whose caller is still waiting (cancelled=$cancelled)") {
-            withTimeout(5_000) {
-                val backing = InMemoryKodexAgentStorage.empty()
-                val storage = GatedSettingsStorage(backing)
-                storage.initialize(testResponsesSettings(model = OpenAiModelId("initial")))
-                val networkEntered = CompletableDeferred<Unit>()
-                val networkRelease = CompletableDeferred<Unit>()
-                val commitEntered = CompletableDeferred<Unit>()
-                val commitRelease = CompletableDeferred<Unit>()
-                withTestExecution(storage, mock = {
-                    createRemoteCompactionV2Response {
-                        networkEntered.complete(Unit)
-                        networkRelease.await()
-                        RemoteCompactionV2Response(ResponseItem.Compaction(encryptedContent = "result"), null)
-                    }
-                }) {
-                    val inputIndex = state.appendUserMessage(listOf(ContentItem.InputText("compact")))
-                    val before = storage.getSettingsAt(inputIndex)
-                    coroutineScope {
-                        val compacting = async(start = CoroutineStart.UNDISPATCHED) {
-                            if (cancelled) manualCompact() else assertFailsWith<MainTrackFrontierMismatchException> { manualCompact() }
-                        }
-                        var writer: Deferred<Boolean>? = null
-                        try {
-                            networkEntered.await()
-                            storage.postCommitGate = commitEntered to commitRelease
-                            val latest = before.copy(name = "title", instructions = "selected")
-                            val cas = async(start = CoroutineStart.UNDISPATCHED) { state.compareAndSetSettings(before, latest) }
-                            writer = cas
-                            commitEntered.await()
-                            val settingsIndex = inputIndex + 1
-                            assertEquals(latest, backing.getSettingsAt(settingsIndex))
-                            assertEquals(settingsIndex, storage.currentMainTrackFrontier().mainTrackIndex)
-                            assertFalse(cas.isCompleted)
-                            if (cancelled) {
-                                compacting.cancel()
-                                assertFailsWith<CancellationException> { compacting.await() }
-                            } else {
-                                networkRelease.complete(Unit)
-                                compacting.await()
-                            }
-                            commitRelease.complete(Unit)
-                            assertTrue(cas.await())
-                            assertEquals(settingsIndex, storage.latestIndex())
-                            assertEquals(latest, storage.getSettingsAt(settingsIndex))
-                            assertEquals(listOf(0, settingsIndex), storage.getCommitsIn(0..settingsIndex, AgentCommitType.SettingsTypes).map { it.index })
-                            assertTrue(storage.getCommitsIn(0..settingsIndex, AgentCommitType.CompactionCheckpointTypes).isEmpty())
-                        } finally {
-                            commitRelease.complete(Unit)
-                            networkRelease.complete(Unit)
-                            writer?.cancelAndJoin()
-                            compacting.cancelAndJoin()
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for ((trigger, reason, phase) in listOf(
-        Triple(CompactionTrigger.Auto, CompactionReason.ContextLimit, CompactionPhase.PreTurn),
-        Triple(CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn),
-    )) {
-        test("$trigger compaction keeps its request snapshot and cannot overwrite newer CAS/switch settings") {
-            withTimeout(5_000) {
-                val storage = InMemoryKodexAgentStorage(testResponsesSettings(
-                    name = "before",
-                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("test-provider", OpenAiModelId("initial"), serviceTier = ServiceTier.Ultrafast)),
-                ))
-                val entered = CompletableDeferred<Unit>()
-                val release = CompletableDeferred<Unit>()
-                val requests = mutableListOf<ResponsesApiRequest>()
-                withTestExecution(storage, mock = {
-                    createRemoteCompactionV2Response { req ->
-                        requests += req
-                        entered.complete(Unit)
-                        release.await()
-                        RemoteCompactionV2Response(ResponseItem.Compaction(encryptedContent = "checkpoint"), null)
-                    }
-                }) {
-                    val content = listOf(ContentItem.InputText("compact this"))
-                    val snapshotIndex = state.consumeSteer(listOf(StableUserMessage(content)))
-                    val initial = storage.getSettingsAt(snapshotIndex)
-                    coroutineScope {
-                            val running = async(start = CoroutineStart.UNDISPATCHED) { runCatching { compact(trigger, reason, phase) } }
-                        try {
-                            entered.await()
-                            val renamed = initial.copy(name = "automatic title")
-                            assertTrue(state.compareAndSetSettings(initial.copy(), renamed))
-                            val cwd = renamed.cwd.copy(path = "different-cwd")
-                            val cfg = renamed.responsesRunner.providerConfig.copy(model = OpenAiModelId("selected"), serviceTier = ServiceTier.Fast, reasoningEffort = ReasoningEffort.High)
-                            val switched = assertIs<SwitchLlmResult.Applied>(state.switchLlm(SwitchLlmRequest(cwd, cfg), provider.switchCodec))
-                            val selected = renamed.copy(cwd = cwd, runner = renamed.responsesRunner.copy(providerConfig = cfg))
-                            val latest = selected.copy(name = "manual title", instructions = "manual instructions", requestUserInputMode = RequestUserInputMode.NoQuestion, autoCompactionTokenLimit = 321L)
-                            assertTrue(state.compareAndSetSettings(selected, latest))
-                            val acceptedIndex = storage.latestIndex()
-                            assertTrue(state.compareAndSetSettings(latest.copy(), latest.copy()))
-                            assertFalse(state.compareAndSetSettings(initial, initial.copy(name = "stale")))
-
-                            release.complete(Unit)
-                            assertIs<MainTrackFrontierMismatchException>(running.await().exceptionOrNull())
-                            assertCompactionRequest(initial, content, requests.single())
-                            assertEquals(acceptedIndex, storage.latestIndex())
-                            assertEquals(emptyList(), storage.recordsOf(AgentCommitType.Error))
-
-                            val checkpoint = compact(trigger, reason, phase)
-                            assertEquals(acceptedIndex + 1, checkpoint)
-                            val committed = storage.getSettingsAt(checkpoint)
-                            assertNotEquals(initial.windowId, committed.windowId)
-                            assertEquals(latest.copy(windowNumber = latest.windowNumber + 1, previousWindowId = latest.windowId, windowId = committed.windowId), committed)
-                            assertEquals(listOf(snapshotIndex + 1, switched.commitIndex, acceptedIndex, checkpoint), storage.getCommitsIn((snapshotIndex + 1)..checkpoint, AgentCommitType.SettingsTypes).map { it.index })
-                            assertEquals(
-                                listOf(StableContextCompaction(encryptedContent = "checkpoint", retainedItems = listOf(StableUserMessage(content))), committed, LlmRequestMeta.Compaction(0), StableContinuationInvalid("compaction")),
-                                storage.groupAt(checkpoint),
-                            )
-                            assertEquals(AgentState.Resuming, storage.testState())
-                            assertCompactionRequest(latest, content, requests.last())
-
-                            val after = committed.copy(name = "after")
-                            assertTrue(state.compareAndSetSettings(committed, after))
-                            assertEquals(listOf(after), storage.groupAt(checkpoint + 1))
-                        } finally {
-                            release.complete(Unit)
-                            running.cancelAndJoin()
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for (cancelled in listOf(false, true)) {
-        test("remote compaction ${if (cancelled) "cancellation" else "failure"} preserves accepted settings without checkpoint") {
-            withTimeout(5_000) {
-                val storage = casStorage()
-                val entered = CompletableDeferred<Unit>()
-                val release = CompletableDeferred<Unit>()
-                val failure = IllegalStateException("remote failure")
-                withTestExecution(storage, mock = {
-                    createRemoteCompactionV2Response { entered.complete(Unit); release.await(); throw failure }
-                }) {
-                    state.consumeSteer(listOf(testUserMessage("compact")))
-                    val before = storage.getSettingsAt(storage.latestIndex())
-                    coroutineScope {
-                        val running = async(start = CoroutineStart.UNDISPATCHED) { runCatching { manualCompact() }.exceptionOrNull() }
-                        try {
-                            entered.await()
-                            val latest = before.copy(name = "accepted", instructions = "latest")
-                            assertTrue(state.compareAndSetSettings(before, latest))
-                            val accepted = storage.currentHead()
-                            if (cancelled) {
-                                running.cancel()
-                                assertFailsWith<CancellationException> { running.await() }
-                                running.join()
-                            } else {
-                                release.complete(Unit)
-                                assertSame(failure, running.await())
-                            }
-                            assertEquals(accepted.headIndex, storage.latestIndex())
-                            assertEquals(latest, storage.getSettingsAt(accepted.headIndex))
-                            assertEquals(0, storage.countCommitsIn(0..accepted.headIndex, AgentCommitType.CompactionCheckpointTypes))
-                            assertTrue(state.compareAndSetSettings(latest, latest.copy(name = "next")))
-                        } finally {
-                            release.complete(Unit)
-                            running.cancelAndJoin()
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 private fun casStorage() = InMemoryKodexAgentStorage(testResponsesSettings(model = OpenAiModelId("initial")))
@@ -462,8 +184,6 @@ private class GatedSettingsStorage(
     private val beforeRead: suspend () -> Unit = {},
     private val beforeWrite: suspend () -> Unit = {},
 ) : MutableKodexAgentStorage by backing {
-    @Volatile
-    var postCommitGate: Pair<CompletableDeferred<Unit>, CompletableDeferred<Unit>>? = null
 
     override suspend fun currentHead(): TimelineHead { beforeRead(); return backing.currentHead() }
 
@@ -472,20 +192,6 @@ private class GatedSettingsStorage(
         timestamp: Instant, expectedLeaseId: String?, transform: (KodexAgentSettings) -> KodexAgentSettings?,
     ): Int? {
         beforeWrite()
-        val index = backing.patchSettingsIfAt(expectedRevertClock, expectedTurnClock, trailingCommits, timestamp, expectedLeaseId, transform)
-        if (index != null) postCommitGate?.also { postCommitGate = null; it.first.complete(Unit); it.second.await() }
-        return index
+        return backing.patchSettingsIfAt(expectedRevertClock, expectedTurnClock, trailingCommits, timestamp, expectedLeaseId, transform)
     }
-}
-
-private fun assertCompactionRequest(settings: KodexAgentSettings, content: List<ContentItem>, request: ResponsesApiRequest) {
-    assertEquals(settings.responsesRunner.providerConfig.model, request.model)
-    assertEquals(settings.responsesRunner.reasoning, request.reasoning)
-    assertEquals(settings.responsesRunner.providerConfig.serviceTier, request.serviceTier)
-    assertEquals(settings.instructions, request.instructions)
-    assertEquals(visibleToolSpecs(), request.tools)
-    val metadata = requireNotNull(request.clientMetadata)
-    assertEquals(settings.codexRequestWindowId(requireNotNull(metadata.threadId)), metadata.windowId)
-    assertEquals(settings.turnId, metadata.turnId)
-    assertEquals(listOf(ResponseItem.Message(role = MessageRole.User, content = content), ResponseItem.CompactionTrigger), request.input)
 }

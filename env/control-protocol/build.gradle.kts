@@ -19,8 +19,5 @@ kotlin {
             api(libs.kotlinx.serialization.core)
             api(libs.kotlinx.serialization.json)
         }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
-        }
     }
 }

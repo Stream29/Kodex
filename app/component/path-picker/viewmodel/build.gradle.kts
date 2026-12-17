@@ -18,8 +18,5 @@ kotlin {
             implementation(project(":app-rpc-protocol"))
             implementation(project(":utils-coroutines"))
         }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
-        }
     }
 }

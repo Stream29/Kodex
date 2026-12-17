@@ -42,10 +42,6 @@ kotlin {
             implementation(project(":utils-os-environment"))
             implementation(project(":utils-process-client"))
         }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
-            implementation(project(":utils-kotlinx-io-coroutines"))
-        }
     }
 
     targets.withType<KotlinNativeTarget>().configureEach {

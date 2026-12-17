@@ -1,7 +1,3 @@
-@file:OptIn(org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi::class)
-
-import org.jetbrains.kotlin.gradle.plugin.KotlinHierarchyTemplate
-
 plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
@@ -11,18 +7,6 @@ plugins {
 }
 
 kotlin {
-    applyHierarchyTemplate(KotlinHierarchyTemplate.default) {
-        common {
-            group("native") {
-                group("posix") {
-                    withLinuxX64()
-                    withLinuxArm64()
-                    withMacosArm64()
-                }
-            }
-        }
-    }
-
     sourceSets {
         named("specMain") {
             dependencies {
@@ -32,8 +16,8 @@ kotlin {
             }
         }
         commonTest.dependencies {
-            implementation(project(":utils-shell-client-system"))
-            implementation(libs.kotlinx.coroutines.core)
+            implementation(project(":utils-shell-client"))
+            implementation(project(":utils-test-model-dsl"))
             implementation(libs.kotlinx.serialization.json)
         }
     }

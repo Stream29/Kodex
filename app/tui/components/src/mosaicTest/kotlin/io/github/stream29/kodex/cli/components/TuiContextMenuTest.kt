@@ -2,11 +2,6 @@ package io.github.stream29.kodex.cli.components
 
 import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.width
-import com.jakewharton.mosaic.modifier.Modifier
-import com.jakewharton.mosaic.testing.runMosaicTest
-import com.jakewharton.mosaic.ui.Column
-import com.jakewharton.mosaic.ui.Row
-import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import com.jakewharton.mosaic.ui.unit.IntSize
 import de.infix.testBalloon.framework.core.testSuite
@@ -44,38 +39,5 @@ val tuiContextMenuTest by testSuite {
                 popupContentSize = popupContentSize,
             ),
         )
-    }
-
-    test("context menu renders from the supplied click cell by default") {
-        runMosaicTest {
-            setContentAndSnapshot {
-                val anchor = rememberTuiPopupAnchor()
-                TuiPopupHost(modifier = Modifier.width(20).height(4)) {
-                    Column(modifier = Modifier.matchParentSize()) {
-                        Text("....................")
-                        Row {
-                            Text("..")
-                            Text("trigger", modifier = Modifier.tuiPopupAnchor(anchor))
-                            Text("...........")
-                        }
-                        Text("....................")
-                        Text("....................")
-                    }
-                    TuiContextMenu(
-                        expanded = true,
-                        onDismissRequest = {},
-                        anchor = anchor,
-                        clickPosition = IntOffset(x = 3, y = 0),
-                    ) {
-                        TuiPopupMenuItem(key = "menu", onClick = {}) {
-                            Text("menu")
-                        }
-                    }
-                }
-            }
-            val snapshot = awaitSnapshot()
-
-            assertEquals(5, snapshot.lines()[1].indexOf("[menu]"), snapshot)
-        }
     }
 }

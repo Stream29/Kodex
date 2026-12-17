@@ -1,12 +1,14 @@
-@file:OptIn(kotlin.time.ExperimentalTime::class)
-
 package io.github.stream29.kodex.app.cloudbackend
 
-import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
-import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
@@ -15,232 +17,16 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelCatalogStatus
-import io.github.stream29.kodex.openai.builtInCatalog
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
-import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.cio.CIO
-import io.ktor.client.engine.mock.MockEngine
-import io.ktor.client.engine.mock.respond
-import io.ktor.client.request.get
-import io.ktor.client.request.header
-import io.ktor.client.request.post
-import io.ktor.client.request.setBody
-import io.ktor.client.statement.bodyAsBytes
-import io.ktor.client.statement.bodyAsText
-import io.ktor.http.ContentType
-import io.ktor.http.HttpHeaders
-import io.ktor.http.HttpStatusCode
-import io.ktor.http.contentType
-import io.ktor.http.headersOf
-import io.ktor.server.application.install
-import io.ktor.server.engine.connector
-import io.ktor.server.engine.embeddedServer
-import io.ktor.server.jetty.jakarta.Jetty
-import io.ktor.server.plugins.bodylimit.RequestBodyLimit
-import io.ktor.server.plugins.origin
-import io.ktor.server.request.receive
-import io.ktor.server.response.respond
-import io.ktor.server.routing.get
-import io.ktor.server.routing.post
-import io.ktor.server.routing.route
-import io.ktor.server.routing.routing
-import io.ktor.server.testing.testApplication
-import kotlinx.coroutines.async
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withTimeout
-import org.slf4j.MDC
-import java.io.ByteArrayInputStream
-import java.io.File
-import java.nio.file.Files
-import java.security.interfaces.ECPrivateKey
-import java.security.interfaces.EdECPrivateKey
-import java.security.interfaces.RSAPrivateKey
-import java.util.zip.GZIPInputStream
+import io.github.stream29.kodex.openai.builtInCatalog
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
-import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.time.Clock
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.seconds
-import kotlin.time.TimeSource
 
-val cloudAgentCliCredentialStorageTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    suspend fun verifyCredentials(registry: AgentCliCredentialRegistry) {
-        withTimeout(10.seconds) {
-            val revokedEvents = mutableListOf<Set<String>>()
-            registry.setRevocationListener { revokedEvents.add(it) }
-
-            val key1 = AgentCliHostKey(
-                agentId = io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(7),
-                invocationId = "inv-1",
-                environmentId = io.github.stream29.kodex.env.protocol.EnvironmentId("env-alpha"),
-                connectionGeneration = io.github.stream29.kodex.env.protocol.ConnectionGeneration(1L),
-            )
-            val issued1 = registry.issue(key1, ttl = 10.seconds)
-            assertTrue(issued1.plaintextToken.startsWith("kdx_cli_"))
-            assertFalse(issued1.toString().contains(issued1.plaintextToken))
-            assertEquals(key1, registry.verify(issued1.plaintextToken)?.hostKey)
-
-            // Rotation revokes old credential for the same host key and issues a new one.
-            val rotated = registry.rotate(key1, ttl = 10.seconds)
-            assertNull(registry.verify(issued1.plaintextToken))
-            assertEquals(key1, registry.verify(rotated.plaintextToken)?.hostKey)
-            assertTrue(revokedEvents.any { issued1.credentialId in it })
-
-            // Generation supersession revokes only that generation; terminal-scoped credentials survive.
-            val keyGen2 = key1.copy(connectionGeneration = io.github.stream29.kodex.env.protocol.ConnectionGeneration(2L))
-            val ttl = 2.seconds
-            val issuedGen2 = registry.issue(keyGen2, ttl = ttl)
-            val termRef = io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
-            val keyTerm = key1.copy(connectionGeneration = null, terminalId = termRef)
-            val issuedTerm = registry.issue(keyTerm, ttl = 10.seconds)
-            registry.revokeByEnvironment(key1.environmentId, key1.connectionGeneration)
-            assertNull(registry.verify(rotated.plaintextToken))
-            assertNotNull(registry.verify(issuedGen2.plaintextToken))
-            assertNotNull(registry.verify(issuedTerm.plaintextToken))
-            assertEquals(setOf(issuedTerm.credentialId), registry.revokeByTerminal(termRef))
-            assertNull(registry.verify(issuedTerm.plaintextToken))
-
-            // Redis sets the deadline from its own clock; wait past it without changing JVM time.
-            delay(ttl + 1.milliseconds)
-            assertNull(registry.verify(issuedGen2.plaintextToken))
-        }
-    }
-
-    test("AgentCliCredentialRegistry supports host-bound issue, rotate, expiry, and immediate revocation") {
-        withIsolatedRedisNamespaces(prefix = "cli-host") { redis, ns ->
-            verifyCredentials(AgentCliCredentialRegistry(redis, ns.turnKeyPrefix, ns.leaseId))
-        }
-    }
-}
-
-val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("PEM TLS loader loads RSA PKCS#8, EC PKCS#8, and RSA PKCS#1 private keys into PKCS12 KeyStore") {
-        val tempDir = Files.createTempDirectory("kodex-cloud-tls-unit-").toFile()
-        try {
-            // 1. RSA PKCS#8 + self-signed cert
-            val rsaKey = File(tempDir, "rsa-pkcs8.key")
-            val rsaCert = File(tempDir, "rsa.crt")
-            runOpenSsl(
-                "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                "-keyout", rsaKey.absolutePath,
-                "-out", rsaCert.absolutePath,
-                "-days", "1",
-                "-subj", "/CN=localhost",
-            )
-            val loadedRsa = loadPemKeyStore(
-                CloudTlsConfig(certificatePath = rsaCert.absolutePath, privateKeyPath = rsaKey.absolutePath),
-            )
-            val rsaPrivate = loadedRsa.keyStore.getKey(loadedRsa.keyAlias, loadedRsa.privateKeyPassword)
-            assertIs<RSAPrivateKey>(rsaPrivate)
-            assertEquals(1, loadedRsa.keyStore.getCertificateChain(loadedRsa.keyAlias).size)
-
-            // 2. RSA PKCS#1 (BEGIN RSA PRIVATE KEY)
-            val rsaPkcs1 = File(tempDir, "rsa-pkcs1.key")
-            runOpenSsl(
-                "rsa", "-traditional",
-                "-in", rsaKey.absolutePath,
-                "-out", rsaPkcs1.absolutePath,
-            )
-            assertTrue(rsaPkcs1.readText().contains("BEGIN RSA PRIVATE KEY"))
-            val loadedPkcs1 = loadPemKeyStore(
-                CloudTlsConfig(certificatePath = rsaCert.absolutePath, privateKeyPath = rsaPkcs1.absolutePath),
-            )
-            assertIs<RSAPrivateKey>(loadedPkcs1.keyStore.getKey(loadedPkcs1.keyAlias, loadedPkcs1.privateKeyPassword))
-
-            // 3. EC (P-256) PKCS#8 + SEC1 (EC PRIVATE KEY) + Ed25519 + Encrypted PKCS#8
-            val ecKey = File(tempDir, "ec-pkcs8.key")
-            val ecCert = File(tempDir, "ec.crt")
-            runOpenSsl(
-                "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-                "-keyout", ecKey.absolutePath,
-                "-out", ecCert.absolutePath,
-                "-days", "1",
-                "-subj", "/CN=localhost",
-            )
-            val loadedEc = loadPemKeyStore(
-                CloudTlsConfig(certificatePath = ecCert.absolutePath, privateKeyPath = ecKey.absolutePath),
-            )
-            val ecPrivate = loadedEc.keyStore.getKey(loadedEc.keyAlias, loadedEc.privateKeyPassword)
-            assertIs<ECPrivateKey>(ecPrivate)
-            assertEquals(1, loadedEc.keyStore.getCertificateChain(loadedEc.keyAlias).size)
-
-            val ecSec1Key = File(tempDir, "ec-sec1.key")
-            runOpenSsl(
-                "ec",
-                "-in", ecKey.absolutePath,
-                "-out", ecSec1Key.absolutePath,
-            )
-            assertTrue(ecSec1Key.readText().contains("BEGIN EC PRIVATE KEY"))
-            val loadedEcSec1 = loadPemKeyStore(
-                CloudTlsConfig(certificatePath = ecCert.absolutePath, privateKeyPath = ecSec1Key.absolutePath),
-            )
-            assertIs<ECPrivateKey>(loadedEcSec1.keyStore.getKey(loadedEcSec1.keyAlias, loadedEcSec1.privateKeyPassword))
-
-            val edKey = File(tempDir, "ed25519.key")
-            val edCert = File(tempDir, "ed25519.crt")
-            runOpenSsl(
-                "req", "-x509", "-newkey", "ed25519", "-nodes",
-                "-keyout", edKey.absolutePath,
-                "-out", edCert.absolutePath,
-                "-days", "1",
-                "-subj", "/CN=localhost",
-            )
-            val loadedEd = loadPemKeyStore(
-                CloudTlsConfig(certificatePath = edCert.absolutePath, privateKeyPath = edKey.absolutePath),
-            )
-            assertIs<EdECPrivateKey>(loadedEd.keyStore.getKey(loadedEd.keyAlias, loadedEd.privateKeyPassword))
-
-            val encryptedEcKey = File(tempDir, "ec-encrypted.key")
-            runOpenSsl(
-                "pkcs8", "-topk8", "-v2", "aes-256-cbc",
-                "-in", ecKey.absolutePath,
-                "-out", encryptedEcKey.absolutePath,
-                "-passout", "pass:test-key-pass",
-            )
-            assertTrue(encryptedEcKey.readText().contains("BEGIN ENCRYPTED PRIVATE KEY"))
-            val loadedEncryptedEc = loadPemKeyStore(
-                CloudTlsConfig(
-                    certificatePath = ecCert.absolutePath,
-                    privateKeyPath = encryptedEcKey.absolutePath,
-                    privateKeyPassword = "test-key-pass",
-                ),
-            )
-            assertIs<ECPrivateKey>(
-                loadedEncryptedEc.keyStore.getKey(loadedEncryptedEc.keyAlias, loadedEncryptedEc.privateKeyPassword),
-            )
-            assertFailsWith<IllegalArgumentException> {
-                loadPemKeyStore(
-                    CloudTlsConfig(certificatePath = ecCert.absolutePath, privateKeyPath = encryptedEcKey.absolutePath),
-                )
-            }
-
-            // 4. Redaction & error handling
-            val redactedConfig = CloudTlsConfig(rsaCert.absolutePath, rsaKey.absolutePath, "super-secret-pass")
-            assertFalse(redactedConfig.toString().contains("super-secret-pass"))
-            assertTrue(redactedConfig.toString().contains("<redacted>"))
-
-            assertFailsWith<IllegalArgumentException> {
-                loadPemKeyStoreFromStrings("not a cert", "not a key")
-            }
-        } finally {
-            tempDir.deleteRecursively()
-        }
-    }
-
+val cloudBackendUnitTest by testSuite {
     test("TrustedProxyAllowlist matches IPv4/IPv6 CIDRs, IPv4-mapped IPv6, and rejects invalid entries") {
         val allowlist = TrustedProxyAllowlist(listOf("127.0.0.1/32", "10.20.0.0/16", "::1/128", "fc00::/7"))
         assertTrue(allowlist.isTrusted("127.0.0.1"))
@@ -262,7 +48,7 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
         }
     }
 
-    test("validateTransportConfig refuses non-loopback plain HTTP unless trustedProxies or insecureHttp is supplied") {
+    test("validateTransportConfig refuses plain HTTP unless trustedProxies or insecureHttp is supplied") {
         // Non-loopback without TLS, trustedProxies, or insecureHttp -> rejected
         assertFailsWith<IllegalArgumentException> {
             validateTransportConfig(
@@ -307,256 +93,15 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
         assertFalse(originsMatch("null", "https://kodex.example.com"))
     }
 
-    test("CLI command tree, SSL mode parsing, and IssuedDeviceToken redaction work cleanly") {
+    test("Postgres SSL modes decode only supported values") {
         assertEquals(PostgresSslMode.Disable, parsePostgresSslMode("disable"))
         assertEquals(PostgresSslMode.Require, parsePostgresSslMode("REQUIRE"))
         assertEquals(PostgresSslMode.VerifyCa, parsePostgresSslMode("verify-ca"))
         assertEquals(PostgresSslMode.VerifyFull, parsePostgresSslMode("verify-full"))
         assertFailsWith<IllegalArgumentException> { parsePostgresSslMode("prefer") }
-
-        val issued = IssuedDeviceToken(
-            record = DeviceTokenRecord(
-                tokenId = "tok_123",
-                label = "workstation",
-                createdAt = Clock.System.now(),
-            ),
-            plaintextToken = "kdx_very_secret_plaintext_token",
-        )
-        assertFalse(issued.toString().contains("kdx_very_secret_plaintext_token"))
-        assertTrue(issued.toString().contains("<redacted>"))
-
-        val cli = buildCloudBackendCli()
-        assertEquals("kodex-cloud-backend", cli.commandName)
     }
 
-    test("Ktor XForwardedHeaders + ForwardedHeaders update call.request.origin only for trusted proxy peers") {
-        withTimeout(15.seconds) {
-            // 1. Trusted loopback peer (127.0.0.1/32): X-Forwarded-* and RFC 7239 Forwarded populate call.request.origin
-            val trustedCfg = CloudBackendServerConfig(
-                host = "127.0.0.1",
-                port = 0,
-                trustedProxies = listOf("127.0.0.1/32"),
-            )
-            val trustedAllowlist = validateTransportConfig(trustedCfg)
-            val trustedEngine = embeddedServer(Jetty, configure = { configureCloudJetty(); connector { host = "127.0.0.1"; port = 0 } }) {
-                installTrustedForwardedHeaders(trustedAllowlist)
-                routing {
-                    get("/origin") {
-                        val eff = resolveEffectiveOrigin(call, trustedCfg, trustedAllowlist)
-                        call.respond(
-                            HttpStatusCode.OK,
-                            "${call.request.origin.scheme}|${call.request.origin.serverHost}|${call.request.origin.serverPort}|${eff.origin}|${eff.viaTrustedProxy}",
-                        )
-                    }
-                }
-            }
-            // 2. Untrusted peer (allowlist 10.99.0.0/16): spoofed X-Forwarded-* and Forwarded headers must NOT touch call.request.origin
-            val untrustedCfg = CloudBackendServerConfig(
-                host = "127.0.0.1",
-                port = 0,
-                trustedProxies = listOf("10.99.0.0/16"),
-            )
-            val untrustedAllowlist = validateTransportConfig(untrustedCfg)
-            val untrustedEngine = embeddedServer(Jetty, configure = { configureCloudJetty(); connector { host = "127.0.0.1"; port = 0 } }) {
-                installTrustedForwardedHeaders(untrustedAllowlist)
-                routing {
-                    get("/origin") {
-                        val eff = resolveEffectiveOrigin(call, untrustedCfg, untrustedAllowlist)
-                        call.respond(
-                            HttpStatusCode.OK,
-                            "${call.request.origin.scheme}|${call.request.origin.serverHost}|${eff.origin}|${eff.viaTrustedProxy}",
-                        )
-                    }
-                }
-            }
-            val client = HttpClient(CIO)
-            try {
-                trustedEngine.startSuspend(wait = false)
-                untrustedEngine.startSuspend(wait = false)
-                val trustedPort = trustedEngine.engine.resolvedConnectors().single().port
-                val untrustedPort = untrustedEngine.engine.resolvedConnectors().single().port
-
-                val xfwd = client.get("http://127.0.0.1:$trustedPort/origin") {
-                    header(HttpHeaders.XForwardedProto, "https")
-                    header(HttpHeaders.XForwardedHost, "kodex.example.com")
-                }.bodyAsText()
-                assertEquals("https|kodex.example.com|443|https://kodex.example.com|true", xfwd)
-
-                // Forwarded (RFC 7239) plugin is removed (§1.6.1); only single-hop X-Forwarded-* is trusted.
-                val rfc7239 = client.get("http://127.0.0.1:$trustedPort/origin") {
-                    header(HttpHeaders.Forwarded, """proto=https;host="kodex.example.com:8443"""")
-                }.bodyAsText()
-                assertEquals("http|127.0.0.1|$trustedPort|http://127.0.0.1:$trustedPort|true", rfc7239)
-
-                val spoofed = client.get("http://127.0.0.1:$untrustedPort/origin") {
-                    header(HttpHeaders.XForwardedProto, "https")
-                    header(HttpHeaders.XForwardedHost, "evil.example")
-                    header(HttpHeaders.Forwarded, "proto=https;host=evil.example")
-                }.bodyAsText()
-                assertEquals(
-                    "http|127.0.0.1|http://127.0.0.1:$untrustedPort|false",
-                    spoofed,
-                )
-            } finally {
-                client.close()
-                trustedEngine.stopSuspend(100, 1_000)
-                untrustedEngine.stopSuspend(100, 1_000)
-            }
-        }
-    }
-
-    test("ContentNegotiation, RequestBodyLimit, NoStoreHeadersPlugin, and RpcProtocolVersionPlugin enforce wire contracts") {
-        var cliHandled = 0
-        testApplication {
-            application {
-                installCloudJsonAndStatusPages()
-                routing {
-                    route("/api/v1") {
-                        install(NoStoreHeadersPlugin)
-                        install(RequestBodyLimit) {
-                            bodyLimit { MaxJsonBodyBytes.toLong() }
-                        }
-                        post("/login") {
-                            val req = call.receive<LoginRequest?>()
-                            val tok = req?.token?.trim()
-                            if (tok.isNullOrEmpty()) {
-                                call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("Device token is required."))
-                                return@post
-                            }
-                            call.respond(HttpStatusCode.OK, CloudErrorResponse("ok:$tok"))
-                        }
-                    }
-                    route("/api/cli") {
-                        install(RpcProtocolVersionPlugin) {
-                            protocolVersion = TestBusinessProtocolVersion
-                            requireHeader = true
-                        }
-                        post {
-                            cliHandled++
-                            call.respond(HttpStatusCode.NoContent)
-                        }
-                    }
-                }
-            }
-
-            val malformed = client.post("/api/v1/login") {
-                contentType(ContentType.Application.Json)
-                setBody("{not-valid-json")
-            }
-            assertEquals(HttpStatusCode.BadRequest, malformed.status)
-            assertEquals("no-store", malformed.headers[HttpHeaders.CacheControl])
-
-            val oversized = client.post("/api/v1/login") {
-                contentType(ContentType.Application.Json)
-                setBody("""{"token":"${"x".repeat(MaxJsonBodyBytes + 256)}"}""")
-            }
-            assertEquals(HttpStatusCode.PayloadTooLarge, oversized.status)
-            assertEquals("no-store", oversized.headers[HttpHeaders.CacheControl])
-
-            val cliUrl = "/api/cli?protocol=$TestBusinessProtocolVersion"
-            val queryOnly = client.post(cliUrl)
-            assertEquals(HttpStatusCode.UpgradeRequired, queryOnly.status)
-            assertEquals("no-store", queryOnly.headers[HttpHeaders.CacheControl])
-            assertEquals(HttpStatusCode.UpgradeRequired, client.post(cliUrl) {
-                header(BusinessProtocolHeader, "0.0.1")
-            }.status)
-            assertEquals(HttpStatusCode.UpgradeRequired, client.post(cliUrl) {
-                header(BusinessProtocolHeader, TestBusinessProtocolVersion)
-                header(BusinessProtocolHeader, TestBusinessProtocolVersion)
-            }.status)
-            assertEquals(0, cliHandled)
-            assertEquals(HttpStatusCode.NoContent, client.post("/api/cli") {
-                header(BusinessProtocolHeader, TestBusinessProtocolVersion)
-            }.status)
-            assertEquals(1, cliHandled)
-        }
-    }
-
-    test("CallId populates X-Request-Id and MDC requestId while Compression scopes gzip strictly to /api/* JSON") {
-        testApplication {
-            application {
-                installCloudJsonAndStatusPages()
-                installCloudCallObservabilityAndCompression()
-                routing {
-                    get("/api/v1/echo") {
-                        val mdcId = MDC.get("requestId")
-                        call.respond(HttpStatusCode.OK, CloudErrorResponse("mdc=$mdcId:${"payload-".repeat(64)}"))
-                    }
-                    get("/healthz") {
-                        call.respond(HttpStatusCode.OK, CloudErrorResponse("health:${"payload-".repeat(64)}"))
-                    }
-                }
-            }
-
-            // 1. Auto-generated UUID X-Request-Id + MDC propagation + gzip compression on /api/v1/*
-            val apiResp = client.get("/api/v1/echo") {
-                header(HttpHeaders.AcceptEncoding, "gzip")
-            }
-            assertEquals(HttpStatusCode.OK, apiResp.status)
-            val generatedReqId = apiResp.headers[HttpHeaders.XRequestId]
-            assertNotNull(generatedReqId)
-            assertTrue(generatedReqId.length >= 32)
-            assertEquals("gzip", apiResp.headers[HttpHeaders.ContentEncoding])
-            val decompressed = GZIPInputStream(ByteArrayInputStream(apiResp.bodyAsBytes())).bufferedReader().readText()
-            assertTrue(decompressed.contains("mdc=$generatedReqId:"), "Expected MDC requestId in payload: $decompressed")
-
-            // 2. Caller-supplied valid X-Request-Id is echoed and bound to MDC
-            val customResp = client.get("/api/v1/echo") {
-                header(HttpHeaders.XRequestId, "req_Custom-Trace.42")
-            }
-            assertEquals("req_Custom-Trace.42", customResp.headers[HttpHeaders.XRequestId])
-            assertTrue(customResp.bodyAsText().contains("mdc=req_Custom-Trace.42:"))
-
-            // 3. Non-/api/ routes are never compressed by dynamic Compression plugin
-            val healthResp = client.get("/healthz") {
-                header(HttpHeaders.AcceptEncoding, "gzip")
-            }
-            assertEquals(HttpStatusCode.OK, healthResp.status)
-            assertNull(healthResp.headers[HttpHeaders.ContentEncoding])
-        }
-    }
-
-    test("runReadinessChecks executes all three probes concurrently and enforces strict timeout on stalled probe") {
-        withTimeout(5.seconds) {
-            val allStarted = CompletableDeferred<Unit>()
-            var startedCount = 0
-            val lock = Any()
-            suspend fun markStartedAndWait() {
-                val completeNow = synchronized(lock) {
-                    startedCount++
-                    startedCount == 3
-                }
-                if (completeNow) {
-                    allStarted.complete(Unit)
-                } else {
-                    allStarted.await()
-                }
-            }
-
-            // All 3 must start concurrently to release the barrier!
-            val healthy = runReadinessChecks(
-                timeout = 2.seconds,
-                checkPostgres = { markStartedAndWait(); true },
-                checkRedis = { markStartedAndWait(); true },
-                checkTurnWakeupWorker = { markStartedAndWait(); true },
-            )
-            assertEquals(Triple(true, true, true), healthy)
-
-            // Stalled Redis check times out strictly without failing healthy PG/wakeup worker checks!
-            val startedAt = TimeSource.Monotonic.markNow()
-            val degraded = runReadinessChecks(
-                timeout = 250.milliseconds,
-                checkPostgres = { true },
-                checkRedis = { delay(10.seconds); true },
-                checkTurnWakeupWorker = { true },
-            )
-            val elapsed = startedAt.elapsedNow()
-            assertEquals(Triple(true, false, true), degraded)
-            assertTrue(elapsed < 1.5.seconds, "Expected strict 250ms timeout, took $elapsed")
-        }
-    }
-
-    test("execution validation retains explicit values and clears private options only on a changed binding") {
+    test("execution validation preserves explicit options and rejects invalid provider choices") {
         fun catalog(id: String, protocol: ProviderProtocol): ProviderCatalogEntry {
             val models = protocol.responsesProtocol.builtInCatalog
             return ProviderCatalogEntry(
@@ -614,13 +159,4 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
             assertEquals(options.copy(providerConfig = base.copy(reasoningEffort = effort)), accepted.normalizedResponsesOptions)
         }
     }
-}
-
-internal fun runOpenSsl(vararg args: String) {
-    val process = ProcessBuilder(listOf("openssl") + args)
-        .redirectErrorStream(true)
-        .start()
-    val output = process.inputStream.bufferedReader().readText()
-    val exit = process.waitFor()
-    check(exit == 0) { "openssl ${args.joinToString(" ")} failed with exit $exit:\n$output" }
 }

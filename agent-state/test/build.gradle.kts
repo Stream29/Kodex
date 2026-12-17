@@ -4,6 +4,7 @@ plugins {
 }
 
 dependencies {
+    api(project(":openai-client"))
     api(project(":agent-context-settings"))
     api(project(":agent-state-contract"))
     api(project(":agent-storage-in-memory"))

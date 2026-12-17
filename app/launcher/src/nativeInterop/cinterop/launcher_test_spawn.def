@@ -1,9 +1,0 @@
-package = io.github.stream29.kodex.launcher.testinterop
----
-#include <stddef.h>
-#include <spawn.h>
-
-// Keep libc-specific file-action and attribute types out of the Kotlin binding.
-static inline int kodex_test_spawn(pid_t *pid, char **argv, char **envp) {
-    return posix_spawn(pid, "/bin/sh", NULL, NULL, argv, envp);
-}

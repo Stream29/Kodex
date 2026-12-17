@@ -19,8 +19,6 @@ kotlin {
         }
         commonTest.dependencies {
             implementation(project(":rpc-models"))
-            implementation(project(":utils-coroutines"))
-            implementation(libs.kotlinx.coroutines.test)
         }
         commonTest { kotlin.srcDir("../../history/viewmodel/src/historyTestFixtures/kotlin") }
     }

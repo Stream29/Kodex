@@ -40,18 +40,5 @@ kotlin {
         commonTest.dependencies {
             implementation(libs.kotlinx.coroutines.test)
         }
-        jvmTest {
-            // Backend-fixture tests under cli/rpc/ depend on :app-rpc-test-support and :rpc-server,
-            // which migrate to v0.15 stateless backend services in T16b/T18c.
-            kotlin.exclude("**/cli/rpc/**")
-            dependencies {
-                implementation(project(":app-backend-settings"))
-                implementation(project(":rpc-in-memory"))
-                implementation(project(":utils-kotlinx-io-coroutines"))
-                implementation(libs.kotlinx.coroutines.test)
-                implementation(libs.ktor.client.cio)
-                implementation(libs.ktor.http)
-            }
-        }
     }
 }

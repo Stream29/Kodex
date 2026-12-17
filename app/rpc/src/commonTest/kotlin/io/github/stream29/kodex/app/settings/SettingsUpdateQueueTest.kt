@@ -12,7 +12,6 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/** The original queue assertions belong with its two real RPC consumers. */
 @OptIn(ExperimentalCoroutinesApi::class)
 val settingsUpdateQueueTest by testSuite {
     test("command cancellation with live parent rejects later admission and never claims successful drain") {

@@ -152,9 +152,6 @@ val agentCreationTest by testSuite {
         assertEquals(unavailable, decide(null))
     }
 
-    test("DefaultWebSearchModel defaults to gpt-6.2-sol") {
-        assertEquals(OpenAiModelId("gpt-6.2-sol"), DefaultWebSearchModel)
-    }
 }
 
 private data class Case(

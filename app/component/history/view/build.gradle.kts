@@ -17,8 +17,5 @@ kotlin {
             api(project(":app-component-widgets"))
             api(compose.runtime)
         }
-        commonTest.dependencies {
-            implementation(project(":agent-storage-core"))
-        }
     }
 }

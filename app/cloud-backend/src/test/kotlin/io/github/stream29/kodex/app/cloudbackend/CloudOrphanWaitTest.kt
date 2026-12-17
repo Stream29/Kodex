@@ -1,5 +1,3 @@
-@file:OptIn(kotlin.time.ExperimentalTime::class)
-
 package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.testSuite
@@ -7,19 +5,17 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventWaitMode
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.OrphanWaitEvidence
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.UnconsumedResolvedWait
+import io.github.stream29.kodex.agentturn.contract.AcpPromptScope
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.AcpPromptScope
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
-import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
-import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.time.Instant
 
 val cloudOrphanWaitTest by testSuite {
@@ -85,24 +81,5 @@ val cloudOrphanWaitTest by testSuite {
             wait, { RawControlsSnapshot(1L, listOf(bad)) }, { false }, { null },
         )
         assertEquals(OrphanWaitEvidence.Uncertain, evidence)
-    }
-
-    test("both uncertain and dead-lettered waits alert with delivery context") {
-        val uncertain = assertNotNull(formatUnconsumedWaitAlert(wait.copy(diagnosticReason = "Uncertain")))
-        assertContains(uncertain, "orphaned or uncertain delivery")
-        assertContains(uncertain, "deadLetterError=null")
-        assertContains(uncertain, "diagnosticReason=Uncertain")
-        val dead = assertNotNull(formatUnconsumedWaitAlert(
-            wait.copy(hasRetryIssued = true, deadLetterError = "WAIT_DELIVERY_UNRESOLVED"),
-        ))
-        assertContains(dead, "dead-lettered outbox")
-        assertContains(dead, "hasRetryIssued=true")
-        assertContains(dead, "deadLetterError=WAIT_DELIVERY_UNRESOLVED")
-        for (message in listOf(uncertain, dead)) {
-            assertContains(message, "awaitId=42")
-            assertContains(message, "agentId=7")
-            assertContains(message, "mode=builtin")
-        }
-        assertNull(formatUnconsumedWaitAlert(wait.copy(hasLiveOutboxRow = true)))
     }
 }

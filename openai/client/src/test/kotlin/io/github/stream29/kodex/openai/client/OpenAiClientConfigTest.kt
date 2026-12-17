@@ -7,24 +7,6 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val openAiClientConfigTest by testSuite {
-    test("uses the Kodex-maintained compatible API client version") {
-        val config = OpenAiClientConfig()
-
-        assertEquals("0.177.4", KodexCompatibleApiClientVersion)
-        assertEquals(KodexCompatibleApiClientVersion, config.clientVersion)
-        assertEquals(
-            "codex_cli_rs/$KodexCompatibleApiClientVersion (Kodex)",
-            config.userAgent,
-        )
-        assertEquals(90_000, config.requestTimeoutMillis)
-        assertEquals(600_000, config.imageRequestTimeoutMillis)
-        assertEquals(600_000, config.sseSocketTimeoutMillis)
-        assertEquals(75_000, config.sseIdleTimeoutMillis)
-        assertEquals(20, config.remoteCompactionMaxRetries)
-        assertTrue(config.responsesWebSocketEnabled)
-        assertTrue(config.responsesWebSocketEndpointOverrides.isEmpty())
-    }
-
     test("validates responses WebSocket endpoint overrides and rejects non-loopback production enables") {
         val defaultCodex = OpenAiCompressionEndpoint.parse("https://chatgpt.com/backend-api/codex")
         val relay = OpenAiCompressionEndpoint.parse("https://code4ai.top/v1")

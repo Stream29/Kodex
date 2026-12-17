@@ -2,7 +2,6 @@ plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-view")
-    id("kodex.kmp-tests")
 }
 
 kotlin {
@@ -13,13 +12,6 @@ kotlin {
             api(project(":utils-external-url"))
             api(libs.mosaic.runtime)
             api(libs.kotlinx.coroutines.core)
-        }
-        commonTest.dependencies {
-            implementation(project(":app-rpc-fake-test-support"))
-            implementation(project(":agent-storage-core"))
-            implementation(project(":app-component-composer-viewmodel"))
-            implementation(project(":app-component-history-viewmodel"))
-            implementation(libs.kotlinx.coroutines.test)
         }
         mosaicMain.dependencies {
             implementation(project(":app-component-application-view"))
@@ -45,13 +37,6 @@ kotlin {
             implementation(libs.kotlinx.io.core)
             implementation(libs.mosaic.animation)
             implementation(libs.mosaic.runtime)
-        }
-        mosaicTest.dependencies {
-            implementation(libs.mosaic.testing)
-            implementation(project(":mcp-contract"))
-            implementation(project(":app-component-application-viewmodel"))
-            implementation(project(":app-component-settings-viewmodel"))
-            implementation(project(":utils-kotlinx-io-coroutines"))
         }
     }
 }

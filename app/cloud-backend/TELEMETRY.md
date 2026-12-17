@@ -18,12 +18,8 @@
   (0700); files are created with 0600 and must not be forwarded. If `sampled`
   is false, or the trace was dropped, the local record is still useful without
   a complete Tempo trace. Apply local retention to files from retired processes.
-- Run `:app-cloud-backend:test --tests '*cloudTelemetryProcessTest*'` with the
-  isolated `KODEX_TEST_CLOUD_PG_*` and `KODEX_TEST_CLOUD_REDIS_URI` variables.
-  The test spawns real backend JVMs, seeds a disposable PostgreSQL schema,
-  scopes Redis keys, and decodes actual OTLP protobuf on loopback. It prints
-  a small fresh-process on/off benchmark; it does not measure Collector or
-  storage-node capacity. A fully unavailable receiver cannot show the SDK
+- For an isolated trial, inspect the trace of an ordinary request at the
+  configured receiver. A fully unavailable receiver cannot show the SDK
   drop counter until export resumes.
 - To roll back instrumentation, unset `KODEX_OTEL_ENABLED` or set it to
   `false` at the next authorized restart. Existing logs, health checks,

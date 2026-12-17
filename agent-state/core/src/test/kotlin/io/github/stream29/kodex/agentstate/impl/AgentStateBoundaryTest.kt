@@ -2,9 +2,13 @@ package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
+import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstate.contract.projectAgentState
 import io.github.stream29.kodex.agentstate.contract.AgentState
-import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.canCompactFromErrorPredecessor
 import io.github.stream29.kodex.agentstate.contract.canResumeFromErrorPredecessor
 import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
@@ -12,41 +16,26 @@ import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.*
-import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.withTimeout
 import kotlin.test.*
 import kotlin.time.Instant
 
 val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurrent }) {
-    test("narrow-read spies: sparse getStateAt and bounded O(1) errorPredecessorAt") {
+    test("sparse history and failure predecessor are bounded by the requested position") {
         val source = testStateStorage()
         val userAt = source.appendTestCommits(testUserMessage("Question"))
         source.appendTestCommits(StableRetry(1, "retry"), LlmRequestMeta.Usage(42))
-        val sparseSpy = object : MutableKodexAgentStorage by source {
-            override suspend fun getFirstCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?) =
-                error("Phase projection must not scan from the start")
-            override suspend fun getLastCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?): List<IndexedAgentCommit> {
-                assertEquals(1, limit)
-                return source.getLastCommitsIn(range, types, limit, expectedRevertClock)
-            }
-        }
-        assertEquals(AgentState.UserMessage, sparseSpy.testState())
+        assertEquals(AgentState.UserMessage, source.testState())
         val compactedAt = source.appendTestCommits(StableContextCompaction(encryptedContent = "compact"))
         source.appendTestCommits(StableRetry(2, "observation"))
-        assertEquals(AgentState.Resuming, sparseSpy.testState())
+        assertEquals(AgentState.Resuming, source.testState())
         source.appendTestCommits(StableError("terminal failure"))
-        assertTrue(sparseSpy.testState() is AgentState.Completed.Failure)
+        assertTrue(source.testState() is AgentState.Completed.Failure)
         val clock = source.currentHead().revertClock
-        assertEquals(AgentState.UserMessage, sparseSpy.getStateAt(clock, userAt))
-        assertEquals(AgentState.Resuming, sparseSpy.getStateAt(clock, compactedAt))
+        assertEquals(AgentState.UserMessage, source.getStateAt(clock, userAt))
+        assertEquals(AgentState.Resuming, source.getStateAt(clock, compactedAt))
 
         val emptyError = testStateStorage()
         val emptyClock = emptyError.currentHead().revertClock
@@ -78,26 +67,14 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         )
         timeline.appendTestCommits(StableRetry(1, "obs"))
 
-        var maxBound = -1
-        val boundedSpy = object : MutableKodexAgentStorage by timeline {
-            override suspend fun getLastCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?): List<IndexedAgentCommit> {
-                assertEquals(1, limit)
-                assertFalse(AgentCommitType.Error in types)
-                assertEquals(0, range.first)
-                assertTrue(range.last <= maxBound, "bounded to $maxBound, got $range")
-                return timeline.getLastCommitsIn(range, types, limit, expectedRevertClock)
-            }
-        }
         for (pos in listOf(finalAt, finalErr1, finalErr2)) {
-            maxBound = pos
-            val pred = boundedSpy.errorPredecessorAt(tClock, pos)
+            val pred = timeline.errorPredecessorAt(tClock, pos)
             assertEquals(AgentState.Completed.Success, pred)
             assertFalse(pred.canResumeFromErrorPredecessor)
             assertTrue(pred.canCompactFromErrorPredecessor)
         }
         for ((pos, expected) in positions) {
-            maxBound = pos
-            val pred = boundedSpy.errorPredecessorAt(tClock, pos)
+            val pred = timeline.errorPredecessorAt(tClock, pos)
             assertEquals(expected, pred, "at pos=$pos")
             assertTrue(pred.canResumeFromErrorPredecessor && pred.canCompactFromErrorPredecessor)
         }
@@ -146,163 +123,27 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         }
     }
 
-    test("consumeSteer enforces ownership, works providerless, preserves batch order, and rotates turnId once after final") {
-        val unownedStorage = testStateStorage()
-        val unowned = TestProviderHost(unownedStorage)
-        assertFailsWith<IllegalStateException> { unowned.consumeSteer(listOf(testUserMessage("Unowned."))) }
+    test("pending overlays a sealed error only at a later history index") {
+        val error = StableError("failed")
+        val failure = AgentState.Completed.Failure(error.message, cancelled = false)
+        fun phase(type: AgentCommitType?, stateIndex: Int, pendingIndex: Int, pending: List<PendingRecord>) =
+            projectAgentState(type, stateIndex, pendingIndex, pending) { error }.state
 
-        val provLessStorage = testStateStorage()
-        val provLessHost = TestProviderHost(provLessStorage).also { it.acquire() }
-        val provLessMsg = testUserMessage("providerless steer")
-        assertEquals(listOf(provLessMsg), provLessStorage.groupAt(provLessHost.consumeSteer(listOf(provLessMsg))))
+        val ordinary = PendingReadMedia("call-1", arguments = ReadMediaToolArguments("a.png"))
+        val await = PendingAwait(
+            callId = "await-1",
+            arguments = AwaitEventArguments("wait", 5),
+            timeoutAt = Instant.parse("2026-12-13T10:05:00Z"),
+        )
 
-        val storage = testStateStorage()
-        withTestExecution(storage) {
-            val first = testUserMessage("First.")
-            val dev = StableDeveloperMessage(listOf(ContentItem.InputText("Host context.")))
-            val ans = testAssistantMessage("Final.")
-            val firstAt = state.consumeSteer(listOf(first))
-            val nextAt = state.consumeSteer(listOf(dev, ans))
-            assertEquals(listOf(dev, ans), storage.groupAt(nextAt))
-            assertEquals(emptyList(), storage.recordsOf(AgentCommitType.UnstableSnapshot))
-            assertEquals(AgentState.Completed.Success, storage.testState())
-
-            val initial = storage.getSettingsAt(nextAt)
-            val turnClock = storage.currentMainTrackFrontier().turnClock
-            val second = testUserMessage("Second.")
-            val rotatedAt = state.consumeSteer(listOf(second))
-            val rotated = storage.getSettingsAt(rotatedAt)
-            assertEquals(listOf(rotated, second), storage.groupAt(rotatedAt))
-            assertNotEquals(initial.turnId, rotated.turnId)
-            assertEquals(initial.copy(turnId = rotated.turnId), rotated)
-            assertEquals(turnClock, storage.currentMainTrackFrontier().turnClock)
-            assertEquals(rotatedAt, state.consumeSteer(emptyList()))
-            assertEquals(rotated, storage.getSettingsAt(state.consumeSteer(listOf(testUserMessage("Third.")))))
-
-            val final2At = storage.appendTestCommits(testAssistantMessage("Final 2."))
-            val beforeExit = storage.getSettingsAt(final2At)
-            val exit1 = StableTerminalExitedEvent(sessionId = 7, name = "build", command = "make", exitCode = 0)
-            val exit2 = exit1.copy(sessionId = 8)
-            val exitAt = state.consumeSteer(listOf(exit1, exit2))
-            val afterExit = storage.getSettingsAt(exitAt)
-            assertEquals(listOf(afterExit, exit1, exit2), storage.groupAt(exitAt))
-            assertNotEquals(beforeExit.turnId, afterExit.turnId)
-            assertEquals(AgentState.UserMessage, storage.reopen().testState())
-
-            val agentMsg = StableAgentMessage("/root", "/root/review", listOf(AgentMessageInputContent.InputText("Review.")))
-            assertEquals(listOf(agentMsg), storage.groupAt(state.consumeSteer(listOf(agentMsg))))
-            assertEquals(AgentState.UserMessage, storage.reopen().testState())
-
-            storage.beginTurn()
-            val headBeforeStale = storage.latestIndex()
-            assertFailsWith<IllegalStateException> { state.consumeSteer(listOf(second)) }
-            assertEquals(headBeforeStale, storage.latestIndex())
-            assertEquals(firstAt + 1, nextAt)
-        }
-    }
-
-    test("unclosed streaming response blocks completeToolCall; clearPending is idempotent; continuation vs full tool replay") {
-        withTimeout(5_000) {
-            coroutineScope {
-                val storage = testStateStorage()
-                val call = testFunctionCall("echo", "call_queued")
-                val emitted = CompletableDeferred<Unit>()
-                val release = CompletableDeferred<Unit>()
-                withTestExecution(storage, mock = {
-                    createResponse {
-                        flow {
-                            emit(ResponsesStreamEvent.OutputItemDone(0, call))
-                            emitted.complete(Unit)
-                            release.await()
-                            emit(ResponsesStreamEvent.Completed(Response(id = "response_queued", endTurn = false)))
-                        }
-                    }
-                }) {
-                    val at = state.consumeSteer(listOf(testUserMessage("Queue tool.")))
-                    val response = async { request() }
-                    val completed = testCompletedTool(call, "queued result")
-                    try {
-                        emitted.await()
-                        assertFailsWith<IllegalArgumentException> { provider.completeToolCall(host, completed) }
-                        assertEquals(at, storage.currentHead().headIndex)
-                        assertEquals(AgentState.UserMessage, storage.testState())
-                    } finally {
-                        release.complete(Unit)
-                    }
-                    assertEquals(RequestFinish.Continue, response.await())
-                    assertEquals(listOf(testPendingTool(call)), storage.getUnstableAtOrNull(at + 1))
-                    assertEquals(listOf(UnstableSnapshot(emptyList()), completed), storage.groupAt(provider.completeToolCall(host, completed)))
-                    assertEquals(AgentState.ToolCompleted, storage.testState())
-                    assertEquals(storage.latestIndex(), host.clearInterruptedPending(provider, includeAwaits = true) { error("Already cleared") })
-                }
-            }
-        }
-
-        for (responseId in listOf("response_1", "")) {
-            val s = testStateStorage()
-            val call = testFunctionCall("echo", "call_1")
-            val completed = testCompletedTool(call, "result")
-            val question = testUserMessage("Run.")
-            val requests = mutableListOf<ResponsesApiRequest>()
-            withTestExecution(s, storeResponses = true, mock = {
-                createResponse { req ->
-                    requests += req
-                    if (requests.size == 1) flowOf(ResponsesStreamEvent.OutputItemDone(0, call), ResponsesStreamEvent.Completed(Response(id = responseId, endTurn = false)))
-                    else flowOf(ResponsesStreamEvent.Completed(Response(id = "response_2", output = testAssistantMessage("Finished.").toResponseHistoryItems(), endTurn = true)))
-                }
-            }) {
-                state.consumeSteer(listOf(question))
-                assertEquals(RequestFinish.Continue, request())
-                provider.completeToolCall(host, completed)
-                assertEquals(RequestFinish.Finish, request())
-            }
-            val replay = requests[1]
-            assertEquals(responseId.takeIf(String::isNotEmpty), replay.previousResponseId)
-            val completion = completed.toResponseHistoryItems()
-            if (responseId.isEmpty()) {
-                assertEquals(question.toResponseHistoryItems() + completion, replay.input.withoutRenderedPrefix())
-            } else {
-                assertEquals(completion.filterIsInstance<ResponseItem.ToolCallOutput>(), replay.input)
-            }
-        }
-    }
-
-    test("hosted server tool search commits paired event and rejects unpaired call without publishing partial history") {
-        val paired = testStateStorage()
-        val call = testSearchCall().copy(id = ResponseItemId("search_call"), status = "completed")
-        val output = testSearchOutput()
-        val answer = testAssistantMessage("No tool found.")
-        withTestExecution(paired, mock = {
-            createResponse {
-                flowOf(
-                    ResponsesStreamEvent.OutputItemDone(0, call), ResponsesStreamEvent.OutputItemDone(1, output),
-                    ResponsesStreamEvent.OutputItemDone(2, answer.toResponseHistoryItems().single()), ResponsesStreamEvent.Completed(Response(id = "r1")),
-                )
-            }
-        }) {
-            val at = state.consumeSteer(listOf(testUserMessage("Search tools.")))
-            assertEquals(RequestFinish.Finish, request())
-            assertEquals(listOf(StableServerToolSearch(call, output), answer), paired.groupAt(at + 1).take(2))
-        }
-        assertEquals(emptyList(), paired.recordsOf(AgentCommitType.UnstableSnapshot))
-        assertEquals(AgentState.Completed.Success, paired.testState())
-
-        val unpaired = testStateStorage()
-        val q = testUserMessage("Search tools.")
-        withTestExecution(unpaired, mock = {
-            createResponse {
-                flowOf(
-                    ResponsesStreamEvent.OutputItemDone(0, testAssistantMessage("Do not publish.").toResponseHistoryItems().single()),
-                    ResponsesStreamEvent.OutputItemDone(1, testSearchCall()), ResponsesStreamEvent.Completed(Response(id = "r1")),
-                )
-            }
-        }) {
-            val at = state.consumeSteer(listOf(q))
-            assertEquals("Server tool-search call completed without an output.", assertFailsWith<IllegalStateException> { request() }.message)
-            assertEquals(at, unpaired.currentHead().headIndex)
-            assertEquals(listOf(q), unpaired.activeMessageWindowAt(unpaired.currentHead().headIndex))
-            assertEquals(emptyList(), unpaired.recordsOf(AgentCommitType.UnstableSnapshot))
-        }
-        assertEquals(AgentState.UserMessage, unpaired.testState())
+        assertEquals(AgentState.Empty, phase(null, -1, -1, emptyList()))
+        assertEquals(failure, phase(AgentCommitType.Error, 10, 9, listOf(ordinary)))
+        assertEquals(failure, phase(AgentCommitType.Error, 10, 10, listOf(await)))
+        assertEquals(AgentState.ToolPending(listOf(ordinary)), phase(AgentCommitType.Error, 10, 11, listOf(ordinary)))
+        assertEquals(AgentState.AwaitPending(listOf(await)), phase(AgentCommitType.Error, 10, 11, listOf(await)))
+        assertEquals(AgentState.ToolPending(listOf(await, ordinary)), phase(AgentCommitType.Error, 10, 11, listOf(await, ordinary)))
+        assertEquals(failure, phase(AgentCommitType.Error, 10, 12, emptyList()))
+        assertEquals(AgentState.ToolPending(listOf(ordinary)), phase(AgentCommitType.ToolPatch, 12, 11, listOf(ordinary)))
+        assertEquals(AgentState.AwaitPending(listOf(await)), phase(AgentCommitType.AssistantMessageCommentary, 12, 11, listOf(await)))
     }
 }

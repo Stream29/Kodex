@@ -12,7 +12,6 @@ val kotlinVersion = extensions.getByType<VersionCatalogsExtension>()
 kotlin {
     configureCompiler()
     configureBrowserTarget()
-    configureWasmBrowserKarma(project)
     sourceSets.named("specMain").dependencies {
         api("org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion")
     }

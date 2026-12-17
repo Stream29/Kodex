@@ -8,6 +8,4 @@ dependencies {
     api(libs.kotlinx.coroutines.core)
     api(project(":openai-client"))
     implementation(libs.kotlin.logging)
-    testImplementation(project(":openai-client-test"))
-    testImplementation(libs.kotlinx.coroutines.test)
 }

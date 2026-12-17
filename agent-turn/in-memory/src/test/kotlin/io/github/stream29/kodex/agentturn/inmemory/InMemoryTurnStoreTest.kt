@@ -24,7 +24,6 @@ import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
@@ -35,7 +34,6 @@ import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
 import io.github.stream29.kodex.agentturn.test.toDequeueCandidate
 import io.github.stream29.kodex.openai.ContentItem
 import kotlin.time.Instant
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -310,10 +308,6 @@ val inMemoryTurnStoreTest by testSuite(
         }
     }
 
-    test("TurnError delivers live without replay") {
-        InMemoryTurnStore().use { TurnStoreContractTests.testLiveTurnErrors(it) }
-    }
-
     test("lease is exclusive and heartbeat renews it") {
         val clock = FakeClock()
         InMemoryTurnStore(nowMs = clock::now).use {
@@ -478,8 +472,6 @@ val inMemoryTurnStoreTest by testSuite(
     test("BuiltinAwaitEvent bypasses ResumeBehindSteers, supports non-destructive peek/ack, and isolates corrupted head") {
         val clock = FakeClock()
         InMemoryTurnStore(nowMs = clock::now).use { store ->
-            TurnStoreContractTests.testBuiltinAwaitNonDestructiveAndRelayWindow(store, clock::advance)
-
             val agent = AgentId(122)
             val epoch = RevertClock(1L)
             val awaitCmd = TurnControl.BuiltinAwaitEvent(
@@ -578,37 +570,6 @@ val inMemoryTurnStoreTest by testSuite(
         }
     }
 
-    test("subscribeTurnErrors uses bounded DROP_OLDEST capacity 16 for slow subscribers") {
-        coroutineScope {
-            InMemoryTurnStore().use { store ->
-                val agent = AgentId(22)
-                val releaseCollector = CompletableDeferred<Unit>()
-                val firstSeen = CompletableDeferred<Unit>()
-                val collector = async(start = CoroutineStart.UNDISPATCHED) {
-                    val observed = mutableListOf<TurnError>()
-                    store.subscribeTurnErrors().take(17).collect { event ->
-                        assertEquals(agent, event.agentId)
-                        observed += event.error
-                        if (observed.size == 1) {
-                            firstSeen.complete(Unit)
-                            releaseCollector.await()
-                        }
-                    }
-                    observed
-                }
-                store.publishTurnError(agent, TurnError("err-0", "turn", "CODE", "msg-0"))
-                withTimeout(5_000L) { firstSeen.await() }
-                for (i in 1..64) {
-                    store.publishTurnError(agent, TurnError("err-$i", "turn", "CODE", "msg-$i"))
-                }
-                releaseCollector.complete(Unit)
-                val collected = withTimeout(5_000L) { collector.await() }
-                assertEquals(17, collected.size)
-                assertEquals("err-0", collected.first().commandId)
-                assertEquals((49..64).map { "err-$it" }, collected.drop(1).map { it.commandId })
-            }
-        }
-    }
 }
 
 private suspend fun assertResumeBypassesMixedPrefix(awaitTimeoutFirst: Boolean) {

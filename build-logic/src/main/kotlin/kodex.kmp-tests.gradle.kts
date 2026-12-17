@@ -6,5 +6,3 @@ plugins {
 kotlin {
     configureCommonTests(project)
 }
-
-configureSafeKmpTestExecution()

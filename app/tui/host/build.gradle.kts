@@ -2,7 +2,6 @@ plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-view")
-    id("kodex.kmp-tests")
 }
 
 kotlin {
@@ -20,9 +19,6 @@ kotlin {
         named("mosaicMain").dependencies {
             implementation(project(":app-tui"))
             implementation(project(":app-component-settings-view"))
-        }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.core)
         }
     }
 }

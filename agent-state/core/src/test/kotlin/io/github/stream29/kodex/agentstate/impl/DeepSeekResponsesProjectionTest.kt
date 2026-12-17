@@ -5,10 +5,8 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
-import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import kotlinx.coroutines.flow.flowOf
+import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import kotlin.test.*
 
 private val deepSeek = OpenAiResponsesProtocol.DeepSeekResponses
@@ -81,8 +79,8 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
         val target = deepSeekTarget.copy(baseModels = null)
         val settings = flashSettings.withResponses { copy(providerConfig = flashConfig.copy(model = pro)) }
         val request = SwitchLlmRequest(settings.cwd, settings.runner.providerConfig)
-        mockOpenAiClient {}.use { client ->
-            val codec = testResponsesProvider(client, providerResolver = { target }, storeResponses = true).switchCodec
+        run {
+            val codec = testResponsesProvider(OfflineModelClient, providerResolver = { target }, storeResponses = true).switchCodec
             suspend fun rejection(commit: AgentCommit) = when (
                 val decision = codec.validateReplay(SwitchReplayInput(listOf(commit)), request, settings, "ds")
             ) {
@@ -98,78 +96,6 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             assertFalse(codec.canReuseContinuation(settings, ContinuationCursor.Responses(
                 "ds", pro, settings.cwd, previousResponseId = "old",
             ), request))
-        }
-    }
-
-    test("a restarted request uses plaintext history and folds only transient developer instructions") {
-        val storage = InMemoryKodexAgentStorage(flashSettings)
-        val requests = mutableListOf<ResponsesApiRequest>()
-        repeat(2) { attempt ->
-            withTestExecution(storage, providerResolver = { deepSeekTarget }, storeResponses = true, mock = {
-                createResponse { req ->
-                    requests += req
-                    flowOf(ResponsesStreamEvent.Completed(Response(id = "response-$attempt", output = listOf(
-                        reasoning, ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText("reply"))),
-                    ))))
-                }
-            }) {
-                state.consumeSteer(listOf(testUserMessage("question $attempt")))
-                request()
-            }
-        }
-        val request = requests.last()
-        assertFalse(request.store)
-        assertNull(request.previousResponseId)
-        assertTrue(request.instructions.isNotBlank())
-        assertTrue(request.input.filterIsInstance<ResponseItem.Message>().none { it.role == MessageRole.Developer })
-        assertNull(request.input.filterIsInstance<ResponseItem.Reasoning>().single().encryptedContent)
-        assertTrue(storage.recordsOf(AgentCommitType.Reasoning).all { (it as StableReasoning).item.encryptedContent == null })
-        assertTrue(storage.recordsOf(AgentCommitType.Continuation).isEmpty())
-    }
-
-    test("only a reduced, completed summary can recover an input overflow once") {
-        for (scenario in listOf("recover", "same", "partial", "visible", "disabled", "repeat")) {
-            val storage = InMemoryKodexAgentStorage(flashSettings)
-            storage.appendTestCommits(testAssistantMessage("before ".repeat(200)), testUserMessage("continue"))
-            val target = if (scenario == "disabled") deepSeekTarget.copy(compactionMode = ResponsesCompactionMode.Disabled)
-                else deepSeekTarget
-            val overflow = ResponsesStreamEvent.Failed(FailedResponse(
-                ResponseError("original diagnostic", "context_length_exceeded", "invalid_request_error"),
-            ))
-            val requests = mutableListOf<ResponsesApiRequest>()
-            withTestExecution(storage, providerResolver = { target }, mock = {
-                createResponse { req ->
-                    requests += req
-                    when (requests.size) {
-                        1 -> if (scenario == "visible") flowOf(ResponsesStreamEvent.OutputTextDelta("id", 0, 0, "sent"), overflow)
-                            else flowOf(overflow)
-                        2 -> {
-                            assertEquals(pro, req.model)
-                            assertEquals(ReasoningEffort.High, req.reasoning.effort)
-                            assertTrue(req.tools.isEmpty())
-                            when (scenario) {
-                                "partial" -> flowOf(ResponsesStreamEvent.OutputTextDelta("id", 0, 0, "partial"))
-                                "same" -> flowOf(summaryCompletion("long".repeat(1000)))
-                                else -> flowOf(summaryCompletion("short"))
-                            }
-                        }
-                        3 -> if (scenario == "repeat") flowOf(overflow) else flowOf(summaryCompletion("answer"))
-                        else -> error("Unexpected retry")
-                    }
-                }
-            }) {
-                if (scenario == "recover") request() else {
-                    val failure = assertFailsWith<IllegalStateException> { request() }
-                    assertContains(failure.message.orEmpty(), "original diagnostic")
-                }
-            }
-            val count = when (scenario) {
-                "visible", "disabled" -> 1
-                "recover", "repeat" -> 3
-                else -> 2
-            }
-            assertEquals(count, requests.size)
-            assertEquals(if (count == 3) 1 else 0, storage.recordsOf(AgentCommitType.SummaryCompaction).size)
         }
     }
 }

@@ -23,6 +23,7 @@ import io.github.stream29.kodex.cli.agent.composerPrimaryAction
 import io.github.stream29.kodex.cli.agent.idleControls
 import io.github.stream29.kodex.cli.agent.isCancelling
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
@@ -48,27 +49,20 @@ private val awaits: List<PendingAwaitRecord> = listOf(
 )
 
 private val matrix = mapOf(
-    AgentStateSnapshot.Empty to emptyList(),
-    AgentStateSnapshot.UserMessage to listOf(Resume, Compact),
-    AgentStateSnapshot.AssistantCommentary to listOf(Resume, Compact),
-    AgentStateSnapshot.AssistantFinal to listOf(Compact),
-    AgentStateSnapshot.Error(canResume = false, canCompact = false) to emptyList(),
-    AgentStateSnapshot.Error(canResume = false, canCompact = true) to listOf(Compact),
-    AgentStateSnapshot.Error(canResume = true, canCompact = false) to listOf(Resume),
-    AgentStateSnapshot.Error(canResume = true, canCompact = true) to listOf(Resume, Compact),
-    AgentStateSnapshot.ToolCompleted to listOf(Resume, Compact),
-    AgentStateSnapshot.Compacted to emptyList(),
-    AgentStateSnapshot.ToolPending(listOf(PendingReadMedia(
+    AgentStateSnapshot(AgentStateValue.Empty) to emptyList(),
+    AgentStateSnapshot(AgentStateValue.Resuming, canResume = true, canCompact = true) to listOf(Resume, Compact),
+    AgentStateSnapshot(AgentStateValue.Completed.Success, canCompact = true) to listOf(Compact),
+    AgentStateSnapshot(AgentStateValue.Completed.Failure("error", false), canResume = true) to listOf(Resume),
+    AgentStateSnapshot(AgentStateValue.ToolPending(listOf(PendingReadMedia(
         "media-1", arguments = ReadMediaToolArguments(path = "/tmp/example.png"),
-    ))) to listOf(Resume, ClearPending),
-) + awaits.associate { AgentStateSnapshot.AwaitPending(listOf(it)) to listOf(ClearPending) }
+    ))), canResume = true) to listOf(Resume, ClearPending),
+) + awaits.associate { AgentStateSnapshot(AgentStateValue.AwaitPending(listOf(it))) to listOf(ClearPending) }
 
 val agentRuntimeControlTest by testSuite {
     matrix.forEach { (state, expected) ->
-        val phase = when (state) {
-            is AgentStateSnapshot.AwaitPending -> "AwaitPending (${state.events.single().toolName})"
-            is AgentStateSnapshot.Error -> "Error(canResume=${state.canResume}, canCompact=${state.canCompact})"
-            else -> state::class.simpleName
+        val phase = when (val value = state.value) {
+            is AgentStateValue.AwaitPending -> "AwaitPending (${value.events.single().toolName})"
+            else -> value::class.simpleName
         }
         test("idle $phase projects $expected") {
             assertEquals(expected, state.idleControls())

@@ -3,7 +3,6 @@ plugins {
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-host")
     id("kodex.kmp-jvm")
-    id("kodex.kmp-tests")
 }
 
 kotlin {
@@ -31,9 +30,6 @@ kotlin {
                 api(libs.ktor.sse)
                 api(libs.kotlinx.coroutines.core)
             }
-        }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
         }
     }
 }

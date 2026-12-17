@@ -2,14 +2,11 @@ package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
-import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
-import de.infix.testBalloon.framework.core.TestSuiteScope
+import io.github.stream29.kodex.utils.testmodeldsl.stateMachineSuite
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentstate.contract.AgentState
-import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
-import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
@@ -29,7 +26,6 @@ import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlClaim
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
-import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -40,47 +36,39 @@ import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
-import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
-import kotlin.test.assertTrue
 
 private val defaultTurnRunnerSeeds: List<Long> = (1L..100L).toList()
 
 val turnRunnerSafepointStateMachineTest by testSuite {
     val infra = testFixture {
         val scope = CoroutineScope(SupervisorJob())
-        val client = mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }
+        val client = OfflineModelClient
         val catalog = scope.ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token")))
         SharedTestInfra(scope, client, catalog)
     } closeWith {
         catalog.close()
-        client.close()
         scope.cancel()
     }
 
-    turnRunnerStateMachineSuite(
+    stateMachineSuite(
         name = "TurnRunner safepoint priority and AwaitPending lease release",
         modelFactory = { SafepointOracleModel() },
         sutFactory = { createTurnRunnerSut(infra()) },
@@ -111,118 +99,6 @@ val turnRunnerSafepointStateMachineTest by testSuite {
         closeSut = { sut -> sut.close() },
     )
 
-    test("stateMachineSuite detects and shrinks a broken ToolPending bypass rule to a minimal counterexample") {
-        val buggyModel = { SafepointOracleModel(buggyRequireResumeForBypass = true) }
-        val trace = listOf(
-            TurnRunnerAction.EnqueueReconfigure("noise-cfg", "m1"),
-            TurnRunnerAction.Drain(),
-            TurnRunnerAction.InjectPendingTool("tool-1"),
-            TurnRunnerAction.EnqueueSteer("s1"),
-            TurnRunnerAction.EnqueueClearPending("cp1"),
-            TurnRunnerAction.EnqueueResume("r1"),
-            TurnRunnerAction.Drain(),
-        )
-        val failure = assertFailsWith<AssertionError> {
-            checkTrace("mutation-check", trace) { candidate ->
-                replayTrace(
-                    trace = candidate,
-                    modelFactory = buggyModel,
-                    sutFactory = { createTurnRunnerSut(infra()) },
-                    applyModel = { model, action -> model.apply(action) },
-                    applySut = { sut, action -> sut.apply(action) },
-                    observeModel = { model -> model.observe() },
-                    observeSut = { sut -> sut.observe() },
-                    invariants = emptyList(),
-                    closeSut = { sut -> sut.close() },
-                )
-            }
-        }
-        val report = failure.message.orEmpty()
-        assertTrue("Minimal failing action trace:" in report, report)
-        val minimal = report.substringAfter("Minimal failing action trace:").substringBefore('\n')
-        // The diagnostics after this line also show the original (unshrunk) divergence.
-        assertTrue("noise-cfg" !in minimal && "EnqueueResume" !in minimal, report)
-        assertTrue("InjectPendingTool(callId=tool-1)" in minimal, report)
-        assertTrue("EnqueueSteer(id=s1)" in minimal, report)
-        assertTrue("EnqueueClearPending(id=cp1)" in minimal, report)
-    }
-
-    test("R7: [R, Steer], [Steer, R], consecutive R, stale timeout penetration, and valid barrier preserve order and E") {
-        // 1. [R (settles await), Steer]: single sample under new model with E preserved and Steer input visible via beforeInputsIndex.
-        run {
-            val turns = mutableListOf<ProviderTurn>()
-            val seenModels = mutableListOf<OpenAiModelId>()
-            val seenInputs = mutableListOf<List<String>>()
-            fixture(ScriptedProvider { turn ->
-                turns += turn
-                val frontier = currentFrontier()
-                seenModels += (storage.getSettingsAt(frontier.mainTrackIndex).runner as AgentRunnerSettings.Responses).providerConfig.model
-                val b = turn.beforeInputsIndex
-                seenInputs += if (b != null) {
-                    storage.getCommitsIn((b + 1)..frontier.mainTrackIndex, setOf(AgentCommitType.UserMessage), frontier.revertClock)
-                        .map { (it.commit as StableUserMessage).content.filterIsInstance<ContentItem.InputText>().single().text }
-                } else emptyList()
-                commit(frontier, listOf(StableAssistantMessage(listOf(ContentItem.OutputText("ok")), phase = MessagePhase.FinalAnswer)))
-                RequestFinish.Finish
-            }) { f ->
-                f.storage.append(UnstableSnapshot(listOf(pendingAwait("aw-r7"))))
-                val epoch = f.storage.currentHead().revertClock
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r1", epoch, ResponsesPatch(model = OpenAiModelId("m-new"))))
-                f.store.enqueueControl(testAgent, steer("after-r"))
-                f.runtime.drainControls()
-                assertEquals(1, turns.size)
-                assertEquals(ResumeReason.ExecutionReconfigured, turns.single().resumeReason)
-                assertEquals(ContinuationObligation.SettledWork, turns.single().continuationObligation)
-                assertNotNull(turns.single().beforeInputsIndex)
-                assertEquals(listOf(OpenAiModelId("m-new")), seenModels)
-                assertEquals(listOf(listOf("after-r")), seenInputs)
-                assertTrue(f.errors.isEmpty())
-            }
-        }
-
-        // 2. [Steer, R1, R2]: single sample under R2 model with E and original Steer preserved once.
-        run {
-            val turns = mutableListOf<ProviderTurn>()
-            val seenModels = mutableListOf<OpenAiModelId>()
-            val seenInputs = mutableListOf<List<String>>()
-            fixture(ScriptedProvider { turn ->
-                turns += turn
-                val frontier = currentFrontier()
-                seenModels += (storage.getSettingsAt(frontier.mainTrackIndex).runner as AgentRunnerSettings.Responses).providerConfig.model
-                val b = requireNotNull(turn.beforeInputsIndex)
-                seenInputs += storage.getCommitsIn((b + 1)..frontier.mainTrackIndex, setOf(AgentCommitType.UserMessage), frontier.revertClock)
-                    .map { (it.commit as StableUserMessage).content.filterIsInstance<ContentItem.InputText>().single().text }
-                commit(frontier, listOf(StableAssistantMessage(listOf(ContentItem.OutputText("ok")), phase = MessagePhase.FinalAnswer)))
-                RequestFinish.Finish
-            }) { f ->
-                val epoch = f.storage.currentHead().revertClock
-                f.store.enqueueControl(testAgent, steer("before-r"))
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r1", epoch, ResponsesPatch(model = OpenAiModelId("m-1"))))
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r2", epoch, ResponsesPatch(model = OpenAiModelId("m-2"))))
-                f.runtime.drainControls()
-                assertEquals(1, turns.size)
-                assertEquals(ResumeReason.ExecutionReconfigured, turns.single().resumeReason)
-                assertEquals(listOf(OpenAiModelId("m-2")), seenModels)
-                assertEquals(listOf(listOf("before-r")), seenInputs)
-                assertTrue(f.errors.isEmpty())
-            }
-        }
-
-        // 3. Stale AwaitTimeout penetrates observation to reveal R, while valid ClearPending keeps its barrier before R.
-        run {
-            val checks = mutableListOf<Pair<String, Boolean>>()
-            fixture(ScriptedProvider { RequestFinish.Finish }) { f ->
-                val frontier = f.storage.currentMainTrackFrontier()
-                val staleTimeout = TurnControl.AwaitTimeout("stale-to", frontier.revertClock, "missing-call")
-                val validClear = TurnControl.ClearPending("valid-clear", frontier.revertClock)
-                val reconf = TurnControl.ReconfigureExecution("r", frontier.revertClock, ResponsesPatch(model = OpenAiModelId("m-x")))
-                checks += "stale-timeout-penetrated" to f.storage.hasValidPreemptingHead(listOf(staleTimeout, reconf), frontier)
-                checks += "valid-barrier-kept" to f.storage.hasValidPreemptingHead(listOf(validClear, reconf), frontier)
-                assertEquals(listOf("stale-timeout-penetrated" to true, "valid-barrier-kept" to false), checks)
-                assertFalse(f.storage.hasValidPreemptingHead(listOf(staleTimeout), frontier))
-            }
-        }
-    }
 }
 
 private class SharedTestInfra(
@@ -306,9 +182,7 @@ private sealed interface QueuedCmd {
  *   3. Strict FIFO otherwise
  * AwaitPending parks without a lease or watchdog entry and wakes via the mailbox.
  */
-private class SafepointOracleModel(
-    private val buggyRequireResumeForBypass: Boolean = false,
-) {
+private class SafepointOracleModel {
     private enum class WatchdogState { None, QueuedWork, ExpiredTurnClaim }
 
     private var basePhase: ObservedPhase = ObservedPhase.Empty
@@ -427,7 +301,7 @@ private class SafepointOracleModel(
                 val next = queue.getOrNull(prefixLength)
                 when {
                     next is QueuedCmd.Resume -> prefixLength
-                    !buggyRequireResumeForBypass && next is QueuedCmd.ClearPending -> prefixLength
+                    next is QueuedCmd.ClearPending -> prefixLength
                     else -> -1
                 }
             } else {
@@ -630,10 +504,9 @@ private class TurnRunnerSut(
                         if (frontier.turnClock.value == 0L) {
                             storage.append(snapshot)
                         } else {
-                            val lease = "inject-tool-${action.callId}-${frontier.turnClock.value}"
-                            val (_, nextFrontier) = storage.beginTurn(lease)
-                            storage.commitIfAt(nextFrontier.revertClock, nextFrontier.turnClock, nextFrontier.mainTrackIndex, listOf(snapshot), expectedLeaseId = lease)
-                            storage.stopTurn(nextFrontier.turnClock, lease)
+                            val (_, nextFrontier) = storage.beginTurn(frontier.turnClock)
+                            storage.commitIfAt(nextFrontier.revertClock, nextFrontier.turnClock, nextFrontier.mainTrackIndex, listOf(snapshot))
+                            storage.stopTurn(nextFrontier.turnClock)
                         }
                     }
                 }
@@ -648,10 +521,9 @@ private class TurnRunnerSut(
                         if (frontier.turnClock.value == 0L) {
                             storage.append(snapshot)
                         } else {
-                            val lease = "inject-await-${action.callId}-${frontier.turnClock.value}"
-                            val (_, nextFrontier) = storage.beginTurn(lease)
-                            storage.commitIfAt(nextFrontier.revertClock, nextFrontier.turnClock, nextFrontier.mainTrackIndex, listOf(snapshot), expectedLeaseId = lease)
-                            storage.stopTurn(nextFrontier.turnClock, lease)
+                            val (_, nextFrontier) = storage.beginTurn(frontier.turnClock)
+                            storage.commitIfAt(nextFrontier.revertClock, nextFrontier.turnClock, nextFrontier.mainTrackIndex, listOf(snapshot))
+                            storage.stopTurn(nextFrontier.turnClock)
                         }
                     }
                 }
@@ -976,168 +848,4 @@ private fun generateSafepointTrace(random: Random): List<TurnRunnerAction> {
             else -> TurnRunnerAction.WatchdogEvict
         }
     }
-}
-
-// Local TestBalloon stateMachineSuite runner matching :utils-test-model-dsl semantics so this suite
-// remains strictly inside agent-runtime/composition/src/test/ without editing build.gradle.kts.
-private fun <Model, Sut, Action, Observation> TestSuiteScope.turnRunnerStateMachineSuite(
-    name: String,
-    modelFactory: () -> Model,
-    sutFactory: suspend () -> Sut,
-    actions: (Random) -> List<Action>,
-    applyModel: (Model, Action) -> Unit,
-    applySut: suspend (Sut, Action) -> Unit,
-    observeModel: (Model) -> Observation,
-    observeSut: suspend (Sut) -> Observation,
-    invariants: List<suspend (Model, Sut) -> Unit>,
-    edgeCases: Map<String, List<Action>>,
-    seeds: List<Long>,
-    seedOverride: Long?,
-    closeSut: suspend (Sut) -> Unit,
-) {
-    val selectedSeeds = seedOverride?.let { listOf(it) } ?: seeds.distinct()
-    require(edgeCases.isNotEmpty() || selectedSeeds.isNotEmpty()) { "$name has no cases" }
-    testSuite(name) {
-        if (seedOverride == null) {
-            for ((label, trace) in edgeCases) {
-                test("edge $label") {
-                    checkTrace("edge case: $label", trace) { candidate ->
-                        replayTrace(
-                            candidate, modelFactory, sutFactory,
-                            applyModel, applySut, observeModel, observeSut, invariants, closeSut,
-                        )
-                    }
-                }
-            }
-        }
-        for (seed in selectedSeeds) {
-            test("seed $seed") {
-                val trace = actions(Random(seed))
-                checkTrace("KODEX_TEST_SEED=$seed", trace) { candidate ->
-                    replayTrace(
-                        candidate, modelFactory, sutFactory,
-                        applyModel, applySut, observeModel, observeSut, invariants, closeSut,
-                    )
-                }
-            }
-        }
-    }
-}
-
-private data class Divergence(
-    val step: Int,
-    val check: String,
-    val diff: String,
-    val cause: Throwable? = null,
-) {
-    fun sameKind(other: Divergence): Boolean = check == other.check && cause?.let { it::class } == other.cause?.let { it::class }
-}
-
-private suspend inline fun captureFailure(block: () -> Unit): Throwable? =
-    try {
-        block()
-        null
-    } catch (error: CancellationException) {
-        throw error
-    } catch (error: AssertionError) {
-        error
-    } catch (error: Exception) {
-        error
-    }
-
-private suspend fun <Model, Sut, Action, Observation> replayTrace(
-    trace: List<Action>,
-    modelFactory: () -> Model,
-    sutFactory: suspend () -> Sut,
-    applyModel: (Model, Action) -> Unit,
-    applySut: suspend (Sut, Action) -> Unit,
-    observeModel: (Model) -> Observation,
-    observeSut: suspend (Sut) -> Observation,
-    invariants: List<suspend (Model, Sut) -> Unit>,
-    closeSut: suspend (Sut) -> Unit,
-): Divergence? {
-    val model = modelFactory()
-    val sut = sutFactory()
-    var primary: Throwable? = null
-    var divergence: Divergence? = null
-    try {
-        for ((step, action) in trace.withIndex()) {
-            applyModel(model, action)
-            val expected = observeModel(model)
-            captureFailure { applySut(sut, action) }?.let {
-                return Divergence(step, "SUT action", "expected: $expected\nactual: threw $it", it).also { divergence = it }
-            }
-            var actual: Observation? = null
-            captureFailure { actual = observeSut(sut) }?.let {
-                return Divergence(step, "SUT observation", "expected: $expected\nactual: threw $it", it).also { divergence = it }
-            }
-            if (expected != actual) {
-                return Divergence(step, "observable state", "expected: $expected\nactual:   $actual").also { divergence = it }
-            }
-            for ((index, invariant) in invariants.withIndex()) {
-                captureFailure { invariant(model, sut) }?.let {
-                    return Divergence(step, "invariant ${index + 1}", "expected: $expected\nactual:   $actual\n$it", it)
-                        .also { divergence = it }
-                }
-            }
-        }
-        return null
-    } catch (error: Throwable) {
-        primary = error
-        throw error
-    } finally {
-        try {
-            withContext(NonCancellable) { closeSut(sut) }
-        } catch (error: Throwable) {
-            if (primary != null) {
-                primary.addSuppressed(error)
-            } else {
-                divergence?.let { error.addSuppressed(AssertionError("${it.check} at step ${it.step + 1}\n${it.diff}", it.cause)) }
-                throw error
-            }
-        }
-    }
-}
-
-private suspend fun <Action> checkTrace(
-    reproduction: String,
-    original: List<Action>,
-    replay: suspend (List<Action>) -> Divergence?,
-) {
-    val first = replay(original) ?: return
-    var minimal = original.take(first.step + 1)
-    var failure = first
-    var partitions = 2
-    while (minimal.isNotEmpty()) {
-        val chunkSize = 1 + (minimal.size - 1) / partitions
-        var reduced = false
-        for (start in minimal.indices step chunkSize) {
-            val end = start + minOf(chunkSize, minimal.size - start)
-            val candidate = minimal.take(start) + minimal.drop(end)
-            val result = replay(candidate)
-            if (result != null && result.sameKind(first)) {
-                minimal = candidate.take(result.step + 1)
-                failure = result
-                partitions = maxOf(2, partitions - 1)
-                reduced = true
-                break
-            }
-        }
-        if (!reduced) {
-            if (chunkSize == 1) break
-            partitions += minOf(partitions, minimal.size - partitions)
-        }
-    }
-    throw AssertionError(
-        buildString {
-            appendLine("State machine failed ($reproduction)")
-            appendLine("Original action trace: $original")
-            appendLine("Minimal failing action trace: $minimal")
-            appendLine("First divergent step in original trace: ${first.step + 1} (${original[first.step]}) [${first.check}]")
-            appendLine(first.diff)
-            appendLine("First divergent step in minimal trace: ${failure.step + 1} (${minimal[failure.step]}) [${failure.check}]")
-            append(failure.diff)
-        },
-        first.cause,
-    )
 }

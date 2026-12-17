@@ -114,7 +114,7 @@ class BusinessV015GoldenTest {
 
     @Test
     fun mixedPendingIsToolPendingAndAwaitOnlyIsAwaitPending() {
-        val ser = AgentStateSnapshot.serializer()
+        val ser = AgentStateValue.serializer()
         val startedAt = Instant.parse("2026-12-11T00:00:00Z")
         val timeoutAt = Instant.parse("2026-12-11T00:00:05Z")
         val awaits: List<PendingAwaitRecord> = listOf(
@@ -129,7 +129,7 @@ class BusinessV015GoldenTest {
         )
         golden(
             ser,
-            AgentStateSnapshot.AwaitPending(awaits),
+            AgentStateValue.AwaitPending(awaits),
             """{"type":"await_pending","events":[""" +
                 """{"type":"await_event","call_id":"await","item_id":null,"arguments":{"message":"Wait for input","timeout":5},"timeout_at":"$timeoutAt","toolName":"await_event","toolNamespace":null},""" +
                 """{"type":"spawn_terminal_await","call_id":"spawn","item_id":null,"arguments":{"cmd":"echo done","name":"fixture","timeout":"5","notify_on_exit":true,"workdir":null,"shell":null,"max_output_tokens":"10000"},"terminal_id":"AAAAAAAAAAAAAAAAAAAAAA","started_at":"$startedAt","timeout_at":"$timeoutAt"}]}""",
@@ -139,12 +139,12 @@ class BusinessV015GoldenTest {
             invocation = PendingInvalidToolInvocation.Function("fixture", arguments = "{}"),
             message = "Invalid argument",
         )
-        val tools = AgentStateSnapshot.ToolPending(awaits + invalid)
+        val tools = AgentStateValue.ToolPending(awaits + invalid)
         assertEquals(tools, BusinessJson.decode(ser, BusinessJson.encode(ser, tools)))
         for (records in listOf(emptyList(), awaits, listOf(awaits[0]), listOf(awaits[1]))) {
-            assertFailsWith<IllegalArgumentException> { AgentStateSnapshot.ToolPending(records) }
+            assertFailsWith<IllegalArgumentException> { AgentStateValue.ToolPending(records) }
         }
-        assertFailsWith<IllegalArgumentException> { AgentStateSnapshot.AwaitPending(emptyList()) }
+        assertFailsWith<IllegalArgumentException> { AgentStateValue.AwaitPending(emptyList()) }
     }
 
     @Test
@@ -155,8 +155,8 @@ class BusinessV015GoldenTest {
             arguments = AwaitEventArguments(message = "Wait for input", events = listOf(AwaitEventInput.UserMessage)),
         )
         assertEquals(
-            AgentStateSnapshot.AwaitPending(listOf(await)),
-            BusinessJson.decode(AgentStateSnapshot.serializer(), legacy),
+            AgentStateValue.AwaitPending(listOf(await)),
+            BusinessJson.decode(AgentStateValue.serializer(), legacy),
         )
     }
 

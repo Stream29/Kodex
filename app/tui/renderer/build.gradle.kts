@@ -26,18 +26,5 @@ kotlin {
             implementation(libs.kotlinx.datetime)
             implementation(libs.kotlin.logging)
         }
-        named("mosaicTest") { kotlin.srcDir("../../component/history/viewmodel/src/historyTestFixtures/kotlin") }
-        named("mosaicTest").dependencies {
-            implementation(project(":app-rpc"))
-            implementation(project(":app-component-session-contract"))
-            implementation(project(":app-rpc-fake-test-support"))
-            implementation(project(":utils-kotlinx-io-coroutines"))
-            implementation(project(":agent-storage-core"))
-            implementation(project(":agent-storage-in-memory"))
-            implementation(project(":agent-state-contract"))
-            implementation(project(":utils-coroutines"))
-            implementation(libs.kotlinx.coroutines.test)
-            implementation(libs.mosaic.testing)
-        }
     }
 }

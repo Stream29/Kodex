@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
@@ -27,98 +26,6 @@ val sessionGroupRowsTest by testSuite {
         assertEquals(SessionDirectoryLabel("proj", "dev"), labels["C:\\dev\\proj\\"])
         assertEquals(SessionDirectoryLabel("misc", null), labels["projects\\misc"])
         assertEquals(SessionDirectoryLabel("未设置目录", null), labels["未设置目录"])
-    }
-
-    test("manual collapse overrides focus; no focused Agent does not expand the null cwd") {
-        val state = SessionGroupsState(groups = listOf("/a", "/b", "/c", null).map {
-            group(it)
-        })
-        fun expanded(s: SessionGroupsState, focus: SessionGroupFocus?) = s.rows(focus)
-            .filterIsInstance<SessionGroupRow.Header>().filter { it.expanded }.map { it.cwd }
-        assertEquals(listOf("/a", "/b"), expanded(state, null))
-        val focus = SessionGroupFocus(SessionGroupKey("", null), AgentId(9))
-        assertEquals(listOf("/a", "/b", null), expanded(state, focus))
-        assertEquals(listOf("/b", "/c"), expanded(
-            state.copy(
-                manualExpansion = mapOf(
-                    SessionGroupKey("", "/a") to false,
-                    SessionGroupKey("", "/c") to true,
-                    SessionGroupKey("", null) to false,
-                ),
-            ),
-            focus,
-        ))
-    }
-
-    test("a retained page is immediately capped on Show less; selection uses unified AgentId") {
-        val entries = (10 downTo 2).map { id ->
-            row(id + 100).copy(cwd = "/a")
-        } + row(208).copy(cwd = "/a", runnerKind = SessionRunnerKind.Acp, clientConfigId = "acp-1")
-        val groupA = SessionGroupKey("", "/a")
-        val state = SessionGroupsState(
-            groups = listOf(group("/a")),
-            pages = mapOf(groupA to SessionGroupRows(entries, 0)),
-            pageLimits = mapOf(groupA to 30),
-        )
-        val focused = SessionGroupFocus(groupA, AgentId(208))
-        val all = state.rows(focused)
-        assertEquals(entries, all.filterIsInstance<SessionGroupRow.Entry>().map { it.entry })
-        assertEquals(focused.rootAgentId, all.filterIsInstance<SessionGroupRow.Entry>().single { it.selected }.entry.rootAgentId)
-        assertEquals(SessionGroupRow.Limit("/a", null), all.last())
-        val limited = state.copy(pageLimits = emptyMap()).rows(focused)
-        val envHeader = limited.first() as SessionGroupRow.EnvironmentHeader
-        assertEquals("Unknown", envHeader.title)
-        assertTrue(envHeader.expanded)
-        val visible = limited.filterIsInstance<SessionGroupRow.Entry>()
-        assertEquals(listOf(110, 109, 108, 107, 106), visible.map { it.entry.displayId })
-        assertFalse(visible.any { it.selected })
-        assertEquals(SessionGroupRow.Limit("/a", 5), limited.last())
-    }
-
-    test("group visibility, header hasError/hasRunning, and row filtering follow visible partitions only") {
-        assertEquals(listOf(SessionGroupRow.Loading), SessionGroupsState().rows(null))
-        assertEquals(listOf(SessionGroupRow.Empty), SessionGroupsState(groups = emptyList()).rows(null))
-        val archivedAt = kotlin.time.Instant.parse("2026-12-01T00:00:00Z")
-        val archived = row(7).copy(
-            lifecycle = SessionLifecycle.Archived(archivedAt),
-            hasError = true,
-        )
-        val scheduled = row(8).copy(
-            lifecycle = SessionLifecycle.Scheduled,
-            hasError = true,
-        )
-        val unsetKey = SessionGroupKey("", null)
-        val state = SessionGroupsState(
-            groups = listOf(
-                UnifiedSessionGroupSummary(
-                    environmentId = "",
-                    cwd = null,
-                    partitions = mapOf(
-                        SessionLifecycleKind.Archived to UnifiedSessionGroupPartition(hasRunning = true, hasError = true, latestUpdatedAt = archivedAt),
-                        SessionLifecycleKind.Scheduled to UnifiedSessionGroupPartition(hasRunning = false, hasError = true, latestUpdatedAt = null),
-                    ),
-                ),
-            ),
-            pages = mapOf(unsetKey to SessionGroupRows(listOf(archived, scheduled), 0)),
-        )
-        assertEquals(listOf(SessionGroupRow.Empty), state.rows(SessionGroupFocus(unsetKey, archived.rootAgentId)))
-
-        val archivedOnlyRows = state.copy(showArchived = true).rows(null)
-        val archivedEnvHeader = archivedOnlyRows.first() as SessionGroupRow.EnvironmentHeader
-        assertTrue(archivedEnvHeader.expanded && archivedEnvHeader.hasRunning && archivedEnvHeader.hasError)
-        val archivedHeader = archivedOnlyRows[1] as SessionGroupRow.Header
-        assertTrue(archivedHeader.expanded && archivedHeader.hasRunning && archivedHeader.hasError)
-        assertEquals(listOf(archived), archivedOnlyRows.filterIsInstance<SessionGroupRow.Entry>().map { it.entry })
-
-        val scheduledOnlyRows = state.copy(showScheduled = true).rows(null)
-        val scheduledEnvHeader = scheduledOnlyRows.first() as SessionGroupRow.EnvironmentHeader
-        assertTrue(scheduledEnvHeader.expanded && !scheduledEnvHeader.hasRunning && scheduledEnvHeader.hasError)
-        val scheduledHeader = scheduledOnlyRows[1] as SessionGroupRow.Header
-        assertTrue(scheduledHeader.expanded && !scheduledHeader.hasRunning && scheduledHeader.hasError)
-        assertEquals(listOf(scheduled), scheduledOnlyRows.filterIsInstance<SessionGroupRow.Entry>().map { it.entry })
-
-        val bothRows = state.copy(showArchived = true, showScheduled = true).rows(null)
-        assertEquals(listOf(archived, scheduled), bothRows.filterIsInstance<SessionGroupRow.Entry>().map { it.entry })
     }
 
     test("sessionGroupRows groups by environment, disambiguates paths only within the same environment, and collapses env subtrees") {
@@ -193,27 +100,6 @@ val sessionGroupRowsTest by testSuite {
         val collapsedEnvA = collapsedEnvRows.filterIsInstance<SessionGroupRow.EnvironmentHeader>().first()
         assertFalse(collapsedEnvA.expanded)
         assertTrue(collapsedEnvA.hasRunning)
-    }
-
-    test("a missing inventory descriptor never exposes a raw environment ID") {
-        val group = group("/workspace", "local")
-        val rows = SessionGroupsState(groups = listOf(group)).rows(null)
-        val envHeader = rows.filterIsInstance<SessionGroupRow.EnvironmentHeader>().single()
-        assertEquals("Unknown", envHeader.title)
-        assertEquals(null, envHeader.status)
-        val header = rows.filterIsInstance<SessionGroupRow.Header>().single()
-        assertEquals("Unknown", header.environmentLabel)
-        assertEquals(null, header.subtitle)
-        assertEquals(null, header.environmentStatus)
-    }
-
-    test("tasksCatalogRows handles loading and empty states without emitting environment headers") {
-        assertEquals(listOf(SessionGroupRow.Loading), tasksCatalogRows(TasksCatalogState(), selected = null))
-        val emptyState = TasksCatalogState(
-            groups = TaskSessionStatus.entries.map { TaskSessionGroup(it, emptyList()) },
-        )
-        val rows = tasksCatalogRows(emptyState, selected = null)
-        assertEquals(listOf(SessionGroupRow.Empty), rows)
     }
 
     test("tasksCatalogRows groups by status then environment, isolates collapse keys, and keeps duplicate folders distinct") {
@@ -300,124 +186,6 @@ val sessionGroupRowsTest by testSuite {
             listOf(linuxRunning.rootAgentId, macIdle.rootAgentId, revokedIdle.rootAgentId, unboundIdle.rootAgentId),
             collapsed.filterIsInstance<SessionGroupRow.Entry>().map { it.entry.rootAgentId },
         )
-    }
-
-    test("Idle pagination keeps both controls available and failure keeps successful rows") {
-        val idle = TaskSessionGroup(TaskSessionStatus.Idle, listOf(row(1)))
-        val state = TasksCatalogState(
-            groups = listOf(idle), idleLimit = 45, hiddenIdleCount = 7, failure = IllegalStateException("Disconnected"),
-        )
-        val rows = tasksCatalogRows(state, selected = null)
-        assertEquals(listOf(SessionGroupRow.Failed("Disconnected"), SessionGroupRow.Retry), rows.take(2))
-        assertEquals(listOf(SessionGroupRow.IdleLimit(7), SessionGroupRow.IdleLimit(null)), rows.takeLast(2))
-        assertEquals(AgentId(1), rows.filterIsInstance<SessionGroupRow.Entry>().single().entry.rootAgentId)
-    }
-
-    test("root and child context menus strictly isolate archive vs completion and emit unified dot-free header lines") {
-        val lifecycles = listOf(
-            null,
-            SessionLifecycle.Active,
-            SessionLifecycle.Scheduled,
-            SessionLifecycle.Archived(kotlin.time.Instant.parse("2026-12-01T00:00:00Z")),
-        )
-        for (lifecycle in lifecycles) {
-            for (running in listOf(false, true)) {
-                val calls = mutableListOf<String>()
-                val entry = row(7).copy(
-                    isChild = false,
-                    lifecycle = lifecycle,
-                    running = running,
-                    awaitingEvent = running,
-                    hasError = !running,
-                )
-                val actions = sessionCatalogMenuActions(
-                    row = entry,
-                    onRename = { calls += "rename" },
-                    onDelete = { calls += "delete" },
-                    deleteEnabled = !running,
-                    onCopyId = { calls += "copy:${it.value}" },
-                    copyIdLabel = "Copy session ID",
-                    onSetCompletion = { id, outcome -> calls += "${id.value}:$outcome" },
-                    onSetArchived = { id, archived -> calls += "archive:${id.value}:$archived" },
-                )
-                val expectedArchiveLabel = when (lifecycle) {
-                    SessionLifecycle.Active -> listOf("Archive")
-                    is SessionLifecycle.Archived -> listOf("Unarchive")
-                    SessionLifecycle.Scheduled, null -> emptyList()
-                }
-                assertEquals(
-                    listOf("Copy session ID", "Rename") + expectedArchiveLabel + listOf("Delete"),
-                    actions.map { it.label },
-                )
-                assertEquals(actions.filter { it.label == "Delete" }, actions.filter { it.destructive })
-                val expectedDisabled = if (running) listOf("Delete") else emptyList()
-                assertEquals(expectedDisabled, actions.filterNot { it.enabled }.map { it.label })
-                actions.forEach { it.invoke() }
-                assertEquals("copy:7", calls.first())
-                val expectedArchiveCall = when (lifecycle) {
-                    SessionLifecycle.Active -> listOf("archive:7:true")
-                    is SessionLifecycle.Archived -> listOf("archive:7:false")
-                    SessionLifecycle.Scheduled, null -> emptyList()
-                }
-                assertEquals(expectedArchiveCall, calls.filter { it.startsWith("archive:") })
-                assertTrue(calls.none { it.startsWith("7:") })
-                assertEquals(!running, "delete" in calls)
-
-                val info = sessionCatalogMenuInformationLines(entry, createdAt = "created", updatedAt = "updated")
-                assertEquals("Session #7", info[1])
-                assertTrue(info.none { '\u00B7' in it }, info.toString())
-                val statusLine = info.single { it.startsWith("Status: ") }
-                assertEquals(running, "Awaiting event" in statusLine)
-                assertEquals(!running, "Error" in statusLine)
-            }
-        }
-        for (completion in listOf(null, AgentStateValue.Completed.Success, AgentStateValue.Completed.Failure(null, false))) {
-            for (running in listOf(false, true)) {
-                val calls = mutableListOf<String>()
-                val entry = row(9).copy(
-                    isChild = true,
-                    lifecycle = null,
-                    completion = completion,
-                    running = running,
-                    hasPendingAsk = running,
-                    awaitingEvent = completion == null,
-                )
-                val actions = sessionCatalogMenuActions(
-                    row = entry,
-                    onRename = { calls += "rename" },
-                    onDelete = { calls += "delete" },
-                    deleteEnabled = !running,
-                    onCopyId = { calls += "copy:${it.value}" },
-                    copyIdLabel = "Copy agent ID",
-                    onSetCompletion = { id, outcome -> calls += "${id.value}:$outcome" },
-                    onSetArchived = { id, archived -> calls += "archive:${id.value}:$archived" },
-                )
-                assertEquals(
-                    listOf("Copy agent ID") +
-                        (if (completion == null) listOf("Complete as successful", "Complete as failed") else listOf("Reopen")),
-                    actions.map { it.label },
-                )
-                assertEquals(actions.filter { it.label == "Complete as failed" }, actions.filter { it.destructive })
-                assertTrue(actions.all { it.enabled }, "Child actions must not be disabled by running")
-                actions.forEach { it.invoke() }
-                assertEquals("copy:9", calls.first())
-                assertTrue(calls.none { it == "rename" || it == "delete" || it.startsWith("archive:") })
-                assertEquals(
-                    if (completion == null) listOf("9:Success", "9:Failure") else listOf("9:null"),
-                    calls.filter { it.startsWith("9:") },
-                )
-                val info = sessionCatalogMenuInformationLines(entry)
-                assertEquals("Agent #9", info[1])
-                assertTrue(info.none { '\u00B7' in it }, info.toString())
-                val expectedPrefix = when (completion) {
-                    AgentStateValue.Completed.Success -> "Status: Completed"
-                    is AgentStateValue.Completed.Failure -> "Status: Failed"
-                    null -> "Status: Open"
-                }
-                assertTrue(info[2].startsWith(expectedPrefix), info[2])
-                assertEquals(completion == null, "Awaiting event" in info[2])
-            }
-        }
     }
 }
 

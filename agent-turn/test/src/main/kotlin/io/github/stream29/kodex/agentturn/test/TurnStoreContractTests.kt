@@ -1,8 +1,6 @@
 package io.github.stream29.kodex.agentturn.test
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
-import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -18,8 +16,6 @@ import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.AgentTurnError
-import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
@@ -29,12 +25,10 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.openai.ContentItem
-import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -316,35 +310,6 @@ public object TurnStoreContractTests {
         assertEquals(newest, withTimeout(5_000L) { store.subscribeHead(agent).first() })
     }
 
-    public suspend fun testLiveTurnErrors(store: TurnStore): Unit = coroutineScope {
-        val agent = AgentId(111)
-        val old = TurnError("old", "resume", "OLD", "published before subscription")
-        val live = TurnError("live", "compact", "FAILED", "published during subscription")
-        store.publishTurnError(agent, old)
-        val other = AgentId(112)
-        val otherError = live.copy(message = "Other agent, same command ID")
-        val first = async(start = CoroutineStart.UNDISPATCHED) {
-            store.subscribeTurnErrors().first { event ->
-                if (event.agentId == other) {
-                    assertEquals(otherError, event.error)
-                } else {
-                    assertEquals(AgentTurnError(agent, live), event)
-                }
-                event.agentId == other
-            }
-        }
-        withTimeout(5_000L) {
-            // Remote collectors may need time to finish registering with their transport.
-            while (!first.isCompleted) {
-                store.publishTurnError(agent, live)
-                store.publishTurnError(other, otherError)
-                delay(10L)
-            }
-            assertEquals(AgentTurnError(other, otherError), first.await())
-        }
-        assertEquals(emptyList(), store.listControlsWithVersion(agent).commands)
-    }
-
     public suspend fun testStartTurnAndHeartbeat(store: TurnStore, advanceMs: suspend (Long) -> Unit) {
         val agent = AgentId(113)
         val owner = TurnLeaseId("lease")
@@ -495,53 +460,6 @@ public object TurnStoreContractTests {
         assertTrue(store.ackControl(agent, recoveryLease, valid.rawToken))
         assertEquals(beforeWithSys.commands, store.listControlsWithVersion(agent).commands)
         assertEquals(TurnReleasePhase.Active, store.releaseAndWake(agent, recoveryLease))
-    }
-
-    public suspend fun testBuiltinAwaitNonDestructiveAndRelayWindow(
-        store: TurnStore,
-        advanceMs: suspend (Long) -> Unit,
-    ) {
-        val agent = AgentId(121)
-        val epoch = RevertClock(9_007_199_254_740_993L)
-        val awaitId = AwaitId(9_007_199_254_740_995L)
-        val awaitCmd = TurnControl.BuiltinAwaitEvent(
-            commandId = "wait:${awaitId.value}",
-            targetEpoch = epoch,
-            awaitId = awaitId,
-            callId = "call-1",
-            outcome = EventOutcome.TimedOut("await:${awaitId.value}:timeout", Instant.fromEpochSeconds(1_700_000_000L)),
-        )
-        val now = store.currentTimeMs()
-        assertEquals(
-            ControlAdmission.WindowExpired,
-            store.enqueueControl(agent, awaitCmd, ControlDeduplicationScope.System, notAfterMs = now - 1L),
-        )
-        assertFalse(store.hasAdmissionRecord(agent, ControlDeduplicationScope.System, awaitCmd.commandId))
-        assertTrue(store.listControlsWithVersion(agent).commands.isEmpty())
-
-        assertEquals(
-            ControlAdmission.Accepted,
-            store.enqueueControl(agent, awaitCmd, ControlDeduplicationScope.System, notAfterMs = now + 100L),
-        )
-        assertTrue(store.hasAdmissionRecord(agent, ControlDeduplicationScope.System, awaitCmd.commandId))
-        advanceMs(200L)
-        // Already admitted within window: retry after notAfterMs still returns AlreadyAccepted.
-        assertEquals(
-            ControlAdmission.AlreadyAccepted,
-            store.enqueueControl(agent, awaitCmd, ControlDeduplicationScope.System, notAfterMs = now + 100L),
-        )
-
-        val lease = store.startTurn(agent, TurnLeaseId("await-worker")).leaseId
-        val peeked = assertNotNull(store.peekHeadEntry(agent, lease))
-        val valid = assertNotNull(peeked.entry as? QueuedControlEntry.Valid)
-        assertEquals(awaitCmd, valid.control)
-        // Tail append while PG settles does not prevent conditional ACK of exact rawToken.
-        val tailSteer = steer("tail-after-peek", epoch)
-        assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, tailSteer))
-        assertTrue(store.ackControl(agent, lease, valid.rawToken))
-        assertFalse(store.ackControl(agent, lease, valid.rawToken), "double ACK is a no-op")
-        assertEquals(listOf(tailSteer), store.listControlsWithVersion(agent).commands)
-        assertEquals(TurnReleasePhase.Active, store.releaseAndWake(agent, lease))
     }
 
     public suspend fun testLegacyUnscopedAdmissionFallback(

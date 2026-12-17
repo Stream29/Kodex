@@ -27,21 +27,5 @@ kotlin {
         commonMain.dependencies {
             implementation(libs.kotlincrypto.sha2)
         }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
-        }
-        jvmTest.dependencies {
-            implementation(project(":rpc-server"))
-            implementation(project(":app-backend-settings"))
-            implementation(project(":openai-client"))
-            implementation(project(":app-rpc-test-support"))
-            implementation(project(":app-component-history-viewmodel"))
-            implementation(project(":agent-storage-core"))
-            implementation(project(":agent-session-test"))
-            implementation(project(":openai-client-test"))
-            implementation(project(":utils-coroutines"))
-            implementation(project(":utils-kotlinx-io-coroutines"))
-            implementation(libs.kotlinx.coroutines.test)
-        }
     }
 }

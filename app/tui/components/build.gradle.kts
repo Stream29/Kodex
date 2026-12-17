@@ -17,8 +17,5 @@ kotlin {
             api(project(":utils-terminal-text"))
             implementation(libs.mosaic.animation)
         }
-        mosaicTest.dependencies {
-            implementation(libs.mosaic.testing)
-        }
     }
 }

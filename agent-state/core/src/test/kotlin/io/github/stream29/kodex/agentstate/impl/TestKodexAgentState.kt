@@ -3,24 +3,17 @@ package io.github.stream29.kodex.agentstate.impl
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
-import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentstate.contract.*
-import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationWithIndex
-import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseObservationSource
-import io.github.stream29.kodex.openai.client.test.MockOpenAiClientBuilder
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.readmedia.*
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -31,23 +24,6 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.time.Clock
 import kotlin.time.Instant
-
-internal val EmptyTestPrefixSource: AgentContextPrefixSource = AgentContextPrefixSource { settings, _ ->
-    AgentContextPrefix(
-        cwd = settings.cwd.path,
-        requestUserInputMode = settings.requestUserInputMode,
-    )
-}
-
-internal fun <T : ResponseItem> List<T>.withoutRenderedPrefix(): List<T> {
-    require(size >= 2) { "Expected rendered prefix messages ahead of history, got $size items" }
-    val dev = this[0] as? ResponseItem.Message
-    val env = this[1] as? ResponseItem.Message
-    require(dev?.role == MessageRole.Developer && env?.role == MessageRole.User) {
-        "Expected [Developer, User(<environment_context>)] prefix, got ${take(2)}"
-    }
-    return drop(2)
-}
 
 /** Offline provider factory forcing zero-delay [retryDelay] by default so Concurrent suites never sleep. */
 internal fun testResponsesProvider(
@@ -70,63 +46,11 @@ internal fun testResponsesProvider(
     retryDelay = retryDelay,
 )
 
-internal suspend fun testResponsesExecution(
-    client: OpenAiClient,
-    storage: MutableKodexAgentStorage,
-    clock: Clock = Clock.System,
-    providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
-    toolSpecs: List<ToolSpec> = visibleToolSpecs(),
-    contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long? = { _, sessionLimit -> sessionLimit },
-    prefixSource: AgentContextPrefixSource? = null,
-    storeResponses: Boolean = false,
-    retryDelay: suspend (Long) -> Unit = {},
-): TestResponsesExecution {
-    val effectivePrefix = prefixSource ?: EmptyTestPrefixSource
-    val host = TestProviderHost(storage, clock).also { it.acquire() }
-    val provider = testResponsesProvider(client, toolSpecs, providerResolver, contextBudgetTokens, prefixSource, clock, storeResponses, retryDelay)
-    return TestResponsesExecution(provider, host, effectivePrefix)
-}
-
-internal suspend fun <T> withTestExecution(
-    storage: MutableKodexAgentStorage = testStateStorage(),
-    clock: Clock = Clock.System,
-    providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
-    toolSpecs: List<ToolSpec> = visibleToolSpecs(),
-    contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long? = { _, sessionLimit -> sessionLimit },
-    prefixSource: AgentContextPrefixSource? = null,
-    storeResponses: Boolean = false,
-    retryDelay: suspend (Long) -> Unit = {},
-    mock: MockOpenAiClientBuilder.() -> Unit = {},
-    block: suspend TestResponsesExecution.() -> T,
-): T = mockOpenAiClient(mock).use { client ->
-    testResponsesExecution(client, storage, clock, providerResolver, toolSpecs, contextBudgetTokens, prefixSource, storeResponses, retryDelay).block()
-}
-
-internal class TestResponsesExecution(
-    val provider: ResponsesLlmProvider,
-    val host: TestProviderHost,
-    private val defaultPrefix: AgentContextPrefixSource = EmptyTestPrefixSource,
-) {
-    // Existing tests call state operations on their explicitly acquired host.
-    val state: TestProviderHost get() = host
-
-    suspend fun compact(trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase): Int =
-        host.compactAtSafePoint(provider, defaultPrefix, trigger, reason, phase)
-
-    suspend fun request(
-        turn: ProviderTurn? = null,
-        prefix: AgentContextPrefixSource = defaultPrefix,
-    ): RequestFinish = provider.requestLlm(host, turn ?: ProviderTurn(), prefix)
-}
-
 internal class TestProviderHost(
     override val storage: MutableKodexAgentStorage,
     val clock: Clock = Clock.System,
-    private val onStreamEvent: (AgentStreamEvent) -> Unit = {},
 ) : ProviderHost {
     private var owner: MainTrackFrontier? = null
-    val streams = mutableListOf<List<AgentStreamEvent>>()
-    val leadingControl = MutableStateFlow<TurnControl?>(null)
 
     fun bind(frontier: MainTrackFrontier) { owner = frontier }
     suspend fun acquire(): MainTrackFrontier = storage.beginTurn().second.also { owner = it }
@@ -142,24 +66,11 @@ internal class TestProviderHost(
         }
     }
 
-    override fun observePreemptingControl(): Flow<Unit> = leadingControl.filter { it.canPreempt() }.map {}
-    override suspend fun hasValidPreemptingControl(): Boolean = leadingControl.value.canPreempt()
+    override fun observePreemptingControl(): Flow<Unit> = emptyFlow()
+    override suspend fun hasValidPreemptingControl(): Boolean = false
 
-    private fun TurnControl?.canPreempt(): Boolean {
-        val bound = owner ?: return false
-        if (this?.targetEpoch?.let { it != bound.revertClock } == true) return false
-        return when (this) {
-            is TurnControl.Steer -> events.isNotEmpty()
-            is TurnControl.ReconfigureExecution, is TurnControl.Revert -> true
-            else -> false
-        }
-    }
-
-    override suspend fun <T> withStreamingOutput(block: suspend ProviderStreamSink.() -> T): T {
-        requireActiveTurn()
-        val events = mutableListOf<AgentStreamEvent>().also { streams += it }
-        return ProviderStreamSink { event -> events += event; onStreamEvent(event) }.block()
-    }
+    override suspend fun <T> withStreamingOutput(block: suspend ProviderStreamSink.() -> T): T =
+        error("Unexpected provider stream in a storage transition")
 
     override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>, replayThrough: Int?): Int {
         requireActiveTurn()
@@ -221,22 +132,6 @@ internal class TestProviderHost(
         requireActiveTurn()
         return storage.invalidateAcpContinuationAt(checkNotNull(owner), externalSessionId, reason, clock.now())
     }
-
-    suspend fun appendCommits(vararg commits: AgentCommit): Int = commit(currentFrontier(), commits.toList())
-    suspend fun activeContinuation(): StableContinuation? =
-        storage.latestActiveContinuation(checkNotNull(owner).revertClock.value, currentFrontier().mainTrackIndex)
-    suspend fun records(vararg types: AgentCommitType): List<AgentCommit> =
-        storage.getCommitsIn(0..currentFrontier().mainTrackIndex, types.toSet(), checkNotNull(owner).revertClock).map { it.commit }
-}
-
-internal fun closeResources(vararg closers: () -> Unit) {
-    var failure: Throwable? = null
-    for (closer in closers) {
-        try { closer() } catch (error: Throwable) {
-            if (failure != null) failure.addSuppressed(error) else failure = error
-        }
-    }
-    if (failure != null) throw failure
 }
 
 internal fun acpSwitchCodec(allowReuse: Boolean = true): SwitchCodec = object : SwitchCodec {
@@ -309,18 +204,8 @@ internal val KodexAgentSettings.responsesRunner: AgentRunnerSettings.Responses g
 internal suspend fun MutableKodexAgentStorage.appendTestCommits(vararg commits: AgentCommit): Int =
     currentMainTrackFrontier().let { commitIfAt(it.revertClock, it.turnClock, it.mainTrackIndex, commits.toList()) }
 
-internal suspend fun MutableKodexAgentStorage.appendTestSubagentEvent(
-    event: StableSubagentCreatedEvent,
-    clock: Clock = Clock.System,
-) {
-    patchSettingsIfAt(currentHead().revertClock, trailingCommits = listOf(event), timestamp = clock.now()) { null }
-}
-
 internal suspend fun KodexAgentStorage.testState(): AgentState =
     currentMainTrackFrontier().let { getStateAt(it.revertClock, it.mainTrackIndex) }
-
-internal suspend fun TestProviderHost.appendUserMessage(content: List<ContentItem>): Int =
-    consumeSteer(listOf(StableUserMessage(content)))
 
 internal suspend fun TestProviderHost.compareAndSetSettings(expect: KodexAgentSettings, update: KodexAgentSettings): Boolean =
     storage.compareAndSetSettings(expect, update, clock)
@@ -333,11 +218,6 @@ internal fun testAssistantMessage(text: String): StableAssistantMessage =
 internal fun testFunctionCall(name: String, callId: String, arguments: String = """{"path":"$name.png"}""") =
     ResponseItem.FunctionCall(id = ResponseItemId("item_$callId"), name = ReadMediaTools.Name, arguments = arguments, callId = callId)
 
-internal fun testToolResponse(vararg calls: ResponseItem.FunctionCall) = flow {
-    calls.forEachIndexed { index, call -> emit(ResponsesStreamEvent.OutputItemDone(index.toLong(), call)) }
-    emit(ResponsesStreamEvent.Completed(Response(id = "tool-response", endTurn = false)))
-}
-
 internal fun testCompletedTool(call: ResponseItem.FunctionCall, result: String): StableReadMedia =
     testToolResult(call, StableReadMediaResult.Success(ReadMediaToolOutput("data:image/png;base64,$result", MediaDetail.High)))
 
@@ -345,15 +225,8 @@ internal fun testToolResult(call: ResponseItem.FunctionCall, result: StableReadM
     call.callId, call.id, OpenAiJsonCodec.decodeFromString(ReadMediaToolArguments.serializer(), call.arguments), result,
 )
 
-internal fun testPendingTool(call: ResponseItem.FunctionCall): PendingReadMedia =
-    PendingReadMedia(call.callId, call.id, OpenAiJsonCodec.decodeFromString(ReadMediaToolArguments.serializer(), call.arguments))
-
 internal fun testSearchCall() = ResponseItem.ServerToolSearchCall(arguments = buildJsonObject { put("query", "tools") })
 internal fun testSearchOutput() = ResponseItem.ServerToolSearchOutput(id = ResponseItemId("search_output"), status = "completed", tools = emptyList())
-internal suspend fun TestResponsesExecution.manualCompact(): Int =
-    compact(CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
 internal suspend fun KodexAgentStorage.groupAt(index: Int): List<AgentCommit> = getCommitExact(index).map { it.commit }
-internal suspend fun KodexAgentStorage.recordsOf(vararg types: AgentCommitType): List<AgentCommit> =
-    getCommitsIn(0..currentHead().headIndex, types.toSet()).map { it.commit }
 internal suspend fun InMemoryKodexAgentStorage.reopen(): InMemoryKodexAgentStorage =
     InMemoryKodexAgentStorage.importCommits(agentId, getCommitsIn(0..currentHead().headIndex))

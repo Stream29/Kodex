@@ -15,5 +15,3 @@ dependencies {
 tasks.test {
     useJUnitPlatform()
 }
-
-configureSafeJvmTestExecution()

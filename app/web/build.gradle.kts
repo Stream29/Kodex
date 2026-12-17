@@ -39,7 +39,6 @@ plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-web-executable")
-    id("kodex.kmp-tests")
     alias(libs.plugins.compose.multiplatform)
 }
 
@@ -53,12 +52,6 @@ dependencies {
 
 val prepareMermaidAssets = tasks.register<DownloadMermaidAssets>("prepareMermaidAssets") {
     destination.set(layout.buildDirectory.dir("generated/web-mermaid"))
-}
-
-configurations.create("mermaidAssetsElements") {
-    isCanBeConsumed = true
-    isCanBeResolved = false
-    outgoing.artifact(prepareMermaidAssets.flatMap { it.destination }) { builtBy(prepareMermaidAssets) }
 }
 
 kotlin {

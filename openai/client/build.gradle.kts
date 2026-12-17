@@ -17,9 +17,5 @@ dependencies {
     implementation(libs.ktor.serialization.kotlinx.json)
     implementation(libs.ktor.sse)
     implementation(libs.zstd.jni)
-    testImplementation(libs.kotlinx.coroutines.test)
-    testImplementation(project(":openai-client-test"))
-    testImplementation(project(":openai-json-codec"))
-    testImplementation(libs.ktor.client.mock)
-    testImplementation(libs.ktor.server.cio)
+    testImplementation(project(":utils-test-model-dsl"))
 }

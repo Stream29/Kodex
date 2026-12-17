@@ -145,6 +145,8 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.ContinuationInvalid to ("continuation_invalid" to AgentCommitFamily.Continuation),
             AgentCommitType.Retry to ("retry" to AgentCommitFamily.Observation),
             AgentCommitType.ResponsesObservation to ("responses_observation" to AgentCommitFamily.Observation),
+            AgentCommitType.AgentCompleted to ("agent_completed" to AgentCommitFamily.Index),
+            AgentCommitType.AgentReopened to ("agent_reopened" to AgentCommitFamily.Index),
             AgentCommitType.Error to ("error" to AgentCommitFamily.Index),
             AgentCommitType.MessageCommit to ("message_commit" to AgentCommitFamily.Observation),
         )

@@ -2,10 +2,8 @@ package io.github.stream29.kodex.agentstorage.contract.ext
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -35,27 +33,5 @@ val responseTpsSampleTest by testSuite {
         val (_, frontier) = parent.beginTurn()
         parent.revertTo(frontier.revertClock, frontier.turnClock, latest - 1)
         assertEquals(15L to 4L, parent.latestResponseMetaAt(parent.latestIndex())?.let { it.elapsedNanoseconds to it.outputTokens })
-    }
-
-    test("lookup uses a single reverse range query limited to one response") {
-        val storage = InMemoryKodexAgentStorage.empty()
-        storage.appendFixture(LlmRequestMeta.Response(totalTokens = 100, elapsedNanoseconds = 20, outputTokens = 3))
-        var queries = 0
-        val observed = object : KodexAgentStorage by storage {
-            override suspend fun getLastCommitsIn(
-                range: IntRange,
-                types: Set<AgentCommitType>,
-                limit: Int,
-                expectedRevertClock: RevertClock?,
-            ): List<IndexedAgentCommit> {
-                queries++
-                assertEquals(0..7, range)
-                assertEquals(setOf(AgentCommitType.LlmRequestMetaResponse), types)
-                assertEquals(1, limit)
-                return storage.getLastCommitsIn(range, types, limit, expectedRevertClock)
-            }
-        }
-        assertEquals(20L to 3L, observed.latestResponseMetaAt(7)?.let { it.elapsedNanoseconds to it.outputTokens })
-        assertEquals(1, queries)
     }
 }

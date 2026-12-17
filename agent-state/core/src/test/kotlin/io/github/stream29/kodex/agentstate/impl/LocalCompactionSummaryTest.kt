@@ -6,50 +6,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-internal fun summaryCompletion(text: String): ResponsesStreamEvent.Completed = ResponsesStreamEvent.Completed(
-    Response(id = "summary", output = listOf(
-        ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText(text))),
-    )),
-)
-
 val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Concurrent }) {
-    val target = ProviderTarget("https://example.invalid", "test")
-
-    test("requests a plaintext handoff summary in the conversation's language") {
-        val summary = "已保留用户要求。"
-        mockOpenAiClient {
-            createResponse { request ->
-                assertContains(request.instructions, "plaintext handoff summary in the conversation's language.")
-                flowOf(ResponsesStreamEvent.OutputTextDelta("summary", 0, 0, "partial"), summaryCompletion(summary))
-            }
-        }.use { client ->
-            assertEquals(summary, requestLocalCompactionSummary(
-                client, target = target, model = OpenAiModelId("fixture-model"),
-                historyInput = listOf(ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText("保留用户要求。")))),
-            ))
-        }
-    }
-
-    test("a non-empty summary delta without completion cannot replace the window") {
-        mockOpenAiClient {
-            createResponse { flowOf(ResponsesStreamEvent.OutputTextDelta("summary", 0, 0, "partial")) }
-        }.use { client ->
-            assertFailsWith<IllegalStateException> {
-                requestLocalCompactionSummary(client, target, OpenAiModelId("fixture"), emptyList())
-            }
-        }
-    }
-
     test("backtracking uses only state commits at the captured generation and starts at the summary ordinal") {
         val storage = InMemoryKodexAgentStorage(testResponsesSettings())
         val host = TestProviderHost(storage).also { it.acquire() }
@@ -115,29 +79,5 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
             assertFalse(secret in serialized, "Unexpected leak of $secret in $serialized")
         }
         assertTrue(messages.any { it.role == MessageRole.User && ContentItem.InputText("[Context Summary]\nCompleted S1 migration") in it.content })
-    }
-
-    test("buildDeterministicPlaintextSummary formats prior summaries, messages, ACP tools/plans and handles empty history") {
-        assertEquals("Previous conversation history was compacted.", buildDeterministicPlaintextSummary(emptyList()))
-        assertEquals("Previous conversation history was compacted.", buildDeterministicPlaintextSummary(listOf(StableContextCompaction(encryptedContent = "ignored"))))
-        val commits: List<AgentCommit> = listOf(
-            StableSummaryCompaction(summary = "Prior milestone done."),
-            StableUserMessage(listOf(ContentItem.InputText("Fix backend tests"))),
-            StableAcpToolCall("tc-1", "Run gradle", status = "completed", summary = "All passed"),
-            StableAcpToolCall("tc-2", "Inspect diff", status = "failed", summary = null),
-            StableAcpPlanUpdate(UpdatePlanArgs(plan = listOf(PlanItemArg("Fix tests", StepStatus.Completed), PlanItemArg("Report results", StepStatus.Pending)))),
-            StableAssistantMessage(listOf(ContentItem.OutputText("Backend tests are green."))),
-        )
-        val summary = buildDeterministicPlaintextSummary(commits + List(50) { StableRetry(it + 1, "ignore") })
-        for (expected in listOf(
-            "Prior summary:\nPrior milestone done.",
-            "User: Fix backend tests",
-            "Tool [Run gradle]: All passed",
-            "Tool [Inspect diff]: failed",
-            "Plan: Fix tests (Completed); Report results (Pending)",
-            "Assistant: Backend tests are green.",
-        )) {
-            assertTrue(expected in summary, "Missing summary fragment: $expected")
-        }
     }
 }

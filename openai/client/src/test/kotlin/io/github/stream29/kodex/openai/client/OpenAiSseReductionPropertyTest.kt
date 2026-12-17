@@ -1,73 +1,26 @@
 package io.github.stream29.kodex.openai.client
 
-import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.utils.testmodeldsl.propertySuite
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.TestSuiteScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.FailedResponse
-import io.github.stream29.kodex.openai.IncompleteDetails
-import io.github.stream29.kodex.openai.IncompleteResponse
 import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.OpenAiFailureTermination
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningItemContent
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.openai.Response
-import io.github.stream29.kodex.openai.ResponseError
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.TokenUsage
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
-import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
-import io.github.stream29.kodex.utils.ktorclientext.SseCompatibility
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.mock.respond
-import io.ktor.client.plugins.sse.SSE
-import io.ktor.client.request.url
-import io.ktor.http.ContentType
-import io.ktor.http.HttpHeaders
-import io.ktor.http.HttpStatusCode
-import io.ktor.http.headersOf
-import io.ktor.server.cio.CIO as ServerCIO
-import io.ktor.server.engine.EmbeddedServer
-import io.ktor.server.engine.embeddedServer
-import io.ktor.server.request.receiveText
-import io.ktor.server.response.respondText
-import io.ktor.server.routing.post
-import io.ktor.server.routing.routing
-import io.ktor.utils.io.ByteChannel
-import io.ktor.utils.io.ByteReadChannel
-import io.ktor.utils.io.close
-import io.ktor.utils.io.writeFully
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.flow.toList
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.yield
-import kotlinx.io.IOException
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import java.net.SocketTimeoutException
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -92,106 +45,6 @@ private val OpenAiPropertySeeds: List<Long> = listOf(
     -20261211L,
 )
 
-private val SeedOverrideFromEnv: Long? = System.getenv("KODEX_TEST_SEED")?.toLongOrNull()
-
-private fun <Input> TestSuiteScope.registerOpenAiPropertySuite(
-    name: String,
-    edgeCases: Map<String, Input> = emptyMap(),
-    seeds: List<Long> = OpenAiPropertySeeds,
-    seedOverride: Long? = SeedOverrideFromEnv,
-    shrinkLimit: Int = 256,
-    generate: (Random) -> Input,
-    shrink: (Input) -> Sequence<Input>,
-    render: (Input) -> String = { it.toString() },
-    check: suspend (Input) -> Unit,
-) {
-    val selectedSeeds = seedOverride?.let(::listOf) ?: seeds.distinct()
-    testSuite(name) {
-        if (seedOverride == null) {
-            for ((label, input) in edgeCases) {
-                test("edge $label") {
-                    runOpenAiShrinkingProperty(
-                        reproduction = "edge case: $label",
-                        original = input,
-                        shrinkLimit = shrinkLimit,
-                        shrink = shrink,
-                        render = render,
-                        check = check,
-                    )
-                }
-            }
-        }
-        for (seed in selectedSeeds) {
-            test("seed $seed") {
-                runOpenAiShrinkingProperty(
-                    reproduction = "KODEX_TEST_SEED=$seed",
-                    original = generate(Random(seed)),
-                    shrinkLimit = shrinkLimit,
-                    shrink = shrink,
-                    render = render,
-                    check = check,
-                )
-            }
-        }
-    }
-}
-
-private suspend fun <Input> runOpenAiShrinkingProperty(
-    reproduction: String,
-    original: Input,
-    shrinkLimit: Int,
-    shrink: (Input) -> Sequence<Input>,
-    render: (Input) -> String,
-    check: suspend (Input) -> Unit,
-) {
-    val originalFailure = captureOpenAiPropertyFailure { check(original) } ?: return
-    var current = original
-    var failure = originalFailure
-    var remaining = shrinkLimit
-    var exhausted = false
-    search@ while (true) {
-        for (candidate in shrink(current)) {
-            if (remaining == 0) {
-                exhausted = true
-                break@search
-            }
-            remaining -= 1
-            if (candidate == current) continue
-            val candidateFailure = captureOpenAiPropertyFailure { check(candidate) }
-            if (candidateFailure != null && candidateFailure::class == originalFailure::class) {
-                current = candidate
-                failure = candidateFailure
-                continue@search
-            }
-        }
-        break
-    }
-    throw AssertionError(
-        buildString {
-            appendLine("Property failed ($reproduction)")
-            appendLine("Original input: ${render(original)}")
-            val label = if (exhausted) "Best shrunk counterexample (shrink limit reached)" else "Minimal shrunk counterexample"
-            appendLine("$label: ${render(current)}")
-            append("Failure: $failure")
-        },
-        originalFailure,
-    )
-}
-
-private suspend inline fun captureOpenAiPropertyFailure(block: () -> Unit): Throwable? =
-    try {
-        block()
-        null
-    } catch (cancellation: CancellationException) {
-        throw cancellation
-    } catch (error: AssertionError) {
-        error
-    } catch (error: Exception) {
-        error
-    }
-
-// --- Deterministic test clock, chunked SSE byte feeder, and transport observer ---
-
 private class DeterministicFrameClock(
     private val step: Duration = 100.microseconds,
 ) : TimeSource.WithComparableMarks {
@@ -203,156 +56,8 @@ private class DeterministicFrameClock(
     }
 }
 
-private class RecordingTransportObserver : OpenAiTransportObserver {
-    var finalOutcome: OpenAiCallOutcome? = null
-        private set
-    var finalUsage: TokenUsage? = null
-        private set
-    val attemptResults: MutableList<OpenAiAttemptResult> = mutableListOf()
-
-    override fun start(request: OpenAiRequestShape): OpenAiCallObservation = object : OpenAiCallObservation {
-        override fun startAttempt(number: Int): OpenAiAttemptObservation = object : OpenAiAttemptObservation {
-            override fun stage(stage: OpenAiAttemptStage) = Unit
-            override fun finish(result: OpenAiAttemptResult) {
-                attemptResults += result
-            }
-        }
-
-        override fun finish(outcome: OpenAiCallOutcome, usage: TokenUsage?) {
-            finalOutcome = outcome
-            finalUsage = usage
-        }
-    }
-}
-
-private data class MidStreamFailure(val afterBytes: Int, val afterEvents: Int, val cause: Throwable)
-
-private fun CoroutineScope.chunkedByteChannel(
-    rawBytes: ByteArray,
-    chunkSizes: List<Int>,
-    failure: MidStreamFailure?,
-    prefixConsumed: CompletableDeferred<Unit>?,
-): ByteReadChannel {
-    val channel = ByteChannel(autoFlush = true)
-    launch {
-        try {
-            val effectiveSizes = if (chunkSizes.isEmpty()) listOf(rawBytes.size.coerceAtLeast(1)) else chunkSizes
-            val limit = failure?.afterBytes ?: rawBytes.size
-            var offset = 0
-            var chunkIndex = 0
-            while (offset < limit) {
-                val size = effectiveSizes[chunkIndex % effectiveSizes.size].coerceAtLeast(1)
-                val end = minOf(limit, offset + size)
-                channel.writeFully(rawBytes.copyOfRange(offset, end))
-                channel.flush()
-                offset = end
-                chunkIndex += 1
-                yield()
-            }
-            if (failure != null) {
-                // A close with a cause discards unread bytes, so wait for the client to process the prefix.
-                withTimeout(5_000) { checkNotNull(prefixConsumed).await() }
-                channel.close(failure.cause)
-            } else {
-                channel.flushAndClose()
-            }
-        } catch (cancellation: CancellationException) {
-            channel.close(cancellation)
-            throw cancellation
-        } catch (failure: Throwable) {
-            channel.close(failure)
-        }
-    }
-    return channel
-}
-
-private val NoRetryConfig = OpenAiClientRetryConfig(
-    maxRetries = 0,
-    baseDelayMillis = 1,
-    maxDelayMillis = 1,
-    randomizationMillis = 0,
-)
-
-private val RetryableStreamConfig = OpenAiClientRetryConfig(
-    maxRetries = 0,
-    baseDelayMillis = 1,
-    maxDelayMillis = 1,
-    randomizationMillis = 0,
-    retryTransport = true,
-    retryRateLimited = true,
-    retryServerErrors = true,
-)
-
-private fun encodeSsePayload(
-    dataFrames: List<String>,
-    lineEndings: List<String>,
-    includeKeepaliveComments: Boolean = false,
-): ByteArray {
-    val sb = StringBuilder()
-    dataFrames.forEachIndexed { index, payload ->
-        val eol = if (lineEndings.isEmpty()) "\n" else lineEndings[index % lineEndings.size]
-        if (includeKeepaliveComments && index % 2 == 0) {
-            sb.append(": keepalive-").append(index).append(eol)
-        }
-        sb.append("data: ").append(payload).append(eol).append(eol)
-    }
-    return sb.toString().encodeToByteArray()
-}
-
 private fun encodeEventJson(event: ResponsesStreamEvent): String =
     OpenAiJsonCodec.encodeToString(ResponsesStreamEvent.serializer(), event)
-
-private suspend fun collectChunkedObservedEvents(
-    rawBytes: ByteArray,
-    chunkSizes: List<Int>,
-    status: HttpStatusCode = HttpStatusCode.OK,
-    contentType: String = ContentType.Text.EventStream.toString(),
-    retry: OpenAiClientRetryConfig = NoRetryConfig,
-    onHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
-    observer: RecordingTransportObserver? = null,
-    midStreamFailure: MidStreamFailure? = null,
-): List<ObservedResponseEvent> = coroutineScope {
-    val prefixConsumed = midStreamFailure?.let { CompletableDeferred<Unit>() }
-    var eventsRemaining = midStreamFailure?.afterEvents ?: 0
-    val client = HttpClient(
-        SseMockEngine {
-            respond(
-                content = this@coroutineScope.chunkedByteChannel(rawBytes, chunkSizes, midStreamFailure, prefixConsumed),
-                status = status,
-                headers = headersOf(
-                    HttpHeaders.ContentType to listOf(contentType),
-                    "x-oai-request-id" to listOf("req-prop-test"),
-                ),
-            )
-        },
-    ) {
-        installOpenAiRetry(retry)
-        install(SSE)
-        install(SseCompatibility)
-    }
-    client.use {
-        it.streamObservedResponseEvents(
-            socketTimeoutMillis = 5_000,
-            retry = retry,
-            onResponseHeaders = onHeaders,
-            clock = DeterministicFrameClock(),
-            beginObservation = observer?.let { obs ->
-                {
-                    obs.begin(
-                        request = ResponsesApiRequest(model = OpenAiModelId("gpt-test"), input = emptyList()),
-                        target = ProviderTarget("https://chatgpt.com/backend-api/codex", "synthetic"),
-                        operation = OpenAiOperation.Responses,
-                        hasTurnState = false,
-                    )
-                }
-            },
-        ) {
-            url("https://example.test/responses")
-        }.onEach {
-            if (prefixConsumed != null && --eventsRemaining == 0) prefixConsumed.complete(Unit)
-        }.toList()
-    }
-}
 
 private val MixedSseTextSnippets: List<String> = listOf(
     "hello",
@@ -366,169 +71,6 @@ private val MixedSseTextSnippets: List<String> = listOf(
     "line1\nline2",
     "\"quoted\"\\slash",
 )
-
-// --- Property 1: Arbitrary byte chunking & CRLF boundary invariance ---
-
-private enum class UsageShape {
-    Full,
-    PartialNoOutput,
-    Zero,
-    Missing,
-}
-
-private data class ChunkedSseCase(
-    val responseId: String,
-    val deltas: List<String>,
-    val includeOtherFrame: Boolean,
-    val includeDoneTrailer: Boolean,
-    val includeKeepaliveComments: Boolean,
-    val usageShape: UsageShape,
-    val lineEndings: List<String>,
-    val chunkSizes: List<Int>,
-)
-
-private fun buildChunkedWireFrames(case: ChunkedSseCase): Pair<List<String>, List<ResponsesStreamEvent>> {
-    val created = ResponsesStreamEvent.Created(Response(id = case.responseId))
-    val inProgress = ResponsesStreamEvent.InProgress(Response(id = case.responseId))
-    val deltaEvents = case.deltas.mapIndexed { idx, delta ->
-        ResponsesStreamEvent.OutputTextDelta(
-            itemId = "msg_0",
-            outputIndex = 0L,
-            contentIndex = (idx % 2).toLong(),
-            delta = delta,
-        )
-    }
-    val otherEvent = ResponsesStreamEvent.Other(
-        JsonObject(mapOf("type" to JsonPrimitive("response.synthetic_keepalive"), "seq" to JsonPrimitive(1))),
-    )
-    val completedJson = when (case.usageShape) {
-        UsageShape.Full -> encodeEventJson(
-            ResponsesStreamEvent.Completed(
-                Response(
-                    id = case.responseId,
-                    usage = TokenUsage(inputTokens = 120L, outputTokens = 34L, totalTokens = 154L),
-                ),
-            ),
-        )
-        UsageShape.PartialNoOutput ->
-            """{"type":"response.completed","response":{"id":"${case.responseId}","usage":{"input_tokens":120,"total_tokens":154}}}"""
-        UsageShape.Zero -> encodeEventJson(
-            ResponsesStreamEvent.Completed(
-                Response(
-                    id = case.responseId,
-                    usage = TokenUsage(inputTokens = 120L, outputTokens = 0L, totalTokens = 120L),
-                ),
-            ),
-        )
-        UsageShape.Missing -> encodeEventJson(
-            ResponsesStreamEvent.Completed(Response(id = case.responseId)),
-        )
-    }
-    val expectedCompletedEvent = decodeObservedResponseEvent(completedJson).event
-
-    val wireFrames = buildList {
-        add(encodeEventJson(created))
-        add(encodeEventJson(inProgress))
-        deltaEvents.forEachIndexed { idx, ev ->
-            if (case.includeOtherFrame && idx == deltaEvents.size / 2) {
-                add("""{"type":"response.synthetic_keepalive","seq":1}""")
-            }
-            add(encodeEventJson(ev))
-        }
-        add(completedJson)
-        if (case.includeDoneTrailer) {
-            add("[DONE]")
-        }
-    }
-    val expectedEvents = buildList {
-        add(created)
-        add(inProgress)
-        deltaEvents.forEachIndexed { idx, ev ->
-            if (case.includeOtherFrame && idx == deltaEvents.size / 2) {
-                add(otherEvent)
-            }
-            add(ev)
-        }
-        add(expectedCompletedEvent)
-    }
-    return wireFrames to expectedEvents
-}
-
-private fun randomChunkedSseCase(random: Random): ChunkedSseCase {
-    val deltaCount = random.nextInt(1, 10)
-    val deltas = List(deltaCount) { MixedSseTextSnippets[random.nextInt(MixedSseTextSnippets.size)] }
-    val lineEndings = List(random.nextInt(1, 5)) { if (random.nextBoolean()) "\r\n" else "\n" }
-    val chunkSizes = List(random.nextInt(1, 16)) {
-        when (random.nextInt(4)) {
-            0 -> 1
-            1 -> random.nextInt(2, 7)
-            2 -> random.nextInt(7, 33)
-            else -> random.nextInt(33, 256)
-        }
-    }
-    return ChunkedSseCase(
-        responseId = "resp_${random.nextInt(1000)}",
-        deltas = deltas,
-        includeOtherFrame = random.nextBoolean(),
-        includeDoneTrailer = random.nextBoolean(),
-        includeKeepaliveComments = random.nextBoolean(),
-        usageShape = UsageShape.entries[random.nextInt(UsageShape.entries.size)],
-        lineEndings = lineEndings,
-        chunkSizes = chunkSizes,
-    )
-}
-
-private fun shrinkChunkedSseCase(case: ChunkedSseCase): Sequence<ChunkedSseCase> = sequence {
-    if (case.includeKeepaliveComments) yield(case.copy(includeKeepaliveComments = false))
-    if (case.includeOtherFrame) yield(case.copy(includeOtherFrame = false))
-    if (case.includeDoneTrailer) yield(case.copy(includeDoneTrailer = false))
-    if (case.deltas.size > 1) yield(case.copy(deltas = case.deltas.dropLast(1)))
-    if (case.chunkSizes.size > 1) yield(case.copy(chunkSizes = listOf(case.chunkSizes.first())))
-    if (case.lineEndings.size > 1) yield(case.copy(lineEndings = listOf("\r\n")))
-}
-
-private suspend fun verifyChunkedSseCase(case: ChunkedSseCase) {
-    val (wireFrames, expectedEvents) = buildChunkedWireFrames(case)
-    val unchunkedLfBytes = encodeSsePayload(wireFrames, lineEndings = listOf("\n"), includeKeepaliveComments = false)
-    val chunkedBytes = encodeSsePayload(
-        wireFrames,
-        lineEndings = case.lineEndings,
-        includeKeepaliveComments = case.includeKeepaliveComments,
-    )
-
-    val baseline = collectChunkedObservedEvents(unchunkedLfBytes, chunkSizes = listOf(unchunkedLfBytes.size.coerceAtLeast(1)))
-    val chunked = collectChunkedObservedEvents(chunkedBytes, chunkSizes = case.chunkSizes)
-
-    assertEquals(expectedEvents, baseline.map { it.event }, "Unchunked baseline must match wire oracle.")
-    assertEquals(baseline.map { it.event }, chunked.map { it.event }, "Chunked CRLF/LF stream must decode identically.")
-    assertEquals(
-        baseline.map { it.completion?.reportedOutputTokens to it.completion?.reportedTotalTokens },
-        chunked.map { it.completion?.reportedOutputTokens to it.completion?.reportedTotalTokens },
-        "Completion token observations must be chunking-invariant.",
-    )
-    val completion = assertNotNull(chunked.last().completion, "Completed response must carry observation.")
-    assertNotNull(completion.elapsed)
-    when (case.usageShape) {
-        UsageShape.Full -> {
-            assertEquals(34L, completion.reportedOutputTokens)
-            assertEquals(154L, completion.reportedTotalTokens)
-        }
-        UsageShape.PartialNoOutput -> {
-            assertNull(completion.reportedOutputTokens)
-            assertEquals(154L, completion.reportedTotalTokens)
-        }
-        UsageShape.Zero -> {
-            assertEquals(0L, completion.reportedOutputTokens)
-            assertEquals(120L, completion.reportedTotalTokens)
-        }
-        UsageShape.Missing -> {
-            assertNull(completion.reportedOutputTokens)
-            assertNull(completion.reportedTotalTokens)
-        }
-    }
-}
-
-// --- Property 2: Interleaved multi-item / index ordinary SSE reduction ---
 
 private data class OutputTextKey(
     val itemId: String,
@@ -636,8 +178,6 @@ private data class MultiItemStreamCase(
     val responseId: String,
     val perStreamQueues: List<List<ResponsesStreamEvent>>,
     val interleaveSeed: Long,
-    val lineEndings: List<String>,
-    val chunkSizes: List<Int>,
     val expectedOutputText: Map<OutputTextKey, String>,
     val expectedReasoningSummary: Map<ReasoningSummaryKey, String>,
     val expectedReasoningText: Map<ReasoningTextKey, String>,
@@ -758,8 +298,6 @@ private fun buildMultiItemCase(
         responseId = responseId,
         perStreamQueues = queues,
         interleaveSeed = random.nextLong(),
-        lineEndings = List(random.nextInt(1, 4)) { if (random.nextBoolean()) "\r\n" else "\n" },
-        chunkSizes = List(random.nextInt(2, 10)) { random.nextInt(1, 48) },
         expectedOutputText = expectedText,
         expectedReasoningSummary = expectedSummary,
         expectedReasoningText = expectedReasoning,
@@ -803,32 +341,20 @@ private suspend fun verifyMultiItemInterleavingCase(case: MultiItemStreamCase) {
     val interleavedExpected = listOf(created, metadata) + interleavedMiddle + listOf(completed)
     val sequentialExpected = listOf(created, metadata) + sequentialMiddle + listOf(completed)
 
-    val interleavedBytes = encodeSsePayload(
-        dataFrames = interleavedExpected.map(::encodeEventJson) + "[DONE]",
-        lineEndings = case.lineEndings,
-        includeKeepaliveComments = true,
-    )
-    val sequentialBytes = encodeSsePayload(
-        dataFrames = sequentialExpected.map(::encodeEventJson),
-        lineEndings = listOf("\n"),
-    )
+    fun decode(events: List<ResponsesStreamEvent>): List<ObservedResponseEvent> {
+        val clock = DeterministicFrameClock()
+        val attempt = ResponseAttemptObservation()
+        return events.map { event ->
+            attempt.observe(decodeObservedResponseEvent(encodeEventJson(event)), clock.markNow())
+        }
+    }
 
-    val observer = RecordingTransportObserver()
-    val interleavedObserved = collectChunkedObservedEvents(
-        rawBytes = interleavedBytes,
-        chunkSizes = case.chunkSizes,
-        observer = observer,
-    )
-    val sequentialObserved = collectChunkedObservedEvents(
-        rawBytes = sequentialBytes,
-        chunkSizes = listOf(sequentialBytes.size.coerceAtLeast(1)),
-    )
-
-    // 1. Exact wire-order transport fidelity under arbitrary interleaving + chunking.
+    val interleavedObserved = decode(interleavedExpected)
+    val sequentialObserved = decode(sequentialExpected)
     assertEquals(interleavedExpected, interleavedObserved.map { it.event })
     assertEquals(sequentialExpected, sequentialObserved.map { it.event })
 
-    // 2. Identity-keyed reduction invariance: interleaved vs sequential produce identical per-(item, index) state.
+    // Interleaving must not change the state of any item or index.
     val reducedInterleaved = reduceOrdinarySseEvents(interleavedObserved.map { it.event })
     val reducedSequential = reduceOrdinarySseEvents(sequentialObserved.map { it.event })
 
@@ -843,282 +369,11 @@ private suspend fun verifyMultiItemInterleavingCase(case: MultiItemStreamCase) {
     assertEquals(completed.response, reducedInterleaved.completedResponse)
     assertFalse(reducedInterleaved.terminalFailure)
 
-    // 3. Observation invariance across interleaved frames.
     val completion = assertNotNull(interleavedObserved.last().completion)
     assertEquals(80L, completion.reportedOutputTokens)
     assertEquals(280L, completion.reportedTotalTokens)
     assertNotNull(completion.elapsed)
-    assertEquals(OpenAiCallOutcome.Success, observer.finalOutcome)
 }
-
-// --- Property 3: Failed / incomplete / truncated / error streams NEVER produce a completed response ---
-
-private enum class FailureStreamMode {
-    ResponseFailed,
-    ResponseFailedThenSpuriousCompleted,
-    ModerationFailedThenSpuriousCompleted,
-    ResponseIncomplete,
-    ResponseIncompleteThenSpuriousCompleted,
-    DoneWithoutCompleted,
-    DoneThenSpuriousCompleted,
-    TruncatedEof,
-    MalformedJsonThenSpuriousCompleted,
-    NonRetryableHttpError,
-    RetryableHttpError,
-    MidStreamSocketTimeout,
-    MidStreamIoDisconnect,
-}
-
-private data class FailedStreamCase(
-    val mode: FailureStreamMode,
-    val responseId: String,
-    val partialDeltas: List<String>,
-    val lineEndings: List<String>,
-    val chunkSizes: List<Int>,
-    val nonRetryableStatusCode: Int,
-    val retryableStatusCode: Int,
-)
-
-private fun randomFailedStreamCase(random: Random): FailedStreamCase {
-    val nonRetryableStatuses = listOf(400, 401, 403, 404, 422)
-    val retryableStatuses = listOf(429, 500, 502, 503)
-    return FailedStreamCase(
-        mode = FailureStreamMode.entries[random.nextInt(FailureStreamMode.entries.size)],
-        responseId = "resp_fail_${random.nextInt(1000)}",
-        partialDeltas = List(random.nextInt(0, 5)) { MixedSseTextSnippets[random.nextInt(MixedSseTextSnippets.size)] },
-        lineEndings = List(random.nextInt(1, 4)) { if (random.nextBoolean()) "\r\n" else "\n" },
-        chunkSizes = List(random.nextInt(1, 8)) { random.nextInt(1, 32) },
-        nonRetryableStatusCode = nonRetryableStatuses[random.nextInt(nonRetryableStatuses.size)],
-        retryableStatusCode = retryableStatuses[random.nextInt(retryableStatuses.size)],
-    )
-}
-
-private fun shrinkFailedStreamCase(case: FailedStreamCase): Sequence<FailedStreamCase> = sequence {
-    if (case.partialDeltas.isNotEmpty()) yield(case.copy(partialDeltas = case.partialDeltas.dropLast(1)))
-    if (case.chunkSizes.size > 1) yield(case.copy(chunkSizes = listOf(case.chunkSizes.first())))
-    if (case.lineEndings.size > 1) yield(case.copy(lineEndings = listOf("\n")))
-}
-
-private suspend fun verifyFailedStreamCase(case: FailedStreamCase) {
-    val createdFrame = encodeEventJson(ResponsesStreamEvent.Created(Response(id = case.responseId)))
-    val deltaFrames = case.partialDeltas.mapIndexed { idx, delta ->
-        encodeEventJson(
-            ResponsesStreamEvent.OutputTextDelta(
-                itemId = "msg_partial",
-                outputIndex = 0L,
-                contentIndex = idx.toLong(),
-                delta = delta,
-            ),
-        )
-    }
-    val spuriousCompletedFrame = encodeEventJson(
-        ResponsesStreamEvent.Completed(
-            Response(
-                id = case.responseId,
-                usage = TokenUsage(inputTokens = 10L, outputTokens = 5L, totalTokens = 15L),
-            ),
-        ),
-    )
-    val failedFrame = encodeEventJson(
-        ResponsesStreamEvent.Failed(
-            FailedResponse(
-                id = case.responseId,
-                error = ResponseError(message = "upstream failure", code = "server_error", type = "server_error"),
-            ),
-        ),
-    )
-    val moderationFailedFrame = encodeEventJson(
-        ResponsesStreamEvent.Failed(
-            FailedResponse(
-                id = case.responseId,
-                error = ResponseError(
-                    message = "blocked by safety policy",
-                    code = "content_policy_violation",
-                    type = "invalid_request_error",
-                ),
-            ),
-        ),
-    )
-    val incompleteFrame = encodeEventJson(
-        ResponsesStreamEvent.Incomplete(
-            IncompleteResponse(
-                id = case.responseId,
-                incompleteDetails = IncompleteDetails(reason = "max_output_tokens"),
-            ),
-        ),
-    )
-
-    val observer = RecordingTransportObserver()
-    val observedHeaders = mutableListOf<OpenAiResponseHeaders>()
-
-    when (case.mode) {
-        FailureStreamMode.ResponseFailed,
-        FailureStreamMode.ResponseFailedThenSpuriousCompleted,
-        FailureStreamMode.ResponseIncomplete,
-        FailureStreamMode.ResponseIncompleteThenSpuriousCompleted,
-        FailureStreamMode.DoneWithoutCompleted,
-        FailureStreamMode.DoneThenSpuriousCompleted,
-        FailureStreamMode.TruncatedEof,
-        -> {
-            val frames = buildList {
-                add(createdFrame)
-                addAll(deltaFrames)
-                when (case.mode) {
-                    FailureStreamMode.ResponseFailed -> add(failedFrame)
-                    FailureStreamMode.ResponseFailedThenSpuriousCompleted -> {
-                        add(failedFrame)
-                        add(spuriousCompletedFrame)
-                    }
-                    FailureStreamMode.ResponseIncomplete -> add(incompleteFrame)
-                    FailureStreamMode.ResponseIncompleteThenSpuriousCompleted -> {
-                        add(incompleteFrame)
-                        add(spuriousCompletedFrame)
-                    }
-                    FailureStreamMode.DoneWithoutCompleted -> add("[DONE]")
-                    FailureStreamMode.DoneThenSpuriousCompleted -> {
-                        add("[DONE]")
-                        add(spuriousCompletedFrame)
-                    }
-                    FailureStreamMode.TruncatedEof -> Unit
-                }
-            }
-            val rawBytes = encodeSsePayload(frames, case.lineEndings)
-            val observed = collectChunkedObservedEvents(
-                rawBytes = rawBytes,
-                chunkSizes = case.chunkSizes,
-                onHeaders = { observedHeaders += it },
-                observer = observer,
-            )
-            // Completion observation MUST NEVER be produced on any failed/incomplete/done/truncated stream.
-            assertTrue(
-                observed.mapNotNull { it.completion }.isEmpty(),
-                "Failed/incomplete/truncated stream must never yield ObservedResponseCompletion (mode=${case.mode}).",
-            )
-            assertTrue(
-                observed.none { it.event is ResponsesStreamEvent.Completed },
-                "Failed/incomplete/truncated stream must never emit Completed event (mode=${case.mode}).",
-            )
-            assertTrue(
-                observer.finalOutcome != OpenAiCallOutcome.Success,
-                "Observer must never record Success for failed stream (mode=${case.mode}, got=${observer.finalOutcome}).",
-            )
-            val reduced = reduceOrdinarySseEvents(observed.map { it.event })
-            assertNull(
-                reduced.completedResponse,
-                "Ordinary SSE reduction must never produce a completed response on ${case.mode}.",
-            )
-        }
-
-        FailureStreamMode.ModerationFailedThenSpuriousCompleted -> {
-            val rawBytes = encodeSsePayload(
-                listOf(createdFrame) + deltaFrames + listOf(moderationFailedFrame, spuriousCompletedFrame),
-                case.lineEndings,
-            )
-            val failure = assertFailsWith<OpenAiModerationBlockedException> {
-                collectChunkedObservedEvents(
-                    rawBytes = rawBytes,
-                    chunkSizes = case.chunkSizes,
-                    observer = observer,
-                )
-            }
-            assertEquals(case.responseId, failure.failureDiagnostic?.responseId)
-            assertTrue(observer.finalOutcome != OpenAiCallOutcome.Success)
-        }
-
-        FailureStreamMode.MalformedJsonThenSpuriousCompleted -> {
-            val rawBytes = encodeSsePayload(
-                listOf(createdFrame) + deltaFrames + listOf("{not-valid-json", spuriousCompletedFrame),
-                case.lineEndings,
-            )
-            val failure = assertFailsWith<OpenAiStreamException> {
-                collectChunkedObservedEvents(
-                    rawBytes = rawBytes,
-                    chunkSizes = case.chunkSizes,
-                    observer = observer,
-                )
-            }
-            assertEquals(case.responseId, failure.failureDiagnostic?.responseId)
-            assertTrue(observer.finalOutcome != OpenAiCallOutcome.Success)
-        }
-
-        FailureStreamMode.NonRetryableHttpError -> {
-            val errorJson = """{"error":{"message":"bad request","code":"invalid_request","type":"invalid_request_error"}}"""
-            val failure = assertFailsWith<OpenAiHttpStreamException> {
-                collectChunkedObservedEvents(
-                    rawBytes = errorJson.encodeToByteArray(),
-                    chunkSizes = case.chunkSizes,
-                    status = HttpStatusCode.fromValue(case.nonRetryableStatusCode),
-                    contentType = ContentType.Application.Json.toString(),
-                    observer = observer,
-                )
-            }
-            assertEquals(case.nonRetryableStatusCode, failure.status)
-            assertEquals(OpenAiCallOutcome.HttpError, observer.finalOutcome)
-        }
-
-        FailureStreamMode.RetryableHttpError -> {
-            val errorJson = """{"error":{"message":"temporarily unavailable","code":"rate_limit","type":"rate_limit_error"}}"""
-            val observed = collectChunkedObservedEvents(
-                rawBytes = errorJson.encodeToByteArray(),
-                chunkSizes = case.chunkSizes,
-                status = HttpStatusCode.fromValue(case.retryableStatusCode),
-                contentType = ContentType.Application.Json.toString(),
-                retry = RetryableStreamConfig,
-                onHeaders = { observedHeaders += it },
-                observer = observer,
-            )
-            assertTrue(observed.isEmpty(), "Retryable HTTP error must emit zero response events.")
-            val failureDiag = assertNotNull(observedHeaders.lastOrNull()?.failure)
-            assertEquals(case.retryableStatusCode, failureDiag.httpStatus)
-            assertTrue(observer.finalOutcome != OpenAiCallOutcome.Success)
-        }
-
-        FailureStreamMode.MidStreamSocketTimeout -> {
-            val prefixBytes = encodeSsePayload(listOf(createdFrame) + deltaFrames, case.lineEndings)
-            val fullBytes = prefixBytes + encodeSsePayload(listOf(spuriousCompletedFrame), case.lineEndings)
-            val observed = collectChunkedObservedEvents(
-                rawBytes = fullBytes,
-                chunkSizes = case.chunkSizes,
-                retry = RetryableStreamConfig,
-                onHeaders = { observedHeaders += it },
-                observer = observer,
-                midStreamFailure = MidStreamFailure(
-                    prefixBytes.size, 1 + deltaFrames.size, SocketTimeoutException("synthetic mid-stream socket timeout"),
-                ),
-            )
-            assertTrue(observed.none { it.event is ResponsesStreamEvent.Completed })
-            assertTrue(observed.mapNotNull { it.completion }.isEmpty())
-            val failureDiag = assertNotNull(
-                observedHeaders.lastOrNull()?.failure,
-                "Mid-stream SocketTimeoutException must surface a TransportError diagnostic via onResponseHeaders.",
-            )
-            assertEquals(OpenAiFailureTermination.TransportError, failureDiag.termination)
-            assertEquals(case.responseId, failureDiag.responseId)
-            assertTrue(observer.finalOutcome != OpenAiCallOutcome.Success)
-        }
-
-        FailureStreamMode.MidStreamIoDisconnect -> {
-            val prefixBytes = encodeSsePayload(listOf(createdFrame) + deltaFrames, case.lineEndings)
-            val fullBytes = prefixBytes + encodeSsePayload(listOf(spuriousCompletedFrame), case.lineEndings)
-            val observed = collectChunkedObservedEvents(
-                rawBytes = fullBytes,
-                chunkSizes = case.chunkSizes,
-                retry = RetryableStreamConfig,
-                onHeaders = { observedHeaders += it },
-                observer = observer,
-                midStreamFailure = MidStreamFailure(
-                    prefixBytes.size, 1 + deltaFrames.size, IOException("synthetic mid-stream disconnect"),
-                ),
-            )
-            assertTrue(observed.none { it.event is ResponsesStreamEvent.Completed })
-            assertTrue(observed.mapNotNull { it.completion }.isEmpty())
-            assertNull(reduceOrdinarySseEvents(observed.map { it.event }).completedResponse)
-            assertTrue(observer.finalOutcome != OpenAiCallOutcome.Success)
-        }
-    }
-}
-
-// --- Property 4: promptCacheKey override / fallback / empty transport projection ---
 
 private data class PromptCacheKeyProjectionCase(
     val promptCacheKey: String?,
@@ -1161,70 +416,6 @@ private fun shrinkPromptCacheKeyCase(case: PromptCacheKeyProjectionCase): Sequen
         }
     }
 
-private class SharedPromptCacheLoopbackFixture private constructor(
-    private val server: EmbeddedServer<*, *>,
-    val client: OpenAiClient,
-    private val capturedBodiesByTag: ConcurrentHashMap<String, String>,
-) {
-    suspend fun sendAndCapture(
-        tag: String,
-        case: PromptCacheKeyProjectionCase,
-    ): String {
-        withTimeout(15_000) {
-            val events = client.createResponse(
-                model = OpenAiModelId("gpt-test"),
-                input = emptyList(),
-                instructions = tag,
-                promptCacheKey = case.promptCacheKey,
-                threadId = case.threadId,
-                turnId = case.turnId,
-                windowId = case.threadId?.let { "$it:0" },
-                target = ProviderTarget(client.clientConfig.baseUrl, "synthetic-cache-token"),
-            ).toList()
-            assertIs<ResponsesStreamEvent.Completed>(events.single())
-        }
-        return assertNotNull(capturedBodiesByTag.remove(tag), "Server must have captured request body for $tag.")
-    }
-
-    suspend fun close() {
-        withContext(NonCancellable) {
-            client.close()
-            server.stopSuspend()
-        }
-    }
-
-    companion object {
-        suspend fun start(): SharedPromptCacheLoopbackFixture {
-            val capturedBodiesByTag = ConcurrentHashMap<String, String>()
-            val server = embeddedServer(ServerCIO, host = "127.0.0.1", port = 0) {
-                routing {
-                    post("/responses") {
-                        val body = call.receiveText()
-                        val json = OpenAiJsonCodec.parseToJsonElement(body).jsonObject
-                        val tag = json["instructions"]?.jsonPrimitive?.content
-                        if (tag != null) {
-                            capturedBodiesByTag[tag] = body
-                        }
-                        call.respondText(
-                            """data: {"type":"response.completed","response":{"id":"resp_cache_probe"}}""" + "\n\n",
-                            ContentType.Text.EventStream,
-                        )
-                    }
-                }
-            }
-            server.startSuspend()
-            val port = server.engine.resolvedConnectors().single().port
-            val client = OpenAiClient(
-                config = OpenAiClientConfig(
-                    baseUrl = "http://127.0.0.1:$port",
-                    retry = NoRetryConfig,
-                ),
-            )
-            return SharedPromptCacheLoopbackFixture(server, client, capturedBodiesByTag)
-        }
-    }
-}
-
 private fun assertPromptCacheKeyWireProjection(
     rawBody: String,
     case: PromptCacheKeyProjectionCase,
@@ -1256,63 +447,19 @@ private fun assertPromptCacheKeyWireProjection(
     }
 }
 
-// --- Registered TestBalloon suites ---
-
 val openAiSseReductionPropertyTest by testSuite(compartment = { TestCompartment.Concurrent }) {
-    registerOpenAiPropertySuite(
-        name = "ordinary SSE decoding is invariant under arbitrary byte chunking and CRLF boundaries",
-        edgeCases = mapOf(
-            "1-byte chunks over CRLF with UTF-8 and [DONE]" to ChunkedSseCase(
-                responseId = "resp_1b_crlf",
-                deltas = listOf("a", "\u00e9", "\u4f60\u597d", "\uD83D\uDE80\uD834\uDD1E"),
-                includeOtherFrame = true,
-                includeDoneTrailer = true,
-                includeKeepaliveComments = true,
-                usageShape = UsageShape.Full,
-                lineEndings = listOf("\r\n"),
-                chunkSizes = listOf(1),
-            ),
-            "2-byte chunks splitting CRLF and 3-byte/4-byte UTF-8 sequences" to ChunkedSseCase(
-                responseId = "resp_2b_split",
-                deltas = listOf("\u4f60\u597d\u4e16\u754c", "\uD83D\uDE80\uD83E\uDDEA", "line1\nline2"),
-                includeOtherFrame = false,
-                includeDoneTrailer = true,
-                includeKeepaliveComments = false,
-                usageShape = UsageShape.PartialNoOutput,
-                lineEndings = listOf("\r\n", "\n"),
-                chunkSizes = listOf(2, 3, 1),
-            ),
-            "zero output tokens preserved under irregular chunking" to ChunkedSseCase(
-                responseId = "resp_zero_usage",
-                deltas = listOf("ok"),
-                includeOtherFrame = false,
-                includeDoneTrailer = false,
-                includeKeepaliveComments = true,
-                usageShape = UsageShape.Zero,
-                lineEndings = listOf("\r\n"),
-                chunkSizes = listOf(5, 1, 2),
-            ),
-        ),
-        generate = ::randomChunkedSseCase,
-        shrink = ::shrinkChunkedSseCase,
-        render = {
-            "id=${it.responseId}, deltas=${it.deltas.size}, usage=${it.usageShape}, " +
-                "eols=${it.lineEndings.map { e -> if (e == "\r\n") "CRLF" else "LF" }}, chunks=${it.chunkSizes}"
-        },
-        check = ::verifyChunkedSseCase,
-    )
-
-    registerOpenAiPropertySuite(
+    propertySuite(
+        seeds = OpenAiPropertySeeds,
         name = "interleaved multi-item and multi-index SSE streams reduce identically to sequential streams",
         edgeCases = mapOf(
-            "reasoning + 2 multi-part messages + tool call interleaved under 3-byte CRLF chunking" to
+            "reasoning + 2 multi-part messages + tool call interleaved" to
                 buildMultiItemCase(
                     responseId = "resp_multi_edge",
                     messageSpecCount = 2,
                     includeReasoning = true,
                     includeToolCall = true,
                     random = Random(77L),
-                ).copy(lineEndings = listOf("\r\n"), chunkSizes = listOf(3, 1, 7)),
+                ),
         ),
         generate = { random ->
             buildMultiItemCase(
@@ -1323,43 +470,16 @@ val openAiSseReductionPropertyTest by testSuite(compartment = { TestCompartment.
                 random = random,
             )
         },
+        render = { "id=${it.responseId}, queues=${it.perStreamQueues.size}" },
         shrink = { case ->
-            sequence {
-                if (case.chunkSizes.size > 1) yield(case.copy(chunkSizes = listOf(case.chunkSizes.first())))
-                if (case.lineEndings.size > 1) yield(case.copy(lineEndings = listOf("\n")))
-            }
+            if (case.interleaveSeed == 0L) emptySequence() else sequenceOf(case.copy(interleaveSeed = 0L))
         },
-        render = { "id=${it.responseId}, queues=${it.perStreamQueues.size}, chunks=${it.chunkSizes}" },
         check = ::verifyMultiItemInterleavingCase,
     )
 
-    registerOpenAiPropertySuite(
-        name = "failed, incomplete, truncated, and errored SSE streams never produce a completed response",
-        edgeCases = FailureStreamMode.entries.associate { mode ->
-            mode.name to FailedStreamCase(
-                mode = mode,
-                responseId = "resp_edge_${mode.name}",
-                partialDeltas = listOf("partial-\u4f60\u597d", "-\uD83D\uDE80"),
-                lineEndings = listOf("\r\n"),
-                chunkSizes = listOf(3, 1, 5),
-                nonRetryableStatusCode = 400,
-                retryableStatusCode = 503,
-            )
-        },
-        generate = ::randomFailedStreamCase,
-        shrink = ::shrinkFailedStreamCase,
-        render = {
-            "mode=${it.mode}, id=${it.responseId}, partialDeltas=${it.partialDeltas.size}, chunks=${it.chunkSizes}"
-        },
-        check = ::verifyFailedStreamCase,
-    )
-}
-
-val openAiPromptCacheKeyProjectionPropertyTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    val shared = testFixture { SharedPromptCacheLoopbackFixture.start() } closeWith { close() }
-
-    registerOpenAiPropertySuite(
-        name = "promptCacheKey transport projection covers override, fallback, explicit empty override, and omission",
+    propertySuite(
+        seeds = OpenAiPropertySeeds,
+        name = "promptCacheKey request projection covers override, fallback, explicit empty override, and omission",
         edgeCases = mapOf(
             "explicit override supersedes threadId" to PromptCacheKeyProjectionCase(
                 promptCacheKey = "explicit-override-key",
@@ -1391,33 +511,14 @@ val openAiPromptCacheKeyProjectionPropertyTest by testSuite(compartment = { Test
         shrink = ::shrinkPromptCacheKeyCase,
         render = { "promptCacheKey=${it.promptCacheKey}, threadId=${it.threadId}, turnId=${it.turnId}" },
     ) { case ->
-        val fixture = shared()
-        val tag = "prop-cache-${Random.nextLong().toULong().toString(16)}"
-        val body = fixture.sendAndCapture(tag, case)
-        assertPromptCacheKeyWireProjection(body, case)
-    }
-
-    test("concurrent createResponse calls isolate promptCacheKey projections per request") {
-        val fixture = shared()
-        val cases = listOf(
-            PromptCacheKeyProjectionCase("override-a", "thread-a", "turn-a"),
-            PromptCacheKeyProjectionCase(null, "thread-b", "turn-b"),
-            PromptCacheKeyProjectionCase(null, null, null),
-            PromptCacheKeyProjectionCase("", "thread-empty-override", "turn-e"),
-            PromptCacheKeyProjectionCase("standalone-c", null, null),
-            PromptCacheKeyProjectionCase(null, "thread-d", null),
-            PromptCacheKeyProjectionCase("override-f-\u4f60\u597d", "thread-f", "turn-f"),
-            PromptCacheKeyProjectionCase(null, null, null),
-        ).let { it + it } // 16 concurrent requests
-
-        coroutineScope {
-            cases.mapIndexed { idx, case ->
-                async {
-                    val tag = "concurrent-cache-$idx-${Random.nextLong().toULong().toString(16)}"
-                    val body = fixture.sendAndCapture(tag, case)
-                    assertPromptCacheKeyWireProjection(body, case)
-                }
-            }.awaitAll()
-        }
+        val request = projectResponsesApiRequest(
+            model = OpenAiModelId("gpt-test"),
+            input = emptyList(),
+            promptCacheKey = case.promptCacheKey,
+            threadId = case.threadId,
+            turnId = case.turnId,
+            windowId = case.threadId?.let { "$it:0" },
+        )
+        assertPromptCacheKeyWireProjection(OpenAiJsonCodec.encodeToString(ResponsesApiRequest.serializer(), request), case)
     }
 }

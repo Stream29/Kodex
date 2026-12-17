@@ -15,8 +15,7 @@ import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.*
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ProviderTarget
-import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -28,15 +27,13 @@ internal enum class MutantKind { None, BrokenTurnClockFence, ATrackAdvancesMainT
  * SUT harness for the X_a reference state machine.
  * Directly exercises `MutableKodexAgentStorage`, provider transitions, `ResponsesSwitchCodec`, and
  * `InMemoryTurnStore`. `applySafePointStep` drives `TurnStore` from harness code rather than a
- * production actor loop, so streaming, preemption, narrow-read spies, and real safe-point behavior
- * remain covered in dedicated suites.
+ * production actor loop.
  */
 internal class XaSut(
     val storage: MutableKodexAgentStorage,
     val turnStore: TurnStore,
     val provider: ResponsesLlmProvider,
     private val host: TestProviderHost,
-    private val client: OpenAiClient,
     private val budgetBox: MutableBudgetBox,
     private val mutant: MutantKind,
     private val settlementPreparer: SwitchPendingSettlementPreparer,
@@ -132,7 +129,7 @@ internal class XaSut(
                         host.requireActiveTurn()
                         host.currentFrontier().revertClock
                     } else storage.currentHead().revertClock
-                    storage.createAskUser(oracleAskQuestions(count + 1), OracleTimestamp, action.deliveryMode, epoch)
+                    storage.createAskUser(oracleAskQuestions(count + 1L), OracleTimestamp, action.deliveryMode, epoch)
                 }.fold(
                     onSuccess = { "ask_created:${it.askId.value}" },
                     onFailure = { err -> if (err is AskUserDisabledException) "ask_disabled" else throw err },
@@ -297,7 +294,7 @@ internal class XaSut(
         lastOutcome = "safepoint_dequeued:${claim.control.commandId}:${claim.control::class.simpleName}"
     }
 
-    fun close() = closeResources({ turnStore.close() }, { client.close() })
+    fun close() = turnStore.close()
 
     companion object {
         suspend fun create(mutant: MutantKind = MutantKind.None): XaSut {
@@ -329,14 +326,12 @@ internal class XaSut(
                 else -> baseStorage
             }
             val baseTurnStore = InMemoryTurnStore(leaseTtlMs = 60_000L, claimTtlMs = 60_000L, nowMs = { OracleTimestamp.toEpochMilliseconds() })
-            var client: OpenAiClient? = null
             try {
                 val turnStore: TurnStore = if (mutant == MutantKind.WrongSafePointQueueJump) WrongQueueJumpTurnStoreMutant(baseTurnStore) else baseTurnStore
                 val host = TestProviderHost(storage, OracleClock)
                 val budgetBox = MutableBudgetBox()
-                val createdClient = mockOpenAiClient().also { client = it }
                 val provider = testResponsesProvider(
-                    client = createdClient, toolSpecs = emptyList(),
+                    client = OfflineModelClient, toolSpecs = emptyList(),
                     providerResolver = { id ->
                         when (id) {
                             "provider-a", "provider-a-alias" -> ProviderExecutionTarget(id, ProviderTarget("https://upstream-a.invalid/v1", "token-a"), ResponsesCompactionMode.Disabled)
@@ -348,10 +343,10 @@ internal class XaSut(
                 )
                 val settlementPreparer = SwitchPendingSettlementPreparer { _, pending -> oracleSwitchSettlement(pending) }
                 return XaSut(
-                    storage, turnStore, provider, host, createdClient, budgetBox, mutant, settlementPreparer,
+                    storage, turnStore, provider, host, budgetBox, mutant, settlementPreparer,
                 )
             } catch (error: Throwable) {
-                try { closeResources({ baseTurnStore.close() }, { client?.close() }) } catch (cleanup: Throwable) { error.addSuppressed(cleanup) }
+                try { baseTurnStore.close() } catch (cleanup: Throwable) { error.addSuppressed(cleanup) }
                 throw error
             }
         }

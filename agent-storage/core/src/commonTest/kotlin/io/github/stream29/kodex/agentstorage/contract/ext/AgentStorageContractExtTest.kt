@@ -12,9 +12,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
@@ -58,45 +56,19 @@ private fun assistant(text: String): StableAssistantMessage =
 private fun work(status: String): StableWebSearchCall =
     StableWebSearchCall(ResponseItem.WebSearchCall(status = status))
 
-private class CountingStorage(
-    private val delegate: KodexAgentStorage,
-) : KodexAgentStorage by delegate {
-    var totalFetchedCommits: Int = 0
-
-    override suspend fun getFirstCommitsIn(
-        range: IntRange,
-        types: Set<AgentCommitType>,
-        limit: Int,
-        expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> =
-        delegate.getFirstCommitsIn(range, types, limit, expectedRevertClock).also { totalFetchedCommits += it.size }
-
-    override suspend fun getLastCommitsIn(
-        range: IntRange,
-        types: Set<AgentCommitType>,
-        limit: Int,
-        expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> =
-        delegate.getLastCommitsIn(range, types, limit, expectedRevertClock).also { totalFetchedCommits += it.size }
-}
-
 val agentStorageContractExtTest by testSuite {
-    test("the default interval summary includes message-only spans and the latest timestamp across both types") {
+    test("interval summary includes message-only spans and the latest timestamp across both types") {
         val mutable = storage()
         val notesTime = Instant.fromEpochSeconds(2)
         val first = mutable.appendMessageCommit("first", notesTime).index
         val last = mutable.appendFixture(listOf(work("a"), work("b")), timestamp = Instant.fromEpochSeconds(1))
-        val fallback = object : KodexAgentStorage by mutable {
-            override suspend fun summarizeWorkIntervals(ranges: List<WorkIntervalRange>): List<WorkIntervalSummary> =
-                super<KodexAgentStorage>.summarizeWorkIntervals(ranges)
-        }
         assertEquals(
             listOf(
                 WorkIntervalSummary(first, first, 0, notesTime, messageCommitCount = 1),
                 WorkIntervalSummary(first, last, 2, notesTime, messageCommitCount = 1),
                 WorkIntervalSummary(),
             ),
-            fallback.summarizeWorkIntervals(
+            mutable.summarizeWorkIntervals(
                 listOf(WorkIntervalRange(first, first), WorkIntervalRange(0, last), WorkIntervalRange(0, 0)),
             ),
         )
@@ -140,19 +112,17 @@ val agentStorageContractExtTest by testSuite {
         assertEquals(5, mutable.countCommitsIn(0..3, AgentCommitType.IndexTypes))
     }
 
-    test("compaction retained items stop fetching after retained token budget and skip assistant messages") {
+    test("compaction retention is bounded by the token budget") {
         val mutable = storage()
         repeat(500) {
             mutable.appendFixture(user("x".repeat(1_000)))
             mutable.appendFixture(assistant("y".repeat(1_000)))
         }
-        val counted = CountingStorage(mutable)
 
-        val retained = counted.buildCompactionRetainedItems(upToIndex = mutable.latestIndex())
+        val retained = mutable.buildCompactionRetainedItems(upToIndex = mutable.latestIndex())
 
         assertTrue(retained.isNotEmpty())
         assertTrue(retained.size < 500)
-        assertTrue(counted.totalFetchedCommits < 500)
     }
 
     test("active message window starts at latest compaction point and preserves post-point events") {

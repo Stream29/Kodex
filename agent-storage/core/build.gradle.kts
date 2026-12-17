@@ -22,7 +22,6 @@ kotlin {
         }
         commonTest.dependencies {
             implementation(project(":agent-storage-in-memory"))
-            implementation(libs.kotlinx.coroutines.test)
         }
     }
 }

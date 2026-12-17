@@ -8,5 +8,4 @@ configureWasmNodeCommand()
 kotlin {
     configureCompiler()
     configureFrontendTargets()
-    configureWasmBrowserKarma(project)
 }

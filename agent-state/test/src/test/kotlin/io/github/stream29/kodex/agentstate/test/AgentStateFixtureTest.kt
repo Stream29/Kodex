@@ -28,7 +28,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val agentStateFixtureTest by testSuite {
-    test("projects all eight durable phases, ignoring continuation metadata and fencing old history positions") {
+    test("projects durable phases, ignoring continuation metadata and fencing old history positions") {
         val fixture = AgentStateFixture(
             KodexAgentSettings(
                 cwd = AgentCwd("fixture", "."),
@@ -66,9 +66,9 @@ val agentStateFixtureTest by testSuite {
         fixture.append(UnstableSnapshot(emptyList()), StableWebSearchCall(ResponseItem.WebSearchCall(status = "completed")))
         assertEquals(AgentState.ToolCompleted, fixture.currentState())
         fixture.append(StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer))
-        assertEquals(AgentState.AssistantFinal, fixture.currentState())
+        assertEquals(AgentState.Completed.Success, fixture.currentState())
         fixture.append(StableContextCompaction(encryptedContent = "fixture"))
-        assertEquals(AgentState.Compacted, fixture.currentState())
+        assertEquals(AgentState.Resuming, fixture.currentState())
         assertEquals(AgentState.UserMessage, fixture.stateAt(user))
 
         val frontier = fixture.storage.currentMainTrackFrontier()

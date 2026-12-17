@@ -13,11 +13,9 @@ import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
-import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlin.time.Clock
 import kotlin.time.Instant
 
 /** In-process history read fixture, with atomically appended index groups and fenced reads. */
@@ -25,11 +23,10 @@ internal class HistoryTestStorage(initial: KodexAgentSettings? = null) : KodexAg
     private val mutex = Mutex()
     private val groups = mutableListOf<List<IndexedAgentCommit>>()
     val head = MutableStateFlow(TimelineHead(RevertClock(0), -1))
-    val publishedCore = MutableStateFlow<AgentSnapshotResult?>(null)
-    val projection = InMemoryHistoryProjectionPort(this, head, publishedCore = publishedCore)
+    val projection = InMemoryHistoryProjectionPort(this, head)
 
     init {
-        if (initial != null) append(listOf(initial), Clock.System.now())
+        if (initial != null) append(listOf(initial), Instant.fromEpochSeconds(0))
     }
 
     private fun append(commits: List<AgentCommit>, timestamp: Instant): Int {
@@ -45,19 +42,19 @@ internal class HistoryTestStorage(initial: KodexAgentSettings? = null) : KodexAg
 
     suspend fun initialize(settings: KodexAgentSettings) {
         mutex.withLock {
-            if (groups.isEmpty()) append(listOf(settings), Clock.System.now())
+            if (groups.isEmpty()) append(listOf(settings), Instant.fromEpochSeconds(0))
         }
     }
 
-    suspend fun commit(commit: AgentCommit, timestamp: Instant = Clock.System.now()): Int =
+    suspend fun commit(commit: AgentCommit, timestamp: Instant = Instant.fromEpochSeconds(0)): Int =
         commit(listOf(commit), timestamp)
 
-    suspend fun commit(commits: List<AgentCommit>, timestamp: Instant = Clock.System.now()): Int =
+    suspend fun commit(commits: List<AgentCommit>, timestamp: Instant = Instant.fromEpochSeconds(0)): Int =
         mutex.withLock { append(commits, timestamp) }
 
     suspend fun appendMessageCommit(
         message: String,
-        timestamp: Instant = Clock.System.now(),
+        timestamp: Instant = Instant.fromEpochSeconds(0),
         expectedRevertClock: RevertClock? = null,
     ): IndexedAgentCommit = mutex.withLock {
         verify(expectedRevertClock)

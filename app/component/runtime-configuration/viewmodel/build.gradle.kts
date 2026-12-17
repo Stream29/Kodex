@@ -3,7 +3,6 @@ plugins {
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-frontend")
     id("kodex.kmp-jvm")
-    id("kodex.kmp-tests")
 }
 
 kotlin {
@@ -16,6 +15,5 @@ kotlin {
             api(project(":rpc-models"))
             api(libs.kotlinx.coroutines.core)
         }
-        commonTest.dependencies { implementation(libs.kotlinx.coroutines.test) }
     }
 }

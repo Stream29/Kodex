@@ -34,19 +34,8 @@ kotlin {
             api(project(":utils-rpc-exception"))
             implementation(libs.kotlinx.io.core)
         }
-        nativeTest.dependencies {
-            implementation(project(":utils-ktor-client-ext"))
-            implementation(project(":utils-os-environment"))
-        }
-        if (providers.gradleProperty("fhpFixtureSmoke").isPresent) {
-            linuxX64Test {
-                kotlin.srcDirs("src/fhpSmokeTest/kotlin", "src/fhpLinuxX64Test/kotlin")
-            }
-        }
         commonTest.dependencies {
-            implementation(project(":utils-rpc-exception"))
             implementation(libs.kotlinx.coroutines.test)
-            implementation(libs.kotlinx.serialization.json)
         }
     }
 }

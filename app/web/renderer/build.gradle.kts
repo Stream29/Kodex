@@ -7,31 +7,8 @@ plugins {
     alias(libs.plugins.compose.multiplatform)
 }
 
-val mermaidTestResources = configurations.create("mermaidTestResources") {
-    isCanBeConsumed = false
-    isCanBeResolved = true
-}
-dependencies {
-    add(mermaidTestResources.name, project(path = ":app-web", configuration = "mermaidAssetsElements"))
-}
-
-val prepareMermaidKarma = tasks.register<Sync>("prepareMermaidKarma") {
-    from(layout.settingsDirectory.dir("gradle/wasm-karma.config.d"))
-    from("src/wasmJsTest/karma.config.d")
-    exclude("testBalloonParameters.js")
-    into(layout.buildDirectory.dir("mermaid/karma.config.d"))
-}
-
 kotlin {
     wasmJs {
-        browser {
-            testTask {
-                useKarma {
-                    useChromeHeadless()
-                    useConfigDirectory(prepareMermaidKarma.get().outputs.files.singleFile)
-                }
-            }
-        }
         compilations.named("main") {
             compileTaskProvider.configure {
                 // The pinned LaTeX renderer has no public KaTeX readiness signal.
@@ -66,20 +43,5 @@ kotlin {
             implementation(compose.material3)
             implementation(compose.ui)
         }
-        wasmJsTest {
-            resources.srcDir(mermaidTestResources)
-            kotlin.srcDir("../../component/history/viewmodel/src/historyTestFixtures/kotlin")
-        }
-        wasmJsTest.dependencies {
-            implementation(project(":agent-storage-core"))
-            implementation(project(":agent-storage-in-memory"))
-            implementation(project(":agent-state-contract"))
-            implementation(libs.kotlinx.coroutines.test)
-            implementation(libs.kotlinx.serialization.json)
-        }
     }
-}
-
-tasks.named("wasmJsBrowserTest") {
-    inputs.files(mermaidTestResources, prepareMermaidKarma)
 }

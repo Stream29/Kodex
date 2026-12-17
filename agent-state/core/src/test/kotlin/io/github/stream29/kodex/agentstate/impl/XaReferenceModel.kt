@@ -49,7 +49,7 @@ internal fun classifyTrack(commit: AgentCommit): TrackKind = when (commit) {
     is StableContextCompaction, is StableSummaryCompaction, is StableTurnAborted, is StableReasoning,
     is StableSpawnTerminal, is StableAwait, is StablePatch, is StableReadMedia, is StableFallbackJsonTool,
     is StableAcpToolCall, is StableInvalidToolCall, is StableServerToolSearch, is StableWebSearchCall,
-    is StableImageGenerationCall, is StableError,
+    is StableImageGenerationCall, is StableError, is StableAgentCompleted, is StableAgentReopened,
     -> TrackKind.HState
     is KodexAgentSettings, is StableContinuation, is StableContinuationInvalid, is StableSwitchHandoff -> TrackKind.HMeta
     is UnstableSnapshot -> TrackKind.P
@@ -714,5 +714,5 @@ internal fun oracleSwitchSettlement(pending: List<PendingRecord>): List<AgentCom
         }
     }
 
-internal fun oracleAskQuestions(id: Int) = RequestUserInputArgs(listOf(RequestUserInputQuestion("q-$id", "Q$id", "Proceed with $id?")))
-internal fun oracleAskResponse(id: Int) = RequestUserInputResponse(mapOf("q-$id" to RequestUserInputAnswer(answers = listOf("yes-$id"))))
+internal fun oracleAskQuestions(id: Long) = RequestUserInputArgs(listOf(RequestUserInputQuestion("q-$id", "Q$id", "Proceed with $id?")))
+internal fun oracleAskResponse(id: Long) = RequestUserInputResponse(mapOf("q-$id" to RequestUserInputAnswer(answers = listOf("yes-$id"))))

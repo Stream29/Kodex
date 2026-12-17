@@ -8,5 +8,4 @@ dependencies {
     api(project(":tool-core"))
     api(libs.kotlinx.schema.json)
     implementation(libs.kotlinx.serialization.json)
-    testImplementation(project(":openai-json-codec"))
 }

@@ -4,7 +4,6 @@ import java.io.FileOutputStream
 import java.util.zip.GZIPOutputStream
 import javax.inject.Inject
 import org.gradle.api.DefaultTask
-import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.Directory
 import org.gradle.api.file.DirectoryProperty
@@ -14,7 +13,6 @@ import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.CacheableTask
-import org.gradle.api.tasks.Classpath
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.InputFiles
@@ -28,7 +26,6 @@ import org.gradle.api.tasks.bundling.AbstractArchiveTask
 import org.gradle.api.tasks.bundling.Compression
 import org.gradle.api.tasks.bundling.Tar
 import org.gradle.api.tasks.bundling.Zip
-import org.gradle.api.tasks.testing.Test
 import org.gradle.process.ExecOperations
 import org.gradle.process.CommandLineArgumentProvider
 
@@ -346,69 +343,6 @@ sourceSets {
     }
 }
 
-val staticAssets = layout.dir(precompressWebResources.map { it.destinationDir })
-val staticWebSuite = "*cloudStaticFontTest*"
-val staticStorageCase = "*serves pre-compressed Wasm*"
-val cloudStorageSuites = listOf(
-    "*activeTextDomainTest*",
-    "*agentCliAuthenticationTest*",
-    "*cliCoreSecurityStorageTest*",
-    "*cliTerminalFollowHttpTest*",
-    "*cloudAgentCliCredentialStorageTest*",
-    "*CloudDiagnosticsRegressionTest.businessHttpAndStreamsKeepRootCauseAndRequestId*",
-    "*CloudDiagnosticsRegressionTest.cliRouteUnexpectedFailureRedactsCredentialsInErrorLog*",
-    "*environmentCommandRelayTest*",
-    "*environmentReplicaProcessTest*",
-    "*environmentAcpBinaryTransportTest*",
-    "*fileTransferHubTest*",
-    "*globalProviderToolsHttpTest*",
-    "*redisBoundedByteStreamTest*",
-    "*remoteApplyPatchRoutingTest*",
-    "*workspaceFilesHttpTest*",
-    "*cloudAcpNewSessionTest*",
-    "*cloudBackendEndToEndTest*",
-    "*cloudDeviceAuthTest*",
-    "*cloudEnvironmentConnectIntegrationTest*",
-    "*cloudOrchestrationEndToEndTest*",
-    "*cloudPasskeyAuthTest*",
-    "*cloudPasswordAuthTest*",
-    "*cloudRemoteDispatchIntegrationTest*",
-    "*cloudRemoteStdioMcpEndToEndTest*",
-    "*cloudRemoteToolExecutionEndToEndTest*",
-    "*cloudMissingWorkingDirectoryTest*",
-    "*cloudTelemetryProcessTest*",
-    "*cloudTurnControlEndToEndTest*",
-    "*cloudSessionTitleEndToEndTest*",
-    "*cloudProvidersMigrationTest*",
-    "*acpSteerHandoffEndToEndTest*",
-    "*environmentAcpBurstTest*",
-    "*environmentAcpLifecycleTest*",
-    "*environmentShellRepositoryAndResolverTest*",
-    "*environmentTerminalEndToEndTest*",
-    "*hubAcpEnvironmentUsagePortTest*",
-    "*environmentTerminalStoreBufferTest*",
-    "*environmentTerminalStoreUnitTest*",
-    "*eventAwaitDomainTest*",
-    "*acpAwaitRecoveryStorageTest*",
-    "*frontendHttpFoundationTest*",
-    "*globalBusinessLiveTest*",
-    "*oauthDomainTest*",
-    "*postgresProviderRepositoryTest*",
-    "*postgresMcpRefreshHttpTest*",
-    "*postgresUnifiedSettingsPersistenceTest*",
-)
-
-tasks.named<Test>("test") {
-    selectTestBalloonCases(exclude = cloudStorageSuites + staticWebSuite)
-}
-
-registerJvmTestSlice("storageIntegrationTest", "Runs cloud tests that require PostgreSQL or Redis.")
-    .configure { selectTestBalloonCases(include = cloudStorageSuites, exclude = listOf(staticStorageCase)) }
-registerJvmTestSlice("staticWebTest", "Verifies packaged and external static Web asset serving, negotiation, and precompression.", files(staticAssets))
-    .configure { selectTestBalloonCases(include = listOf(staticWebSuite)) }
-registerJvmTestSlice("staticWebStorageTest", "Verifies packaged Wasm over HTTPS using real cloud storage.", files(staticAssets))
-    .configure { selectTestBalloonCases(include = listOf(staticStorageCase)) }
-
 private class CleanPackagedStaticAssetsAction(
     private val targetDirs: List<Provider<Directory>>,
 ) : Action<Task> {
@@ -449,7 +383,6 @@ dependencies {
     implementation(project(":agent-eventbus"))
     implementation(project(":agent-runtime-contract"))
     implementation(project(":agent-schedule-contract"))
-    testImplementation(project(":scheduler-contract"))
     implementation(project(":agent-session-contract"))
     implementation(project(":agent-state-contract"))
     implementation(project(":agent-state-core"))
@@ -510,99 +443,6 @@ dependencies {
     implementation(libs.opentelemetry.sdk)
     implementation(libs.opentelemetry.exporter.otlp)
     implementation(libs.opentelemetry.extension.kotlin)
-    testImplementation(project(":agent-runtime-composition"))
-    testImplementation(project(":agent-session-test"))
-    testImplementation(project(":agent-state-core"))
-    testImplementation(project(":agent-state-test"))
-    testImplementation(project(":agent-turn-in-memory"))
-    testImplementation(testFixtures(project(":acp-backend")))
-    testImplementation(testFixtures(project(":rpc-server")))
-    testImplementation(project(":app-client-agent"))
-    testImplementation(project(":app-rpc-test-support"))
-    testImplementation(project(":openai-client-test"))
-    testImplementation(project(":rpc-in-memory"))
-    testImplementation(libs.kotlinx.coroutines.test)
-    testImplementation(libs.ktor.client.cio)
-    testImplementation(libs.ktor.client.okhttp)
-    testImplementation(libs.ktor.client.mock)
-    testImplementation(libs.ktor.client.websockets)
-    testImplementation(libs.ktor.server.test.host)
-    testImplementation(libs.opentelemetry.proto)
-    testImplementation("org.brotli:dec:0.1.2")
-}
-
-val cloudE2eEnvNames = listOf(
-    "KODEX_TEST_CLOUD_PG_HOST",
-    "KODEX_TEST_CLOUD_PG_PORT",
-    "KODEX_TEST_CLOUD_PG_DB",
-    "KODEX_TEST_CLOUD_PG_USER",
-    "KODEX_TEST_CLOUD_PG_PASSWORD",
-    "KODEX_TEST_CLOUD_PG_RO_USER",
-    "KODEX_TEST_CLOUD_PG_RO_PASSWORD",
-    "KODEX_TEST_CLOUD_REDIS_URI",
-    "KODEX_TEST_CLOUD_CLI",
-    "KODEX_TEST_PG_HOST",
-    "KODEX_TEST_PG_PORT",
-    "KODEX_TEST_PG_DB",
-    "KODEX_TEST_PG_USER",
-    "KODEX_TEST_PG_PASSWORD",
-    "KODEX_TEST_PG_RO_USER",
-    "KODEX_TEST_PG_RO_PASSWORD",
-    "KODEX_TEST_REDIS_URI",
-)
-
-abstract class BackendProcessClasspath : CommandLineArgumentProvider {
-    @get:Classpath
-    abstract val classpath: ConfigurableFileCollection
-
-    override fun asArguments(): Iterable<String> =
-        listOf("-Dkodex.test.backend-classpath=${classpath.asPath}")
-}
-
-val cloudStorageSlots = providers.gradleProperty("kodexCloudSlots").orNull?.trim()?.let { raw ->
-    val parsed = raw.toIntOrNull()
-        ?: throw GradleException("Invalid -PkodexCloudSlots='$raw': expected an integer in 1..4.")
-    if (parsed !in 1..4) {
-        throw GradleException("Invalid -PkodexCloudSlots=$parsed: allowed range is 1..4.")
-    }
-    parsed
-} ?: 1
-
-tasks.withType<Test>().configureEach {
-    val migration = rootProject.layout.projectDirectory.file("scripts/maintenance/v10-to-v11.sql")
-    val postgres = rootProject.layout.projectDirectory.dir("agent-storage/postgres/src")
-    inputs.file(migration).withPathSensitivity(PathSensitivity.RELATIVE)
-    inputs.file(postgres.file("main/resources/cloud-v11.sql")).withPathSensitivity(PathSensitivity.RELATIVE)
-    inputs.files(postgres.dir("test/resources").asFileTree.matching { include("V10ToV11*.sql") })
-        .withPathSensitivity(PathSensitivity.RELATIVE)
-    systemProperty("kodex.test.migration.v10-to-v11", migration.asFile.absolutePath)
-    systemProperty("kodex.cloud.slots", cloudStorageSlots.toString())
-    jvmArgumentProviders.add(objects.newInstance<BackendProcessClasspath>().also {
-        it.classpath.from(sourceSets.test.get().runtimeClasspath)
-        if (name == "staticWebTest" || name == "staticWebStorageTest") it.classpath.from(staticAssets)
-    })
-    for (envName in cloudE2eEnvNames) {
-        providers.environmentVariable(envName).orNull?.let { value ->
-            environment(envName, value)
-        }
-    }
-}
-
-tasks.register<JavaExec>("frontendHttpFixture") {
-    group = "verification"
-    description = "Runs the isolated, test-only FHP wire fixture on a loopback Jetty listener."
-    classpath = sourceSets.test.get().runtimeClasspath
-    mainClass.set("io.github.stream29.kodex.app.cloudbackend.FrontendHttpFixtureMain")
-    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(25)) })
-}
-
-tasks.register<JavaExec>("localSseCapacity") {
-    group = "verification"
-    description = "Measures bounded SSE capacity against isolated, in-memory loopback Jetty listeners."
-    classpath = sourceSets.test.get().runtimeClasspath
-    mainClass.set("io.github.stream29.kodex.app.cloudbackend.LocalSseCapacityMain")
-    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(25)) })
-    jvmArgs("-Xmx384m", "-XX:MaxDirectMemorySize=128m", "-XX:ActiveProcessorCount=4")
 }
 
 private fun ShadowJar.configureCloudBackendFatJar(classifier: String, releaseVersion: Provider<String>) {

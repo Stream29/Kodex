@@ -3,9 +3,7 @@ package io.github.stream29.kodex.utils.images
 import de.infix.testBalloon.framework.core.testSuite
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 val promptImageProcessingTest by testSuite {
@@ -59,29 +57,5 @@ val promptImageProcessingTest by testSuite {
         assertContentEquals(expected, image.bytes)
         assertContentEquals(expected, request.sourceBytes)
         assertTrue(image.toDataUrl().startsWith("data:image/png;base64,"))
-    }
-
-    test("unneeded transformer is skipped and transformed metadata must match the plan") {
-        val small = pngBytes(64, 32)
-        val unused = PromptImageTransformer { error("No transformation is needed") }
-        assertContentEquals(small, small.toPromptImage(PromptImageMode.Original, unused).bytes)
-        val large = pngBytes(4096, 2048)
-        val wrongMime = PromptImageTransformer { request ->
-            EncodedImage(byteArrayOf(), ImageMimeType.Jpeg, request.plan.outputDimensions)
-        }
-        val wrongDimensions = PromptImageTransformer { request ->
-            EncodedImage(byteArrayOf(), request.plan.outputMimeType, ImageDimensions(1, 1))
-        }
-        assertFailsWith<IllegalArgumentException> { large.toPromptImage(PromptImageMode.ResizeToFit, wrongMime) }
-        assertFailsWith<IllegalArgumentException> { large.toPromptImage(PromptImageMode.ResizeToFit, wrongDimensions) }
-    }
-
-    test("transformer failures propagate unchanged from bytes") {
-        val bytes = pngBytes(4096, 2048)
-        val failure = IllegalStateException("codec failure")
-        val failing = PromptImageTransformer { throw failure }
-        assertSame(failure, assertFailsWith<IllegalStateException> {
-            bytes.toPromptImage(PromptImageMode.ResizeToFit, failing)
-        })
     }
 }

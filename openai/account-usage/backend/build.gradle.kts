@@ -8,6 +8,4 @@ dependencies {
     api(project(":openai-account-usage"))
     api(project(":openai-client"))
     api(project(":openai-models"))
-    testImplementation(project(":openai-client-test"))
-    testImplementation(libs.kotlinx.coroutines.test)
 }

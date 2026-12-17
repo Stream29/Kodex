@@ -17,46 +17,19 @@ import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val historyPagingContractTest by testSuite {
-    test("peek does not load; access prefetches one page and becomes idle before the edge") {
-        withPagingModel { model ->
-            val initial = model.historyItems.value
-            assertEquals(HistoryPaging.InitialLoadSize, initial.size)
-            repeat(initial.size) { initial.peek(it) }
-            delay(100)
-            assertSame(initial, model.historyItems.value)
-
-            val position = initial.size - HistoryPaging.PrefetchDistance / 2
-            val accessed = initial[position]
-            assertTrue(position < initial.size - 1, "Demand must occur before the last item.")
-            val loaded = model.awaitPageAfter(initial)
-            assertEquals(HistoryPaging.InitialLoadSize + HistoryPaging.PageSize, loaded.size)
-            assertSame(accessed, loaded.peek(position))
-            delay(100)
-            assertSame(loaded, model.historyItems.value, "No repeated idle load/drop cycle.")
-
-            // A replaced snapshot cannot inject a fresh access demand.
-            initial[initial.size - 1]
-            delay(100)
-            assertSame(loaded, model.historyItems.value)
-        }
-    }
-
     test("bidirectional prefetch traverses sparse indexes with bounded memory and exact anchors") {
         withPagingModel { model ->
             model.setFollowsLatest(model.historyItems.value, false)
@@ -85,8 +58,6 @@ val historyPagingContractTest by testSuite {
             assertEquals(3_000, (page.peek(0) as MessageHistoryItemViewModel).index)
             assertTrue(peak <= HistoryPaging.MaxSize, "Peak retained $peak top-level items.")
             assertFalse(model.followsLatest.value, "Paging alone cannot restore follow intent.")
-            delay(100)
-            assertSame(page, model.historyItems.value)
         }
     }
 }

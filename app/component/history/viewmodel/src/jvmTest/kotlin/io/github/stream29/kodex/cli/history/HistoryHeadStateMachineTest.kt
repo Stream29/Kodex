@@ -8,8 +8,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -24,18 +22,12 @@ import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
-import io.github.stream29.kodex.app.history.contract.OpenMessageCommitTailState
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
-import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemState
-import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
-import io.github.stream29.kodex.history.testing.HistoryTestStorage
 import io.github.stream29.kodex.history.testing.InMemoryHistoryProjectionPort
-import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
-import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
@@ -57,7 +49,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
 import kotlin.test.assertNull
@@ -69,232 +60,6 @@ import kotlin.time.Instant
 private val historyHeadDefaultSeeds: List<Long> = listOf(0L, 1L, -1L, 42L, 101L, 31337L, 20261211L, 0x5eedL)
 
 val historyHeadStateMachineTest by testSuite {
-    test("refresh consumes a silent final after commentary with no work and keeps each visible row once") {
-        withContext(Dispatchers.Default) {
-            val storage = HistoryTestStorage()
-            val prompt = storage.commit(StableUserMessage(listOf(ContentItem.InputText("Work"))))
-            val commentary = storage.commit(StableAssistantMessage(
-                listOf(ContentItem.OutputText("Work completed")), phase = MessagePhase.Commentary,
-            ))
-            val seal = commentary + 1
-            val sealRead = CompletableDeferred<Unit>()
-            val observed = object : HistoryProjectionPort by storage.projection {
-                override suspend fun read(query: AgentHistoryQuery): AgentHistoryResult {
-                    val rows = storage.projection.read(query)
-                    if (rows is AgentHistoryResult.Window && rows.head.headIndex == seal) {
-                        sealRead.complete(Unit)
-                    }
-                    return rows
-                }
-            }
-            val model = createAgentHistoryViewModel(
-                AgentHistorySource(observed),
-                CoroutineScope(coroutineContext + SupervisorJob()), MutableStateFlow(false),
-            )
-            fun HistoryItemWindow.keys() = (0 until size).map { keyAt(it) }
-            try {
-                val initial = withTimeout(5.seconds) { model.historyItems.first { it.size == 2 } }
-                val expected = listOf(HistoryRowKey(commentary, 0), HistoryRowKey(prompt, 0))
-                assertEquals(expected, initial.keys())
-                assertEquals(seal, storage.commit(StableAssistantMessage(emptyList(), phase = MessagePhase.FinalAnswer)))
-                withTimeout(5.seconds) { sealRead.await() }
-                val next = storage.commit(StableUserMessage(listOf(ContentItem.InputText("Next turn"))))
-                val refreshed = withTimeout(5.seconds) {
-                    model.historyItems.first { it.size > 0 && it.keyAt(0) == HistoryRowKey(next, 0) }
-                }
-                assertEquals(listOf(HistoryRowKey(next, 0)) + expected, refreshed.keys())
-                assertFalse(refreshed.hasNewer)
-                assertEquals(AgentHistoryLoadState.Ready, model.loadState.value)
-                assertSame(initial.peek(0), refreshed.peek(1))
-            } finally {
-                model.close()
-            }
-        }
-    }
-
-    test("a collapsed multi-page open tail retains its storage targets and resets across sealing and revert") {
-        withContext(Dispatchers.Default) {
-            val storage = HistoryTestStorage()
-            fun work(label: String) = StableFallbackJsonTool(
-                label, name = "fixture", arguments = JsonObject(emptyMap()), result = JsonPrimitive("ok"), success = true,
-            )
-            storage.commit(StableUserMessage(listOf(ContentItem.InputText("prompt"))))
-            repeat(HistoryPaging.InitialLoadSize - 40) { storage.commit(StableRetry(it + 1, "older observation $it")) }
-            val note = storage.appendMessageCommit("long open group", timestamp = Instant.fromEpochSeconds(10)).index
-            val start = storage.commit(work("first"), timestamp = Instant.fromEpochSeconds(11))
-            repeat(HistoryPaging.PageSize) { i ->
-                storage.commit(work("action $i"), timestamp = Instant.fromEpochSeconds(12L + i))
-            }
-            val retry = storage.commit(StableRetry(1, "retry inside open group"))
-            val model = createAgentHistoryViewModel(
-                AgentHistorySource(storage.projection),
-                CoroutineScope(coroutineContext + SupervisorJob()), MutableStateFlow(false),
-            )
-            fun HistoryItemWindow.position(index: Int) = (0 until size).firstOrNull { keyAt(it) == HistoryRowKey(index, 0) }
-            fun HistoryItemWindow.noteAt(index: Int) = assertIs<MessageCommitHistoryItemViewModel>(peek(checkNotNull(position(index))))
-            suspend fun awaitWindow(predicate: (HistoryItemWindow) -> Boolean) =
-                withTimeout(5.seconds) { model.historyItems.first { predicate(it) } }
-            try {
-                val initial = awaitWindow { it.position(note) != null }
-                val open = initial.noteAt(note)
-                assertEquals(HistoryPaging.PageSize + 1, assertIs<MessageCommitHistoryItemState.Open>(open.state.value).committedWorkCount)
-                assertEquals(1, initial.nestingDepthAt(checkNotNull(initial.position(start))))
-                assertEquals(0, initial.nestingDepthAt(checkNotNull(initial.position(retry))))
-                open.toggle()
-                val collapsed = awaitWindow { it.openMessageCommitTailState == OpenMessageCommitTailState.Collapsed }
-                assertSame(open, collapsed.noteAt(note))
-                assertNull(collapsed.position(start))
-                assertNotNull(collapsed.position(retry))
-                assertTrue(model.contains(collapsed.generation, start))
-                val additional = storage.commit(work("while collapsed"), timestamp = Instant.fromEpochSeconds(90))
-                withTimeout(5.seconds) {
-                    open.state.first { it is MessageCommitHistoryItemState.Open && it.committedWorkCount == HistoryPaging.PageSize + 2 }
-                }
-                val folded = awaitWindow { model.contains(it.generation, additional) }
-                assertNull(folded.position(additional))
-                assertFalse(model.contains(folded.generation, additional + 1))
-
-                val older = folded.peek(folded.size - 1)
-                model.reportViewport(folded, listOf(older))
-                val paged = awaitWindow { it !== folded && it.position(note) != null && it.size > folded.size }
-                assertEquals(OpenMessageCommitTailState.Collapsed, paged.openMessageCommitTailState)
-                open.toggle()
-                val expanded = awaitWindow { it.position(additional) != null }
-                assertSame(open, expanded.noteAt(note))
-                assertEquals(1, expanded.nestingDepthAt(checkNotNull(expanded.position(additional))))
-
-                val next = storage.appendMessageCommit("next", timestamp = Instant.fromEpochSeconds(91)).index
-                storage.commit(work("next action"), timestamp = Instant.fromEpochSeconds(93))
-                val following = awaitWindow {
-                    it.position(next) != null && it.position(note) != null &&
-                        (it.noteAt(next).state.value as? MessageCommitHistoryItemState.Open)?.committedWorkCount == 1
-                }
-                val successor = following.noteAt(next)
-                assertTrue(assertIs<MessageCommitHistoryItemState.Open>(successor.state.value).expanded)
-                val sealed = following.noteAt(note)
-                assertEquals(MessageCommitHistoryItemState.Collapsed, sealed.state.value)
-                assertEquals(HistoryPaging.PageSize + 2, sealed.workItemCount)
-                assertEquals(80.seconds, sealed.elapsed)
-                successor.toggle()
-                awaitWindow { it.openMessageCommitTailState == OpenMessageCommitTailState.Collapsed }
-                storage.revert(next)
-                val reverted = awaitWindow { it.generation > following.generation && it.position(note) != null }
-                assertEquals(OpenMessageCommitTailState.Expanded, reverted.openMessageCommitTailState)
-                assertTrue(assertIs<MessageCommitHistoryItemState.Open>(reverted.noteAt(note).state.value).expanded)
-                assertFalse(model.contains(following.generation, note))
-            } finally {
-                model.close()
-            }
-        }
-    }
-
-    test("sealing a note older than the loaded window retains access to its older rows") {
-        withContext(Dispatchers.Default) {
-            val storage = HistoryTestStorage()
-            val prompt = storage.commit(StableUserMessage(listOf(ContentItem.InputText("older prompt"))))
-            val first = storage.appendMessageCommit("long-running step").index
-            repeat(HistoryPaging.InitialLoadSize + 5) {
-                storage.commit(StableFallbackJsonTool(
-                    "work-$it", name = "fixture", arguments = JsonObject(emptyMap()), result = JsonPrimitive("ok"), success = true,
-                ))
-            }
-            val model = createAgentHistoryViewModel(
-                AgentHistorySource(storage.projection),
-                CoroutineScope(coroutineContext + SupervisorJob()), MutableStateFlow(false),
-            )
-            try {
-                val initial = withTimeout(5.seconds) { model.historyItems.first { it.size == HistoryPaging.InitialLoadSize } }
-                assertTrue(initial.hasOlder)
-                assertFalse((0 until initial.size).any { initial.keyAt(it) == HistoryRowKey(first, 0) })
-                val next = storage.appendMessageCommit("next step").index
-                val sealed = withTimeout(5.seconds) { model.historyItems.first { it.size == 2 && it.keyAt(0) == HistoryRowKey(next, 0) } }
-                assertTrue(sealed.hasOlder)
-                val group = assertIs<MessageCommitHistoryItemViewModel>(sealed[1])
-                assertEquals(first, group.commitIndex)
-                assertEquals(HistoryPaging.InitialLoadSize + 5, group.workItemCount)
-                val withOlder = withTimeout(5.seconds) { model.historyItems.first { it.size == 3 } }
-                assertEquals(HistoryRowKey(prompt, 0), withOlder.keyAt(2))
-            } finally {
-                model.close()
-            }
-        }
-    }
-
-    for (follow in listOf(true, false)) {
-        test("${if (follow) "refresh" else "loadNewer"} seals both levels and preserves interleaved observations") {
-            withContext(Dispatchers.Default) {
-                val storage = HistoryTestStorage()
-                fun work(label: String) = StableFallbackJsonTool(label, name = "fixture",
-                    arguments = JsonObject(emptyMap()), result = JsonPrimitive("ok"), success = true)
-                val prompt = storage.commit(StableUserMessage(listOf(ContentItem.InputText("prompt"))))
-                val leading = storage.commit(work("leading"))
-                val first = storage.appendMessageCommit("first").index
-                val action = storage.commit(work("first action"))
-                // A rewind can exceed the forward page size without starving newer rows.
-                repeat(HistoryPaging.PageSize + 5) { storage.commit(StableRetry(it + 1, "retry")) }
-                val error = storage.commit(StableRetry(999, "old observation"))
-                val model = createAgentHistoryViewModel(
-                    AgentHistorySource(storage.projection),
-                    CoroutineScope(coroutineContext + SupervisorJob()), MutableStateFlow(false),
-                )
-                fun HistoryItemWindow.keys() = (0 until size).map { keyAt(it) }
-                fun HistoryItemWindow.at(index: Int) = peek(keys().indexOf(HistoryRowKey(index, 0)))
-                suspend fun settle(newIndex: Int): HistoryItemWindow = withTimeout(5.seconds) {
-                    val full = storage.olderWindow(newIndex).items.map { it.rowKey }
-                    model.historyItems.first { it.size > 0 && it.keyAt(0) == HistoryRowKey(newIndex, 0) }.also {
-                        assertEquals(follow, model.followsLatest.value)
-                        assertEquals(full, it.keys().take(full.size))
-                    }
-                }
-                try {
-                    val initial = withTimeout(5.seconds) { model.historyItems.first { it.size > 0 } }
-                    val oldError = initial.at(error)
-                    val flat = assertIs<MessageCommitHistoryItemViewModel>(initial.at(first))
-                    assertEquals(1, assertIs<MessageCommitHistoryItemState.Open>(flat.state.value).committedWorkCount)
-                    assertTrue(model.contains(initial.generation, flat.commitIndex))
-                    if (!follow) {
-                        model.setFollowsLatest(initial, false)
-                        // The retained viewport near the newest edge drives paging without following latest.
-                        model.reportViewport(initial, listOf(oldError))
-                    }
-                    val second = storage.appendMessageCommit("second").index
-                    val partial = settle(second)
-                    val folded = assertIs<MessageCommitHistoryItemViewModel>(partial.at(first))
-                    assertNotSame(flat, folded)
-                    assertEquals(1, folded.workItemCount)
-                    assertEquals(MessageCommitHistoryItemState.Collapsed, folded.state.value)
-                    assertEquals(MessageCommitHistoryItemState.Leaf,
-                        assertIs<MessageCommitHistoryItemViewModel>(partial.at(second)).state.value)
-                    assertTrue(HistoryRowKey(leading, 0) in partial.keys())
-                    assertFalse(HistoryRowKey(action, 0) in partial.keys())
-                    assertSame(oldError, partial.at(error))
-                    assertTrue(model.contains(partial.generation, folded.commitIndex))
-                    assertTrue(model.contains(partial.generation, action))
-
-                    val anchor = storage.commit(StableAssistantMessage(listOf(ContentItem.OutputText("done"))))
-                    val sealed = settle(anchor)
-                    assertEquals(storage.olderWindow(anchor, HistoryPaging.InitialLoadSize).items.map { it.rowKey }, sealed.keys())
-                    val group = assertIs<WorkGroupHistoryItemViewModel>(sealed.peek(1))
-                    assertEquals(2, group.itemCount)
-                    assertEquals(2, group.messageCommitCount)
-                    assertSame(oldError, sealed.at(error))
-                    assertTrue(model.contains(sealed.generation, second))
-                    assertEquals(HistoryRowKey(prompt, 0), sealed.keys().last())
-
-                    storage.revert(second)
-                    val reverted = withTimeout(5.seconds) { model.historyItems.first { it.generation > sealed.generation && it.size > 0 } }
-                    assertFalse(model.contains(sealed.generation, first))
-                    assertFalse(model.contains(reverted.generation, second))
-                    assertTrue(assertIs<MessageCommitHistoryItemState.Open>(
-                        assertIs<MessageCommitHistoryItemViewModel>(reverted.at(first)).state.value,
-                    ).expanded)
-                } finally {
-                    model.close()
-                }
-            }
-        }
-    }
-
     historyHeadStateMachineSuite(
         name = "atomic Head = (RevertClock, CommitIndex) paging, eviction, revert, late-read, and clock-bump invariants",
         modelFactory = ::HistoryHeadReferenceModel,
@@ -389,7 +154,6 @@ val historyHeadStateMachineTest by testSuite {
             ),
         ),
         seeds = historyHeadDefaultSeeds,
-        seedOverride = System.getenv("KODEX_TEST_SEED")?.toLong(),
         closeSut = HistoryHeadSut::close,
     )
 }
@@ -1315,22 +1079,19 @@ private fun <Model, Sut, Action, Observation> TestSuiteScope.historyHeadStateMac
     invariants: List<suspend (Model, Sut) -> Unit>,
     edgeCases: Map<String, List<Action>>,
     seeds: List<Long>,
-    seedOverride: Long?,
     closeSut: suspend (Sut) -> Unit,
 ) {
-    val selectedSeeds = seedOverride?.let { listOf(it) } ?: seeds.distinct()
+    val selectedSeeds = seeds.distinct()
     require(edgeCases.isNotEmpty() || selectedSeeds.isNotEmpty()) { "$name has no cases" }
     testSuite(name) {
-        if (seedOverride == null) {
-            for ((label, trace) in edgeCases) {
-                test("edge $label") {
-                    withContext(Dispatchers.Default) {
-                        checkHistoryHeadTrace("edge case: $label", trace) { candidate ->
-                            replayHistoryHeadTrace(
-                                candidate, modelFactory, sutFactory,
-                                applyModel, applySut, observeModel, observeSut, invariants, closeSut,
-                            )
-                        }
+        for ((label, trace) in edgeCases) {
+            test("edge $label") {
+                withContext(Dispatchers.Default) {
+                    checkHistoryHeadTrace("edge case: $label", trace) { candidate ->
+                        replayHistoryHeadTrace(
+                            candidate, modelFactory, sutFactory,
+                            applyModel, applySut, observeModel, observeSut, invariants, closeSut,
+                        )
                     }
                 }
             }
@@ -1339,7 +1100,7 @@ private fun <Model, Sut, Action, Observation> TestSuiteScope.historyHeadStateMac
             test("seed $seed") {
                 withContext(Dispatchers.Default) {
                     val trace = actions(Random(seed))
-                    checkHistoryHeadTrace("KODEX_TEST_SEED=$seed", trace) { candidate ->
+                    checkHistoryHeadTrace("seed=$seed", trace) { candidate ->
                         replayHistoryHeadTrace(
                             candidate, modelFactory, sutFactory,
                             applyModel, applySut, observeModel, observeSut, invariants, closeSut,

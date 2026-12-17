@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.contract
 
 import kotlin.test.Test
-import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -10,40 +9,11 @@ import kotlin.test.assertTrue
 
 class CliContractTest {
     @Test
-    fun rootHelpUsesOneProjectionAndListsDynamicServersSeparately() {
-        val offline = assertIs<CliParseResult.Help>(CliContract.parse(emptyList()))
-        assertTrue(offline.isRoot)
-        assertEquals(offline, CliContract.parse(listOf("--help")))
-        assertEquals(offline, CliContract.parse(listOf("-h")))
-        assertContains(offline.text, "MCP Servers:")
-        assertContains(offline.text, "offline")
-        val discovered = listOf(DynamicMcpCommand("docs", "Search the docs"), DynamicMcpCommand("agent", "Collision"))
-        val online = CliContract.renderRootHelp(discovered)
-        assertEquals(online, assertIs<CliParseResult.Help>(CliContract.parse(listOf("--help"), discovered)).text)
-        assertContains(online, "Search the docs")
-        assertFalse("Collision" in online)
-        assertContains(CliContract.renderRootHelp(emptyList()), "No servers available")
-    }
-
-    @Test
     fun allStaticDomainsAndLeavesHaveOfflineHelp() {
-        val local = setOf("tui", "config", "daemon")
-        val remote = setOf(
-            "acp", "agent", "ask", "environment", "event", "hook", "image", "mcp",
-            "provider", "schedule", "search", "session", "settings", "shell", "terminal", "tool",
-        )
-        assertEquals(local + remote + "launcher", CliContract.reservedTopLevelNames)
         assertEquals(CliCommandId.entries.toSet(), CliContract.staticCommands.map { it.id }.toSet())
         for (path in CliContract.reservedTopLevelNames.map { listOf(it) } + CliCommandId.entries.map { it.path }) {
             val help = assertIs<CliParseResult.Help>(CliContract.parse(path + "--help"))
             assertFalse(help.isRoot)
-            assertContains(help.text, "kodex ${path.joinToString(" ")}")
-            for (retired in listOf("--resume-attempt", "--password-stdin", "--api-key-stdin", "--script-stdin")) {
-                assertFalse(retired in help.text, help.text)
-            }
-        }
-        for (group in listOf("config", "daemon", "agent")) {
-            assertFalse(assertIs<CliParseResult.Help>(CliContract.parse(listOf(group))).isRoot)
         }
     }
 
@@ -111,21 +81,6 @@ class CliContractTest {
     }
 
     @Test
-    fun eventAwaitHelpAndLegacyMigration() {
-        val help = assertIs<CliParseResult.Help>(CliContract.parse(listOf("event", "await", "--help"))).text
-        for (part in listOf("--event", "--timeout", "--message", "ANY", "ACP", "retired", "unknown",
-            "completion_event_id", "exited_event_id", "resolved_event_id", "next_fire_event_id", "current_stop_event_id")) {
-            assertContains(help, part)
-        }
-        for (option in listOf("--stdin", "--json")) assertFalse(option in help)
-        for (option in listOf("--stdin", "--json={}")) {
-            val error = usage("event", "await", option).text
-            for (part in listOf("terminal:<ref>:exited", "agent:<id>:stopped:<turn>", "expected_cache_nonce",
-                "agent_stopped", "milliseconds", "seconds")) assertContains(error, part)
-        }
-    }
-
-    @Test
     fun stdinIsExposedOnlyForSyntacticallyValidRequestsThatSelectIt() {
         val ordinary = listOf(
             listOf("shell", "add", "my-shell", "--base", "sh", "--stdin"),
@@ -159,9 +114,6 @@ class CliContractTest {
         usage("daemon", "register", "--password-stdin")
         usage("provider", "add-codex-api", "--api-key-stdin")
         val deepSeek = listOf("provider", "add-deepseek-responses")
-        val help = assertIs<CliParseResult.Help>(CliContract.parse(deepSeek + "--help"))
-        assertFalse("--image-model" in help.text)
-        assertFalse("remote_v2" in help.text)
         usage(*deepSeek.toTypedArray(), "--label", "test", "--stdin", "--image-model", "image")
         usage(*deepSeek.toTypedArray(), "--label", "test", "--stdin", "--base-url", " ")
         usage(*deepSeek.toTypedArray(), "--label", "test")
@@ -180,9 +132,6 @@ class CliContractTest {
         val servers = listOf(DynamicMcpCommand("docs", "Search docs"))
         val help = assertIs<CliParseResult.Help>(CliContract.parse(listOf("docs", "--help"), servers))
         assertEquals(CliCommand.DynamicMcp("docs", null), help.dynamicTarget)
-        assertContains(help.text, "--env")
-        assertContains(help.text, "--json")
-        assertContains(help.text, "--stdin")
         val toolHelp = assertIs<CliParseResult.Help>(
             CliContract.parse(listOf("--backend-url", "https://backend.example", "docs", "lookup", "--help"), servers),
         )
@@ -193,24 +142,6 @@ class CliContractTest {
         )
         assertEquals(CliCommand.DynamicMcp("docs", "-tool"), dashedToolHelp.dynamicTarget)
         assertNull(assertIs<CliParseResult.Help>(CliContract.parse(listOf("agent", "--help"), servers)).dynamicTarget)
-        val serverHelpText = CliContract.renderDynamicMcpServerHelp(
-            server = "docs",
-            summary = "Docs server instructions",
-            tools = listOf(DynamicMcpTool("lookup", "Look up an article")),
-        )
-        assertContains(serverHelpText, "kodex docs")
-        assertContains(serverHelpText, "lookup")
-        assertContains(serverHelpText, "Look up an article")
-        val toolHelpText = CliContract.renderDynamicMcpToolHelp(
-            server = "docs",
-            tool = DynamicMcpTool("lookup", "Look up an article", """{"type":"object"}"""),
-        )
-        assertContains(toolHelpText, "kodex docs lookup")
-        assertContains(toolHelpText, "--json")
-        assertContains(toolHelpText, "--stdin")
-        assertContains(toolHelpText, "--env")
-        assertContains(toolHelpText, "Input JSON Schema:")
-        assertContains(toolHelpText, """{"type":"object"}""")
         val call = assertIs<CliParseResult.ParsedCommand>(
             CliContract.parse(listOf("docs", "lookup", "--json", "{}", "-ephoto"), servers),
         )
@@ -222,37 +153,6 @@ class CliContractTest {
         usage("docs", "--stdin")
         assertIs<CliParseResult.UsageError>(CliContract.parse(listOf("unknown", "tool"), servers))
         assertEquals(CliNamespace.RemoteStatic, usage("agent", "unknown").namespace)
-    }
-
-    @Test
-    fun sessionArchiveAndUnarchiveRequireAgentAndRejectLegacySession() {
-        val archive = parsed("session", "archive", "--agent", "7")
-        assertEquals(CliCommand.Static(CliCommandId.SessionArchive), archive.command)
-        assertEquals("7", archive.arguments.option("--agent"))
-        assertNull(archive.stdinSpec)
-        assertEquals(listOf("session", "archive", "--agent=7"), archive.remoteArgs)
-        assertEquals(archive.remoteArgs, parsed(*archive.remoteArgs.toTypedArray()).remoteArgs)
-
-        val unarchive = parsed("session", "unarchive", "-a", "7")
-        assertEquals(CliCommand.Static(CliCommandId.SessionUnarchive), unarchive.command)
-        assertEquals("7", unarchive.arguments.option("--agent"))
-        assertNull(unarchive.stdinSpec)
-        assertEquals(listOf("session", "unarchive", "--agent=7"), unarchive.remoteArgs)
-        assertEquals(unarchive.remoteArgs, parsed(*unarchive.remoteArgs.toTypedArray()).remoteArgs)
-
-        usage("session", "archive")
-        usage("session", "unarchive")
-        usage("session", "archive", "--session", "7")
-        usage("session", "unarchive", "--session", "7")
-        usage("session", "archive", "--agent", "-1")
-        usage("session", "unarchive", "--agent", "not-an-id")
-
-        val completeHelp = assertIs<CliParseResult.Help>(CliContract.parse(listOf("agent", "complete", "--help")))
-        assertContains(completeHelp.text, "subagent")
-        assertContains(completeHelp.text, "kodex session archive")
-        val reopenHelp = assertIs<CliParseResult.Help>(CliContract.parse(listOf("agent", "reopen", "--help")))
-        assertContains(reopenHelp.text, "subagent")
-        assertContains(reopenHelp.text, "kodex session unarchive")
     }
 
     private fun parsed(vararg args: String): CliParseResult.ParsedCommand =

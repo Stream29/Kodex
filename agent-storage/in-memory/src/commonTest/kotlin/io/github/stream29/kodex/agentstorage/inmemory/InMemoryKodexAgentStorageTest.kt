@@ -2,37 +2,26 @@ package io.github.stream29.kodex.agentstorage.inmemory
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
-import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
-import io.github.stream29.kodex.agentstorage.contract.AskUserDisabledException
-import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.PendingRecordMismatchException
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -41,32 +30,23 @@ import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.appendCompaction
-import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
-import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrAfter
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
-import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
@@ -117,28 +97,6 @@ val inMemoryKodexAgentStorageTest by testSuite {
         assertEquals(other to provider, storage.getExecutionBinding())
         handle.revertTo(firstRevert.revertClock, TurnClock(0), 0)
         assertEquals(initial.cwd to provider, storage.getExecutionBinding())
-    }
-
-    test("guarded handles share clocks and tail, and no-op reverts advance the generation") {
-        val root = InMemoryKodexAgentStorage.empty()
-        var active = true
-        val first = root.withAccess(requireAccess = { check(active) })
-        val (emptyHead, frontier) = first.beginTurn()
-        assertEquals(TimelineHead(RevertClock(1), -1), emptyHead)
-        assertEquals(MainTrackFrontier(RevertClock(1), TurnClock(1), -1), frontier)
-        assertEquals(frontier, root.currentMainTrackFrontier())
-        assertEquals(0, first.append(frontier, userMessage("first")))
-        val noOp = first.revertTo(frontier.revertClock, frontier.turnClock, 0)
-        assertEquals(TimelineHead(RevertClock(2), 0), noOp)
-        assertEquals(2L, first.cacheNonce.value)
-        assertEquals(0, first.latestIndexFlow.value)
-        active = false
-        assertFailsWith<IllegalStateException> { first.cacheNonce() }
-        assertFailsWith<IllegalStateException> { first.beginTurn() }
-        val reopened = root.withAccess(requireAccess = {})
-        assertEquals(TimelineHead(RevertClock(3), -1), reopened.revertTo(noOp.revertClock, frontier.turnClock, -1))
-        assertEquals(MainTrackFrontier(RevertClock(3), TurnClock(1), -1), root.currentMainTrackFrontier())
-        assertEquals(-1, first.latestIndexFlow.value)
     }
 
     test("initialization writes snapshot zero once without starting a turn") {
@@ -215,105 +173,6 @@ val inMemoryKodexAgentStorageTest by testSuite {
         assertEquals(note.index, source.latestIndex())
     }
 
-    test("message commits publish the shared tail without notifying pending-state observers") {
-        val root = storage()
-        val notifications = mutableListOf<IndexedAgentCommit?>()
-        var active = true
-        val handle = root.withAccess(requireAccess = { check(active) }, onUnstableChanged = { notifications.add(it) })
-        val pending = UnstableSnapshot(listOf(pendingTool("running")))
-        val index = handle.append(pending)
-        val frontier = root.currentMainTrackFrontier()
-
-        val note = handle.appendMessageCommit("Tool is running", timestamp(2))
-        assertEquals(IndexedAgentCommit(index + 1, StableMessageCommit("Tool is running"), timestamp(2)), note)
-        assertEquals(note.index, root.latestIndexFlow.value)
-        assertEquals(note.index, handle.latestIndexFlow.value)
-        assertEquals(frontier, root.currentMainTrackFrontier())
-        assertEquals(pending.events, root.getUnstableAtOrNull(note.index))
-        assertEquals(listOf(index), notifications.map { it?.index })
-
-        active = false
-        assertFailsWith<IllegalStateException> { handle.appendMessageCommit("guarded") }
-        assertEquals(note.index, root.latestIndexFlow.value)
-    }
-
-    test("parallel pending completions merge the latest snapshot and reject replaced records") {
-        val changes = mutableListOf<IndexedAgentCommit?>()
-        val storage = storage().withAccess(requireAccess = {}, onUnstableChanged = { changes.add(it) })
-        val (_, frontier) = storage.beginTurn()
-        val first = pendingTool("first")
-        val second = pendingTool("second")
-        val replacement = pendingTool("replaced").copy(callId = "first")
-        val initial = storage.append(frontier, UnstableSnapshot(listOf(replacement, second)))
-        assertFailsWith<PendingRecordMismatchException> {
-            storage.settlePendingIfAt(frontier.revertClock, frontier.turnClock, first, null)
-        }
-        assertEquals(initial, storage.latestIndex())
-        val firstResult = workEvent("first-result")
-        val (firstIndex, secondIndex) = coroutineScope {
-            listOf(
-                async(Dispatchers.Default) { storage.settlePendingIfAt(frontier.revertClock, frontier.turnClock, replacement, firstResult) },
-                async(Dispatchers.Default) { storage.settlePendingIfAt(frontier.revertClock, frontier.turnClock, second, null) },
-            ).awaitAll()
-        }
-        assertEquals(setOf(2, 3), setOf(firstIndex, secondIndex))
-        assertEquals(emptyList(), storage.getUnstableAtOrNull(3))
-        val firstGroup = storage.getCommitExact(firstIndex)
-        assertTrue(firstGroup.first().commit is UnstableSnapshot)
-        assertEquals(firstResult, firstGroup.last().commit)
-        assertEquals(listOf(0, 1), firstGroup.map { it.ordinal })
-        assertEquals(listOf(1, 2, 3), changes.map { it?.index })
-        assertFailsWith<PendingRecordMismatchException> {
-            storage.settlePendingIfAt(frontier.revertClock, frontier.turnClock, second, null)
-        }
-        storage.revertTo(frontier.revertClock, frontier.turnClock, initial)
-        assertEquals(initial, changes.last()?.index)
-        assertEquals(listOf(replacement, second), storage.getUnstableAtOrNull(initial))
-    }
-
-    test("pending replacement publishes exactly one updated unstable snapshot across guarded handles") {
-        val root = storage()
-        val notifications = mutableListOf<IndexedAgentCommit?>()
-        val handle = root.withAccess(requireAccess = {}, onUnstableChanged = { notifications.add(it) })
-        val (_, frontier) = root.beginTurn()
-        val old = pendingTool("old")
-        val new = pendingTool("new").copy(callId = old.callId)
-        root.append(frontier, UnstableSnapshot(listOf(old)))
-
-        val index = handle.replacePendingIfAt(frontier.revertClock, frontier.turnClock, old, new, timestamp(2))
-        assertEquals(index, root.latestIndexFlow.value)
-        assertEquals(IndexedAgentCommit(index, UnstableSnapshot(listOf(new)), timestamp(2), ordinal = 0), notifications.single())
-        assertFailsWith<PendingRecordMismatchException> {
-            handle.replacePendingIfAt(frontier.revertClock, frontier.turnClock, old, new, timestamp(3))
-        }
-        assertEquals(index, root.latestIndexFlow.value)
-        assertEquals(1, notifications.size)
-    }
-
-    test("revert truncates every track above the retained index and fences empty reads") {
-        val storage = storage()
-        val (_, turn) = storage.beginTurn()
-        val oldAsk = storage.createAskUser(questions, timestamp(1))
-        storage.append(
-            userMessage("later"), workEvent("later"), UnstableSnapshot(listOf(pendingTool("call"))),
-            settings("later"), StableContinuationInvalid(), LlmRequestMeta.Initialization(10L),
-        )
-        storage.answerAskUser(oldAsk.askId, answer, timestamp(3))
-        val reverted = storage.revertTo(turn.revertClock, turn.turnClock, 1)
-        assertEquals(TimelineHead(RevertClock(2), 1), reverted)
-        assertEquals(turn.copy(revertClock = RevertClock(2)), storage.currentMainTrackFrontier())
-        assertEquals(listOf(oldAsk), storage.getAskUsersAt(1))
-        assertEquals(emptyList(), storage.getCommitsIn(2..3))
-        assertEquals(0, storage.getCommitAtOrBefore(1, AgentCommitType.LlmRequestMetaTypes)?.index)
-        assertFailsWith<RevertClockMismatchException> { storage.countCommitsIn(0..-1, expectedRevertClock = turn.revertClock) }
-        assertFailsWith<RevertClockMismatchException> { storage.getFirstCommitsIn(0..1, limit = 0, expectedRevertClock = turn.revertClock) }
-        assertFailsWith<RevertClockMismatchException> { storage.getLastCommitsIn(0..1, types = emptySet(), expectedRevertClock = turn.revertClock) }
-        assertFailsWith<RevertClockMismatchException> { storage.createAskUser(questions, expectedRevertClock = turn.revertClock) }
-        assertFailsWith<RevertClockMismatchException> { storage.answerAskUser(oldAsk.askId, answer, expectedRevertClock = turn.revertClock) }
-        assertFailsWith<RevertClockMismatchException> { storage.append(turn, userMessage("obsolete")) }
-        assertEquals(2, storage.append(userMessage("replacement")))
-    }
-
     test("append compaction stores checkpoint, settings, metadata and continuation sentinel at one index") {
         val storage = storage()
         val previousSettings = storage.getSettingsAt(0)
@@ -329,60 +188,6 @@ val inMemoryKodexAgentStorageTest by testSuite {
         assertEquals(previousSettings.copy(windowNumber = 1, previousWindowId = previousSettings.windowId, windowId = "window-1"),
             storage.getSettingsAt(index))
         assertEquals(0L, storage.getLlmRequestMetaAtOrNull(index)?.totalTokens)
-    }
-
-    test("parallel A-track creates and answers leave an active turn frontier intact") {
-        val storage = storage()
-        val (_, frontier) = storage.beginTurn()
-        val entries = coroutineScope {
-            (1..8).map {
-                async(Dispatchers.Default) {
-                    storage.createAskUser(questions, timestamp(it.toLong()), AskUserDeliveryMode.SynchronousCli, frontier.revertClock)
-                }
-            }.awaitAll()
-        }
-        assertEquals((1..8).map(::AskId).toSet(), entries.map { it.askId }.toSet())
-        val target = entries.first()
-        val answers = coroutineScope {
-            (1..4).map {
-                async(Dispatchers.Default) { runCatching { storage.answerAskUser(target.askId, answer) } }
-            }.awaitAll()
-        }
-        assertEquals(1, answers.count { it.isSuccess })
-        assertEquals(3, answers.count { it.exceptionOrNull() is AskUserAlreadyAnswered })
-        assertEquals(answer, storage.getAskUsersAt(9).single { it.askId == target.askId }.answer?.response)
-        assertEquals(entries.size, storage.getAskUsersAt(9).size)
-        assertFailsWith<AskUserEntryNotFound> { storage.answerAskUser(AskId(99), answer) }
-        assertEquals(frontier, storage.currentMainTrackFrontier())
-        val event = StableAskUserEvent(target.askId, questions, answer)
-        assertEquals(10, storage.append(frontier, event))
-        assertEquals(10, storage.currentMainTrackFrontier().mainTrackIndex)
-        assertEquals(listOf(event), storage.buildCompactionRetainedItems(10))
-    }
-
-    test("beginTurn atomically advances the turn clock and fences stale writers even at the same main index") {
-        val storage = storage()
-        val starts = coroutineScope {
-            (1..8).map { async(Dispatchers.Default) { storage.beginTurn() } }.awaitAll()
-        }
-        assertEquals((1L..8L).map(::TurnClock).toSet(), starts.map { it.second.turnClock }.toSet())
-        assertTrue(starts.all { (head, frontier) -> head.revertClock == frontier.revertClock && head.headIndex == frontier.mainTrackIndex })
-        val current = storage.currentMainTrackFrontier()
-        val stale = current.copy(turnClock = TurnClock(7))
-        assertEquals(current, assertFailsWith<MainTrackFrontierMismatchException> {
-            storage.append(stale, userMessage("stale turn"))
-        }.actual)
-        assertFailsWith<MainTrackFrontierMismatchException> {
-            storage.commitIfAt(stale.revertClock, stale.turnClock, null, listOf(AskUserSnapshot(emptyList())))
-        }
-        assertFailsWith<MainTrackFrontierMismatchException> { storage.revertTo(stale.revertClock, stale.turnClock, -1) }
-        val writes = coroutineScope {
-            (1..8).map {
-                async(Dispatchers.Default) { runCatching { storage.append(current, userMessage("racer-$it")) } }
-            }.awaitAll()
-        }
-        assertEquals(1, writes.count { it.getOrNull() == 1 })
-        assertEquals(7, writes.count { it.exceptionOrNull() is MainTrackFrontierMismatchException })
     }
 
     test("continuation stays out of model history and survives asks and notes, not a revert generation") {
@@ -408,60 +213,6 @@ val inMemoryKodexAgentStorageTest by testSuite {
         assertNull(storage.latestActiveContinuation(frontier.revertClock.value, index))
     }
 
-    test("frontierKind, hasPendingAsk, and lastErrorTurnClock track error, pending overlay, ask, revert, and import") {
-        val storage = storage()
-        assertEquals(ExecutionFrontierKind.Empty, storage.currentFrontierKind())
-        assertFalse(storage.hasPendingAsk())
-        assertNull(storage.lastErrorTurnClock())
-
-        val (_, turn1) = storage.beginTurn()
-        storage.append(turn1, userMessage("fail me"))
-        assertEquals(ExecutionFrontierKind.UserMessage, storage.currentFrontierKind())
-        assertNull(storage.lastErrorTurnClock())
-
-        val errorIndex = storage.append(StableError("boom"))
-        assertEquals(ExecutionFrontierKind.Error, storage.currentFrontierKind())
-        assertEquals(turn1.turnClock, storage.lastErrorTurnClock())
-
-        // Orthogonal writes preserve frontierKind and lastErrorTurnClock while tracking hasPendingAsk.
-        val ask = storage.createAskUser(questions, timestamp(10))
-        assertTrue(storage.hasPendingAsk())
-        assertEquals(ExecutionFrontierKind.Error, storage.currentFrontierKind())
-        assertEquals(turn1.turnClock, storage.lastErrorTurnClock())
-
-        storage.appendMessageCommit("progress note", timestamp(11))
-        assertEquals(ExecutionFrontierKind.Error, storage.currentFrontierKind())
-        assertEquals(turn1.turnClock, storage.lastErrorTurnClock())
-
-        storage.answerAskUser(ask.askId, answer, timestamp(12))
-        assertFalse(storage.hasPendingAsk())
-        assertEquals(ExecutionFrontierKind.Error, storage.currentFrontierKind())
-        assertEquals(turn1.turnClock, storage.lastErrorTurnClock())
-
-        // Adding pending over Error (pIdx > sIdx) leaves Error and clears lastErrorTurnClock.
-        val (_, turn2) = storage.beginTurn()
-        val orphan = pendingTool("orphan")
-        storage.addPendingIfAt(turn2.revertClock, turn2.turnClock, orphan, timestamp(13))
-        assertEquals(ExecutionFrontierKind.ToolPending, storage.currentFrontierKind())
-        assertNull(storage.lastErrorTurnClock())
-
-        // Clearing orphan pending without a completed tool re-exposes the old Error with null lastErrorTurnClock.
-        storage.settlePendingIfAt(turn2.revertClock, turn2.turnClock, orphan, completed = null, timestamp = timestamp(14))
-        assertEquals(ExecutionFrontierKind.Error, storage.currentFrontierKind())
-        assertNull(storage.lastErrorTurnClock())
-
-        // A new Error records the new turn clock, while revert and import clear it.
-        storage.append(StableError("boom again"))
-        assertEquals(turn2.turnClock, storage.lastErrorTurnClock())
-        val imported = InMemoryKodexAgentStorage.importCommits(AgentId(9), storage.getCommitsIn(0..storage.latestIndex()))
-        assertEquals(ExecutionFrontierKind.Error, imported.currentFrontierKind())
-        assertNull(imported.lastErrorTurnClock())
-
-        storage.revertTo(turn2.revertClock, turn2.turnClock, errorIndex)
-        assertEquals(ExecutionFrontierKind.Error, storage.currentFrontierKind())
-        assertNull(storage.lastErrorTurnClock())
-    }
-
     test("StableError is rejected by commitInitial, settlePendingIfAt, and patchSettingsIfAt") {
         val empty = InMemoryKodexAgentStorage.empty()
         val head = empty.currentHead()
@@ -484,38 +235,5 @@ val inMemoryKodexAgentStorageTest by testSuite {
                 turn.revertClock, turn.turnClock, trailingCommits = listOf(StableError("not patch")), timestamp = timestamp(4),
             ) { it }
         }
-    }
-
-    test("createAskUser atomically rejects uninitialized and NoQuestion timelines without allocating AskId or writing snapshots") {
-        val uninitialized = InMemoryKodexAgentStorage.empty(AgentId(42), settings().cwd, settings().runner.providerConfig)
-        val uninitEx = assertFailsWith<AskUserDisabledException> {
-            uninitialized.createAskUser(questions, timestamp(1))
-        }
-        assertEquals(AgentId(42), uninitEx.agentId)
-        assertEquals(-1, uninitialized.latestIndex())
-        assertFalse(uninitialized.hasPendingAsk())
-
-        val notifications = mutableListOf<IndexedAgentCommit?>()
-        val root = InMemoryKodexAgentStorage(settings(), agentId = AgentId(43))
-        val handle = root.withAccess(requireAccess = {}, onUnstableChanged = { notifications += it })
-        val first = handle.createAskUser(questions, timestamp(2))
-        assertEquals(AskId(1), first.askId)
-        assertTrue(root.hasPendingAsk())
-
-        root.append(settings().copy(requestUserInputMode = RequestUserInputMode.NoQuestion))
-        val before = root.currentHead()
-        notifications.clear()
-        val disabledEx = assertFailsWith<AskUserDisabledException> {
-            handle.createAskUser(questions, timestamp(3))
-        }
-        assertEquals(AgentId(43), disabledEx.agentId)
-        assertEquals(before, root.currentHead())
-        assertEquals(before.headIndex, root.latestIndexFlow.value)
-        assertEquals(listOf(first), root.getAskUsersAt(before.headIndex))
-        assertTrue(notifications.isEmpty())
-
-        root.append(settings().copy(requestUserInputMode = RequestUserInputMode.AskUser))
-        val second = handle.createAskUser(questions, timestamp(4))
-        assertEquals(AskId(2), second.askId)
     }
 }

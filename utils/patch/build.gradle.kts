@@ -15,7 +15,6 @@ kotlin {
             }
         }
         commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
             implementation(project(":utils-test-model-dsl"))
         }
     }

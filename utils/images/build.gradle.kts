@@ -13,8 +13,5 @@ kotlin {
             api(project(":utils-kotlinx-io-coroutines"))
             api(libs.kotlinx.io.core)
         }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
-        }
     }
 }

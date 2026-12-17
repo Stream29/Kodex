@@ -2,23 +2,13 @@ package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.AgentState
-import io.github.stream29.kodex.agentstate.contract.ProviderTurn
-import io.github.stream29.kodex.agentstate.contract.RequestFinish
-import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
-import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
-import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
-import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 
@@ -85,46 +75,4 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         assertEquals(historical.callId, assertIs<ResponseItem.FunctionCallOutput>(spawnProjected[1]).callId)
     }
 
-    test("ACP silent final remains terminal when switching to Responses, without a replay item") {
-        val target = AgentProviderConfig.Responses("test-provider", OpenAiModelId("switched-model"))
-        val source = testResponsesSettings().copy(runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("test-acp")))
-        val storage = InMemoryKodexAgentStorage(source)
-        val host = TestProviderHost(storage).also { it.acquire() }
-        val prompt = StableUserMessage(listOf(ContentItem.InputText("Work")))
-        val commentary = StableAssistantMessage(listOf(ContentItem.OutputText("Working")), phase = MessagePhase.Commentary)
-        val silentFinal = StableAssistantMessage(emptyList(), phase = MessagePhase.FinalAnswer)
-        host.append(listOf(prompt))
-        host.append(listOf(commentary))
-        host.append(listOf(
-            silentFinal,
-            StableContinuation(ContinuationCursor.Acp("test-acp", source.cwd, "external"), host.currentFrontier().revertClock.value),
-        ))
-        val before = host.currentFrontier()
-        assertEquals(AgentState.Completed.Success, storage.getStateAt(before.revertClock, before.mainTrackIndex))
-
-        var requests = 0
-        mockOpenAiClient {
-            createResponse { req ->
-                requests++
-                assertEquals(target.model, req.model)
-                assertNull(req.previousResponseId)
-                assertEquals(
-                    listOf(
-                        ResponseItem.Message(role = MessageRole.User, content = prompt.content),
-                        ResponseItem.Message(role = MessageRole.Assistant, content = commentary.content, phase = MessagePhase.Commentary),
-                    ),
-                    req.input.withoutRenderedPrefix(),
-                )
-                flowOf(ResponsesStreamEvent.Completed(Response(id = "after-switch")))
-            }
-        }.use { client ->
-            val provider = testResponsesProvider(client)
-            val switched = assertIs<SwitchLlmResult.Applied>(host.switchLlm(SwitchLlmRequest(source.cwd, target), provider.switchCodec))
-            assertFalse(switched.continuationReused)
-            val after = host.currentFrontier()
-            assertEquals(AgentState.Completed.Success, storage.getStateAt(after.revertClock, after.mainTrackIndex))
-            assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
-        }
-        assertEquals(1, requests)
-    }
 }

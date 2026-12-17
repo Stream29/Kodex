@@ -18,12 +18,7 @@ dependencies {
     implementation(project(":tool-spawn-terminal"))
     implementation(project(":openai-json-codec"))
     implementation(project(":utils-coroutines"))
-    testImplementation(project(":agent-context"))
     testImplementation(project(":agent-turn-in-memory"))
-    testImplementation(project(":agent-storage-core"))
-    testImplementation(project(":agent-storage-in-memory"))
-    testImplementation(project(":openai-client-test"))
-    testImplementation(project(":utils-kotlinx-io-coroutines"))
+    testImplementation(project(":agent-state-test"))
     testImplementation(project(":utils-test-model-dsl"))
-    testImplementation(libs.ktor.server.cio)
 }

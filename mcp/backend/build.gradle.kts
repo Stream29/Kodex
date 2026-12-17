@@ -48,10 +48,6 @@ kotlin {
         }
         commonTest.dependencies {
             implementation(project(":openai-json-codec"))
-            implementation(libs.kotlinx.coroutines.test)
-            implementation(libs.ktor.client.mock)
-            implementation(libs.ktor.server.cio)
-            implementation(libs.ktor.server.core)
         }
     }
 }

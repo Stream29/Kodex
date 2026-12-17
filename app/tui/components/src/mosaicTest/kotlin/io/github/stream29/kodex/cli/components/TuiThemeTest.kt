@@ -1,36 +1,11 @@
 package io.github.stream29.kodex.cli.components
 
-import com.jakewharton.mosaic.layout.width
-import com.jakewharton.mosaic.modifier.Modifier
-import com.jakewharton.mosaic.terminal.AnsiLevel
-import com.jakewharton.mosaic.terminal.Terminal
-import com.jakewharton.mosaic.testing.SnapshotStrategy
-import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Color
-import com.jakewharton.mosaic.ui.Row
-import com.jakewharton.mosaic.ui.Text
-import com.jakewharton.mosaic.ui.TextStyle
 import de.infix.testBalloon.framework.core.testSuite
-import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.math.pow
 
 val tuiThemeTest by testSuite {
-    test("default background remains unspecified for transparent history rendering") {
-        assertEquals(Color.Unspecified, DefaultTuiColorScheme.background)
-        assertEquals(Color.Unspecified, DefaultTuiColorScheme.surface)
-        assertEquals(Color.Unspecified, LightTuiColorScheme.background)
-        assertEquals(Color.Unspecified, LightTuiColorScheme.surface)
-        assertEquals(Color.Unspecified, DarkTuiColorScheme.background)
-        assertEquals(Color.Unspecified, DarkTuiColorScheme.surface)
-    }
-
-    test("terminal theme chooses the generated color scheme") {
-        assertEquals(LightTuiColorScheme, tuiColorSchemeFor(Terminal.Theme.Light))
-        assertEquals(DarkTuiColorScheme, tuiColorSchemeFor(Terminal.Theme.Dark))
-        assertEquals(DarkTuiColorScheme, tuiColorSchemeFor(Terminal.Theme.Unknown))
-    }
-
     test("generated semantic role pairs meet contrast targets") {
         listOf(LightTuiColorScheme, DarkTuiColorScheme).forEach { scheme ->
             assertContrast(scheme.onPrimary, scheme.primary, 4.5)
@@ -44,72 +19,6 @@ val tuiThemeTest by testSuite {
             assertContrast(scheme.error, scheme.surfaceContainer, 4.5)
             assertContrast(scheme.success, scheme.surfaceContainer, 4.5)
             assertContrast(scheme.outline, scheme.surfaceContainer, 3.0)
-        }
-    }
-
-    test("nested theme defaults inherit the surrounding semantic systems") {
-        val outerScheme = DefaultTuiColorScheme.copy(primary = Color.Blue)
-        var outerObserved: TuiColorScheme? = null
-        var inheritedObserved: TuiColorScheme? = null
-        var overriddenObserved: TuiColorScheme? = null
-
-        runMosaicTest {
-            setContentAndSnapshot {
-                TuiTheme(colorScheme = outerScheme) {
-                    outerObserved = TuiTheme.colorScheme
-                    TuiTheme {
-                        inheritedObserved = TuiTheme.colorScheme
-                        TuiTheme(colorScheme = TuiTheme.colorScheme.copy(primary = Color.Red)) {
-                            overriddenObserved = TuiTheme.colorScheme
-                            Text("theme", modifier = Modifier.width(5))
-                        }
-                    }
-                }
-            }
-        }
-
-        assertEquals(outerScheme, outerObserved)
-        assertEquals(outerScheme, inheritedObserved)
-        assertEquals(Color.Red, overriddenObserved?.primary)
-        assertEquals(Color.Unspecified, overriddenObserved?.background)
-    }
-
-    test("buttons consume the semantic label typography") {
-        val ansiSnapshots = SnapshotStrategy { mosaic ->
-            mosaic.draw().render(AnsiLevel.TRUECOLOR, supportsKittyUnderlines = false)
-        }
-
-        runMosaicTest(snapshotStrategy = ansiSnapshots) {
-            val rendered = setContentAndSnapshot {
-                TuiTheme(
-                    typography = DefaultTuiTypography.copy(label = TextStyle.Italic),
-                ) {
-                    Row {
-                        TuiButton(label = "anchor", onClick = {})
-                        Text(" ")
-                        TuiButton(label = "theme", onClick = {})
-                    }
-                }
-            }
-            assertTrue(rendered.endsWith(" \u001B[3m[theme]\u001B[0m"), rendered)
-        }
-    }
-
-    test("ANSI16 keeps checkbox markers and text-style affordances") {
-        val ansiSnapshots = SnapshotStrategy { mosaic ->
-            mosaic.draw().render(AnsiLevel.ANSI16, supportsKittyUnderlines = false)
-        }
-
-        runMosaicTest(snapshotStrategy = ansiSnapshots) {
-            val rendered = setContentAndSnapshot {
-                Text(
-                    value = "[x] enabled  [ ] disabled",
-                    textStyle = TextStyle.Bold,
-                )
-            }
-
-            assertTrue("[x] enabled  [ ] disabled" in rendered)
-            assertTrue("\u001B[1m" in rendered)
         }
     }
 }

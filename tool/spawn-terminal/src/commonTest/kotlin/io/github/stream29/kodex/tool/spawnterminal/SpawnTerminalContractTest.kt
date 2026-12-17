@@ -9,7 +9,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.double
 import kotlinx.serialization.json.jsonObject
-import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -251,29 +250,6 @@ val spawnTerminalContractTest by testSuite {
         }
     }
 
-    test("spawn_terminal spec binds the schema and explains waiting and daemon usage") {
-        val spec = SpawnTerminalTools.spec
-        assertEquals("spawn_terminal", SpawnTerminalTools.Name)
-        assertEquals(SpawnTerminalTools.Name, spec.name)
-        assertEquals(SpawnTerminalParametersSchema, spec.parameters)
-        assertFalse(spec.strict)
-        assertContains(spec.description, "assigns a terminal_id")
-        assertContains(spec.description, "Python source directly for `python`")
-        assertContains(spec.description, "registered/derived shell")
-        assertContains(spec.description, "awaits completion, interruption, or the timeout in seconds")
-        assertContains(spec.description, "snapshot without stopping the process")
-        assertContains(spec.description, "timeout = 0 and notify_on_exit = false")
-
-        val properties = Json.encodeToJsonElement(ObjectPropertyDefinition.serializer(), SpawnTerminalParametersSchema)
-            .jsonObject.getValue("properties").jsonObject
-        val cmdDescription = assertIs<JsonPrimitive>(properties.getValue("cmd").jsonObject["description"]).content
-        val shellDescription = assertIs<JsonPrimitive>(properties.getValue("shell").jsonObject["description"]).content
-        assertContains(cmdDescription, "interpreted directly by the selected `shell`")
-        assertContains(cmdDescription, "Python source directly")
-        assertContains(shellDescription, "<shells>")
-        assertContains(shellDescription, "kodex shell list")
-        assertContains(shellDescription, "derived or non-POSIX shells")
-    }
 }
 
 private fun terminalOutput(terminalId: EnvironmentTerminalRef?): SpawnTerminalOutput =

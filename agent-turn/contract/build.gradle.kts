@@ -14,8 +14,5 @@ kotlin {
             api(libs.kotlinx.serialization.json)
             api(project(":agent-storage-core"))
         }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
-        }
     }
 }

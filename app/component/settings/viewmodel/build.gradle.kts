@@ -30,11 +30,7 @@ kotlin {
             implementation(libs.kotlin.logging)
         }
         commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
             implementation(libs.kotlinx.serialization.json)
-        }
-        jvmTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
         }
     }
 }

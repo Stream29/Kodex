@@ -22,8 +22,5 @@ kotlin {
         commonMain.dependencies {
             implementation(project(":app-component-settings-view"))
         }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
-        }
     }
 }

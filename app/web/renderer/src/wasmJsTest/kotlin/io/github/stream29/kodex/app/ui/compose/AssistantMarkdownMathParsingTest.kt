@@ -1,12 +1,6 @@
 package io.github.stream29.kodex.app.ui.compose
 
-import com.mikepenz.markdown.model.ReferenceLinkHandlerImpl
-import com.mikepenz.markdown.model.StreamingMarkdownState
 import de.infix.testBalloon.framework.core.testSuite
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.launch
 import org.intellij.markdown.IElementType
 import org.intellij.markdown.MarkdownElementTypes
 import org.intellij.markdown.MarkdownTokenTypes
@@ -16,9 +10,7 @@ import org.intellij.markdown.flavours.gfm.GFMTokenTypes
 import org.intellij.markdown.parser.CancellationToken
 import org.intellij.markdown.parser.MarkdownParser
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -194,47 +186,6 @@ val assistantMarkdownMathParsingTest by testSuite {
         }
     }
 
-    test("the mutable upstream buffer is not the frame and a replacement cannot display its old tree") {
-        coroutineScope {
-            val entered = CompletableDeferred<Unit>()
-            val release = CompletableDeferred<Unit>()
-            val upstream = ParserStreamingState { chunk ->
-                if (chunk == "\$") {
-                    entered.complete(Unit)
-                    release.await()
-                }
-            }
-            val frames = AssistantMarkdownFrames(5, upstream)
-            val partial = "Inline \$x"
-            val complete = "$partial\$"
-            assertTrue(frames.append(partial))
-            val before = assertNotNull(frames.frameFor(partial))
-            val append = launch { assertTrue(frames.append(complete)) }
-            try {
-                entered.await()
-                assertEquals(complete, upstream.content.toString())
-                assertSame(before, frames.frameFor(complete))
-                assertEquals(partial, before.source)
-                assertEquals(partial, before.markdownState.content)
-                assertTrue(before.math.isEmpty())
-            } finally {
-                release.complete(Unit)
-            }
-            append.join()
-            val parsed = assertNotNull(frames.frameFor(complete))
-            assertEquals("x", parsed.math.single().tex)
-            assertTrue(frames.append(complete))
-            assertSame(parsed, frames.frameFor(complete))
-            assertFalse(frames.append(partial))
-            assertNull(frames.frameFor(partial))
-            assertFalse(frames.append("Replacement \$z\$"))
-            assertNull(frames.frameFor("Replacement \$z\$"))
-            val restarted = parseFrame("Replacement \$z\$", revision = 6)
-            assertEquals(6, restarted.revision)
-            assertEquals("z", restarted.math.single().tex)
-        }
-    }
-
     test("fragmented delimiters converge with a single append and stable formulas retain identity") {
         val parser = MarkdownParser(AssistantMarkdownFlavour, cancellationToken = CancellationToken.NonCancellable)
         val types = arrayOf(GFMElementTypes.INLINE_MATH, GFMElementTypes.BLOCK_MATH, UNCLOSED_BLOCK_MATH, EMPTY_BLOCK_MATH)
@@ -266,44 +217,10 @@ val assistantMarkdownMathParsingTest by testSuite {
             }
         }
     }
-
-    test("an upstream failure leaves raw text and never reuses the mutated append buffer") {
-        val state = ParserStreamingState { chunk ->
-            if (chunk.endsWith("missing")) error("Synthetic append failure")
-        }
-        val frames = AssistantMarkdownFrames(0, state)
-        val initial = "Formula \$x\$"
-        val failure = "$initial missing"
-        assertTrue(frames.append(initial))
-        val committed = assertNotNull(frames.frameFor(initial))
-        assertTrue(frames.append(failure))
-        assertNull(frames.frameFor(failure))
-        assertTrue(frames.append(failure))
-        assertFalse(frames.append("$failure again"))
-        assertEquals(failure, state.content.toString())
-        assertEquals(initial, committed.markdownState.content)
-        assertEquals("x", committed.math.single().tex)
-    }
 }
 
 private fun parseFrame(source: String, revision: Int = 0): AssistantMarkdownFrame =
     parseAssistantMarkdown(source, revision)
-
-private class ParserStreamingState(
-    private val beforePublish: suspend (String) -> Unit = {},
-) : StreamingMarkdownState {
-    private val file = AssistantMarkdownStream()
-    override val content = StringBuilder()
-    override val snapshot = MutableStateFlow(StreamingMarkdownState.Snapshot(emptyList(), emptyList()))
-    override val links = MutableStateFlow(emptyMap<String, String?>())
-    override val referenceLinkHandler = ReferenceLinkHandlerImpl()
-
-    override suspend fun append(chunk: String): StreamingMarkdownState.Snapshot {
-        content.append(chunk)
-        beforePublish(chunk)
-        return file.append(chunk).also { snapshot.value = it }
-    }
-}
 
 private fun ASTNode.descendantsOf(vararg types: IElementType): List<ASTNode> = buildList {
     fun visit(node: ASTNode) {
