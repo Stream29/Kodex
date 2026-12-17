@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayFailure
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
+import io.github.stream29.kodex.agentstate.contract.SwitchReplaySource
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayDecision
 import io.github.stream29.kodex.agentstate.contract.SwitchReplaySelection
@@ -14,6 +15,7 @@ import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.ext.historyReadInstruction
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
+import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.openai.*
@@ -216,7 +218,7 @@ internal class ResponsesSwitchCodec(
         var failure = SwitchReplayFailure.ContextBudgetExceeded
         fun reject(): SwitchReplayRejection = SwitchReplayRejection(failure, reasons.joinToString("; "))
         if (recovery != null) reasons += "${prior?.mode}: ${recovery.reason} (${recovery.rejectedTokens} estimated tokens)"
-        if (retries < 0 || prior?.mode == SwitchMode.ReadHistory) return reject()
+        if (retries < 0) return reject()
         // A previous_response_id changes transport, not the effective context held by the model.
         suspend fun cost(window: List<AgentCommit>): Long {
             val request = projectResponsesRequestInput(
@@ -226,7 +228,7 @@ internal class ResponsesSwitchCodec(
             else request.copy(input = request.input + resume).cost(protocol)
         }
         fun fits(tokens: Long): Boolean = budget == null || tokens <= budget
-        fun smaller(tokens: Long): Boolean = !forced || tokens < checkNotNull(recovery).rejectedTokens
+        fun smaller(tokens: Long): Boolean = recovery == null || tokens < recovery.rejectedTokens
         fun selected(
             mode: SwitchMode,
             checkpoint: CompactionCheckpoint? = null,
@@ -241,7 +243,7 @@ internal class ResponsesSwitchCodec(
             checkpoint = checkpoint,
             verifyTarget = {
                 currentCoroutineContext().ensureActive()
-                if (providerResolver?.invoke(config.providerId) != resolved ||
+                if ((providerResolver != null && providerResolver.invoke(config.providerId) != resolved) ||
                     resolved.executionBudget(config, targetSettings.autoCompactionTokenLimit, contextBudgetTokens) != budget
                 ) throw ProviderUnavailableException(config.providerId, "Switch target changed during preparation.")
             },
@@ -266,11 +268,18 @@ internal class ResponsesSwitchCodec(
         }?.takeUnless { candidate ->
             candidate.cursor.previousResponseId?.let { deliveredPrefix(it) }?.let { it != renderedPrefix } == true
         }
+        val canReadHistory = source?.storage?.agentId != null &&
+            (targetSettings.runner as AgentRunnerSettings.Responses).toolChoice != ToolChoice.None &&
+            tools.any { it is ResponsesApiTool && it.name == "spawn_terminal" }
+        val needsHistoryTool = replay.window.any { it is CompactionCheckpoint && it.handoff?.readHistory == true }
         val checkpoints = replay.window.filterIsInstance<StableContextCompaction>()
         val readable = checkpoints.isEmpty() || (protocol.supportsContinuation &&
             checkpoints.all { it.encryptedContent.isNotBlank() } &&
             canReadNativeCheckpoint(nativeCheckpointProviderId, config.providerId, resolved.target))
-        val full = if (!readable) {
+        val full = if (needsHistoryTool && !canReadHistory) {
+            reasons += "The previous history instruction requires an unavailable tool"
+            null
+        } else if (!readable) {
             failure = SwitchReplayFailure.UnreadableNativeCheckpoint
             reasons += "Provider '${config.providerId}' cannot replay the encrypted native checkpoint"
             null
@@ -286,28 +295,26 @@ internal class ResponsesSwitchCodec(
             reasons += error.message.orEmpty()
             null
         }
-        if (prior == null && cursor != null &&
+        if (prior == null && cursor != null && (!needsHistoryTool || canReadHistory) &&
             (readable || !cursor.cursor.previousResponseId.isNullOrBlank()) && (full == null || fits(full))
         ) return selected(SwitchMode.Continue)
         if (full != null && prior == null) {
             if (fits(full)) return selected(SwitchMode.Replay)
             reasons += "Replay needs $full tokens; budget is $budget"
         }
-        val canReadHistory = source?.storage?.agentId != null &&
-            (targetSettings.runner as AgentRunnerSettings.Responses).toolChoice != ToolChoice.None &&
-            tools.any { it is ResponsesApiTool && it.name == "spawn_terminal" }
-        val tryIntermediate = !forced || retries > 0 || !canReadHistory
-        if (full != null && tryIntermediate && (prior == null || prior.mode < SwitchMode.Clip)) {
+        val tryIntermediate = !forced || retries > 0
+        if (full != null && canReadHistory && tryIntermediate && (prior == null || prior.mode <= SwitchMode.Clip)) {
             // Each result is already paired in the durable commit. Preserve the unfinished tail.
             val lastWork = replay.persisted.indexOfLast {
                 it.commit is AgentCommit.CompletedTool || it.commit is StableFallbackJsonTool ||
                     it.commit is StableAssistantMessage || it.commit is StableAcpToolCall
             }
-            val clipped = mutableListOf<HistoryPosition>()
+            val clipped = prior?.clipped.orEmpty().toMutableSet()
             val view = replay.window.toMutableList()
             var estimate: Long = full
             for ((i, row) in replay.persisted.withIndex()) {
                 if (i >= lastWork) break
+                if (row.position in clipped) continue
                 val replacement = row.clippedToolOrNull() ?: continue
                 val replacementTokens = if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
                     try {
@@ -324,22 +331,33 @@ internal class ResponsesSwitchCodec(
                 estimate -= benefit
                 if (fits(estimate) && smaller(estimate)) {
                     val actual = cost(view)
-                    if (fits(actual) && smaller(actual)) return selected(SwitchMode.Clip, clipped = clipped)
+                    if (fits(actual) && smaller(actual)) return selected(SwitchMode.Clip, clipped = clipped.toList())
                     estimate = actual
                 }
             }
             reasons += "No sufficient closed-tool reduction"
         }
         if (source == null) return reject()
+        val lastAnswer = source.storage.getLastCommitsIn(
+            0..source.throughIndex, setOf(AgentCommitType.AssistantMessageFinal), 1, source.revertClock,
+        ).lastOrNull()
+        val work = source.unfinishedWork(lastAnswer?.position) + replay.window.drop(replay.persisted.size)
+        val required = work.filterIsInstance<CompactionRetainedItem>().filter {
+            it.commitType in AgentCommitType.InboundSteerTypes
+        }
         val mode = resolved.compactionMode
         if (tryIntermediate && !compressionUsed && mode != ResponsesCompactionMode.Disabled &&
             (prior == null || prior.mode < SwitchMode.Compact)
         ) {
-            val retained = source.storage.buildCompactionRetainedItems(source.throughIndex, source.revertClock)
+            val retained = source.storage.buildCompactionRetainedItems(source.throughIndex, source.revertClock).let { items ->
+                // The ordinary retention cap is not permission to drop an unanswered request.
+                if (items.filter { it.commitType in AgentCommitType.InboundSteerTypes }
+                        .takeLast(required.size) == required) items else required
+            }
             val boundary = SwitchBoundary(through)
             val invoke: (suspend () -> CompactionCheckpoint)? = when (mode) {
                 is ResponsesCompactionMode.LocalSummary -> {
-                    val history = if (checkpoints.isNotEmpty()) {
+                    val history = if (checkpoints.isNotEmpty() || needsHistoryTool) {
                         readPlaintextCommitsForHandoff(source.storage, source.throughIndex, source.revertClock) +
                             replay.window.drop(replay.persisted.size)
                     } else replay.window
@@ -358,24 +376,26 @@ internal class ResponsesSwitchCodec(
                         reasons += "Summary projection failed: ${error.message}"
                         emptyList()
                     }
-                    val limit = if (deepSeek) row?.compactionThreshold(null)
+                    val modelLimit = if (deepSeek) row?.compactionThreshold(null)
                     else resolved.executionBudget(config.copy(model = model), null, contextBudgetTokens)
-                    val estimate = estimateLocalSummaryTokens(items)
+                    val limit = if (recovery?.upstream == true && model == config.model) {
+                        minOf(modelLimit ?: Long.MAX_VALUE, recovery.rejectedTokens - 1)
+                    } else modelLimit
                     if (effort == null) {
                         reasons += "Summary model '$model' has no usable default effort"
                         null
-                    } else if (items.isEmpty() || (limit != null && estimate > limit)) {
-                        reasons += "Summary input unavailable or too large ($estimate tokens; limit $limit)"
+                    } else if (items.isEmpty()) {
+                        reasons += "Summary input unavailable"
                         null
                     } else suspend {
                         StableSummaryCompaction(
-                            requestLocalCompactionSummary(client, resolved.target, model, items, effort),
+                            requestLocalCompactionSummary(client, resolved.target, model, items, effort, budget = limit),
                             retained, boundary,
                         )
                     }
                 }
                 ResponsesCompactionMode.RemoteV2 -> {
-                    val input = if (readable && protocol != OpenAiResponsesProtocol.DeepSeekResponses) {
+                    val input = if (!needsHistoryTool && readable && protocol != OpenAiResponsesProtocol.DeepSeekResponses) {
                         ModelHistoryProjection().project(replay.window)
                     } else emptyList()
                     val limit = resolved.executionBudget(config, null, contextBudgetTokens)
@@ -426,20 +446,75 @@ internal class ResponsesSwitchCodec(
                 }
             }
         } else if (mode == ResponsesCompactionMode.Disabled) reasons += "Compaction disabled"
-        if (canReadHistory) {
+        if (canReadHistory && !needsHistoryTool && prior?.mode != SwitchMode.ReadHistory) {
             val text = source.storage.historyReadInstruction(
                 through ?: HistoryPosition(Int.MAX_VALUE, Int.MAX_VALUE), source.revertClock,
             )
-            val read = StableSummaryCompaction(text, handoff = SwitchBoundary(through, readHistory = true))
+            val read = StableSummaryCompaction(text, required, SwitchBoundary(through, readHistory = true))
             val tokens = cost(listOf(read))
-            if (fits(tokens)) {
+            if (fits(tokens) && smaller(tokens)) {
                 // The preview is a size bound. Only projection knows the branch, generation and actual batch index.
                 return selected(SwitchMode.ReadHistory, read.copy(summary = "Read prior work with kodex agent sql --stdin."))
             }
             reasons += "Host history instruction and required input need $tokens tokens; budget is $budget"
-        } else {
+        } else if (!canReadHistory) {
             reasons += "Host history unavailable: requires an identifiable agent and spawn_terminal"
         }
+        // A local extract is not an upstream summary or an instruction to run an unavailable tool.
+        val messages = work.filterIsInstance<StableAgentMessage>().mapNotNull { it.recoveryFact() }
+        val facts = work.filterNot { it is StableAgentMessage }.mapNotNull { it.recoveryFact() }
+        val lastProgress = work.filterIsInstance<StableAssistantMessage>().lastOrNull()?.text
+        val warning = "Partial history. ${facts.size} activity records. Do not repeat actions; verify unknown outcomes."
+        val minimum = StableSummaryCompaction(
+            (listOf(warning) + messages).joinToString("\n"), required, SwitchBoundary(through),
+        )
+        val tokens = cost(listOf(minimum))
+        if (fits(tokens) && smaller(tokens)) {
+            val previousRequest = lastAnswer?.let { answer ->
+                source.storage.getLastCommitsIn(
+                    0..answer.index, setOf(AgentCommitType.UserMessage), 1, source.revertClock,
+                ).lastOrNull { it.position < answer.position }?.commit as? StableUserMessage
+            }
+            val details = listOfNotNull(
+                facts.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+                lastProgress?.takeIf { it.isNotBlank() }?.let { "Last progress: $it" },
+                work.lastOrNull { it is StableAcpPlanUpdate || it is StablePlanUpdate }?.let { plan ->
+                    val steps = when (plan) {
+                        is StableAcpPlanUpdate -> plan.arguments.plan
+                        is StablePlanUpdate -> plan.arguments.plan
+                        else -> emptyList()
+                    }
+                    steps.joinToString("\n") { "${it.status}: ${it.step}" }
+                },
+                work.filterIsInstance<StableSpawnTerminal>().lastOrNull()?.let {
+                    (it.result as? StableSpawnTerminalResult.Output)?.value?.output?.takeIf(String::isNotBlank)
+                        ?.let { text -> "Terminal ${it.callId} output:\n$text" }
+                },
+                (lastAnswer?.commit as? StableAssistantMessage)?.text?.takeIf(String::isNotBlank)
+                    ?.let { "Previous answer: $it" },
+            )
+            var extract = minimum
+            for ((i, detail) in details.withIndex()) {
+                val richer = extract.copy(summary = "${extract.summary}\n$detail")
+                val richerCost = cost(listOf(richer))
+                if (fits(richerCost) && smaller(richerCost)) {
+                    extract = richer
+                } else if (i == 0 && facts.size > 1) {
+                    val latest = extract.copy(summary = "${extract.summary}\nLast activity: ${facts.last()}")
+                    val latestCost = cost(listOf(latest))
+                    if (fits(latestCost) && smaller(latestCost)) extract = latest
+                }
+            }
+            if (previousRequest != null) {
+                val withPrior = extract.copy(retainedItems = listOf(previousRequest) + required)
+                val priorCost = cost(listOf(withPrior))
+                if (fits(priorCost) && smaller(priorCost)) extract = withPrior
+            }
+            reasons += "Using a local extract of unfinished work"
+            return selected(SwitchMode.ReadHistory, extract)
+        }
+        reasons += "Cannot reduce required inputs and action records further ($tokens estimated tokens; " +
+            "budget ${budget ?: "unknown"}). Choose a larger context window or reduce the configured prefix/tools."
         return reject()
     }
 
@@ -463,6 +538,34 @@ internal class ResponsesSwitchCodec(
             if (origin.chatGptAccountId != null) origin.chatGptAccountId == target.chatGptAccountId
             else target.chatGptAccountId == null && origin.bearerToken == target.bearerToken
     }
+}
+
+/** Look behind opaque checkpoints and prior read instructions without replaying completed turns. */
+private suspend fun SwitchReplaySource.unfinishedWork(end: HistoryPosition?): List<AgentCommit> {
+    return storage.getCommitsIn(
+        (end?.index ?: 0)..throughIndex, AgentCommitType.CleanEventTypes, revertClock,
+    ).filter { end == null || it.position > end }.map { it.commit }
+}
+
+private fun AgentCommit.recoveryFact(): String? = when (this) {
+    is StableAgentMessage -> "Agent $author -> $recipient: " + content.joinToString("\n") {
+        (it as? AgentMessageInputContent.InputText)?.text ?: "[encrypted content unavailable]"
+    }
+    is StableTerminalExitedEvent -> "Terminal $name: $status, exit=$exitCode"
+    is StableSubagentCompletedEvent -> notice
+    is StableSubagentCreatedEvent -> notice
+    is StableAcpToolCall -> "External tool $toolCallId ($title): $status"
+    is StableSpawnTerminal -> when (val outcome = result) {
+        is StableSpawnTerminalResult.Output -> with(outcome.value) {
+            "Terminal $callId: ${status ?: "status unknown"}, exit=$exitCode, ref=$terminalId"
+        }
+        is StableSpawnTerminalResult.Failure -> "Terminal $callId: failed, effects unknown"
+    }
+    is StablePatch -> "Patch $callId: " +
+        if (result is StablePatchToolExecutionResult.Success) "applied" else "failed, verify effects"
+    is StableFallbackJsonTool -> "$name $callId: success=${success ?: "unknown"}"
+    is AgentCommit.CompletedTool -> "${commitType.wireName} $callId: recorded, details unavailable"
+    else -> null
 }
 
 private fun AgentCommit.isPrivateReplayItem(): Boolean = when (this) {
