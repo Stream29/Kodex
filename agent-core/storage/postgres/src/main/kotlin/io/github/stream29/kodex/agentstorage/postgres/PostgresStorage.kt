@@ -376,7 +376,41 @@ public suspend fun PostgresDatabase.settleAgentStop(
 ): Boolean = suspendTransactionRetryingDrift {
     val locked = lockSingleAgentInTree(agentId, RowLockMode.NoKeyUpdate)
         ?: return@suspendTransactionRetryingDrift false
-    locked.turnClock == turnClock && emitAgentStoppedInTx(config.schema, locked, turnClock, pgClockTimestamp())
+    settleCurrentTurnInTx(config.schema, locked, turnClock)
+}
+
+internal fun JdbcTransaction.isTurnStopped(agentId: AgentId, turnClock: TurnClock): Boolean =
+    waitConnection.prepareStatement(
+        "SELECT 1 FROM dynamic_events WHERE event_id = ? AND occurred_at IS NOT NULL",
+    ).use { stmt ->
+        stmt.setString(1, DynamicEventId.Stopped(agentId, turnClock).encode())
+        stmt.executeQuery().use { it.next() }
+    }
+
+private fun JdbcTransaction.settleCurrentTurnInTx(
+    schema: String,
+    locked: LockedAgentMetadata,
+    turnClock: TurnClock,
+): Boolean {
+    if (turnClock.value <= 0L || locked.turnClock != turnClock) return false
+    // Level 6, COLLATE "C": agent:…:completed < agent:…:stopped:… < completion-commit:….
+    // No new subscription can arrive while we own the Agent row.
+    val publicId = DynamicEventId.Completed(locked.agentId).encode()
+    val hasWaiters = waitConnection.prepareStatement(
+        """
+        SELECT 1 FROM dynamic_events e
+        WHERE e.event_id = ?
+          AND EXISTS (SELECT 1 FROM event_interests i WHERE i.event_id = e.event_id AND i.await_id IS NOT NULL)
+        FOR UPDATE OF e
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setString(1, publicId)
+        stmt.executeQuery().use { it.next() }
+    }
+    if (!emitAgentStoppedInTx(schema, locked, turnClock, pgClockTimestamp())) return false
+    // The stop's transactional NOTIFY also wakes observers of an already retained result.
+    if (hasWaiters) settleCompletionWaitersInTx(schema, locked, publicId)
+    return true
 }
 
 /** Finds issued turns whose current stop fact has not yet been recorded. */
@@ -624,6 +658,18 @@ public class PostgresAgentStorage private constructor(
             throw DynamicEventException(DynamicEventErrorCode.GenerationExhausted, "Agent $agentId turn_clock is exhausted.")
         }
         verifyLease?.invoke()
+        // Clear the earlier C-order key first. Never settle completion between consecutive turns.
+        jdbc.prepareStatement(
+            """
+            DELETE FROM dynamic_events e
+            WHERE e.event_id = ?
+              AND NOT EXISTS (SELECT 1 FROM event_interests i WHERE i.event_id = e.event_id)
+              AND NOT EXISTS (SELECT 1 FROM pg_wakeup_outbox o WHERE o.event_id = e.event_id)
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setString(1, DynamicEventId.Completed(agentId).encode())
+            stmt.executeUpdate()
+        }
         emitAgentStoppedInTx(schema, locked, locked.turnClock, pgClockTimestamp())
         val nextTurn = locked.turnClock.value + 1L
         jdbc.prepareStatement(
@@ -640,7 +686,7 @@ public class PostgresAgentStorage private constructor(
     public override suspend fun stopTurn(turnClock: TurnClock): Boolean = database.suspendTransactionRetryingDrift {
         requireAccess()
         val locked = lockSelfInTree(lockParentAscending = false)
-        locked.turnClock == turnClock && emitAgentStoppedInTx(schema, locked, turnClock, pgClockTimestamp())
+        settleCurrentTurnInTx(schema, locked, turnClock)
     }
 
     public override suspend fun commitInitial(
@@ -1367,14 +1413,6 @@ public class PostgresAgentStorage private constructor(
             )
         }
     }
-
-    private fun JdbcTransaction.isTurnStopped(agentId: AgentId, turnClock: TurnClock): Boolean =
-        (connection.connection as Connection).prepareStatement(
-            "SELECT 1 FROM dynamic_events WHERE event_id = ? AND occurred_at IS NOT NULL",
-        ).use { stmt ->
-            stmt.setString(1, DynamicEventId.Stopped(agentId, turnClock).encode())
-            stmt.executeQuery().use { it.next() }
-        }
 
     public override suspend fun addPendingIfAt(
         revertClock: RevertClock,

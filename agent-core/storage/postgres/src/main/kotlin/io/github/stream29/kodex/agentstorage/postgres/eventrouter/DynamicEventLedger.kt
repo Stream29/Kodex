@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.RowLockMode
 import io.github.stream29.kodex.agentstorage.postgres.TreeLockMode
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeLocks
+import io.github.stream29.kodex.agentstorage.postgres.isTurnStopped
 import io.github.stream29.kodex.agentstorage.postgres.latestAskUserEntries
 import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentIds
@@ -84,6 +85,11 @@ public data class DynamicEventRow(
     public val isTerminalPending: Boolean get() = !isOccurred && eventId.startsWith("terminal:")
     public val isPlainPending: Boolean get() = occurredAt == null && deadline == null && payloadJson == null
 }
+
+// A stable completion address only holds subscriptions. Even a legacy Occurred row at
+// that address is not a result: only the rebound completion-commit fact can win a wait.
+private val DynamicEventRow.isWaitOccurrence: Boolean
+    get() = isOccurred && parseDynamicEventIdOrNull(eventId) !is DynamicEventId.Completed
 
 internal const val WaitColumns = "await_id, mode, principal, host_binding::text, agent_id, epoch, ask_id, turn_clock, lease_id, prompt_seq, call_id, expires_at, attach_version, attach_seq, attach_handle, active_until, attached_until, result_json, consumed_at, retain_until"
 
@@ -689,7 +695,7 @@ public fun JdbcTransaction.resolveWaitInTx(
             readDynamicEventsUnlocked(jdbc, listOf(eventId))[eventId]
         } else null
         if (ev == null) continue
-        if (ev.isOccurred && ev.payloadJson != null && ev.occurredAt != null) {
+        if (ev.isWaitOccurrence && ev.payloadJson != null && ev.occurredAt != null) {
             val decoded = DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), ev.payloadJson)
             winner = EventOutcome.Occurred(
                 eventId = if (ev.eventId.startsWith("completion-commit:") && decoded.body is DynamicEventBody.SubagentCompleted) {
@@ -863,7 +869,7 @@ public fun JdbcTransaction.registerBuiltinWaitLockedInTx(
     var immediateWinner = validatedTargets?.firstReadyOrThrow()
     for (eventId in if (validatedTargets == null) targetEventIds else emptyList()) {
         val row = lockedTargets[eventId]
-        if (row != null && row.isOccurred && row.payloadJson != null && row.occurredAt != null) {
+        if (row != null && row.isWaitOccurrence && row.payloadJson != null && row.occurredAt != null) {
             val decoded = DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), row.payloadJson)
             immediateWinner = EventOutcome.Occurred(
                 eventId = row.eventId,
@@ -1123,7 +1129,7 @@ internal fun JdbcTransaction.validateWaitTargets(
     for ((raw, id) in parsed) {
         val row = lockedEvents[raw]
         // Row 1: exact retained Occurred fact wins (even after entity deletion), verified against frozen authScope.
-        if (row != null && row.isOccurred && row.payloadJson != null && row.occurredAt != null) {
+        if (row != null && row.isWaitOccurrence && row.payloadJson != null && row.occurredAt != null) {
             val decoded = DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), row.payloadJson)
             if (!authorizer.isAuthorized(id, decoded.authScope, decoded.authScope.rootAgentId, decoded.authScope.agentId)) {
                 throw DynamicEventException(DynamicEventErrorCode.Forbidden, "Not authorized to observe '$raw'.")
@@ -1252,12 +1258,11 @@ internal fun JdbcTransaction.validateWaitTargets(
             }
             is DynamicEventId.Completed -> {
                 val agent = liveAgent ?: throw DynamicEventException(DynamicEventErrorCode.NotFound, "Agent ${id.agent} does not exist.")
-                val current = jdbc.readEffectiveCompletion(agent.agentId)
+                // The Agent lock serializes this observation with begin, completion and stop.
+                val running = agent.turnClock.value > 0L && !isTurnStopped(agent.agentId, agent.turnClock)
+                val current = if (running) null else jdbc.readEffectiveCompletion(agent.agentId)
                 if (current == null) ValidatedEventRegistration.Pending(raw) else {
-                    val restored = DynamicEventRecordPayload(
-                        authScope = DynamicEventAuthScope(agent.rootAgentId, agent.agentId, agent.parentAgentId),
-                        body = DynamicEventBody.SubagentCompleted(agent.agentId, agent.parentAgentId, current.outcome, current.reason),
-                    )
+                    val restored = current.waitPayload(agent)
                     ValidatedEventRegistration.Ready(
                         EventOutcome.Occurred(
                             eventId = raw,

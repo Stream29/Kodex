@@ -45,6 +45,10 @@ internal data class EffectiveCompletion(
         is AgentState.Completed.Failure -> AgentCompletionOutcome.Failure
     }
     val reason: String? get() = (state as? AgentState.Completed.Failure)?.reason
+    val eventId: String get() = "completion-commit:$commitId"
+
+    fun waitPayload(source: LockedAgentMetadata): DynamicEventRecordPayload =
+        completionPayload(source, eventId, outcome, reason, owner = null)
 }
 
 internal fun Connection.readEffectiveCompletion(agentId: AgentId): EffectiveCompletion? =
@@ -72,6 +76,43 @@ private fun Connection.appendExecutionDecision(agentId: AgentId, record: AgentCo
     stmt.executeQuery().use { rows -> check(rows.next()); rows.getLong(1) }
 }
 
+private fun completionPayload(
+    source: LockedAgentMetadata,
+    eventId: String,
+    outcome: AgentCompletionOutcome,
+    reason: String?,
+    owner: AgentId?,
+) = DynamicEventRecordPayload(
+    ownerAgentId = owner,
+    authScope = DynamicEventAuthScope(source.rootAgentId, source.agentId, source.parentAgentId),
+    body = DynamicEventBody.SubagentCompleted(source.agentId, source.parentAgentId, outcome, reason, sourceEventId = eventId),
+)
+
+private fun Connection.rebindCompletionWaiters(publicId: String, eventId: String) {
+    prepareStatement(
+        "UPDATE event_interests SET event_id = ? WHERE event_id = ? AND await_id IS NOT NULL",
+    ).use { stmt ->
+        stmt.setString(1, eventId)
+        stmt.setString(2, publicId)
+        stmt.executeUpdate()
+    }
+}
+
+/** First stop only, under the source Agent and stable-address locks. A GC'd result has no new Owner. */
+internal fun JdbcTransaction.settleCompletionWaitersInTx(
+    schema: String,
+    source: LockedAgentMetadata,
+    publicId: String,
+) {
+    val jdbc = connection.connection as Connection
+    val current = jdbc.readEffectiveCompletion(source.agentId) ?: return
+    // Pin a retained fact against GC before deciding whether to recreate it.
+    if (lockDynamicEventsAscending(listOf(current.eventId))[current.eventId]?.isOccurred != true) {
+        emitDynamicEventInTx(schema, current.eventId, current.waitPayload(source), current.createdAt)
+    }
+    jdbc.rebindCompletionWaiters(publicId, current.eventId)
+}
+
 /** The caller owns the source Agent row; observers register under the same lock. */
 internal fun JdbcTransaction.publishCompletionInTx(
     schema: String,
@@ -84,28 +125,19 @@ internal fun JdbcTransaction.publishCompletionInTx(
     val jdbc = connection.connection as Connection
     val eventId = "completion-commit:$commitId"
     val publicId = DynamicEventId.Completed(source.agentId).encode()
+    lockDynamicEventsAscending(listOf(publicId))
     ensurePendingDynamicEventInTx(eventId)
-    val event = lockDynamicEventsAscending(listOf(eventId, publicId))[eventId]
+    val event = lockDynamicEventsAscending(listOf(eventId))[eventId]
     if (event?.isOccurred == true) return
     val parent = source.parentAgentId
     if (parent != null) registerOwnerInterestInTx(eventId, ownerAgentId = parent, ownerEpoch = null)
     // Detach this cohort from the stable address before publishing. Future registrations
     // remain on the stable address and cannot be matched by delivery of this occurrence.
-    jdbc.prepareStatement(
-        "UPDATE event_interests SET event_id = ? WHERE event_id = ? AND await_id IS NOT NULL",
-    ).use { stmt ->
-        stmt.setString(1, eventId)
-        stmt.setString(2, publicId)
-        stmt.executeUpdate()
-    }
+    jdbc.rebindCompletionWaiters(publicId, eventId)
     emitDynamicEventInTx(
         schema = schema,
         eventId = eventId,
-        payload = DynamicEventRecordPayload(
-            ownerAgentId = parent,
-            authScope = DynamicEventAuthScope(source.rootAgentId, source.agentId, parent),
-            body = DynamicEventBody.SubagentCompleted(source.agentId, parent, outcome, reason, sourceEventId = eventId),
-        ),
+        payload = completionPayload(source, eventId, outcome, reason, owner = parent),
         now = now,
         allowInsertOnEmit = false,
     )
