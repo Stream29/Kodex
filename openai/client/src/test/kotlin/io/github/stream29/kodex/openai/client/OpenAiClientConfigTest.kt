@@ -63,7 +63,7 @@ val openAiClientConfigTest by testSuite {
         assertEquals(120_000, config.imageRequestTimeoutMillis)
         assertEquals(90_000, config.requestTimeoutMillis)
         assertEquals(600_000, config.sseSocketTimeoutMillis)
-        assertEquals(75_000, config.sseIdleTimeoutMillis)
+        assertEquals(240_000L, config.sseIdleTimeoutMillis)
         assertEquals(OpenAiClientRetryConfig(), config.retry)
     }
 

@@ -26,9 +26,13 @@ private val reasoning = ResponseItem.Reasoning(
 
 val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     test("normalization keeps source text but never replays a DeepSeek placeholder as OpenAI ciphertext") {
-        val (stable, pending) = responseCommits(listOf(reasoning), deepSeek, emptyList())
+        val (stable, pending) = responseCommits(listOf(reasoning), deepSeek, emptyList(), endsTurn = false)
         assertTrue(pending.isEmpty())
         assertEquals(StableReasoning(reasoning.copy(encryptedContent = null)), stable.single())
+        assertEquals(
+            listOf(StableReasoning(reasoning.copy(encryptedContent = null)), StableAgentCompleted(AgentCompletionOutcome.Success)),
+            responseCommits(listOf(reasoning), deepSeek, emptyList()).first,
+        )
         assertTrue(ModelHistoryProjection().project(stable).isEmpty())
         val projected = projectDeepSeekHistory(stable, pro)
         assertEquals(projectDeepSeekHistory(listOf(StableReasoning(reasoning)), flash), projected)
@@ -36,7 +40,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             ReasoningItemContent.ReasoningText("first"), ReasoningItemContent.ReasoningText("second"),
         )), projected.single())
         val (native, _) = responseCommits(
-            listOf(reasoning, reasoning.copy(encryptedContent = " ")), OpenAiResponsesProtocol.CodexApi, emptyList(),
+            listOf(reasoning, reasoning.copy(encryptedContent = " ")), OpenAiResponsesProtocol.CodexApi, emptyList(), endsTurn = false,
         )
         assertEquals(listOf(reasoning), ModelHistoryProjection().project(native))
         assertNull(assertIs<StableReasoning>(native.last()).item.encryptedContent)

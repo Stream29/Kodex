@@ -13,15 +13,73 @@ import io.github.stream29.kodex.agentstate.contract.canResumeFromErrorPredecesso
 import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
+import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
 import kotlin.test.*
 import kotlin.time.Instant
 
 val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurrent }) {
+    test("checkpoints bound replay but only explicit decisions change the execution position") {
+        val storage = testStateStorage()
+        val clock = storage.currentHead().revertClock
+        val decision = StableAgentCompleted(AgentCompletionOutcome.Success)
+        val native = StableContextCompaction(encryptedContent = "native")
+        val summary = StableSummaryCompaction("summary")
+        for (point in listOf(native, summary)) {
+            storage.appendTestCommits(testUserMessage("before ${point.commitType}"))
+            val before = storage.currentHead()
+            assertFailsWith<IllegalArgumentException> { storage.appendTestCommits(point) }
+            assertEquals(before, storage.currentHead())
+            val resumed = storage.appendTestCommits(point, StableResume())
+            val completed = storage.appendTestCommits(point, decision)
+            assertEquals(AgentState.Resuming, storage.getStateAt(clock, resumed))
+            assertEquals(AgentState.Completed.Success, storage.getStateAt(clock, completed))
+            assertEquals(listOf(point, StableResume()), storage.activeMessageWindowAt(resumed))
+            assertEquals(listOf(point, decision), storage.activeMessageWindowAt(completed))
+        }
+        for (boundary in listOf(native.copy(handoff = SwitchBoundary()), summary.copy(handoff = SwitchBoundary()))) {
+            assertEquals(AgentCommitType.SwitchBoundary, boundary.commitType)
+            val completed = storage.appendTestCommits(boundary)
+            assertEquals(AgentState.Completed.Success, storage.getStateAt(clock, completed))
+            storage.appendTestCommits(testUserMessage("new turn"))
+            val switched = storage.appendTestCommits(boundary)
+            assertEquals(AgentState.UserMessage, storage.getStateAt(clock, switched))
+            assertEquals(listOf(boundary), storage.activeMessageWindowAt(switched))
+            val resumed = storage.appendTestCommits(boundary, StableResume())
+            assertEquals(AgentState.Resuming, storage.getStateAt(clock, resumed))
+            storage.appendTestCommits(boundary, decision)
+            assertEquals(AgentState.Completed.Success, storage.testState())
+        }
+    }
+
+    test("child input and answered Ask histories keep the single implicit resume until steer delivery") {
+        val ask = StableAskUserEvent(AskId(1), oracleAskQuestions(1), oracleAskResponse(1))
+        for (event in listOf(testUserMessage("follow-up"), ask)) {
+            val child = testStateStorage()
+            val clock = child.currentHead().revertClock
+            val failed = child.appendTestCommits(StableAgentCompleted(AgentCompletionOutcome.Failure, "prior failure"))
+            val resumed = child.appendTestCommits(StableResume())
+            if (event is StableAskUserEvent) {
+                val answered = AskUserEntry(
+                    event.askId, event.arguments, AskUserAnswer(event.response, OracleTimestamp, clock), OracleTimestamp,
+                )
+                child.appendTestCommits(AskUserSnapshot(listOf(answered)))
+                assertEquals(resumed, child.currentMainTrackFrontier().mainTrackIndex)
+            }
+            val beforeDelivery = child.latestIndex()
+            val delivered = child.appendTestCommits(event)
+            assertEquals(AgentState.Completed.Failure("prior failure", false), child.getStateAt(clock, failed))
+            assertEquals(AgentState.Resuming, child.getStateAt(clock, beforeDelivery))
+            assertEquals(AgentState.UserMessage, child.getStateAt(clock, delivered))
+            assertEquals(listOf(StableResume()), child.activeMessageWindowAt(delivered).filterIsInstance<StableResume>())
+        }
+    }
+
     test("sparse history and failure predecessor are bounded by the requested position") {
         val source = testStateStorage()
         val userAt = source.appendTestCommits(testUserMessage("Question"))
@@ -47,22 +105,26 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         assertFalse(emptyPred.canCompactFromErrorPredecessor)
 
         val timeline = testStateStorage()
+        suspend fun failNextTurn(message: String): Int {
+            timeline.beginTurn()
+            return timeline.appendTestCommits(StableError(message))
+        }
         val tClock = timeline.currentHead().revertClock
         timeline.appendTestCommits(testUserMessage("q1"))
         val finalAt = timeline.appendTestCommits(testAssistantMessage("final"))
-        val finalErr1 = timeline.appendTestCommits(StableError("after final 1"))
-        val finalErr2 = timeline.appendTestCommits(StableError("after final 2"))
+        val finalErr1 = failNextTurn("after final 1")
+        val finalErr2 = failNextTurn("after final 2")
         val positions = listOf(
             timeline.appendTestCommits(testUserMessage("q2")) to AgentState.UserMessage,
-            timeline.appendTestCommits(StableError("after q2")) to AgentState.UserMessage,
+            failNextTurn("after q2") to AgentState.UserMessage,
             timeline.appendTestCommits(StableAssistantMessage(listOf(ContentItem.OutputText("c")), phase = MessagePhase.Commentary)) to AgentState.AssistantCommentary,
-            timeline.appendTestCommits(StableError("after commentary")) to AgentState.AssistantCommentary,
+            failNextTurn("after commentary") to AgentState.AssistantCommentary,
             timeline.appendTestCommits(StablePlanUpdate("plan-err", arguments = UpdatePlanArgs(plan = emptyList()))) to AgentState.ToolCompleted,
-            timeline.appendTestCommits(StableError("after tool")) to AgentState.ToolCompleted,
+            failNextTurn("after tool") to AgentState.ToolCompleted,
             timeline.appendTestCommits(StableSummaryCompaction("summary"), StableResume()) to AgentState.Resuming,
-            timeline.appendTestCommits(StableError("after summary")) to AgentState.Resuming,
+            failNextTurn("after summary") to AgentState.Resuming,
             timeline.appendTestCommits(StableContextCompaction(encryptedContent = "opaque"), StableResume()) to AgentState.Resuming,
-            timeline.appendTestCommits(StableError("after native")) to AgentState.Resuming,
+            failNextTurn("after native") to AgentState.Resuming,
         )
         timeline.appendTestCommits(StableRetry(1, "obs"))
 

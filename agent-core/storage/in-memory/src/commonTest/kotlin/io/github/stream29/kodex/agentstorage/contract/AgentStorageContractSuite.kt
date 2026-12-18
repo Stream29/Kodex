@@ -5,6 +5,7 @@ import de.infix.testBalloon.framework.core.TestFixture
 import de.infix.testBalloon.framework.core.TestSuiteScope
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -26,6 +27,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.position
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
@@ -422,6 +426,7 @@ private data class OracleGroup(
  * Does not delegate to any production storage helper.
  */
 private class StorageReferenceOracle {
+    private var askClock = 0L
     var revertClock: Long = 1L
         private set
     var turnClock: Long = 0L
@@ -512,6 +517,10 @@ private class StorageReferenceOracle {
 
     private fun isValidBatch(commits: List<AgentCommit>): Boolean {
         if (commits.isEmpty()) return false
+        if (commits.any { it is StableResume || it.commitType == AgentCommitType.AssistantMessageFinal }) {
+            val pending = commits.filterIsInstance<UnstableSnapshot>().singleOrNull()?.events ?: latestUnstable()
+            if (!pending.isNullOrEmpty()) return false
+        }
         val seenRoles = HashSet<String>()
         for (commit in commits) {
             val role = when (commit.commitType) {
@@ -528,6 +537,9 @@ private class StorageReferenceOracle {
     }
 
     private fun appendGroup(commits: List<AgentCommit>, timestamp: Instant): Int {
+        for (snapshot in commits.filterIsInstance<AskUserSnapshot>()) {
+            askClock = maxOf(askClock, snapshot.entries.maxOfOrNull { it.askId.value } ?: 0L)
+        }
         val index = headIndex + 1
         val indexed = commits.mapIndexed { ordinal, commit ->
             IndexedAgentCommit(index = index, commit = commit, createdAt = timestamp, ordinal = ordinal)
@@ -603,14 +615,12 @@ private class StorageReferenceOracle {
     fun activeContinuationAtHead(): StableContinuation? {
         if (headIndex < 0) return null
         val all = allRecords()
-        val checkpointIndex = all.lastOrNull { it.commit.commitType in AgentCommitType.CompactionCheckpointTypes }?.index ?: 0
-        val latest = all
-            .filter { it.index >= checkpointIndex && it.commit.commitType in AgentCommitType.ContinuationTypes }
-            .lastOrNull() ?: return null
+        val latest = all.lastOrNull { it.commit.commitType in AgentCommitType.ContinuationTypes } ?: return null
         val continuation = latest.commit as? StableContinuation ?: return null
         if (continuation.revertClock != revertClock) return null
         val invalidated = all.any {
-            it.index > latest.index && it.commit.invalidatesContinuation
+            it.position > latest.position &&
+                (it.commit.commitType in AgentCommitType.CompactionCheckpointTypes || it.commit.invalidatesContinuation)
         }
         return if (invalidated) null else continuation
     }
@@ -622,7 +632,7 @@ private class StorageReferenceOracle {
                 val commits = action.batch.materialize(revertClock)
                 when {
                     expected.value != revertClock -> ActionOutcome.Failure(FailureKind.RevertClockMismatch)
-                    headIndex != -1 -> ActionOutcome.Failure(FailureKind.IllegalState)
+                    mainTrackIndex != -1 -> ActionOutcome.Failure(FailureKind.IllegalState)
                     !isValidBatch(commits) -> ActionOutcome.Failure(FailureKind.IllegalArgument)
                     else -> {
                         appendGroup(commits, contractTs(action.stepTs))
@@ -656,7 +666,7 @@ private class StorageReferenceOracle {
                     expected != null && expected.value != revertClock -> ActionOutcome.Failure(FailureKind.RevertClockMismatch)
                     else -> {
                         val entries = latestAskUsers()
-                        val nextAskId = (entries.maxOfOrNull { it.askId.value } ?: 0) + 1
+                        val nextAskId = askClock + 1
                         val created = AskUserEntry(
                             askId = AskId(nextAskId),
                             questions = ContractQuestions,
@@ -758,6 +768,7 @@ private class StorageReferenceOracle {
                     expectedRevert.value != revertClock -> ActionOutcome.Failure(FailureKind.RevertClockMismatch)
                     expectedTurn.value != turnClock || expectedMain != mainTrackIndex ->
                         ActionOutcome.Failure(FailureKind.MainTrackFrontierMismatch)
+                    !latestUnstable().isNullOrEmpty() -> ActionOutcome.Failure(FailureKind.IllegalArgument)
                     else -> {
                         val nextSettings = prevSettings.copy(
                             windowNumber = prevSettings.windowNumber + 1L,
@@ -788,6 +799,7 @@ private class StorageReferenceOracle {
                     else -> {
                         groups.removeAll { it.index > boundary }
                         revertClock += 1L
+                        val settlement = mutableListOf<AgentCommit>()
                         val retained = latestAskUsers()
                         if (retained.any { it.isPending && it.deliveryMode == AskUserDeliveryMode.SynchronousCli }) {
                             val cancellation = AskUserCancellation(
@@ -802,8 +814,16 @@ private class StorageReferenceOracle {
                                     entry
                                 }
                             }
-                            appendGroup(listOf(AskUserSnapshot(updated)), RevertCancelledPlaceholderInstant)
+                            settlement += AskUserSnapshot(updated)
                         }
+                        val pending = latestUnstable().orEmpty()
+                        if (pending.isNotEmpty()) {
+                            settlement += UnstableSnapshot(emptyList())
+                            pending.mapNotNullTo(settlement) {
+                                it.toFailedCommitOrNull("Interrupted by history revert; any external side effects were not undone.")
+                            }
+                        }
+                        if (settlement.isNotEmpty()) appendGroup(settlement, RevertCancelledPlaceholderInstant)
                         ActionOutcome.Reverted(head())
                     }
                 }
@@ -1563,6 +1583,45 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             }
             assertEquals(reverted, storage.currentHead())
             assertEquals(merged, storage.getUnstableAtOrNull(head.headIndex))
+            assertEquals(head.headIndex + 1, reverted.headIndex)
+            assertEquals(emptyList(), storage.getUnstableAtOrNull(reverted.headIndex))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    test("only a model-visible stop after the cursor invalidates it, including within one group") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val clock = storage.currentHead().revertClock
+            storage.commitInitial(clock, listOf(contractSettings()), contractTs(0))
+            val cursor = contractContinuation("before-stop", clock.value)
+            val internal = StableError("tool failed", stopCommandId = "failed", modelVisible = false)
+            val stop = StableError("interrupted", abortReason = TurnAbortReason.Interrupted, modelVisible = true)
+            assertFalse(internal.invalidatesContinuation)
+            assertFalse(internal.wasCancelled)
+            assertFalse(stop.copy(modelVisible = false).invalidatesContinuation)
+            assertTrue(stop.invalidatesContinuation)
+
+            suspend fun append(vararg records: AgentCommit): Int {
+                val (_, frontier) = storage.beginTurn()
+                return storage.commitIfAt(
+                    clock, frontier.turnClock, frontier.mainTrackIndex, records.toList(), contractTs(frontier.turnClock.value),
+                )
+            }
+            val kept = append(cursor, internal)
+            assertEquals(cursor, storage.latestActiveContinuation(clock.value, kept))
+            val stopped = append(stop)
+            assertNull(storage.latestActiveContinuation(clock.value, stopped))
+            val hidden = append(StableError("later internal failure"))
+            assertNull(storage.latestActiveContinuation(clock.value, hidden))
+            assertEquals(cursor, storage.latestActiveContinuation(clock.value, kept))
+            val replaced = contractContinuation("after-stop", clock.value)
+            val after = append(stop, replaced)
+            assertEquals(replaced, storage.latestActiveContinuation(clock.value, after))
+            val before = append(replaced, stop)
+            assertNull(storage.latestActiveContinuation(clock.value, before))
         } finally {
             fixture.close()
         }
@@ -1599,14 +1658,16 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             assertEquals(renamed, storage.getSettingsAt(renameIndex))
             assertEquals(continuation, storage.latestActiveContinuation(turn.revertClock.value, index))
             assertFailsWith<PendingRecordMismatchException> {
-                other.settlePendingIfAt(turn.revertClock, turn.turnClock, target, completed, timestamp, trailing) {
-                    error("A rejected settlement must not invoke the patch")
-                }
+                other.settlePendingIfAt(
+                    turn.revertClock, turn.turnClock, target, completed, timestamp, trailing,
+                    patchSettings = { error("A rejected settlement must not invoke the patch") },
+                )
             }
             assertFailsWith<IllegalArgumentException> {
-                other.settlePendingIfAt(turn.revertClock, turn.turnClock, remaining, null, timestamp) {
-                    it.copy(cwd = AgentCwd(ContractCwd.environmentId, "/different"))
-                }
+                other.settlePendingIfAt(
+                    turn.revertClock, turn.turnClock, remaining, null, timestamp,
+                    patchSettings = { it.copy(cwd = AgentCwd(ContractCwd.environmentId, "/different")) },
+                )
             }
             assertEquals(index, storage.latestIndex())
             assertEquals(listOf(remaining), storage.getUnstableAtOrNull(index))

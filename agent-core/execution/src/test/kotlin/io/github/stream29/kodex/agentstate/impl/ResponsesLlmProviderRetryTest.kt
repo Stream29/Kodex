@@ -1,0 +1,333 @@
+package io.github.stream29.kodex.agentstate.impl
+
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
+import io.github.stream29.kodex.agentstate.contract.*
+import io.github.stream29.kodex.agentstate.test.OfflineModelClient
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.openai.client.OpenAiHttpStreamException
+import io.github.stream29.kodex.openai.client.OpenAiModerationBlockedException
+import io.github.stream29.kodex.openai.client.OpenAiRetryableStreamException
+import io.github.stream29.kodex.openai.client.OpenAiWebSocketUnknownOutcomeException
+import io.github.stream29.kodex.openai.client.contract.*
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.flow.flow
+import kotlin.test.*
+import kotlin.time.Duration.Companion.seconds
+
+val responsesLlmProviderRetryTest by testSuite {
+    for (scenario in listOf(
+        "connect", "idle", "idle after preview", "missing terminal", "408", "429", "502", "503", "504",
+        "server_error", "Outbound.DeadlineExceeded",
+    )) {
+        test("stateless SSE resamples $scenario and only commits the successful history and tool") {
+            val client = SamplingClient { attempt ->
+                if (attempt == 1) {
+                    when (scenario) {
+                        "connect", "idle" -> throw transportFailure(scenario)
+                        "idle after preview", "missing terminal", "server_error", "Outbound.DeadlineExceeded" -> {
+                            emitPreview()
+                            when (scenario) {
+                                "idle after preview" -> throw transportFailure("idle", 200)
+                                "missing terminal" -> Unit
+                                else -> emit(failedEvent(scenario))
+                            }
+                        }
+                        else -> throw httpFailure(scenario.toInt())
+                    }
+                } else {
+                    emit(completionWithTool())
+                }
+            }
+            withRetryHost(client) {
+                assertEquals(RequestFinish.Continue, request())
+                assertEquals(listOf(false, false), client.stores)
+                assertEquals(1, delays.size)
+                if (scenario == "429") assertEquals(7_000L, delays.single())
+                assertEquals(listOf(if (scenario == "429") "Rejected" else "DispatchPending"), duringBackoff)
+                assertEquals(1, modelCommits)
+                val history = commits()
+                assertEquals(1, history.filterIsInstance<StableRetry>().single().attempt)
+                assertEquals(listOf(ContentItem.OutputText("final")), history.filterIsInstance<StableAssistantMessage>().single().content)
+                val calls = history.filterIsInstance<UnstableSnapshot>().flatMap { it.events }
+                assertEquals("accepted", assertIs<PendingReadMedia>(calls.single()).callId)
+                val observations = history.filterIsInstance<StableResponsesObservation>().map { checkNotNull(it.diagnostics.responses) }
+                assertEquals(1, observations.map { it.logicalRequestId }.distinct().size)
+                assertEquals("Success", observations.last().outcome)
+                if (scenario != "429") assertFalse(observations.any { it.outcome == "Rejected" })
+                if (scenario in listOf("idle after preview", "missing terminal", "server_error", "Outbound.DeadlineExceeded")) {
+                    assertTrue(previews > 0)
+                }
+            }
+        }
+    }
+
+    for (reason in listOf("closed_before_terminal", "idle_timeout", "transport_failure_after_send")) {
+        test("WebSocket $reason clears a confirmed incremental baseline and replays full input") {
+            val socket = SamplingSession { attempt ->
+                when (attempt) {
+                    1 -> emit(ResponsesStreamEvent.Completed(Response("baseline", endTurn = false)))
+                    2 -> {
+                        emitPreview()
+                        throw transportFailure(reason, 101)
+                    }
+                    else -> emit(completionWithTool())
+                }
+            }
+            val client = SamplingClient(socket) { error("Unexpected HTTP fallback") }
+            withRetryHost(client) {
+                assertEquals(RequestFinish.Continue, request())
+                assertEquals("baseline", session.currentBaselineForTest?.lastResponseId)
+                memory.appendTestCommits(testUserMessage("next input"))
+                assertEquals(RequestFinish.Continue, request())
+                assertEquals(1, socket.resets)
+                assertEquals(3, socket.selections.size)
+                assertIs<OpenAiResponsesWireSelection.Incremental>(socket.selections[1])
+                assertEquals(OpenAiResponsesWireSelection.Full, socket.selections.last())
+                assertEquals(socket.inputs[1], socket.inputs.last())
+                assertEquals(listOf(null, "routing", null), socket.turnStates)
+                assertEquals(listOf("DispatchPending"), duringBackoff)
+                assertEquals(2, modelCommits)
+            }
+        }
+    }
+
+    test("a corrupt WebSocket frame cannot be replayed") {
+        val socket = SamplingSession {
+            throw OpenAiWebSocketUnknownOutcomeException(
+                "malformed_json", OpenAiFailureDiagnostic(OpenAiFailureTermination.StreamError, 101),
+            )
+        }
+        withRetryHost(SamplingClient(socket) { error("Unexpected HTTP fallback") }) {
+            assertFailsWith<OpenAiWebSocketUnknownOutcomeException> { request() }
+            assertEquals(1, socket.selections.size)
+            assertTrue(delays.isEmpty())
+            assertEquals(0, modelCommits)
+        }
+    }
+
+    for (reason in listOf("usage_limit_reached", "content_policy_violation", "400", "unknown_failure")) {
+        test("$reason is never retried") {
+            val client = SamplingClient {
+                if (reason == "400") throw OpenAiHttpStreamException(400)
+                emit(failedEvent(reason))
+            }
+            withRetryHost(client) {
+                val failure = assertFailsWith<IllegalStateException> { request() }
+                if (reason == "content_policy_violation") assertIs<OpenAiModerationBlockedException>(failure)
+                assertEquals(1, client.stores.size)
+                assertTrue(delays.isEmpty())
+                assertEquals(0, modelCommits)
+            }
+        }
+    }
+
+    test("stored requests only retry an explicit rejection") {
+        val client = SamplingClient { attempt ->
+            if (attempt == 1) throw httpFailure(429)
+            throw transportFailure("disconnect")
+        }
+        withRetryHost(client, store = true) {
+            assertFailsWith<OpenAiRetryableStreamException> { request() }
+            assertEquals(listOf(true, true), client.stores)
+            assertEquals(listOf("Rejected"), duringBackoff)
+            assertEquals("OutcomeUnconfirmed", lastOutcome())
+        }
+    }
+
+    test("exhaustion keeps pending receipts during retries and fences a recovered turn") {
+        val client = SamplingClient { throw transportFailure("disconnect") }
+        withRetryHost(client) {
+            val failure = assertFailsWith<IllegalStateException> { request() }
+            assertEquals(6, assertIs<OpenAiFailureDiagnosticCarrier>(failure).retries)
+            assertEquals(List(6) { "DispatchPending" }, duringBackoff)
+            assertEquals("OutcomeUnconfirmed", lastOutcome())
+            verifyRecoveryFence(client)
+            assertEquals(7, client.stores.size)
+        }
+    }
+
+    test("a lost local commit with no receipt interrupts and cannot replay after reopening storage") {
+        val client = SamplingClient { emit(completionWithTool()) }
+        withRetryHost(client) {
+            failCommit = true
+            assertFailsWith<RecoverableTurnInterruptionException> { request() }
+            assertEquals(1, modelCommits)
+            assertEquals("DispatchPending", lastOutcome())
+            verifyRecoveryFence(client)
+            assertEquals(1, client.stores.size)
+        }
+    }
+}
+
+private fun transportFailure(reason: String, status: Int? = null) = OpenAiRetryableStreamException(
+    OpenAiFailureDiagnostic(
+        if (reason == "closed_before_terminal") OpenAiFailureTermination.MissingTerminal
+        else OpenAiFailureTermination.TransportError,
+        httpStatus = status, errorMessage = reason,
+    ),
+)
+
+private fun httpFailure(status: Int) = OpenAiRetryableStreamException(
+    OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, status),
+    cause = OpenAiHttpStreamException(status),
+    retryAfter = if (status == 429) OpenAiRetryAfter.Delay(7.seconds) else null,
+)
+
+private fun failedEvent(code: String) = ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = code)))
+
+private suspend fun FlowCollector<ResponsesStreamEvent>.emitPreview() {
+    emit(ResponsesStreamEvent.Created(Response("discarded")))
+    emit(ResponsesStreamEvent.OutputTextDelta("preview", 0, 0, "discarded"))
+    emit(ResponsesStreamEvent.OutputItemDone(1, testFunctionCall("preview", "discarded")))
+}
+
+private fun completionWithTool() = ResponsesStreamEvent.Completed(Response("accepted", output = listOf(
+    ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText("final"))),
+    testFunctionCall("final", "accepted"),
+)))
+
+private suspend fun withRetryHost(
+    client: SamplingClient,
+    store: Boolean = false,
+    memory: InMemoryKodexAgentStorage? = null,
+    block: suspend RetryHost.() -> Unit,
+) {
+    val resolvedMemory = memory ?: testStateStorage().apply { appendTestCommits(testUserMessage("sample")) }
+    val delegate = TestProviderHost(resolvedMemory)
+    delegate.acquire()
+    val host = RetryHost(delegate, resolvedMemory, client, store)
+    try {
+        host.block()
+    } finally {
+        host.session.close()
+    }
+}
+
+private class RetryHost(
+    private val delegate: TestProviderHost,
+    val memory: InMemoryKodexAgentStorage,
+    client: SamplingClient,
+    store: Boolean,
+) : ProviderHost by delegate {
+    val session = ResponsesTurnSession(client)
+    val delays = mutableListOf<Long>()
+    val duringBackoff = mutableListOf<String>()
+    var failCommit = false
+    var previews = 0
+    var modelCommits = 0
+
+    private val provider = testResponsesProvider(
+        client, storeResponses = store,
+        providerResolver = { id ->
+            ProviderExecutionTarget(
+                id, ProviderTarget("https://example.invalid", "test-token", protocol = OpenAiResponsesProtocol.ChatGptOAuth),
+                ResponsesCompactionMode.Disabled,
+            )
+        },
+        retryDelay = {
+            delays += it
+            duringBackoff += lastOutcome()
+        },
+    )
+
+    suspend fun request(turn: ProviderTurn = ProviderTurn()) =
+        provider.requestLlm(this, turn, AgentContextPrefixSource { _, _ -> AgentContextPrefix(".") })
+
+    suspend fun commits() = memory.getCommitsIn(0..memory.currentHead().headIndex).map { it.commit }
+
+    suspend fun lastOutcome() = checkNotNull(commits().filterIsInstance<StableResponsesObservation>().last().diagnostics.responses).outcome
+
+    suspend fun verifyRecoveryFence(client: SamplingClient) {
+        withRetryHost(client, memory = memory.reopen()) {
+            val failure = assertFailsWith<IllegalStateException> { request(ProviderTurn(ResumeReason.RecoveryAfterDisconnect)) }
+            assertTrue("was not resent" in failure.message.orEmpty())
+        }
+    }
+
+    override fun turnSession(factory: () -> AgentLlmTurnSession?) = session
+
+    override suspend fun <T> withStreamingOutput(block: suspend ProviderStreamSink.() -> T): T =
+        block(ProviderStreamSink { previews++ })
+
+    override suspend fun commitModelResponse(
+        expected: MainTrackFrontier, commits: List<AgentCommit>, pendingDrafts: List<PendingToolDraft>?, replayThrough: Int?,
+    ): Int {
+        modelCommits++
+        if (failCommit) error("Storage did not acknowledge the write")
+        return delegate.commitModelResponse(expected, commits, pendingDrafts, replayThrough)
+    }
+}
+
+private typealias Sample = suspend FlowCollector<ResponsesStreamEvent>.(Int) -> Unit
+
+private class SamplingClient(
+    private val socket: SamplingSession? = null,
+    private val sample: Sample,
+) : OpenAiClient by OfflineModelClient {
+    val stores = mutableListOf<Boolean>()
+    override fun openResponsesTurnSession() = socket
+
+    override suspend fun createResponse(
+        model: OpenAiModelId, input: List<ResponseItem>, instructions: String, store: Boolean,
+        previousResponseId: String?, tools: List<ToolSpec>, toolChoice: ToolChoice, parallelToolCalls: Boolean,
+        reasoning: Reasoning, include: Set<ResponseInclude>, serviceTier: ServiceTier, promptCacheKey: String?,
+        text: TextControls, installationId: String?, sessionId: String?, threadId: String?, turnId: String?,
+        windowId: String?, threadSource: String?, turnTrigger: String?, turnState: String?,
+        onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit, target: ProviderTarget,
+    ): Flow<ResponsesStreamEvent> = flow {
+        stores += store
+        onResponseHeaders(OpenAiResponseHeaders(null, "request", httpStatus = 200))
+        sample(stores.size)
+    }
+}
+
+private class SamplingSession(private val sample: Sample) : OpenAiResponsesTurnSession {
+    var resets = 0
+    val selections = mutableListOf<OpenAiResponsesWireSelection>()
+    val inputs = mutableListOf<List<ResponseItem>>()
+    val turnStates = mutableListOf<String?>()
+    override val currentConnectionGeneration get() = resets + 1L
+    override var isConnectionOpen = false
+    override val isWebSocketDisabledForTurn = false
+    override fun close() { isConnectionOpen = false }
+    override fun resetConnection() {
+        resets++
+        close()
+    }
+
+    override suspend fun createResponse(
+        model: OpenAiModelId, input: List<ResponseItem>, instructions: String, store: Boolean,
+        previousResponseId: String?, tools: List<ToolSpec>, toolChoice: ToolChoice, parallelToolCalls: Boolean,
+        reasoning: Reasoning, include: Set<ResponseInclude>, serviceTier: ServiceTier, promptCacheKey: String?,
+        text: TextControls, installationId: String?, sessionId: String?, threadId: String?, turnId: String?,
+        windowId: String?, threadSource: String?, turnTrigger: String?, turnState: String?,
+        onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit, target: ProviderTarget,
+        protocol: OpenAiResponsesProtocol,
+        selectWireRequest: ((OpenAiResponsesWebSocketContext) -> OpenAiResponsesWireSelection)?,
+        onDispatch: suspend (OpenAiResponsesDispatch) -> Unit,
+    ): Flow<ResponsesStreamEvent> = flow {
+        val full = ResponsesApiRequest(model, input, instructions, store)
+        val context = OpenAiResponsesWebSocketContext(currentConnectionGeneration, isConnectionOpen, full)
+        val selected = checkNotNull(selectWireRequest)(context)
+        isConnectionOpen = true
+        inputs += input
+        selections += selected
+        turnStates += turnState
+        val incremental = selected is OpenAiResponsesWireSelection.Incremental
+        onDispatch(OpenAiResponsesDispatch(
+            OpenAiResponsesTransport.WebSocketV2,
+            if (incremental) OpenAiResponsesRequestMode.Incremental else OpenAiResponsesRequestMode.Full,
+            currentConnectionGeneration, full, incremental,
+        ))
+        onResponseHeaders(OpenAiResponseHeaders("routing", "request", httpStatus = 101))
+        sample(selections.size)
+    }
+}

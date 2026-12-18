@@ -70,12 +70,24 @@ internal class XaSut(
                 } else entry
             }
         } else emptyList()
+        val activeSettings = if (mainIndex >= 0) {
+            storage.getSettingsAtOrNull(mainIndex)?.let { settings ->
+                assertTrue(settings.windowId.isNotBlank(), "windowId must never be blank")
+                if (settings.windowNumber > 0L) {
+                    assertTrue(settings.windowId != settings.previousWindowId, "nextContextWindow must advance windowId")
+                    settings.copy(
+                        windowId = "win-${settings.windowNumber}",
+                        previousWindowId = "win-${settings.windowNumber - 1}",
+                    )
+                } else settings
+            }
+        } else null
         val snapshot = XaDetailedSnapshot(
             head = head, frontier = frontier,
             phaseAtMain = storage.getStateAt(head.revertClock, mainIndex),
             phaseAtHead = storage.getStateAt(head.revertClock, head.headIndex),
             activeWindow = activeWindow, pendingRecords = pendingRecords,
-            activeSettings = if (mainIndex >= 0) storage.getSettingsAtOrNull(mainIndex) else null,
+            activeSettings = activeSettings,
             activeContinuation = if (mainIndex >= 0) storage.latestActiveContinuation(head.revertClock.value, mainIndex)?.cursor else null,
             askUsers = askUsers, cancelledByAction = cancelledByAction,
             controls = turnStore.listControlsWithVersion(OracleAgentId),
@@ -86,6 +98,18 @@ internal class XaSut(
         )
         lastSnapshot = snapshot
         return snapshot.toCoarseObservation()
+    }
+
+    private suspend fun commitTurnBatch(frontier: MainTrackFrontier, commits: List<AgentCommit>, kind: String, suffix: String = "") {
+        lastOutcome = try {
+            val index = storage.commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, commits, OracleTimestamp)
+            "$kind:$index$suffix"
+        } catch (_: TurnErrorAlreadyCommittedException) {
+            "duplicate_turn_error"
+        } catch (failure: IllegalArgumentException) {
+            if (failure.message != "Cannot resume or complete successfully while tools are pending.") throw failure
+            "pending_blocks_completion"
+        }
     }
 
     suspend fun apply(action: XaAction) {
@@ -105,12 +129,11 @@ internal class XaSut(
             is XaAction.CommitMainTrack -> {
                 val f = storage.currentMainTrackFrontier()
                 val settings = if (f.mainTrackIndex >= 0) storage.getSettingsAtOrNull(f.mainTrackIndex) else null
-                val idx = storage.commitIfAt(f.revertClock, f.turnClock, f.mainTrackIndex, buildMainTrackBatch(action.kind, f.revertClock.value, settings), OracleTimestamp)
-                lastOutcome = "commit_main:$idx"
+                commitTurnBatch(f, buildMainTrackBatch(action.kind, f.revertClock.value, settings), "commit_main")
             }
             is XaAction.CommitObservationOnly -> {
                 val f = storage.currentMainTrackFrontier()
-                lastOutcome = "commit_obs:${storage.commitIfAt(f.revertClock, f.turnClock, f.mainTrackIndex, listOf(buildObservationCommit(action.kind)), OracleTimestamp)}"
+                commitTurnBatch(f, listOf(buildObservationCommit(action.kind)), "commit_obs")
             }
             XaAction.AttemptStaleTurnClockWrite -> {
                 val f = storage.currentMainTrackFrontier()
@@ -186,7 +209,7 @@ internal class XaSut(
                     if (pending.isNotEmpty()) { add(UnstableSnapshot(emptyList())); addAll(pending.mapNotNull { it.toFailedCommitOrNull(INTERRUPTED_MESSAGE) }) }
                     add(StableError("fail-active-turn-${action.tag}"))
                 }
-                lastOutcome = "fail_active_turn:${storage.commitIfAt(f.revertClock, f.turnClock, f.mainTrackIndex, commits, OracleTimestamp)}:cleared=${pending.size}"
+                commitTurnBatch(f, commits, "fail_active_turn", ":cleared=${pending.size}")
             }
             is XaAction.ClearPending -> {
                 if (currentLeaseId == null) { assertFailsWith<IllegalStateException> { host.clearInterruptedPending(provider, action.includeAwaits) }; lastOutcome = "clear_pending_no_owner"; return }
@@ -243,8 +266,15 @@ internal class XaSut(
         val result = host.switchLlm(request, codec, settlementPreparer)
         lastOutcome = when (result) {
             is SwitchLlmResult.Applied -> {
-                assertFalse(result.compacted, "Explicit switchLlm must never implicitly compact")
-                if (result.commitIndex == f.mainTrackIndex) "switch_noop:reuse=${result.continuationReused}" else "switch_applied:${result.commitIndex}:reuse=${result.continuationReused}"
+                if (result.commitIndex == f.mainTrackIndex) {
+                    assertFalse(result.compacted, "No-op switchLlm must never compact")
+                    "switch_noop:reuse=${result.continuationReused}"
+                } else if (result.compacted) {
+                    assertFalse(result.continuationReused, "Compacted switchLlm fallback must not reuse continuation")
+                    "switch_applied:${result.commitIndex}:reuse=false:compacted=true"
+                } else {
+                    "switch_applied:${result.commitIndex}:reuse=${result.continuationReused}"
+                }
             }
             is SwitchLlmResult.Rejected -> "switch_rejected:${result.reason.name}${result.replayFailure?.let { ":${it.name}" }.orEmpty()}"
         }
@@ -271,7 +301,7 @@ internal class XaSut(
             return
         }
         val stateNow = turnStore.getTurnState(OracleAgentId)
-        if (stateNow is TurnState.Active && stateNow.phase == TurnPhase.Cancelling) {
+        if (stateNow is TurnState.Active && stateNow.phase is TurnPhase.Cancelling) {
             assertFailsWith<TurnCancellingException> { turnStore.peekHeadEntry(OracleAgentId, leaseId, ControlSelection.Head) }
             assertFailsWith<TurnCancellingException> { turnStore.peekHeadEntry(OracleAgentId, leaseId, ControlSelection.ResumeBehindSteers) }
             lastOutcome = "safepoint_cancelling_preempt"

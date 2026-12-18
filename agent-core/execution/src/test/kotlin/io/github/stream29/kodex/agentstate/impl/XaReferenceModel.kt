@@ -187,7 +187,7 @@ internal fun generateXaTrace(random: Random): List<XaAction> {
     }
 }
 
-internal enum class XaPhaseTag { Empty, UserMessage, AssistantCommentary, AssistantFinal, ToolPending, AwaitPending, ToolCompleted, Compacted, Error }
+internal enum class XaPhaseTag { Empty, UserMessage, AssistantCommentary, AssistantFinal, ToolPending, AwaitPending, ToolCompleted, Resuming, Error }
 
 internal fun AgentState.toPhaseTag(): XaPhaseTag = when (this) {
     AgentState.Empty -> XaPhaseTag.Empty
@@ -197,7 +197,7 @@ internal fun AgentState.toPhaseTag(): XaPhaseTag = when (this) {
     is AgentState.ToolPending -> XaPhaseTag.ToolPending
     is AgentState.AwaitPending -> XaPhaseTag.AwaitPending
     AgentState.ToolCompleted -> XaPhaseTag.ToolCompleted
-    AgentState.Resuming -> XaPhaseTag.Compacted
+    AgentState.Resuming -> XaPhaseTag.Resuming
     is AgentState.Completed.Failure -> XaPhaseTag.Error
 }
 
@@ -241,6 +241,7 @@ internal class XaOracleModel {
     val groups = mutableListOf<XaGroup>()
     var revertClock: Long = 1L
     var turnClock: Long = 0L
+    private var askClock = 0L
     var headIndex: Int = -1
     var mainTrackIndex: Int = -1
     val hState: List<XaRow> get() = groups.flatMap { it.rows }.filter { it.track == TrackKind.HState }
@@ -264,6 +265,7 @@ internal class XaOracleModel {
     var previousHeadBeforeStep: TimelineHead = TimelineHead(RevertClock(1L), -1)
     var previousFrontierBeforeStep: MainTrackFrontier = MainTrackFrontier(RevertClock(1L), TurnClock(0L), -1)
     var lastSwitchRejected: Boolean = false
+    var lastSwitchCompacted: Boolean = false
     var lastSwitchDelta: List<AgentCommit> = emptyList()
     var lastOutcome: String = "init"
     var steerTurnWakeupCount: Int = 0
@@ -295,6 +297,7 @@ internal class XaOracleModel {
         previousWindow = activeWindowAt(headIndex)
         previousCheckpointCount = hState.count { it.commit is StableContextCompaction || it.commit is StableSummaryCompaction }
         lastSwitchRejected = false
+        lastSwitchCompacted = false
         lastSwitchDelta = emptyList()
         cancelledByAction = emptyList()
 
@@ -304,13 +307,13 @@ internal class XaOracleModel {
                 turnState = TurnState.Active(TurnLeaseId("lease-${++leaseSeq}"), TurnClock(turnClock), TurnPhase.Running)
                 lastOutcome = "begin_turn:$turnClock"
             }
-            is XaAction.CommitMainTrack -> { appendGroup(buildMainTrackBatch(action.kind, revertClock, settingsAt(mainTrackIndex))); lastOutcome = "commit_main:$headIndex" }
-            is XaAction.CommitObservationOnly -> { appendGroup(listOf(buildObservationCommit(action.kind))); lastOutcome = "commit_obs:$headIndex" }
+            is XaAction.CommitMainTrack -> commitTurnBatch(buildMainTrackBatch(action.kind, revertClock, settingsAt(mainTrackIndex)), "commit_main")
+            is XaAction.CommitObservationOnly -> commitTurnBatch(listOf(buildObservationCommit(action.kind)), "commit_obs")
             XaAction.AttemptStaleTurnClockWrite -> lastOutcome = if (turnClock > 0L) "stale_turn_fenced" else "stale_turn_noop"
             is XaAction.CreateAskUser -> {
                 val existing = currentAskUsers()
-                val nextId = (existing.maxOfOrNull { it.askId.value } ?: 0) + 1
-                val created = AskUserEntry(askId = AskId(nextId), questions = oracleAskQuestions(nextId), createdAt = OracleTimestamp, deliveryMode = action.deliveryMode)
+                val nextId = ++askClock
+                val created = AskUserEntry(askId = AskId(nextId), questions = oracleAskQuestions(existing.size + 1L), createdAt = OracleTimestamp, deliveryMode = action.deliveryMode)
                 appendGroup(listOf(AskUserSnapshot(existing + created)))
                 lastOutcome = "ask_created:${created.askId.value}"
             }
@@ -353,11 +356,10 @@ internal class XaOracleModel {
             }
             is XaAction.SingleTransactionFailActiveTurn -> {
                 val pending = currentPendingRecords()
-                appendGroup(buildList {
+                commitTurnBatch(buildList {
                     if (pending.isNotEmpty()) { add(UnstableSnapshot(emptyList())); addAll(pending.mapNotNull { it.toFailedCommitOrNull(INTERRUPTED_MESSAGE) }) }
                     add(StableError("fail-active-turn-${action.tag}"))
-                })
-                lastOutcome = "fail_active_turn:$headIndex:cleared=${pending.size}"
+                }, "fail_active_turn", ":cleared=${pending.size}")
             }
             is XaAction.ClearPending -> {
                 if (turnState !is TurnState.Active) { lastOutcome = "clear_pending_no_owner"; return }
@@ -377,6 +379,7 @@ internal class XaOracleModel {
             is XaAction.RevertTo -> {
                 val targetIndex = resolveRevertIndex(action.target, headIndex)
                 val oldClock = revertClock
+                val discarded = groups.filter { it.index > targetIndex }.flatMap { it.rows }.map { it.commit }
                 groups.removeAll { it.index > targetIndex }
                 revertClock += 1L
                 headIndex = groups.lastOrNull()?.index ?: -1
@@ -392,7 +395,16 @@ internal class XaOracleModel {
                             ),
                         )
                     }
-                if (syncCancelled.isNotEmpty()) appendGroup(listOf(AskUserSnapshot(existingAsks.map { syncCancelled[it.askId] ?: it })))
+                val settlement = buildList<AgentCommit> {
+                    if (syncCancelled.isNotEmpty()) add(AskUserSnapshot(existingAsks.map { syncCancelled[it.askId] ?: it }))
+                    val pending = currentPendingRecords()
+                    if (pending.isNotEmpty()) {
+                        add(UnstableSnapshot(emptyList()))
+                        val evidence = RevertedPendingEvidence(discarded.asSequence())
+                        pending.mapNotNullTo(this) { evidence.settle(it) }
+                    }
+                }
+                if (settlement.isNotEmpty()) appendGroup(settlement)
                 val removed = controls.filter { it.targetEpoch?.value?.let { e -> e <= oldClock } == true }
                 if (removed.isNotEmpty()) { controls.removeAll(removed); controlVersion++ }
                 lastOutcome = "revert_to:$targetIndex:clock=$revertClock:pruned=${removed.size}"
@@ -402,8 +414,8 @@ internal class XaOracleModel {
                 val active = turnState as? TurnState.Active
                 val result = when {
                     active == null -> StopResult.NoActiveLease
-                    active.phase == TurnPhase.Cancelling -> StopResult.AlreadyRequested
-                    else -> { turnState = active.copy(phase = TurnPhase.Cancelling); StopResult.Requested }
+                    active.phase is TurnPhase.Cancelling -> StopResult.AlreadyRequested
+                    else -> { turnState = active.copy(phase = TurnPhase.Cancelling(TurnStopReason.Cancelled)); StopResult.Requested }
                 }
                 lastOutcome = "signal_cancel:$result"
             }
@@ -442,26 +454,66 @@ internal class XaOracleModel {
         val delta = oracleSwitchSettlement(pending)
         val reuse = canReuseWithoutDelta && delta.none { isContinuationInvalidatingCommit(it) }
         val targetCfg = request.providerConfig
+        var fallbackCheckpoint: StableSummaryCompaction? = null
         if (targetCfg is AgentProviderConfig.Responses) {
             val projectedWindow = activeWindowAt(headIndex) + delta
+            val estimated = estimateResponsesInputTokens(
+                ModelHistoryProjection().project(projectedWindow),
+                source.instructions,
+                emptyList(),
+            )
+            val budget = action.budget.deltaFromEstimated?.let { (estimated + it).coerceAtLeast(0L) }
+            fun costOf(window: List<AgentCommit>): Long = estimateResponsesInputTokens(
+                ModelHistoryProjection().project(window),
+                targetSettings.instructions,
+                emptyList(),
+            )
+            fun fits(tokens: Long): Boolean = budget == null || tokens <= budget
+            val fixed = costOf(emptyList())
+            if (!fits(fixed)) return reject("switch_rejected:MigrationFailed:ContextBudgetExceeded")
             val nativeCps = projectedWindow.filterIsInstance<StableContextCompaction>()
-            if (nativeCps.isNotEmpty() && (nativeCps.any { it.encryptedContent.isBlank() } || !sameUpstream(latestCheckpointProviderId(headIndex), targetCfg.providerId))) {
-                return reject("switch_rejected:MigrationFailed:UnreadableNativeCheckpoint")
+            val readable = nativeCps.isEmpty() || (
+                nativeCps.all { it.encryptedContent.isNotBlank() } &&
+                    sameUpstream(latestCheckpointProviderId(headIndex), targetCfg.providerId)
+                )
+            if (!readable || !fits(estimated)) {
+                val extract = buildOracleLocalExtract(delta, ::costOf, ::fits)
+                    ?: return reject(
+                        if (!readable) "switch_rejected:MigrationFailed:UnreadableNativeCheckpoint"
+                        else "switch_rejected:MigrationFailed:ContextBudgetExceeded",
+                    )
+                fallbackCheckpoint = extract
             }
-            if (action.budget == BudgetBoundary.OverByOne) return reject("switch_rejected:MigrationFailed:ContextBudgetExceeded")
         }
+        val compacted = fallbackCheckpoint != null
+        val effectiveReuse = if (compacted) false else reuse
+        val nextSettings = if (compacted) {
+            targetSettings.copy(
+                windowNumber = targetSettings.windowNumber + 1,
+                previousWindowId = targetSettings.windowId,
+                windowId = "win-${targetSettings.windowNumber + 1}",
+            )
+        } else targetSettings
+        lastSwitchCompacted = compacted
         lastSwitchDelta = delta
         val commits = buildList {
             if (pending.isNotEmpty()) {
                 add(UnstableSnapshot(emptyList()))
                 addAll(delta)
             }
-            add(targetSettings)
-            if (!reuse && activeCursor != null) {
+            fallbackCheckpoint?.let { add(it) }
+            add(nextSettings)
+            if (compacted) add(LlmRequestMeta.Compaction(0))
+            if (!effectiveReuse && activeCursor != null) {
                 add(StableContinuationInvalid("switch_llm"))
             }
             if (targetCfg is AgentProviderConfig.Responses) {
-                add(StableSwitchHandoff(if (reuse) SwitchMode.Continue else SwitchMode.Replay, MAX_RETRIES))
+                val mode = when {
+                    compacted -> SwitchMode.ReadHistory
+                    effectiveReuse -> SwitchMode.Continue
+                    else -> SwitchMode.Replay
+                }
+                add(StableSwitchHandoff(mode, MAX_RETRIES))
             } else if (groups.flatMap { it.rows }.lastOrNull {
                     it.commit is StableSwitchHandoff || it.commit is CompactionCheckpoint
                 }?.commit is StableSwitchHandoff
@@ -470,7 +522,91 @@ internal class XaOracleModel {
             }
         }
         appendGroup(commits)
-        lastOutcome = "switch_applied:$headIndex:reuse=$reuse"
+        lastOutcome = if (compacted) "switch_applied:$headIndex:reuse=false:compacted=true" else "switch_applied:$headIndex:reuse=$effectiveReuse"
+    }
+
+    private fun buildOracleLocalExtract(
+        delta: List<AgentCommit>,
+        costOf: (List<AgentCommit>) -> Long,
+        fits: (Long) -> Boolean,
+    ): StableSummaryCompaction? {
+        val lastAnswer = hState.lastOrNull {
+            it.index <= headIndex && it.commit.commitType == AgentCommitType.AssistantMessageFinal
+        }
+        val work = hState.filter { row ->
+            row.index <= headIndex && (lastAnswer == null || row.index > lastAnswer.index || (row.index == lastAnswer.index && row.ordinal > lastAnswer.ordinal))
+        }.map { it.commit } + delta
+        val required = work.filterIsInstance<CompactionRetainedItem>().filter {
+            it.commitType in AgentCommitType.InboundSteerTypes
+        }
+        val messages = work.filterIsInstance<StableAgentMessage>().mapNotNull { it.oracleRecoveryFact() }
+        val facts = work.filterNot { it is StableAgentMessage }.mapNotNull { it.oracleRecoveryFact() }
+        val lastProgress = work.filterIsInstance<StableAssistantMessage>().lastOrNull()?.text
+        val warning = "Partial history. ${facts.size} activity records. Do not repeat actions; verify unknown outcomes."
+        val minimum = StableSummaryCompaction(
+            (listOf(warning) + messages).joinToString("\n"), required, SwitchBoundary(null),
+        )
+        if (!fits(costOf(listOf(minimum)))) return null
+        val previousRequest = lastAnswer?.let { answer ->
+            hState.lastOrNull {
+                it.commit is StableUserMessage && (it.index < answer.index || (it.index == answer.index && it.ordinal < answer.ordinal))
+            }?.commit as? StableUserMessage
+        }
+        val details = listOfNotNull(
+            facts.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+            lastProgress?.takeIf { it.isNotBlank() }?.let { "Last progress: $it" },
+            work.lastOrNull { it is StableAcpPlanUpdate || it is StablePlanUpdate }?.let { plan ->
+                val steps = when (plan) {
+                    is StableAcpPlanUpdate -> plan.arguments.plan
+                    is StablePlanUpdate -> plan.arguments.plan
+                    else -> emptyList()
+                }
+                steps.joinToString("\n") { "${it.status}: ${it.step}" }
+            },
+            work.filterIsInstance<StableSpawnTerminal>().lastOrNull()?.let {
+                (it.result as? StableSpawnTerminalResult.Output)?.value?.output?.takeIf(String::isNotBlank)
+                    ?.let { text -> "Terminal ${it.callId} output:\n$text" }
+            },
+            (lastAnswer?.commit as? StableAssistantMessage)?.text?.takeIf(String::isNotBlank)
+                ?.let { "Previous answer: $it" },
+        )
+        var extract = minimum
+        for ((i, detail) in details.withIndex()) {
+            val richer = extract.copy(summary = "${extract.summary}\n$detail")
+            if (fits(costOf(listOf(richer)))) {
+                extract = richer
+            } else if (i == 0 && facts.size > 1) {
+                val latest = extract.copy(summary = "${extract.summary}\nLast activity: ${facts.last()}")
+                if (fits(costOf(listOf(latest)))) extract = latest
+            }
+        }
+        if (previousRequest != null) {
+            val withPrior = extract.copy(retainedItems = listOf(previousRequest) + required)
+            if (fits(costOf(listOf(withPrior)))) extract = withPrior
+        }
+        return extract
+    }
+
+    private fun AgentCommit.oracleRecoveryFact(): String? = when (this) {
+        is StableAgentMessage -> "Agent $author -> $recipient: " + content.joinToString("\n") {
+            (it as? AgentMessageInputContent.InputText)?.text ?: "[encrypted content unavailable]"
+        }
+        is StableTerminalExitedEvent -> "Terminal $name: $status, exit=$exitCode"
+        is StableSubagentAskEvent -> notice
+        is StableSubagentCompletedEvent -> notice
+        is StableSubagentCreatedEvent -> notice
+        is StableAcpToolCall -> "External tool $toolCallId ($title): $status"
+        is StableSpawnTerminal -> when (val outcome = result) {
+            is StableSpawnTerminalResult.Output -> with(outcome.value) {
+                "Terminal $callId: ${status ?: "status unknown"}, exit=$exitCode, ref=$terminalId"
+            }
+            is StableSpawnTerminalResult.Failure -> "Terminal $callId: failed, effects unknown"
+        }
+        is StablePatch -> "Patch $callId: " +
+            if (result is StablePatchToolExecutionResult.Success) "applied" else "failed, verify effects"
+        is StableFallbackJsonTool -> "$name $callId: success=${success ?: "unknown"}"
+        is AgentCommit.CompletedTool -> "${commitType.wireName} $callId: recorded, details unavailable"
+        else -> null
     }
 
     private fun applyEnqueueControl(action: XaAction.EnqueueControl) {
@@ -493,7 +629,7 @@ internal class XaOracleModel {
 
     private fun applySafePointStep() {
         val active = turnState as? TurnState.Active ?: run { lastOutcome = "safepoint_no_lease"; return }
-        if (active.phase == TurnPhase.Cancelling) { lastOutcome = "safepoint_cancelling_preempt"; return }
+        if (active.phase is TurnPhase.Cancelling) { lastOutcome = "safepoint_cancelling_preempt"; return }
         val phase = projectStateAt(mainTrackIndex)
         val head = controls.firstOrNull()
         val selectedIndex = when {
@@ -511,6 +647,23 @@ internal class XaOracleModel {
         }
     }
 
+    private fun commitTurnBatch(commits: List<AgentCommit>, kind: String, suffix: String = "") {
+        if (commits.any { it is StableError } && hState.any {
+                it.commit is StableError && it.commit.turnClock == turnClock && it.commit.revertClock == revertClock
+            }) {
+            lastOutcome = "duplicate_turn_error"
+            return
+        }
+        if (commits.any { it is StableResume || it is StableAssistantMessage && it.phase == MessagePhase.FinalAnswer } &&
+            currentPendingRecords().isNotEmpty()
+        ) {
+            lastOutcome = "pending_blocks_completion"
+            return
+        }
+        appendGroup(commits.map { if (it is StableError) it.copy(turnClock = turnClock, revertClock = revertClock) else it })
+        lastOutcome = "$kind:$headIndex$suffix"
+    }
+
     private fun appendGroup(commits: List<AgentCommit>) {
         val nextIndex = headIndex + 1
         val group = XaGroup(nextIndex, commits.mapIndexed { ord, commit -> XaRow(nextIndex, ord, commit, classifyTrack(commit)) })
@@ -521,12 +674,10 @@ internal class XaOracleModel {
 
     fun projectStateAt(commitIndex: Int): AgentState {
         require(commitIndex >= -1)
-        val latestPendingRow = pTrack.lastOrNull { it.index <= commitIndex }
-        val latestPending = (latestPendingRow?.commit as? UnstableSnapshot)?.events.orEmpty()
+        val latestPending = currentPendingRecords(commitIndex)
         val latestStateRow = hState.lastOrNull { it.index <= commitIndex && it.commit !is StableSubagentCreatedEvent && it.commit !is CompactionCheckpoint }
         val latestState = latestStateRow?.commit
-        val sealed = latestState is StableError || latestState is StableAgentCompleted
-        if (latestPending.isNotEmpty() && (!sealed || checkNotNull(latestPendingRow).index > checkNotNull(latestStateRow).index)) {
+        if (latestPending.isNotEmpty()) {
             val awaits = latestPending.filterIsInstance<PendingAwaitRecord>()
             return if (awaits.size == latestPending.size) AgentState.AwaitPending(awaits) else AgentState.ToolPending(latestPending)
         }
@@ -535,10 +686,15 @@ internal class XaOracleModel {
 
     fun projectErrorPredecessorAt(commitIndex: Int): AgentState {
         require(commitIndex >= -1)
-        return projectNonPendingState(hState.lastOrNull {
-            it.index <= commitIndex && it.commit !is StableSubagentCreatedEvent && it.commit !is CompactionCheckpoint &&
-                projectNonPendingState(it.commit) !is AgentState.Completed.Failure
-        }?.commit)
+        for (group in groups.asReversed()) {
+            if (group.index > commitIndex) continue
+            val row = group.rows.lastOrNull {
+                it.track == TrackKind.HState && it.commit !is StableSubagentCreatedEvent && it.commit !is CompactionCheckpoint
+            } ?: continue
+            val state = projectNonPendingState(row.commit)
+            if (state !is AgentState.Completed.Failure) return state
+        }
+        return AgentState.Empty
     }
 
     private fun projectNonPendingState(latestState: AgentCommit?): AgentState = when (latestState) {
@@ -571,26 +727,32 @@ internal class XaOracleModel {
 
     fun activeContinuationAt(throughIndex: Int): ContinuationCursor? {
         if (throughIndex < 0) return null
-        val start = hState.lastOrNull { it.index <= throughIndex && (it.commit is StableContextCompaction || it.commit is StableSummaryCompaction) }?.index ?: 0
-        val latest = hMeta.lastOrNull { it.index in start..throughIndex && (it.commit is StableContinuation || it.commit is StableContinuationInvalid) } ?: return null
+        val latest = hMeta.lastOrNull { it.index <= throughIndex && (it.commit is StableContinuation || it.commit is StableContinuationInvalid) } ?: return null
         val cont = (latest.commit as? StableContinuation)?.takeIf { it.revertClock == revertClock } ?: return null
-        return if (hState.any { it.index in (latest.index + 1)..throughIndex && isContinuationInvalidatingCommit(it.commit) }) null else cont.cursor
+        val invalidated = hState.any {
+            it.index <= throughIndex && (it.index > latest.index || it.index == latest.index && it.ordinal > latest.ordinal) &&
+                (it.commit is CompactionCheckpoint || isContinuationInvalidatingCommit(it.commit))
+        }
+        return if (invalidated) null else cont.cursor
     }
 
     fun currentAskUsers(): List<AskUserEntry> = (aTrack.lastOrNull()?.commit as? AskUserSnapshot)?.entries.orEmpty()
-    private fun currentPendingRecords(): List<PendingRecord> = (pTrack.lastOrNull()?.commit as? UnstableSnapshot)?.events.orEmpty()
+    private fun currentPendingRecords(through: Int = headIndex): List<PendingRecord> {
+        val snapshot = pTrack.lastOrNull { it.index <= through } ?: return emptyList()
+        if (hState.any { it.index in snapshot.index..through && (it.commit is StableError || it.commit is StableAgentCompleted) }) {
+            return emptyList()
+        }
+        return (snapshot.commit as UnstableSnapshot).events
+    }
     private fun latestCheckpointProviderId(throughIndex: Int): String? = hState.lastOrNull {
         it.index <= throughIndex && (it.commit is StableContextCompaction || it.commit is StableSummaryCompaction)
     }?.index?.let { (settingsAt(it)?.runner as? AgentRunnerSettings.Responses)?.providerConfig?.providerId }
 
     private fun canReuseContinuation(source: KodexAgentSettings, cursor: ContinuationCursor, request: SwitchLlmRequest): Boolean = when (val t = request.providerConfig) {
-        is AgentProviderConfig.Responses -> cursor is ContinuationCursor.Responses && matchesResponses(cursor, source.runner.providerConfig, source.cwd) && matchesResponses(cursor, t, request.cwd)
+        is AgentProviderConfig.Responses -> false
         is AgentProviderConfig.Acp -> cursor is ContinuationCursor.Acp && cursor.clientConfigId == t.clientConfigId && cursor.cwd == request.cwd
         is AgentProviderConfig.Gemini -> cursor is ContinuationCursor.Gemini && source.runner.providerConfig == t && source.cwd == request.cwd
     }
-
-    private fun matchesResponses(c: ContinuationCursor.Responses, cfg: AgentProviderConfig, cwd: AgentCwd): Boolean =
-        cfg is AgentProviderConfig.Responses && c.providerId == cfg.providerId && c.model == cfg.model && c.cwd == cwd
 
     private fun computeSwitchedSettings(source: KodexAgentSettings, request: SwitchLlmRequest): KodexAgentSettings {
         val nextRunner = when (val target = request.providerConfig) {

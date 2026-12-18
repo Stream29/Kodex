@@ -8,6 +8,7 @@ import io.github.stream29.kodex.openai.OpenAiFailureTermination
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.escapeOpenAiDiagnosticText
 import io.github.stream29.kodex.openai.client.contract.OpenAiDiagnosticText
+import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
 import kotlinx.io.IOException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -176,7 +177,8 @@ internal fun OpenAiFailureReason.isPolicyBlock(): Boolean = when (this) {
 internal fun OpenAiFailureReason.isBillingOrQuotaExhausted(): Boolean =
     this == OpenAiFailureReason.InsufficientQuota || this == OpenAiFailureReason.SpendLimitExceeded
 
-internal fun OpenAiFailureReason.isRetryableProtocolReason(): Boolean = when (this) {
+/** Transient provider errors. The caller must separately establish that replay is safe. */
+public fun OpenAiFailureReason.isRetryableProtocolReason(): Boolean = when (this) {
     OpenAiFailureReason.ServerError,
     OpenAiFailureReason.ServerOverloaded,
     OpenAiFailureReason.PolicyCapacityUnavailable,
@@ -213,7 +215,7 @@ internal fun safeFailureReason(value: String?): OpenAiFailureReason? = when (val
     "inference_hook_denied" -> OpenAiFailureReason.InferenceHookDenied
     "access_program_not_enabled" -> OpenAiFailureReason.AccessProgramNotEnabled
     "model_not_found" -> OpenAiFailureReason.ModelNotFound
-    "server_error" -> OpenAiFailureReason.ServerError
+    "server_error", "Outbound.DeadlineExceeded" -> OpenAiFailureReason.ServerError
     "server_is_overloaded" -> OpenAiFailureReason.ServerOverloaded
     "policy_capacity_unavailable" -> OpenAiFailureReason.PolicyCapacityUnavailable
     "rate_limit_exceeded", "slow_down" -> OpenAiFailureReason.RateLimitExceeded
@@ -242,6 +244,7 @@ internal fun safeFailureReason(value: String?): OpenAiFailureReason? = when (val
 public class OpenAiRetryableStreamException(
     public val diagnostic: OpenAiFailureDiagnostic,
     cause: Throwable? = null,
+    public val retryAfter: OpenAiRetryAfter? = null,
 ) : IOException("OpenAI streaming transport failed.", cause), OpenAiFailureDiagnosticCarrier {
     override var failureDiagnostic: OpenAiFailureDiagnostic? = diagnostic
         internal set
@@ -258,7 +261,8 @@ public class OpenAiHttpStreamException(
     cause: Throwable? = null,
 ) : IllegalStateException("OpenAI streaming request failed (HTTP $status).", cause), OpenAiFailureDiagnosticCarrier {
     internal var bodyLimitExceeded: Boolean = false
-    internal var retryAfter: io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter? = null
+    public var retryAfter: OpenAiRetryAfter? = null
+        internal set
     override var failureDiagnostic: OpenAiFailureDiagnostic? =
         OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, httpStatus = status, requestId = requestId)
         internal set

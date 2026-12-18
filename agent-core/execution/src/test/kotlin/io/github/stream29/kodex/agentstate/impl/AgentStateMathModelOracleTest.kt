@@ -191,12 +191,15 @@ private fun xaNamedEdgeCases(): Map<String, List<XaAction>> = mapOf(
         XaAction.CommitMainTrack(MainTrackBatchKind.UserText(1)),
         XaAction.CommitMainTrack(MainTrackBatchKind.PendingTwoTools(2, 3)),
         XaAction.CommitObservationOnly(ObservationKind.Error),
+        XaAction.BeginTurn,
         XaAction.CommitMainTrack(MainTrackBatchKind.LegacyDirtyErrorWithPending(4, 5)),
+        XaAction.BeginTurn,
         XaAction.SingleTransactionFailActiveTurn(6),
         XaAction.SingleTransactionFailActiveTurn(7),
         XaAction.AddPendingOverCurrent(tag = 8, orphan = true),
         XaAction.ClearPending(includeAwaits = true),
         XaAction.AddPendingOverCurrent(tag = 9, orphan = false),
+        XaAction.BeginTurn,
         XaAction.SingleTransactionFailActiveTurn(10),
         XaAction.RevertTo(RevertTarget.Middle),
     ),
@@ -337,20 +340,33 @@ private suspend fun assertInv02OrderedActiveWindowAndSwitchNoMutation(model: XaO
     assertEquals(expected.activeWindow, actual.activeWindow, "[INV-02 ordered-active-window] Active window content/order diverged")
 
     val action = model.lastAction as? XaAction.SwitchLlm ?: return
-    assertEquals(
-        model.previousWindow,
-        actual.activeWindow.take(model.previousWindow.size),
-        "[INV-02 ordered-active-window] switchLlm($action) mutated prior W prefix",
-    )
-    assertEquals(
-        model.previousWindow + model.lastSwitchDelta,
-        actual.activeWindow,
-        "[INV-02 ordered-active-window] switchLlm($action) active window diverged from W ++ delta",
-    )
     val checkpointCountNow = actual.allRows.count {
         it.commit is StableContextCompaction || it.commit is StableSummaryCompaction
     }
-    assertEquals(model.previousCheckpointCount, checkpointCountNow, "[INV-02 ordered-active-window] switchLlm($action) implicitly compacted")
+    if (model.lastSwitchCompacted) {
+        assertEquals(
+            model.previousCheckpointCount + 1,
+            checkpointCountNow,
+            "[INV-02 ordered-active-window] switchLlm($action) fallback must emit exactly one SwitchBoundary",
+        )
+        val boundary = actual.activeWindow.singleOrNull() as? StableSummaryCompaction
+        assertTrue(
+            boundary != null && boundary.handoff != null,
+            "[INV-02 ordered-active-window] switchLlm($action) fallback active window must start with SwitchBoundary",
+        )
+    } else {
+        assertEquals(
+            model.previousWindow,
+            actual.activeWindow.take(model.previousWindow.size),
+            "[INV-02 ordered-active-window] switchLlm($action) mutated prior W prefix",
+        )
+        assertEquals(
+            model.previousWindow + model.lastSwitchDelta,
+            actual.activeWindow,
+            "[INV-02 ordered-active-window] switchLlm($action) active window diverged from W ++ delta",
+        )
+        assertEquals(model.previousCheckpointCount, checkpointCountNow, "[INV-02 ordered-active-window] switchLlm($action) implicitly compacted")
+    }
 }
 
 private suspend fun assertInv03PendingIdentityOrderSettingsAndContinuation(model: XaOracleModel, sut: XaSut) {

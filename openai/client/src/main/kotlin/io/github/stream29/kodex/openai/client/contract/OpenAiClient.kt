@@ -29,11 +29,12 @@ import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.OpenAiRemoteCompactionV2ProtocolException
 import io.github.stream29.kodex.openai.client.OpenAiRemoteCompactionV2StreamFailureException
 import io.github.stream29.kodex.openai.client.OpenAiRemoteCompactionV2StreamIncompleteException
+import io.github.stream29.kodex.openai.client.OpenAiRetryableStreamException
 import kotlinx.coroutines.flow.Flow
 import kotlin.time.Duration
 import kotlin.time.Instant
 
-/** Parsed HTTP `Retry-After` directive for `/models` rate-limit backoff. */
+/** Parsed `Retry-After` directive for catalog and Responses backoff. */
 public sealed interface OpenAiRetryAfter {
     public data class Delay(public val duration: Duration) : OpenAiRetryAfter
     public data class Until(public val instant: Instant) : OpenAiRetryAfter
@@ -248,8 +249,9 @@ public interface OpenAiClient : AutoCloseable {
      * callback runs in the collection context and must not be used to mutate
      * the request.
      *
-     * A retryable stream failure may end the flow without a terminal event;
-     * consumers must not infer success merely from flow completion.
+     * Each collection makes one attempt. Retryable transport errors, idle timeouts
+     * and transient HTTP failures throw [OpenAiRetryableStreamException] with
+     * diagnostics and any Retry-After directive. Only a completed event proves success.
      * A caller that needs transport observations can collect [withReadObservations]
      * instead of collecting the protocol events directly.
      *
@@ -277,8 +279,7 @@ public interface OpenAiClient : AutoCloseable {
      * @param turnTrigger Optional Codex turn-start attribution.
      * @param turnState Optional server-issued Codex turn state for continuing
      * a turn.
-     * @param onResponseHeaders Observer invoked before stream body events; on
-     * retryable transport failure it also receives a safe failure projection.
+     * @param onResponseHeaders Observer for accepted response metadata only.
      *
      * @throws IllegalArgumentException if only part of the Codex request
      * identity is supplied; `threadId` and `windowId` are required together

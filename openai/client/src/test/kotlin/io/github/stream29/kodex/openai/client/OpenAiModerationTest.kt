@@ -23,6 +23,18 @@ internal suspend fun <T> retryOpenAiStreamingTransport(
 ): T = retryOpenAiStreamingTransportWithBudget(retry) { block() }
 
 val openAiModerationTest by testSuite {
+    test("upstream deadlines are transient but quota, spend and policy refusals are terminal") {
+        fun reason(code: String) = checkNotNull(
+            ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = code))).toFailureDiagnostic()?.reason,
+        )
+        val deadline = reason("Outbound.DeadlineExceeded")
+        assertEquals(OpenAiFailureReason.ServerError, deadline)
+        assertTrue(deadline.isRetryableProtocolReason())
+        for (code in listOf("usage_limit_reached", "insufficient_quota", "spend_limit_reached", "content_policy_violation")) {
+            assertFalse(reason(code).isRetryableProtocolReason(), code)
+        }
+    }
+
     test("only explicit moderation markers and codes are blocked") {
         fun metadata(json: String) = ResponsesStreamEvent.Metadata(metadata = Json.parseToJsonElement(json).jsonObject)
         assertTrue(metadata("""{"openai_chatgpt_moderation_metadata":{"prompt":{"cyber_security":{"outputs":[{"is_blocked":true,"cyber_trusted_access":false}]}}}}""").explicitModerationReason() != null)

@@ -35,7 +35,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
@@ -59,7 +58,6 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.random.Random
 import kotlin.time.ComparableTimeMark
 
 internal const val HeaderOpenAiBeta: String = "OpenAI-Beta"
@@ -70,12 +68,8 @@ internal const val DefaultWebSocketHandshakeTimeoutMillis: Long = 15_000L
 internal const val DefaultWebSocketGracefulCloseTimeoutMillis: Long = 500L
 
 /**
- * Non-retryable WebSocket v2 failure raised after a `response.create` message
- * was already accepted for transmission (disconnect, missing terminal event,
- * idle timeout, malformed JSON, or unexpected binary frame).
- *
- * Because the remote execution outcome is unknown, neither the transport layer
- * nor outer retry loops may automatically resend the request.
+ * Malformed JSON or an unexpected binary frame after sending `response.create`.
+ * Protocol corruption must never be retried, even for a stateless request.
  */
 public class OpenAiWebSocketUnknownOutcomeException(
     public val reason: String,
@@ -375,6 +369,7 @@ private class ManagedWebSocketConnection(
 
 internal class OpenAiResponsesTurnSessionImpl(
     private val client: OpenAiClient,
+    private val webSocketFactory: WebSocket.Factory = client.webSocketClient,
     private val onClose: (OpenAiResponsesTurnSessionImpl) -> Unit,
 ) : OpenAiResponsesTurnSession {
     private val stateLock = Any()
@@ -587,7 +582,6 @@ internal class OpenAiResponsesTurnSessionImpl(
             )
             when (wsResult) {
                 is WsAttemptOutcome.Stream -> emitAll(wsResult.flow)
-                is WsAttemptOutcome.RateLimitedExhausted -> Unit
                 is WsAttemptOutcome.FallbackToSse -> {
                     wsDisabledForTurn = true
                     emitAll(
@@ -613,7 +607,6 @@ internal class OpenAiResponsesTurnSessionImpl(
 
     private sealed interface WsAttemptOutcome {
         data class Stream(val flow: Flow<ObservedResponseEvent>) : WsAttemptOutcome
-        data object RateLimitedExhausted : WsAttemptOutcome
         data object FallbackToSse : WsAttemptOutcome
     }
 
@@ -683,13 +676,11 @@ internal class OpenAiResponsesTurnSessionImpl(
                     diagnosticText = diagnosticText,
                     fullRequest = fullRequest,
                     turnState = turnState,
-                    onResponseHeaders = onResponseHeaders,
                     telemetry = telemetry,
                 )
             ) {
                 is ConnectResult.Connected -> connectOutcome.connection
                 is ConnectResult.FallbackToSse -> return WsAttemptOutcome.FallbackToSse
-                is ConnectResult.RateLimitedExhausted -> return WsAttemptOutcome.RateLimitedExhausted
             }
         }
 
@@ -817,7 +808,6 @@ internal class OpenAiResponsesTurnSessionImpl(
     private sealed interface ConnectResult {
         data class Connected(val connection: ManagedWebSocketConnection) : ConnectResult
         data object FallbackToSse : ConnectResult
-        data object RateLimitedExhausted : ConnectResult
     }
 
     private suspend fun establishWebSocketConnection(
@@ -827,119 +817,95 @@ internal class OpenAiResponsesTurnSessionImpl(
         diagnosticText: OpenAiDiagnosticText,
         fullRequest: ResponsesApiRequest,
         turnState: String?,
-        onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
         telemetry: ObservedOpenAiCall?,
     ): ConnectResult {
-        val retry = client.clientConfig.retry
-        val maxAttempts = if (retry.retryRateLimited) retry.maxRetries + 1 else 1
-        var attemptIndex = 0
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            check(!closed && !client.isClosed()) { "OpenAiResponsesTurnSession is closed." }
-            telemetry?.beginAttempt(transport = OpenAiTransportWireName.WebSocketV2)
-
-            val generation = generationCounter.incrementAndGet()
-            val request = buildWebSocketHandshakeRequest(
-                wsUrl = wsUrl,
-                auth = auth,
-                config = client.clientConfig,
-                fullRequest = fullRequest,
-                turnState = turnState,
-            )
-            val handshakeTimeoutMillis = minOf(DefaultWebSocketHandshakeTimeoutMillis, client.clientConfig.requestTimeoutMillis)
-            telemetry?.connection(generation, reused = false)
-            val outcome = performSingleHandshake(
-                request = request,
-                generation = generation,
-                connectionKey = connectionKey,
-                diagnosticText = diagnosticText,
-                timeoutMillis = handshakeTimeoutMillis,
-            )
-            telemetry?.handshakeFinished()
-
-            when (outcome) {
-                is HandshakeOutcome.Opened -> {
-                    val conn = outcome.connection
-                    telemetry?.webSocketHandshake(
-                        status = 101,
-                        requestId = conn.handshakeRawRequestId,
-                        oaiRequestId = conn.handshakeOaiRequestId,
-                        cfRay = conn.handshakeCfRay,
-                        compression = conn.negotiatedCompression,
-                        text = diagnosticText,
+        currentCoroutineContext().ensureActive()
+        check(!closed && !client.isClosed()) { "OpenAiResponsesTurnSession is closed." }
+        telemetry?.beginAttempt(transport = OpenAiTransportWireName.WebSocketV2)
+        val generation = generationCounter.incrementAndGet()
+        val request = buildWebSocketHandshakeRequest(
+            wsUrl = wsUrl,
+            auth = auth,
+            config = client.clientConfig,
+            fullRequest = fullRequest,
+            turnState = turnState,
+        )
+        telemetry?.connection(generation, reused = false)
+        val outcome = performSingleHandshake(
+            request = request,
+            generation = generation,
+            connectionKey = connectionKey,
+            diagnosticText = diagnosticText,
+            timeoutMillis = minOf(DefaultWebSocketHandshakeTimeoutMillis, client.clientConfig.requestTimeoutMillis),
+        )
+        telemetry?.handshakeFinished()
+        return when (outcome) {
+            is HandshakeOutcome.Opened -> {
+                val conn = outcome.connection
+                telemetry?.webSocketHandshake(
+                    status = 101,
+                    requestId = conn.handshakeRawRequestId,
+                    oaiRequestId = conn.handshakeOaiRequestId,
+                    cfRay = conn.handshakeCfRay,
+                    compression = conn.negotiatedCompression,
+                    text = diagnosticText,
+                )
+                if (outcome.maxMessageBytesHeader is WebSocketMaxMessageBytesHeader.Invalid) {
+                    conn.closeGracefully(client.webSocketCloseScheduler())
+                    telemetry?.webSocketFallback(reason = OpenAiWebSocketFallbackReason.InvalidMaxMessageBytes)
+                    telemetry?.endAttempt(
+                        IllegalStateException("Invalid $HeaderCodexWebSocketMaxMessageBytes handshake header."),
+                        diagnosticText,
                     )
-                    if (outcome.maxMessageBytesHeader is WebSocketMaxMessageBytesHeader.Invalid) {
-                        conn.closeGracefully(client.webSocketCloseScheduler())
-                        telemetry?.webSocketFallback(reason = OpenAiWebSocketFallbackReason.InvalidMaxMessageBytes)
-                        telemetry?.endAttempt(
-                            IllegalStateException("Invalid $HeaderCodexWebSocketMaxMessageBytes handshake header."),
-                            diagnosticText,
-                        )
-                        return ConnectResult.FallbackToSse
-                    }
-                    val installed = synchronized(stateLock) {
-                        if (closed || !conn.isAlive) {
-                            false
-                        } else {
-                            activeConnection = conn
-                            true
-                        }
-                    }
-                    if (!installed) {
-                        conn.abortAndCancel()
-                        throw IllegalStateException("OpenAiResponsesTurnSession was closed during WebSocket handshake.")
-                    }
-                    return ConnectResult.Connected(conn)
-                }
-
-                is HandshakeOutcome.TransportFailed -> {
-                    telemetry?.webSocketFallback(reason = outcome.fallbackReason())
-                    telemetry?.endAttempt(outcome.cause, diagnosticText)
                     return ConnectResult.FallbackToSse
                 }
+                val installed = synchronized(stateLock) {
+                    if (closed || !conn.isAlive) {
+                        false
+                    } else {
+                        activeConnection = conn
+                        true
+                    }
+                }
+                if (!installed) {
+                    conn.abortAndCancel()
+                    throw IllegalStateException("OpenAiResponsesTurnSession was closed during WebSocket handshake.")
+                }
+                ConnectResult.Connected(conn)
+            }
 
-                is HandshakeOutcome.HttpRejected -> {
-                    telemetry?.webSocketHandshake(
-                        status = outcome.status,
-                        requestId = outcome.rawRequestId,
-                        oaiRequestId = outcome.oaiRequestId,
-                        cfRay = outcome.cfRay,
-                        compression = null,
-                        text = diagnosticText,
-                    )
-                    when (val action = classifyHandshakeRejection(outcome, diagnosticText)) {
-                        is HandshakeRejectionAction.Fallback -> {
-                            telemetry?.webSocketFallback(reason = action.reason)
-                            telemetry?.endAttempt(outcome.toHttpStreamException(diagnosticText), diagnosticText)
-                            return ConnectResult.FallbackToSse
-                        }
+            is HandshakeOutcome.TransportFailed -> {
+                telemetry?.webSocketFallback(reason = outcome.fallbackReason())
+                telemetry?.endAttempt(outcome.cause, diagnosticText)
+                ConnectResult.FallbackToSse
+            }
 
-                        is HandshakeRejectionAction.Fail -> {
-                            telemetry?.endAttempt(action.exception, diagnosticText)
-                            throw action.exception
-                        }
+            is HandshakeOutcome.HttpRejected -> {
+                telemetry?.webSocketHandshake(
+                    status = outcome.status,
+                    requestId = outcome.rawRequestId,
+                    oaiRequestId = outcome.oaiRequestId,
+                    cfRay = outcome.cfRay,
+                    compression = null,
+                    text = diagnosticText,
+                )
+                when (val action = classifyHandshakeRejection(outcome, diagnosticText)) {
+                    is HandshakeRejectionAction.Fallback -> {
+                        telemetry?.webSocketFallback(reason = action.reason)
+                        telemetry?.endAttempt(outcome.toHttpStreamException(diagnosticText), diagnosticText)
+                        ConnectResult.FallbackToSse
+                    }
 
-                        HandshakeRejectionAction.RateLimited429 -> {
-                            val httpFailure = outcome.toHttpStreamException(diagnosticText)
-                            telemetry?.endAttempt(httpFailure, diagnosticText)
-                            if (!retry.retryRateLimited) {
-                                throw httpFailure
-                            }
-                            if (attemptIndex + 1 >= maxAttempts) {
-                                onResponseHeaders(
-                                    OpenAiResponseHeaders(
-                                        turnState = null,
-                                        requestId = null,
-                                        failure = outcome.diagnostic,
-                                        retryAfter = outcome.retryAfter,
-                                    ),
-                                )
-                                return ConnectResult.RateLimitedExhausted
-                            }
-                            val backoffMillis = computeWebSocket429BackoffMillis(attemptIndex, retry)
-                            attemptIndex += 1
-                            delay(backoffMillis)
-                        }
+                    is HandshakeRejectionAction.Fail -> {
+                        telemetry?.endAttempt(action.exception, diagnosticText)
+                        throw action.exception
+                    }
+
+                    HandshakeRejectionAction.RateLimited429 -> {
+                        val httpFailure = outcome.toHttpStreamException(diagnosticText)
+                        telemetry?.endAttempt(httpFailure, diagnosticText)
+                        if (!client.clientConfig.retry.retryRateLimited) throw httpFailure
+                        throw OpenAiRetryableStreamException(outcome.diagnostic, httpFailure, outcome.retryAfter)
                     }
                 }
             }
@@ -1023,7 +989,7 @@ internal class OpenAiResponsesTurnSessionImpl(
             }
         }
 
-        val ws = client.webSocketClient.newWebSocket(request, listener)
+        val ws = webSocketFactory.newWebSocket(request, listener)
         val registered = synchronized(stateLock) {
             if (closed) {
                 false
@@ -1101,8 +1067,9 @@ internal class OpenAiResponsesTurnSessionImpl(
                             val decoded = try {
                                 decodeObservedWebSocketEvent(frame.text)
                             } catch (failure: SerializationException) {
-                                throw unknownOutcomeException(
+                                throw postSendFailure(
                                     reason = "malformed_json",
+                                    termination = OpenAiFailureTermination.StreamError,
                                     connection = connection,
                                     responseId = observedResponseId,
                                     text = diagnosticText,
@@ -1144,8 +1111,9 @@ internal class OpenAiResponsesTurnSessionImpl(
 
                         is WsInboundFrame.Binary -> {
                             telemetry?.inbound(frame.receivedAt)
-                            throw unknownOutcomeException(
+                            throw postSendFailure(
                                 reason = "unexpected_binary_frame",
+                                termination = OpenAiFailureTermination.StreamError,
                                 connection = connection,
                                 responseId = observedResponseId,
                                 text = diagnosticText,
@@ -1154,8 +1122,9 @@ internal class OpenAiResponsesTurnSessionImpl(
                         }
 
                         is WsInboundFrame.Closed -> {
-                            throw unknownOutcomeException(
+                            throw postSendFailure(
                                 reason = "closed_before_terminal",
+                                termination = OpenAiFailureTermination.MissingTerminal,
                                 connection = connection,
                                 responseId = observedResponseId,
                                 text = diagnosticText,
@@ -1164,8 +1133,9 @@ internal class OpenAiResponsesTurnSessionImpl(
                         }
 
                         is WsInboundFrame.Failed -> {
-                            throw unknownOutcomeException(
+                            throw postSendFailure(
                                 reason = "transport_failure_after_send",
+                                termination = OpenAiFailureTermination.TransportError,
                                 connection = connection,
                                 responseId = observedResponseId,
                                 text = diagnosticText,
@@ -1177,7 +1147,7 @@ internal class OpenAiResponsesTurnSessionImpl(
             }
 
             decodedStream
-                .withSseIdleTimeout(client.clientConfig.sseIdleTimeoutMillis, telemetry)
+                .withSseIdleTimeout(client.clientConfig.sseIdleTimeoutMillis, telemetry, client.clock)
                 .collect { observedEvent ->
                     emit(observedEvent)
                     if (observedEvent.event.isResponseTerminal()) {
@@ -1186,8 +1156,9 @@ internal class OpenAiResponsesTurnSessionImpl(
                 }
 
             if (!terminalDelivered) {
-                throw unknownOutcomeException(
+                throw postSendFailure(
                     reason = "closed_before_terminal",
+                    termination = OpenAiFailureTermination.MissingTerminal,
                     connection = connection,
                     responseId = observedResponseId,
                     text = diagnosticText,
@@ -1198,8 +1169,9 @@ internal class OpenAiResponsesTurnSessionImpl(
             attemptFailure = cancelled
             throw cancelled
         } catch (idle: OpenAiSseIdleTimeoutException) {
-            val wrapped = unknownOutcomeException(
+            val wrapped = postSendFailure(
                 reason = "idle_timeout",
+                termination = OpenAiFailureTermination.TransportError,
                 connection = connection,
                 responseId = observedResponseId,
                 text = diagnosticText,
@@ -1447,46 +1419,31 @@ private fun classifyHandshakeRejection(
     return HandshakeRejectionAction.Fail(outcome.toHttpStreamException(text))
 }
 
-private fun computeWebSocket429BackoffMillis(
-    retryIndex: Int,
-    retry: OpenAiClientRetryConfig,
-): Long {
-    var delayMillis = retry.baseDelayMillis
-    repeat(retryIndex.coerceAtLeast(0)) {
-        delayMillis = (delayMillis * 2L).coerceAtMost(retry.maxDelayMillis)
-    }
-    val jitter = if (retry.randomizationMillis > 0L) {
-        Random.nextLong(from = 0L, until = retry.randomizationMillis + 1L)
-    } else {
-        0L
-    }
-    return (delayMillis + jitter).coerceAtMost(retry.maxDelayMillis)
-}
-
-private fun unknownOutcomeException(
+private fun postSendFailure(
     reason: String,
+    termination: OpenAiFailureTermination,
     connection: ManagedWebSocketConnection,
     responseId: String?,
     text: OpenAiDiagnosticText,
     detail: String? = null,
     cause: Throwable? = null,
-): OpenAiWebSocketUnknownOutcomeException {
+): IOException {
     val safeCause = cause?.let(text::cause)
     val message = detail?.let(text::clean) ?: cause?.let(text::summary)
     val diagnostic = OpenAiFailureDiagnostic(
-        termination = OpenAiFailureTermination.StreamError,
+        termination = termination,
         httpStatus = 101,
         requestId = connection.handshakeRequestId,
         responseId = responseId?.takeIf(String::isNotEmpty),
-        errorMessage = message,
+        errorMessage = listOfNotNull(reason, message).joinToString(": "),
         oaiRequestId = connection.handshakeOaiRequestId,
         cfRay = connection.handshakeCfRay,
     ).cleanWith(text)
-    return OpenAiWebSocketUnknownOutcomeException(
-        reason = reason,
-        diagnostic = diagnostic,
-        cause = safeCause,
-    )
+    return if (termination == OpenAiFailureTermination.StreamError) {
+        OpenAiWebSocketUnknownOutcomeException(reason, diagnostic, safeCause)
+    } else {
+        OpenAiRetryableStreamException(diagnostic, safeCause)
+    }
 }
 
 private fun sha256Hex(value: String): String {

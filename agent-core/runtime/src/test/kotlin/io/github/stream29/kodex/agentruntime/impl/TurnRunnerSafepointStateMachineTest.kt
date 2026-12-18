@@ -13,18 +13,26 @@ import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.agentturn.contract.ControlClaim
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlSelection
+import io.github.stream29.kodex.agentturn.contract.PeekedControlEntry
+import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
@@ -68,6 +76,75 @@ val turnRunnerSafepointStateMachineTest by testSuite {
         scope.cancel()
     }
 
+    test("explicit child resume is recorded once by the consumer after replay validation") {
+        val sut = createTurnRunnerSut(infra())
+        try {
+            val storage = sut.storage
+            storage.append(StableUserMessage(listOf(ContentItem.InputText("unfinished work"))))
+            storage.append(StableAgentCompleted(AgentCompletionOutcome.Failure, "interrupted"))
+            val before = storage.currentHead()
+            val resume = TurnControl.Resume("resume-failure", before.revertClock)
+            assertEquals(ControlAdmission.Accepted, sut.rawStore.enqueueControl(testAgent, resume))
+            assertEquals(before, storage.currentHead())
+            assertEquals(AgentState.Completed.Failure("interrupted", false), storage.getStateAt(before.revertClock, before.headIndex))
+            sut.runtime.drainControls()
+            assertEquals(ControlAdmission.AlreadyAccepted, sut.rawStore.enqueueControl(testAgent, resume))
+            val after = storage.currentHead()
+            val records = storage.getCommitsIn(0..after.headIndex, setOf(AgentCommitType.Resume), before.revertClock)
+            val recorded = records.single()
+            assertEquals(StableResume(ResumeReason.UserRequested, resume.commandId), recorded.commit)
+            assertEquals(AgentState.Resuming, storage.getStateAt(before.revertClock, recorded.index))
+            assertEquals(AgentState.Completed.Success, storage.getStateAt(before.revertClock, after.headIndex))
+            assertEquals(listOf(resume.commandId), sut.store.consumed)
+            assertEquals(emptyList(), sut.store.recordedErrors)
+            assertEquals(1, sut.observe().sampleInputs.size)
+        } finally {
+            sut.close()
+        }
+    }
+
+    test("a queued resume recovered after commit but before ACK cannot write a second decision") {
+        val sut = createTurnRunnerSut(infra())
+        try {
+            val storage = sut.storage
+            storage.append(StableAgentCompleted(AgentCompletionOutcome.Success))
+            val resume = TurnControl.Resume("resume-after-commit", storage.currentHead().revertClock)
+            assertEquals(ControlAdmission.Accepted, sut.rawStore.enqueueControl(testAgent, resume))
+            val persisted = StableResume(resume.reason, resume.commandId)
+            val first = storage.append(persisted)
+            sut.runtime.drainControls()
+            val head = storage.currentHead()
+            val decisions = storage.getCommitsIn(0..head.headIndex, setOf(AgentCommitType.Resume), head.revertClock)
+            assertEquals(listOf(first to persisted), decisions.map { it.index to it.commit })
+            assertEquals(listOf(resume.commandId), sut.store.consumed)
+            assertEquals(1, sut.observe().sampleInputs.size)
+        } finally {
+            sut.close()
+        }
+    }
+
+    test("stale and unreplayable explicit resumes acknowledge rejection without replacing the child failure") {
+        val sut = createTurnRunnerSut(infra())
+        try {
+            val storage = sut.storage
+            storage.append(StableAgentCompleted(AgentCompletionOutcome.Failure, "no history"))
+            val before = storage.currentHead()
+            val stale = TurnControl.Resume("stale", RevertClock(before.revertClock.value + 1))
+            val rejected = TurnControl.Resume("unreplayable", before.revertClock)
+            for (command in listOf(stale, rejected)) {
+                assertEquals(ControlAdmission.Accepted, sut.rawStore.enqueueControl(testAgent, command))
+            }
+            sut.runtime.drainControls()
+            assertEquals(listOf("stale" to "STALE_EPOCH", "unreplayable" to "PRECONDITION_FAILED"), sut.store.recordedErrors)
+            assertEquals(listOf(stale.commandId, rejected.commandId), sut.store.consumed)
+            assertEquals(before, storage.currentHead())
+            assertEquals(AgentState.Completed.Failure("no history", false), storage.getStateAt(before.revertClock, before.headIndex))
+            assertEquals(emptyList(), sut.observe().sampleInputs)
+        } finally {
+            sut.close()
+        }
+    }
+
     stateMachineSuite(
         name = "TurnRunner safepoint priority and AwaitPending lease release",
         modelFactory = { SafepointOracleModel() },
@@ -109,6 +186,7 @@ private class SharedTestInfra(
 
 private enum class ObservedPhase {
     Empty,
+    Resuming,
     UserMessage,
     ToolPending,
     AwaitPending,
@@ -209,7 +287,7 @@ private class SafepointOracleModel {
     }
 
     private fun canRequestLlm(phase: ObservedPhase): Boolean =
-        phase == ObservedPhase.UserMessage || phase == ObservedPhase.ToolCompleted || phase == ObservedPhase.Error
+        phase == ObservedPhase.UserMessage || phase == ObservedPhase.ToolCompleted || phase == ObservedPhase.Resuming
 
     private fun settleOrdinaryTools() {
         if (pendingTools.isNotEmpty()) {
@@ -223,7 +301,6 @@ private class SafepointOracleModel {
         if (pendingTools.isNotEmpty() || pendingAwait != null) {
             pendingTools.clear()
             pendingAwait = null
-            lastNonErrorBasePhase = ObservedPhase.ToolCompleted
         }
         basePhase = ObservedPhase.Error
         errorCodes += "stop" to "CANCELLED"
@@ -288,7 +365,6 @@ private class SafepointOracleModel {
         leaseHeld = true
         watchdogState = WatchdogState.QueuedWork
 
-        var continuation = false
         val pendingSampleInputs = mutableListOf<String>()
         var cancelBeforeDequeueArmed = cancelPoint == CancelPoint.BeforeDequeue
         var cancelDuringSampleArmed = cancelPoint == CancelPoint.DuringSample
@@ -324,7 +400,6 @@ private class SafepointOracleModel {
                         basePhase = ObservedPhase.UserMessage
                         lastNonErrorBasePhase = ObservedPhase.UserMessage
                         pendingSampleInputs += cmd.id
-                        continuation = true
                         continue
                     }
                     is QueuedCmd.AwaitTimeout -> {
@@ -332,7 +407,6 @@ private class SafepointOracleModel {
                             pendingAwait = null
                             basePhase = ObservedPhase.ToolCompleted
                             lastNonErrorBasePhase = ObservedPhase.ToolCompleted
-                            continuation = true
                         }
                         continue
                     }
@@ -347,11 +421,9 @@ private class SafepointOracleModel {
                             lastNonErrorBasePhase = ObservedPhase.ToolCompleted
                         }
                         val postPhase = effectivePhase()
-                        if (canRequestLlm(postPhase)) {
-                            continuation = true
-                        } else {
-                            continuation = false
-                            pendingSampleInputs.clear()
+                        if (canRequestLlm(postPhase) || postPhase == ObservedPhase.AssistantFinal || postPhase == ObservedPhase.Error) {
+                            basePhase = ObservedPhase.Resuming
+                            lastNonErrorBasePhase = ObservedPhase.Resuming
                         }
                         continue
                     }
@@ -362,14 +434,12 @@ private class SafepointOracleModel {
                             basePhase = ObservedPhase.ToolCompleted
                             lastNonErrorBasePhase = ObservedPhase.ToolCompleted
                         }
-                        continuation = false
                         pendingSampleInputs.clear()
                         continue
                     }
                     is QueuedCmd.Reconfigure -> {
                         if (cmd.model != activeModel) {
                             val hadPending = pendingTools.isNotEmpty() || pendingAwait != null
-                            val hadAwait = pendingAwait != null
                             if (hadPending) {
                                 pendingTools.clear()
                                 pendingAwait = null
@@ -377,7 +447,6 @@ private class SafepointOracleModel {
                                 lastNonErrorBasePhase = ObservedPhase.ToolCompleted
                             }
                             activeModel = cmd.model
-                            continuation = continuation || hadAwait
                         }
                         continue
                     }
@@ -387,12 +456,11 @@ private class SafepointOracleModel {
             val phaseAfterCmd = effectivePhase()
             if (phaseAfterCmd == ObservedPhase.ToolPending) {
                 settleOrdinaryTools()
-                continuation = false
                 pendingSampleInputs.clear()
                 continue
             }
 
-            if (continuation && canRequestLlm(phaseAfterCmd)) {
+            if (canRequestLlm(phaseAfterCmd)) {
                 if (cancelDuringSampleArmed) {
                     // Priority 1: Cancelling preempts during sampling; remaining queue stays untouched.
                     cancelActiveTurn()
@@ -404,12 +472,10 @@ private class SafepointOracleModel {
                     SampleOutcome.Finish -> {
                         basePhase = ObservedPhase.AssistantFinal
                         lastNonErrorBasePhase = ObservedPhase.AssistantFinal
-                        continuation = false
                     }
                     is SampleOutcome.ParkAwait -> {
                         nextSampleOutcome = SampleOutcome.Finish
                         pendingAwait = outcome.callId
-                        continuation = false
                     }
                 }
                 continue
@@ -443,13 +509,26 @@ private class HookedTurnStore(
     val consumed = mutableListOf<String>()
     val recordedErrors = mutableListOf<Pair<String, String>>()
 
-    override suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean {
-        if (cancelBeforeNextDequeue) {
+    override suspend fun peekHeadEntry(
+        agentId: AgentId, leaseId: TurnLeaseId, selection: ControlSelection, allowCancellingForFailTurn: Boolean,
+    ): PeekedControlEntry? {
+        val peek = delegate.peekHeadEntry(agentId, leaseId, selection, allowCancellingForFailTurn)
+        if (cancelBeforeNextDequeue && peek != null) {
             cancelBeforeNextDequeue = false
             delegate.signalCancel(agentId, leaseId)
+            throw TurnCancellingException()
         }
-        return delegate.dequeueHead(agentId, leaseId, claim).also {
-            if (it) consumed += claim.control.commandId
+        return peek
+    }
+
+    override suspend fun ackControl(
+        agentId: AgentId, leaseId: TurnLeaseId, rawToken: String, expectedVersion: Long?, expectedIndex: Int?,
+    ): Boolean {
+        val snapshot = delegate.listRawControlsWithVersion(agentId)
+        val entry = snapshot.entries[checkNotNull(expectedIndex)] as QueuedControlEntry.Valid
+        assertEquals(rawToken, entry.rawToken)
+        return delegate.ackControl(agentId, leaseId, rawToken, expectedVersion, expectedIndex).also {
+            if (it) consumed += entry.control.commandId
         }
     }
 
@@ -688,7 +767,7 @@ private fun projectPhase(state: AgentState): ObservedPhase = when (state) {
     AgentState.ToolCompleted -> ObservedPhase.ToolCompleted
     AgentState.Completed.Success -> ObservedPhase.AssistantFinal
     AgentState.AssistantCommentary -> error("Unexpected AssistantCommentary in safepoint suite")
-    AgentState.Resuming -> error("Unexpected Resuming in safepoint suite")
+    AgentState.Resuming -> ObservedPhase.Resuming
     is AgentState.Completed.Failure -> ObservedPhase.Error
 }
 

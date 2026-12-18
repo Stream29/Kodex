@@ -16,7 +16,10 @@ public data class OpenAiClientConfig(
     public val remoteCompactionMaxRetries: Int = 20,
     /** Per-attempt total and socket idle timeout for image generation and editing. */
     public val imageRequestTimeoutMillis: Long = 600_000,
-    /** Maximum wait for the first or next meaningful event in an ordinary Responses stream. */
+    /**
+     * Maximum silence before the first progress event or between progress events.
+     * A Responses stream that keeps making progress has no total time limit.
+     */
     public val sseIdleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
     /**
      * Explicit JVM-only per-endpoint outbound HTTP request compression overrides
@@ -261,4 +264,4 @@ public data class OpenAiClientRetryConfig(
 }
 
 internal const val DefaultCodexOriginator: String = "codex_cli_rs"
-internal const val DefaultSseIdleTimeoutMillis: Long = 75_000
+internal const val DefaultSseIdleTimeoutMillis: Long = 240_000L

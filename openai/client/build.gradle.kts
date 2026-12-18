@@ -18,4 +18,5 @@ dependencies {
     implementation(libs.ktor.sse)
     implementation(libs.zstd.jni)
     testImplementation(project(":utils-test-model-dsl"))
+    testImplementation(libs.kotlinx.coroutines.test)
 }

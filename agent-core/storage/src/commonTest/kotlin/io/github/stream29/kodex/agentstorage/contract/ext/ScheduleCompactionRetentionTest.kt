@@ -69,7 +69,8 @@ val scheduleCompactionRetentionTest by testSuite {
         assertEquals(listOf<CompactionRetainedItem>(first, second), repeated)
         val checkpoint = storage.appendFixture(listOf(StableContextCompaction(encryptedContent = "second checkpoint", retainedItems = repeated), StableResume()))
         assertEquals(repeated, storage.buildCompactionRetainedItems(checkpoint))
-        assertEquals(acpStop, storage.getFirstCommitsIn(acpIndex..acpIndex, setOf(acpStop.commitType), 1).single().commit)
+        val storedStop = storage.getFirstCommitsIn(acpIndex..acpIndex, setOf(acpStop.commitType), 1).single().commit as StableError
+        assertEquals(acpStop.copy(turnClock = storedStop.turnClock, revertClock = storedStop.revertClock), storedStop)
     }
 
     test("the schedule's full model input is charged to the 64000 token budget") {

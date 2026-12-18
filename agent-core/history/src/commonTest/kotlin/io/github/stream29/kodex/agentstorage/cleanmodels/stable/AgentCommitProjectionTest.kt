@@ -6,10 +6,33 @@ import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ResponseItem
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 val agentCommitProjectionTest by testSuite {
+    test("stop visibility controls replay and cursor invalidation independently of cancellation and deduplication") {
+        val failure = StableError("lost connection", stopCommandId = "failed-command")
+        val cancelled = failure.copy(abortReason = TurnAbortReason.Cancelled)
+        assertFalse(failure.wasCancelled)
+        assertTrue(cancelled.wasCancelled)
+        for (hidden in listOf(failure, cancelled)) {
+            assertFalse(hidden.invalidatesContinuation)
+            assertEquals(emptyList(), hidden.toResponseHistoryItems())
+        }
+        val visible = failure.copy(abortReason = TurnAbortReason.Interrupted, modelVisible = true)
+        assertFalse(visible.wasCancelled)
+        assertTrue(visible.invalidatesContinuation)
+        assertEquals(
+            listOf(ResponseItem.Message(
+                role = MessageRole.Assistant,
+                content = listOf(ContentItem.OutputText("[Turn ended: interrupted] lost connection")),
+            )),
+            visible.toResponseHistoryItems(),
+        )
+        assertFailsWith<IllegalArgumentException> { failure.copy(modelVisible = true) }
+    }
+
     test("root projection rejects metadata and runtime snapshots") {
         val records: List<AgentCommit> = listOf(
             KodexAgentSettings(

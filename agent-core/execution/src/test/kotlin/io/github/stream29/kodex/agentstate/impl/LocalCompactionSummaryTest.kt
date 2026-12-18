@@ -20,11 +20,11 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
         val obsolete = StableUserMessage(listOf(ContentItem.InputText("preceded the plaintext summary")))
         val summary = StableSummaryCompaction("existing summary")
         val after = StableUserMessage(listOf(ContentItem.InputText("new followup")))
-        host.commit(host.currentFrontier(), listOf(obsolete, summary))
+        host.commit(host.currentFrontier(), listOf(obsolete, summary, StableResume()))
         host.commit(host.currentFrontier(), listOf(StableContextCompaction(encryptedContent = "discard"), StableResume()))
         val atIndex = host.commit(host.currentFrontier(), listOf(StableContinuationInvalid(), after, StableRetry(1, "excluded")))
         val frontier = host.currentFrontier()
-        assertEquals(listOf(summary, after), readPlaintextCommitsForHandoff(storage, atIndex, frontier.revertClock))
+        assertEquals(listOf(summary, StableResume(), StableResume(), after), readPlaintextCommitsForHandoff(storage, atIndex, frontier.revertClock))
         storage.revertTo(frontier.revertClock, frontier.turnClock, atIndex)
         assertFailsWith<RevertClockMismatchException> { readPlaintextCommitsForHandoff(storage, atIndex, frontier.revertClock) }
     }

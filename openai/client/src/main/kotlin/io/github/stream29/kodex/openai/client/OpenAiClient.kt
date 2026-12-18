@@ -245,7 +245,8 @@ private val OpenAiPolicyGuard = createClientPlugin("OpenAiPolicyGuard") {
             call
         } catch (failure: Throwable) {
             decodingFailures?.remove(attemptToken)
-            observed?.endAttempt(failure, text)
+            // Ordinary streams finalize once, after the collector has classified the failure.
+            if (!request.attributes.contains(NoClientResponsesRetryKey)) observed?.endAttempt(failure, text)
             throw failure
         }
     }
@@ -287,7 +288,7 @@ internal fun HttpClientConfig<*>.installOpenAiRetry(retry: OpenAiClientRetryConf
             val failure = response.request.attributes.getOrNull(JsonHttpFailureKey)
             val catalogBackoff = request.attributes.getOrNull(EndpointKey) == ResponsesEndpoint.Models &&
                 response.status == HttpStatusCode.TooManyRequests && failure?.retryAfter != null
-            if (request.attributes.contains(NoAmbiguousResponsesRetryKey) && response.status.value != 429 ||
+            if (request.attributes.contains(NoClientResponsesRetryKey) ||
                 catalogBackoff || failure?.bodyLimitExceeded == true ||
                 failure?.failureDiagnostic?.reason?.isTerminalNonRetryable() == true) {
                 false
@@ -302,7 +303,7 @@ internal fun HttpClientConfig<*>.installOpenAiRetry(retry: OpenAiClientRetryConf
             }
         }
         retryOnExceptionIf { request, cause ->
-            if (request.attributes.contains(NoAmbiguousResponsesRetryKey) && cause.openAiHttpStatus() != 429) {
+            if (request.attributes.contains(NoClientResponsesRetryKey)) {
                 return@retryOnExceptionIf false
             }
             val state = request.attributes.getOrNull(RemoteCompactionRetryBudgetKey)
@@ -327,7 +328,7 @@ internal fun HttpClientConfig<*>.installOpenAiRetry(retry: OpenAiClientRetryConf
     install(OpenAiPolicyGuard)
 }
 
-private val NoAmbiguousResponsesRetryKey = AttributeKey<Unit>("NoAmbiguousResponsesRetry")
+private val NoClientResponsesRetryKey = AttributeKey<Unit>("NoClientResponsesRetry")
 
 internal fun HttpClientConfig<*>.configureOpenAiClient(config: OpenAiClientConfig) {
     installOpenAiRetry(config.retry)
@@ -576,7 +577,7 @@ public class OpenAiClient internal constructor(
             OpenAiRequestModeWireName.Incremental
         }
         return httpClient.streamObservedResponseEvents(
-            socketTimeoutMillis = config.sseSocketTimeoutMillis,
+            socketTimeoutMillis = maxOf(config.sseSocketTimeoutMillis, config.sseIdleTimeoutMillis),
             idleTimeoutMillis = config.sseIdleTimeoutMillis,
             retry = config.retry,
             onResponseHeaders = onResponseHeaders,
@@ -593,7 +594,7 @@ public class OpenAiClient internal constructor(
         ) { (prepared, zstdAvailable) ->
             authenticate(target, endpoint = ResponsesEndpoint.Responses)
             url(endpoint(target, "responses"))
-            attributes.put(NoAmbiguousResponsesRetryKey, Unit)
+            attributes.put(NoClientResponsesRetryKey, Unit)
             attributes.put(OpenAiRequestModeKey, requestMode)
             request.clientMetadata?.installationId?.let { headers[HeaderCodexInstallationId] = it }
             request.clientMetadata?.turnMetadata?.let { headers[HeaderCodexTurnMetadata] = it }
@@ -1023,7 +1024,7 @@ internal fun <Prepared> HttpClient.streamObservedResponseEvents(
                     emit(observed)
                     !observed.event.isResponseTerminal()
                 }
-                .withSseIdleTimeout(idleTimeoutMillis, telemetry)
+                .withSseIdleTimeout(idleTimeoutMillis, telemetry, clock)
                 .catch { cause ->
                     currentCoroutineContext().ensureActive()
                     if (cause is CancellationException) throw cause
@@ -1043,20 +1044,11 @@ internal fun <Prepared> HttpClient.streamObservedResponseEvents(
                             responseId = observedResponseId,
                             errorMessage = text.summary(failure),
                         )
-                        if (failure is OpenAiSseIdleTimeoutException) {
-                            // Never replay a stream that might have delivered events. The consumer owns reattempts.
-                            throw OpenAiRetryableStreamException(diagnostic, failure)
-                        }
-                        telemetry?.endAttempt(failure, text)
-                        onResponseHeaders(
-                            OpenAiResponseHeaders(
-                                turnState = null,
-                                requestId = null,
-                                failure = diagnostic,
-                                retryAfter = http?.retryAfter,
-                            ),
+                        throw OpenAiRetryableStreamException(
+                            diagnostic = diagnostic,
+                            cause = failure,
+                            retryAfter = http?.retryAfter,
                         )
-                        return@catch
                     }
                     if (http != null) throw http
                     val encodingFailure = failure.findResponseEncodingException()

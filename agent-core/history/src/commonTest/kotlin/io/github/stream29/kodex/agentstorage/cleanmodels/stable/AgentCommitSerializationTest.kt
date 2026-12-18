@@ -387,8 +387,9 @@ val agentCommitSerializationTest by testSuite {
         )
         val named = legacy.copy(name = "canonical")
         val encoded = OpenAiJsonCodec.parseToJsonElement(named.encodePayloadJson()).jsonObject
-        assertEquals(JsonPrimitive("canonical"), encoded["name"])
+        assertTrue("name" !in encoded)
         assertTrue("threadName" !in encoded)
+        assertEquals(JsonPrimitive("canonical"), OpenAiJsonCodec.encodeToJsonElement(KodexAgentSettings.serializer(), named).jsonObject["name"])
         assertEquals("", OpenAiJsonCodec.decodeFromString(KodexAgentSettings.serializer(), oldJson).name)
     }
 
