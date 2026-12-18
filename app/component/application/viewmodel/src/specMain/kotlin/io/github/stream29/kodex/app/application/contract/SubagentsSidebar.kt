@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.application.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
@@ -69,7 +68,5 @@ public interface SubagentsSidebarViewModel {
     /** Activates a row from the displayed snapshot. True only if the target tab was selected. */
     public suspend fun activate(from: SubagentsSidebarState.Ready, target: AgentId): Boolean
 
-    public suspend fun setCompletion(
-        from: SubagentsSidebarState.Ready, target: AgentId, outcome: AgentCompletionOutcome?,
-    )
+    public suspend fun resume(from: SubagentsSidebarState.Ready, target: AgentId)
 }

@@ -66,8 +66,8 @@ public actual fun SubagentsSidebarContent(
             onOpen = { id ->
                 viewModel.currentReady(source)?.let { viewModel.activate(it, id) }
             },
-            onSetCompletion = { id, outcome ->
-                viewModel.currentReady(source)?.let { viewModel.setCompletion(it, id, outcome) }
+            onResume = { id ->
+                viewModel.currentReady(source)?.let { viewModel.resume(it, id) }
             },
             showArchivedLabel = "Show completed",
             onSetArchived = null,

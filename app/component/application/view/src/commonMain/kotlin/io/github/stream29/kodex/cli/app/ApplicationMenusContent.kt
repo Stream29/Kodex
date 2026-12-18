@@ -72,16 +72,9 @@ public actual fun ApplicationMenusContent(
         tabOpening, navigation.builtInTabs.any { it === tabOpening?.target }, renderer,
         onDismiss = { acceptTab(it) },
         onClose = { request -> if (consumeTab(request)) command { viewModel.closeTab(request.target) } },
-        onComplete = { request, outcome ->
-            tabCommand(request) { tab ->
-                if (tab.role.value is AgentTabRole.Subagent && tab.completion.value == null) {
-                    viewModel.completeAgent(tab, outcome)
-                }
-            }
-        },
         onResume = { request ->
             tabCommand(request) { tab ->
-                if (tab.role.value is AgentTabRole.Subagent && tab.completion.value != null) {
+                if (tab.role.value is AgentTabRole.Subagent && tab.completion.value != null && !tab.running.value) {
                     viewModel.resumeAgent(tab)
                 }
             }

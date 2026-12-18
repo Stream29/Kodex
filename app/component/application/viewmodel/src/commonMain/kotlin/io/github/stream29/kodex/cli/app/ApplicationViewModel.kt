@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
@@ -53,9 +52,6 @@ import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelArguments
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
-import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.Reasoning
-import io.github.stream29.kodex.openai.ServiceTier
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -224,9 +220,9 @@ internal class ApplicationViewModelImpl(
         mutableNavigation.asStateFlow()
     override val popup: StateFlow<ApplicationPopupState> = mutablePopup.asStateFlow()
     override val subagentsSidebar = subagents?.let {
-        SubagentsSidebarViewModelImpl(commands, it, { navigation.value.selectedTab }, { target, outcome ->
+        SubagentsSidebarViewModelImpl(commands, it, { navigation.value.selectedTab }, { target ->
             ensureOpen()
-            if (outcome == null) sessions.resumeAgent(target) else sessions.completeAgent(target, outcome)
+            sessions.resumeAgent(target)
         }, navigate = { source, target, relation, valid ->
             navigateFromAgent(target, relation) {
                 !closed.value && navigation.value.selectedTab === source && valid()
@@ -561,17 +557,6 @@ internal class ApplicationViewModelImpl(
         ensureOpen()
         if (!ownsBinding(target, target.agent.value, AgentTabRole.Root)) return false
         sessions.unarchiveSession(target.agentId)
-        return true
-    }
-
-    override suspend fun completeAgent(
-        target: AgentTabViewModel,
-        outcome: AgentCompletionOutcome,
-    ): Boolean {
-        ensureOpen()
-        val role = target.role.value as? AgentTabRole.Subagent ?: return false
-        if (!ownsBinding(target, target.agent.value, role)) return false
-        sessions.completeAgent(target.agentId, outcome)
         return true
     }
 

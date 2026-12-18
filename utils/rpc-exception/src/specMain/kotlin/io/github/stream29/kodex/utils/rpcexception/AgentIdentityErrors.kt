@@ -6,9 +6,6 @@ public class AgentNotFound(cause: Throwable? = null) : Exception("Agent not foun
 /** The exact AgentId needs a live owner, or the captured owner has retired. */
 public class AgentNotActive : Exception("Agent is not active.")
 
-/** Completion was stored, but submitting the parent notification failed. */
-public class SubagentCompletionNoticeFailed : Exception("Could not notify the parent of subagent completion.")
-
 /** Deletion was rejected without stopping the Session's running children. */
 public class SessionHasRunningSubagents : Exception("Session has running subagents.")
 

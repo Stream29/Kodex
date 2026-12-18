@@ -11,7 +11,6 @@ import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnState
-import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentControlThrowRequest
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
@@ -65,8 +64,6 @@ public interface AgentBusiness {
     /** Bypasses the queue, signals only the observed lease and never clears queued commands. */
     public suspend fun stop(agentId: AgentId, request: AgentControlStopRequest): StopResult
 
-    /** Subagent-only completion; root Sessions are rejected with `INVALID_REQUEST`. */
-    public suspend fun completeAgent(agentId: AgentId, request: BusinessRequests.CompleteAgent): AgentCompletionReceipt
     /** Requests failure of the calling Agent's own observed Turn; no new work is enqueued. */
     public suspend fun throwTurn(agentId: AgentId, request: AgentControlThrowRequest): StopResult
 

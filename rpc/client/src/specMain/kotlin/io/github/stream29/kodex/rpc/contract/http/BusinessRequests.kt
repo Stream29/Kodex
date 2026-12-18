@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.contract.http
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -48,14 +47,6 @@ public object BusinessRequests {
         public val description: String? = null,
     )
     @Serializable public data class HistoryBoundary(public val untilExclusive: Int, public val expectedCacheNonce: Long)
-    @Serializable public data class CompleteAgent(
-        public val outcome: AgentCompletionOutcome,
-        public val reason: String? = null,
-        public val expectedInvocationId: String? = null,
-    ) {
-        public constructor(expectedInvocationId: String? = null) :
-            this(AgentCompletionOutcome.Success, expectedInvocationId = expectedInvocationId)
-    }
     @Serializable public data class SubmitAnswer(
         public val expectedEpoch: RevertClock,
         public val response: RequestUserInputResponse,

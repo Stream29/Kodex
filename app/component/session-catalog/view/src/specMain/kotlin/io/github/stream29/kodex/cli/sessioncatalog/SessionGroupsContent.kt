@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsState
@@ -38,7 +37,7 @@ public expect fun SessionCatalogPanel(
     renderer: SessionGroupsRenderer,
     onFailure: (Throwable) -> Unit,
     onOpen: suspend (AgentId) -> Unit,
-    onSetCompletion: (suspend (AgentId, AgentCompletionOutcome?) -> Unit)? = null,
+    onResume: (suspend (AgentId) -> Unit)? = null,
     showArchivedLabel: String = "Show archived",
     onSetArchived: (suspend (AgentId, Boolean) -> Unit)? = null,
     showScheduled: Boolean = false,

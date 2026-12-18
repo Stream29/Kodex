@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
@@ -115,7 +114,7 @@ public expect fun sessionCatalogMenuActions(
     deleteEnabled: Boolean,
     onCopyId: ((AgentId) -> Unit)?,
     copyIdLabel: String,
-    onSetCompletion: ((AgentId, AgentCompletionOutcome?) -> Unit)? = null,
+    onResume: ((AgentId) -> Unit)? = null,
     onSetArchived: ((AgentId, Boolean) -> Unit)? = null,
 ): List<SessionCatalogMenuAction>
 
@@ -161,7 +160,7 @@ public interface SessionGroupsRenderer {
         onCopyId: ((AgentId) -> Unit)?,
         copyIdLabel: String,
         onSetArchived: ((AgentId, Boolean) -> Unit)?,
-        onSetCompletion: ((AgentId, AgentCompletionOutcome?) -> Unit)? = null,
+        onResume: ((AgentId) -> Unit)? = null,
     )
 
 }

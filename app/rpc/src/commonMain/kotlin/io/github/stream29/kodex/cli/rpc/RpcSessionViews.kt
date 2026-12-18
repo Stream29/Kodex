@@ -2,8 +2,6 @@
 
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 
@@ -91,7 +89,6 @@ internal interface SessionViewsBackend : SessionDraftBackend {
     suspend fun unarchiveSession(rootAgentId: AgentId)
     suspend fun resumeAgent(agentId: AgentId)
     suspend fun readTabs(query: TabsQuery): TabsSnapshot
-    suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome)
     suspend fun deleteSession(rootAgentId: AgentId): Boolean
     suspend fun openBinding(
         agentId: AgentId,
@@ -161,9 +158,6 @@ public actual class RpcSessionViews private constructor(
                     agent.resume(agentId, TurnControlRequests.AtEpoch(kotlin.uuid.Uuid.random().toString(), head.revertClock))
                 }
                 override suspend fun readTabs(query: TabsQuery) = global.readTabs(query)
-                override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) {
-                    agent.completeAgent(agentId, BusinessRequests.CompleteAgent(outcome = outcome))
-                }
                 override suspend fun deleteSession(rootAgentId: AgentId): Boolean = global.deleteSession(rootAgentId)
                 override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
                     global.validateDirectory(query)
@@ -362,8 +356,6 @@ public actual class RpcSessionViews private constructor(
     actual override suspend fun archiveSession(rootAgentId: AgentId): Unit = backend.archiveSession(rootAgentId)
     actual override suspend fun unarchiveSession(rootAgentId: AgentId): Unit = backend.unarchiveSession(rootAgentId)
     actual override suspend fun resumeAgent(agentId: AgentId): Unit = backend.resumeAgent(agentId)
-    actual override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome): Unit =
-        backend.completeAgent(agentId, outcome)
     actual override suspend fun delete(rootAgentId: AgentId): Boolean =
         backend.deleteSession(rootAgentId).also { if (it) release(rootAgentId) }
 

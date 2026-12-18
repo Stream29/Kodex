@@ -19,7 +19,7 @@ private const val eventAwaitHelp =
         "Retired means the target can no longer occur; inspect event_id and reason.\n\n" +
         "Copy IDs from command output:\n\n" +
         "terminal spawn/list/details: exited_event_id\n\n" +
-        "agent spawn/complete/status: completion_event_id (subagents only)\n\n" +
+        "agent spawn/status: completion_event_id\n\n" +
         "agent status: current_stop_event_id, last_stop_event_id or next_stop_event_id (one specific turn)\n\n" +
         "ask create/list/get: resolved_event_id (answer or cancellation)\n\n" +
         "schedule create/update/list: next_fire_event_id\n\n" +
@@ -212,14 +212,6 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     },
     CliLeaf(AgentResume, "Continue without a new message; return on admission.", listOf(agent)) { required("--agent") },
     CliLeaf(AgentStop, "Request cancellation of only the currently running turn.", listOf(agent)) { required("--agent") },
-    CliLeaf(AgentComplete, "Complete a subagent with a success or failure outcome (use `kodex session archive` for root Sessions).", listOf(
-        agentOrCaller, flag("success", "Mark the subagent successful."), flag("failure", "Mark the subagent failed."),
-        opt("reason", "TEXT", "Explain why the subagent failed."), stdin,
-    ), stdin = textStdin) {
-        either("--success", "--failure")
-        exclusive("--reason", "--stdin")
-        requireSyntax(flag("--failure") || !(flag("--reason") || flag("--stdin"))) { "--reason and --stdin require --failure." }
-    },
     CliLeaf(AgentThrow, "Fail the calling Agent's active turn with the supplied message.", listOf(message, stdin), stdin = textStdin) {
         either("--message", "--stdin")
     },

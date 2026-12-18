@@ -31,7 +31,6 @@ import com.jakewharton.mosaic.ui.TextStyle
 import com.jakewharton.mosaic.ui.UnderlineStyle
 import com.jakewharton.mosaic.ui.unit.IntSize
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.canStartSessionIn
@@ -445,7 +444,7 @@ private class MosaicSessionGroupsRendererImpl(
         onCopyId: ((AgentId) -> Unit)?,
         copyIdLabel: String,
         onSetArchived: ((AgentId, Boolean) -> Unit)?,
-        onSetCompletion: ((AgentId, AgentCompletionOutcome?) -> Unit)?,
+        onResume: ((AgentId) -> Unit)?,
     ) {
         val native = origin as MosaicCatalogOrigin
         entryMenu.Publish {
@@ -467,7 +466,7 @@ private class MosaicSessionGroupsRendererImpl(
                         onCopyId = onCopyId,
                         copyIdLabel = copyIdLabel,
                         onSetArchived = onSetArchived,
-                        onSetCompletion = onSetCompletion,
+                        onResume = onResume,
                     )
                 }
             }

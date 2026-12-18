@@ -1,14 +1,9 @@
 package io.github.stream29.kodex.rpc.models
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.openai.ContentItem
-import kotlinx.serialization.EncodeDefault
-import kotlinx.serialization.ExperimentalSerializationApi
-import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /** HTTP 202: admission only. Queue disappearance without evidence does not establish a result. */
@@ -16,19 +11,6 @@ import kotlinx.serialization.Serializable
 public data class TurnControlAccepted(public val commandId: String)
 
 public typealias AgentTurnError = io.github.stream29.kodex.agentturn.contract.AgentTurnError
-
-/** Synchronous success: the addressed agent's completion has been committed. */
-@Serializable
-@OptIn(ExperimentalSerializationApi::class)
-public data class AgentCompletionReceipt(
-    public val agentId: AgentId,
-    public val outcome: AgentCompletionOutcome,
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    @SerialName("completion_event_id")
-    public val completionEventId: String? = null,
-) {
-    public constructor(agentId: AgentId) : this(agentId, AgentCompletionOutcome.Success, null)
-}
 
 /**
  * The caller supplies one stable command ID per intent from admission through reconciliation.

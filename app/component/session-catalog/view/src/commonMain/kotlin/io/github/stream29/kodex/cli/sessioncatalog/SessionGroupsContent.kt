@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.CancellationException
@@ -29,7 +28,6 @@ public actual fun SessionGroupsContent(
     SessionCatalogPanel(
         "Sessions", remember(state, focus, environments) { state.rows(focus, environments) },
         state.showArchived, viewModel::setShowArchived, renderer, onFailure, viewModel::open,
-        onSetCompletion = null,
         onSetArchived = viewModel::setArchived,
         showScheduled = state.showScheduled, onShowScheduled = viewModel::setShowScheduled,
         onRename = viewModel::rename, onDelete = viewModel::requestDelete, onCopyId = onCopyId,
@@ -54,7 +52,7 @@ public actual fun SessionCatalogPanel(
     renderer: SessionGroupsRenderer,
     onFailure: (Throwable) -> Unit,
     onOpen: suspend (AgentId) -> Unit,
-    onSetCompletion: (suspend (AgentId, AgentCompletionOutcome?) -> Unit)?,
+    onResume: (suspend (AgentId) -> Unit)?,
     showArchivedLabel: String,
     onSetArchived: (suspend (AgentId, Boolean) -> Unit)?,
     showScheduled: Boolean,
@@ -114,8 +112,8 @@ public actual fun SessionCatalogPanel(
                 onSetArchived = onSetArchived?.let { action ->
                     { id, archived -> if (id == row.entry.rootAgentId) consume { action(it, archived) } }
                 },
-                onSetCompletion = onSetCompletion?.let { action ->
-                    { id, outcome -> if (id == row.entry.rootAgentId) consume { action(it, outcome) } }
+                onResume = onResume?.let { action ->
+                    { id -> if (id == row.entry.rootAgentId) consume(action) }
                 },
             )
         }

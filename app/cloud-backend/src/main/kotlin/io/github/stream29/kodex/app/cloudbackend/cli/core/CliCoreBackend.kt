@@ -2,7 +2,6 @@
 
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
@@ -43,7 +42,6 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.ServiceTier
-import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
@@ -186,12 +184,6 @@ internal interface CliCoreBackend {
     suspend fun getActiveTurnLeaseId(agentId: AgentId): TurnLeaseId?
     suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult
     suspend fun throwAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String): StopResult
-    suspend fun completeAgent(
-        agentId: AgentId,
-        outcome: AgentCompletionOutcome,
-        reason: String?,
-        expectedInvocationId: String?,
-    ): AgentCompletionReceipt
     suspend fun forkAgent(agentId: AgentId): AgentId
 
     // --- ACP ---

@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.session.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 
 /**
  * Owns one local tab per Agent ID. Every open path reuses that exact handle until release.
@@ -50,10 +49,7 @@ public interface AgentTabRegistry {
     /** Unarchives the exact persisted root Session. */
     public suspend fun unarchiveSession(rootAgentId: AgentId): Unit
 
-    /** Completes the exact persisted subagent without releasing its local tab. */
-    public suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome): Unit
-
-    /** Explicitly returns the exact subagent to Open, independently of its local binding. */
+    /** Requests continuation of the exact subagent, independently of its local binding. */
     public suspend fun resumeAgent(agentId: AgentId): Unit
 
     /**

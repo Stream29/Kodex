@@ -35,7 +35,6 @@ import io.github.stream29.kodex.app.ui.compose.EditorPopup as Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.navigationevent.NavigationEventInfo
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import androidx.navigationevent.compose.NavigationBackHandler
@@ -65,7 +64,7 @@ internal fun CatalogContextMenu(
     onCopyId: ((AgentId) -> Unit)?,
     copyIdLabel: String,
     onSetArchived: ((AgentId, Boolean) -> Unit)?,
-    onSetCompletion: ((AgentId, AgentCompletionOutcome?) -> Unit)? = null,
+    onResume: ((AgentId) -> Unit)? = null,
 ) {
     val entry = row.entry
     val graphical = origin as ComposeCatalogOrigin
@@ -91,7 +90,7 @@ internal fun CatalogContextMenu(
             deleteEnabled = deleteEnabled,
             onCopyId = onCopyId,
             copyIdLabel = copyIdLabel,
-            onSetCompletion = onSetCompletion,
+            onResume = onResume,
             onSetArchived = onSetArchived,
         )
         CatalogMenuPopup(origin, bounds, graphical.point, onDismiss = { run(onDismiss) },

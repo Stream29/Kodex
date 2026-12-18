@@ -3,7 +3,6 @@ package io.github.stream29.kodex.agentsession.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
@@ -29,17 +28,6 @@ public interface AgentReadService {
     public suspend fun getAgentCwd(agentId: AgentId): AgentCwd?
     public suspend fun getAgentStorage(agentId: AgentId): KodexAgentStorage?
 }
-
-/** Result of a committed child completion transaction. */
-public data class ChildCompletionResult(
-    public val transitioned: Boolean,
-)
-
-public data class AgentCompletionResult(
-    public val outcome: AgentCompletionOutcome,
-    public val transitioned: Boolean,
-    public val completionEventId: String? = null,
-)
 
 /** Default upper bound for the TurnStore admission callback executed inside [SessionApplicationService.admitInteractiveControl]. */
 public val DefaultInteractiveControlAdmissionTimeout: Duration = 5.seconds
@@ -132,32 +120,6 @@ public interface SessionApplicationService : AgentReadService {
         settings: KodexAgentSettings,
         initialMessage: StableUserMessage,
     ): StoredAgent
-
-    /**
-     * Marks a subagent completed with [outcome] and, on `Open -> Success/Failure` transition,
-     * records its direct-parent notification obligation without runtime or AskUser cleanup.
-     * Rejects root Sessions (`parentAgentId == null`).
-     */
-    public suspend fun completeAgent(
-        agentId: AgentId,
-        outcome: AgentCompletionOutcome,
-        reason: String?,
-    ): AgentCompletionResult
-
-    public suspend fun completeAgent(agentId: AgentId): StoredAgent {
-        completeAgent(agentId, AgentCompletionOutcome.Success, null)
-        return checkNotNull(getAgentRecord(agentId))
-    }
-
-    /**
-     * Marks a subagent completed as [AgentCompletionOutcome.Success] and notifies its direct parent
-     * only on transition. Missing Agents and roots are no-ops.
-     */
-    public suspend fun markChildCompleted(agentId: AgentId): ChildCompletionResult {
-        if (getAgentRecord(agentId)?.parentAgentId == null) return ChildCompletionResult(false)
-        val result = completeAgent(agentId, AgentCompletionOutcome.Success, null)
-        return ChildCompletionResult(result.transitioned)
-    }
 
     /**
      * Copies the exact source as an independent root. A null boundary uses the current head,

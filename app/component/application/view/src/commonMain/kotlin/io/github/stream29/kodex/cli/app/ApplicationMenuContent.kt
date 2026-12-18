@@ -4,7 +4,6 @@ import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
@@ -39,13 +38,13 @@ public actual fun applicationTabMenuEntries(
     onCopyText: ((text: String, toast: String) -> Unit)?,
     onRename: () -> Unit,
     onClose: () -> Unit,
-    onComplete: (AgentCompletionOutcome) -> Unit,
     onResume: () -> Unit,
     onDelete: () -> Unit,
     sessionLifecycle: SessionLifecycle?,
     onSetArchived: (Boolean) -> Unit,
     onArchiveAndClose: () -> Unit,
     statusLabels: List<String>,
+    running: Boolean,
 ): List<ApplicationMenuEntry> = buildList {
     val kind = when (role) {
         AgentTabRole.Resolving -> "Tab"
@@ -99,17 +98,8 @@ public actual fun applicationTabMenuEntries(
         add(ApplicationMenuEntry.Action("delete", "Delete", enabled = deleteEnabled, destructive = true) {
             if (deleteEnabled) onDelete()
         })
-    } else {
-        if (completion == null) {
-            add(ApplicationMenuEntry.Action("complete-success", "Complete as successful") {
-                onComplete(AgentCompletionOutcome.Success)
-            })
-            add(ApplicationMenuEntry.Action("complete-failure", "Complete as failed", destructive = true) {
-                onComplete(AgentCompletionOutcome.Failure)
-            })
-        } else {
-            add(ApplicationMenuEntry.Action("resume", "Resume", onClick = onResume))
-        }
+    } else if (completion != null) {
+        add(ApplicationMenuEntry.Action("resume", "Resume", enabled = !running, onClick = onResume))
     }
 }
 
@@ -146,7 +136,6 @@ public actual fun ApplicationTabMenuContent(
     renderer: ApplicationMenuRenderer,
     onDismiss: (ApplicationTabMenuTarget) -> Unit,
     onClose: (ApplicationTabMenuTarget) -> Unit,
-    onComplete: (ApplicationTabMenuTarget, AgentCompletionOutcome) -> Unit,
     onResume: (ApplicationTabMenuTarget) -> Unit,
     onRename: (ApplicationTabMenuTarget) -> Unit,
     onDelete: (ApplicationTabMenuTarget) -> Unit,
@@ -209,13 +198,10 @@ public actual fun ApplicationTabMenuContent(
         onCopyText = onCopyText?.let { copy -> { text, toast -> if (isCurrent()) copy(current, text, toast) } },
         onRename = { if (isCurrent() && isRoot) onRename(current) },
         onClose = { if (isCurrent()) onClose(current) },
-        onComplete = { outcome ->
-            if (isCurrent() && role is AgentTabRole.Subagent && current.target.completion.value == null) {
-                onComplete(current, outcome)
-            }
-        },
         onResume = {
-            if (isCurrent() && role is AgentTabRole.Subagent && current.target.completion.value != null) {
+            if (isCurrent() && role is AgentTabRole.Subagent &&
+                current.target.completion.value != null && !current.target.running.value
+            ) {
                 onResume(current)
             }
         },
@@ -235,6 +221,7 @@ public actual fun ApplicationTabMenuContent(
             }
         },
         statusLabels = statusLabels,
+        running = running,
     )
     key(current) { renderer.Tab(current.placement, entries) { onDismiss(current) } }
 }

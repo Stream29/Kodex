@@ -4,7 +4,6 @@ package io.github.stream29.kodex.app.cloudbackend.cli.core
 
 import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.contract.CliAskAddress
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 
 import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
@@ -90,7 +89,6 @@ import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
 import io.github.stream29.kodex.utils.rpcexception.SessionHasSchedules
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
-import io.github.stream29.kodex.utils.rpcexception.SubagentCompletionNoticeFailed
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
@@ -720,56 +718,6 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         }
     }
 
-    command(CliCommandId.AgentComplete) { args ->
-        args.operands(0)
-        val success = args.flag("--success")
-        val failure = args.flag("--failure")
-        if (success == failure) cliUsage("Provide exactly one of --success or --failure.")
-        val outcome = if (success) AgentCompletionOutcome.Success else AgentCompletionOutcome.Failure
-        val reasonText = args.option("--reason")
-        val fromStdin = args.flag("--stdin")
-        if (success && (reasonText != null || fromStdin)) cliUsage("A reason requires --failure.")
-        if (reasonText != null && fromStdin) cliUsage("Provide either --reason or --stdin.")
-        val reason = if (fromStdin) args.stdin ?: cliUsage("--stdin requires standard input.") else reasonText
-        if (reason != null && '\u0000' in reason) cliUsage("Completion reason must not contain NUL.")
-        val explicit = args.option("--agent")?.let { raw ->
-            raw.toIntOrNull()?.takeIf { it >= 0 }?.let(::AgentId) ?: cliUsage("Invalid --agent ID.")
-        }
-        val selfSource = if (explicit == null) callerSourceOrNull() else null
-        val target = explicit ?: selfSource?.agentId
-        if (target == null) {
-            return@command operationFailure(
-                "invalid_source",
-                "Complete requires a calling Agent context or --agent <id>.",
-                "complete",
-                CliOperationOutcome.Rejected,
-            )
-        }
-        val callerHost = host?.takeIf { it.agentId == target }
-        val expectedInvocation = when {
-            selfSource != null -> selfSource.invocationId
-            else -> callerHost?.invocationId
-        }
-        executeSessionAgentEnvelope(agentId = target, initialPhase = "complete") {
-            if (backend.isRootAgent(target)) {
-                throw CliOperationRejected(
-                    "invalid_request",
-                    "Root Sessions cannot be completed; use `kodex session archive --agent ${target.value}` instead.",
-                )
-            }
-            val receipt = backend.completeAgent(target, outcome, reason, expectedInvocation)
-            buildJsonObject {
-                put("agent_id", receipt.agentId.value)
-                put("outcome", receipt.outcome.wireName)
-                if (receipt.completionEventId != null) {
-                    put("completion_event_id", receipt.completionEventId)
-                } else {
-                    put("completion_event_id", JsonNull)
-                }
-            }
-        }
-    }
-
     command(CliCommandId.AgentThrow) { args ->
         args.operands(0)
         val target = callerSourceOrNull()?.agentId
@@ -1279,15 +1227,6 @@ private suspend fun executeSessionAgentEnvelope(
         } else {
             throw eventFailure
         }
-    } catch (_: SubagentCompletionNoticeFailed) {
-        operationFailure(
-            "completion_notice_failed",
-            "Completion was recorded, but notifying the parent failed.",
-            "notify",
-            CliOperationOutcome.Failed,
-            agentId,
-            rootAgentId,
-        )
     } catch (business: BusinessRejected) {
         if (!submittingToCreatedRoot() &&
             (business.code == BusinessErrorCode.FORBIDDEN || business.code == BusinessErrorCode.UNAUTHENTICATED)

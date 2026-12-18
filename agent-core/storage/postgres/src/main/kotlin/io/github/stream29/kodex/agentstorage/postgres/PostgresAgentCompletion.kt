@@ -7,10 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.agentstorage.contract.executionPositionInGroup
-import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventAuthScope
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventBody
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventRecordPayload
@@ -27,12 +24,6 @@ import java.sql.Connection
 import java.time.OffsetDateTime
 import kotlin.time.Instant
 import kotlin.time.toKotlinInstant
-
-public data class PostgresAgentCompletion(
-    public val outcome: AgentCompletionOutcome,
-    public val transitioned: Boolean,
-    public val completionEventId: String,
-)
 
 internal data class EffectiveCompletion(
     val state: AgentState.Completed,
@@ -59,21 +50,6 @@ internal fun Connection.readEffectiveCompletion(agentId: AgentId): EffectiveComp
             getObject("state_at", OffsetDateTime::class.java).toInstant().toKotlinInstant(),
         )
     }
-
-private fun Connection.appendExecutionDecision(agentId: AgentId, record: AgentCommit): Long = prepareStatement(
-    """
-    INSERT INTO agent_commits (agent_id, commit_index, ordinal, type, created_at, payload_json)
-    SELECT ?, COALESCE(max(commit_index), -1) + 1, 0, ?, statement_timestamp(), ?
-    FROM agent_commits WHERE agent_id = ?
-    RETURNING id
-    """.trimIndent(),
-).use { stmt ->
-    stmt.setInt(1, agentId.value)
-    stmt.setString(2, record.commitType.wireName)
-    stmt.setString(3, record.encodePayloadJson())
-    stmt.setInt(4, agentId.value)
-    stmt.executeQuery().use { rows -> check(rows.next()); rows.getLong(1) }
-}
 
 private fun completionPayload(
     source: LockedAgentMetadata,
@@ -163,47 +139,6 @@ internal fun JdbcTransaction.publishBatchCompletionInTx(
 
 internal fun AgentCommitType.isExecutionResult(): Boolean =
     this in AgentCommitType.ExecutionResultTypes
-
-private fun JdbcTransaction.lockCompletionSource(agentId: AgentId): LockedAgentMetadata? {
-    val jdbc = connection.connection as Connection
-    val (root, parent) = jdbc.prepareStatement(
-        "SELECT ${rootAgentIdSql("agent_id")}, parent_agent_id FROM agents WHERE agent_id = ?",
-    ).use { stmt ->
-        stmt.setInt(1, agentId.value)
-        stmt.executeQuery().use { rows ->
-            if (!rows.next()) return null
-            AgentId(rows.getInt(1)) to rows.getInt(2).let { if (rows.wasNull()) null else AgentId(it) }
-        }
-    }
-    acquireSessionTreeSharedLock(root)
-    val locks = linkedMapOf(agentId to RowLockMode.NoKeyUpdate)
-    if (parent != null) mergeRowLock(locks, parent, RowLockMode.KeyShare)
-    val source = lockAgentsAscending(locks)[agentId] ?: return null
-    if (source.rootAgentId != root || source.parentAgentId != parent) {
-        throw LockOrderDriftException("Agent $agentId hierarchy drifted during completion.")
-    }
-    return source
-}
-
-public fun JdbcTransaction.markAgentCompletedInTransaction(
-    agentId: AgentId,
-    outcome: AgentCompletionOutcome,
-    reason: String?,
-    schema: String,
-): PostgresAgentCompletion? {
-    val source = lockCompletionSource(agentId) ?: return null
-    require(!source.isRoot) { "Root Session $agentId cannot be explicitly completed; use session archive instead." }
-    val jdbc = connection.connection as Connection
-    val eventId = DynamicEventId.Completed(agentId).encode()
-    jdbc.readEffectiveCompletion(agentId)?.let {
-        return PostgresAgentCompletion(it.outcome, false, eventId)
-    }
-    val marker = StableAgentCompleted(outcome, reason)
-    validateCommitBatch(listOf(marker)) { jdbc.readAgentStateRow(agentId) { effectivePending() }.orEmpty() }
-    val id = jdbc.appendExecutionDecision(agentId, marker)
-    publishCompletionInTx(schema, source, id, outcome, reason, pgClockTimestamp())
-    return PostgresAgentCompletion(outcome, true, eventId)
-}
 
 /** Advances the root catalog's updated timestamp after an index-only commit. */
 public fun JdbcTransaction.touchSessionCatalogTimestamp(rootAgentId: AgentId, timestamp: Instant) {

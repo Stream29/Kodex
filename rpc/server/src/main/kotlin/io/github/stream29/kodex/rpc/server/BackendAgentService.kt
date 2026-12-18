@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.server
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
@@ -58,7 +57,6 @@ import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
-import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentControlThrowRequest
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
@@ -119,7 +117,7 @@ public class BackendAgentService internal constructor(
     controls: AgentControlSubmission,
     answerTransaction: AskUserAnswerTransaction,
     streaming: StreamingContentReader,
-    private val invocations: AgentInvocationVerifier,
+    invocations: AgentInvocationVerifier,
     private val acp: AcpBridgeRegistry?,
     private val subagents: BackendSubagentSpawner,
     checkAdmission: () -> Unit,
@@ -330,28 +328,6 @@ public class BackendAgentService internal constructor(
         turns.throwTurn(agentId, request)
 
     public suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult = subagents.spawn(request)
-
-    public suspend fun completeAgent(
-        agentId: AgentId,
-        request: BusinessRequests.CompleteAgent,
-    ): AgentCompletionReceipt {
-        val record = access.record(agentId)
-        if (record.parentAgentId == null) {
-            throw AgentOperationRejected(
-                BusinessErrorCode.INVALID_REQUEST,
-                "Root Sessions cannot be completed; use session archive instead.",
-            )
-        }
-        invocations.requireLive(agentId, request.expectedInvocationId)
-        val reason = request.reason
-        require(reason == null || request.outcome == AgentCompletionOutcome.Failure && '\u0000' !in reason) {
-            "A completion reason is only valid for failure and must not contain NUL."
-        }
-        return withContext(NonCancellable) {
-            val completion = sessions.completeAgent(agentId, request.outcome, reason)
-            AgentCompletionReceipt(agentId, completion.outcome, completion.completionEventId)
-        }
-    }
 
     public suspend fun createAskUserWithRevertClock(
         agentId: AgentId,

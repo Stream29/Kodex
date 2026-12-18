@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.application.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -165,9 +164,6 @@ public interface ApplicationViewModel : AutoCloseable {
 
     /** Unarchives an exact owned root Session. */
     public suspend fun unarchiveSession(target: AgentTabViewModel): Boolean
-
-    /** Completes an exact owned subagent without closing its tab. */
-    public suspend fun completeAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean
 
     /** Requests continuation of an exact owned subagent without adding a message. */
     public suspend fun resumeAgent(target: AgentTabViewModel): Boolean

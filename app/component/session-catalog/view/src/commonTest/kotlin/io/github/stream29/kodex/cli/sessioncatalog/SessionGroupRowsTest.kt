@@ -9,11 +9,33 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val sessionGroupRowsTest by testSuite {
+    test("only completed children offer Resume and a running child cannot resume again") {
+        val resumed = mutableListOf<AgentId>()
+        fun actions(entry: SessionCatalogRow) = sessionCatalogMenuActions(
+            entry, onRename = null, onDelete = null, deleteEnabled = false, onCopyId = null,
+            copyIdLabel = "Copy agent ID", onResume = { resumed += it },
+        )
+        val child = row(7).copy(isChild = true, lifecycle = null)
+        assertTrue(actions(child).isEmpty())
+        assertTrue(actions(row(1).copy(completion = AgentStateValue.Completed.Success)).isEmpty())
+        val failed = child.copy(completion = AgentStateValue.Completed.Failure("interrupted", cancelled = false))
+        assertEquals("Failed", failed.completionLabel)
+        val resume = actions(failed).single()
+        assertEquals("Resume", resume.label)
+        assertTrue(resume.enabled)
+        resume.invoke()
+        val busy = actions(failed.copy(running = true)).single()
+        assertFalse(busy.enabled)
+        busy.invoke()
+        assertEquals(listOf(child.rootAgentId), resumed)
+    }
+
     test("directory labels preserve exact keys and distinguish duplicate basenames by shortest parents") {
         val labels = groupLabels(listOf(null, "/", "C:\\", "D:/", "/one/common/proj/", "/two/common/proj",
             "C:\\dev\\proj\\", "projects\\misc", "未设置目录"))

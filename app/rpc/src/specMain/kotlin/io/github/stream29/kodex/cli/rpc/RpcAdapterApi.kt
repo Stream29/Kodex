@@ -7,11 +7,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 
-import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -19,7 +17,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
-import io.github.stream29.kodex.app.agent.contract.defaultAgentProviderCatalogState
 import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreferencesViewModel
 import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsViewModel
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
@@ -32,7 +29,6 @@ import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
-import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsEffect
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsViewModel
@@ -183,9 +179,6 @@ public expect class RpcSessionViews : AgentTabRegistry, AutoCloseable {
     override suspend fun archiveSession(rootAgentId: AgentId): Unit
     override suspend fun unarchiveSession(rootAgentId: AgentId): Unit
     override suspend fun resumeAgent(agentId: AgentId): Unit
-    override suspend fun completeAgent(
-        agentId: AgentId, outcome: AgentCompletionOutcome,
-    ): Unit
     override suspend fun delete(rootAgentId: AgentId): Boolean
     override suspend fun shutdown(): Unit
 

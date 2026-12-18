@@ -53,8 +53,6 @@ private class HttpAgentBusinessAdapter(
     override suspend fun stop(agentId: AgentId, request: AgentControlStopRequest) =
         client.unary(R.stop, P.Agent(agentId), request)
 
-    override suspend fun completeAgent(agentId: AgentId, request: B.CompleteAgent) =
-        client.unary(R.completeAgent, P.Agent(agentId), request)
     override suspend fun throwTurn(agentId: AgentId, request: AgentControlThrowRequest) =
         client.unary(R.throwTurn, P.Agent(agentId), request)
 

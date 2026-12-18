@@ -3,7 +3,6 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.backend.http.CliOAuthResumeTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
@@ -338,12 +337,6 @@ internal class CloudCliBackend(
         agent.stop(agentId, AgentControlStopRequest(expectedLeaseId))
     override suspend fun throwAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String) =
         agent.throwTurn(agentId, AgentControlThrowRequest(expectedLeaseId, message))
-    override suspend fun completeAgent(
-        agentId: AgentId,
-        outcome: AgentCompletionOutcome,
-        reason: String?,
-        expectedInvocationId: String?,
-    ) = agent.completeAgent(agentId, BusinessRequests.CompleteAgent(outcome, reason, expectedInvocationId))
 
     override suspend fun forkAgent(agentId: AgentId) = globalMarkerOutcome { global.forkAgent(agentId) }
 

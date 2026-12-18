@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
@@ -31,7 +30,7 @@ internal class SubagentsSidebarViewModelImpl(
     private val scope: CoroutineScope,
     private val catalog: SubagentsCatalogPort,
     private val selectedTab: () -> AgentTabViewModel?,
-    private val changeCompletion: suspend (AgentId, AgentCompletionOutcome?) -> Unit,
+    private val resumeAgent: suspend (AgentId) -> Unit,
     private val navigate: suspend (AgentTabViewModel, AgentId, Pair<AgentId, AgentId>, () -> Boolean) -> Boolean,
     private val refreshWindow: Duration = DefaultSubagentsRefreshWindow,
 ) : SubagentsSidebarViewModel {
@@ -278,14 +277,12 @@ internal class SubagentsSidebarViewModelImpl(
         }
     }
 
-    override suspend fun setCompletion(
-        from: SubagentsSidebarState.Ready, target: AgentId, outcome: AgentCompletionOutcome?,
-    ) {
+    override suspend fun resume(from: SubagentsSidebarState.Ready, target: AgentId) {
         val current = observed ?: return
         if (!isCurrent(current) || state.value !== from) return
         val row = from.visibleRow(target) ?: return
-        if (!row.isChild || (row.completion == null) != (outcome != null)) return
-        changeCompletion(target, outcome)
+        if (!row.isChild || row.completion == null || row.running) return
+        resumeAgent(target)
     }
 }
 

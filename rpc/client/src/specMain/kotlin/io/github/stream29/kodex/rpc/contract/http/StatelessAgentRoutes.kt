@@ -8,7 +8,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.backend.http.BusinessControlAcceptedStatus
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
-import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentControlThrowRequest
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
@@ -81,11 +80,6 @@ public object StatelessAgentRoutes {
     public val controls: List<BusinessHttpRoute<*, *, TurnControlAccepted>> =
         listOf(submit, resume, compact, switchLlm, revertTo, clearPending)
 
-    /** Subagent-only completion; root Sessions are rejected with [BusinessErrorCode.INVALID_REQUEST]. */
-    public val completeAgent: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.CompleteAgent, AgentCompletionReceipt> =
-        agent("A64", AgentBusiness::completeAgent, "/complete", BusinessScope.AgentInvocation, INVALID_REQUEST)
-            .post(agentUrl, BusinessRequests.CompleteAgent.serializer(), AgentCompletionReceipt.serializer(), BusinessBudget.W)
-
     public val stop: BusinessHttpRoute<BusinessParameters.Agent, AgentControlStopRequest, StopResult> =
         agent("A65", AgentBusiness::stop, "/controls/stop", BusinessScope.CurrentTurn)
             .post(agentUrl, AgentControlStopRequest.serializer(), StopResult.serializer(), BusinessBudget.W)
@@ -95,7 +89,7 @@ public object StatelessAgentRoutes {
             .post(agentUrl, AgentControlThrowRequest.serializer(), StopResult.serializer(), BusinessBudget.W)
 
     public val routes: List<BusinessHttpRoute<*, *, *>> =
-        listOf(submitAskUserAnswer, completeAgent, stop, throwTurn) + subscriptions + controls
+        listOf(submitAskUserAnswer, stop, throwTurn) + subscriptions + controls
 }
 
 private fun agent(

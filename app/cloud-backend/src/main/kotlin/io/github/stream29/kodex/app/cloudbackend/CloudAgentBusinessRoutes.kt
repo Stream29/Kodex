@@ -32,7 +32,6 @@ import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
-import io.github.stream29.kodex.utils.rpcexception.SubagentCompletionNoticeFailed
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -62,11 +61,6 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     agentUnary(S.clearPending) { p, b -> agent.clearPending(p.agentId, b) }
     agentUnary(S.stop) { p, b -> agent.stop(p.agentId, b) }
     agentUnary(S.throwTurn) { p, b -> withVerifiedCaller { agent.throwTurn(p.agentId, b) } }
-
-    agentUnary(S.completeAgent) { p, b ->
-        val defaultInvocation = identity.host?.takeIf { it.agentId == p.agentId }?.invocationId
-        agent.completeAgent(p.agentId, b.copy(expectedInvocationId = b.expectedInvocationId ?: defaultInvocation))
-    }
 
     agentUnary(A.renameSession) { p, b -> agent.renameSession(p.agentId, b.name) }
     agentUnary(A.compareAndSetSettings) { p, b -> agent.compareAndSetSettings(p.agentId, b.expect, b.update) }
@@ -139,7 +133,6 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): 
         is AgentProviderUnavailable -> PROVIDER_UNAVAILABLE to null
         is AgentProviderFailed, is OpenAiResponseResultException -> PROVIDER_FAILED to null
         is AgentRunFailureReported -> AGENT_RUN_FAILURE_REPORTED to BusinessEffect.Accepted
-        is SubagentCompletionNoticeFailed -> SUBAGENT_NOTICE_FAILED to BusinessEffect.Partial
         is AgentPendingClearPartiallyCommitted -> return BusinessRejected(INTERNAL, BusinessEffect.Partial, cause = this)
         else -> return this
     }

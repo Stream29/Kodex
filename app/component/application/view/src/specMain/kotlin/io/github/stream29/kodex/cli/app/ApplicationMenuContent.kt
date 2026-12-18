@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -84,13 +83,13 @@ public expect fun applicationTabMenuEntries(
     onCopyText: ((text: String, toast: String) -> Unit)?,
     onRename: () -> Unit,
     onClose: () -> Unit,
-    onComplete: (AgentCompletionOutcome) -> Unit,
     onResume: () -> Unit,
     onDelete: () -> Unit,
     sessionLifecycle: SessionLifecycle? = null,
     onSetArchived: (Boolean) -> Unit = {},
     onArchiveAndClose: () -> Unit = {},
     statusLabels: List<String> = emptyList(),
+    running: Boolean = false,
 ): List<ApplicationMenuEntry>
 
 public expect fun applicationHistoryMenuEntries(
@@ -109,7 +108,6 @@ public expect fun ApplicationTabMenuContent(
     renderer: ApplicationMenuRenderer,
     onDismiss: (ApplicationTabMenuTarget) -> Unit,
     onClose: (ApplicationTabMenuTarget) -> Unit,
-    onComplete: (ApplicationTabMenuTarget, AgentCompletionOutcome) -> Unit,
     onResume: (ApplicationTabMenuTarget) -> Unit,
     onRename: (ApplicationTabMenuTarget) -> Unit,
     onDelete: (ApplicationTabMenuTarget) -> Unit,

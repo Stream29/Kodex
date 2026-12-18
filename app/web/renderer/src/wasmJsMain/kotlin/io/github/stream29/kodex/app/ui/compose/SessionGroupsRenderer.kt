@@ -45,7 +45,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.canStartSessionIn
@@ -206,10 +205,10 @@ private class ComposeSessionGroupsRenderer(
         onCopyId: ((AgentId) -> Unit)?,
         copyIdLabel: String,
         onSetArchived: ((AgentId, Boolean) -> Unit)?,
-        onSetCompletion: ((AgentId, AgentCompletionOutcome?) -> Unit)?,
+        onResume: ((AgentId) -> Unit)?,
     ) = CatalogContextMenu(
         row, origin, restoration, onDismiss, onRename, onDelete, deleteEnabled && row.entry.rootAgentId !in runningRoots.value,
-        onCopyId, copyIdLabel, onSetArchived, onSetCompletion,
+        onCopyId, copyIdLabel, onSetArchived, onResume,
     )
 
 }

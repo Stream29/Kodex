@@ -58,7 +58,7 @@ class BusinessRoutesGoldenTest {
             listOf(56, 57, 61, 62, 67, 70, 71, 73, 74) + (86..93) + (95..96) + (98..100) +
             (102..107) + (109..114) + (116..121)).map {
             "G" + it.toString().padStart(2, '0')
-        } + (listOf(11, 41, 43) + (50..54) + (57..65) + (67..69)).map {
+        } + (listOf(11, 41, 43) + (50..54) + (57..63) + 65 + (67..69)).map {
             "A" + it.toString().padStart(2, '0')
         } + listOf("OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
@@ -98,11 +98,6 @@ class BusinessRoutesGoldenTest {
             if (row.requestSerializer == null) assertEquals(0, row.requestBytes, row.id)
             if (row.response.event != null) assertNotNull(row.budget.streamIdleTimeout, row.id)
         }
-        assertEquals("A64", StatelessAgentRoutes.completeAgent.id)
-        assertEquals(
-            setOf(BusinessErrorCode.AGENT_NOT_FOUND, BusinessErrorCode.INVALID_REQUEST),
-            StatelessAgentRoutes.completeAgent.domainErrors,
-        )
         for (control in StatelessAgentRoutes.controls) {
             assertEquals(202, control.successStatus, control.id)
             assertEquals(BusinessRecovery.TurnControl, control.recovery, control.id)
@@ -115,7 +110,7 @@ class BusinessRoutesGoldenTest {
             "/api/acp/configs", "/api/acp/sessions/{acpSessionId}/prompts",
             "/api/auth/openai", "/api/models", "/api/sessions", "/api/agents/{agentId}/environment",
             "/api/events/await", "/api/tools/web-search", "/api/tools/generate-image", "/api/acp/environments",
-            "/api/agents/{agentId}/workspace/compare-and-set",
+            "/api/agents/{agentId}/workspace/compare-and-set", "/api/agents/{agentId}/complete",
         )) {
             assertFalse(routes.any { it.pathTemplate == unregistered })
         }

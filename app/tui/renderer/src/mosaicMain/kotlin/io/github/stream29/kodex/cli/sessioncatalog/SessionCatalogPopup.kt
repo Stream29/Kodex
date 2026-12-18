@@ -13,7 +13,6 @@ import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.cli.components.RunningIndicatorFrames
 import io.github.stream29.kodex.cli.components.TuiButton
@@ -74,7 +73,7 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
     deleteEnabled: Boolean,
     onCopyId: ((AgentId) -> Unit)?,
     copyIdLabel: String,
-    onSetCompletion: ((AgentId, AgentCompletionOutcome?) -> Unit)? = null,
+    onResume: ((AgentId) -> Unit)? = null,
     onSetArchived: ((AgentId, Boolean) -> Unit)? = null,
     createdAt: String? = null,
     updatedAt: String? = null,
@@ -97,7 +96,7 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
         // Exact menu admission clears its own request. Generic pre-action dismissal
         // would clear that identity before consume() and reject every valid command.
         sessionCatalogMenuActions(
-            entry, onRename, onDelete, deleteEnabled, onCopyId, copyIdLabel, onSetCompletion, onSetArchived,
+            entry, onRename, onDelete, deleteEnabled, onCopyId, copyIdLabel, onResume, onSetArchived,
         ).forEach { action ->
             TuiPopupMenuItem(
                 key = action.label, onClick = action.invoke, enabled = action.enabled, dismissOnClick = false,

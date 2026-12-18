@@ -32,7 +32,6 @@ public actual fun TasksCatalogContent(
     SessionCatalogPanel(
         "Tasks", rows, state.showArchived, viewModel::setShowArchived, renderer, onFailure,
         viewModel::open,
-        onSetCompletion = null,
         onSetArchived = viewModel::setArchived,
         showScheduled = state.showScheduled, onShowScheduled = viewModel::setShowScheduled,
         onRename = viewModel::rename, onDelete = viewModel::requestDelete, onCopyId = onCopyId,

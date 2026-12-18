@@ -1,11 +1,9 @@
 package io.github.stream29.kodex.cli.sessioncatalog
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsState
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
@@ -25,7 +23,7 @@ public actual fun sessionCatalogMenuActions(
     deleteEnabled: Boolean,
     onCopyId: ((AgentId) -> Unit)?,
     copyIdLabel: String,
-    onSetCompletion: ((AgentId, AgentCompletionOutcome?) -> Unit)?,
+    onResume: ((AgentId) -> Unit)?,
     onSetArchived: ((AgentId, Boolean) -> Unit)?,
 ): List<SessionCatalogMenuAction> = buildList {
     val id = row.rootAgentId
@@ -45,15 +43,8 @@ public actual fun sessionCatalogMenuActions(
             val enabled = deleteEnabled && !row.running
             add(SessionCatalogMenuAction("Delete", { if (enabled) it() }, enabled = enabled, destructive = true))
         }
-    } else {
-        onSetCompletion?.let { completionAction ->
-            if (row.completion == null) {
-                add(SessionCatalogMenuAction("Complete as successful", { completionAction(id, AgentCompletionOutcome.Success) }))
-                add(SessionCatalogMenuAction("Complete as failed", { completionAction(id, AgentCompletionOutcome.Failure) }, destructive = true))
-            } else {
-                add(SessionCatalogMenuAction("Resume", { completionAction(id, null) }, enabled = !row.running))
-            }
-        }
+    } else if (row.completion != null && onResume != null) {
+        add(SessionCatalogMenuAction("Resume", { if (!row.running) onResume(id) }, enabled = !row.running))
     }
 }
 

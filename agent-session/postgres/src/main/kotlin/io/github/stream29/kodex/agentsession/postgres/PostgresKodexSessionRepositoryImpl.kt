@@ -8,7 +8,6 @@ import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
 import io.github.stream29.kodex.agentsession.contract.AgentSnapshotReadScope
-import io.github.stream29.kodex.agentsession.contract.AgentCompletionResult
 import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
@@ -31,7 +30,6 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.setDe
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
 import io.github.stream29.kodex.agentstorage.cleanmodels.encode
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.postgres.LockOrderDriftException
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
@@ -40,7 +38,6 @@ import io.github.stream29.kodex.agentstorage.postgres.eventrouter.retireEventsIn
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.scheduleFireJobRef
 import io.github.stream29.kodex.agentstorage.postgres.latestAskUserEntries
 import io.github.stream29.kodex.agentstorage.postgres.pendingAskSql
-import io.github.stream29.kodex.agentstorage.postgres.markAgentCompletedInTransaction
 import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
 import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
 import io.github.stream29.kodex.agentstorage.postgres.touchSessionCatalogTimestamp
@@ -329,23 +326,6 @@ public class PostgresKodexSessionRepository internal constructor(
         if (result?.unarchivedSession == true) publishCatalogChange()
         return result
     }
-
-    public override suspend fun completeAgent(
-        agentId: AgentId,
-        outcome: AgentCompletionOutcome,
-        reason: String?,
-    ): AgentCompletionResult = dbTransaction {
-        val result = checkNotNull(
-            markAgentCompletedInTransaction(agentId, outcome, reason, schema = database.config.schema),
-        ) {
-            "Agent $agentId does not exist."
-        }
-        AgentCompletionResult(
-            outcome = result.outcome,
-            transitioned = result.transitioned,
-            completionEventId = result.completionEventId,
-        )
-    }.also { if (it.transitioned) publishCatalogChange() }
 
     public override suspend fun spawnSubagent(
         parentAgentId: AgentId,
