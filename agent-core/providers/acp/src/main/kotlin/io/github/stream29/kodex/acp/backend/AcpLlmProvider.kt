@@ -1702,9 +1702,10 @@ public class AcpLlmProvider internal constructor(
         public fun continuationPrompt(
             reason: ResumeReason = ResumeReason.RecoveryAfterDisconnect,
         ): String = when (reason) {
-            ResumeReason.UserRequested -> "Continue where you left off in the conversation's language and review the latest session state."
+            ResumeReason.UserRequested,
+            ResumeReason.SubagentCompletionRequired,
+            -> "Continue where you left off in the conversation's language and review the latest session state."
             ResumeReason.RecoveryAfterDisconnect -> AcpRecoveryContinuationPrompt
-            ResumeReason.SubagentCompletionRequired -> renderAcpSubagentCompletionRequiredPrompt()
             ResumeReason.ExecutionReconfigured ->
                 "The execution configuration was updated mid-turn (for example, the working directory, runner, " +
                     "or ACP options). Continue the task under the new configuration in the conversation's language."
@@ -1723,7 +1724,7 @@ private fun buildBusinessParts(
     val reason = turn.resumeReason
     if (inboundParts.isNotEmpty()) {
         return buildList {
-            if (reason == ResumeReason.ExecutionReconfigured || reason == ResumeReason.SubagentCompletionRequired) {
+            if (reason == ResumeReason.ExecutionReconfigured) {
                 add(AcpPromptPart.Text(AcpLlmProvider.continuationPrompt(reason)))
             }
             addAll(inboundParts)

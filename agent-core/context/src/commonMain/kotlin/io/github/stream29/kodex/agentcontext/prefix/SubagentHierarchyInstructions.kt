@@ -8,6 +8,5 @@ public actual fun subagentHierarchyInstructions(agentPath: List<Int>): String {
         "Your Agent hierarchy (root to you) is ${agentPath.joinToString(" → ")}. " +
         "Work from the task you received and match its language; the parent conversation is not part of your history. " +
         "A final response records success and notifies Agent #$parentId. " +
-        "To report success explicitly, run `kodex agent complete --success`. If blocked or unable to finish, " +
-        "run `kodex agent complete --failure --reason \"<reason>\"` so your parent receives the reason."
+        "If blocked or unable to finish, run `kodex agent throw --message \"<reason>\"` to end this execution as failed and notify Agent #$parentId with the reason."
 }

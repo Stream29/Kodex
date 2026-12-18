@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
 import io.github.stream29.kodex.agentcontext.prefix.render.render
-import io.github.stream29.kodex.agentcontext.prefix.renderSubagentCompletionRequiredPrompt
 import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstate.tool.toPendingToolDraft
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -100,8 +99,6 @@ public class GeminiLlmProvider(
             }
             val rows = storage.geminiWindow(historyThrough, frontier.revertClock)
             val scope = context.scope(storage, frontier, settings, binding.target)
-            val synthetic = if (turn.resumeReason == ResumeReason.SubagentCompletionRequired && turn.beforeInputsIndex == null)
-                listOf(geminiUser(renderSubagentCompletionRequiredPrompt("`await_event`"))) else emptyList()
             val requiresRead = rows.any { (it.commit as? StableSummaryCompaction)?.handoff?.readHistory == true }
             val priorRecovery = storage.switchHandoffAt(historyThrough, frontier.revertClock)
                 ?.takeIf { it.reason == "gemini_context_recovery" && it.through != null }
@@ -114,7 +111,7 @@ public class GeminiLlmProvider(
                 val readable = readPlaintextCommitsForHandoff(storage, historyThrough, frontier.revertClock)
                 safeProjection(indexed(readable), null)
             } else null
-            val full = (direct ?: underlying)?.plus(synthetic)
+            val full = direct ?: underlying
             val source = SwitchReplaySource(storage, historyThrough, frontier.revertClock) {
                 val current = host.currentFrontier()
                 if (current != frontier) throw MainTrackFrontierMismatchException(frontier.turnClock, frontier.mainTrackIndex, current)
@@ -130,7 +127,7 @@ public class GeminiLlmProvider(
                 continue
             }
             if (full.isEmpty()) return if (attempted) RequestFinish.Finish else RequestFinish.Skipped
-            val candidate = if (binding.target.store && synthetic.isEmpty() && direct != null)
+            val candidate = if (binding.target.store && direct != null)
                 storage.geminiCursor(historyThrough, frontier.revertClock, scope, rows) else null
             var previous = candidate?.second?.interactionId
             var input = candidate?.let { (position, _) -> safeProjection(rows, scope, after = position) }
@@ -215,7 +212,7 @@ public class GeminiLlmProvider(
                 }) { "Gemini returned an unadvertised local tool." }
                 call.toPendingToolDraft()
             }
-            val cursor = response.id?.takeIf { binding.target.store && direct != null && synthetic.isEmpty() }?.let {
+            val cursor = response.id?.takeIf { binding.target.store && direct != null }?.let {
                 StableContinuation(
                     ContinuationCursor.Gemini(it, scope, geminiHistoryDigest(rows.map { row -> row.commit } + projected.commits)),
                     frontier.revertClock.value,

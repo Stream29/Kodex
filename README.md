@@ -183,9 +183,8 @@ earlier position while a turn runs still shows the state and pending work then.
 - `ToolPending` includes at least one ordinary tool. Once only external waits
   remain, `AwaitPending` lets the runtime release the turn. When all tools settle,
   `ToolCompleted` allows inference to continue.
-- A final reply yields `Completed.Success`. A terminal error or cancellation yields
-  `Completed.Failure` with the reason and a cancellation flag. A subagent can also
-  record an explicit result with `agent complete`, continue existing work with `agent resume`, or give new input with `agent submit`.
+- A final reply yields `Completed.Success`. A terminal error, `agent throw`, or cancellation yields
+  `Completed.Failure` with the reason and a cancellation flag. Continue existing work with `agent resume`, or give new input with `agent submit`.
   Continuing execution preserves prior results.
 - A subagent's direct parent receives one notification per new result commit.
   Two successive successes have different commit IDs. Redelivery of the same

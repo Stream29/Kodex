@@ -3,7 +3,6 @@ package io.github.stream29.kodex.acp.backend
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedKodexCliInstructions
 import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedPersistentInstructions
-import io.github.stream29.kodex.agentcontext.prefix.renderSubagentCompletionRequiredPrompt
 import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstructions
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -58,7 +57,7 @@ internal fun renderAcpSessionRuntimeInstructions(): String = """
     - For your own notifications, use e.g. `kodex event await --timeout 60`. Add `--event <id>` for each extra target, including events from other sessions. For subagent completion, use `completion_event_id`; a stopped turn does not imply completion.
     - When an event arrives, the host interrupts the wait with `session/cancel` and delivers the result in the next prompt. This is normal stop and resume. Check the delivered state and continue; do not treat the interruption as a failure or re-dispatch work already in flight.
     - Create questions with `kodex ask create`. Use `--wait` when you need the answer directly in the shell call. If you might receive questions from your own children while waiting, omit `--wait` and use `kodex event await` so you can handle mailbox notifications and then continue waiting for your answer. `kodex ask wait` only observes an existing question.
-    - `agent complete` applies only to subagents; root sessions use `kodex session archive` / `unarchive`. Use `agent resume` to continue existing work or `agent submit` to give new input.
+    - Root sessions use `kodex session archive` / `unarchive`. Use `kodex agent throw` to fail the active turn, `agent resume` to continue existing work, or `agent submit` to give new input.
     - Before a new step or tool call, record a concise progress note in the conversation's language: `kodex agent commit -m "<note>"` (in shell, prepend `kodex agent commit -m "<note>" && <command>`).
     - Match the user's conversation language in all user-visible text (replies, plans, notes), even after English notices.
     - Do not put `kodex agent commit` in the same parallel tool batch as fast local file tools such as `read_file` or `edit_file`. Wait for the note to be recorded so the actions appear under the right step.
@@ -108,10 +107,6 @@ internal fun renderAcpRuntimeStateDelta(prefix: AgentContextPrefix): String = bu
     }
     append("</acp_runtime_state>")
 }
-
-internal fun renderAcpSubagentCompletionRequiredPrompt(): String = renderSubagentCompletionRequiredPrompt(
-    waitingAction = "`kodex event await --timeout <sec>` to wait for an event, or `kodex ask create` to ask your direct parent",
-)
 
 private fun escapeAcpXmlText(value: String): String = buildString(value.length) {
     for (ch in value) {

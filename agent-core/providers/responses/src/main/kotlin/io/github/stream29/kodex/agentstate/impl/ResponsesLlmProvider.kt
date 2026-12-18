@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
 import io.github.stream29.kodex.agentcontext.prefix.render.render
-import io.github.stream29.kodex.agentcontext.prefix.renderSubagentCompletionRequiredPrompt
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentLlmTurnSession
@@ -285,17 +284,6 @@ public class ResponsesLlmProvider(
                 val limit = target.executionBudget(runner.providerConfig, settings.autoCompactionTokenLimit, contextBudgetTokens)
                 val canAutoCompact = handoff == null && target.compactionMode != ResponsesCompactionMode.Disabled
                 val renderedPrefix = projectPrefix(prefix, settings)
-                // Sampling only: a stored upstream response may retain this input in its response chain.
-                val resume = if (turn.resumeReason == ResumeReason.SubagentCompletionRequired && turn.beforeInputsIndex == null) {
-                    listOf(ResponseItem.Message(
-                        role = MessageRole.User,
-                        content = listOf(ContentItem.InputText(renderSubagentCompletionRequiredPrompt(
-                            waitingAction = "`await_event`",
-                        ))),
-                    ))
-                } else emptyList()
-                fun ResponsesRequestInput.forSampling(): ResponsesRequestInput =
-                    if (resume.isEmpty()) this else copy(input = input + resume)
                 val nativeCheckpoint = storage.getLastCommitsIn(
                     0..headIndex, AgentCommitType.CompactionCheckpointTypes, 1, frontier.revertClock,
                 ).lastOrNull()?.takeIf { it.commit is StableContextCompaction }
@@ -306,7 +294,7 @@ public class ResponsesLlmProvider(
                 suspend fun fullRequest(): ResponsesRequestInput = full ?: projectResponsesRequestInput(
                     settings, { storage.activeMessageWindowAt(headIndex, frontier.revertClock) }, null,
                     false, renderedPrefix, toolSpecs, protocol,
-                ).forSampling().also { full = it }
+                ).also { full = it }
                 // Compare logical context, not just the suffix sent with a stored response ID.
                 suspend fun recover(failure: ResponsesAttemptFailure?, unreadableCheckpoint: Boolean = false) {
                     host.requireActiveTurn()
@@ -365,7 +353,7 @@ public class ResponsesLlmProvider(
                         lastAttemptRejected = true
                     }
                     val recovery = SwitchRecovery(
-                        selecting, added, resume, renderedPrefix, rejectedCost, rejected, reason,
+                        selecting, added, emptyList(), renderedPrefix, rejectedCost, rejected, reason,
                     ) {
                         // A crash after dispatch must not issue another summary for this handoff.
                         selecting = selecting.copy(compressionUsed = true)
@@ -438,7 +426,7 @@ public class ResponsesLlmProvider(
                         projectResponsesRequestInput(
                             settings, { storage.activeMessageWindowAt(headIndex, frontier.revertClock) },
                             cursor, true, renderedPrefix, toolSpecs, protocol,
-                        ).forSampling()
+                        )
                     } else fullRequest()
                     preemptable { withContext(trace) {
                         sample(
