@@ -15,7 +15,6 @@ CREATE TABLE IF NOT EXISTS cloud_environments (
     hostname TEXT NOT NULL,
     auto_detected_shells_json TEXT NOT NULL DEFAULT '[]',
     host_default_shell TEXT,
-    default_shell_override TEXT,
     revoked_at TIMESTAMPTZ,
     last_heartbeat_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL,
@@ -25,8 +24,8 @@ CREATE TABLE IF NOT EXISTS cloud_environments (
 CREATE TABLE IF NOT EXISTS cloud_environment_shells (
     environment_id TEXT NOT NULL REFERENCES cloud_environments(environment_id) ON DELETE CASCADE,
     name TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    spec_json TEXT NOT NULL,
+    base_shell TEXT NOT NULL CONSTRAINT cloud_environment_shells_base_shell_check CHECK (btrim(base_shell) <> ''),
+    script TEXT NOT NULL CONSTRAINT cloud_environment_shells_script_check CHECK (btrim(script) <> ''),
     description TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL,

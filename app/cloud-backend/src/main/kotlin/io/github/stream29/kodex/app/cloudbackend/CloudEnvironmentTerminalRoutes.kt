@@ -108,7 +108,7 @@ internal class CloudTerminalOperations(
         }
         if (body.timeoutSeconds > 0L && database == null) rejectBusiness(UNAVAILABLE, "Terminal wait requires PostgreSQL.")
         val descriptor = hub.listEnvironments().resolveEnvironmentDescriptor(body.environmentName, host, requireOnline = true)
-        val resolvedShell = hub.resolveShell(descriptor.environmentId, body.shell)
+        val launch = hub.resolveShellLaunch(descriptor.environmentId, body.shell, body.command)
         val resolvedName = body.name?.takeIf { it.isNotBlank() } ?: body.command
 
         val ref: EnvironmentTerminalRef
@@ -159,7 +159,7 @@ internal class CloudTerminalOperations(
                     name = resolvedName,
                     command = body.command,
                     cwd = body.cwd,
-                    shell = resolvedShell.name,
+                    shell = launch.displayShellName,
                     ttlSeconds = body.ttlSeconds,
                 )
             } catch (cancelled: CancellationException) {
@@ -215,7 +215,7 @@ internal class CloudTerminalOperations(
                 name = resolvedName,
                 command = body.command,
                 cwd = body.cwd,
-                shell = resolvedShell.name,
+                shell = launch.displayShellName,
                 ttlSeconds = body.ttlSeconds,
                 notifyOnExit = body.notifyOnExit,
             )
@@ -225,9 +225,10 @@ internal class CloudTerminalOperations(
         val result = gateway.spawnTerminal(
             EnvironmentOperation.SpawnTerminal(
                 terminalId = ref,
-                command = body.command,
+                command = launch.command,
                 workingDirectory = body.cwd,
-                shellSpec = resolvedShell,
+                shellSpec = launch.directShell,
+                env = launch.extraEnv,
                 login = body.login,
                 tty = body.tty,
             ),

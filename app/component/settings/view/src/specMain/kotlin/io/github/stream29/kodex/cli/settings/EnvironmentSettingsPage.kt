@@ -10,13 +10,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 public typealias EnvironmentDialogFrameSlot =
     @Composable (title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) -> Unit
 
-/** Choice field keys scoped to the shell editor dialog. */
-public enum class EnvironmentShellChoiceField {
-    Mode,
-    Kind,
-    Base,
-    Login,
-}
+public const val EnvironmentShellBaseField: String = "Base"
 
 /** Mounts shared environment forms only; modal geometry and scrolling stay in the renderer. */
 public interface EnvironmentDialogRenderer {
@@ -27,7 +21,6 @@ public interface EnvironmentDialogRenderer {
         onEdit: () -> Unit,
         onDelete: () -> Unit,
         onRefreshShells: () -> Unit,
-        onSetDefaultShell: (String?) -> Unit,
         onAddShell: () -> Unit,
         onEditShell: (String) -> Unit,
         onDeleteShell: (String) -> Unit,
@@ -103,7 +96,6 @@ public expect fun EnvironmentDetailsContent(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onRefreshShells: () -> Unit,
-    onSetDefaultShell: (String?) -> Unit,
     onAddShell: () -> Unit,
     onEditShell: (String) -> Unit,
     onDeleteShell: (String) -> Unit,

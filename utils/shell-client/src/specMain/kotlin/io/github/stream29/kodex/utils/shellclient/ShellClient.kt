@@ -28,16 +28,14 @@ public interface ShellClient : CoroutineScope, AutoCloseable {
     public suspend fun start(command: RawProcessCommand): ProcessSession =
         throw ProcessException("This shell client does not implement raw process startup.")
 
-    /**
-     * Layer 2: starts the root process synchronously. For a derived shell, the returned
-     * session performs setup under its owner; use [ProcessSession.awaitReady] before writing.
-     */
+    /** Starts [command] in the resolved [shell], using login initialization where supported. */
     public suspend fun launchShellCommand(
         shell: ResolvedShellSpec,
         command: String,
         workingDirectory: Path = Path("."),
         environment: Map<String, String> = emptyMap(),
         tty: Boolean = false,
+        login: Boolean = false,
     ): ProcessSession = throw ProcessException("This shell client does not implement resolved shell commands.")
 
     /** Cancels the client and all owned process sessions. */

@@ -62,11 +62,11 @@ private val CloudColumns = mapOf(
     "cloud_backend_metadata" to arrayOf("singleton_key:int4!", "backend_instance_id:text!", "created_at:timestamptz!"),
     "cloud_environments" to arrayOf(
         "environment_id:text!", "display_name:text!", "custom_display_name:text", "os_platform:text!", "hostname:text!",
-        "auto_detected_shells_json:text!", "host_default_shell:text", "default_shell_override:text",
+        "auto_detected_shells_json:text!", "host_default_shell:text",
         "revoked_at:timestamptz", "last_heartbeat_at:timestamptz", "created_at:timestamptz!", "next_connection_generation:int8!",
     ),
     "cloud_environment_shells" to arrayOf(
-        "environment_id:text!", "name:text!", "kind:text!", "spec_json:text!", "description:text!",
+        "environment_id:text!", "name:text!", "base_shell:text!", "script:text!", "description:text!",
         "created_at:timestamptz!", "updated_at:timestamptz!",
     ),
     "cloud_device_tokens" to arrayOf(
@@ -552,7 +552,7 @@ internal fun quotePostgresIdentifier(identifier: String): String {
 }
 
 /** Target PostgreSQL schema version for the Cloud JVM Backend store. */
-public const val PostgresSchemaVersion: Int = 16
+public const val PostgresSchemaVersion: Int = 17
 
 /** Creates the core schema on a fresh schema; refuses to overwrite existing Kodex relations. */
 public fun initializeKodexPostgresSchema(database: PostgresDatabase) {
@@ -776,6 +776,8 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
     requireConstraint("cloud_environments", "CHECK ((next_connection_generation >= 0))")
     requireConstraint("cloud_environment_shells", "PRIMARY KEY (environment_id, name)")
     requireConstraint("cloud_environment_shells", "FOREIGN KEY (environment_id) REFERENCES cloud_environments(environment_id) ON DELETE CASCADE")
+    requireConstraint("cloud_environment_shells", "CHECK ((btrim(base_shell) <> ''::text))", "cloud_environment_shells_base_shell_check")
+    requireConstraint("cloud_environment_shells", "CHECK ((btrim(script) <> ''::text))", "cloud_environment_shells_script_check")
     requireConstraint("cloud_device_tokens", "PRIMARY KEY (token_id)")
     requireConstraint("cloud_device_tokens", "UNIQUE (token_hash)")
     requireIndexes("cloud_device_tokens", "idx_cloud_device_tokens_bound_env")

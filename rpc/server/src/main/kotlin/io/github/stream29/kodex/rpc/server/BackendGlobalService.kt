@@ -62,7 +62,6 @@ import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
-import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
@@ -454,9 +453,6 @@ public class BackendGlobalService internal constructor(
 
     public suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog =
         inBackend { environmentShells().deleteEnvironmentShell(request) }
-
-    public suspend fun setEnvironmentDefaultShell(request: SetEnvironmentDefaultShellRequest): EnvironmentShellCatalog =
-        inBackend { environmentShells().setEnvironmentDefaultShell(request) }
 
     public suspend fun refreshEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog =
         inBackend { environmentShells().refreshEnvironmentShells(environmentId) }

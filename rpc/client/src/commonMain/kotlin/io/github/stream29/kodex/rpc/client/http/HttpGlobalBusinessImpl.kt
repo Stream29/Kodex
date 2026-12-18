@@ -135,8 +135,6 @@ private class HttpGlobalBusiness(
         call(G.upsertEnvironmentShell, request)
     override suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest) =
         call(G.deleteEnvironmentShell, request)
-    override suspend fun setEnvironmentDefaultShell(request: SetEnvironmentDefaultShellRequest) =
-        call(G.setEnvironmentDefaultShell, request)
     override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId) =
         http.unary(G.refreshEnvironmentShells, P.Environment(environmentId), Unit)
     override fun unifiedSessionCatalogNonce() = watch(G.unifiedSessionCatalogNonce)

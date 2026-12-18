@@ -55,18 +55,26 @@ val shellModelContractTest by testSuite {
 
     test("multi-shell wire names and directory names are stable") {
         assertEquals(
-            listOf("\"sh\"", "\"bash\"", "\"zsh\"", "\"fish\"", "\"nu\"", "\"powershell\"", "\"cmd\"", "\"python\""),
+            listOf("\"sh\"", "\"bash\"", "\"zsh\"", "\"fish\"", "\"nu\"", "\"powershell\"", "\"cmd\"", "\"python\"", "\"node\""),
             ShellKind.entries.map { Json.encodeToString(it) },
         )
         assertEquals(ShellName("Linux.Python-3_12"), Json.decodeFromString<ShellName>("\"Linux.Python-3_12\""))
         for (name in listOf("", "_bash", "../bash", "sh with space", "a".repeat(65))) {
             assertFailsWith<IllegalArgumentException> { ShellName(name) }
         }
-        val spec: ShellLaunchSpec = ShellLaunchSpec.Derived("python", "import math")
-        assertEquals(spec, Json.decodeFromString<ShellLaunchSpec>(Json.encodeToString(spec)))
-        assertFailsWith<IllegalArgumentException> {
-            ResolvedShellSpec("bad", ShellKind.Bash, ShellKind.Python, "/usr/bin/python3",
-                hops = listOf(ResolvedShellHop(ShellKind.Bash, "bash")))
+    }
+
+    test("resolved shells carry only the selected executable and its literal arguments") {
+        val spec = ResolvedShellSpec("node", ShellKind.Node, "/bin/nodejs", listOf("--no-warnings"))
+        val wire = """{"name":"node","kind":"node","executable":"/bin/nodejs","args":["--no-warnings"]}"""
+        assertEquals(wire, Json.encodeToString(spec))
+        assertEquals(spec, Json.decodeFromString<ResolvedShellSpec>(wire))
+        val path = Path("/bin/bash")
+        assertEquals(ResolvedShellSpec("bash", ShellKind.Bash, path.toString()), Shell(ShellType.Bash, path).toResolvedSpec())
+        assertFailsWith<IllegalArgumentException> { spec.copy(name = "../node") }
+        for (executable in listOf("  ", "node\u0000js")) {
+            assertFailsWith<IllegalArgumentException> { spec.copy(executable = executable) }
         }
+        assertFailsWith<IllegalArgumentException> { spec.copy(args = listOf("--flag", "x\u0000y")) }
     }
 }

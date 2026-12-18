@@ -402,13 +402,18 @@ internal class AgentSessionOutgoing(
     }
 }
 
+private fun Map<String, String>.estimatedEnvBytes(): Long = entries.sumOf { (key, value) ->
+    key.encodeToByteArray().size.toLong() + value.encodeToByteArray().size + 8L
+}
+
 internal fun estimateControlFrameBytes(frame: EnvironmentControlFrame): Long = when (frame) {
     is EnvironmentControlFrame.DispatchCall -> {
-        val envBytes = frame.injectedEnv.entries.sumOf { (k, v) -> k.length.toLong() + v.length.toLong() + 8L }
+        val envBytes = frame.injectedEnv.estimatedEnvBytes()
         val opBytes = when (val op = frame.operation) {
             is EnvironmentOperation.ApplyPatch -> op.patch.length.toLong() + op.workingDirectory.length.toLong()
             is EnvironmentOperation.InvokeEnvironmentHook -> op.payloadJson.length.toLong() + op.command.length.toLong()
-            is EnvironmentOperation.SpawnTerminal -> op.command.length.toLong() + op.workingDirectory.length.toLong()
+            is EnvironmentOperation.SpawnTerminal ->
+                op.command.encodeToByteArray().size.toLong() + op.workingDirectory.encodeToByteArray().size + op.env.estimatedEnvBytes()
             is EnvironmentOperation.WriteTerminal -> op.chars.length.toLong()
             is EnvironmentOperation.McpCallTool -> op.arguments.toString().length.toLong()
             else -> 256L
@@ -420,7 +425,7 @@ internal fun estimateControlFrameBytes(frame: EnvironmentControlFrame): Long = w
             .coerceAtLeast(256L)
     is EnvironmentControlFrame.AcpBridgeOpen ->
         (frame.command.length.toLong() + frame.args.sumOf { it.length.toLong() + 4L } +
-            frame.environment.entries.sumOf { (k, v) -> k.length.toLong() + v.length.toLong() + 8L } + 128L)
+            frame.environment.estimatedEnvBytes() + 128L)
             .coerceAtLeast(256L)
     else -> 256L
 }

@@ -107,9 +107,6 @@ public interface ProcessSession : AutoCloseable {
      */
     public val exitCode: Deferred<Int>
 
-    /** Waits until the shell accepts user input; startup failures complete this with an exception. */
-    public suspend fun awaitReady() {}
-
     /**
      * Requests termination of the child process tree and returns without
      * waiting for it to exit. The request may take time to settle; await

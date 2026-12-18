@@ -134,7 +134,6 @@ public enum class CliCommandId(public val namespace: CliNamespace, vararg words:
     ShellAdd("shell", "add"),
     ShellUpdate("shell", "update"),
     ShellRemove("shell", "remove"),
-    ShellSetDefault("shell", "set-default"),
     TerminalSpawn("terminal", "spawn"),
     TerminalList("terminal", "list"),
     TerminalDetails("terminal", "details"),

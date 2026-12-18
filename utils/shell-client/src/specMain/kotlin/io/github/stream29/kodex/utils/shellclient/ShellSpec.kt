@@ -14,6 +14,7 @@ public enum class ShellKind {
     @SerialName("powershell") PowerShell,
     @SerialName("cmd") Cmd,
     @SerialName("python") Python,
+    @SerialName("node") Node,
 }
 
 @Serializable
@@ -29,30 +30,6 @@ public value class ShellName(public val value: String) {
 private val ShellNamePattern = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 @Serializable
-public sealed interface ShellLaunchSpec {
-    @Serializable
-    @SerialName("direct")
-    public data class Direct(
-        public val executable: String,
-        public val args: List<String> = emptyList(),
-        public val env: Map<String, String> = emptyMap(),
-        public val login: Boolean? = null,
-    ) : ShellLaunchSpec {
-        init {
-            validateShellEnvironment(env)
-        }
-    }
-
-    @Serializable
-    @SerialName("derived")
-    public data class Derived(public val base: String, public val script: String) : ShellLaunchSpec {
-        init {
-            ShellName(base)
-        }
-    }
-}
-
-@Serializable
 public data class AutoDetectedShell(
     public val name: String,
     public val kind: ShellKind,
@@ -65,32 +42,17 @@ public data class AutoDetectedShell(
 public data class ResolvedShellSpec(
     public val name: String,
     public val kind: ShellKind,
-    public val baseKind: ShellKind,
-    public val baseExecutable: String,
-    public val baseArgs: List<String> = emptyList(),
-    public val hops: List<ResolvedShellHop> = emptyList(),
-    public val baseEnv: Map<String, String> = emptyMap(),
-    public val baseLogin: Boolean? = null,
+    public val executable: String,
+    public val args: List<String> = emptyList(),
 ) {
     init {
         ShellName(name)
-        validateShellEnvironment(baseEnv)
-        require(hops.size <= 16) { "A shell may have at most 16 derived hops." }
-        var previous = baseKind
-        for (hop in hops) {
-            require(previous != ShellKind.Python || hop.targetKind == ShellKind.Python) {
-                "A Python stream can only derive another Python stream."
-            }
-            previous = hop.targetKind
-        }
-        require(previous == kind) { "The final hop must match the resolved shell kind." }
+        require(executable.isNotBlank() && '\u0000' !in executable) { "Shell executable must be nonblank and NUL-free." }
+        require(args.none { '\u0000' in it }) { "Shell arguments must not contain NUL." }
     }
 }
 
-@Serializable
-public data class ResolvedShellHop(public val targetKind: ShellKind, public val script: String)
-
-public fun Shell.toResolvedSpec(login: Boolean = false): ResolvedShellSpec {
+public fun Shell.toResolvedSpec(): ResolvedShellSpec {
     val kind = when (type) {
         ShellType.Sh -> ShellKind.Sh
         ShellType.Bash -> ShellKind.Bash
@@ -98,11 +60,5 @@ public fun Shell.toResolvedSpec(login: Boolean = false): ResolvedShellSpec {
         ShellType.PowerShell -> ShellKind.PowerShell
         ShellType.Cmd -> ShellKind.Cmd
     }
-    return ResolvedShellSpec(kind.name.lowercase(), kind, kind, path.toString(), baseLogin = login)
-}
-
-private fun validateShellEnvironment(environment: Map<String, String>) {
-    require(environment.keys.none { it.startsWith("KODEX_", ignoreCase = true) || it.startsWith("_KODEX_", ignoreCase = true) }) {
-        "Shell definitions cannot override KODEX_ or _KODEX_ environment variables."
-    }
+    return ResolvedShellSpec(kind.name.lowercase(), kind, path.toString())
 }

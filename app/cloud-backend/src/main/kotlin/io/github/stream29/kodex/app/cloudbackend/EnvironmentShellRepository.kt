@@ -13,18 +13,13 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
-import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.server.BackendEnvironmentShells
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
-import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
-import io.github.stream29.kodex.utils.shellclient.ShellLaunchSpec
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
-import org.jetbrains.exposed.v1.core.ResultRow
-import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
@@ -48,7 +43,7 @@ private val AutoDetectedShellListSerializer = ListSerializer(AutoDetectedShell.s
  *
  * Every mutation linearizes on the owning `cloud_environments` row via `SELECT ... FOR UPDATE`
  * inside a single database transaction so concurrent handshakes, on-demand refreshes, and CRUD
- * mutations never observe torn state or violate anti-shadowing/DAG invariants.
+ * mutations cannot register a script over an existing direct shell.
  */
 public class EnvironmentShellRepository(
     private val database: PostgresDatabase,
@@ -62,16 +57,12 @@ public class EnvironmentShellRepository(
     public suspend fun getCatalog(environmentId: EnvironmentId): EnvironmentShellCatalog =
         EnvironmentShellResolver.buildCatalog(getShellState(environmentId))
 
-    public suspend fun resolveShell(
+    internal fun resolveShellLaunchBlocking(
         environmentId: EnvironmentId,
-        requestedShell: String? = null,
-    ): ResolvedShellSpec = EnvironmentShellResolver.resolve(getShellState(environmentId), requestedShell)
-
-    internal fun resolveShellBlocking(
-        environmentId: EnvironmentId,
-        requestedShell: String? = null,
-    ): ResolvedShellSpec = database.transaction {
-        EnvironmentShellResolver.resolve(loadState(environmentId, forUpdate = false), requestedShell)
+        requestedShell: String?,
+        command: String,
+    ): LoweredShellLaunch = database.transaction {
+        EnvironmentShellResolver.resolveLaunch(loadState(environmentId, forUpdate = false), requestedShell, command)
     }
 
     public suspend fun syncAutoDetectedShells(
@@ -118,15 +109,13 @@ public class EnvironmentShellRepository(
                 val state = loadState(request.environmentId, forUpdate = true)
                 val validated = EnvironmentShellResolver.validateUpsert(state, request)
                 val now = clock.now()
-                val encodedSpec = ShellCatalogJson.encodeToString(ShellLaunchSpec.serializer(), validated.spec)
-                val wireKind = EnvironmentShellResolver.kindWireName(validated.kind)
                 when (request.mode) {
                     UpsertEnvironmentShellMode.CreateOnly -> {
                         CloudEnvironmentShellsTable.insert {
                             it[environmentId] = request.environmentId.value
                             it[name] = validated.name
-                            it[kind] = wireKind
-                            it[specJson] = encodedSpec
+                            it[baseShell] = validated.base
+                            it[script] = validated.script
                             it[description] = validated.description
                             it[createdAt] = now
                             it[updatedAt] = now
@@ -137,8 +126,8 @@ public class EnvironmentShellRepository(
                             (CloudEnvironmentShellsTable.environmentId eq request.environmentId.value) and
                                 (CloudEnvironmentShellsTable.name eq validated.name)
                         }) {
-                            it[kind] = wireKind
-                            it[specJson] = encodedSpec
+                            it[baseShell] = validated.base
+                            it[script] = validated.script
                             it[description] = validated.description
                             it[updatedAt] = now
                         }
@@ -170,32 +159,9 @@ public class EnvironmentShellRepository(
                         "Registered shell '$targetName' was not found on environment '${request.environmentId.value}'.",
                     )
                 }
-                val nextOverride = if (state.defaultShellOverride == targetName) {
-                    CloudEnvironmentsTable.update({ CloudEnvironmentsTable.environmentId eq request.environmentId.value }) {
-                        it[defaultShellOverride] = null
-                    }
-                    null
-                } else {
-                    state.defaultShellOverride
-                }
                 EnvironmentShellResolver.buildCatalog(
-                    state.copy(
-                        defaultShellOverride = nextOverride,
-                        registered = state.registered.filterNot { it.name == targetName },
-                    ),
+                    state.copy(registered = state.registered.filterNot { it.name == targetName }),
                 )
-            }
-        }
-
-    public suspend fun setDefaultShell(request: SetEnvironmentDefaultShellRequest): EnvironmentShellCatalog =
-        withContext(database.ioDispatcher) {
-            database.transaction {
-                val state = loadState(request.environmentId, forUpdate = true)
-                val validatedName = EnvironmentShellResolver.validateSetDefault(state, request.name)
-                CloudEnvironmentsTable.update({ CloudEnvironmentsTable.environmentId eq request.environmentId.value }) {
-                    it[defaultShellOverride] = validatedName
-                }
-                EnvironmentShellResolver.buildCatalog(state.copy(defaultShellOverride = validatedName))
             }
         }
 
@@ -220,20 +186,24 @@ public class EnvironmentShellRepository(
             rawJson = envRow[CloudEnvironmentsTable.autoDetectedShellsJson],
         )
         val hostDefault = envRow[CloudEnvironmentsTable.hostDefaultShell]?.trim()?.takeIf(String::isNotEmpty)
-        val overrideDefault = envRow[CloudEnvironmentsTable.defaultShellOverride]?.trim()?.takeIf(String::isNotEmpty)
 
         val registered = CloudEnvironmentShellsTable
             .selectAll()
             .where { CloudEnvironmentShellsTable.environmentId eq environmentId.value }
-            .orderBy(CloudEnvironmentShellsTable.name to SortOrder.ASC)
-            .map { row -> decodeRegisteredShell(environmentId, row) }
+            .map { row ->
+                RegisteredEnvironmentShell(
+                    name = row[CloudEnvironmentShellsTable.name],
+                    base = row[CloudEnvironmentShellsTable.baseShell],
+                    script = row[CloudEnvironmentShellsTable.script],
+                    description = row[CloudEnvironmentShellsTable.description],
+                )
+            }
 
         return EnvironmentShellState(
             environmentId = environmentId,
             osPlatform = osPlatform,
             autoDetected = autoDetected,
             hostDefaultShell = hostDefault,
-            defaultShellOverride = overrideDefault,
             registered = registered,
         )
     }
@@ -248,29 +218,6 @@ public class EnvironmentShellRepository(
             BusinessErrorCode.INTERNAL,
             "Failed to decode auto_detected_shells_json for environment '${environmentId.value}': ${failure.message}",
             cause = failure,
-        )
-    }
-
-    private fun decodeRegisteredShell(
-        environmentId: EnvironmentId,
-        row: ResultRow,
-    ): RegisteredEnvironmentShell {
-        val name = row[CloudEnvironmentShellsTable.name]
-        val kind = EnvironmentShellResolver.parseKindWireName(row[CloudEnvironmentShellsTable.kind])
-        val spec = try {
-            ShellCatalogJson.decodeFromString(ShellLaunchSpec.serializer(), row[CloudEnvironmentShellsTable.specJson])
-        } catch (failure: Exception) {
-            rejectBusiness(
-                BusinessErrorCode.INTERNAL,
-                "Failed to decode spec_json for shell '$name' on environment '${environmentId.value}': ${failure.message}",
-                cause = failure,
-            )
-        }
-        return RegisteredEnvironmentShell(
-            name = name,
-            kind = kind,
-            spec = spec,
-            description = row[CloudEnvironmentShellsTable.description],
         )
     }
 
@@ -295,9 +242,6 @@ internal class CloudEnvironmentShells(
 
     override suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog =
         repository.deleteShell(request)
-
-    override suspend fun setEnvironmentDefaultShell(request: SetEnvironmentDefaultShellRequest): EnvironmentShellCatalog =
-        repository.setDefaultShell(request)
 
     override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog {
         // Fail fast with INVALID_ENVIRONMENT_OR_DIRECTORY if environment does not exist or is revoked.

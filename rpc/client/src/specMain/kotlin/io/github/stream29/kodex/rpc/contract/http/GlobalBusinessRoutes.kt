@@ -250,7 +250,7 @@ public object GlobalBusinessRoutes {
             errors = arrayOf(INVALID_ENVIRONMENT_OR_DIRECTORY))
         .post(WorkspaceFileQuery.serializer(), WorkspaceFileOpenLocalResult.serializer(), W)
 
-    // --- Environment Shell Catalog (G110-G114) ---
+    // --- Environment Shell Catalog ---
     public val listEnvironmentShells: BusinessHttpRoute<BusinessParameters.Environment, Unit, EnvironmentShellCatalog> =
         g("G110", GlobalBusiness::listEnvironmentShells, "/environments/{environmentId}/shells", Environment,
             errors = arrayOf(INVALID_ENVIRONMENT_OR_DIRECTORY))
@@ -263,10 +263,6 @@ public object GlobalBusinessRoutes {
         g("G112", GlobalBusiness::deleteEnvironmentShell, "/environments/shells/delete", Environment,
             errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY, SHELL_NOT_REGISTERED))
         .post(DeleteEnvironmentShellRequest.serializer(), EnvironmentShellCatalog.serializer(), W)
-    public val setEnvironmentDefaultShell: BusinessHttpRoute<Unit, SetEnvironmentDefaultShellRequest, EnvironmentShellCatalog> =
-        g("G113", GlobalBusiness::setEnvironmentDefaultShell, "/environments/shells/set-default", Environment,
-            errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY, SHELL_NOT_REGISTERED))
-        .post(SetEnvironmentDefaultShellRequest.serializer(), EnvironmentShellCatalog.serializer(), W)
     public val refreshEnvironmentShells: BusinessHttpRoute<BusinessParameters.Environment, Unit, EnvironmentShellCatalog> =
         g("G114", GlobalBusiness::refreshEnvironmentShells, "/environments/{environmentId}/shells/refresh", Environment,
             errors = arrayOf(INVALID_ENVIRONMENT_OR_DIRECTORY, UNAVAILABLE))
@@ -309,7 +305,7 @@ public object GlobalBusinessRoutes {
         readCatalog, readTabs, listTaskSessions, unifiedSessionCatalogNonce, listSubagents,
         listWorkspaceEntries, openWorkspaceFileLocally,
         listEnvironmentShells, upsertEnvironmentShell, deleteEnvironmentShell,
-        setEnvironmentDefaultShell, refreshEnvironmentShells,
+        refreshEnvironmentShells,
         observeOAuthAttempt, releasePendingOAuthAttempt,
     )
 }

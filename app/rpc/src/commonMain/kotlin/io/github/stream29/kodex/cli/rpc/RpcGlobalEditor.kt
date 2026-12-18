@@ -24,7 +24,6 @@ import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
-import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -77,8 +76,6 @@ public actual class RpcGlobalEditor actual constructor(
                 rpc.upsertEnvironmentShell(request)
             override suspend fun deleteShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog =
                 rpc.deleteEnvironmentShell(request)
-            override suspend fun setDefaultShell(request: SetEnvironmentDefaultShellRequest): EnvironmentShellCatalog =
-                rpc.setEnvironmentDefaultShell(request)
             override suspend fun refreshShells(environmentId: EnvironmentId): EnvironmentShellCatalog =
                 rpc.refreshEnvironmentShells(environmentId)
         },

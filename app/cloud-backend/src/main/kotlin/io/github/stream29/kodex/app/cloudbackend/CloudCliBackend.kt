@@ -66,7 +66,6 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
-import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
@@ -107,8 +106,6 @@ internal class CloudCliBackend(
         globalOutcome { global.upsertEnvironmentShell(request) }
     override suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest) =
         globalOutcome { global.deleteEnvironmentShell(request) }
-    override suspend fun setEnvironmentDefaultShell(request: SetEnvironmentDefaultShellRequest) =
-        globalOutcome { global.setEnvironmentDefaultShell(request) }
     override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId) =
         globalOutcome { global.refreshEnvironmentShells(environmentId) }
 

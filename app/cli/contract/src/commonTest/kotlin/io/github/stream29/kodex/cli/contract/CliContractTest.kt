@@ -125,6 +125,28 @@ class CliContractTest {
     }
 
     @Test
+    fun shellCommandsAcceptOnlyDerivedRegistrationsAndPartialUpdates() {
+        parsed("shell", "list", "--env", "local")
+        parsed("shell", "refresh")
+        parsed("shell", "remove", "sql")
+        parsed("shell", "add", "sql", "--base=sh", "--script=exec sqlite3 \"\$KODEX_CMD\"")
+        parsed("shell", "update", "sql", "--base=sh")
+        parsed("shell", "update", "sql", "--script=echo")
+        parsed("shell", "update", "sql", "--description=query")
+        assertEquals(StdinSpec(MaxCliStdinBytes, false), parsed("shell", "update", "sql", "--stdin").stdinSpec)
+        usage("shell", "set-default", "bash")
+        usage("shell", "add", "sql", "--stdin")
+        usage("shell", "add", "sql", "--base=sh")
+        usage("shell", "update", "sql", "--env=local")
+        for (action in listOf("add", "update")) {
+            usage("shell", action, "sql", "--base=sh", "--script=echo", "--stdin")
+            for (removed in listOf("--kind=sh", "--executable=/bin/sh", "--arg=x", "--env-var=a=b", "--login", "--no-login")) {
+                usage("shell", action, "sql", "--base=sh", "--script=echo", removed)
+            }
+        }
+    }
+
+    @Test
     fun stdinIsExposedOnlyForSyntacticallyValidRequestsThatSelectIt() {
         val ordinary = listOf(
             listOf("shell", "add", "my-shell", "--base", "sh", "--stdin"),

@@ -1,74 +1,42 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
-import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
-import io.github.stream29.kodex.app.cloudbackend.EnvironmentShellResolver
+import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
-import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
+import io.github.stream29.kodex.rpc.models.EnvironmentShellSpec
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
-import io.github.stream29.kodex.utils.shellclient.ShellKind
-import io.github.stream29.kodex.utils.shellclient.ShellLaunchSpec
 import io.github.stream29.kodex.utils.shellclient.ShellName
 import io.ktor.http.HttpStatusCode
 
 internal fun CliHandlers.registerShellCommands(backend: CliCoreBackend) {
-
     command(CliCommandId.ShellList) { args ->
-        args.operands(0)
         runShellCommand("list_shells") {
-            val envId = resolveTargetEnvironmentId(backend, args.option("--env"))
-            val catalog = backend.listEnvironmentShells(envId)
-            cliJson(EnvironmentShellCatalog.serializer(), catalog)
+            backend.listEnvironmentShells(resolveTargetEnvironmentId(backend, args.option("--env")))
         }
     }
-
     command(CliCommandId.ShellRefresh) { args ->
-        args.operands(0)
         runShellCommand("refresh_shells") {
-            val envId = resolveTargetEnvironmentId(backend, args.option("--env"))
-            val catalog = backend.refreshEnvironmentShells(envId)
-            cliJson(EnvironmentShellCatalog.serializer(), catalog)
+            backend.refreshEnvironmentShells(resolveTargetEnvironmentId(backend, args.option("--env")))
         }
     }
-
     command(CliCommandId.ShellAdd) { args ->
         handleShellUpsert(backend, args, UpsertEnvironmentShellMode.CreateOnly, "add_shell")
     }
-
     command(CliCommandId.ShellUpdate) { args ->
         handleShellUpsert(backend, args, UpsertEnvironmentShellMode.UpdateOnly, "update_shell")
     }
-
     command(CliCommandId.ShellRemove) { args ->
-        args.operands(1)
         val name = parseShellNameArg(args.operand(0, "name"))
         runShellCommand("remove_shell") {
             val envId = resolveTargetEnvironmentId(backend, args.option("--env"))
-            val catalog = backend.deleteEnvironmentShell(DeleteEnvironmentShellRequest(envId, name))
-            cliJson(EnvironmentShellCatalog.serializer(), catalog)
-        }
-    }
-
-    command(CliCommandId.ShellSetDefault) { args ->
-        val hostDefault = args.flag("--host-default")
-        val targetName = when {
-            hostDefault && args.positionals.isNotEmpty() ->
-                cliUsage("Specify either a shell <name> or --host-default, not both.")
-            hostDefault -> null
-            args.positionals.size == 1 -> parseShellNameArg(args.operand(0, "name"))
-            else -> cliUsage("Specify a shell <name> or --host-default.")
-        }
-        runShellCommand("set_default_shell") {
-            val envId = resolveTargetEnvironmentId(backend, args.option("--env"))
-            val catalog = backend.setEnvironmentDefaultShell(SetEnvironmentDefaultShellRequest(envId, targetName))
-            cliJson(EnvironmentShellCatalog.serializer(), catalog)
+            backend.deleteEnvironmentShell(DeleteEnvironmentShellRequest(envId, name))
         }
     }
 }
@@ -79,125 +47,41 @@ private suspend fun CliContext.handleShellUpsert(
     mode: UpsertEnvironmentShellMode,
     phase: String,
 ): CliResult {
-    args.operands(1)
     val name = parseShellNameArg(args.operand(0, "name"))
-    val rawKind = args.option("--kind")
-    val explicitDescription = args.option("--description")
-
-    val executable = args.option("--executable")
-    val execArgs = args.values("--arg")
-    val envVarsRaw = args.values("--env-var")
-    val loginFlag = args.flag("--login")
-    val noLoginFlag = args.flag("--no-login")
-
-    val baseRaw = args.option("--base")
-    val inlineScript = args.option("--script")
-    val scriptStdin = args.flag("--stdin")
-
-    if (loginFlag && noLoginFlag) cliUsage("--login and --no-login are mutually exclusive.")
-    if (inlineScript != null && scriptStdin) cliUsage("--script and --stdin are mutually exclusive.")
-
-    val hasDirect = executable != null || execArgs.isNotEmpty() || envVarsRaw.isNotEmpty() || loginFlag || noLoginFlag
-    val hasDerived = baseRaw != null || inlineScript != null || scriptStdin
-
-    if (hasDirect && hasDerived) {
-        cliUsage(
-            "Direct options (--executable, --arg, --env-var, --login, --no-login) " +
-                "cannot be combined with derived options (--base, --script, --stdin).",
-        )
+    val base = args.option("--base")?.let(::parseShellNameArg)
+    val script = args.textInput("--script", required = mode == UpsertEnvironmentShellMode.CreateOnly)
+    val description = args.option("--description")
+    if (script != null && (script.isBlank() || '\u0000' in script)) {
+        cliUsage("Derived shell script must not be blank or contain NUL bytes.")
     }
-    if (!hasDirect && !hasDerived) {
-        cliUsage("Specify either direct options (--executable ...) or derived options (--base ... --script/--stdin).")
-    }
-
-    val parsedKind: ShellKind? = rawKind?.let { raw ->
-        try {
-            EnvironmentShellResolver.parseKindWireName(raw)
-        } catch (rejected: BusinessRejected) {
-            cliUsage(rejected.message ?: "Invalid --kind '$raw'.")
-        }
-    }
-
-    val spec: ShellLaunchSpec = if (hasDirect) {
-        val execPath = executable?.trim()?.takeIf { it.isNotEmpty() }
-            ?: cliUsage("Direct shells require --executable <PATH>.")
-        if ('\u0000' in execPath) cliUsage("--executable must not contain NUL bytes.")
-        if (execArgs.any { '\u0000' in it }) cliUsage("--arg values must not contain NUL bytes.")
-        val envMap = parseShellEnvVars(envVarsRaw)
-        val login = when {
-            loginFlag -> true
-            noLoginFlag -> false
-            else -> null
-        }
-        try {
-            ShellLaunchSpec.Direct(
-                executable = execPath,
-                args = execArgs,
-                env = envMap,
-                login = login,
-            )
-        } catch (failure: IllegalArgumentException) {
-            cliUsage(failure.message ?: "Invalid direct shell specification.")
-        }
-    } else {
-        val base = baseRaw?.let(::parseShellNameArg)
-            ?: cliUsage("Derived shells require --base <SHELL>.")
-        val script = when {
-            scriptStdin -> args.stdin ?: cliUsage("--stdin requires standard input.")
-            inlineScript != null -> inlineScript
-            else -> cliUsage("Derived shells require --script <SCRIPT> or --stdin.")
-        }
-        if (script.isBlank() || '\u0000' in script) {
-            cliUsage("Derived shell script must not be blank or contain NUL bytes.")
-        }
-        ShellLaunchSpec.Derived(base = base, script = script)
-    }
-
-    if (hasDirect && parsedKind == null) {
-        cliUsage("Direct shells require --kind (sh, bash, zsh, fish, nu, powershell, cmd, python).")
-    }
-
     return runShellCommand(phase) {
         val envId = resolveTargetEnvironmentId(backend, args.option("--env"))
-        val needsCatalog = (parsedKind == null && spec is ShellLaunchSpec.Derived) ||
-            (mode == UpsertEnvironmentShellMode.UpdateOnly && explicitDescription == null)
-        val currentCatalog = if (needsCatalog) backend.listEnvironmentShells(envId) else null
-
-        val resolvedKind = parsedKind ?: run {
-            val baseName = (spec as ShellLaunchSpec.Derived).base
-            val baseDescriptor = currentCatalog?.shells?.firstOrNull { it.name == baseName }
-                ?: throw CliOperationRejected(
-                    "unknown_base_shell",
-                    "Base shell '$baseName' was not found on environment '${envId.value}'. Available shells: " +
-                        (currentCatalog?.shells?.map { it.name }?.joinToString(", ")?.ifEmpty { "(none)" } ?: "(none)") + ".",
-                )
-            baseDescriptor.kind
+        val current = if (mode == UpsertEnvironmentShellMode.UpdateOnly && (base == null || script == null || description == null)) {
+            backend.listEnvironmentShells(envId).shells.firstOrNull { it.name == name }
+                ?: throw CliOperationRejected("shell_not_registered", "Registered shell '$name' was not found.")
+        } else null
+        val previous = current?.let {
+            it.spec as? EnvironmentShellSpec.Derived
+                ?: throw CliOperationRejected("invalid_request", "Auto-detected shell '$name' cannot be updated.")
         }
-        val description = explicitDescription
-            ?: if (mode == UpsertEnvironmentShellMode.UpdateOnly) {
-                currentCatalog?.shells?.firstOrNull { it.name == name }?.description.orEmpty()
-            } else {
-                ""
-            }
-        val updated = backend.upsertEnvironmentShell(
+        backend.upsertEnvironmentShell(
             UpsertEnvironmentShellRequest(
                 environmentId = envId,
                 name = name,
-                kind = resolvedKind,
-                spec = spec,
-                description = description,
+                base = base ?: previous?.base ?: cliUsage("Specify --base <DIRECT_SHELL>."),
+                script = script ?: previous?.script ?: cliUsage("Specify --script <SCRIPT> or --stdin."),
+                description = description ?: current?.description.orEmpty(),
                 mode = mode,
             ),
         )
-        cliJson(EnvironmentShellCatalog.serializer(), updated)
     }
 }
 
-private suspend inline fun runShellCommand(
+private suspend fun runShellCommand(
     phase: String,
-    block: suspend () -> CliResult,
+    block: suspend () -> EnvironmentShellCatalog,
 ): CliResult = try {
-    block()
+    cliJson(EnvironmentShellCatalog.serializer(), block())
 } catch (rejected: CliOperationRejected) {
     operationFailure(
         code = rejected.code,
@@ -292,23 +176,4 @@ private fun parseShellNameArg(raw: String): String {
     } catch (_: IllegalArgumentException) {
         cliUsage("Invalid shell name '$raw': must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}.")
     }
-}
-
-private fun parseShellEnvVars(values: List<String>): Map<String, String> {
-    if (values.isEmpty()) return emptyMap()
-    val result = linkedMapOf<String, String>()
-    for (entry in values) {
-        val eqIndex = entry.indexOf('=')
-        if (eqIndex <= 0) cliUsage("Invalid --env-var '$entry'; expected KEY=VALUE.")
-        val key = entry.substring(0, eqIndex)
-        val value = entry.substring(eqIndex + 1)
-        if (key.isBlank() || '\u0000' in key || '\u0000' in value) {
-            cliUsage("Invalid --env-var '$entry'; key must be non-blank and values must not contain NUL bytes.")
-        }
-        if (key.startsWith("KODEX_", ignoreCase = true) || key.startsWith("_KODEX_", ignoreCase = true)) {
-            cliUsage("Environment variable '$key' is reserved (KODEX_* / _KODEX_* cannot be overridden by a shell definition).")
-        }
-        result[key] = value
-    }
-    return result
 }

@@ -14,7 +14,6 @@ import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.adoptNativeProcessStream
 import io.github.stream29.kodex.utils.processclient.watchNativeProcessExit
 import io.github.stream29.kodex.utils.shellclient.cinterop.kodex_open_shell_pty
-import io.github.stream29.kodex.utils.shellclient.cinterop.kodex_disable_pty_echo
 import io.github.stream29.kodex.utils.shellclient.cinterop.kodex_spawn_pty_shell
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CPointer
@@ -56,17 +55,13 @@ internal actual class PlatformShellClient actual constructor(
 ) : CoroutineScope by scope, AutoCloseable {
     private val processClient = scope.ProcessClient()
 
-    actual suspend fun start(command: RawProcessCommand, markers: ShellMarkers?): ProcessSession =
+    actual suspend fun start(command: RawProcessCommand): ProcessSession =
         this@PlatformShellClient.acquireShellSession(Dispatchers.IO) {
             this@PlatformShellClient.requireOpen()
             if (command.tty) {
-                startPosixPtyProcess(
-                    command = command,
-                    parentScope = this@PlatformShellClient,
-                    markers = markers,
-                )
+                startPosixPtyProcess(command, this@PlatformShellClient)
             } else {
-                startPipeProcess(processClient, command, markers)
+                startPipeProcess(processClient, command)
             }
         }
 
@@ -78,7 +73,6 @@ internal actual class PlatformShellClient actual constructor(
 private suspend fun startPosixPtyProcess(
     command: RawProcessCommand,
     parentScope: CoroutineScope,
-    markers: ShellMarkers?,
 ): ProcessSession {
     val (master, slave) = memScoped {
         val masterFd = alloc<IntVar>()
@@ -91,10 +85,6 @@ private suspend fun startPosixPtyProcess(
     var exit: NativeProcessExit? = null
     var slaveOpen = true
     try {
-        if (markers != null) {
-            val result = kodex_disable_pty_echo(slave)
-            if (result != 0) throw ProcessException("Failed to disable PTY echo: errno $result.")
-        }
         // Adopt before fork so failed reactor setup cannot leave a child to reap.
         val terminal = adoptNativeProcessStream(master.toLong(), terminal = true)
         endpoint = terminal
@@ -134,7 +124,7 @@ private suspend fun startPosixPtyProcess(
         exit = child
         close(slave)
         slaveOpen = false
-        return PosixPtySession(readyTerminal, child, parentScope, markers)
+        return PosixPtySession(readyTerminal, child, parentScope)
     } catch (failure: Throwable) {
         if (slaveOpen) close(slave)
         if (endpoint == null) close(master)
@@ -168,7 +158,6 @@ private class PosixPtySession(
     private val terminal: NativeReadyProcessStream,
     private val child: NativeProcessExit,
     parentScope: CoroutineScope,
-    private val markers: ShellMarkers?,
 ) : ProcessSession {
     private val sessionJob = SupervisorJob(parentScope.coroutineContext[Job])
     override val scope: CoroutineScope = CoroutineScope(parentScope.coroutineContext + sessionJob)
@@ -205,7 +194,6 @@ private class PosixPtySession(
                 // any still-pending write without cancelling a delivered result.
                 stdinWriter.markClosed()
                 outputReader.join()
-                markers?.finish()
                 terminal.close()
                 child.close()
                 stdout.signalTerminal()
@@ -258,12 +246,7 @@ private class PosixPtySession(
             while (true) {
                 val count = terminal.readAtMostTo(output, 8_192L)
                 if (count < 0L) return
-                val chunk = output.readByteArray(count.toInt())
-                if (markers == null) {
-                    stdout.append(chunk)
-                } else {
-                    markers.emit(chunk, stdout)
-                }
+                stdout.append(output.readByteArray(count.toInt()))
             }
         } catch (failure: CancellationException) {
             throw failure

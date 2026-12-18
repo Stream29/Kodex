@@ -36,7 +36,6 @@ import kotlin.coroutines.EmptyCoroutineContext
 internal suspend fun CoroutineScope.startPipeProcess(
     client: ProcessClient,
     command: RawProcessCommand,
-    markers: ShellMarkers?,
 ): ProcessSession {
     val process = client.start(
         ProcessCommand(
@@ -46,7 +45,7 @@ internal suspend fun CoroutineScope.startPipeProcess(
             environment = command.environment,
         ),
     )
-    return PipeProcessSession(process, this, markers)
+    return PipeProcessSession(process, this)
 }
 
 @OptIn(ExperimentalAtomicApi::class)
@@ -141,7 +140,6 @@ private fun Throwable.asStdinCancellation(): CancellationException =
 internal class PipeProcessSession(
     private val process: io.github.stream29.kodex.utils.processclient.ProcessSession,
     parentScope: CoroutineScope,
-    private val markers: ShellMarkers? = null,
 ) : ProcessSession {
     private val sessionJob: CompletableJob = SupervisorJob(parentScope.coroutineContext[Job])
     override val scope: CoroutineScope = CoroutineScope(parentScope.coroutineContext + sessionJob)
@@ -179,12 +177,8 @@ internal class PipeProcessSession(
     }
 
     private val outputReaders: List<Job> = listOf(
-        scope.launch {
-            readOutput(process.stdout, stderr = false)
-        },
-        scope.launch {
-            readOutput(process.stderr, stderr = true)
-        },
+        scope.launch { readOutput(process.stdout) },
+        scope.launch { readOutput(process.stderr) },
     )
 
     init {
@@ -225,18 +219,7 @@ internal class PipeProcessSession(
         }
     }
 
-    private suspend fun emitOutput(bytes: ByteArray, stderr: Boolean) {
-        if (bytes.isEmpty()) return
-        sessionJob.ensureActive()
-        if (markers == null) {
-            stdout.append(bytes)
-        } else {
-            markers.emit(bytes, stdout, stderr = stderr)
-        }
-    }
-
-    private suspend fun complete(code: Int) {
-        markers?.finish()
+    private fun complete(code: Int) {
         stdinWriter.markClosed()
         if (!exitCode.complete(code)) return
         stdout.signalTerminal()
@@ -293,10 +276,7 @@ internal class PipeProcessSession(
         }
     }
 
-    private suspend fun readOutput(
-        source: CoroutineRawSource,
-        stderr: Boolean,
-    ) {
+    private suspend fun readOutput(source: CoroutineRawSource) {
         try {
             val output = Buffer()
             while (true) {
@@ -305,7 +285,7 @@ internal class PipeProcessSession(
                     outputEofCount.fetchAndAdd(1)
                     break
                 }
-                if (count > 0L) emitOutput(output.readByteArray(count.toInt()), stderr)
+                if (count > 0L) stdout.append(output.readByteArray(count.toInt()))
             }
         } catch (failure: CancellationException) {
             throw failure

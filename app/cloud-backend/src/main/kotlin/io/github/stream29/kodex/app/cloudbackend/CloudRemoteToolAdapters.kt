@@ -549,8 +549,8 @@ internal class RemoteSpawnTerminalClient(
                 throw SpawnTerminalToolException(offlineGatewayFailureMessage(environmentId))
             }
             val cwd = resolveRemoteSubpath(baseWorkdir, arguments.workdir)
-            val resolvedShell = try {
-                gateway.hub.resolveShell(environmentId, arguments.shell)
+            val launch = try {
+                gateway.hub.resolveShellLaunch(environmentId, arguments.shell, arguments.cmd)
             } catch (rejected: BusinessRejected) {
                 freezeAndRetireIfUnclaimed("TERMINAL_SHELL_INVALID")
                 throw SpawnTerminalToolException(
@@ -576,7 +576,7 @@ internal class RemoteSpawnTerminalClient(
                     name = arguments.name,
                     command = arguments.cmd,
                     cwd = cwd,
-                    shell = resolvedShell.name,
+                    shell = launch.displayShellName,
                     ttlSeconds = null,
                 )
             } catch (cancelled: CancellationException) {
@@ -610,9 +610,10 @@ internal class RemoteSpawnTerminalClient(
             val result = gateway.spawnTerminal(
                 EnvironmentOperation.SpawnTerminal(
                     terminalId = terminalId,
-                    command = arguments.cmd,
+                    command = launch.command,
                     workingDirectory = cwd,
-                    shellSpec = resolvedShell,
+                    shellSpec = launch.directShell,
+                    env = launch.extraEnv,
                     login = true,
                     tty = true,
                 ),
@@ -649,7 +650,7 @@ internal class RemoteSpawnTerminalClient(
                         output = "",
                         terminalId = terminalId,
                         status = TerminalExecutionStatus.Running,
-                        shell = resolvedShell.name,
+                        shell = launch.displayShellName,
                         exitedEventId = exitedEventId,
                     )
             } else {

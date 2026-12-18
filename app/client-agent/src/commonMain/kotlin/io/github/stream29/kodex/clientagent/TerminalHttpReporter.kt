@@ -214,8 +214,6 @@ internal suspend fun runTerminalReportLoop(
     terminalId: EnvironmentTerminalRef,
     process: ProcessSession,
     transport: TerminalReportTransport,
-    startupFailureProvider: () -> String?,
-    awaitStartupSettled: suspend () -> Unit = {},
     isKilled: () -> Boolean,
     onGone: suspend () -> Unit,
     chunkBytes: UInt = DefaultTerminalReportChunkBytes.toUInt(),
@@ -309,8 +307,10 @@ internal suspend fun runTerminalReportLoop(
         1
     }
 
-    suspend fun drainOutput(allowFinalExitAttach: Boolean): DrainStatus {
+    suspend fun drainOutput(): DrainStatus {
         while (!isKilled()) {
+            // Only a snapshot taken after exit is guaranteed to include the last bytes.
+            val exited = process.exitCode.isCompleted
             val slice = try {
                 process.stdout.read(offset = localReadCursor, limit = chunkBytes)
             } catch (cancelled: CancellationException) {
@@ -337,11 +337,7 @@ internal suspend fun runTerminalReportLoop(
                 if (slice.nextOffset >= slice.totalByteCount) return DrainStatus.Drained
                 continue
             }
-            val attachExitCode = if (
-                allowFinalExitAttach &&
-                process.exitCode.isCompleted &&
-                slice.nextOffset >= slice.totalByteCount
-            ) {
+            val attachExitCode = if (exited && slice.nextOffset >= slice.totalByteCount) {
                 readCompletedExitCode()
             } else {
                 null
@@ -367,32 +363,17 @@ internal suspend fun runTerminalReportLoop(
     }
 
     while (!isKilled()) {
-        when (drainOutput(allowFinalExitAttach = true)) {
+        val exitedBeforeDrain = process.exitCode.isCompleted
+        when (drainOutput()) {
             DrainStatus.Stop,
             DrainStatus.CompletedWithExit,
             -> return
             DrainStatus.Drained -> Unit
         }
 
-        if (process.exitCode.isCompleted) {
+        if (exitedBeforeDrain) {
             val finalExitCode = readCompletedExitCode()
-            withTimeoutOrNull(1_000.milliseconds) { awaitStartupSettled() }
-            // Re-drain after exitCode completes to guarantee every buffered stdout byte precedes exit.
-            when (drainOutput(allowFinalExitAttach = true)) {
-                DrainStatus.Stop,
-                DrainStatus.CompletedWithExit,
-                -> return
-                DrainStatus.Drained -> Unit
-            }
-
-            // Preserve pre-start handshake diagnostics even if the shell produced zero stdout (e.g. timeout).
-            val startupError = startupFailureProvider()?.takeIf { it.isNotBlank() }
-            val finalBytes = if (startupError != null && remoteOffset == 0uL) {
-                "[shell startup failed] $startupError\n".encodeToByteArray()
-            } else {
-                ByteArray(0)
-            }
-            when (val res = sendPacket(offset = remoteOffset, bytes = finalBytes, exitCode = finalExitCode)) {
+            when (val res = sendPacket(offset = remoteOffset, bytes = ByteArray(0), exitCode = finalExitCode)) {
                 is SendPacketResult.Accepted -> return
                 is SendPacketResult.Conflict -> {
                     reconcileConflict(res.expectedOffset)
@@ -403,6 +384,7 @@ internal suspend fun runTerminalReportLoop(
             }
         }
 
+        if (process.exitCode.isCompleted) continue
         val elapsedMillis = lastSentMark.elapsedNow().inWholeMilliseconds
         val remainingHeartbeatMillis = (heartbeatMillis - elapsedMillis).coerceAtLeast(0L)
         if (remainingHeartbeatMillis == 0L) {

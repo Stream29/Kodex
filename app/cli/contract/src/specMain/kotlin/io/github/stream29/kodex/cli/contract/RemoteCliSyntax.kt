@@ -131,16 +131,10 @@ private val scheduleText = listOf(
 private val shellEnv = opt("env", "ENV", "Target environment name or ID (defaults to current Agent environment or sole online environment).", "e")
 private val shellUpsert = listOf(
     shellEnv,
-    opt("kind", "KIND", "Shell kind: sh, bash, zsh, fish, nu, powershell, cmd, python (optional for derived; defaults to base kind)."),
+    opt("base", "DIRECT_SHELL", "Auto-detected direct shell that executes the script."),
+    opt("script", "SCRIPT", "Script to execute with the original command in KODEX_CMD."),
+    flag("stdin", "Read the script from standard input instead of --script."),
     opt("description", "TEXT", "Optional human-readable description."),
-    opt("executable", "PATH", "Direct shell executable path."),
-    opt("arg", "ARG", "Direct shell executable argument (repeatable).", repeat = true),
-    opt("env-var", "KEY=VALUE", "Direct shell environment variable override (repeatable; KODEX_* forbidden).", repeat = true),
-    flag("login", "Force login initialization for a direct shell."),
-    flag("no-login", "Disable login initialization for a direct shell."),
-    opt("base", "SHELL", "Base shell name for a derived shell."),
-    opt("script", "SCRIPT", "Inline handoff/init script for a derived shell."),
-    flag("stdin", "Read derived shell handoff/init script from standard input."),
 )
 private val providerModelOptions = listOf(
     opt("summary-model", "MODEL", "Summary model slug for local_summary compaction."),
@@ -528,17 +522,21 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     ), stdin = textStdin) { either("--json", "--stdin") },
     CliLeaf(ShellList, "List auto-detected and registered shells for an execution environment.", listOf(shellEnv)),
     CliLeaf(ShellRefresh, "Re-probe built-in shells on a live execution environment and update its catalog.", listOf(shellEnv)),
-    CliLeaf(ShellAdd, "Register a new direct or derived shell on an execution environment.", shellUpsert, shellName, stdin = textStdin) {
-        validateShellUpsert()
+    CliLeaf(ShellAdd, "Register a derived shell with --base and either --script or --stdin.", shellUpsert, shellName, stdin = textStdin) {
+        required("--base")
+        either("--script", "--stdin")
+        nonBlank("--base")
+        nonBlank("--script")
     },
-    CliLeaf(ShellUpdate, "Update an existing registered direct or derived shell on an execution environment.",
-        shellUpsert, shellName, stdin = textStdin) { validateShellUpsert() },
-    CliLeaf(ShellRemove, "Remove a registered shell from an execution environment.", listOf(shellEnv), shellName),
-    CliLeaf(ShellSetDefault, "Set or reset an execution environment's default shell override.", listOf(
-        shellEnv, flag("host-default", "Clear the override and restore the host auto-detected default shell."),
-    ), operand("NAME", optional = true)) {
-        requireSyntax(positionals.isNotEmpty() != flag("--host-default")) { "Specify either NAME or --host-default." }
+    CliLeaf(ShellUpdate, "Update a derived shell, preserving omitted fields.", shellUpsert, shellName, stdin = textStdin) {
+        exclusive("--script", "--stdin")
+        requireSyntax(flag("--base") || flag("--script") || flag("--stdin") || flag("--description")) {
+            "Specify --base, --script, --stdin or --description."
+        }
+        nonBlank("--base")
+        nonBlank("--script")
     },
+    CliLeaf(ShellRemove, "Remove a derived shell from an execution environment.", listOf(shellEnv), shellName),
     CliLeaf(TerminalSpawn, "Execute a shell command on an environment and track its terminal.", listOf(
         env, opt("cwd", "DIR", "Working directory on the target environment (defaults to '~')."),
         opt("timeout", "SECONDS", "Seconds to wait for initial output (default 10; 0 returns immediately)."),
@@ -619,24 +617,6 @@ private fun CliArguments.intRange(option: String, range: IntRange) {
 private fun CliArguments.rejectLegacySession() {
     requireSyntax(!flag("--session")) {
         "Option --session has been removed; Session ID is now unified with root Agent ID. Use --agent <root-agent-id> instead."
-    }
-}
-
-private fun CliArguments.validateShellUpsert() {
-    exclusive("--login", "--no-login")
-    exclusive("--script", "--stdin")
-    val direct = listOf("--executable", "--arg", "--env-var", "--login", "--no-login").any(::flag)
-    val derived = flag("--base") || flag("--script") || flag("--stdin")
-    requireSyntax(!(direct && derived)) {
-        "Direct options (--executable, --arg, --env-var, --login, --no-login) cannot be combined with derived options (--base, --script, --stdin)."
-    }
-    requireSyntax(direct || derived) {
-        "Specify either direct options (--executable) or derived options (--base and --script/--stdin)."
-    }
-    if (direct) required("--executable")
-    if (derived) {
-        required("--base")
-        either("--script", "--stdin")
     }
 }
 

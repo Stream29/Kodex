@@ -113,7 +113,6 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.listEnvironmentShells) { p, _ -> globalOutcome { global.listEnvironmentShells(p.environmentId) } }
     unary(G.upsertEnvironmentShell) { _, b -> globalOutcome { global.upsertEnvironmentShell(b) } }
     unary(G.deleteEnvironmentShell) { _, b -> globalOutcome { global.deleteEnvironmentShell(b) } }
-    unary(G.setEnvironmentDefaultShell) { _, b -> globalOutcome { global.setEnvironmentDefaultShell(b) } }
     unary(G.refreshEnvironmentShells) { p, _ -> daemon { globalOutcome { global.refreshEnvironmentShells(p.environmentId) } } }
     unary(G.spawnSession) { _, b -> globalOutcome { sessions.spawnSession(b) } }
 

@@ -29,10 +29,9 @@ import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.EnvironmentShellDescriptor
-import io.github.stream29.kodex.rpc.models.EnvironmentShellSource
+import io.github.stream29.kodex.rpc.models.EnvironmentShellSpec
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
-import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
@@ -40,7 +39,6 @@ import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
 import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
 import io.github.stream29.kodex.rpc.models.WorkspaceFileQuery
 import io.github.stream29.kodex.utils.shellclient.ShellKind
-import io.github.stream29.kodex.utils.shellclient.ShellLaunchSpec
 import kotlinx.serialization.SerializationException
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -57,7 +55,7 @@ class BusinessRoutesGoldenTest {
         val routes = BusinessRoutes.all
         val expectedIds = ((1..9) + (12..13) + (15..16) + (25..27) + listOf(30, 32, 33, 36, 37, 45, 50) +
             listOf(56, 57, 61, 62, 67, 70, 71, 73, 74) + (86..93) + (95..96) + (98..100) +
-            (102..107) + (109..114) + (116..121)).map {
+            (102..107) + (109..112) + 114 + (116..121)).map {
             "G" + it.toString().padStart(2, '0')
         } + (listOf(11, 41, 43) + (50..54) + (57..63) + 65 + (67..69)).map {
             "A" + it.toString().padStart(2, '0')
@@ -264,26 +262,24 @@ class BusinessRoutesGoldenTest {
     }
 
     @Test
-    fun environmentShellCatalogRoutesUseLockedG110ToG114IdsAndWireShapes() = with(GlobalBusinessRoutes) {
+    fun environmentShellCatalogRoutesUseStableIdsAndWireShapes() = with(GlobalBusinessRoutes) {
         val routes = listOf(
             listEnvironmentShells,
             upsertEnvironmentShell,
             deleteEnvironmentShell,
-            setEnvironmentDefaultShell,
             refreshEnvironmentShells,
         )
-        assertEquals(listOf("G110", "G111", "G112", "G113", "G114"), routes.map { it.id })
+        assertEquals(listOf("G110", "G111", "G112", "G114"), routes.map { it.id })
         assertEquals(
             listOf(
                 "GET" to "/environments/{environmentId}/shells",
                 "POST" to "/environments/shells",
                 "POST" to "/environments/shells/delete",
-                "POST" to "/environments/shells/set-default",
                 "POST" to "/environments/{environmentId}/shells/refresh",
             ),
             routes.map { it.method.name to it.relativePath },
         )
-        assertEquals(listOf(BusinessBudget.Q, BusinessBudget.W, BusinessBudget.W, BusinessBudget.W, BusinessBudget.W), routes.map { it.budget })
+        assertEquals(listOf(BusinessBudget.Q, BusinessBudget.W, BusinessBudget.W, BusinessBudget.W), routes.map { it.budget })
         for (route in routes) {
             assertEquals(BusinessScope.Environment, route.scope, route.id)
         }
@@ -295,8 +291,8 @@ class BusinessRoutesGoldenTest {
         val upsertReq = UpsertEnvironmentShellRequest(
             environmentId = envId,
             name = "ml-py",
-            kind = ShellKind.Python,
-            spec = ShellLaunchSpec.Derived(base = "bash", script = "source /venv/bin/activate && exec python -u -i"),
+            base = "bash",
+            script = "exec /venv/bin/python -c \"\$KODEX_CMD\"",
             description = "ML Python environment",
             mode = UpsertEnvironmentShellMode.CreateOnly,
         )
@@ -305,24 +301,21 @@ class BusinessRoutesGoldenTest {
         val deleteReq = DeleteEnvironmentShellRequest(environmentId = envId, name = "ml-py")
         val deleteSer = assertNotNull(deleteEnvironmentShell.requestSerializer)
         assertEquals(deleteReq, BusinessJson.decode(deleteSer, BusinessJson.encode(deleteSer, deleteReq)))
-        val setDefaultReq = SetEnvironmentDefaultShellRequest(environmentId = envId, name = null)
-        val setDefaultSer = assertNotNull(setEnvironmentDefaultShell.requestSerializer)
-        assertEquals(setDefaultReq, BusinessJson.decode(setDefaultSer, BusinessJson.encode(setDefaultSer, setDefaultReq)))
 
         val catalog = EnvironmentShellCatalog(
             environmentId = envId,
             osPlatform = OsPlatform.Linux,
             defaultShell = "bash",
-            hostDefaultShell = "bash",
-            defaultShellOverride = null,
             shells = listOf(
                 EnvironmentShellDescriptor(
                     name = "bash",
-                    kind = ShellKind.Bash,
-                    source = EnvironmentShellSource.AutoDetected,
-                    spec = ShellLaunchSpec.Direct(executable = "/bin/bash"),
-                    version = "5.2.26",
+                    spec = EnvironmentShellSpec.Direct(ShellKind.Bash, "/bin/bash", version = "5.2.26"),
                     isDefault = true,
+                ),
+                EnvironmentShellDescriptor(
+                    name = upsertReq.name,
+                    spec = EnvironmentShellSpec.Derived(upsertReq.base, upsertReq.script),
+                    description = upsertReq.description,
                 ),
             ),
         )

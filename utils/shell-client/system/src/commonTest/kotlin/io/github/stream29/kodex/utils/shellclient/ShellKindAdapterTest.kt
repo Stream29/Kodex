@@ -2,28 +2,17 @@ package io.github.stream29.kodex.utils.shellclient
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class ShellKindAdapterTest {
     @Test
-    fun allKindsHaveBoundedSplitTokenFramesAndDirectPlans() {
-        val nonce = "0123456789abcdef".repeat(4)
-        val script = "echo('多行 ✓')\n".repeat(8_000)
-        val login = listOf("-l", "-l", "-l", "-l", "--login", "-NoLogo", "/d", "-i")
-        for ((index, kind) in ShellKind.entries.withIndex()) {
+    fun directShellsPreserveLoginFlagsWithoutStartingInteractiveSessions() {
+        for (kind in listOf(ShellKind.Sh, ShellKind.Bash, ShellKind.Zsh, ShellKind.Fish, ShellKind.Nushell)) {
             val adapter = ShellKindAdapter(kind)
-            assertTrue(login[index] in adapter.openStreamArgs(true), kind.toString())
-            assertIs<DirectExecPlan.Arguments>(adapter.directExecPlan("small", false, false))
-            val ready = adapter.readyProbe(nonce)
-            val ack = adapter.handoffFrame("script", kind, nonce)
-            val exec = adapter.execFrame(script, nonce)
-            for (frame in listOf(ready, ack, exec)) {
-                for (marker in ShellMarker.entries) assertFalse(marker.text(nonce) in frame, "$kind $marker")
-                assertTrue(frame.splitToSequence('\n').all { it.encodeToByteArray().size + 1 <= 512 }, kind.toString())
-            }
+            val flag = if (kind == ShellKind.Nushell) "--login" else "-l"
+            assertEquals(DirectExecPlan.Arguments(listOf("-c", "echo ok")), adapter.directExecPlan("echo ok", false, false))
+            assertEquals(DirectExecPlan.Arguments(listOf(flag, "-c", "echo ok")), adapter.directExecPlan("echo ok", true, false))
         }
     }
 
@@ -43,11 +32,26 @@ class ShellKindAdapterTest {
     }
 
     @Test
-    fun shellDefinitionsCannotOverrideReservedEnvironment() {
-        for (name in listOf("KODEX_", "_KODEX_", "kodex_token", "_kOdEx_token")) {
-            assertFailsWith<IllegalArgumentException> { ShellLaunchSpec.Direct("bash", env = mapOf(name to "value")) }
+    fun nodeUsesEvalUntilThePlatformRequiresAJsFile() {
+        val node = ShellKindAdapter(ShellKind.Node)
+        val short = "console.log('你好')"
+        for (windows in listOf(false, true)) {
+            val limit = if (windows) 8_192 else 65_536
+            val boundary = "é".repeat(limit / 2)
+            for (source in listOf(short, boundary)) {
+                assertEquals(DirectExecPlan.Arguments(listOf("-e", source)), node.directExecPlan(source, true, windows))
+            }
+            val large = boundary + "x"
+            val script = assertIs<DirectExecPlan.Script>(node.directExecPlan(large, false, windows))
+            assertEquals(".js", script.extension)
+            assertEquals(large, script.contents)
+            assertEquals(listOf("a b.js"), script.arguments("a b.js"))
         }
-        ShellLaunchSpec.Direct("bash", env = mapOf("MY_KODEX_TOKEN" to "value"))
-        RawProcessCommand("bash", environment = mapOf("KODEX_INJECTED" to "value"))
+        for (source in listOf("$short\n$short", "$short\r$short")) {
+            assertEquals(DirectExecPlan.Arguments(listOf("-e", source)), node.directExecPlan(source, false, false))
+            val script = assertIs<DirectExecPlan.Script>(node.directExecPlan(source, false, true))
+            assertEquals(".js", script.extension)
+            assertEquals(source, script.contents)
+        }
     }
 }

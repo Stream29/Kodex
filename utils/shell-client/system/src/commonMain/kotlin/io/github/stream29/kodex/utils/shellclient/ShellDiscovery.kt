@@ -93,6 +93,7 @@ internal class BuiltInShellProbe(
         Probe(ShellKind.Cmd, "cmd", listOf("/d", "/s", "/c", "ver")),
         Probe(ShellKind.Python, "python", listOf("-c", "import sys; print('%d.%d.%d' % sys.version_info[:3])"),
             names = listOf("python3", "python")),
+        Probe(ShellKind.Node, "node", listOf("--version"), names = listOf("node", "nodejs")),
     ).filter { windows || it.kind != ShellKind.Cmd }
 
     suspend fun discover(): HostShellDiscovery = coroutineScope {
@@ -101,7 +102,10 @@ internal class BuiltInShellProbe(
         val path = linkedSetOf<String>()
         addPath(path, environment("PATH"))
         if (!windows) {
-            val loginShell = anchor?.takeIf { anchorProbe != null && anchorProbe.kind != ShellKind.Python && realPath(it) != null }
+            val loginShell = anchor?.takeIf {
+                anchorProbe != null && anchorProbe.kind != ShellKind.Python &&
+                    anchorProbe.kind != ShellKind.Node && realPath(it) != null
+            }
                 ?: (if (platform == ShellHostPlatform.Macos) listOf("/bin/zsh", "/bin/bash", "/bin/sh")
                     else listOf("/bin/bash", "/bin/zsh", "/bin/sh")).firstOrNull { realPath(it) != null }
             if (loginShell != null) {

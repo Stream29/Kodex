@@ -77,6 +77,13 @@ END $$;
 
 \ir ../../agent-core/storage/postgres/src/main/resources/cloud-v11.sql
 
+-- The shared bootstrap now creates v17 shells. Restore the v11 layout before
+-- copying v10 rows; only the explicit v16-to-v17 migration discards old shells.
+ALTER TABLE cloud_environments ADD COLUMN default_shell_override TEXT;
+ALTER TABLE cloud_environment_shells
+    DROP COLUMN base_shell, DROP COLUMN script,
+    ADD COLUMN kind TEXT NOT NULL, ADD COLUMN spec_json TEXT NOT NULL;
+
 -- Columns absent from older installations get the same defaults as a new DB.
 -- Unknown columns fail the INSERT rather than silently losing data. Load both
 -- FK parents first and preserve the existing backend identity, if initialized.

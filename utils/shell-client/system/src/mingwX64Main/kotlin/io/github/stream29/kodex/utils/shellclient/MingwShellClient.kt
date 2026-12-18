@@ -66,13 +66,13 @@ internal actual class PlatformShellClient actual constructor(
 ) : CoroutineScope by scope, AutoCloseable {
     private val processClient = scope.ProcessClient()
 
-    actual suspend fun start(command: RawProcessCommand, markers: ShellMarkers?): ProcessSession =
+    actual suspend fun start(command: RawProcessCommand): ProcessSession =
         acquireShellSession(WindowsPtyStart) {
             requireOpen()
             if (command.tty) {
-                command.startWindowsPtyProcess(this@PlatformShellClient, markers)
+                command.startWindowsPtyProcess(this@PlatformShellClient)
             } else {
-                startPipeProcess(processClient, command, markers)
+                startPipeProcess(processClient, command)
             }
         }
 
@@ -84,7 +84,7 @@ internal actual class PlatformShellClient actual constructor(
 internal val WindowsPtyStart = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ShellPipeIO.Start")
 internal val WindowsPtyClose = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ShellPipeIO.Close")
 
-private suspend fun RawProcessCommand.startWindowsPtyProcess(owner: CoroutineScope, markers: ShellMarkers?): ProcessSession {
+private suspend fun RawProcessCommand.startWindowsPtyProcess(owner: CoroutineScope): ProcessSession {
     val native = memScoped {
         val process = alloc<COpaquePointerVar>()
         val thread = alloc<COpaquePointerVar>()
@@ -126,7 +126,7 @@ private suspend fun RawProcessCommand.startWindowsPtyProcess(owner: CoroutineSco
         }
         thread = null
         closeHandle(native.thread)
-        return WindowsPtySession(native.process, jobHandle, native.console, exitWatch, stdin, stdout, owner, markers)
+        return WindowsPtySession(native.process, jobHandle, native.console, exitWatch, stdin, stdout, owner)
     } catch (primary: Throwable) {
         withContext(NonCancellable) {
             val cleanup = PtyCleanup(primary)
@@ -171,7 +171,6 @@ private class WindowsPtySession(
     private val input: NativeProcessStream,
     private val output: NativeProcessStream,
     owner: CoroutineScope,
-    private val markers: ShellMarkers?,
 ) : ProcessSession {
     private val sessionJob = SupervisorJob(owner.coroutineContext[Job])
     override val scope = CoroutineScope(owner.coroutineContext + sessionJob)
@@ -213,12 +212,7 @@ private class WindowsPtySession(
             while (true) {
                 val size = output.readAtMostTo(buffer, 8_192L)
                 if (size < 0L) break
-                val bytes = buffer.readByteArray(size.toInt())
-                if (markers == null) {
-                    stdout.append(bytes)
-                } else {
-                    markers.emit(bytes, stdout)
-                }
+                stdout.append(buffer.readByteArray(size.toInt()))
             }
         } catch (failure: CancellationException) {
             throw failure
@@ -242,7 +236,6 @@ private class WindowsPtySession(
                 // returns without waiting for it. In both cases await pipe EOF.
                 closeConsole()
                 reader.join()
-                markers?.finish()
                 ensureActive()
                 stdout.signalTerminal()
                 result = code

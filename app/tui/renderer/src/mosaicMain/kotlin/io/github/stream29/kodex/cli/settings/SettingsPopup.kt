@@ -277,7 +277,6 @@ internal class MosaicEnvironmentDialogs(private val box: BoxScope) : Environment
         onEdit: () -> Unit,
         onDelete: () -> Unit,
         onRefreshShells: () -> Unit,
-        onSetDefaultShell: (String?) -> Unit,
         onAddShell: () -> Unit,
         onEditShell: (String) -> Unit,
         onDeleteShell: (String) -> Unit,
@@ -291,7 +290,6 @@ internal class MosaicEnvironmentDialogs(private val box: BoxScope) : Environment
                 onEdit = onEdit,
                 onDelete = onDelete,
                 onRefreshShells = onRefreshShells,
-                onSetDefaultShell = onSetDefaultShell,
                 onAddShell = onAddShell,
                 onEditShell = onEditShell,
                 onDeleteShell = onDeleteShell,
@@ -359,7 +357,7 @@ internal class MosaicEnvironmentDialogs(private val box: BoxScope) : Environment
         onSave: () -> Unit,
     ) {
         with(box) {
-            val renderer = rememberChoiceDropdowns(EnvironmentShellChoiceField.entries.map { it.name }).renderer
+            val renderer = rememberChoiceDropdowns(listOf(EnvironmentShellBaseField)).renderer
             EnvironmentShellEditorContent(editor, renderer, onDraftChange, onDismiss, onSave) { title, dismiss, content ->
                 SettingsModalDialogFrame(title, 80, dismiss, content)
             }

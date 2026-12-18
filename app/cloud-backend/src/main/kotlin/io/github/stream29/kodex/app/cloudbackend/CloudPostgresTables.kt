@@ -21,7 +21,6 @@ internal object CloudEnvironmentsTable : Table("cloud_environments") {
     val nextConnectionGeneration = long("next_connection_generation").default(0L)
     val autoDetectedShellsJson = text("auto_detected_shells_json").default("[]")
     val hostDefaultShell = text("host_default_shell").nullable()
-    val defaultShellOverride = text("default_shell_override").nullable()
     val revokedAt = instantWithTimeZone("revoked_at").nullable()
     val lastHeartbeatAt = instantWithTimeZone("last_heartbeat_at").nullable()
     val createdAt = instantWithTimeZone("created_at")
@@ -32,8 +31,8 @@ internal object CloudEnvironmentsTable : Table("cloud_environments") {
 internal object CloudEnvironmentShellsTable : Table("cloud_environment_shells") {
     val environmentId = text("environment_id")
     val name = text("name")
-    val kind = text("kind")
-    val specJson = text("spec_json")
+    val baseShell = text("base_shell")
+    val script = text("script")
     val description = text("description").default("")
     val createdAt = instantWithTimeZone("created_at")
     val updatedAt = instantWithTimeZone("updated_at")

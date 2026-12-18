@@ -7,9 +7,8 @@ import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.EnvironmentShellDescriptor
-import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
+import io.github.stream29.kodex.rpc.models.EnvironmentShellSpec
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
-import io.github.stream29.kodex.utils.shellclient.ShellKind
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -53,34 +52,16 @@ public interface EnvironmentSettingsDependencies {
     public suspend fun deleteShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog =
         error("Environment shell management is not configured.")
 
-    /** Set or clear the default shell override and return the refreshed catalog. */
-    public suspend fun setDefaultShell(request: SetEnvironmentDefaultShellRequest): EnvironmentShellCatalog =
-        error("Environment shell management is not configured.")
-
     /** Trigger a live host shell probe on an online environment and return the refreshed catalog. */
     public suspend fun refreshShells(environmentId: EnvironmentId): EnvironmentShellCatalog =
         error("Environment shell refresh is not configured.")
 }
 
-public enum class EnvironmentShellFormMode {
-    Direct,
-    Derived,
-}
-
-public enum class EnvironmentShellLoginChoice {
-    Default,
-    Login,
-    NonLogin,
-}
+public val EnvironmentShellCatalog.baseShellNames: List<String>
+    get() = shells.mapNotNull { if (it.spec is EnvironmentShellSpec.Direct) it.name else null }
 
 public data class EnvironmentShellDraft(
     public val name: String = "",
-    public val mode: EnvironmentShellFormMode = EnvironmentShellFormMode.Direct,
-    public val kind: ShellKind = ShellKind.Bash,
-    public val executable: String = "",
-    public val argsText: String = "",
-    public val envText: String = "",
-    public val login: EnvironmentShellLoginChoice = EnvironmentShellLoginChoice.Default,
     public val base: String = "",
     public val script: String = "",
     public val description: String = "",
@@ -95,7 +76,6 @@ public sealed interface EnvironmentSettingsDialog {
         public val shellCatalog: EnvironmentShellCatalog? = null,
         public val loadingShells: Boolean = false,
         public val refreshingShells: Boolean = false,
-        public val updatingDefaultShell: Boolean = false,
         public val shellError: String? = null,
     ) : EnvironmentSettingsDialog
 
@@ -171,7 +151,6 @@ public interface EnvironmentSettingsViewModel : AutoCloseable {
     public fun setConnectForeground(token: String, foreground: Boolean): Unit
     public fun generateConnectCommand(token: String): Unit
     public fun refreshShells(token: String): Unit
-    public fun setDefaultShell(token: String, shellName: String?): Unit
     public fun addShell(token: String): Unit
     public fun editShell(token: String, shellName: String): Unit
     public fun updateShellDraft(token: String, transform: (EnvironmentShellDraft) -> EnvironmentShellDraft): Unit

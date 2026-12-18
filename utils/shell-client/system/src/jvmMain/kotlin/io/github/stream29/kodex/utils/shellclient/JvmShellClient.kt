@@ -10,11 +10,11 @@ internal actual class PlatformShellClient actual constructor(
 ) : CoroutineScope by scope, AutoCloseable {
     private val processClient = scope.ProcessClient()
 
-    actual suspend fun start(command: RawProcessCommand, markers: ShellMarkers?): ProcessSession =
+    actual suspend fun start(command: RawProcessCommand): ProcessSession =
         this@PlatformShellClient.acquireShellSession(Dispatchers.IO) {
             this@PlatformShellClient.requireOpen()
             if (command.tty) throw ProcessException("PTY execution is only supported by the native daemon.")
-            startPipeProcess(processClient, command, markers)
+            startPipeProcess(processClient, command)
         }
 
     actual override fun close() {

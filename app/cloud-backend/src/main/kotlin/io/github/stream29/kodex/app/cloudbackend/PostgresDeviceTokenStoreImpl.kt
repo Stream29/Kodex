@@ -10,7 +10,6 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
-import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
 import kotlinx.coroutines.CoroutineDispatcher
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
@@ -98,8 +97,8 @@ public class PostgresDeviceTokenStore(
         hostDefaultShell: String?,
     ): EnvironmentShellCatalog = shells.syncAutoDetectedShellsBlocking(environmentId, discoveredShells, hostDefaultShell)
 
-    public fun resolveShell(environmentId: EnvironmentId, requestedShell: String? = null): ResolvedShellSpec =
-        shells.resolveShellBlocking(environmentId, requestedShell)
+    public fun resolveShellLaunch(environmentId: EnvironmentId, requestedShell: String?, command: String): LoweredShellLaunch =
+        shells.resolveShellLaunchBlocking(environmentId, requestedShell, command)
 
     public fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant? = null): Boolean =
         environments.updateEnvironmentHeartbeat(environmentId, heartbeatAt ?: clock.now())

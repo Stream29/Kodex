@@ -21,7 +21,7 @@ internal expect class PlatformShellClient(
 ) : CoroutineScope, AutoCloseable {
     override val coroutineContext: CoroutineContext
 
-    suspend fun start(command: RawProcessCommand, markers: ShellMarkers? = null): ProcessSession
+    suspend fun start(command: RawProcessCommand): ProcessSession
 
     override fun close()
 }

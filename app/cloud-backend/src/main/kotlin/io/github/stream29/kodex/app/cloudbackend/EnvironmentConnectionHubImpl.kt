@@ -23,7 +23,6 @@ import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplay
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
-import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
 import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.websocket.CloseReason
 import kotlinx.coroutines.CancellationException
@@ -76,10 +75,11 @@ internal interface EnvironmentConnectionStore {
         discoveredShells: List<AutoDetectedShell>,
         hostDefaultShell: String?,
     ) {}
-    fun resolveShell(
+    fun resolveShellLaunch(
         environmentId: EnvironmentId,
-        requestedShell: String? = null,
-    ): ResolvedShellSpec = rejectBusiness(
+        requestedShell: String?,
+        command: String,
+    ): LoweredShellLaunch = rejectBusiness(
         BusinessErrorCode.SHELL_NOT_REGISTERED,
         "Shell catalog is unavailable for environment '${environmentId.value}'.",
     )
@@ -114,10 +114,11 @@ private class PostgresEnvironmentConnectionStore(private val store: PostgresDevi
     ) {
         store.syncAutoDetectedShells(environmentId, discoveredShells, hostDefaultShell)
     }
-    override fun resolveShell(
+    override fun resolveShellLaunch(
         environmentId: EnvironmentId,
         requestedShell: String?,
-    ): ResolvedShellSpec = store.resolveShell(environmentId, requestedShell)
+        command: String,
+    ): LoweredShellLaunch = store.resolveShellLaunch(environmentId, requestedShell, command)
 }
 
 /**
@@ -218,11 +219,12 @@ public class EnvironmentConnectionHub internal constructor(
         store?.onTerminalTerminated = { ref -> agentCliRegistry.revokeByTerminal(ref) }
     }
 
-    internal suspend fun resolveShell(
+    internal suspend fun resolveShellLaunch(
         environmentId: EnvironmentId,
-        requestedShell: String? = null,
-    ): ResolvedShellSpec = withContext(tokenStore.ioDispatcher) {
-        tokenStore.resolveShell(environmentId, requestedShell)
+        requestedShell: String?,
+        command: String,
+    ): LoweredShellLaunch = withContext(tokenStore.ioDispatcher) {
+        tokenStore.resolveShellLaunch(environmentId, requestedShell, command)
     }
 
     internal fun resolveEnvironmentName(environmentId: EnvironmentId): String {

@@ -4,7 +4,6 @@ import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
-import io.github.stream29.kodex.utils.shellclient.ResolvedShellHop
 import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
 import io.github.stream29.kodex.utils.shellclient.ShellKind
 import kotlinx.serialization.SerializationException
@@ -138,9 +137,7 @@ class EnvironmentControlFramesTest {
                     shellSpec = ResolvedShellSpec(
                         name = "bash",
                         kind = ShellKind.Bash,
-                        baseKind = ShellKind.Bash,
-                        baseExecutable = "/bin/bash",
-                        baseLogin = true,
+                        executable = "/bin/bash",
                     ),
                     login = true,
                     tty = false,
@@ -204,21 +201,10 @@ class EnvironmentControlFramesTest {
         val operations: List<EnvironmentOperation> = listOf(
             EnvironmentOperation.SpawnTerminal(
                 terminalId = terminalRef,
-                command = "ls -la",
+                command = "console.log(process.env.KODEX_CMD)",
                 workingDirectory = "/repo",
-                shellSpec = ResolvedShellSpec(
-                    name = "conda-ml",
-                    kind = ShellKind.Bash,
-                    baseKind = ShellKind.Bash,
-                    baseExecutable = "/bin/bash",
-                    baseLogin = true,
-                    hops = listOf(
-                        ResolvedShellHop(
-                            targetKind = ShellKind.Bash,
-                            script = "conda activate ml",
-                        ),
-                    ),
-                ),
+                shellSpec = ResolvedShellSpec("node", ShellKind.Node, "/usr/bin/node"),
+                env = mapOf("KODEX_CMD" to "SELECT '原文';\nSELECT 2;"),
             ),
             EnvironmentOperation.WriteTerminal(
                 terminalId = terminalRef,
@@ -256,6 +242,15 @@ class EnvironmentControlFramesTest {
             val decoded = EnvironmentControlJson.decodeFromString<EnvironmentOperation>(encoded)
             assertEquals(operation, decoded)
         }
+    }
+
+    @Test
+    fun spawnTerminalDefaultsToAnEmptyCommandEnvironment() {
+        val wire = """{"frame_type":"spawn_terminal","terminalId":"cli:1","command":"echo ok","workingDirectory":"/","shellSpec":{"name":"sh","kind":"sh","executable":"/bin/sh"}}"""
+        val operation = EnvironmentControlJson.decodeFromString<EnvironmentOperation>(wire) as EnvironmentOperation.SpawnTerminal
+        assertEquals(emptyMap(), operation.env)
+        val custom = operation.copy(env = mapOf("KODEX_CMD" to "echo original"))
+        assertTrue(""""env":{"KODEX_CMD":"echo original"}""" in EnvironmentControlJson.encodeToString<EnvironmentOperation>(custom))
     }
 
     @Test

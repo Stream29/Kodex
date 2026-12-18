@@ -24,7 +24,6 @@ import io.github.stream29.kodex.utils.shellclient.default
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -171,8 +170,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
         for (terminal in terminalsToCleanup) {
             terminal.killed = true
             terminal.stdinClosed = true
-            terminal.readyGate.completeExceptionally(CancellationException("Client agent disconnected"))
-            terminal.readyWatcherJob?.cancel()
             terminal.reporterJob?.cancel()
             processesToTerminate += terminal.process
         }
@@ -208,28 +205,22 @@ public actual class DefaultClientAgentExecutor internal constructor(
             )
         }
 
-        val effectiveShellSpec = if (operation.shellSpec.baseLogin == null) {
-            operation.shellSpec.copy(baseLogin = operation.login)
+        val mergedEnv = if (osPlatform == OsPlatform.Windows) {
+            // Windows treats case variants as the same variable, unlike Kotlin maps.
+            operation.env.filterKeys { key -> injectedEnv.keys.none { it.equals(key, ignoreCase = true) } } + injectedEnv
         } else {
-            operation.shellSpec
+            operation.env + injectedEnv
         }
-
-        // 0-hop Direct uses Layer 0 direct exec; 1+-hop Derived synchronously starts Layer 0 root process
-        // (failing fast on missing cwd / ENOENT) and runs Layer 1/2 handshake asynchronously.
         val process = shellClient.launchShellCommand(
-            shell = effectiveShellSpec,
+            shell = operation.shellSpec,
             command = operation.command,
             workingDirectory = resolvedWorkdir.physical,
-            environment = injectedEnv,
+            environment = mergedEnv,
             tty = operation.tty,
+            login = operation.login,
         )
 
-        val readyGate = CompletableDeferred<Unit>()
-        val managed = ManagedTerminal(
-            terminalId = operation.terminalId,
-            process = process,
-            readyGate = readyGate,
-        )
+        val managed = ManagedTerminal(operation.terminalId, process)
 
         val duplicate = processMutex.withLock {
             if (operation.terminalId in activeTerminals) {
@@ -247,23 +238,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
             )
         }
 
-        if (effectiveShellSpec.hops.isEmpty()) {
-            readyGate.complete(Unit)
-        } else {
-            managed.readyWatcherJob = ownerScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                try {
-                    process.awaitReady()
-                    readyGate.complete(Unit)
-                } catch (cancelled: CancellationException) {
-                    readyGate.completeExceptionally(cancelled)
-                    throw cancelled
-                } catch (failure: Exception) {
-                    managed.startupFailure = failure.safeClientAgentCause()
-                    readyGate.completeExceptionally(failure)
-                }
-            }
-        }
-
         val transport = terminalReportTransport
         managed.reporterJob = ownerScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
@@ -272,16 +246,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
                         terminalId = managed.terminalId,
                         process = process,
                         transport = transport,
-                        startupFailureProvider = { managed.startupFailure },
-                        awaitStartupSettled = {
-                            try {
-                                managed.readyGate.await()
-                            } catch (cancelled: CancellationException) {
-                                currentCoroutineContext().ensureActive()
-                            } catch (_: Exception) {
-                                // Startup failure is reported via startupFailureProvider.
-                            }
-                        },
                         isKilled = { managed.killed },
                         onGone = { killManagedTerminal(managed, fromReporter = true) },
                         heartbeatMillis = terminalReportHeartbeatMillis,
@@ -298,8 +262,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
             } finally {
                 withContext(NonCancellable) {
                     managed.stdinClosed = true
-                    managed.readyGate.completeExceptionally(CancellationException("Terminal ${managed.terminalId.value} exited"))
-                    managed.readyWatcherJob?.cancel()
                     evictTerminalIfSame(managed)
                 }
             }
@@ -320,8 +282,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
         var writeStarted = false
         try {
             managed.stdinMutex.withLock {
-                managed.ensureStdinOpen()
-                managed.readyGate.await()
                 managed.ensureStdinOpen()
                 if (operation.chars.isNotEmpty()) {
                     writeStarted = true
@@ -385,8 +345,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
         withContext(NonCancellable) {
             managed.killed = true
             managed.stdinClosed = true
-            managed.readyGate.completeExceptionally(CancellationException("Terminal ${managed.terminalId.value} was killed"))
-            managed.readyWatcherJob?.cancel()
             if (!fromReporter) {
                 managed.reporterJob?.cancel()
             }
@@ -607,7 +565,6 @@ public actual fun CoroutineScope.DefaultClientAgentExecutor(
 private class ManagedTerminal(
     val terminalId: EnvironmentTerminalRef,
     val process: ProcessSession,
-    val readyGate: CompletableDeferred<Unit>,
 ) {
     val stdinMutex: Mutex = Mutex()
 
@@ -617,10 +574,6 @@ private class ManagedTerminal(
     @Volatile
     var stdinClosed: Boolean = false
 
-    @Volatile
-    var startupFailure: String? = null
-
-    var readyWatcherJob: Job? = null
     var reporterJob: Job? = null
 
     fun isStdinUnavailable(): Boolean = killed || stdinClosed || process.exitCode.isCompleted

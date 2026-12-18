@@ -251,6 +251,8 @@ public sealed interface EnvironmentOperation {
         public val shellSpec: ResolvedShellSpec,
         public val login: Boolean = true,
         public val tty: Boolean = true,
+        /** Command-specific values such as KODEX_CMD. Dispatch-level injection takes precedence. */
+        public val env: Map<String, String> = emptyMap(),
     ) : EnvironmentOperation
 
     @Serializable
