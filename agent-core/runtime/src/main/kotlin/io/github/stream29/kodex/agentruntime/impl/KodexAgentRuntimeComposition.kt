@@ -145,6 +145,11 @@ import kotlin.uuid.Uuid
 
 private val logger = KotlinLogging.logger {}
 
+private fun TurnStopReason.abortReason(): TurnAbortReason = when (this) {
+    TurnStopReason.Cancelled -> TurnAbortReason.Cancelled
+    is TurnStopReason.Failed -> TurnAbortReason.Failed
+}
+
 internal fun PendingAwaitRecord.matches(command: TurnControl.BuiltinAwaitEvent): Boolean =
     callId == command.callId && awaitId == command.awaitId
 
@@ -635,7 +640,7 @@ private class ComposedRuntime(
         code: String,
         message: String,
         stopCommandId: String? = null,
-        cancelled: Boolean = false,
+        abortReason: TurnAbortReason? = null,
     ) {
         val frontier = host.currentFrontier()
         val pending = storage.getStateAndPendingAt(frontier.revertClock, frontier.mainTrackIndex).pending
@@ -665,7 +670,7 @@ private class ComposedRuntime(
             add(
                 StableError(
                     message, stopCommandId, frontier.turnClock.value, frontier.revertClock.value,
-                    abortReason = if (cancelled) TurnAbortReason.Cancelled else null,
+                    abortReason = abortReason,
                 ),
             )
         }
@@ -713,7 +718,7 @@ private class ComposedRuntime(
         val id = leaseId.stopSettlementId()
         failActiveTurn(
             host, leaseId, id, if (cancelled) "stop" else "fail_turn",
-            if (cancelled) "CANCELLED" else "EXECUTION_FAILED", reason.settlementMessage(), id, cancelled,
+            if (cancelled) "CANCELLED" else "EXECUTION_FAILED", reason.settlementMessage(), id, reason.abortReason(),
         )
     }
 
@@ -1134,7 +1139,7 @@ private class ComposedRuntime(
                                         code = if (command.reason == TurnStopReason.Cancelled) "CANCELLED" else "EXECUTION_FAILED",
                                         message = command.message,
                                         stopCommandId = command.commandId,
-                                        cancelled = command.reason == TurnStopReason.Cancelled,
+                                    abortReason = command.reason.abortReason(),
                                     )
                                 } else {
                                     host.acp.terminating(frontier.revertClock) { Unit }

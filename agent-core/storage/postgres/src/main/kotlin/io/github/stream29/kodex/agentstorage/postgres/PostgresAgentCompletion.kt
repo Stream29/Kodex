@@ -8,7 +8,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.agentstorage.contract.executionPositionInGroup
 import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
@@ -204,13 +203,6 @@ public fun JdbcTransaction.markAgentCompletedInTransaction(
     val id = jdbc.appendExecutionDecision(agentId, marker)
     publishCompletionInTx(schema, source, id, outcome, reason, pgClockTimestamp())
     return PostgresAgentCompletion(outcome, true, eventId)
-}
-
-/** The caller has locked a child row. An accepted input supersedes its previous result. */
-public fun Connection.resumeCompletedChild(agentId: AgentId): Boolean {
-    if (readAgentState(agentId) !is AgentState.Completed) return false
-    appendExecutionDecision(agentId, StableResume())
-    return true
 }
 
 /** Advances the root catalog's updated timestamp after an index-only commit. */

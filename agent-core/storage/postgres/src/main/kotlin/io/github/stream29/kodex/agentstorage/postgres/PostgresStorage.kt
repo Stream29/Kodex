@@ -1629,10 +1629,9 @@ public class PostgresAgentStorage private constructor(
 
     /**
      * Unified write-lock first settlement for AskUser (§二.3):
-     * - Locks `Tree(root)` Shared -> ascending `(parent, agentId)` so subagent soft-reopen never
-     *   inverts parent FK lock order.
+     * - Locks `Tree(root)` Shared and the asking Agent's row. No delivery targets its parent.
      * - Transitions `Pending -> Answered(response, ts, resolvedEpoch = locked.revertClock)`.
-     * - Unarchives the root or records a reopen on the completed subagent timeline.
+     * - Unarchives an archived root without moving the execution position of any Agent.
      * - Emits `DynamicEventId.Resolved(agentId, locked.revertClock, askId)` via the unified ledger
      *   (which writes the Owner outbox iff `SteerTurn`, never via dedicated `askUserAnswerSteer`!).
      */
@@ -1642,7 +1641,7 @@ public class PostgresAgentStorage private constructor(
         timestamp: Instant,
         expectedRevertClock: RevertClock?,
         persistEffects: JdbcTransaction.(AskUserEntry, RevertClock) -> Unit,
-    ): AskUserEntry = writeTimeline(lockParentAscending = true) { locked ->
+    ): AskUserEntry = writeTimeline(lockParentAscending = false) { locked ->
         expectedRevertClock?.let { checkRevertClock(it, locked.revertClock) }
         val entries = latestAskUserEntries(sqlAgentId).toMutableList()
         val position = entries.indexOfFirst { it.askId == askId }
@@ -1655,7 +1654,6 @@ public class PostgresAgentStorage private constructor(
             answer = AskUserAnswer(response, normalizedTimestamp, resolvedEpoch = locked.revertClock),
         )
         entries[position] = answered
-        if (!locked.isRoot) waitConnection.resumeCompletedChild(agentId)
         val outcome = appendBatch(
             sqlAgentId = sqlAgentId,
             locked = locked,

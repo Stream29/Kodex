@@ -443,6 +443,8 @@ dependencies {
     implementation(libs.opentelemetry.sdk)
     implementation(libs.opentelemetry.exporter.otlp)
     implementation(libs.opentelemetry.extension.kotlin)
+    testImplementation(project(":agent-core-execution-test"))
+    testImplementation(project(":agent-core-turn-in-memory"))
 }
 
 private fun ShadowJar.configureCloudBackendFatJar(classifier: String, releaseVersion: Provider<String>) {

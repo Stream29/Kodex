@@ -25,7 +25,6 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockA
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readRootName
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readAgentName
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.renameRoot
-import io.github.stream29.kodex.agentstorage.postgres.rootAgentIdSql
 import io.github.stream29.kodex.agentstorage.postgres.unarchiveAgentIfArchived
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.setDefaultRootName
@@ -43,7 +42,6 @@ import io.github.stream29.kodex.agentstorage.postgres.latestAskUserEntries
 import io.github.stream29.kodex.agentstorage.postgres.pendingAskSql
 import io.github.stream29.kodex.agentstorage.postgres.markAgentCompletedInTransaction
 import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
-import io.github.stream29.kodex.agentstorage.postgres.resumeCompletedChild
 import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
 import io.github.stream29.kodex.agentstorage.postgres.touchSessionCatalogTimestamp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -280,135 +278,55 @@ public class PostgresKodexSessionRepository internal constructor(
         require(admitTimeout.isFinite() && admitTimeout.isPositive()) {
             "admitTimeout must be finite and positive: $admitTimeout"
         }
-        currentCoroutineContext().ensureActive()
+        val isRoot = withContext(dispatcher) {
+            requireOpen()
+            try {
+                database.jdbcDataSource.connection.use { jdbc ->
+                    jdbc.prepareStatement("SELECT parent_agent_id IS NULL FROM agents WHERE agent_id = ?").use { stmt ->
+                        stmt.setInt(1, agentId.value)
+                        stmt.executeQuery().use { rows -> if (rows.next()) rows.getBoolean(1) else null }
+                    }
+                }
+            } catch (error: SQLException) {
+                throw database.mapJdbcFailure(error)
+            }
+        } ?: return null
+        if (!isRoot) {
+            // Release the pre-read connection before queue I/O. The worker owns child history.
+            val admission = withTimeout(admitTimeout) { admit() }
+            return InteractiveControlAdmissionResult(admission = admission, unarchivedSession = false)
+        }
+
         val result = withContext(dispatcher) {
             requireOpen()
-            var lastDrift: LockOrderDriftException? = null
-            var outcome: InteractiveControlAdmissionResult? = null
-            var completed = false
-            for (attempt in 0 until 16) {
-                try {
-                    val conn = try {
-                        database.jdbcDataSource.connection
-                    } catch (error: SQLException) {
-                        throw database.mapJdbcFailure(error)
+            try {
+                database.jdbcDataSource.connection.use { jdbc ->
+                    jdbc.autoCommit = false
+                    var committed = false
+                    try {
+                        jdbc.acquireSessionTreeSharedLock(agentId)
+                        val revertClock = jdbc.prepareStatement(
+                            "SELECT revert_clock FROM agents WHERE agent_id = ? AND parent_agent_id IS NULL FOR NO KEY UPDATE",
+                        ).use { stmt ->
+                            stmt.setInt(1, agentId.value)
+                            stmt.executeQuery().use { rows -> if (rows.next()) rows.getLong(1) else null }
+                        } ?: return@use null
+                        val currentEpoch = control.targetEpoch?.let { it.value == revertClock } ?: true
+                        val admission = withTimeout(admitTimeout) { admit() }
+                        val unarchived = admission == ControlAdmission.Accepted && currentEpoch &&
+                            jdbc.unarchiveAgentIfArchived(agentId)
+                        jdbc.commit()
+                        committed = true
+                        InteractiveControlAdmissionResult(admission = admission, unarchivedSession = unarchived)
+                    } finally {
+                        if (!committed) runCatching { jdbc.rollback() }
                     }
-                    outcome = conn.use { jdbc ->
-                        val previousAutoCommit = try {
-                            jdbc.autoCommit.also { jdbc.autoCommit = false }
-                        } catch (error: SQLException) {
-                            throw database.mapJdbcFailure(error)
-                        }
-                        var committed = false
-                        try {
-                            // Unlocked pre-read of (root_agent_id, parent_agent_id) to plan Level 1 & Level 2 locks.
-                            val pre = try {
-                                jdbc.prepareStatement(
-                                    "SELECT ${rootAgentIdSql("a.agent_id")}, parent_agent_id FROM agents a WHERE agent_id = ?",
-                                ).use { stmt ->
-                                    stmt.setInt(1, agentId.value)
-                                    stmt.executeQuery().use { rs ->
-                                        if (!rs.next()) null else {
-                                            val r = AgentId(rs.getInt(1))
-                                            val p = rs.getInt(2).let { id -> if (rs.wasNull()) null else AgentId(id) }
-                                            r to p
-                                        }
-                                    }
-                                }
-                            } catch (error: SQLException) {
-                                throw database.mapJdbcFailure(error)
-                            } ?: return@use null
-                            val (preRoot, preParent) = pre
-                            val observedRoot = preParent == null
-
-                            // Level 1: Shared tree lock.
-                            try {
-                                jdbc.acquireSessionTreeSharedLock(preRoot)
-                            } catch (error: SQLException) {
-                                throw database.mapJdbcFailure(error)
-                            }
-
-                            // Level 2: Ascending agent locks:
-                            // Lock the target for update and protect its parent relationship.
-                            var lockedRootId: AgentId? = null
-                            var lockedParentId: AgentId? = null
-                            var currentEpoch = false
-                            var foundTarget = false
-                            val toLock = if (observedRoot) {
-                                listOf(agentId to "FOR NO KEY UPDATE")
-                            } else {
-                                listOf(preParent to "FOR KEY SHARE", agentId to "FOR NO KEY UPDATE")
-                                    .sortedBy { it.first.value }
-                            }
-                            try {
-                                for ((lockId, clause) in toLock) {
-                                    jdbc.prepareStatement(
-                                        "SELECT ${rootAgentIdSql("a.agent_id")}, parent_agent_id, a.revert_clock FROM agents a WHERE agent_id = ? $clause",
-                                    ).use { stmt ->
-                                        stmt.setInt(1, lockId.value)
-                                        stmt.executeQuery().use { rs ->
-                                            if (rs.next() && lockId == agentId) {
-                                                foundTarget = true
-                                            currentEpoch = control.targetEpoch?.let { it.value == rs.getLong(3) } ?: true
-                                                lockedRootId = AgentId(rs.getInt(1))
-                                                lockedParentId = rs.getInt(2).let { id -> if (rs.wasNull()) null else AgentId(id) }
-                                            }
-                                        }
-                                    }
-                                }
-                            } catch (error: SQLException) {
-                                throw database.mapJdbcFailure(error)
-                            }
-                            if (!foundTarget) return@use null
-                            if (lockedRootId != preRoot || lockedParentId != preParent) {
-                                throw LockOrderDriftException("Agent $agentId hierarchy drifted during interactive control admission.")
-                            }
-
-                            // Bounded TurnStore admission under durable locks; never borrows a second PG connection.
-                            val admission = withTimeout(admitTimeout) {
-                                admit()
-                            }
-
-                            var resumed = false
-                            var unarchived = false
-                            try {
-                                if (admission == ControlAdmission.Accepted && currentEpoch) {
-                                    if (observedRoot) {
-                                        unarchived = jdbc.unarchiveAgentIfArchived(agentId)
-                                    } else if (control is TurnControl.Steer) {
-                                        resumed = jdbc.resumeCompletedChild(agentId)
-                                    }
-                                }
-                                jdbc.commit()
-                                committed = true
-                            } catch (error: SQLException) {
-                                throw database.mapJdbcFailure(error)
-                            }
-
-                            InteractiveControlAdmissionResult(
-                                admission = admission,
-                                resumedAgent = resumed,
-                                unarchivedSession = unarchived,
-                            )
-                        } finally {
-                            if (!committed) {
-                                runCatching { jdbc.rollback() }
-                            }
-                            runCatching { jdbc.autoCommit = previousAutoCommit }
-                        }
-                    }
-                    completed = true
-                    break
-                } catch (drift: LockOrderDriftException) {
-                    lastDrift = drift
                 }
+            } catch (error: SQLException) {
+                throw database.mapJdbcFailure(error)
             }
-            if (!completed) throw checkNotNull(lastDrift)
-            outcome
         }
-        if (result != null && (result.resumedAgent || result.unarchivedSession)) {
-            publishCatalogChange()
-        }
+        if (result?.unarchivedSession == true) publishCatalogChange()
         return result
     }
 
@@ -576,7 +494,7 @@ public class PostgresKodexSessionRepository internal constructor(
                         if (collectTreeDeletionPlan(rootAgentId) != plan) {
                             throw LockOrderDriftException("Session $rootAgentId tree state drifted before exclusive lock.")
                         }
-                        // Interactive admission and durable beginTurn take the shared tree lock.
+                        // Root admission and durable beginTurn take the shared tree lock.
                         // Check the confirmed descendants before retiring events or deleting rows.
                         val children = plan.agentIds - rootAgentId
                         if (children.isNotEmpty() && runBlocking {

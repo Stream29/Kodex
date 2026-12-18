@@ -60,7 +60,7 @@ public class AgentControlSubmission(
     }
 
     /**
-     * Admits [command] for an Agent whose existence was already verified under an outer lock
+     * Admits [command] for an Agent whose existence was already verified by the caller
      * (such as `SessionApplicationService.admitInteractiveControl`), skipping a redundant
      * [AgentReadService.getAgentRecord] lookup while preserving admission checks, queue-observation
      * stripping, and [observeEnqueue].

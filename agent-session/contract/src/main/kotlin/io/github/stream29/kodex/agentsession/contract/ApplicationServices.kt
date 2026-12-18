@@ -50,21 +50,11 @@ public data class SessionArchiveResult(
     public val changed: Boolean,
 )
 
-/**
- * Result of an explicit interactive turn-control admission (`submit` / `resume`) executed under
- * the session tree and agent row locks.
- */
+/** Queue admission and any resulting root Session unarchive. */
 public data class InteractiveControlAdmissionResult(
     public val admission: ControlAdmission,
-    public val resumedAgent: Boolean = false,
     public val unarchivedSession: Boolean = false,
 ) {
-    init {
-        require(!(resumedAgent && unarchivedSession)) {
-            "Child resumption and root unarchive are mutually exclusive."
-        }
-    }
-
     /** True iff this call performed the initial admission of the command ID within the dedup window. */
     public val firstAdmission: Boolean get() = admission == ControlAdmission.Accepted
 }
@@ -110,17 +100,13 @@ public interface SessionApplicationService : AgentReadService {
     public suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveResult?
 
     /**
-     * Executes an explicit interactive turn-control admission (`submit` / `resume`) while holding
-     * the session tree lock and the durable lock on [agentId].
+     * Admits `submit` / `resume` to the TurnStore within [admitTimeout]. Returns `null` for a
+     * missing Agent. The worker advances execution only when it consumes `:controls`.
      *
-     * The [admit] callback must invoke only a bounded TurnStore admission bounded by [admitTimeout]
-     * without borrowing a nested database connection. Only when [admit] returns
-     * [ControlAdmission.Accepted] (first admission, never [ControlAdmission.AlreadyAccepted] or
-     * [ControlAdmission.PayloadConflict]) does this transaction perform the entity-scoped reversal:
-     * unarchiving a root Session or accepting new input for a completed child.
-     * A Resume command is only a request until the runner validates its epoch and replay context.
-     *
-     * Returns `null` if [agentId] does not exist when the lock is acquired.
+     * For a child, [admit] runs without database locks or a transaction. For a root, it runs
+     * under the tree and root row locks and must not borrow another database connection.
+     * Only a first admission ([ControlAdmission.Accepted]) with a matching or unspecified
+     * target epoch can unarchive the root (`Root.Archived -> Root.Active`).
      */
     public suspend fun admitInteractiveControl(
         agentId: AgentId,

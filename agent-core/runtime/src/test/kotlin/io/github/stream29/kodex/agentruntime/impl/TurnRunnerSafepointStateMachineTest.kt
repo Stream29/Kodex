@@ -18,8 +18,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
@@ -40,7 +42,9 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.contract.stopSettlementId
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
@@ -62,6 +66,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 
 private val defaultTurnRunnerSeeds: List<Long> = (1L..100L).toList()
 
@@ -74,6 +81,34 @@ val turnRunnerSafepointStateMachineTest by testSuite {
     } closeWith {
         catalog.close()
         scope.cancel()
+    }
+
+    test("throw during sampling settles the active lease as failed, not cancelled") {
+        val reason = TurnStopReason.Failed("stop this run")
+        val sut = createTurnRunnerSut(infra(), reason)
+        try {
+            sut.apply(TurnRunnerAction.EnqueueSteer("start"))
+            sut.apply(TurnRunnerAction.Drain(cancelPoint = CancelPoint.DuringSample))
+            assertEquals(StepOutcome.Cancelled, sut.lastOutcome)
+            sut.assertFailedStop(reason.message)
+        } finally {
+            sut.close()
+        }
+    }
+
+    test("watchdog FailTurn persists the original throw and acknowledges its command") {
+        val sut = createTurnRunnerSut(infra())
+        try {
+            val reason = TurnStopReason.Failed("failed before lease expiry")
+            val id = TurnLeaseId("expired").stopSettlementId()
+            val command = TurnControl.FailTurn(id, sut.storage.currentHead().revertClock, reason.message, reason = reason)
+            assertEquals(ControlAdmission.Accepted, sut.rawStore.enqueueControl(testAgent, command))
+            sut.runtime.drainControls()
+            assertEquals(id, sut.assertFailedStop(reason.message).stopCommandId)
+            assertEquals(listOf(id), sut.store.consumed)
+        } finally {
+            sut.close()
+        }
     }
 
     test("explicit child resume is recorded once by the consumer after replay validation") {
@@ -686,7 +721,24 @@ private class SampleController {
     var nextOutcome: SampleOutcome = SampleOutcome.Finish
 }
 
-private fun createTurnRunnerSut(infra: SharedTestInfra): TurnRunnerSut {
+private suspend fun TurnRunnerSut.assertFailedStop(message: String): StableError {
+    val head = storage.currentHead()
+    val errors = storage.getCommitsIn(0..head.headIndex, setOf(AgentCommitType.Error), head.revertClock)
+    val error = assertIs<StableError>(errors.single().commit)
+    assertEquals(message, error.message)
+    assertEquals(TurnAbortReason.Failed, error.abortReason)
+    assertFalse(error.wasCancelled)
+    assertFalse(error.modelVisible)
+    assertEquals(AgentState.Completed.Failure(message, false), storage.getStateAt(head.revertClock, head.headIndex))
+    assertEquals(listOf(assertNotNull(error.stopCommandId) to "EXECUTION_FAILED"), store.recordedErrors)
+    assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent))
+    return error
+}
+
+private fun createTurnRunnerSut(
+    infra: SharedTestInfra,
+    sampleStopReason: TurnStopReason = TurnStopReason.Cancelled,
+): TurnRunnerSut {
     val now = AtomicLong(1_000L)
     val rawStore = InMemoryTurnStore(nowMs = now::get)
     val hookedStore = HookedTurnStore(rawStore)
@@ -700,7 +752,7 @@ private fun createTurnRunnerSut(infra: SharedTestInfra): TurnRunnerSut {
             controller.cancelDuringSample = false
             val active = rawStore.getTurnState(testAgent) as? TurnState.Active
             if (active != null) {
-                rawStore.signalCancel(testAgent, active.leaseId)
+                rawStore.signalCancel(testAgent, active.leaseId, sampleStopReason)
             }
             awaitCancellation()
         }
