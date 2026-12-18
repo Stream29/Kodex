@@ -25,13 +25,10 @@ import io.github.stream29.kodex.app.schedules.*
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogActions
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
-import io.github.stream29.kodex.app.ui.UiTextInput
 import io.github.stream29.kodex.cli.components.*
-import io.github.stream29.kodex.cli.history.WrappedHistoryText
 import io.github.stream29.kodex.cli.sessioncatalog.HostOverlaySlot
 import io.github.stream29.kodex.cli.sessioncatalog.MosaicCatalogOrigin
 import io.github.stream29.kodex.cli.sessioncatalog.visiblePathText
-import io.github.stream29.kodex.cli.settings.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 import kotlinx.coroutines.Deferred
@@ -245,9 +242,13 @@ private class SchedulesRenderer(
                             }
                         }
                         is ScheduleRowTarget.Item -> {
+                            val schedule = checkNotNull(item)
                             action("Edit…") {
                                 openOverlay.value()
                                 dialog = ScheduleDialog(target, it.title, checkNotNull(it.visibleItem(target.id)), false)
+                            }
+                            action(schedule.toggleLabel) {
+                                model.submitScheduleMutation(target.rootAgentId, target.id, schedule.toggleMutation())
                             }
                             action("Delete…") {
                                 openOverlay.value()
@@ -273,7 +274,7 @@ private class SchedulesRenderer(
                 if (error == null) dismiss()
             } }
             if (live || receipt != null || error != null) {
-                ScheduleMutationDialog(opening, receipt != null, error, live, ::dismiss) { mutation ->
+                ScheduleMutationDialog(opening.item, opening.sessionTitle, opening.deleting, receipt != null, error, live, ::dismiss) { mutation ->
                     if (dialog === opening && receipt == null) {
                         error = null
                         receipt = model.submitScheduleMutation(opening.target.rootAgentId, opening.target.id, mutation)
@@ -346,7 +347,8 @@ private fun ScheduleMetadata(value: String) {
 private fun ScheduleItemMetadata(item: ScheduleItem, width: Int) {
     if (width <= 0) return
     val period = item.periodLabel.visiblePathText()
-    val next = scheduleTriggerTimeLabel(item.nextTriggerAt)
+    val next = scheduleTriggerTimeLabel(item)
+    ScheduleMetadata(item.message.trimStart().lineSequence().first().terminalDiagnosticText().visiblePathText())
     if (period.terminalCellWidth() + next.terminalCellWidth() + 1 <= width) {
         Row(Modifier.fillMaxWidth()) {
             ScheduleMetadata(period)
@@ -354,7 +356,7 @@ private fun ScheduleItemMetadata(item: ScheduleItem, width: Int) {
             ScheduleMetadata(next)
         }
     } else {
-        ScheduleMetadata(period)
+        for (line in period.wrapToTerminalWidth(width)) ScheduleMetadata(line)
         for (line in next.wrapToTerminalWidth(width)) {
             Row(Modifier.fillMaxWidth()) {
                 Spacer(Modifier.weight(1f))
@@ -373,68 +375,6 @@ private sealed interface ScheduleRowTarget {
 
 private class ScheduleMenu(val target: ScheduleRowTarget, val origin: MosaicCatalogOrigin)
 private class ScheduleDialog(val target: ScheduleRowTarget.Item, val sessionTitle: String, val item: ScheduleItem, val deleting: Boolean)
-
-@Composable
-private fun BoxScope.ScheduleMutationDialog(
-    opening: ScheduleDialog, pending: Boolean, actionError: String?, live: Boolean,
-    onDismiss: () -> Unit, onSubmit: (ScheduleMutation) -> Unit,
-) {
-    var draft by remember { mutableStateOf(ScheduleEditDraft.from(opening.item)) }
-    val modes = rememberTuiDropdownState()
-    val result = remember(draft) { if (opening.deleting) null else runCatching { draft.changesFrom(opening.item) } }
-    val changes = result?.getOrNull()
-    val canSubmit = live && !pending && (opening.deleting || changes?.changed == true)
-    SettingsModalDialogFrame(
-        if (opening.deleting) "Delete schedule" else "Edit schedule", if (opening.deleting) 56 else 60,
-        onDismiss, scrollContent = true, content = {
-            if (opening.deleting) {
-                WrappedHistoryText("Delete “${opening.item.title().visiblePathText()}” from ${opening.sessionTitle.visiblePathText()}?")
-            } else {
-                UiTextInput(draft.description, { draft = draft.copy(description = it) }, "Description", autoFocus = true, enabled = !pending)
-                SettingsDropdownField("Trigger type", draft.mode.scheduleLabel(), modes, enabled = !pending)
-                key(draft.mode) {
-                    when (draft.mode) {
-                        ScheduleEditMode.At -> UiTextInput(draft.at, { draft = draft.copy(at = it) }, "ISO-8601 instant", enabled = !pending)
-                        ScheduleEditMode.DelaySeconds -> UiTextInput(
-                            draft.delaySeconds, { draft = draft.copy(delaySeconds = it) }, "Seconds from save", enabled = !pending,
-                        )
-                        ScheduleEditMode.Cron -> {
-                            UiTextInput(draft.cron, { draft = draft.copy(cron = it) }, "Cron expression", enabled = !pending)
-                            WrappedHistoryText("5 fields, evaluated in the backend time zone.")
-                        }
-                    }
-                }
-                result?.exceptionOrNull()?.let {
-                    WrappedHistoryText(it.message ?: it.toString(), color = TuiTheme.colorScheme.error)
-                }
-            }
-            actionError?.let { WrappedHistoryText(it.terminalDiagnosticText(), color = TuiTheme.colorScheme.error) }
-            TuiDialogActionRow(Modifier.fillMaxWidth()) {
-                SettingsActionButton("Cancel", enabled = !pending, autoFocus = opening.deleting, onClick = onDismiss)
-                if (opening.deleting) {
-                    SettingsDangerButton(if (pending) "Deleting…" else "Delete", enabled = canSubmit) {
-                        onSubmit(ScheduleMutation.Delete)
-                    }
-                } else {
-                    SettingsPrimaryButton(if (pending) "Saving…" else "Save", enabled = canSubmit) {
-                        changes?.takeIf { it.changed }?.let { onSubmit(ScheduleMutation.Edit(it.trigger, it.description)) }
-                    }
-                }
-            }
-        },
-    )
-    if (!opening.deleting && !pending) TuiDropdownMenu(
-        dropdownState = modes, options = ScheduleEditMode.entries, selected = draft.mode,
-        optionLabel = { it.scheduleLabel() }, onSelect = { draft = draft.copy(mode = it) },
-        backgroundColor = TuiTheme.colorScheme.surfaceContainer,
-    )
-}
-
-private fun ScheduleEditMode.scheduleLabel() = when (this) {
-    ScheduleEditMode.At -> "One-shot at"
-    ScheduleEditMode.DelaySeconds -> "Delay seconds"
-    ScheduleEditMode.Cron -> "Cron"
-}
 
 private fun SchedulesCatalogState.locateSession(rootAgentId: AgentId): Pair<String, ScheduleSessionGroup>? {
     for (environment in groups) for (directory in environment.directories) {

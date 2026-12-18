@@ -5,10 +5,32 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogState
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
+import io.github.stream29.kodex.app.ui.UiEditor
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
+import io.github.stream29.kodex.cli.settings.SubmitKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
+
+@Composable
+public actual fun ScheduleMessageInput(message: String, enabled: Boolean, onChange: (String) -> Unit) {
+    var cursor by remember { mutableIntStateOf(message.length) }
+    UiEditor(
+        text = message,
+        cursorOffset = cursor.coerceIn(0, message.length),
+        onChange = { text, offset ->
+            cursor = offset
+            onChange(text)
+            null
+        },
+        onSubmit = { _, _ -> },
+        label = "Message",
+        enabled = enabled,
+        multiline = true,
+        maximumLines = 4,
+        submitKey = SubmitKey.CtrlEnter,
+    )
+}
 
 public actual fun scheduleSessionMenu(
     session: ScheduleSessionGroup,

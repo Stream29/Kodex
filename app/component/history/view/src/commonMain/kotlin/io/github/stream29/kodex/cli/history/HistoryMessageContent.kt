@@ -161,7 +161,8 @@ internal fun HistoryMessageContentInternal(
             is StableAskUserEvent -> error("StableAskUserEvent is rendered by RequestUserInputHistoryItemViewModel.")
             is StableScheduleEvent -> {
                 heading("Schedule #${event.scheduleId}", HistoryHeadingRole.Default)
-                if (event.description.isNotBlank()) body(event.description, false)
+                if (event.description.isNotBlank() && event.description != event.promptText) body(event.description, true)
+                if (event.promptText.isNotBlank()) body(event.promptText, false)
             }
             is StableSubagentCreatedEvent -> {
                 val title = subagentCardTitle(event.childAgentId, event.childName, completed = false)

@@ -790,7 +790,7 @@ public class PostgresAgentStorage private constructor(
                                 val ids = parsed.getValue(draft).getOrThrow()
                                 if (ids.isEmpty()) emptyList() else validateWaitTargets(
                                     ids, builtinAuthorizer(locked), checkNotNull(targetLocks),
-                                ).also { it.firstReadyOrThrow() }
+                                )
                             } catch (error: DynamicEventException) {
                                 return@map PendingInvalidToolCall(
                                     draft.callId, draft.intent.itemId,

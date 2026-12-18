@@ -12,11 +12,15 @@ private val truthLaterInstant = Instant.parse("2030-06-01T09:30:00Z")
 val schedulesDraftTruthTableTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     val baseInstant = truthBaseInstant
     val laterInstant = truthLaterInstant
+    val daily = "CRON_TZ=Asia/Shanghai 0 9 * * *"
+    val oneShot = ScheduleItem(1L, "Check build", "Review the build log.", null, baseInstant)
+    val recurring = ScheduleItem(2L, "Daily digest", "Summarize changes.\nInclude links.", daily, baseInstant)
     test("ScheduleEditDraft.from initializes mode and fields from one-shot vs recurring item") {
-        val oneShot = ScheduleItem(1L, "Check build", null, baseInstant)
         assertEquals(
             ScheduleEditDraft(
                 description = "Check build",
+                message = "Review the build log.",
+                enabled = true,
                 mode = ScheduleEditMode.At,
                 at = baseInstant.toString(),
                 delaySeconds = "",
@@ -25,28 +29,74 @@ val schedulesDraftTruthTableTest by testSuite(compartment = { TestCompartment.Co
             ScheduleEditDraft.from(oneShot),
         )
 
-        val recurring = ScheduleItem(2L, "Daily digest", "0 9 * * *", baseInstant)
         assertEquals(
             ScheduleEditDraft(
                 description = "Daily digest",
+                message = "Summarize changes.\nInclude links.",
+                enabled = true,
                 mode = ScheduleEditMode.Cron,
                 at = baseInstant.toString(),
                 delaySeconds = "",
-                cron = "0 9 * * *",
+                cron = daily,
             ),
             ScheduleEditDraft.from(recurring),
         )
     }
 
+    test("Paused schedules keep the original one-shot instant or an empty cron instant without advertising a next fire") {
+        assertTrue(scheduleTriggerTimeLabel(oneShot, baseInstant).startsWith("Next Today "))
+        for (item in listOf(oneShot.copy(enabled = false), recurring.copy(enabled = false, nextTriggerAt = null))) {
+            val draft = ScheduleEditDraft.from(item)
+            assertFalse(draft.enabled)
+            assertEquals(item.message, draft.message)
+            assertEquals(if (item.cron == null) ScheduleEditMode.At else ScheduleEditMode.Cron, draft.mode)
+            assertEquals(if (item.cron == null) baseInstant.toString() else "", draft.at)
+            assertEquals(item.cron.orEmpty(), draft.cron)
+            assertEquals("Paused", scheduleTriggerTimeLabel(item, baseInstant))
+            assertNull(draft.validationError())
+            assertFalse(draft.changesFrom(item).changed)
+            assertEquals(ScheduleMutation.Edit(message = "Revised"), draft.copy(message = "Revised").changesFrom(item))
+            assertEquals(ScheduleMutation.Edit(enabled = true), draft.copy(enabled = true).changesFrom(item))
+            assertEquals("Resume", item.toggleLabel)
+            assertEquals(ScheduleMutation.Edit(enabled = true), item.toggleMutation())
+        }
+    }
+
+    test("Period labels include the cron time zone and keep unsupported patterns verbatim") {
+        assertEquals("Daily 09:00 (Asia/Shanghai)", recurring.periodLabel)
+        assertEquals("Once", oneShot.periodLabel)
+        assertEquals("Mon 09:00 (UTC)", schedulePeriodLabel("CRON_TZ=UTC 0 9 * * Mon"))
+        assertEquals("Mon 09:00 (+08:00)", schedulePeriodLabel("CRON_TZ=+08:00 0 9 * * 1"))
+        assertEquals("Hourly (Asia/Shanghai)", schedulePeriodLabel("CRON_TZ=Asia/Shanghai 0 * * * *"))
+        assertEquals("Hourly at :05 (UTC)", schedulePeriodLabel("CRON_TZ=UTC 5 * * * *"))
+        for (cron in listOf("CRON_TZ=UTC 0 9 * * 1-5", "0 9 * * *")) {
+            assertEquals("Cron: $cron", schedulePeriodLabel(cron))
+        }
+    }
+
+    test("Blank descriptions and messages cannot be submitted") {
+        for (item in listOf(oneShot, recurring)) {
+            val draft = ScheduleEditDraft.from(item)
+            for (invalid in listOf(draft.copy(description = " \t"), draft.copy(message = " \n"), draft.copy(message = ""))) {
+                assertNotNull(invalid.validationError())
+                assertFailsWith<IllegalArgumentException> { invalid.changesFrom(item) }
+            }
+        }
+    }
+
     test("validationError validates only the active mode across At, DelaySeconds, and Cron") {
+        val at = ScheduleEditDraft.from(oneShot)
+        val delay = at.copy(mode = ScheduleEditMode.DelaySeconds)
+        val cron = ScheduleEditDraft.from(recurring)
         // Valid inputs per mode even when inactive mode fields are invalid.
         val validDrafts = listOf(
-            ScheduleEditDraft("d", ScheduleEditMode.At, "2030-05-01T12:00:00Z", "bad", "bad cron"),
-            ScheduleEditDraft("d", ScheduleEditMode.At, "  2030-05-01T12:00:00+08:00  ", "-1", ""),
-            ScheduleEditDraft("d", ScheduleEditMode.DelaySeconds, "not-an-instant", "1", "bad cron"),
-            ScheduleEditDraft("d", ScheduleEditMode.DelaySeconds, "", " 3600 ", "99 * * * *"),
-            ScheduleEditDraft("d", ScheduleEditMode.Cron, "bad", "0", "*/5 * * * *"),
-            ScheduleEditDraft("d", ScheduleEditMode.Cron, "", "-5", "  0 9 * * Mon  "),
+            at.copy(delaySeconds = "bad", cron = "bad cron"),
+            at.copy(at = "  2030-05-01T12:00:00+08:00  ", delaySeconds = "-1"),
+            delay.copy(at = "not-an-instant", delaySeconds = "1", cron = "bad cron"),
+            delay.copy(at = "", delaySeconds = " 3600 ", cron = "99 * * * *"),
+            cron.copy(at = "bad", delaySeconds = "0", cron = "CRON_TZ=UTC */5 * * * *"),
+            cron.copy(at = "", delaySeconds = "-5", cron = "  CRON_TZ=Asia/Shanghai  0 9 * * Mon  "),
+            cron.copy(cron = "CRON_TZ=Unknown/Zone 0 9 * * *"),
         )
         for (draft in validDrafts) {
             assertNull(draft.validationError(), "Expected valid draft: $draft")
@@ -54,29 +104,47 @@ val schedulesDraftTruthTableTest by testSuite(compartment = { TestCompartment.Co
 
         // Invalid At drafts.
         for (badAt in listOf("", "   ", "2030-05-01", "2030-05-01T12:00:00", "not-a-date")) {
-            val err = ScheduleEditDraft("d", ScheduleEditMode.At, badAt, "10", "0 9 * * *").validationError()
+            val err = at.copy(at = badAt).validationError()
             assertNotNull(err, "Expected invalid At for '$badAt'")
             assertTrue("ISO-8601" in err, err)
         }
 
         // Invalid DelaySeconds drafts.
         for (badDelay in listOf("", "  ", "0", "-1", "-100", "1.5", "abc", "999999999999999999999")) {
-            val err = ScheduleEditDraft("d", ScheduleEditMode.DelaySeconds, baseInstant.toString(), badDelay, "0 9 * * *").validationError()
+            val err = delay.copy(delaySeconds = badDelay).validationError()
             assertNotNull(err, "Expected invalid DelaySeconds for '$badDelay'")
             assertTrue("positive whole number" in err, err)
         }
 
         // Invalid Cron drafts.
-        for (badCron in listOf("", "   ", "* * * *", "* * * * * *", "60 * * * *", "75 * * * *", "0 24 * * *", "0 9 * * 9")) {
-            val err = ScheduleEditDraft("d", ScheduleEditMode.Cron, baseInstant.toString(), "10", badCron).validationError()
+        for (badCron in listOf(
+            "", "   ", "0 9 * * *", "CRON_TZ= 0 9 * * *", "CRON_TZ=localtime 0 9 * * *",
+            "CRON_TZ=UTC * * * *", "CRON_TZ=UTC * * * * * *", "CRON_TZ=UTC 60 * * * *",
+            "CRON_TZ=UTC 0 24 * * *", "CRON_TZ=UTC 0 9 * * 9",
+        )) {
+            val err = cron.copy(cron = badCron).validationError()
             assertNotNull(err, "Expected invalid Cron for '$badCron'")
         }
     }
 
-    test("changesFrom truth table computes minimal changed trigger and description") {
-        val oneShot = ScheduleItem(5L, "Review changes", null, baseInstant)
-        val recurring = ScheduleItem(6L, "Review changes", "0 9 * * *", baseInstant)
+    test("Message and enabled changes are independent and preserve the full message") {
+        val draft = ScheduleEditDraft.from(oneShot)
+        val message = "  First line\nSecond line  "
+        val messageOnly = draft.copy(message = message).changesFrom(oneShot)
+        assertTrue(messageOnly.changed)
+        assertEquals(ScheduleMutation.Edit(message = message), messageOnly)
+        val pause = draft.copy(enabled = false).changesFrom(oneShot)
+        assertTrue(pause.changed)
+        assertEquals(ScheduleMutation.Edit(enabled = false), pause)
+        assertEquals("Pause", oneShot.toggleLabel)
+        assertEquals(pause, oneShot.toggleMutation())
+        assertEquals(
+            ScheduleMutation.Edit(ScheduleTriggerSpec.At(laterInstant), "Later", message, false),
+            draft.copy(at = laterInstant.toString(), description = "Later", message = message, enabled = false).changesFrom(oneShot),
+        )
+    }
 
+    test("changesFrom truth table computes minimal changed trigger and description") {
         // Unchanged one-shot -> changed=false.
         assertEquals(
             ScheduleEditChanges(null, null),
@@ -84,14 +152,10 @@ val schedulesDraftTruthTableTest by testSuite(compartment = { TestCompartment.Co
         )
         assertFalse(ScheduleEditDraft.from(oneShot).changesFrom(oneShot).changed)
 
-        // One-shot description-only change (including empty string).
+        // One-shot description-only change.
         assertEquals(
             ScheduleEditChanges(null, "Updated"),
             ScheduleEditDraft.from(oneShot).copy(description = "Updated").changesFrom(oneShot),
-        )
-        assertEquals(
-            ScheduleEditChanges(null, ""),
-            ScheduleEditDraft.from(oneShot).copy(description = "").changesFrom(oneShot),
         )
 
         // One-shot trigger-only change in At, Cron, DelaySeconds modes.
@@ -100,9 +164,9 @@ val schedulesDraftTruthTableTest by testSuite(compartment = { TestCompartment.Co
             ScheduleEditDraft.from(oneShot).copy(at = " $laterInstant ").changesFrom(oneShot),
         )
         assertEquals(
-            ScheduleEditChanges(ScheduleTriggerSpec.Cron("*/5 * * * *"), "Review build"),
+            ScheduleEditChanges(ScheduleTriggerSpec.Cron("CRON_TZ=UTC */5 * * * *"), "Review build"),
             ScheduleEditDraft.from(oneShot)
-                .copy(mode = ScheduleEditMode.Cron, cron = " */5 * * * * ", description = "Review build")
+                .copy(mode = ScheduleEditMode.Cron, cron = " CRON_TZ=UTC  */5 * * * * ", description = "Review build")
                 .changesFrom(oneShot),
         )
         assertEquals(
@@ -115,7 +179,11 @@ val schedulesDraftTruthTableTest by testSuite(compartment = { TestCompartment.Co
         // Unchanged recurring -> changed=false (trimmed equal cron counts as unchanged).
         assertEquals(
             ScheduleEditChanges(null, null),
-            ScheduleEditDraft.from(recurring).copy(cron = " 0 9 * * * ").changesFrom(recurring),
+            ScheduleEditDraft.from(recurring).copy(cron = " CRON_TZ=Asia/Shanghai   0  9 * * * ").changesFrom(recurring),
+        )
+        assertEquals(
+            ScheduleEditChanges(trigger = ScheduleTriggerSpec.Cron("CRON_TZ=UTC 0 9 * * *")),
+            ScheduleEditDraft.from(recurring).copy(cron = " CRON_TZ=UTC  0 9 * * * ").changesFrom(recurring),
         )
 
         // Recurring switched to At with SAME nextTriggerAt still emits At trigger because record.cron != null.
@@ -134,7 +202,7 @@ val schedulesDraftTruthTableTest by testSuite(compartment = { TestCompartment.Co
 
         // Invalid active trigger throws IllegalArgumentException.
         assertFailsWith<IllegalArgumentException> {
-            ScheduleEditDraft.from(oneShot).copy(mode = ScheduleEditMode.Cron, cron = "75 * * * *").changesFrom(oneShot)
+            ScheduleEditDraft.from(oneShot).copy(mode = ScheduleEditMode.Cron, cron = "CRON_TZ=UTC 75 * * * *").changesFrom(oneShot)
         }
         assertFailsWith<IllegalArgumentException> {
             ScheduleEditDraft.from(oneShot).copy(mode = ScheduleEditMode.DelaySeconds, delaySeconds = "0").changesFrom(oneShot)

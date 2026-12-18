@@ -44,23 +44,30 @@ import kotlin.time.Clock
 import kotlin.time.Instant
 
 // Fail on unexpected I/O, including attempts to contact providers or a real environment.
-private val unusedPorts = Proxy.newProxyInstance(
+internal val unusedPorts = Proxy.newProxyInstance(
     CliCoreBackend::class.java.classLoader, arrayOf(CliCoreBackend::class.java),
 ) { _, method, _ -> error("Unexpected backend call: ${method.name}") } as CliCoreBackend
 
-private fun CliCoreBackend.engine() = CliEngine(CliHandlers().apply { registerCoreSessionAndAgentCommands(this@engine) })
+internal fun CliCoreBackend.engine() = CliEngine(CliHandlers().apply { registerCoreSessionAndAgentCommands(this@engine) })
 
-private suspend fun CliEngine.runCommand(
+internal suspend fun CliEngine.runCliText(
     vararg args: String, caller: AgentId? = null, stdin: String? = null, exit: Int = 0,
-): JsonObject {
+): String {
     val credential = BusinessCredential(BusinessCredentialKey.Device("test"), null, null) { true }
     val identity = if (caller == null) CallerIdentity.OperatorBearer(credential)
     else CallerIdentity.AgentCli(AgentCliHostKey(caller, "invocation", EnvironmentId("test")), credential)
     val request = CliInvocation.Command(args.toList(), tty = false, stdin = stdin)
     val result = assertIs<CliResult.Text>(execute(CliContext(identity, request)))
     assertEquals(exit, result.exitCode, result.body)
+    return result.body
+}
+
+private suspend fun CliEngine.runCommand(
+    vararg args: String, caller: AgentId? = null, stdin: String? = null, exit: Int = 0,
+): JsonObject {
+    val body = runCliText(*args, caller = caller, stdin = stdin, exit = exit)
     if (exit == 2) return JsonObject(emptyMap())
-    val envelope = Json.parseToJsonElement(result.body).jsonObject
+    val envelope = Json.parseToJsonElement(body).jsonObject
     assertEquals(JsonPrimitive(exit == 0), envelope["ok"])
     return envelope.getValue(if (exit == 0) "result" else "error").jsonObject
 }

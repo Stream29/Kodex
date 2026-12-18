@@ -162,10 +162,16 @@ internal interface CliCoreBackend {
     ): AskUserEntry
 
     // --- Schedules ---
-    suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String): ScheduleRecord
+    suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String, message: String): ScheduleRecord
     suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord>
     suspend fun listAllSchedules(): List<ManagedScheduleEntry>
-    suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?): ScheduleRecord
+    suspend fun updateSchedule(
+        scheduleId: Long,
+        trigger: ScheduleTriggerSpec?,
+        description: String?,
+        message: String?,
+        enabled: Boolean?,
+    ): ScheduleRecord
     suspend fun deleteSchedule(scheduleId: Long): Boolean
 
     // --- Sessions ---

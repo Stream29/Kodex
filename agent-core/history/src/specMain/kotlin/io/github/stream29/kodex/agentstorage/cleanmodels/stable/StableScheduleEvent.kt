@@ -18,12 +18,15 @@ public data class StableScheduleEvent(
     @SerialName("schedule_id")
     public val scheduleId: Long,
     public val description: String,
+    public val message: String? = null,
 ) : CompactionRetainedItem, AgentCommit.Steerable {
+    public val promptText: String get() = message ?: description
+
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(
             ResponseItem.Message(
                 role = MessageRole.User,
-                content = listOf(ContentItem.InputText("schedule #$scheduleId fired: $description")),
+                content = listOf(ContentItem.InputText(promptText)),
             ),
         )
 }

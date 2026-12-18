@@ -125,12 +125,17 @@ class UnifiedSessionCatalogGoldenTest {
         }
 
         val schedule = ManagedScheduleEntry(
-            record = ScheduleRecord(1L, AgentId(9), t, null, "check", t),
+            record = ScheduleRecord(
+                1L, AgentId(9), cron = "CRON_TZ=Asia/Shanghai 0 9 * * 1-5",
+                description = "check", message = "Read mail", enabled = false, createdAt = t,
+            ),
             sessionAwaitingEvent = true,
             sessionHasError = true,
         )
         val scheduleSerializer = ManagedScheduleEntry.serializer()
         val scheduleWire = BusinessJson.encode(scheduleSerializer, schedule)
+        val recordWire = """{"schedule_id":"1","agent_id":9,"trigger_at":null,"cron":"CRON_TZ=Asia/Shanghai 0 9 * * 1-5","description":"check","message":"Read mail","enabled":false,"created_at":"$t"}"""
+        assertEquals(recordWire, BusinessJson.encode(ScheduleRecord.serializer(), schedule.record))
         assertEquals(schedule, BusinessJson.decode(scheduleSerializer, scheduleWire))
         for (legacyField in listOf(""""sessionArchived":true""", """"sessionCompletionStatus":"success"""")) {
             assertFailsWith<SerializationException>(legacyField) {

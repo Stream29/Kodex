@@ -149,8 +149,13 @@ private class HttpGlobalBusiness(
 
     override suspend fun deleteSchedule(scheduleId: Long) = call(G.deleteSchedule, B.DeleteSchedule(scheduleId))
     override fun getSchedulesFlow() = watch(G.getSchedulesFlow)
-    override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) =
-        call(G.updateSchedule, B.UpdateSchedule(scheduleId, trigger, description))
+    override suspend fun updateSchedule(
+        scheduleId: Long,
+        trigger: ScheduleTriggerSpec?,
+        description: String?,
+        message: String?,
+        enabled: Boolean?,
+    ) = call(G.updateSchedule, B.UpdateSchedule(scheduleId, trigger, description, message, enabled))
 
     override suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long) =
         http.unary(G.forkAgentHistory, P.Agent(agentId), B.HistoryBoundary(untilExclusive, expectedCacheNonce))

@@ -81,6 +81,50 @@ class CliContractTest {
     }
 
     @Test
+    fun createScheduleRequiresDescriptionMessageAndOneZonedOrOneShotTrigger() {
+        val trigger = "--delay-seconds=60"
+        val description = "--description=Morning check"
+        val message = "--message=Read mail"
+        usage("schedule", "create", message, trigger)
+        usage("schedule", "create", description, trigger)
+        usage("schedule", "create", description, message, "--stdin", trigger)
+        usage("schedule", "create", "--description= ", message, trigger)
+        usage("schedule", "create", description, "--message= ", trigger)
+        usage("schedule", "create", description, message)
+        usage("schedule", "create", description, message, trigger, "--at=2030-01-01T00:00:00Z")
+        usage("schedule", "create", description, message, trigger, "--session=1")
+        val bare = usage("schedule", "create", description, "--stdin", "--cron=0 9 * * 1-5")
+        assertTrue("CRON_TZ=Asia/Shanghai" in bare.text, bare.text)
+        val fromStdin = parsed("schedule", "create", "--agent=7", description, "--stdin", "--cron=CRON_TZ=Asia/Shanghai 0 9 * * 1-5")
+        assertEquals(StdinSpec(MaxCliStdinBytes, false), fromStdin.stdinSpec)
+        assertEquals("7", fromStdin.arguments.option("--agent"))
+        assertNull(parsed("schedule", "create", description, message, trigger).stdinSpec)
+        parsed("schedule", "list")
+        parsed("schedule", "list", "--all")
+        usage("schedule", "list", "--all", "--agent=7")
+    }
+
+    @Test
+    fun updateScheduleAcceptsIndividualChangesAndRejectsEmptyOrConflictingFields() {
+        fun invalid(vararg changes: String) = usage("schedule", "update", "42", *changes)
+        fun edit(vararg changes: String) = parsed("schedule", "update", "42", *changes)
+        invalid()
+        for (value in listOf("1", "yes", "False", "TRUE", " true ")) invalid("--enabled=$value")
+        invalid("--description= ")
+        invalid("--message=\t")
+        invalid("--message=read", "--stdin")
+        invalid("--cron=0 1 * * 1-5")
+        invalid("--cron=CRON_TZ=UTC 99 1 * * 1-5")
+        invalid("--cron=CRON_TZ=UTC 0 1 * * 1-5", "--delay-seconds=10")
+        for (value in listOf("true", "false")) assertEquals(value, edit("--enabled=$value").arguments.option("--enabled"))
+        assertEquals(StdinSpec(MaxCliStdinBytes, false), edit("--stdin").stdinSpec)
+        assertNull(edit("--message=read").stdinSpec)
+        edit("--description=Morning")
+        edit("--cron=CRON_TZ=UTC 0 1 * * 1-5")
+        edit("--at=2030-01-01T00:00:00Z", "--message=Go", "--enabled=true")
+    }
+
+    @Test
     fun stdinIsExposedOnlyForSyntacticallyValidRequestsThatSelectIt() {
         val ordinary = listOf(
             listOf("shell", "add", "my-shell", "--base", "sh", "--stdin"),

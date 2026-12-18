@@ -297,7 +297,7 @@ internal object PostgresAgentRecords {
             now = now,
             deletingAgentIds = plan.agentIds,
             extraTreeLocks = mapOf(preRoot to TreeLockMode.Exclusive),
-            verifyAfterLevel4 = { lockedAgents, _ ->
+            verifyAfterAgentLocks = { lockedAgents ->
                 val locked = lockedAgents[agentId] ?: return@retireEventsInStrictOrder false
                 if (locked.rootAgentId != preRoot) {
                     throw LockOrderDriftException("Uninitialized child $agentId root drifted during discard.")

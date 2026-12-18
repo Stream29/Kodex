@@ -7,6 +7,8 @@ import io.github.stream29.kodex.cli.contract.CliAskAddress
 import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentschedule.contract.formatZonedCron
+import io.github.stream29.kodex.agentschedule.contract.parseZonedCron
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
@@ -353,11 +355,12 @@ private fun CliHandlers.registerScheduleCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.ScheduleCreate) { args ->
         args.operands(0)
-        val description = args.option("--description") ?: cliUsage("Missing required --description.")
-        val trigger = parseScheduleTrigger(args, required = true)!!
+        val description = args.scheduleDescription() ?: cliUsage("Missing required --description.")
+        val message = args.scheduleMessage() ?: cliUsage("Specify --message or --stdin.")
+        val trigger = parseScheduleTrigger(args) ?: cliUsage("Specify --delay-seconds, --at or --cron.")
         val target = agentOrDefaultTarget(args)
         val created = withRootScheduleTarget(target) {
-            backend.createSchedule(target, trigger, description)
+            backend.createSchedule(target, trigger, description, message)
         }
         cliJson(ScheduleRecord.serializer(), created)
     }
@@ -381,12 +384,16 @@ private fun CliHandlers.registerScheduleCommands(backend: CliCoreBackend) {
     command(CliCommandId.ScheduleUpdate) { args ->
         args.operands(1)
         val scheduleId = args.operand(0, "schedule-id").toLongOrNull() ?: cliUsage("Invalid schedule-id.")
-        val description = args.option("--description")
-        val trigger = parseScheduleTrigger(args, required = false)
-        if (description == null && trigger == null) {
-            cliUsage("Provide --description or one of --delay-seconds, --at, and --cron.")
+        val description = args.scheduleDescription()
+        val message = args.scheduleMessage()
+        val enabled = args.option("--enabled")?.let {
+            it.toBooleanStrictOrNull() ?: cliUsage("--enabled must be true or false.")
         }
-        cliJson(ScheduleRecord.serializer(), backend.updateSchedule(scheduleId, trigger, description))
+        val trigger = parseScheduleTrigger(args)
+        if (description == null && message == null && enabled == null && trigger == null) {
+            cliUsage("Specify --description, --message, --stdin, --enabled or a trigger.")
+        }
+        cliJson(ScheduleRecord.serializer(), backend.updateSchedule(scheduleId, trigger, description, message, enabled))
     }
 
     command(CliCommandId.ScheduleDelete) { args ->
@@ -593,16 +600,18 @@ internal fun parseAskAddress(raw: String): Pair<AgentId, AskId> {
     return AgentId(address.agent) to AskId(address.local)
 }
 
-private fun parseScheduleTrigger(args: CliArguments, required: Boolean): ScheduleTriggerSpec? {
+private fun CliArguments.scheduleDescription(): String? = option("--description")?.also {
+    if (it.isBlank()) cliUsage("--description must not be blank.")
+}
+
+private fun CliArguments.scheduleMessage(): String? = textInput(required = false)?.also {
+    if (it.isBlank()) cliUsage("Schedule message must not be blank.")
+}
+
+private fun parseScheduleTrigger(args: CliArguments): ScheduleTriggerSpec? {
     val delayRaw = args.option("--delay-seconds")
     val atRaw = args.option("--at")
     val cronRaw = args.option("--cron")
-    val count = listOf(delayRaw, atRaw, cronRaw).count { it != null }
-    if (count > 1) cliUsage("--delay-seconds, --at, and --cron are mutually exclusive.")
-    if (count == 0) {
-        if (required) cliUsage("Specify one of --delay-seconds, --at, or --cron.")
-        return null
-    }
     return when {
         delayRaw != null -> {
             val seconds = delayRaw.toLongOrNull()?.takeIf { it > 0L }
@@ -617,13 +626,15 @@ private fun parseScheduleTrigger(args: CliArguments, required: Boolean): Schedul
             }
             ScheduleTriggerSpec.At(instant)
         }
-        else -> {
-            val expr = cronRaw!!.trim()
-            if (expr.split(Regex("\\s+")).size != 5) {
-                cliUsage("Cron expression must contain 5 space-separated fields.")
+        cronRaw != null -> {
+            val parsed = try {
+                parseZonedCron(cronRaw)
+            } catch (invalid: IllegalArgumentException) {
+                cliUsage("Invalid --cron: ${invalid.message}")
             }
-            ScheduleTriggerSpec.Cron(expr)
+            ScheduleTriggerSpec.Cron(formatZonedCron(parsed.zoneId, parsed.cron.value))
         }
+        else -> null
     }
 }
 

@@ -142,13 +142,18 @@ internal class CloudCliBackend(
         agentId: AgentId, askId: AskId, expectedEpoch: RevertClock, response: RequestUserInputResponse,
     ): AskUserEntry = askOutcome { agent.submitAskUserAnswer(agentId, askId, BusinessRequests.SubmitAnswer(expectedEpoch, response)) }
 
-    override suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String) =
-        globalOutcome { global.createSchedule(agentId, trigger, description) }
+    override suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String, message: String) =
+        globalOutcome { global.createSchedule(agentId, trigger, description, message) }
     override suspend fun listSchedules(agentId: AgentId) =
         globalOutcome { global.listSchedules(agentId) }
     override suspend fun listAllSchedules() = global.listAllSchedules()
-    override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) =
-        globalOutcome { global.updateSchedule(scheduleId, trigger, description) }
+    override suspend fun updateSchedule(
+        scheduleId: Long,
+        trigger: ScheduleTriggerSpec?,
+        description: String?,
+        message: String?,
+        enabled: Boolean?,
+    ) = globalOutcome { global.updateSchedule(scheduleId, trigger, description, message, enabled) }
     override suspend fun deleteSchedule(scheduleId: Long) = global.deleteSchedule(scheduleId)
 
     override suspend fun getSessionCatalog(includeArchived: Boolean) = global.getSessionCatalog(includeArchived)

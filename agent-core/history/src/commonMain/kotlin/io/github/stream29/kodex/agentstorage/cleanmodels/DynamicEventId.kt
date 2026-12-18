@@ -9,7 +9,6 @@ public actual fun DynamicEventId.encode(): String = when (this) {
     is DynamicEventId.Resolved -> "agent:${agent.value}:ask:${epoch.value}:${ask.value}:resolved"
     is DynamicEventId.Completed -> "agent:${agent.value}:completed"
     is DynamicEventId.Stopped -> "agent:${agent.value}:stopped:${turn.value}"
-    is DynamicEventId.Fired -> "schedule:$scheduleId:fired:$fireSeq"
     is DynamicEventId.Timeout -> "await:${awaitId.value}:timeout"
 }
 
@@ -46,12 +45,6 @@ public actual fun parseDynamicEventIdOrNull(text: String): DynamicEventId? {
                 else -> null
             }
             else -> null
-        }
-        "schedule" -> {
-            if (parts.size != 4 || parts[2] != "fired") return null
-            val scheduleId = parsePosLong(parts[1]) ?: return null
-            val fireSeq = parsePosLong(parts[3]) ?: return null
-            DynamicEventId.Fired(scheduleId, fireSeq)
         }
         "await" -> {
             if (parts.size != 3 || parts[2] != "timeout") return null

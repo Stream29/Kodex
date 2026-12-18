@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.contract
 
 import com.github.ajalt.clikt.core.UsageError
+import io.github.stream29.kodex.agentschedule.contract.parseZonedCron
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
 import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
@@ -10,8 +11,8 @@ import kotlin.time.Duration.Companion.seconds
 private val timeoutSeconds = Regex("^[1-9][0-9]*$")
 private const val eventAwaitExamples =
     "Managed ACP: kodex event await --timeout 60 --message 'Waiting for a child'\n\n" +
-        "External script (replace the sample IDs with yours):\n\n" +
-        "kodex event await --event agent:43:completed --event schedule:8:fired:12"
+        "External script (replace the sample ID with yours):\n\n" +
+        "kodex event await --event agent:43:completed"
 
 private const val eventAwaitHelp =
     "Managed ACP requires --timeout. Wait for your own notifications by default; add --event for other targets, " +
@@ -24,7 +25,7 @@ private const val eventAwaitHelp =
         "agent spawn/status: completion_event_id\n\n" +
         "agent status: current_stop_event_id, last_stop_event_id or next_stop_event_id (one specific turn)\n\n" +
         "ask create/list/get: resolved_event_id (answer or cancellation)\n\n" +
-        "schedule create/update/list: next_fire_event_id\n\n" +
+        "Schedules deliver messages directly to the root Agent and cannot be awaited manually.\n\n" +
         "If disconnected before the first resume cursor, the outcome is unknown. Check the target's state before " +
         "retrying. Do not poll with status, read or sleep.\n\n$eventAwaitExamples"
 
@@ -119,9 +120,14 @@ private val spawn = listOf(
 private val scheduleTrigger = listOf(
     opt("delay-seconds", "SECONDS", "One-shot delay in positive seconds."),
     opt("at", "INSTANT", "One-shot ISO-8601 trigger instant."),
-    opt("cron", "EXPR", "Recurring 5-field cron expression in the backend time zone."),
+    opt("cron", "EXPR", "Requires CRON_TZ=<IANA_ZONE> <5-field>, e.g. 'CRON_TZ=Asia/Shanghai 0 9 * * 1-5' or 'CRON_TZ=UTC 0 1 * * 1-5'."),
 )
-private val description = opt("description", "TEXT", "Reminder description.", "d")
+private val scheduleTarget = agent.copy(description = "Root Agent ID. Defaults to the calling Agent, which must be a root.")
+private val scheduleText = listOf(
+    opt("description", "TEXT", "Schedule description for the catalog.", "d"),
+    message.copy(description = "Message to deliver when the schedule fires."),
+    stdin.copy(description = "Read the message from standard input instead of --message."),
+)
 private val shellEnv = opt("env", "ENV", "Target environment name or ID (defaults to current Agent environment or sole online environment).", "e")
 private val shellUpsert = listOf(
     shellEnv,
@@ -460,16 +466,28 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("label", "LABEL", "Optional unique label for a newly created ChatGPT OAuth Provider."),
         opt("relogin", "ID", "Re-authenticate an existing ChatGPT OAuth Provider ID instead of creating a new entry."),
     )) { exclusive("--label", "--relogin") },
-    CliLeaf(ScheduleCreate, "Create a persisted one-shot (--delay-seconds / --at) or recurring (--cron) schedule.",
-        listOf(agentOrCaller, description) + scheduleTrigger) { either("--delay-seconds", "--at", "--cron") },
-    CliLeaf(ScheduleList, "List active persisted schedules for an Agent.", listOf(
-        agentOrCaller, flag("all", "List the active schedule catalog."),
-    )),
-    CliLeaf(ScheduleUpdate, "Update a schedule's description or replace its one-shot/cron trigger by schedule ID.",
-        listOf(description.copy(description = "New reminder description.")) + scheduleTrigger, operand("SCHEDULE-ID")) {
-        exclusive("--delay-seconds", "--at", "--cron")
+    CliLeaf(ScheduleCreate, "Create a persisted schedule with --description, --message or --stdin, and one trigger (--delay-seconds, --at or --cron).",
+        listOf(scheduleTarget) + scheduleText + scheduleTrigger, stdin = textStdin) {
+        required("--description")
+        either("--message", "--stdin")
+        either("--delay-seconds", "--at", "--cron")
+        validateScheduleFields()
     },
-    CliLeaf(ScheduleDelete, "Delete an active schedule by its schedule-id.", operands = operand("SCHEDULE-ID")),
+    CliLeaf(ScheduleList, "List persisted schedules: enabled first by (trigger_at, schedule_id) ascending, then paused by schedule_id ascending.", listOf(
+        scheduleTarget, flag("all", "List schedules across all root Agents instead of selecting one with --agent."),
+    )) { exclusive("--agent", "--all") },
+    CliLeaf(ScheduleUpdate, "Change a schedule's description, message, enabled state or trigger by ID.",
+        scheduleText + opt("enabled", "true|false", "Resume (true) or pause (false) the schedule.") + scheduleTrigger,
+        operand("SCHEDULE-ID"), stdin = textStdin) {
+        exclusive("--message", "--stdin")
+        exclusive("--delay-seconds", "--at", "--cron")
+        validateScheduleFields()
+        boolOption("--enabled")
+        requireSyntax(scheduleText.any { flag(it.name) } || flag("--enabled") || scheduleTrigger.any { flag(it.name) }) {
+            "Specify --description, --message, --stdin, --enabled or a trigger."
+        }
+    },
+    CliLeaf(ScheduleDelete, "Delete an enabled or paused schedule by ID.", operands = operand("SCHEDULE-ID")),
     CliLeaf(Search, "Search the web or inspect pages; no Agent required. " +
         "SearchCommands (--json or --stdin) accepts only search_query, open, find, and response_length.", listOf(
         agent,
@@ -572,6 +590,22 @@ private fun CliArguments.required(vararg options: String) {
 
 internal fun CliArguments.nonBlank(option: String) {
     requireSyntax(this.option(option)?.isNotBlank() != false) { "$option must not be blank." }
+}
+
+private fun CliArguments.boolOption(name: String) {
+    option(name)?.let { requireSyntax(it.toBooleanStrictOrNull() != null) { "$name must be true or false." } }
+}
+
+private fun CliArguments.validateScheduleFields() {
+    nonBlank("--description")
+    nonBlank("--message")
+    option("--cron")?.let { raw ->
+        try {
+            parseZonedCron(raw)
+        } catch (invalid: IllegalArgumentException) {
+            throw UsageError("Invalid --cron: ${invalid.message}")
+        }
+    }
 }
 
 private fun CliArguments.intRange(option: String, range: IntRange) {

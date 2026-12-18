@@ -40,7 +40,8 @@ val redisTurnCodecTest by testSuite {
         assertEquals(JsonPrimitive(Long.MAX_VALUE.toString()), json["prompt_seq"])
         fun seal(scope: AcpPromptScope) =
             """{"type":"sealed_winner","p":${encodeScope(scope)},"raw":${JsonPrimitive(inner)}}"""
-        assertEquals(QueuedControlEntry.Valid(seal(p), 2, c, p), decodeQueuedControlEntry(seal(p), 2, agent, key))
+        val deliveryId = (json["delivery_id"] as? JsonPrimitive)?.content
+        assertEquals(QueuedControlEntry.Valid(seal(p), 2, c, p, deliveryId), decodeQueuedControlEntry(seal(p), 2, agent, key))
         assertIs<QueuedControlEntry.Corrupted>(decodeQueuedControlEntry(seal(p.copy(promptSeq = big)), 2, agent, key))
     }
 
@@ -98,8 +99,8 @@ val redisTurnCodecTest by testSuite {
                 occurredAt = Instant.fromEpochSeconds(1_700_000_010L),
             ),
             EventOutcome.Retired(
-                eventId = "schedule:9:fired:1",
-                reason = "schedule_deleted",
+                eventId = "agent:9:stopped:1",
+                reason = "AGENT_DELETED",
             ),
             EventOutcome.DeliveryFailed(
                 reason = "wait_delivery_unresolved",

@@ -38,7 +38,7 @@ import io.github.stream29.kodex.agentstorage.postgres.LockOrderDriftException
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.enqueueAgentTurnWakeup
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.retireEventsInStrictOrder
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.scheduleFireJobRef
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.cancelScheduleJobsInOrder
 import io.github.stream29.kodex.agentstorage.postgres.latestAskUserEntries
 import io.github.stream29.kodex.agentstorage.postgres.normalizeToPostgresMicros
 import io.github.stream29.kodex.agentstorage.postgres.pendingAskSql
@@ -484,9 +484,7 @@ public class PostgresKodexSessionRepository internal constructor(
                     now = pgClockTimestamp(),
                     deletingRootAgentId = rootAgentId,
                     deletingAgentIds = plan.agentIds,
-                    lockScheduleIds = plan.scheduleIds,
-                    extraLevel9JobCancels = plan.scheduleIds.map(::scheduleFireJobRef),
-                    verifyAfterLevel4 = { _, _ ->
+                    verifyAfterAgentLocks = {
                         if (collectTreeDeletionPlan(rootAgentId) != plan) {
                             throw LockOrderDriftException("Session $rootAgentId tree state drifted before exclusive lock.")
                         }
@@ -500,6 +498,7 @@ public class PostgresKodexSessionRepository internal constructor(
                         true
                     },
                 )
+                cancelScheduleJobsInOrder(plan.scheduleIds)
                 val notify = onDeleteInTransaction(this, rootAgentId)
                 check(AgentsTable.deleteWhere { AgentsTable.agentId eq rootAgentId.value } == 1)
                 plan.agentIds to notify
@@ -591,21 +590,12 @@ internal fun JdbcTransaction.collectTreeDeletionPlan(rootAgentId: AgentId, subtr
     val scheduleIds = LinkedHashSet<Long>()
     jdbc.prepareStatement(
         """
-        SELECT s.schedule_id, j.fire_seq
-        FROM schedules s
-        LEFT JOIN scheduled_jobs j ON j.kind = 'schedule.fire' AND j.job_key = s.schedule_id::text
-        WHERE s.root_agent_id = ?
-        ORDER BY s.schedule_id ASC
+        SELECT schedule_id FROM schedules WHERE root_agent_id = ?
         """.trimIndent(),
     ).use { stmt ->
         stmt.setInt(1, rootAgentId.value)
         stmt.executeQuery().use { rs ->
-            while (rs.next()) {
-                val sid = rs.getLong(1)
-                val fireSeq = rs.getLong(2).let { if (rs.wasNull() || it <= 0L) 1L else it }
-                scheduleIds += sid
-                retiringEventIds += DynamicEventId.Fired(sid, fireSeq).encode()
-            }
+            while (rs.next()) scheduleIds += rs.getLong(1)
         }
     }
 

@@ -40,8 +40,7 @@ val scheduleCompactionRetentionTest by testSuite {
         val storage = InMemoryKodexAgentStorage.empty()
         val spawn = StableSubagentCreatedEvent(AgentId(73))
         storage.appendFixture(spawn)
-        val prefix = "schedule #2 fired: "
-        val fillsBudget = StableScheduleEvent(2, "x".repeat(256_000 - prefix.length))
+        val fillsBudget = StableScheduleEvent(2, "x".repeat(256_000))
         val index = storage.appendFixture(fillsBudget)
         assertEquals(listOf<CompactionRetainedItem>(fillsBudget), storage.buildCompactionRetainedItems(index))
     }
@@ -49,7 +48,7 @@ val scheduleCompactionRetentionTest by testSuite {
     test("schedules survive repeated compaction but await and stop events do not") {
         val storage = InMemoryKodexAgentStorage.empty()
         val first = StableScheduleEvent(1, "")
-        val second = StableScheduleEvent(2, "next task")
+        val second = StableScheduleEvent(2, "next task", "check results")
         storage.appendFixture(first)
         storage.appendFixture(
             StableAwait(
@@ -76,13 +75,12 @@ val scheduleCompactionRetentionTest by testSuite {
     test("the schedule's full model input is charged to the 64000 token budget") {
         val storage = InMemoryKodexAgentStorage.empty()
         storage.appendFixture(StableScheduleEvent(1, "older"))
-        val prefix = "schedule #2 fired: "
-        val exact = StableScheduleEvent(2, "x".repeat(256_000 - prefix.length))
+        val exact = StableScheduleEvent(2, "label", "x".repeat(256_000))
         assertEquals(
             listOf<CompactionRetainedItem>(exact),
             storage.buildCompactionRetainedItems(storage.appendFixture(exact)),
         )
-        val overBudget = exact.copy(description = exact.description + "x")
+        val overBudget = exact.copy(message = exact.promptText + "x")
         assertEquals(emptyList(), storage.buildCompactionRetainedItems(storage.appendFixture(overBudget)))
     }
 }

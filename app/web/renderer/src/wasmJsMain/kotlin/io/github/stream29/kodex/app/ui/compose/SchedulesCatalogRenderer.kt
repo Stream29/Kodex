@@ -3,26 +3,29 @@ package io.github.stream29.kodex.app.ui.compose
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.schedules.*
+import io.github.stream29.kodex.app.schedules.view.ScheduleMessageInput
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogActions
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
@@ -110,6 +113,11 @@ internal fun ComposeSchedulesCatalog(
                                         ScheduleChildRow(
                                             schedule, { actions.openSession(session.rootAgentId) }, fallback, restoration,
                                             edit = { dialog = ScheduleDialog(session.rootAgentId, session.title, schedule, false) },
+                                            toggle = {
+                                                viewModel.submitScheduleMutation(
+                                                    session.rootAgentId, schedule.scheduleId, schedule.toggleMutation(),
+                                                )
+                                            },
                                             delete = { dialog = ScheduleDialog(session.rootAgentId, session.title, schedule, true) },
                                         )
                                     }
@@ -231,29 +239,30 @@ private fun ScheduleSessionRow(
 @Composable
 private fun ScheduleChildRow(
     item: ScheduleItem, onOpen: () -> Unit, fallback: FocusRequester, restoration: RowMenuFocusRestoration,
-    edit: () -> Unit, delete: () -> Unit,
+    edit: () -> Unit, toggle: () -> Unit, delete: () -> Unit,
 ) {
     var menu by remember { mutableStateOf<ComposeCatalogOrigin?>(null) }
     val colors = MaterialTheme.colorScheme
     val style = MaterialTheme.typography.bodySmall
     SidebarMenuRow(item.scheduleDisplayTitle(), item.scheduleId, fallback, onOpen, onMenu = { menu = it }) {
         Text(item.scheduleDisplayTitle(), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+        Text(item.message.trimStart(), style = style, color = colors.onSurfaceVariant,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Icon(ToolWindowIcon.Schedules.vector, contentDescription = null,
                 modifier = Modifier.size(14.dp), tint = colors.onSurfaceVariant)
             Spacer(Modifier.width(3.dp))
-            Text(item.periodLabel, Modifier.weight(1f), color = colors.onSurfaceVariant, style = style,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(scheduleTriggerTimeLabel(item.nextTriggerAt),
-                Modifier.weight(1f).padding(start = 4.dp), color = colors.onSurfaceVariant,
-                style = style.copy(fontFeatureSettings = "tnum"), textAlign = TextAlign.End, maxLines = 2,
-                overflow = TextOverflow.Ellipsis)
+            Text(item.periodLabel, Modifier.weight(1f), color = colors.onSurfaceVariant, style = style)
         }
+        Text(scheduleTriggerTimeLabel(item), color = if (item.enabled) colors.onSurfaceVariant else colors.tertiary,
+            fontWeight = if (item.enabled) FontWeight.Normal else FontWeight.SemiBold,
+            style = style.copy(fontFeatureSettings = "tnum"))
     }
     menu?.let { opening ->
         ScheduleRowMenu(opening, restoration, { if (menu === opening) menu = null },
-            listOf("edit", "delete")) { focus, run ->
+            listOf("edit", "toggle", "delete")) { focus, run ->
             SidebarMenuAction("Edit…", { run(edit) }, focus("edit"))
+            SidebarMenuAction(item.toggleLabel, { run(toggle) }, focus("toggle"))
             SidebarMenuAction("Delete…", { run(delete) }, focus("delete"), destructive = true)
         }
     }
@@ -303,10 +312,7 @@ private fun ScheduleMutationDialog(
     val canSubmit = live && !pending && (opening.deleting || changes?.changed == true)
     val commit = {
         if (canSubmit) {
-            onSubmit(if (opening.deleting) ScheduleMutation.Delete else {
-                val edit = checkNotNull(changes)
-                ScheduleMutation.Edit(edit.trigger, edit.description)
-            })
+            onSubmit(if (opening.deleting) ScheduleMutation.Delete else checkNotNull(changes))
         }
     }
     ApplicationDialog(if (opening.deleting) "Delete schedule" else "Edit schedule", onDismiss) {
@@ -314,6 +320,16 @@ private fun ScheduleMutationDialog(
             UiText("Delete “${opening.item.scheduleDisplayTitle()}” from ${opening.sessionTitle}?")
         } else {
             UiTextInput(draft.description, { draft = draft.copy(description = it) }, "Description", autoFocus = true, enabled = !pending)
+            ScheduleMessageInput(draft.message, !pending) { draft = draft.copy(message = it) }
+            Row(
+                Modifier.fillMaxWidth().toggleable(draft.enabled, enabled = !pending, role = Role.Switch) {
+                    draft = draft.copy(enabled = it)
+                },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Enabled", Modifier.weight(1f))
+                Switch(checked = draft.enabled, onCheckedChange = null, enabled = !pending)
+            }
             UiText("Trigger")
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (mode in ScheduleEditMode.entries) {
@@ -339,7 +355,7 @@ private fun ScheduleMutationDialog(
                     UiTextInput(draft.delaySeconds, { draft = draft.copy(delaySeconds = it) }, "Delay in seconds", onSubmit = commit, enabled = !pending)
                 ScheduleEditMode.Cron -> {
                     UiTextInput(draft.cron, { draft = draft.copy(cron = it) }, "Cron expression", onSubmit = commit, enabled = !pending)
-                    UiText("A five-field cron expression, evaluated in the backend time zone.", UiTextRole.Supporting)
+                    UiText("CRON_TZ=Asia/Shanghai 0 9 * * 1-5", UiTextRole.Supporting)
                 }
             }
         }

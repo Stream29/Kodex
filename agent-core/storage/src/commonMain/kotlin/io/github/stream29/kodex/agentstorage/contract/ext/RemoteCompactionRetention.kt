@@ -101,7 +101,7 @@ public actual suspend fun KodexAgentStorage.buildCompactionRetainedItems(
 private fun CompactionRetainedItem.approximateTokenCount(): Int =
     when (this) {
         is StableUserMessage -> content.textTokenCount()
-        is StableScheduleEvent -> "schedule #$scheduleId fired: $description".approximateTokenCount()
+        is StableScheduleEvent -> promptText.approximateTokenCount()
         is StableSubagentCreatedEvent -> notice.approximateTokenCount()
         is StableAskUserEvent ->
             (

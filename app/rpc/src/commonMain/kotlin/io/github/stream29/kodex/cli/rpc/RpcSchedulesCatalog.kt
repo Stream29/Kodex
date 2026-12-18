@@ -26,8 +26,14 @@ internal class RpcSchedulesCatalog(
         ).buffer(0))
     }
 
-    override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) {
-        global.updateSchedule(scheduleId, trigger, description)
+    override suspend fun updateSchedule(
+        scheduleId: Long,
+        trigger: ScheduleTriggerSpec?,
+        description: String?,
+        message: String?,
+        enabled: Boolean?,
+    ) {
+        global.updateSchedule(scheduleId, trigger, description, message, enabled)
     }
 
     override suspend fun deleteSchedule(scheduleId: Long) {

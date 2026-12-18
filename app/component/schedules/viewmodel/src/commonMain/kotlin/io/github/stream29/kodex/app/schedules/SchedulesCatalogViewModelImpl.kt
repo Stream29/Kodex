@@ -114,7 +114,9 @@ private class SchedulesCatalogViewModelImpl(
                         error("Schedule #$scheduleId no longer exists under session #${rootAgentId.value}.")
                     }
                     when (mutation) {
-                        is ScheduleMutation.Edit -> port.updateSchedule(scheduleId, mutation.trigger, mutation.description)
+                        is ScheduleMutation.Edit -> port.updateSchedule(
+                            scheduleId, mutation.trigger, mutation.description, mutation.message, mutation.enabled,
+                        )
                         ScheduleMutation.Delete -> port.deleteSchedule(scheduleId)
                     }
                     null
@@ -129,7 +131,8 @@ private class SchedulesCatalogViewModelImpl(
         }
 
     private fun publish(entries: List<ManagedScheduleEntry>) {
-        catalog = entries.sortedWith(compareBy({ it.record.triggerAt }, { it.record.scheduleId })).groupBy { it.rootAgentId }
+        // Preserve the subscription's order: upcoming triggers first, paused schedules by ID last.
+        catalog = entries.groupBy { it.rootAgentId }
         collapsed.retainAll(catalog.keys)
         mutableState.update {
             it.copy(groups = visibleGroups(), loading = false, loadError = null)
@@ -155,8 +158,16 @@ private class SchedulesCatalogViewModelImpl(
                             running = session.sessionRunning,
                             hasPendingAsk = session.sessionHasPendingAsk,
                             environmentOnline = session.environmentOnline,
-                            items = entries.map {
-                                ScheduleItem(it.record.scheduleId, it.record.description, it.record.cron, it.record.triggerAt)
+                            items = entries.map { entry ->
+                                val record = entry.record
+                                ScheduleItem(
+                                    scheduleId = record.scheduleId,
+                                    description = record.description,
+                                    message = record.message,
+                                    cron = record.cron,
+                                    nextTriggerAt = record.triggerAt,
+                                    enabled = record.enabled,
+                                )
                             },
                             createdAt = session.createdAt,
                             updatedAt = session.updatedAt,

@@ -149,12 +149,19 @@ public object AcpClientConfigsTable : Table("acp_client_configs") {
     override val primaryKey: PrimaryKey = PrimaryKey(configId)
 }
 
-/** Canonical Exposed table mapping for `schedules` (schedule timing lives in `scheduled_jobs`). */
+/** Durable schedule configuration and delivery sequence, independent of the active L0 job. */
 public object SchedulesTable : Table("schedules") {
     public val scheduleId: Column<Long> = long("schedule_id").autoIncrement()
     public val rootAgentId: Column<Int> = integer("root_agent_id").references(AgentsTable.agentId, onDelete = ReferenceOption.CASCADE)
     public val description: Column<String> = text("description")
     public val createdAt: Column<Instant> = instantWithTimeZone("created_at")
+    public val message: Column<String> = text("message")
+    public val enabled: Column<Boolean> = bool("enabled").default(true)
+    public val triggerKind: Column<String> = text("trigger_kind")
+    public val triggerAt: Column<Instant?> = instantWithTimeZone("trigger_at").nullable()
+    public val cron: Column<String?> = text("cron").nullable()
+    public val zoneId: Column<String?> = text("zone_id").nullable()
+    public val fireSeq: Column<Long> = long("fire_seq").default(0L)
 
     override val primaryKey: PrimaryKey = PrimaryKey(scheduleId)
 }

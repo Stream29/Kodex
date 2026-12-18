@@ -12,6 +12,7 @@ kotlin {
         named("specMain") {
             dependencies {
                 api(project(":agent-core-history"))
+                api(project(":scheduler-contract"))
                 api(libs.kotlinx.coroutines.core)
                 api(libs.kotlinx.datetime)
                 api(libs.kotlinx.serialization.core)

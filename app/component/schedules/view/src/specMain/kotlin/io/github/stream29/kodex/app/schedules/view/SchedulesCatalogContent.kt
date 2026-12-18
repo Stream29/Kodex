@@ -6,6 +6,9 @@ import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogState
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 
+@Composable
+public expect fun ScheduleMessageInput(message: String, enabled: Boolean, onChange: (String) -> Unit)
+
 /** Shared command wiring; Session actions never use Schedule IDs or raw numeric session IDs. */
 public interface SchedulesCatalogActions {
     public fun refresh()

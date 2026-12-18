@@ -28,7 +28,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val dynamicEventIdTest by testSuite {
-    test("DynamicEventId encode and parse form a strict bijection across all 6 variants including lexical zeros") {
+    test("DynamicEventId encode and parse form a strict bijection including lexical zeros") {
         val v8Ref = EnvironmentTerminalRef.fromSequence(123456789L)
         val cases = listOf(
             DynamicEventId.Exited(v8Ref) to "terminal:${v8Ref.value}:exited",
@@ -38,7 +38,6 @@ val dynamicEventIdTest by testSuite {
             DynamicEventId.Completed(AgentId(43)) to "agent:43:completed",
             DynamicEventId.Stopped(AgentId(42), TurnClock(1L)) to "agent:42:stopped:1",
             DynamicEventId.Stopped(AgentId(42), TurnClock(Long.MAX_VALUE)) to "agent:42:stopped:${Long.MAX_VALUE}",
-            DynamicEventId.Fired(8L, 12L) to "schedule:8:fired:12",
             DynamicEventId.Timeout(AwaitId(901L)) to "await:901:timeout",
         )
         for ((id, canonical) in cases) {
@@ -64,8 +63,8 @@ val dynamicEventIdTest by testSuite {
             "agent:1:completed:-1",
             "agent:1:stopped:0", // pos must be >= 1
             "agent:1:stopped:01",
-            "schedule:0:fired:1",
-            "schedule:1:fired:0",
+            "schedule:1:fired:1",
+            "schedule:1:fire:1",
             "await:0:timeout",
             "await:01:timeout",
             "await:9223372036854775808:timeout",
@@ -86,8 +85,6 @@ val dynamicEventIdTest by testSuite {
         assertFailsWith<IllegalArgumentException> { AwaitId(-1L) }
         assertFailsWith<IllegalArgumentException> { DynamicEventId.Resolved(AgentId(1), RevertClock(-1L), AskId(1)) }
         assertFailsWith<IllegalArgumentException> { DynamicEventId.Stopped(AgentId(1), TurnClock(0L)) }
-        assertFailsWith<IllegalArgumentException> { DynamicEventId.Fired(0L, 1L) }
-        assertFailsWith<IllegalArgumentException> { DynamicEventId.Fired(1L, 0L) }
     }
 
     test("v10 clean-model extensions round-trip cleanly and omit null defaults for v9 wire compatibility") {

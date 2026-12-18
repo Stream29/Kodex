@@ -74,6 +74,13 @@ public object FireScheduleJob : JobDefinition<Long> {
 public fun scheduleFireJobRef(scheduleId: Long): JobRef<Long> =
     FireScheduleJob.ref(scheduleId)
 
+/** Called under the exclusive tree lock after `await.expire` cancellations (Level 9). */
+public fun JdbcTransaction.cancelScheduleJobsInOrder(scheduleIds: Collection<Long>) {
+    if (scheduleIds.isEmpty()) return
+    val refs = scheduleIds.map(::scheduleFireJobRef).sortedBy { it.key.value }
+    withJobs { for (ref in refs) cancelIfPresent(ref) }
+}
+
 /** Registers the singleton `events.gc:global` job with [Guard.Missing]. */
 public fun JdbcTransaction.ensureCollectEventsJobScheduled(
     interval: Duration = 5.minutes,

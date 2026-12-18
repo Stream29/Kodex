@@ -3,6 +3,9 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.agentschedule.postgres.ScheduleColumns
+import io.github.stream29.kodex.agentschedule.postgres.ScheduleJoin
+import io.github.stream29.kodex.agentschedule.postgres.ScheduleOrder
 import io.github.stream29.kodex.agentschedule.postgres.decodeScheduleTriggerAndRecord
 import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
@@ -343,35 +346,32 @@ internal class PostgresUnifiedSessionCatalog(
         return withCatalog { running ->
             prepareStatement(
                 """
-                SELECT sc.schedule_id, sc.root_agent_id, sc.description, sc.created_at,
-                       j.scheduled_at, j.cron, j.zone_id, j.fire_seq, j.status, j.last_error,
-                       a.cwd_environment, a.cwd_path, a.name, agent_history_frontier(a.agent_id), ${pendingAskSql("a.agent_id")},
-                       a.created_at AS session_created_at, a.updated_at
-                FROM schedules sc
-                JOIN scheduled_jobs j ON j.kind = 'schedule.fire' AND j.job_key = sc.schedule_id::text
-                JOIN agents a ON a.agent_id = sc.root_agent_id
-                ORDER BY j.scheduled_at ASC, sc.schedule_id ASC
+                SELECT a.cwd_environment, a.cwd_path, a.name, agent_history_frontier(a.agent_id), ${pendingAskSql("a.agent_id")},
+                       a.created_at AS session_created_at, a.updated_at, $ScheduleColumns
+                $ScheduleJoin
+                JOIN agents a ON a.agent_id = s.root_agent_id
+                $ScheduleOrder
                 """.trimIndent(),
             ).use { statement ->
                 statement.executeQuery().use { rows ->
                     buildList {
                         while (rows.next()) {
                             val record = decodeScheduleTriggerAndRecord(rows)
-                            val environmentId = rows.getString(11)
-                            val frontier = rows.getString(14)
+                            val environmentId = rows.getString(1)
+                            val frontier = rows.getString(4)
                             add(ManagedScheduleEntry(
                                 record = record,
                                 rootAgentId = record.agentId,
-                                sessionName = rows.getString(13)?.takeIf(String::isNotBlank),
-                                cwd = rows.getString(12),
+                                sessionName = rows.getString(3)?.takeIf(String::isNotBlank),
+                                cwd = rows.getString(2),
                                 environmentId = environmentId,
                                 sessionRunning = record.agentId in running,
-                                sessionHasPendingAsk = rows.getBoolean(15),
+                                sessionHasPendingAsk = rows.getBoolean(5),
                                 sessionAwaitingEvent = frontier == "await_pending",
                                 sessionHasError = frontier == "error",
                                 environmentOnline = environmentId in online,
-                                createdAt = rows.instant(16),
-                                updatedAt = rows.instant(17),
+                                createdAt = rows.instant(6),
+                                updatedAt = rows.instant(7),
                             ))
                         }
                     }

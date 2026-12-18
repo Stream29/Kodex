@@ -11,17 +11,19 @@ import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.BoxScope
 import io.github.stream29.kodex.app.schedules.ScheduleItem
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.app.schedules.ScheduleMutation
 import io.github.stream29.kodex.app.schedules.ScheduleEditDraft
 import io.github.stream29.kodex.app.schedules.ScheduleEditMode
-import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
 import io.github.stream29.kodex.app.schedules.changesFrom
 import io.github.stream29.kodex.app.schedules.from
+import io.github.stream29.kodex.app.schedules.view.ScheduleMessageInput
 import io.github.stream29.kodex.app.ui.UiTextInput
+import io.github.stream29.kodex.cli.components.TuiCheckbox
 import io.github.stream29.kodex.cli.components.TuiDialogActionRow
 import io.github.stream29.kodex.cli.components.TuiDropdownMenu
 import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.rememberTuiDropdownState
+import io.github.stream29.kodex.cli.components.terminalDiagnosticText
 import io.github.stream29.kodex.cli.history.WrappedHistoryText
 import io.github.stream29.kodex.cli.sessioncatalog.visiblePathText
 import io.github.stream29.kodex.cli.settings.SettingsActionButton
@@ -31,59 +33,72 @@ import io.github.stream29.kodex.cli.settings.SettingsModalDialogFrame
 import io.github.stream29.kodex.cli.settings.SettingsPrimaryButton
 
 @Composable
-internal fun BoxScope.EditScheduleDialog(
+internal fun BoxScope.ScheduleMutationDialog(
     record: ScheduleItem,
+    sessionTitle: String,
+    deleting: Boolean,
+    pending: Boolean,
+    actionError: String?,
+    live: Boolean,
     onDismiss: () -> Unit,
-    onSave: (ScheduleTriggerSpec?, String?) -> Unit,
+    onSubmit: (ScheduleMutation) -> Unit,
 ) {
     var draft by remember(record) { mutableStateOf(ScheduleEditDraft.from(record)) }
     val modes = rememberTuiDropdownState()
-    val result = remember(record, draft) { runCatching { draft.changesFrom(record) } }
-    val changes = result.getOrNull()
-    val latestChanges by rememberUpdatedState(changes)
-    val latestOnSave by rememberUpdatedState(onSave)
-    val submit: () -> Unit = {
-        latestChanges?.takeIf { it.changed }?.let { edit -> latestOnSave(edit.trigger, edit.description) }
-    }
-    SettingsModalDialogFrame("Edit schedule", 60, onDismiss, scrollContent = true, content = {
-        key(record) {
+    val result = remember(record, draft, deleting) { if (deleting) null else runCatching { draft.changesFrom(record) } }
+    val changes = result?.getOrNull()
+    val canSubmit = live && !pending && (deleting || changes?.changed == true)
+    val submit by rememberUpdatedState<() -> Unit>({
+        if (canSubmit) onSubmit(if (deleting) ScheduleMutation.Delete else checkNotNull(changes))
+    })
+    SettingsModalDialogFrame(if (deleting) "Delete schedule" else "Edit schedule", if (deleting) 56 else 60,
+        onDismiss, scrollContent = true, content = {
+        if (deleting) {
+            WrappedHistoryText("Delete “${record.title().visiblePathText()}” from ${sessionTitle.visiblePathText()}?")
+        } else {
             UiTextInput(
                 draft.description,
                 { draft = draft.copy(description = it) },
                 "Description",
                 autoFocus = true,
+                enabled = !pending,
                 onSubmit = submit,
             )
-            SettingsDropdownField("Trigger type", draft.mode.label(), modes)
+            ScheduleMessageInput(draft.message, !pending) { draft = draft.copy(message = it) }
+            TuiCheckbox("Enabled", draft.enabled, { draft = draft.copy(enabled = it) }, enabled = !pending)
+            SettingsDropdownField("Trigger type", draft.mode.label(), modes, enabled = !pending)
             key(draft.mode) {
                 when (draft.mode) {
                     ScheduleEditMode.At -> UiTextInput(
-                        draft.at, { draft = draft.copy(at = it) }, "ISO-8601 instant", onSubmit = submit,
+                        draft.at, { draft = draft.copy(at = it) }, "ISO-8601 instant", enabled = !pending, onSubmit = submit,
                     )
                     ScheduleEditMode.DelaySeconds -> UiTextInput(
                         draft.delaySeconds, { draft = draft.copy(delaySeconds = it) }, "Seconds from save",
-                        onSubmit = submit,
+                        enabled = !pending, onSubmit = submit,
                     )
                     ScheduleEditMode.Cron -> {
                         UiTextInput(
-                            draft.cron, { draft = draft.copy(cron = it) }, "Cron expression", onSubmit = submit,
+                            draft.cron, { draft = draft.copy(cron = it) }, "Cron expression", enabled = !pending, onSubmit = submit,
                         )
-                        WrappedHistoryText("5 fields, evaluated in the backend time zone.")
+                        WrappedHistoryText("CRON_TZ=Asia/Shanghai 0 9 * * 1-5")
                     }
                 }
             }
         }
-        result.exceptionOrNull()?.let {
-            WrappedHistoryText(it.message ?: "Invalid schedule trigger.", color = TuiTheme.colorScheme.error)
+        result?.exceptionOrNull()?.let {
+            WrappedHistoryText((it.message ?: it.toString()).terminalDiagnosticText(), color = TuiTheme.colorScheme.error)
         }
+        actionError?.let { WrappedHistoryText(it.terminalDiagnosticText(), color = TuiTheme.colorScheme.error) }
         TuiDialogActionRow(Modifier.fillMaxWidth()) {
-            SettingsActionButton("Cancel", onClick = onDismiss)
-            SettingsPrimaryButton("Save", enabled = changes?.changed == true) {
-                if (changes?.changed == true) onSave(changes.trigger, changes.description)
+            SettingsActionButton("Cancel", enabled = !pending, autoFocus = deleting, onClick = onDismiss)
+            if (deleting) {
+                SettingsDangerButton(if (pending) "Deleting…" else "Delete", enabled = canSubmit, onClick = submit)
+            } else {
+                SettingsPrimaryButton(if (pending) "Saving…" else "Save", enabled = canSubmit, onClick = submit)
             }
         }
     })
-    TuiDropdownMenu(
+    if (!deleting && !pending) TuiDropdownMenu(
         dropdownState = modes,
         options = ScheduleEditMode.entries,
         selected = draft.mode,
@@ -91,22 +106,6 @@ internal fun BoxScope.EditScheduleDialog(
         onSelect = { draft = draft.copy(mode = it) },
         backgroundColor = TuiTheme.colorScheme.surfaceContainer,
     )
-}
-
-@Composable
-internal fun BoxScope.DeleteScheduleDialog(
-    group: ScheduleSessionGroup,
-    entry: ScheduleItem,
-    onDismiss: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    SettingsModalDialogFrame("Delete schedule", 56, onDismiss, scrollContent = true, content = {
-        WrappedHistoryText("Delete “${entry.title().visiblePathText()}” from ${group.title.visiblePathText()}?")
-        TuiDialogActionRow(Modifier.fillMaxWidth()) {
-            SettingsActionButton("Cancel", autoFocus = true, onClick = onDismiss)
-            SettingsDangerButton("Delete", onClick = onDelete)
-        }
-    })
 }
 
 private fun ScheduleEditMode.label(): String = when (this) {

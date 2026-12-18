@@ -12,7 +12,6 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
-import kotlinx.datetime.TimeZone
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
@@ -538,21 +537,19 @@ public class BackendGlobalService internal constructor(
         agentId: AgentId,
         trigger: ScheduleTriggerSpec,
         description: String,
-        zone: TimeZone = TimeZone.currentSystemDefault(),
+        message: String,
     ): ScheduleRecord = inBackend {
         sessions.withPersistedAgent(agentId) { agent ->
-            if (agent.parentAgentId != null) {
-                val failure = NonRootScheduleTargetException(agentId)
-                throw globalRejection(BusinessErrorCode.INVALID_SCHEDULE, checkNotNull(failure.message), cause = failure)
-            }
             mapScheduleValidationFailure {
-                persistence.scheduleRepository.create(agentId, trigger, description, zone)
+                if (agent.parentAgentId != null) throw NonRootScheduleTargetException(agentId)
+                validateScheduleText(description, message)
+                persistence.scheduleRepository.create(agentId, trigger, description, message)
             }
         }
     }
 
     public suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = inBackend {
-        rejectNonRootSchedule {
+        mapScheduleValidationFailure {
             if (persistence.sessionRepository.getAgentRecord(agentId)?.parentAgentId != null) {
                 throw NonRootScheduleTargetException(agentId)
             }
@@ -560,10 +557,9 @@ public class BackendGlobalService internal constructor(
         }
     }
 
-    private suspend inline fun <T> rejectNonRootSchedule(call: () -> T): T = try {
-        call()
-    } catch (failure: NonRootScheduleTargetException) {
-        throw globalRejection(BusinessErrorCode.INVALID_SCHEDULE, checkNotNull(failure.message))
+    private fun validateScheduleText(description: String?, message: String?) {
+        require(description == null || description.isNotBlank()) { "Schedule description must not be blank." }
+        require(message == null || message.isNotBlank()) { "Schedule message must not be blank." }
     }
 
     private suspend inline fun <T> mapScheduleValidationFailure(call: () -> T): T = try {
@@ -589,17 +585,20 @@ public class BackendGlobalService internal constructor(
         scheduleId: Long,
         trigger: ScheduleTriggerSpec? = null,
         description: String? = null,
-        zone: TimeZone? = null,
+        message: String? = null,
+        enabled: Boolean? = null,
     ): ScheduleRecord = inBackend {
-        if (trigger == null && description == null) {
-            throw globalRejection(BusinessErrorCode.INVALID_SCHEDULE, "Specify a trigger or a description.")
-        }
         mapScheduleValidationFailure {
+            require(trigger != null || description != null || message != null || enabled != null) {
+                "Provide a trigger, description, message or enabled state."
+            }
+            validateScheduleText(description, message)
             persistence.scheduleRepository.update(
                 scheduleId = scheduleId,
                 trigger = trigger,
                 description = description,
-                zone = zone ?: TimeZone.currentSystemDefault(),
+                message = message,
+                enabled = enabled,
             )
         } ?: throw globalRejection(BusinessErrorCode.SCHEDULE_NOT_FOUND, "Schedule $scheduleId not found.")
     }

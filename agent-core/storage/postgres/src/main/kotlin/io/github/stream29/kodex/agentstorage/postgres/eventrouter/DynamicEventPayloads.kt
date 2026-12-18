@@ -10,7 +10,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -39,7 +38,6 @@ public enum class DynamicEventErrorCode(public val wireCode: String) {
     EventExpired("EVENT_EXPIRED"),
     CursorExpired("CURSOR_EXPIRED"),
     GenerationExhausted("GENERATION_EXHAUSTED"),
-    ScheduleDeadLettered("SCHEDULE_DEAD_LETTERED"),
 }
 
 public class DynamicEventException(
@@ -92,10 +90,6 @@ public data class DynamicEventRecordPayload(
                 outcome = b.outcome,
                 errorMessage = b.reason,
                 completionEventId = DynamicEventId.Completed(b.childAgentId).encode(),
-            )
-            is DynamicEventBody.ScheduleFired -> StableScheduleEvent(
-                scheduleId = b.scheduleId,
-                description = b.description,
             )
             is DynamicEventBody.AskCancelled,
             is DynamicEventBody.AgentStopped,
@@ -153,16 +147,6 @@ public sealed interface DynamicEventBody {
     public data class AgentStopped(
         @SerialName("agent_id") public val agentId: AgentId,
         @SerialName("turn_clock") public val turnClock: TurnClock,
-    ) : DynamicEventBody
-
-    @Serializable
-    @SerialName("schedule_fired")
-    public data class ScheduleFired(
-        @SerialName("schedule_id") public val scheduleId: Long,
-        @SerialName("root_agent_id") public val rootAgentId: AgentId,
-        @SerialName("fire_seq") public val fireSeq: Long,
-        public val description: String,
-        @SerialName("scheduled_at") public val scheduledAt: Instant,
     ) : DynamicEventBody
 
     @Serializable

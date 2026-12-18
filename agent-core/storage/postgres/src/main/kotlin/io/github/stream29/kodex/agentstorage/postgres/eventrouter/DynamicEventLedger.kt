@@ -30,7 +30,6 @@ import io.github.stream29.kodex.agentstorage.postgres.readEffectiveCompletion
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.scheduler.contract.Guard
-import io.github.stream29.kodex.scheduler.contract.JobRef
 import io.github.stream29.kodex.scheduler.contract.ScheduleSpec
 import io.github.stream29.kodex.scheduler.contract.normalizeJobInstant
 import io.github.stream29.kodex.scheduler.postgres.withJobs
@@ -866,7 +865,7 @@ public fun JdbcTransaction.registerBuiltinWaitLockedInTx(
 
     // Lock target dynamic_events in Level 6 ascending C order before inspecting.
     val lockedTargets = if (validatedTargets == null) lockDynamicEventsAscending(targetEventIds) else emptyMap()
-    var immediateWinner = validatedTargets?.firstReadyOrThrow()
+    var immediateWinner = validatedTargets?.firstReadyOrNull()
     for (eventId in if (validatedTargets == null) targetEventIds else emptyList()) {
         val row = lockedTargets[eventId]
         if (row != null && row.isWaitOccurrence && row.payloadJson != null && row.occurredAt != null) {
@@ -969,12 +968,8 @@ internal fun JdbcTransaction.installWaitInterests(
     }
 }
 
-internal fun List<ValidatedEventRegistration>.firstReadyOrThrow(): EventOutcome.Occurred? {
-    firstOrNull { it is ValidatedEventRegistration.Failed }?.let {
-        throw DynamicEventException(DynamicEventErrorCode.ScheduleDeadLettered, (it as ValidatedEventRegistration.Failed).reason)
-    }
-    return firstNotNullOfOrNull { (it as? ValidatedEventRegistration.Ready)?.outcome }
-}
+internal fun List<ValidatedEventRegistration>.firstReadyOrNull(): EventOutcome.Occurred? =
+    firstNotNullOfOrNull { (it as? ValidatedEventRegistration.Ready)?.outcome }
 
 /**
  * Full §五.1 item 1 registration & validation helper for arbitrary batches of canonical `event_id`s.
@@ -982,16 +977,15 @@ internal fun List<ValidatedEventRegistration>.firstReadyOrThrow(): EventOutcome.
  * Performs:
  * 1. Full batch syntax parse & duplicate detection (`INVALID_EVENT_ID`), rejecting private `await:` targets (`FORBIDDEN`).
  * 2. Caller authorization check (`FORBIDDEN`) via [authorizeTarget] before any mutation.
- * 3. Unlocked pre-read + strict §四.1 lock order (Trees ↑ -> Agents ↑ -> Schedules ↑ -> DynamicEvents C ↑)
+ * 3. Unlocked pre-read + strict §四.1 lock order (Trees ↑ -> Agents ↑ -> DynamicEvents C ↑)
  *    with [LockOrderDriftException] on concurrent drift.
  * 4. Top-down §五.1 decision table (exact retained Occurred -> active entity Pending / read-only
- *    restorable terminal state -> `stopped:i` -> current schedule `n` -> `UNISSUED_GENERATION` /
+ *    restorable terminal state -> `stopped:i` -> `UNISSUED_GENERATION` /
  *    `STALE_GENERATION` / `EVENT_EXPIRED` / `NOT_FOUND`).
  */
 public sealed interface ValidatedEventRegistration {
     public data class Ready(public val outcome: EventOutcome.Occurred) : ValidatedEventRegistration
     public data class Pending(public val eventId: String) : ValidatedEventRegistration
-    public data class Failed(public val reason: String) : ValidatedEventRegistration
 }
 
 public fun interface DynamicEventAuthorizer {
@@ -1039,7 +1033,6 @@ internal fun parseWaitTargets(rawEventIds: List<String>): List<Pair<String, Dyna
 
 internal class WaitTargetLocks(
     val agents: Map<AgentId, LockedAgentMetadata>,
-    val schedules: Map<Long, AgentId>,
     val events: Map<String, DynamicEventRow>,
 )
 
@@ -1053,13 +1046,11 @@ internal fun JdbcTransaction.lockWaitTargets(
     // Unlocked pre-read of referenced entities and retained dynamic_events to plan Level 1-6 locks.
     val preReadEvents = readDynamicEventsUnlocked(jdbc, parsed.map { it.first })
     val referencedAgents = LinkedHashSet<AgentId>()
-    val referencedSchedules = LinkedHashSet<Long>()
     for ((raw, id) in parsed) {
         when (id) {
             is DynamicEventId.Resolved -> referencedAgents += id.agent
             is DynamicEventId.Completed -> referencedAgents += id.agent
             is DynamicEventId.Stopped -> referencedAgents += id.agent
-            is DynamicEventId.Fired -> referencedSchedules += id.scheduleId
             is DynamicEventId.Exited -> {
                 val ev = preReadEvents[raw]
                 if (ev != null && ev.isTerminalPending && ev.payloadJson != null) {
@@ -1071,13 +1062,10 @@ internal fun JdbcTransaction.lockWaitTargets(
         }
     }
 
-    val scheduleRoots = readScheduleRootsUnlocked(jdbc, referencedSchedules)
-    referencedAgents += scheduleRoots.values
     val agentRoots = lookupRootAgentIds(referencedAgents)
 
     val treeLocks = LinkedHashMap<AgentId, TreeLockMode>(extraTreeLocks)
     for (rootId in agentRoots.values) mergeTreeLock(treeLocks, rootId, TreeLockMode.Shared)
-    for (rootId in scheduleRoots.values) mergeTreeLock(treeLocks, rootId, TreeLockMode.Shared)
 
     // Level 1: Trees ascending.
     acquireSessionTreeLocks(treeLocks)
@@ -1101,18 +1089,10 @@ internal fun JdbcTransaction.lockWaitTargets(
         }
     }
 
-    // Level 4: Schedules ascending (FOR KEY SHARE).
-    val lockedSchedules = lockSchedulesKeyShareAscending(jdbc, referencedSchedules)
-    for ((scheduleId, rootId) in lockedSchedules) {
-        if (rootId !in treeLocks) {
-            throw LockOrderDriftException("Schedule $scheduleId root $rootId was not pre-locked.")
-        }
-    }
-
     // Existing waits precede all competing events, including those of the replacement snapshot.
     val priorTargets = lockPriorWaits?.invoke(this).orEmpty()
     val lockedEvents = lockDynamicEventsAscending(parsed.map { it.first } + priorTargets)
-    return WaitTargetLocks(lockedAgents, lockedSchedules, lockedEvents)
+    return WaitTargetLocks(lockedAgents, lockedEvents)
 }
 
 internal fun JdbcTransaction.validateWaitTargets(
@@ -1122,7 +1102,6 @@ internal fun JdbcTransaction.validateWaitTargets(
 ): List<ValidatedEventRegistration> {
     val jdbc = connection.connection as Connection
     val lockedAgents = locks.agents
-    val lockedSchedules = locks.schedules
     val lockedEvents = locks.events
 
     val results = ArrayList<ValidatedEventRegistration>(parsed.size)
@@ -1145,7 +1124,6 @@ internal fun JdbcTransaction.validateWaitTargets(
             is DynamicEventId.Resolved -> lockedAgents[id.agent]
             is DynamicEventId.Completed -> lockedAgents[id.agent]
             is DynamicEventId.Stopped -> lockedAgents[id.agent]
-            is DynamicEventId.Fired -> lockedSchedules[id.scheduleId]?.let { lockedAgents[it] }
             is DynamicEventId.Exited -> {
                 val prep = row?.takeIf { it.isTerminalPending }?.payloadJson?.let {
                     DynamicEventJson.decodeFromString(TerminalPreparingPayload.serializer(), it)
@@ -1300,24 +1278,6 @@ internal fun JdbcTransaction.validateWaitTargets(
                     )
                 }
             }
-            is DynamicEventId.Fired -> {
-                val rootId = lockedSchedules[id.scheduleId]
-                    ?: throw DynamicEventException(DynamicEventErrorCode.NotFound, "Schedule ${id.scheduleId} does not exist.")
-                val job = readScheduleJobState(jdbc, id.scheduleId)
-                    ?: throw DynamicEventException(DynamicEventErrorCode.NotFound, "Schedule ${id.scheduleId} has no active job.")
-                when {
-                    id.fireSeq < job.fireSeq ->
-                        throw DynamicEventException(DynamicEventErrorCode.EventExpired, "Schedule ${id.scheduleId} fire_seq ${id.fireSeq} already expired.")
-                    id.fireSeq > job.fireSeq ->
-                        throw DynamicEventException(DynamicEventErrorCode.UnissuedGeneration, "Schedule ${id.scheduleId} fire_seq ${id.fireSeq} not yet issued.")
-                    job.status == "dead_letter" ->
-                        ValidatedEventRegistration.Failed("SCHEDULE_DEAD_LETTERED:${job.lastError ?: "UNKNOWN"}")
-                    else -> {
-                        val _unused = rootId
-                        ValidatedEventRegistration.Pending(raw)
-                    }
-                }
-            }
             is DynamicEventId.Timeout -> error("Unreachable private timeout")
         }
         results += outcome
@@ -1328,21 +1288,19 @@ internal fun JdbcTransaction.validateWaitTargets(
 
 /**
  * Retires a set of pending dynamic events (e.g. during `delete(root)`, `discardUninitializedChild`,
- * schedule deletion, or expired terminal preparing ticket cleanup) in strict §四.1 lock order:
+ * or expired terminal preparing ticket cleanup) in strict §四.1 lock order:
  * - Pre-reads all affected waits, competing events, and external-tree managed recipient agents.
  * - Level 1: Acquires tree locks strictly ascending (`deletingRootAgentId` Exclusive, [extraTreeLocks],
  *   and all affected external recipient trees Shared).
- * - Level 2: Acquires agent locks strictly ascending (`deletingAgentIds` FOR UPDATE, [extraAgentLocks],
+ * - Level 2: Acquires agent locks strictly ascending (`deletingAgentIds` FOR UPDATE,
  *   and external-tree managed recipient agents FOR KEY SHARE).
- * - Level 4: Optionally locks [lockScheduleIds] `ORDER BY schedule_id ASC FOR UPDATE`.
- * - Optional [verifyAfterLevel4] callback validates no pre-read state drifted (may throw
+ * - Optional [verifyAfterAgentLocks] callback validates no pre-read state drifted (may throw
  *   [LockOrderDriftException] to retry or return `false` to abort cleanly with zero mutations).
  * - Level 5 & Level 6: Locks `event_awaits` and `dynamic_events`, revalidating membership.
  * - Level 7 & Level 8: Closes deleting-tree waits, resolves surviving waits with `Retired(eventId, reason)`
  *   (or an already-occurred competing fact), cleans Owner interests, and deletes retired unreferenced
  *   Pending shells.
- * - Level 9: Cancels ALL closed `ExpireAwait` jobs together with [extraLevel9JobCancels] in ONE
- *   strictly ascending `(kind COLLATE "C", job_key COLLATE "C")` pass!
+ * - Level 9: Cancels closed `await.expire` jobs in job key order.
  */
 public fun JdbcTransaction.retireEventsInStrictOrder(
     schema: String,
@@ -1352,11 +1310,8 @@ public fun JdbcTransaction.retireEventsInStrictOrder(
     deletingRootAgentId: AgentId? = null,
     deletingAgentIds: Set<AgentId> = emptySet(),
     extraTreeLocks: Map<AgentId, TreeLockMode> = emptyMap(),
-    extraAgentLocks: Map<AgentId, RowLockMode> = emptyMap(),
-    lockScheduleIds: Set<Long> = emptySet(),
-    extraLevel9JobCancels: Collection<JobRef<*>> = emptyList(),
     allowDeleteTerminalPreparing: Boolean = false,
-    verifyAfterLevel4: (JdbcTransaction.(lockedAgents: Map<AgentId, LockedAgentMetadata>, lockedScheduleRoots: Map<Long, AgentId>) -> Boolean)? = null,
+    verifyAfterAgentLocks: (JdbcTransaction.(lockedAgents: Map<AgentId, LockedAgentMetadata>) -> Boolean)? = null,
     acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = ::defaultAcpControlEncoder,
 ): Boolean {
     val jdbc = connection.connection as Connection
@@ -1381,7 +1336,6 @@ public fun JdbcTransaction.retireEventsInStrictOrder(
 
     // Level 2: Agents strictly ascending.
     val agentLocks = LinkedHashMap<AgentId, RowLockMode>()
-    for ((agentId, mode) in extraAgentLocks) mergeRowLock(agentLocks, agentId, mode)
     for (agentId in deletingAgentIds) mergeRowLock(agentLocks, agentId, RowLockMode.Update)
     for (agentId in externalManagedAgents) mergeRowLock(agentLocks, agentId, RowLockMode.KeyShare)
     val lockedAgents = lockAgentsAscending(agentLocks)
@@ -1392,15 +1346,11 @@ public fun JdbcTransaction.retireEventsInStrictOrder(
         }
     }
 
-    // Level 4: Schedules strictly ascending FOR UPDATE (before Level 5-6!).
-    val lockedScheduleRoots = lockSchedulesForUpdateAscending(jdbc, lockScheduleIds)
-
-    // Caller verification hook under Level 1..4 locks (before touching Level 5..9).
-    if (verifyAfterLevel4 != null && !verifyAfterLevel4(this, lockedAgents, lockedScheduleRoots)) {
+    if (verifyAfterAgentLocks != null && !verifyAfterAgentLocks(this, lockedAgents)) {
         return false
     }
 
-    // Re-read deleting tree waits and event waits under Level 1..4 locks.
+    // Re-read deleting tree waits and event waits under the tree and agent locks.
     val confirmedDeletingWaits = findWaitIdsByAgentsUnlocked(jdbc, deletingAgentIds)
     val confirmedEventWaits = findWaitIdsByEventsUnlocked(jdbc, retiringEventIds)
     val confirmedAllWaitIds = (confirmedDeletingWaits + confirmedEventWaits).toSet()
@@ -1503,21 +1453,7 @@ public fun JdbcTransaction.retireEventsInStrictOrder(
         }
     }
 
-    // Level 9: Cancel ALL ExpireAwait + caller-supplied scheduled_jobs in ONE strictly ascending
-    // (kind COLLATE "C", job_key COLLATE "C") pass!
-    val allJobCancels = buildList<JobRef<*>> {
-        for (awaitId in awaitIdsToCancelExpiry) add(ExpireAwaitJob.ref(awaitId.value))
-        addAll(extraLevel9JobCancels)
-    }.distinctBy { it.definition.kind.value to it.key.value }
-        .sortedWith(compareBy<JobRef<*>>({ it.definition.kind.value }, { it.key.value }))
-
-    if (allJobCancels.isNotEmpty()) {
-        withJobs {
-            for (ref in allJobCancels) {
-                cancelIfPresent(ref)
-            }
-        }
-    }
+    if (awaitIdsToCancelExpiry.isNotEmpty()) cancelWaitExpiryJobs(awaitIdsToCancelExpiry)
     return true
 }
 
@@ -1565,7 +1501,6 @@ internal fun java.sql.ResultSet.readEventAwaitRecord(): EventAwaitRecord = Event
 )
 
 private data class WaitAgentHeader(val awaitId: AwaitId, val mode: EventWaitMode, val agentId: AgentId?)
-private data class ScheduleJobState(val fireSeq: Long, val status: String, val lastError: String?)
 
 private fun readDynamicEventsUnlocked(jdbc: Connection, eventIds: Collection<String>): Map<String, DynamicEventRow> {
     if (eventIds.isEmpty()) return emptyMap()
@@ -1591,65 +1526,6 @@ private fun readDynamicEventsUnlocked(jdbc: Connection, eventIds: Collection<Str
         array.free()
     }
 }
-
-private fun readScheduleRootsUnlocked(jdbc: Connection, scheduleIds: Collection<Long>): Map<Long, AgentId> {
-    if (scheduleIds.isEmpty()) return emptyMap()
-    val array = jdbc.createArrayOf("int8", scheduleIds.toSet().toTypedArray())
-    return try {
-        jdbc.prepareStatement("SELECT schedule_id, root_agent_id FROM schedules WHERE schedule_id = ANY(?)").use { stmt ->
-            stmt.setArray(1, array)
-            stmt.executeQuery().use { rs ->
-                buildMap { while (rs.next()) put(rs.getLong(1), AgentId(rs.getInt(2))) }
-            }
-        }
-    } finally {
-        array.free()
-    }
-}
-
-private fun lockSchedulesKeyShareAscending(jdbc: Connection, scheduleIds: Collection<Long>): Map<Long, AgentId> {
-    if (scheduleIds.isEmpty()) return emptyMap()
-    val array = jdbc.createArrayOf("int8", scheduleIds.toSet().sorted().toTypedArray())
-    return try {
-        jdbc.prepareStatement(
-            "SELECT schedule_id, root_agent_id FROM schedules WHERE schedule_id = ANY(?) ORDER BY schedule_id ASC FOR KEY SHARE",
-        ).use { stmt ->
-            stmt.setArray(1, array)
-            stmt.executeQuery().use { rs ->
-                buildMap { while (rs.next()) put(rs.getLong(1), AgentId(rs.getInt(2))) }
-            }
-        }
-    } finally {
-        array.free()
-    }
-}
-
-private fun lockSchedulesForUpdateAscending(jdbc: Connection, scheduleIds: Collection<Long>): Map<Long, AgentId> {
-    if (scheduleIds.isEmpty()) return emptyMap()
-    val array = jdbc.createArrayOf("int8", scheduleIds.toSet().sorted().toTypedArray())
-    return try {
-        jdbc.prepareStatement(
-            "SELECT schedule_id, root_agent_id FROM schedules WHERE schedule_id = ANY(?) ORDER BY schedule_id ASC FOR UPDATE",
-        ).use { stmt ->
-            stmt.setArray(1, array)
-            stmt.executeQuery().use { rs ->
-                buildMap { while (rs.next()) put(rs.getLong(1), AgentId(rs.getInt(2))) }
-            }
-        }
-    } finally {
-        array.free()
-    }
-}
-
-private fun readScheduleJobState(jdbc: Connection, scheduleId: Long): ScheduleJobState? =
-    jdbc.prepareStatement(
-        "SELECT fire_seq, status, last_error FROM scheduled_jobs WHERE kind = 'schedule.fire' AND job_key = ?",
-    ).use { stmt ->
-        stmt.setString(1, scheduleId.toString())
-        stmt.executeQuery().use { rs ->
-            if (!rs.next()) null else ScheduleJobState(rs.getLong(1), rs.getString(2), rs.getString(3))
-        }
-    }
 
 internal fun findWaitIdsByEventsUnlocked(jdbc: Connection, eventIds: Collection<String>): List<AwaitId> {
     if (eventIds.isEmpty()) return emptyList()

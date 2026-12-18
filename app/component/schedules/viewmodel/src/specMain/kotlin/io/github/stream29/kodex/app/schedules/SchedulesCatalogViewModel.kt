@@ -14,10 +14,14 @@ import kotlin.time.Instant
 public data class ScheduleItem(
     public val scheduleId: Long,
     public val description: String,
+    public val message: String,
     public val cron: String?,
-    public val nextTriggerAt: Instant,
+    public val nextTriggerAt: Instant?,
+    public val enabled: Boolean = true,
 ) {
     public val periodLabel: String get() = cron?.let(::schedulePeriodLabel) ?: "Once"
+    public val toggleLabel: String get() = if (enabled) "Pause" else "Resume"
+    public fun toggleMutation(): ScheduleMutation.Edit = ScheduleMutation.Edit(enabled = !enabled)
 }
 
 public data class ScheduleSessionGroup(
@@ -50,7 +54,15 @@ public data class SchedulesCatalogState(
 )
 
 public sealed interface ScheduleMutation {
-    public data class Edit(public val trigger: ScheduleTriggerSpec?, public val description: String?) : ScheduleMutation
+    /** Null fields leave the corresponding values unchanged. */
+    public data class Edit(
+        public val trigger: ScheduleTriggerSpec? = null,
+        public val description: String? = null,
+        public val message: String? = null,
+        public val enabled: Boolean? = null,
+    ) : ScheduleMutation {
+        public val changed: Boolean get() = trigger != null || description != null || message != null || enabled != null
+    }
     public data object Delete : ScheduleMutation
 }
 
@@ -61,7 +73,13 @@ public interface SchedulesCatalogPort {
      * The port owns reconnects and reports initial, sustained and permanent failures via [onLoadError].
      */
     public fun getSchedulesFlow(onLoadError: (Throwable) -> Unit): Flow<List<ManagedScheduleEntry>>
-    public suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?)
+    public suspend fun updateSchedule(
+        scheduleId: Long,
+        trigger: ScheduleTriggerSpec?,
+        description: String?,
+        message: String? = null,
+        enabled: Boolean? = null,
+    )
     public suspend fun deleteSchedule(scheduleId: Long)
 }
 

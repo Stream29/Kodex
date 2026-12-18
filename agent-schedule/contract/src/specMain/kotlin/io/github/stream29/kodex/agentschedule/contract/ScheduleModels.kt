@@ -9,7 +9,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
 
-/** Persisted one-shot timer (`cron == null`) or recurring 5-field cron schedule targeting a root session. */
+/** A root session's timer or recurring schedule. Only paused cron schedules have no next trigger. */
 @Serializable
 public data class ScheduleRecord(
     @SerialName("schedule_id")
@@ -17,19 +17,14 @@ public data class ScheduleRecord(
     @SerialName("agent_id")
     public val agentId: AgentId,
     @SerialName("trigger_at")
-    public val triggerAt: Instant,
+    public val triggerAt: Instant? = null,
+    /** Canonical `CRON_TZ=<zone> <five fields>`, or null for a one-shot timer. */
     public val cron: String? = null,
     public val description: String,
+    public val message: String,
+    public val enabled: Boolean = true,
     @SerialName("created_at")
     public val createdAt: Instant,
-    @OptIn(ExperimentalSerializationApi::class)
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    @SerialName("zone_id")
-    public val zoneId: String? = null,
-    @OptIn(ExperimentalSerializationApi::class)
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    @SerialName("next_fire_event_id")
-    public val nextFireEventId: String? = null,
     @OptIn(ExperimentalSerializationApi::class)
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("dead_letter_error")

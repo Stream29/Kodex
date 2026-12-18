@@ -372,7 +372,9 @@ private fun IndexCommit.toHistoryIndexDetail(): String = when (this) {
         add(content.toAgentDisplayContent().toDetail())
     }.joinToString("\n")
     is StableAskUserEvent -> toRequestUserInputDetail()
-    is StableScheduleEvent -> "Schedule #$scheduleId\n\n$description".toDetail()
+    is StableScheduleEvent -> listOfNotNull(
+        "Schedule #$scheduleId", description, message?.takeUnless { it == description },
+    ).joinToString("\n\n").toDetail()
     is StableSubagentCreatedEvent -> "Subagent ${subagentIndexIdentity(childAgentId, childName)} created".toDetail()
     is StableSubagentCompletedEvent -> notice
     is StableSubagentAskEvent -> notice

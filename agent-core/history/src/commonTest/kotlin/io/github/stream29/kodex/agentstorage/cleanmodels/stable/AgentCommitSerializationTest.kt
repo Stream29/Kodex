@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -466,6 +467,19 @@ val agentCommitSerializationTest by testSuite {
         }
     }
 
+    test("schedule history projects the exact message or the legacy description") {
+        val legacy = """{"type":"event_schedule","schedule_id":9,"description":"nightly check"}"""
+        val current = """{"type":"event_schedule","schedule_id":9,"description":"nightly check","message":"  run\nnow  "}"""
+        for ((raw, prompt) in listOf(legacy to "nightly check", current to "  run\nnow  ")) {
+            val event = assertIs<StableScheduleEvent>(AgentCommitType.EventSchedule.decodePayloadJson(raw))
+            assertEquals(prompt, event.promptText)
+            assertEquals(event, event.commitType.decodePayloadJson(event.encodePayloadJson()))
+            val projected = assertIs<ResponseItem.Message>(event.toResponseHistoryItems().single())
+            assertEquals(MessageRole.User, projected.role)
+            assertEquals(ContentItem.InputText(prompt), projected.content.single())
+        }
+    }
+
     test("agent commit payloads and indexed ordinals round-trip cleanly") {
         val sampleArgs = RequestUserInputArgs(
             questions = listOf(
@@ -480,6 +494,7 @@ val agentCommitSerializationTest by testSuite {
             StableUserMessage(listOf(ContentItem.InputText("hi"))),
             StableAskUserEvent(askId = AskId(1), arguments = sampleArgs, response = sampleResponse),
             StableScheduleEvent(scheduleId = 9L, description = "nightly check"),
+            StableScheduleEvent(scheduleId = 10L, description = "daily", message = "read inbox"),
             StableTerminalExitedEvent(sessionId = 4, name = "server", command = "./run.sh", exitCode = 0),
             StableAssistantMessage(listOf(ContentItem.OutputText("plan")), phase = MessagePhase.Commentary),
             StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer),

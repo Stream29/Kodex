@@ -205,7 +205,7 @@ public class EventAwaitAttachmentStore(
             throw DynamicEventException(DynamicEventErrorCode.InvalidEventId, "Expected targets and an optional positive timeout.")
         }
         val (events, registrations) = validateAndLockDynamicEventTargetsInTx(rawEventIds, authorizer)
-        val ready = registrations.firstReadyOrThrow()
+        val ready = registrations.firstReadyOrNull()
         val row = insertAttached(EventWaitMode.External, principal, attachHandle, rawEventIds, events.keys, timeoutDuration, ready)
         if (ready != null) RegisterExternalWaitResult.ImmediateResult(row, ready)
         else RegisterExternalWaitResult.Attached(row, row.ticket(), remainingActive(row))
@@ -233,7 +233,7 @@ public class EventAwaitAttachmentStore(
         val (events, registrations) = validateAndLockDynamicEventTargetsInTx(
             rawEventIds, authorizer, mapOf(root to TreeLockMode.Shared), mapOf(agentId to RowLockMode.NoKeyUpdate),
         )
-        val ready = registrations.firstReadyOrThrow()
+        val ready = registrations.firstReadyOrNull()
         waitConnection.prepareStatement(
             "SELECT 1 FROM agents WHERE agent_id = ? AND revert_clock = ? AND turn_clock = ?",
         ).use {

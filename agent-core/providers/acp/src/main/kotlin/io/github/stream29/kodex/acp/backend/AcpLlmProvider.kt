@@ -1819,8 +1819,7 @@ internal fun formatSteerAsPromptParts(events: List<AgentCommit.Steerable>): List
                 }
                 add(AcpPromptPart.Text("[User answered ask #${event.askId.value}]\n$answersText"))
             }
-            is StableScheduleEvent ->
-                add(AcpPromptPart.Text("[Scheduled event #${event.scheduleId}]\n${event.description}"))
+            is StableScheduleEvent -> add(AcpPromptPart.Text(event.promptText))
             is StableSubagentCompletedEvent -> add(AcpPromptPart.Text("[${event.notice}]"))
             is StableSubagentAskEvent -> add(AcpPromptPart.Text("[${event.notice}]"))
             is StableTerminalExitedEvent -> add(AcpPromptPart.Text("[${event.notice}]"))

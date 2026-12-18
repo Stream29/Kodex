@@ -53,16 +53,6 @@ public sealed interface DynamicEventId {
         }
     }
 
-    public data class Fired(
-        public val scheduleId: Long,
-        public val fireSeq: Long,
-    ) : DynamicEventId {
-        init {
-            require(scheduleId > 0L) { "Fired event scheduleId must be positive: $scheduleId" }
-            require(fireSeq > 0L) { "Fired event fireSeq must be positive: $fireSeq" }
-        }
-    }
-
     public data class Timeout(public val awaitId: AwaitId) : DynamicEventId
 }
 

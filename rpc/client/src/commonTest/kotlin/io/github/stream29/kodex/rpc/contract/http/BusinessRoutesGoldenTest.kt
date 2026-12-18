@@ -8,6 +8,7 @@ import io.github.stream29.kodex.acp.contract.AcpQuotaGroup
 import io.github.stream29.kodex.acp.contract.AcpQuotaRemaining
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -355,8 +356,10 @@ class BusinessRoutesGoldenTest {
     fun scheduleRoutesUseUnifiedAgentIdWireFormat() {
         val createdAt = Instant.parse("2026-12-06T00:00:00Z")
         val triggerAt = Instant.parse("2026-12-06T00:01:00Z")
-        val record = ScheduleRecord(9_007_199_254_740_997L, AgentId(7), triggerAt, null, "wake", createdAt)
-        val wire = """{"schedule_id":"9007199254740997","agent_id":7,"trigger_at":"2026-12-06T00:01:00Z","cron":null,"description":"wake","created_at":"2026-12-06T00:00:00Z"}"""
+        val record = ScheduleRecord(
+            9_007_199_254_740_997L, AgentId(7), triggerAt, description = "wake", message = "Read mail", createdAt = createdAt,
+        )
+        val wire = """{"schedule_id":"9007199254740997","agent_id":7,"trigger_at":"2026-12-06T00:01:00Z","cron":null,"description":"wake","message":"Read mail","enabled":true,"created_at":"2026-12-06T00:00:00Z"}"""
         with(GlobalBusinessRoutes) {
             assertEquals(wire, BusinessJson.encode(updateSchedule.responseSerializer, record))
             assertEquals(record, BusinessJson.decode(updateSchedule.responseSerializer, wire))
@@ -394,12 +397,20 @@ class BusinessRoutesGoldenTest {
         assertNotNull(changes.response.event)
         assertEquals(setOf(BusinessErrorCode.INVALID_SCHEDULE, BusinessErrorCode.SCHEDULE_NOT_FOUND), update.domainErrors)
         val serializer = assertNotNull(update.requestSerializer)
-        val descriptionOnly = """{"scheduleId":"9007199254740993","description":""}"""
-        val edit = BusinessRequests.UpdateSchedule(9_007_199_254_740_993L, description = "")
-        assertEquals(edit, BusinessJson.decode(serializer, descriptionOnly))
+        val create = BusinessRequests.CreateSchedule(ScheduleTriggerSpec.Cron("CRON_TZ=UTC 0 1 * * 1-5"), "wake", "Read mail")
         assertEquals(
-            """{"scheduleId":"9007199254740993","trigger":null,"description":""}""",
+            """{"trigger":{"type":"cron","expression":"CRON_TZ=UTC 0 1 * * 1-5"},"description":"wake","message":"Read mail"}""",
+            BusinessJson.encode(BusinessRequests.CreateSchedule.serializer(), create),
+        )
+        val edit = BusinessRequests.UpdateSchedule(9_007_199_254_740_993L, message = "Read reports", enabled = false)
+        assertEquals(edit, BusinessJson.decode(serializer, """{"scheduleId":"9007199254740993","message":"Read reports","enabled":false}"""))
+        assertEquals(
+            """{"scheduleId":"9007199254740993","trigger":null,"description":null,"message":"Read reports","enabled":false}""",
             BusinessJson.encode(serializer, edit),
+        )
+        assertEquals(
+            BusinessRequests.UpdateSchedule(edit.scheduleId, description = "new name"),
+            BusinessJson.decode(serializer, """{"scheduleId":"9007199254740993","description":"new name"}"""),
         )
     }
 

@@ -131,6 +131,8 @@ public interface GlobalBusiness {
         scheduleId: Long,
         trigger: ScheduleTriggerSpec? = null,
         description: String? = null,
+        message: String? = null,
+        enabled: Boolean? = null,
     ): ScheduleRecord
     public suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long): AgentId
     public suspend fun deleteSession(rootAgentId: AgentId): Boolean

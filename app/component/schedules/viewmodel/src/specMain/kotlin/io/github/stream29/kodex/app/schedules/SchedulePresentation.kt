@@ -1,21 +1,17 @@
 package io.github.stream29.kodex.app.schedules
 
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import kotlin.time.Instant
 
 public enum class ScheduleEditMode { At, DelaySeconds, Cron }
 
-/** Nullable fields represent values the editor leaves unchanged. */
-public data class ScheduleEditChanges(
-    public val trigger: ScheduleTriggerSpec?,
-    public val description: String?,
-) {
-    public val changed: Boolean get() = trigger != null || description != null
-}
+/** The validated draft delta is the exact edit submitted by either renderer. */
+public typealias ScheduleEditChanges = ScheduleMutation.Edit
 
 /** Text fields shared by the Web and Mosaic editors. Only the selected trigger is validated. */
 public data class ScheduleEditDraft(
     public val description: String,
+    public val message: String,
+    public val enabled: Boolean,
     public val mode: ScheduleEditMode,
     public val at: String,
     public val delaySeconds: String,
@@ -26,9 +22,9 @@ public data class ScheduleEditDraft(
 
 public expect fun ScheduleEditDraft.Companion.from(record: ScheduleItem): ScheduleEditDraft
 public expect fun ScheduleEditDraft.validationError(): String?
-/** @throws IllegalArgumentException when this draft has an invalid trigger. */
+/** @throws IllegalArgumentException for blank text or an invalid trigger. */
 public expect fun ScheduleEditDraft.changesFrom(record: ScheduleItem): ScheduleEditChanges
 
-/** Displays "Next Today/Tomorrow/YYYY-MM-DD HH:mm" in the local time zone, not the cron time zone. */
-public expect fun scheduleTriggerTimeLabel(instant: Instant, now: Instant = kotlin.time.Clock.System.now()): String
+/** Displays "Paused" or the next trigger in the local time zone, not the cron time zone. */
+public expect fun scheduleTriggerTimeLabel(item: ScheduleItem, now: Instant = kotlin.time.Clock.System.now()): String
 public expect fun schedulePeriodLabel(cron: String): String

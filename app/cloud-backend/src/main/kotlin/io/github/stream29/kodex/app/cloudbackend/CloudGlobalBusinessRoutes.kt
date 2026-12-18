@@ -120,7 +120,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.deleteSchedule) { _, b -> global.deleteSchedule(b.scheduleId) }
     stream(G.getSchedulesFlow) { _, _ -> global.getSchedulesFlow() }
     unary(G.updateSchedule) { _, b ->
-        globalOutcome { global.updateSchedule(b.scheduleId, b.trigger, b.description) }
+        globalOutcome { global.updateSchedule(b.scheduleId, b.trigger, b.description, b.message, b.enabled) }
     }
 
     unary(G.forkAgentHistory) { p, b -> globalOutcome { sessions.forkAgentHistory(p.agentId, b) } }

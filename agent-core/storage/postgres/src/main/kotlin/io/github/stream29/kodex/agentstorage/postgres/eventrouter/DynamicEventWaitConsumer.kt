@@ -45,11 +45,6 @@ private const val Exhausted = """
       OR (status = 'claimed' AND attempt >= max_attempts AND lease_until <= statement_timestamp()))
 """
 private const val ExhaustedExpiry = "kind = 'await.expire' AND $Exhausted"
-private const val ExhaustedFire = "kind = 'schedule.fire' AND $Exhausted"
-
-private data class FailedFire(val event: DynamicEventId.Fired, val reason: String) {
-    val eventId = event.encode()
-}
 
 /** Unconsumed resolved managed wait discovered during recovery sweeps. */
 public data class UnconsumedResolvedWait(
@@ -106,7 +101,7 @@ public class DynamicEventWaitConsumer(
         scope.launch {
             flow.collect {
                 val kind = it.record.id.kind
-                if (kind == ExpireAwaitJob.kind || kind == FireScheduleJob.kind) triggerWake()
+                if (kind == ExpireAwaitJob.kind) triggerWake()
             }
         }
     }
@@ -115,7 +110,7 @@ public class DynamicEventWaitConsumer(
         while (true) {
             currentCoroutineContext().ensureActive()
             try {
-                sweepDeadLetteredJobs()
+                sweepDeadLetteredExpireJobs()
                 drainReadyManagedWaits()
                 auditUnconsumedResolvedWaits()
             } catch (cancelled: CancellationException) {
@@ -200,76 +195,6 @@ public class DynamicEventWaitConsumer(
     public suspend fun recoverDeadLetteredExpireWait(awaitId: AwaitId, reason: String): Boolean =
         resolvePending(awaitId, reason)
 
-    public suspend fun sweepDeadLetteredJobs(): Int =
-        sweepDeadLetteredFireJobs() + sweepDeadLetteredExpireJobs()
-
-    private suspend fun sweepDeadLetteredFireJobs(): Int {
-        var afterKey = ""
-        var count = 0
-        do {
-            val page = database.suspendTransaction {
-                (connection.connection as Connection).prepareStatement(
-                    """
-                    SELECT job_key, fire_seq, last_error FROM scheduled_jobs
-                    WHERE $ExhaustedFire AND job_key > ? ORDER BY job_key LIMIT ?
-                    """.trimIndent(),
-                ).use { stmt ->
-                    stmt.setString(1, afterKey)
-                    stmt.setInt(2, batchLimit)
-                    stmt.executeQuery().use { rs ->
-                        buildList {
-                            while (rs.next()) add(Triple(rs.getString(1), rs.getLong(2), rs.getString(3)))
-                        }
-                    }
-                }
-            }
-            for ((key, seq, error) in page) {
-                afterKey = key
-                val id = key.toLongOrNull()?.takeIf { it > 0 && it.toString() == key } ?: continue
-                val fire = FailedFire(DynamicEventId.Fired(id, seq), "SCHEDULE_FIRE_DEAD_LETTER: ${error ?: "schedule.fire exhausted"}")
-                count += resolveFireSubscribers(fire)
-            }
-        } while (page.size == batchLimit)
-        return count
-    }
-
-    private suspend fun resolveFireSubscribers(fire: FailedFire): Int {
-        var afterAwaitId = 0L
-        var count = 0
-        do {
-            val page = database.suspendTransaction {
-                (connection.connection as Connection).prepareStatement(
-                    """
-                    SELECT w.await_id FROM event_interests i JOIN event_awaits w ON w.await_id = i.await_id
-                    WHERE i.event_id = ? AND w.result_json IS NULL AND w.await_id > ?
-                    ORDER BY w.await_id LIMIT ?
-                    """.trimIndent(),
-                ).use { stmt ->
-                    stmt.setString(1, fire.eventId)
-                    stmt.setLong(2, afterAwaitId)
-                    stmt.setInt(3, batchLimit)
-                    stmt.executeQuery().use { rs -> buildList { while (rs.next()) add(AwaitId(rs.getLong(1))) } }
-                }
-            }
-            for (id in page) {
-                currentCoroutineContext().ensureActive()
-                afterAwaitId = id.value
-                if (resolvePending(id, null, fire)) count++
-            }
-        } while (page.size == batchLimit)
-        return count
-    }
-
-    private fun Connection.isExhaustedFire(fire: FailedFire, lock: Boolean): Boolean =
-        prepareStatement(
-            "SELECT 1 FROM scheduled_jobs WHERE $ExhaustedFire AND job_key = ? AND fire_seq = ?" +
-                if (lock) " FOR SHARE" else "",
-        ).use { stmt ->
-            stmt.setString(1, fire.event.scheduleId.toString())
-            stmt.setLong(2, fire.event.fireSeq)
-            stmt.executeQuery().use { it.next() }
-        }
-
     public suspend fun sweepDeadLetteredExpireJobs(): Int {
         var afterKey = ""
         var count = 0
@@ -294,7 +219,7 @@ public class DynamicEventWaitConsumer(
         return count
     }
 
-    private suspend fun resolvePending(awaitId: AwaitId, failure: String?, fire: FailedFire? = null): Boolean =
+    private suspend fun resolvePending(awaitId: AwaitId, failure: String?): Boolean =
         database.suspendTransactionRetryingDrift {
             val jdbc = connection.connection as Connection
             val wait = lockRecipientWait(awaitId)
@@ -313,11 +238,6 @@ public class DynamicEventWaitConsumer(
             // Level 6: Lock all competing target events + private timeout in COLLATE "C" ascending order.
             val targetEvents = findEventsByWaitsUnlocked(jdbc, listOf(awaitId)) + DynamicEventId.Timeout(awaitId).encode()
             val lockedEvents = lockDynamicEventsAscending(targetEvents)
-            if (fire != null && (fire.eventId !in targetEvents || !jdbc.isExhaustedFire(fire, lock = false))) {
-                return@suspendTransactionRetryingDrift false
-            }
-            // resolveWaitInTx gives every occurred target priority over delivery failure.
-            val failedFire = fire?.takeUnless { lockedEvents[it.eventId]?.isOccurred == true }
 
             val now = pgClockTimestamp()
             val resolution = resolveWaitInTx(
@@ -326,16 +246,13 @@ public class DynamicEventWaitConsumer(
                 lockedEvents = lockedEvents,
                 now = now,
                 directConsume = false,
-                deliveryFailedReason = failure ?: failedFire?.reason,
+                deliveryFailedReason = failure,
                 cancelExpiryJob = failure == null,
                 acpControlEncoder = acpControlEncoder,
                 eventRetention = eventRetention,
                 awaitRetention = awaitRetention,
             )
             // Level 9 comes last. A concurrent redrive must roll back the entire freeze.
-            if (failedFire != null && !jdbc.isExhaustedFire(failedFire, lock = true)) {
-                throw LockOrderDriftException("Schedule job for ${failedFire.eventId} changed during recovery.")
-            }
             if (failure != null && !deleteExhaustedExpiry(jdbc, awaitId)) {
                 throw LockOrderDriftException("Expiry job for $awaitId changed during recovery.")
             }

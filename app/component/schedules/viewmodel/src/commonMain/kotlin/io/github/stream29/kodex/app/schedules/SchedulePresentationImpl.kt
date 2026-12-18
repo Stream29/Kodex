@@ -1,54 +1,70 @@
 package io.github.stream29.kodex.app.schedules
 
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
-import io.github.stream29.kodex.scheduler.contract.CronExpression
+import io.github.stream29.kodex.agentschedule.contract.formatZonedCron
+import io.github.stream29.kodex.agentschedule.contract.parseZonedCron
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlin.time.Instant
 
 public actual fun ScheduleEditDraft.Companion.from(record: ScheduleItem): ScheduleEditDraft = ScheduleEditDraft(
     description = record.description,
+    message = record.message,
+    enabled = record.enabled,
     mode = if (record.cron == null) ScheduleEditMode.At else ScheduleEditMode.Cron,
-    at = record.nextTriggerAt.toString(),
+    at = record.nextTriggerAt?.toString().orEmpty(),
     delaySeconds = "",
     cron = record.cron.orEmpty(),
 )
 
 public actual fun ScheduleEditDraft.validationError(): String? =
     try {
-        parseTrigger()
+        validateAndParseTrigger()
         null
     } catch (failure: IllegalArgumentException) {
         failure.message ?: "Invalid schedule trigger."
     }
 
 public actual fun ScheduleEditDraft.changesFrom(record: ScheduleItem): ScheduleEditChanges {
-    val trigger = parseTrigger().takeUnless {
+    val trigger = validateAndParseTrigger().takeUnless {
         when (it) {
             is ScheduleTriggerSpec.At -> record.cron == null && it.triggerAt == record.nextTriggerAt
-            is ScheduleTriggerSpec.Cron -> it.expression == record.cron
+            is ScheduleTriggerSpec.Cron -> it.expression == record.cron?.let(::canonicalCron)
             is ScheduleTriggerSpec.DelaySeconds -> false
         }
     }
-    return ScheduleEditChanges(trigger, description.takeUnless { it == record.description })
+    return ScheduleEditChanges(
+        trigger = trigger,
+        description = description.takeUnless { it == record.description },
+        message = message.takeUnless { it == record.message },
+        enabled = enabled.takeUnless { it == record.enabled },
+    )
 }
 
-private fun ScheduleEditDraft.parseTrigger(): ScheduleTriggerSpec = when (mode) {
-    ScheduleEditMode.At -> ScheduleTriggerSpec.At(
-        Instant.parseOrNull(at.trim())
-            ?: throw IllegalArgumentException("Enter an ISO-8601 instant with a time zone (e.g. 2030-05-01T12:00:00Z)."),
-    )
-    ScheduleEditMode.DelaySeconds -> ScheduleTriggerSpec.DelaySeconds(
-        delaySeconds.trim().toLongOrNull()?.takeIf { it > 0 }
-            ?: throw IllegalArgumentException("Enter a positive whole number of seconds."),
-    )
-    ScheduleEditMode.Cron -> ScheduleTriggerSpec.Cron(cron.trim()).also {
-        // Validate the expression, not the next due time; only the backend chooses the cron time zone.
-        CronExpression(it.expression)
+private fun canonicalCron(raw: String): String {
+    val parsed = parseZonedCron(raw.trim())
+    return formatZonedCron(parsed.zoneId, parsed.cron.value)
+}
+
+private fun ScheduleEditDraft.validateAndParseTrigger(): ScheduleTriggerSpec {
+    require(description.isNotBlank()) { "Enter a description." }
+    require(message.isNotBlank()) { "Enter a message." }
+    return when (mode) {
+        ScheduleEditMode.At -> ScheduleTriggerSpec.At(
+            Instant.parseOrNull(at.trim())
+                ?: throw IllegalArgumentException("Enter an ISO-8601 instant with a time zone (e.g. 2030-05-01T12:00:00Z)."),
+        )
+        ScheduleEditMode.DelaySeconds -> ScheduleTriggerSpec.DelaySeconds(
+            delaySeconds.trim().toLongOrNull()?.takeIf { it > 0 }
+                ?: throw IllegalArgumentException("Enter a positive whole number of seconds."),
+        )
+        ScheduleEditMode.Cron -> ScheduleTriggerSpec.Cron(canonicalCron(cron))
     }
 }
 
-public actual fun scheduleTriggerTimeLabel(instant: Instant, now: Instant): String {
+public actual fun scheduleTriggerTimeLabel(item: ScheduleItem, now: Instant): String {
+    if (!item.enabled) return "Paused"
+    val instant = item.nextTriggerAt ?: return "No next trigger"
     val zone = TimeZone.currentSystemDefault()
     val local = instant.toLocalDateTime(zone)
     val day = when (local.date.toEpochDays() - now.toLocalDateTime(zone).date.toEpochDays()) {
@@ -60,22 +76,23 @@ public actual fun scheduleTriggerTimeLabel(instant: Instant, now: Instant): Stri
 }
 
 public actual fun schedulePeriodLabel(cron: String): String {
-    val fields = cron.trim().split(Regex("\\s+"))
-    if (fields.size == 5) {
-        val (minute, hour, day, month, weekday) = fields
-        val m = minute.toIntOrNull()?.takeIf { it in 0..59 }
-        val h = hour.toIntOrNull()?.takeIf { it in 0..23 }
-        if (m != null && day == "*" && month == "*") {
-            if (hour == "*" && weekday == "*") return if (m == 0) "Hourly" else "Hourly at :${minute.padStart(2, '0')}"
-            if (h != null) {
-                val time = "${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}"
-                if (weekday == "*") return "Daily $time"
-                val days = listOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-                val weekdayLabel = weekday.toIntOrNull()?.let(days::getOrNull)
-                    ?: days.firstOrNull { it.equals(weekday, ignoreCase = true) }
-                if (weekdayLabel != null) return "$weekdayLabel $time"
-            }
-        }
+    val parsed = try {
+        parseZonedCron(cron)
+    } catch (_: IllegalArgumentException) {
+        return "Cron: $cron"
     }
-    return "Cron: $cron"
+    val (minute, hour, day, month, weekday) = parsed.cron.value.split(' ')
+    val m = minute.toIntOrNull() ?: return "Cron: $cron"
+    if (day != "*" || month != "*") return "Cron: $cron"
+    val mm = m.toString().padStart(2, '0')
+    val zone = "(${parsed.zoneId})"
+    if (hour == "*" && weekday == "*") return if (m == 0) "Hourly $zone" else "Hourly at :$mm $zone"
+    val h = hour.toIntOrNull() ?: return "Cron: $cron"
+    val time = "${h.toString().padStart(2, '0')}:$mm"
+    if (weekday == "*") return "Daily $time $zone"
+    val days = listOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    val weekdayLabel = weekday.toIntOrNull()?.let(days::getOrNull)
+        ?: days.firstOrNull { it.equals(weekday, ignoreCase = true) }
+        ?: return "Cron: $cron"
+    return "$weekdayLabel $time $zone"
 }
