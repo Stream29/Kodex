@@ -30,14 +30,23 @@ even if that machine also hosts the backend. See [daemon registration](app/cloud
 ```sh
 kodex environment list
 kodex session list --include-archived
+kodex agent list --limit 20
+kodex agent list --parent 12
+kodex agent spawn --root --name 'Build review' --cwd 'workstation:~/project'
 kodex session spawn --cwd 'workstation:~/project'
 printf '%s\n' 'Run the test suite' | kodex agent submit --agent 12 --stdin
 kodex agent status --agent 12
+kodex agent read --agent 12 --last 20
+kodex agent rename --agent 12 --name 'Build review'
 kodex agent fork --agent 12
 ```
 
-`session spawn` optionally submits a first message. Its receipt includes the
-`root_agent_id`. Use that ID with `--agent` to manage the Session or its root Agent.
+`agent spawn [--root]` creates a direct child when called inside an Agent invocation
+(`--name` and `--message`/`--stdin` required), or an independent root Session when
+`--root` is passed or outside an Agent invocation (`--name` and `--message`/`--stdin`
+optional). `session spawn` remains the root-only compatibility entry point. Its receipt
+includes `agent_id`, `root_agent_id`, `parent_agent_id`, and `session_type`. Use the
+Agent ID with `--agent` to manage the Session or Agent.
 `submit` and `resume` return when the backend accepts the work, not when it
 finishes. Inside an Agent shell, `spawn` inherits the calling Session's model
 configuration and, if the execution environment is unchanged, its working directory.
@@ -46,7 +55,17 @@ requires `--cwd <env_name>:<path>` (using a name from `kodex environment list`) 
 more than one is online. Without `--cwd`, a new standalone session starts in the
 selected daemon's home, not the CLI or backend directory.
 
-Read `state` in `agent status` or `session list` to see execution progress.
+`agent list` pages Agents in descending `updated_at` order (defaulting to unarchived
+root Sessions; filter by `--parent ID`, repeatable/comma-separated `--types` from
+`Subagent`, `Root.Active`, `Root.Scheduled`, `Root.Archived`, `--offset`, and `--limit`).
+`agent read --agent ID` reads whole commit groups in ascending `(commit_index, ordinal)`
+order with optional `--types`, `[--from, --to]`, `--first`/`--last`, and `--expected-epoch`
+(re-check `agent status` on `revert_clock_mismatch`). `agent rename --agent ID --name TEXT`
+renames any root Agent or subagent immediately without affecting execution, while
+`session rename --agent ROOT_ID --name TEXT` remains root-only.
+
+Read `session_type` and `state` in `agent status` (or `agent list` / `session list`) to
+see catalog role and execution progress.
 A root Agent and a subagent use the same execution states. A scheduled Session
 can finish a run with a failure and still be scheduled. Archiving a Session
 does not stop a running turn.
