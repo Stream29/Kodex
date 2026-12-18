@@ -23,6 +23,7 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.inser
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgentForChildInsert
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readRootName
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readAgentName
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.renameAgent as renameAgentInTx
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.renameRoot
 import io.github.stream29.kodex.agentstorage.postgres.unarchiveAgentIfArchived
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
@@ -37,10 +38,11 @@ import io.github.stream29.kodex.agentstorage.postgres.enqueueAgentTurnWakeup
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.retireEventsInStrictOrder
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.scheduleFireJobRef
 import io.github.stream29.kodex.agentstorage.postgres.latestAskUserEntries
+import io.github.stream29.kodex.agentstorage.postgres.normalizeToPostgresMicros
 import io.github.stream29.kodex.agentstorage.postgres.pendingAskSql
 import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
 import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
-import io.github.stream29.kodex.agentstorage.postgres.touchSessionCatalogTimestamp
+import io.github.stream29.kodex.agentstorage.postgres.touchAgentTimestamps
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -341,7 +343,7 @@ public class PostgresKodexSessionRepository internal constructor(
             settings.runner.providerConfig,
             agentName = settings.name,
         )
-        val timestamp = dependencies.agent.clock.now()
+        val timestamp = dependencies.agent.clock.now().normalizeToPostgresMicros()
         val maxIndex = AgentCommitsTable.commitIndex.max()
         val parentHead = AgentCommitsTable.select(maxIndex)
             .where { AgentCommitsTable.agentId eq parentAgentId.value }.single()[maxIndex]
@@ -355,13 +357,13 @@ public class PostgresKodexSessionRepository internal constructor(
                 row[AgentCommitsTable.payloadJson] = commit.encodePayloadJson()
                 row[AgentCommitsTable.createdAt] = timestamp
             }
+            touchAgentTimestamps(id, index, timestamp)
         }
         append(agent.agentId, 0, settings)
         val index = Math.incrementExact(parentHead)
         append(parentAgentId, index,
             StableSubagentCreatedEvent(agent.agentId, settings.name.orEmpty()),
         )
-        if (parent.parentAgentId == null) touchSessionCatalogTimestamp(parentAgentId, timestamp)
         enqueueAgentTurnWakeup(agent.agentId, TurnControl.Steer(
             "agent:${agent.agentId.value}:initial",
             childRevertClock,
@@ -386,6 +388,15 @@ public class PostgresKodexSessionRepository internal constructor(
 
     public override suspend fun getAgentName(agentId: AgentId): String? =
         dbTransaction { readAgentName(agentId) }
+
+    public override suspend fun renameAgent(agentId: AgentId, name: String) {
+        val trimmed = name.trim()
+        require(trimmed.isNotEmpty()) { "Agent name must not be blank." }
+        withContext(NonCancellable) {
+            dbTransaction { renameAgentInTx(agentId, trimmed) }
+            publishCatalogChange()
+        }
+    }
 
     public override suspend fun renameSession(rootAgentId: AgentId, name: String) {
         val trimmed = name.trim()

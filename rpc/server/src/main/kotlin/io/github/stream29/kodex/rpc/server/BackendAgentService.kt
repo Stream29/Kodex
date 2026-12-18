@@ -270,6 +270,15 @@ public class BackendAgentService internal constructor(
         return sessions.getSessionName(agentId)
     }
 
+    public suspend fun renameAgent(agentId: AgentId, name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty() || name.any(Char::isISOControl)) {
+            throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, "Agent name must be non-blank single-line text.")
+        }
+        access.record(agentId)
+        sessions.renameAgent(agentId, trimmed)
+    }
+
     public suspend fun renameSession(agentId: AgentId, name: String) {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, "Session name must not be blank.")
@@ -290,8 +299,10 @@ public class BackendAgentService internal constructor(
                 val index = storage.patchSettingsIfAt(storage.currentHead().revertClock, timestamp = clock.now()) { current ->
                     if (current != expect) return@patchSettingsIfAt null
                     require(expect.cwd == update.cwd && expect.runner == update.runner) { "Use SwitchLlm for execution settings." }
-                    if (record.parentAgentId == null && expect.name != update.name) {
-                        throw AgentOperationRejected(BusinessErrorCode.INVALID_SETTINGS, "Use renameSession to rename a Session.")
+                    if (expect.name != update.name) {
+                        val message = if (record.parentAgentId == null) "Use renameSession to rename a Session."
+                            else "Use renameAgent to rename a Subagent."
+                        throw AgentOperationRejected(BusinessErrorCode.INVALID_SETTINGS, message)
                     }
                     matched = true
                     update

@@ -108,6 +108,9 @@ public interface SessionApplicationService : AgentReadService {
 
     public suspend fun getAgentName(agentId: AgentId): String? = getSessionName(agentId)
 
+    /** Immediately renames a root or child without appending history or changing execution clocks. */
+    public suspend fun renameAgent(agentId: AgentId, name: String)
+
     /** Sets the title of an existing root Session and publishes a catalog change. */
     public suspend fun renameSession(rootAgentId: AgentId, name: String)
 

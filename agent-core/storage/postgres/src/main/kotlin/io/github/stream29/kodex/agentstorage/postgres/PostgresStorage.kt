@@ -285,7 +285,7 @@ private fun <T> JdbcTransaction.appendBatch(
             it[providerConfig] = settings.runner.providerConfig
         }
     }
-    if (locked.isRoot) appendSessionCatalog(sqlAgentId, commitIndex, normalizedTimestamp, clearArchivedAt = clearArchivedAt)
+    touchAgentTimestamps(locked.agentId, commitIndex, normalizedTimestamp, clearArchivedAt = clearArchivedAt && locked.isRoot)
     return WriteOutcome(
         TimelineHead(locked.revertClock, commitIndex),
         result,

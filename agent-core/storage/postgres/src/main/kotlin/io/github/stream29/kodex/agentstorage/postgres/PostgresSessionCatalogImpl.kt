@@ -47,61 +47,49 @@ public fun JdbcTransaction.queryAgentCwd(agentId: AgentId): AgentCwd? =
         .singleOrNull()
         ?.let { AgentCwd(it[AgentsTable.cwdEnvironment], it[AgentsTable.cwdPath]) }
 
-internal fun JdbcTransaction.appendSessionCatalog(
-    rootAgentId: Int,
+/** Records the timestamp of a commit group in the same transaction as its history rows. */
+public fun JdbcTransaction.touchAgentTimestamps(
+    agentId: AgentId,
     commitIndex: Int,
     timestamp: Instant,
     clearArchivedAt: Boolean = false,
 ) {
-    val updated = AgentsTable.update({ AgentsTable.agentId eq rootAgentId }) {
+    val updated = AgentsTable.update({ AgentsTable.agentId eq agentId.value }) {
         if (commitIndex == 0) it[AgentsTable.createdAt] = timestamp
         it[AgentsTable.updatedAt] = timestamp
     }
-    if (clearArchivedAt) unarchiveAgentIfArchived(AgentId(rootAgentId))
-    check(updated == 1) { "Missing session catalog row for root agent $rootAgentId." }
+    check(updated == 1) { "Missing Agent $agentId." }
+    if (clearArchivedAt) unarchiveAgentIfArchived(agentId)
 }
 
 /**
- * Rebuilds the Agent execution/frontier projections and, for a root, its session catalog after a
- * revert or fork. Historical errors are never confused with an
- * in-flight turn settlement. If history is empty, retains the last non-null execution binding.
+ * Rebuilds the execution binding and timestamps from retained history after a revert or fork.
+ * Empty history clears both timestamps but retains the last execution binding.
  */
 public fun JdbcTransaction.recomputeAgentExecution(agentId: AgentId, isRoot: Boolean) {
     val id = agentId.value
     val decodedSettings = latestAgentSettings(id)
 
-    AgentsTable.update({ AgentsTable.agentId eq id }) {
+    fun boundaryTimestamp(order: SortOrder): Instant? = AgentCommitsTable
+        .select(AgentCommitsTable.createdAt)
+        .where { AgentCommitsTable.agentId eq id }
+        .orderBy(AgentCommitsTable.commitIndex to order, AgentCommitsTable.ordinal to order)
+        .limit(1)
+        .singleOrNull()
+        ?.get(AgentCommitsTable.createdAt)
+
+    val createdAt = boundaryTimestamp(SortOrder.ASC)
+    val updatedAt = boundaryTimestamp(SortOrder.DESC)
+    val updated = AgentsTable.update({ AgentsTable.agentId eq id }) {
         if (decodedSettings != null) {
             it[cwdEnvironment] = decodedSettings.cwd.environmentId
             it[cwdPath] = decodedSettings.cwd.path
             it[providerConfig] = decodedSettings.runner.providerConfig
         }
-    }
-    if (!isRoot) return
-
-    val createdAt = AgentCommitsTable
-        .select(AgentCommitsTable.createdAt)
-        .where { (AgentCommitsTable.agentId eq id) and (AgentCommitsTable.commitIndex eq 0) }
-        .orderBy(AgentCommitsTable.ordinal to SortOrder.ASC)
-        .limit(1)
-        .singleOrNull()
-        ?.get(AgentCommitsTable.createdAt)
-
-    val updatedAt = AgentCommitsTable
-        .select(AgentCommitsTable.createdAt)
-        .where { AgentCommitsTable.agentId eq id }
-        .orderBy(
-            AgentCommitsTable.commitIndex to SortOrder.DESC,
-            AgentCommitsTable.ordinal to SortOrder.DESC,
-        )
-        .limit(1)
-        .singleOrNull()
-        ?.get(AgentCommitsTable.createdAt)
-
-    AgentsTable.update({ AgentsTable.agentId eq id }) {
         it[AgentsTable.createdAt] = createdAt
         it[AgentsTable.updatedAt] = updatedAt
     }
+    check(updated == 1) { "Missing ${if (isRoot) "root Agent" else "Subagent"} $agentId." }
 }
 
 internal fun latestAgentSettings(id: Int): KodexAgentSettings? =

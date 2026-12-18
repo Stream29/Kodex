@@ -17,9 +17,7 @@ import io.github.stream29.kodex.agentstorage.postgres.eventrouter.insertWakeupOu
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.lockDynamicEventsAscending
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.registerOwnerInterestInTx
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
-import org.jetbrains.exposed.v1.jdbc.update
 import java.sql.Connection
 import java.time.OffsetDateTime
 import kotlin.time.Instant
@@ -139,14 +137,6 @@ internal fun JdbcTransaction.publishBatchCompletionInTx(
 
 internal fun AgentCommitType.isExecutionResult(): Boolean =
     this in AgentCommitType.ExecutionResultTypes
-
-/** Advances the root catalog's updated timestamp after an index-only commit. */
-public fun JdbcTransaction.touchSessionCatalogTimestamp(rootAgentId: AgentId, timestamp: Instant) {
-    val updated = AgentsTable.update({ AgentsTable.agentId eq rootAgentId.value }) {
-        it[AgentsTable.updatedAt] = timestamp
-    }
-    check(updated == 1) { "Missing session catalog row for root agent $rootAgentId." }
-}
 
 public fun JdbcTransaction.enqueueAgentTurnWakeup(
     agent: AgentId,

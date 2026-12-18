@@ -21,10 +21,12 @@ import io.github.stream29.kodex.agentstorage.postgres.TreeLockMode
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventAwaitRecord
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.retireEventsInStrictOrder
+import io.github.stream29.kodex.agentstorage.postgres.lockSingleAgentInTree
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
 import io.github.stream29.kodex.agentstorage.postgres.normalizeToPostgresMicros
 import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import org.jetbrains.exposed.v1.core.CustomFunction
 import org.jetbrains.exposed.v1.core.LongColumnType
@@ -141,15 +143,21 @@ internal object PostgresAgentRecords {
             .where { AgentsTable.agentId eq agentId.value }
             .singleOrNull()?.get(AgentsTable.name)?.takeIf(String::isNotBlank)
 
+    fun JdbcTransaction.renameAgent(agentId: AgentId, name: String) {
+        lockSingleAgentInTree(agentId) ?: throw AgentNotFound()
+        updateLockedName(agentId, name)
+    }
+
     fun JdbcTransaction.renameRoot(rootAgentId: AgentId, name: String) {
-        acquireSessionTreeSharedLock(rootAgentId)
-        if (!lockAgent(rootAgentId) || get(rootAgentId)?.let { it.parentAgentId == null } != true) {
-            throw SessionNotFound()
-        }
-        val updated = AgentsTable.update({ AgentsTable.agentId eq rootAgentId.value }) {
+        if (lockSingleAgentInTree(rootAgentId)?.isRoot != true) throw SessionNotFound()
+        updateLockedName(rootAgentId, name)
+    }
+
+    private fun JdbcTransaction.updateLockedName(agentId: AgentId, name: String) {
+        val updated = AgentsTable.update({ AgentsTable.agentId eq agentId.value }) {
             it[AgentsTable.name] = name
         }
-        check(updated == 1) { "Missing session catalog row for root agent $rootAgentId." }
+        check(updated == 1) { "Missing Agent $agentId." }
     }
 
     fun JdbcTransaction.setDefaultRootName(rootAgentId: AgentId, name: String): Boolean {
