@@ -24,7 +24,8 @@ public value class AgentId(public val value: Int) : Comparable<AgentId> {
 /**
  * Strongly typed non-negative identifier of a `request_user_input` prompt local to an Agent.
  *
- * Encodes as a bare JSON integer scalar on the wire.
+ * Storage JSON uses a bare integer. BusinessWire encodes this 64-bit value as a decimal
+ * string in JSON and as unquoted decimal digits in URL paths.
  */
 @JvmInline
 @Serializable

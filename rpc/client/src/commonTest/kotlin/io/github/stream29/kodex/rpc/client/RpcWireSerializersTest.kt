@@ -36,7 +36,6 @@ import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.BackendChildDirectory
 import kotlinx.serialization.KSerializer
-import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -45,7 +44,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.serializer
 import kotlin.reflect.typeOf
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 
 val rpcWireSerializersTest by testSuite {
@@ -115,7 +113,7 @@ val rpcWireSerializersTest by testSuite {
         for (oldField in listOf("threadName", "thread_name")) {
             assertFalse(oldField in encoded)
             val obsolete = JsonObject(encoded.toMutableMap().apply { put(oldField, checkNotNull(remove("name"))) })
-            assertFailsWith<SerializationException> { json.decodeFromJsonElement(runtime, obsolete) }
+            assertEquals("", (json.decodeFromJsonElement(runtime, obsolete) as KodexAgentSettings).name)
         }
     }
 

@@ -197,9 +197,12 @@ private fun toWire(
     }
     if (shape.isInline) {
         val projected = toWire(value, shape.getElementDescriptor(0), writing, field, mapKey)
-        if (name.endsWith(".AgentId") || name.endsWith(".AskId")) {
+        if (name.endsWith(".AgentId")) {
             val expected = "non-negative integer"
             requireField(primitive(projected, field, expected).content.toIntOrNull()?.let { it >= 0 } == true, field, expected)
+        } else if (name.endsWith(".AskId")) {
+            val expected = "non-negative 64-bit integer"
+            requireField(primitive(projected, field, expected).content.toLongOrNull()?.let { it >= 0L } == true, field, expected)
         }
         return projected
     }

@@ -21,8 +21,10 @@ private fun urlFields(
         val raw = actual.getValue(field.name).singleOrNull() ?: invalidUrl()
         val scalar = when (field.token) {
             BusinessToken.Int -> JsonPrimitive(BusinessDecimal.intOrNull(raw) ?: invalidUrl())
-            BusinessToken.AgentId, BusinessToken.AskId ->
+            BusinessToken.AgentId ->
                 JsonPrimitive(BusinessDecimal.intOrNull(raw)?.takeIf { it >= 0 } ?: invalidUrl())
+            BusinessToken.AskId ->
+                JsonPrimitive(BusinessDecimal.longOrNull(raw)?.takeIf { it >= 0L }?.toString() ?: invalidUrl())
             BusinessToken.ProviderId, BusinessToken.EnvironmentId ->
                 JsonPrimitive(raw.takeIf { it.isNotBlank() && it.length <= 128 && it.all { ch -> ch in '!'..'~' } } ?: invalidUrl())
             BusinessToken.Long -> JsonPrimitive(BusinessDecimal.longOrNull(raw)?.toString() ?: invalidUrl())

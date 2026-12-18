@@ -58,7 +58,7 @@ class BusinessRoutesGoldenTest {
             listOf(56, 57, 61, 62, 67, 70, 71, 73, 74) + (86..93) + (95..96) + (98..100) +
             (102..107) + (109..114) + (116..121)).map {
             "G" + it.toString().padStart(2, '0')
-        } + (listOf(11, 41, 43) + (50..54) + (57..68)).map {
+        } + (listOf(11, 41, 43) + (50..54) + (57..65) + (67..69)).map {
             "A" + it.toString().padStart(2, '0')
         } + listOf("OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
@@ -344,10 +344,13 @@ class BusinessRoutesGoldenTest {
         assertTrue(BusinessErrorCode.ASK_ALREADY_CANCELLED in answer.domainErrors)
         assertTrue(BusinessErrorCode.REVERT_CLOCK_MISMATCH in answer.domainErrors)
         assertTrue(BusinessErrorCode.GENERATION_EXHAUSTED in answer.domainErrors)
-        assertEquals(
-            BusinessParameters.Ask(AgentId(4), AskId(0)),
-            answer.url.decode(mapOf("agentId" to listOf("4"), "askId" to listOf("0")), emptyMap()),
-        )
+        for (value in listOf(0L, 3L, 2_147_483_648L, Long.MAX_VALUE)) {
+            val parameters = BusinessParameters.Ask(AgentId(3556), AskId(value))
+            val tokens = answer.url.encode(parameters)
+            assertEquals(mapOf("agentId" to "3556", "askId" to value.toString()), tokens.path)
+            assertTrue(tokens.query.isEmpty())
+            assertEquals(parameters, answer.url.decode(tokens.path.mapValues { listOf(it.value) }, emptyMap()))
+        }
         assertEquals("A43", renameSession.id)
         assertEquals("/agents/{agentId}/rename", renameSession.relativePath)
         assertTrue(BusinessErrorCode.SESSION_NOT_FOUND in renameSession.domainErrors)
@@ -409,10 +412,16 @@ class BusinessRoutesGoldenTest {
     fun typedUrlBoundsAndStrictMultiplicity() {
         val ask = StatelessAgentRoutes.submitAskUserAnswer.url
         assertEquals(
-            BusinessParameters.Ask(AgentId(Int.MAX_VALUE), AskId(0)),
-            ask.decode(mapOf("agentId" to listOf("2147483647"), "askId" to listOf("0")), emptyMap()),
+            BusinessParameters.Ask(AgentId(Int.MAX_VALUE), AskId(2_147_483_648L)),
+            ask.decode(mapOf("agentId" to listOf("2147483647"), "askId" to listOf("2147483648")), emptyMap()),
         )
-        for (bad in listOf("-1", "-0", "+1", "01", "2147483648", "1e0", "١")) {
+        assertFailsWith<SerializationException> {
+            ask.decode(mapOf("agentId" to listOf("2147483648"), "askId" to listOf("3")), emptyMap())
+        }
+        assertFailsWith<SerializationException> {
+            ask.decode(mapOf("agentId" to listOf("1"), "askId" to listOf("3", "4")), emptyMap())
+        }
+        for (bad in listOf("-1", "-0", "+1", "01", "9223372036854775808", "1e0", "١")) {
             assertFailsWith<SerializationException> {
                 ask.decode(mapOf("agentId" to listOf("1"), "askId" to listOf(bad)), emptyMap())
             }
