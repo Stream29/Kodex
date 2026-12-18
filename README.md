@@ -131,28 +131,35 @@ New Sessions and subagents cannot select or inherit a missing target.
 ### Schedules
 
 ```sh
-kodex schedule create --agent 12 --delay-seconds 300 --description 'Check the build'
+kodex schedule create --agent 12 --delay-seconds 300 --description 'Check the build' --message 'Inspect CI status and summarize failures.'
 kodex schedule list --agent 12
 kodex schedule list --all
-kodex schedule update 42 --cron '0 9 * * 1-5' --description 'Weekday reminder'
+kodex schedule update 42 --cron 'CRON_TZ=Asia/Shanghai 0 9 * * 1-5' --description 'Weekday reminder' --message 'Run the daily review.'
+kodex schedule update 42 --enabled false
 kodex schedule delete 42
 ```
 
 `schedule list --all` requires Operator access and returns Responses and ACP
-schedules with session metadata. It cannot be combined with `--agent`.
-For `create` and `list`, pass `--agent` or use the current Agent.
+schedules (enabled schedules sorted by trigger time, followed by paused schedules)
+with session metadata. It cannot be combined with `--agent`.
+For `create` and `list`, pass `--agent` (a non-archived root Session) or use the current Agent.
+`create` requires `--description`, `--message` (or `--stdin`), and one trigger.
 An Operator may edit or delete any schedule; a scoped CLI credential may only
 edit or delete schedules for its bound Agent. `schedule update`
-needs at least one field and leaves omitted fields unchanged. Use exactly one of `--at`
+needs at least one field (`--description`, `--message`/`--stdin`, `--enabled true|false`,
+or a trigger) and leaves omitted fields unchanged. Use exactly one of `--at`
 (an ISO-8601 instant), `--delay-seconds` (a positive number of seconds), and
-`--cron` to replace the trigger. Five-field cron expressions are evaluated in
-the **backend's system time zone**.
+`--cron` to replace the trigger. Cron triggers require an explicit timezone prefix
+(`CRON_TZ=<IANA_ZONE> <5-field>`, such as `'CRON_TZ=Asia/Shanghai 0 9 * * 1-5'` or
+`'CRON_TZ=UTC 0 1 * * 1-5'`); bare 5-field expressions without `CRON_TZ=` are rejected.
+Schedules are statically delivered to the target root Session and cannot be manually
+awaited via `kodex event await`.
 
-The **Schedules** tool window on the left in Web and TUI shows upcoming
+The **Schedules** tool window on the left in Web and TUI shows enabled and paused
 schedules grouped by session, with a current-session filter. Open an entry to
-jump to its target, or use its menu to edit the trigger or description or to
-delete with confirmation. Displayed trigger times use the viewer's local time
-zone. Create new schedules from the CLI.
+jump to its target, or use its menu to pause/resume, edit the trigger, description,
+or message, or delete with confirmation. Displayed trigger times use the viewer's
+local time zone alongside cron timezone tags. Create new schedules from the CLI.
 
 ### Wait for an event
 
