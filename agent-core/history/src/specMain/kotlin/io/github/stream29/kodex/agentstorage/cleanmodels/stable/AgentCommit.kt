@@ -103,13 +103,9 @@ public enum class AgentCommitType(
     @SerialName("switch_handoff")
     SwitchHandoff("switch_handoff"),
 
-    @SerialName("turn_aborted")
-    TurnAborted("turn_aborted"),
-
     @SerialName("agent_completed")
     AgentCompleted("agent_completed"),
-    @SerialName("agent_reopened")
-    AgentReopened("agent_reopened"),
+
     @SerialName("resume")
     Resume("resume"),
 
@@ -165,7 +161,7 @@ public enum class AgentCommitType(
             UserMessage, AssistantMessageCommentary, AssistantMessageFinal, DeveloperMessage, AgentMessage,
             EventAskUser, EventSchedule, EventSubagentCreated, EventSubagentCompleted, EventSubagentAsk,
             PlanUpdate, AcpPlanUpdate, CompactionReplay, SummaryCompaction, SwitchBoundary,
-            TurnAborted, AgentCompleted, AgentReopened, Resume, Error,
+            AgentCompleted, Resume, Error,
         )
 
         public val CompactionCheckpointTypes: Set<AgentCommitType> = setOf(
@@ -176,7 +172,6 @@ public enum class AgentCommitType(
 
         public val TurnTerminalTypes: Set<AgentCommitType> = setOf(
             AssistantMessageFinal,
-            TurnAborted,
             Error,
         )
 
@@ -189,7 +184,6 @@ public enum class AgentCommitType(
             EventTerminalExited,
             AssistantMessageCommentary,
             AssistantMessageFinal,
-            TurnAborted,
             Error,
         )
 
@@ -214,13 +208,13 @@ public enum class AgentCommitType(
 
         /**
          * Rows eligible to determine the execution position of their commit group.
-         * [EventSubagentCreated] is an index anchor; [SwitchBoundary] only changes replay.
+         * [EventSubagentCreated] is an index anchor; checkpoints only change replay.
          */
         public val StateHistoryTypes: Set<AgentCommitType> =
-            CleanEventTypes - EventSubagentCreated - SwitchBoundary
+            CleanEventTypes - EventSubagentCreated - CompactionCheckpointTypes
 
         /** A completion marker or failed turn seals pending snapshots at or before its group. */
-        public val PendingSealingTypes: Set<AgentCommitType> = setOf(AgentCompleted, Error, TurnAborted)
+        public val PendingSealingTypes: Set<AgentCommitType> = setOf(AgentCompleted, Error)
 
         /** Result rows can publish a completion event when selected from a newly written group. */
         public val ExecutionResultTypes: Set<AgentCommitType> = TurnTerminalTypes + AgentCompleted
@@ -275,7 +269,6 @@ public enum class AgentCommitType(
         public val ContinuationInvalidatingTypes: Set<AgentCommitType> = setOf(
             AssistantMessageCommentary,
             AssistantMessageFinal,
-            TurnAborted,
             Reasoning,
             AcpToolCall,
             AcpPlanUpdate,
@@ -305,6 +298,10 @@ public sealed interface AgentCommit {
     @Serializable
     public sealed interface CompletedTool : AgentCommit
 
+    /** A stop visible in the model history invalidates its cursor; an internal failure does not. */
+    public val invalidatesContinuation: Boolean
+        get() = commitType in AgentCommitType.ContinuationInvalidatingTypes || this is StableError && modelVisible
+
     public val commitType: AgentCommitType
         get() = when (this) {
             is StableUserMessage -> AgentCommitType.UserMessage
@@ -325,9 +322,7 @@ public sealed interface AgentCommit {
             is StableContextCompaction -> if (handoff != null) AgentCommitType.SwitchBoundary else AgentCommitType.CompactionReplay
             is StableSummaryCompaction -> if (handoff != null) AgentCommitType.SwitchBoundary else AgentCommitType.SummaryCompaction
             is StableSwitchHandoff -> AgentCommitType.SwitchHandoff
-            is StableTurnAborted -> AgentCommitType.TurnAborted
             is StableAgentCompleted -> AgentCommitType.AgentCompleted
-            is StableAgentReopened -> AgentCommitType.AgentReopened
             is StableResume -> AgentCommitType.Resume
             is StableReasoning -> AgentCommitType.Reasoning
             is StableSpawnTerminal -> AgentCommitType.ToolSpawnTerminal
@@ -408,7 +403,6 @@ private val AskUserEntryListSerializer: KSerializer<List<AskUserEntry>> =
  */
 public fun AgentCommit.encodePayloadJson(json: Json = OpenAiJsonCodec): String =
     when (this) {
-        is StableError -> json.encodeToString(StableError.serializer(), this)
         is IndexCommit -> json.encodeToString(IndexCommit.serializer(), this)
         is WorkCommit -> json.encodeToString(WorkCommit.serializer(), this)
         is KodexAgentSettings -> {
@@ -435,7 +429,6 @@ public fun AgentCommitType.decodePayloadJson(
     json: Json = OpenAiJsonCodec,
 ): AgentCommit {
     val decoded: AgentCommit = when (this) {
-        AgentCommitType.Error -> json.decodeFromString(StableError.serializer(), payloadJson)
         in AgentCommitType.IndexTypes -> json.decodeFromString(IndexCommit.serializer(), payloadJson)
         in AgentCommitType.WorkTypes -> json.decodeFromString(WorkCommit.serializer(), payloadJson)
         AgentCommitType.SettingsSnapshot -> json.decodeFromString(KodexAgentSettings.serializer(), payloadJson)

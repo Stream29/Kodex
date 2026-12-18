@@ -9,7 +9,6 @@ import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
 import io.github.stream29.kodex.agentsession.contract.AgentSnapshotReadScope
 import io.github.stream29.kodex.agentsession.contract.AgentCompletionResult
-import io.github.stream29.kodex.agentsession.contract.AgentReopenResult
 import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
@@ -44,7 +43,7 @@ import io.github.stream29.kodex.agentstorage.postgres.latestAskUserEntries
 import io.github.stream29.kodex.agentstorage.postgres.pendingAskSql
 import io.github.stream29.kodex.agentstorage.postgres.markAgentCompletedInTransaction
 import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
-import io.github.stream29.kodex.agentstorage.postgres.reopenAgentWithResultInTransaction
+import io.github.stream29.kodex.agentstorage.postgres.resumeCompletedChild
 import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
 import io.github.stream29.kodex.agentstorage.postgres.touchSessionCatalogTimestamp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -274,6 +273,7 @@ public class PostgresKodexSessionRepository internal constructor(
 
     public override suspend fun admitInteractiveControl(
         agentId: AgentId,
+        control: TurnControl,
         admitTimeout: Duration,
         admit: suspend () -> ControlAdmission,
     ): InteractiveControlAdmissionResult? {
@@ -329,11 +329,10 @@ public class PostgresKodexSessionRepository internal constructor(
                             }
 
                             // Level 2: Ascending agent locks:
-                            // - Root: agentId FOR KEY SHARE.
-                            // - Subagent: (parent FOR KEY SHARE, agentId FOR NO KEY UPDATE) in ascending agent_id order
-                            //   so reopen inserting event_interests(owner_agent_id = parent) never takes a late lock!
+                            // Lock the target for update and protect its parent relationship.
                             var lockedRootId: AgentId? = null
                             var lockedParentId: AgentId? = null
+                            var currentEpoch = false
                             var foundTarget = false
                             val toLock = if (observedRoot) {
                                 listOf(agentId to "FOR NO KEY UPDATE")
@@ -344,12 +343,13 @@ public class PostgresKodexSessionRepository internal constructor(
                             try {
                                 for ((lockId, clause) in toLock) {
                                     jdbc.prepareStatement(
-                                        "SELECT ${rootAgentIdSql("a.agent_id")}, parent_agent_id FROM agents a WHERE agent_id = ? $clause",
+                                        "SELECT ${rootAgentIdSql("a.agent_id")}, parent_agent_id, a.revert_clock FROM agents a WHERE agent_id = ? $clause",
                                     ).use { stmt ->
                                         stmt.setInt(1, lockId.value)
                                         stmt.executeQuery().use { rs ->
                                             if (rs.next() && lockId == agentId) {
                                                 foundTarget = true
+                                            currentEpoch = control.targetEpoch?.let { it.value == rs.getLong(3) } ?: true
                                                 lockedRootId = AgentId(rs.getInt(1))
                                                 lockedParentId = rs.getInt(2).let { id -> if (rs.wasNull()) null else AgentId(id) }
                                             }
@@ -369,17 +369,14 @@ public class PostgresKodexSessionRepository internal constructor(
                                 admit()
                             }
 
-                            var reopened = false
-                            var reopenedCompletionEventId: String? = null
+                            var resumed = false
                             var unarchived = false
                             try {
-                                if (admission == ControlAdmission.Accepted) {
+                                if (admission == ControlAdmission.Accepted && currentEpoch) {
                                     if (observedRoot) {
                                         unarchived = jdbc.unarchiveAgentIfArchived(agentId)
-                                    } else {
-                                        val reopen = jdbc.reopenAgentWithResultInTransaction(agentId)
-                                        reopened = reopen.transitioned
-                                        reopenedCompletionEventId = reopen.completionEventId
+                                    } else if (control is TurnControl.Steer) {
+                                        resumed = jdbc.resumeCompletedChild(agentId)
                                     }
                                 }
                                 jdbc.commit()
@@ -390,9 +387,8 @@ public class PostgresKodexSessionRepository internal constructor(
 
                             InteractiveControlAdmissionResult(
                                 admission = admission,
-                                reopenedAgent = reopened,
+                                resumedAgent = resumed,
                                 unarchivedSession = unarchived,
-                                reopenedCompletionEventId = reopenedCompletionEventId,
                             )
                         } finally {
                             if (!committed) {
@@ -410,27 +406,11 @@ public class PostgresKodexSessionRepository internal constructor(
             if (!completed) throw checkNotNull(lastDrift)
             outcome
         }
-        if (result != null && (result.reopenedAgent || result.unarchivedSession)) {
+        if (result != null && (result.resumedAgent || result.unarchivedSession)) {
             publishCatalogChange()
         }
         return result
     }
-
-    public override suspend fun reopenAgent(agentId: AgentId): Boolean =
-        reopenAgentWithResult(agentId).transitioned
-
-    public override suspend fun reopenAgentWithResult(agentId: AgentId): AgentReopenResult =
-        dbTransaction {
-            val record = get(agentId) ?: return@dbTransaction AgentReopenResult(transitioned = false)
-            require(record.parentAgentId != null) {
-                "Root Session $agentId cannot be reopened; use session unarchive instead."
-            }
-            val result = reopenAgentWithResultInTransaction(agentId)
-            AgentReopenResult(
-                transitioned = result.transitioned,
-                completionEventId = result.completionEventId,
-            )
-        }.also { if (it.transitioned) publishCatalogChange() }
 
     public override suspend fun completeAgent(
         agentId: AgentId,

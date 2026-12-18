@@ -8,7 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentReopened
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.agentstorage.contract.executionPositionInGroup
 import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
@@ -35,11 +35,6 @@ public data class PostgresAgentCompletion(
     public val completionEventId: String,
 )
 
-public data class PostgresAgentReopenResult(
-    public val transitioned: Boolean,
-    public val completionEventId: String?,
-)
-
 internal data class EffectiveCompletion(
     val state: AgentState.Completed,
     val commitId: Long,
@@ -62,7 +57,7 @@ internal fun Connection.readEffectiveCompletion(agentId: AgentId): EffectiveComp
         )
     }
 
-private fun Connection.appendCompletionMarker(agentId: AgentId, record: AgentCommit): Long = prepareStatement(
+private fun Connection.appendExecutionDecision(agentId: AgentId, record: AgentCommit): Long = prepareStatement(
     """
     INSERT INTO agent_commits (agent_id, commit_index, ordinal, type, created_at, payload_json)
     SELECT ?, COALESCE(max(commit_index), -1) + 1, 0, ?, statement_timestamp(), ?
@@ -174,27 +169,17 @@ public fun JdbcTransaction.markAgentCompletedInTransaction(
     }
     val marker = StableAgentCompleted(outcome, reason)
     validateCommitBatch(listOf(marker)) { jdbc.readAgentStateRow(agentId) { effectivePending() }.orEmpty() }
-    val id = jdbc.appendCompletionMarker(agentId, marker)
+    val id = jdbc.appendExecutionDecision(agentId, marker)
     publishCompletionInTx(schema, source, id, outcome, reason, pgClockTimestamp())
     return PostgresAgentCompletion(outcome, true, eventId)
 }
 
-/** Requires the source Agent row lock; does not create a new subscription. */
-public fun Connection.reopenAgentWithResultInTransaction(agentId: AgentId): PostgresAgentReopenResult {
-    val eventId = DynamicEventId.Completed(agentId).encode()
-    if (readAgentState(agentId) !is AgentState.Completed) return PostgresAgentReopenResult(false, eventId)
-    appendCompletionMarker(agentId, StableAgentReopened())
-    return PostgresAgentReopenResult(true, eventId)
+/** The caller has locked a child row. An accepted input supersedes its previous result. */
+public fun Connection.resumeCompletedChild(agentId: AgentId): Boolean {
+    if (readAgentState(agentId) !is AgentState.Completed) return false
+    appendExecutionDecision(agentId, StableResume())
+    return true
 }
-
-public fun JdbcTransaction.reopenAgentWithResultInTransaction(agentId: AgentId): PostgresAgentReopenResult {
-    val source = lockCompletionSource(agentId)
-    if (source == null || source.isRoot) return PostgresAgentReopenResult(false, null)
-    return (connection.connection as Connection).reopenAgentWithResultInTransaction(agentId)
-}
-
-public fun JdbcTransaction.reopenAgentInTransaction(agentId: AgentId): Boolean =
-    reopenAgentWithResultInTransaction(agentId).transitioned
 
 /** Advances the root catalog's updated timestamp after an index-only commit. */
 public fun JdbcTransaction.touchSessionCatalogTimestamp(rootAgentId: AgentId, timestamp: Instant) {

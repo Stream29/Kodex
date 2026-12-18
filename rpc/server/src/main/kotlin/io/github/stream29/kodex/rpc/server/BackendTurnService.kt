@@ -89,7 +89,7 @@ internal class BackendTurnService(
         access.record(agentId)
         require(control.commandId.isNotBlank()) { "Command ID must not be blank." }
         require(control !is TurnControl.Steer || control.events.isNotEmpty()) { "Steer must contain events." }
-        val result = sessions.admitInteractiveControl(agentId) {
+        val result = sessions.admitInteractiveControl(agentId, control) {
             controls.admitVerifiedControl(agentId, control, ControlDeduplicationScope.Client)
         } ?: throw AgentNotFound()
         return InteractiveTurnSubmission(toAccepted(control, result.admission), result.firstAdmission)

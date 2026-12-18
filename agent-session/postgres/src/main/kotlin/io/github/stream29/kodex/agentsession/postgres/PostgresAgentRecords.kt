@@ -24,7 +24,6 @@ import io.github.stream29.kodex.agentstorage.postgres.eventrouter.retireEventsIn
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
 import io.github.stream29.kodex.agentstorage.postgres.normalizeToPostgresMicros
 import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
-import io.github.stream29.kodex.agentstorage.postgres.reopenAgentInTransaction
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import org.jetbrains.exposed.v1.core.CustomFunction
@@ -317,9 +316,6 @@ internal object PostgresAgentRecords {
         val deleted = AgentsTable.deleteWhere { AgentsTable.agentId eq agentId.value }
         return if (deleted != 0) preRoot else null
     }
-
-    fun JdbcTransaction.reopenAgent(agentId: AgentId): Boolean =
-        reopenAgentInTransaction(agentId)
 }
 
 private fun ResultRow.toStoredAgent(rootId: AgentId): StoredAgent = StoredAgent(

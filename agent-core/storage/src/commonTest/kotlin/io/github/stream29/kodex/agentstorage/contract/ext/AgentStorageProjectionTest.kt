@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.contract.ext
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -42,12 +43,12 @@ val agentStorageProjectionTest by testSuite {
             runner = AgentRunnerSettings.fresh(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture"))),
         )
         storage.appendFixture(listOf(prior, settings), stamp)
-        storage.appendFixture(listOf(point, settings, LlmRequestMeta.Response(totalTokens = 5L, elapsedNanoseconds = 1_000_000L, outputTokens = 0)), stamp)
+        storage.appendFixture(listOf(point, StableResume(), settings, LlmRequestMeta.Response(totalTokens = 5L, elapsedNanoseconds = 1_000_000L, outputTokens = 0)), stamp)
         val end = storage.appendFixture(
             listOf(after, UnstableSnapshot(emptyList()), AskUserSnapshot(emptyList())),
             stamp,
         )
-        assertEquals(listOf<AgentCommit>(point, after), storage.activeMessageWindowAt(end))
+        assertEquals(listOf<AgentCommit>(point, StableResume(), after), storage.activeMessageWindowAt(end))
     }
 
     test("latestActiveContinuation enforces compaction window, invalid sentinel, revertClock, and tail model output") {

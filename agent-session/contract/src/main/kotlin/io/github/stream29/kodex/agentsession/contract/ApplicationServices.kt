@@ -41,12 +41,6 @@ public data class AgentCompletionResult(
     public val completionEventId: String? = null,
 )
 
-/** Result of a subagent reopen transaction, projecting the exact transaction's completion event ID. */
-public data class AgentReopenResult(
-    public val transitioned: Boolean,
-    public val completionEventId: String? = null,
-)
-
 /** Default upper bound for the TurnStore admission callback executed inside [SessionApplicationService.admitInteractiveControl]. */
 public val DefaultInteractiveControlAdmissionTimeout: Duration = 5.seconds
 
@@ -58,17 +52,16 @@ public data class SessionArchiveResult(
 
 /**
  * Result of an explicit interactive turn-control admission (`submit` / `resume`) executed under
- * the durable `agents -> sessions` lock order (Invariant 2).
+ * the session tree and agent row locks.
  */
 public data class InteractiveControlAdmissionResult(
     public val admission: ControlAdmission,
-    public val reopenedAgent: Boolean = false,
+    public val resumedAgent: Boolean = false,
     public val unarchivedSession: Boolean = false,
-    public val reopenedCompletionEventId: String? = null,
 ) {
     init {
-        require(!(reopenedAgent && unarchivedSession)) {
-            "Subagent reopen and root Session unarchive are mutually exclusive."
+        require(!(resumedAgent && unarchivedSession)) {
+            "Child resumption and root unarchive are mutually exclusive."
         }
     }
 
@@ -118,18 +111,20 @@ public interface SessionApplicationService : AgentReadService {
 
     /**
      * Executes an explicit interactive turn-control admission (`submit` / `resume`) while holding
-     * the durable lock on [agentId] (and its root `sessions` row when [agentId] is a root).
+     * the session tree lock and the durable lock on [agentId].
      *
      * The [admit] callback must invoke only a bounded TurnStore admission bounded by [admitTimeout]
      * without borrowing a nested database connection. Only when [admit] returns
      * [ControlAdmission.Accepted] (first admission, never [ControlAdmission.AlreadyAccepted] or
      * [ControlAdmission.PayloadConflict]) does this transaction perform the entity-scoped reversal:
-     * unarchiving a root Session or recording a reopen on a completed subagent.
+     * unarchiving a root Session or accepting new input for a completed child.
+     * A Resume command is only a request until the runner validates its epoch and replay context.
      *
      * Returns `null` if [agentId] does not exist when the lock is acquired.
      */
     public suspend fun admitInteractiveControl(
         agentId: AgentId,
+        control: TurnControl,
         admitTimeout: Duration = DefaultInteractiveControlAdmissionTimeout,
         admit: suspend () -> ControlAdmission,
     ): InteractiveControlAdmissionResult?
@@ -163,24 +158,6 @@ public interface SessionApplicationService : AgentReadService {
         reason: String?,
     ): AgentCompletionResult
 
-    /**
-     * Appends a resume decision to a completed subagent's history and reports
-     * whether it changed. Rejects root Sessions (`parentAgentId == null`).
-     */
-    public suspend fun reopenAgent(agentId: AgentId): Boolean
-
-    /**
-     * Same as [reopenAgent], also returning the stable completion address.
-     */
-    public suspend fun reopenAgentWithResult(agentId: AgentId): AgentReopenResult {
-        val transitioned = reopenAgent(agentId)
-        val record = getAgentRecord(agentId)
-        return AgentReopenResult(
-            transitioned = transitioned,
-            completionEventId = record?.completionEventId,
-        )
-    }
-
     public suspend fun completeAgent(agentId: AgentId): StoredAgent {
         completeAgent(agentId, AgentCompletionOutcome.Success, null)
         return checkNotNull(getAgentRecord(agentId))
@@ -195,10 +172,6 @@ public interface SessionApplicationService : AgentReadService {
         val result = completeAgent(agentId, AgentCompletionOutcome.Success, null)
         return ChildCompletionResult(result.transitioned)
     }
-
-    /** Reopens a completed child without removing its earlier result. */
-    public suspend fun reopenChildIfCompleted(agentId: AgentId): Boolean =
-        getAgentRecord(agentId)?.parentAgentId != null && reopenAgent(agentId)
 
     /**
      * Copies the exact source as an independent root. A null boundary uses the current head,

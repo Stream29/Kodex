@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.agent
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentLifecycleCommit
+import io.github.stream29.kodex.app.history.contract.item.historyDetail
 import io.github.stream29.kodex.app.history.contract.item.historyTitle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
@@ -20,9 +21,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompl
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
@@ -303,7 +302,6 @@ private fun IndexCommit.toHistoryIndexEntryKind(): HistoryIndexEntryKind = when 
     is StableAgentMessage, is StableSubagentCreatedEvent, is StableSubagentCompletedEvent -> HistoryIndexEntryKind.AgentMessage
     is StableAskUserEvent, is StableSubagentAskEvent -> HistoryIndexEntryKind.RequestUserInput
     is PlanCommit -> HistoryIndexEntryKind.PlanUpdate
-    is StableTurnAborted -> HistoryIndexEntryKind.TurnAborted
     is StableError -> HistoryIndexEntryKind.TurnAborted
     is StableAgentCompleted -> if (outcome == AgentCompletionOutcome.Failure) {
         HistoryIndexEntryKind.TurnAborted
@@ -316,12 +314,11 @@ private fun IndexCommit.toHistoryIndexTitleOverride(agentId: AgentId): String? =
     is StableSubagentCompletedEvent -> if (outcome == AgentCompletionOutcome.Failure) "Subagent failed" else "Subagent completed"
     is StableSubagentAskEvent -> "Ask ${childAgentId.value}:${askId.value} · from subagent"
     is StableAskUserEvent -> "Ask ${agentId.value}:${askId.value} · answered"
-    is StableError -> "Turn failed"
     is AgentLifecycleCommit -> historyTitle
     is StableUserMessage -> if (authorAgentId != null || authorName != null) {
         "Subagent ${subagentIndexIdentity(authorAgentId, authorName)}"
     } else null
-    is StableTurnAborted -> turnAbortTitle()
+    is StableError -> historyTitle()
     else -> null
 }
 
@@ -347,16 +344,15 @@ private fun IndexCommit.toHistoryIndexSummary(): String = when (this) {
     is StableSubagentCreatedEvent -> "Subagent ${subagentIndexIdentity(childAgentId, childName)} created".toSummary()
     is StableSubagentCompletedEvent -> notice.toSummary()
     is StableSubagentAskEvent -> "${childAgentId.value}:${askId.value}".toSummary()
-    is StableError -> message.toSummary()
     is StableAgentCompleted -> (reason ?: historyTitle).toSummary()
     is AgentLifecycleCommit -> historyTitle
     is PlanCommit -> {
         val selected = arguments.plan.lastOrNull { it.status != StepStatus.Pending } ?: arguments.plan.firstOrNull()
         selected?.step.orEmpty().toSummary()
     }
-    is StableTurnAborted -> buildString {
-        append(turnAbortTitle())
-        turnAbortDetail()?.let {
+    is StableError -> buildString {
+        append(historyTitle())
+        historyDetail()?.let {
             append(": ")
             append(it)
         }
@@ -380,37 +376,16 @@ private fun IndexCommit.toHistoryIndexDetail(): String = when (this) {
     is StableSubagentCreatedEvent -> "Subagent ${subagentIndexIdentity(childAgentId, childName)} created".toDetail()
     is StableSubagentCompletedEvent -> notice
     is StableSubagentAskEvent -> notice
-    is StableError -> message
     is StableAgentCompleted -> reason ?: historyTitle
     is AgentLifecycleCommit -> historyTitle
     is PlanCommit -> toPlanDetail()
-    is StableTurnAborted -> buildList {
-        add(turnAbortTitle())
-        turnAbortDetail()?.let {
+    is StableError -> buildList {
+        add(historyTitle())
+        historyDetail()?.let {
             add("")
             add(it)
         }
     }.joinToString("\n").toDetail()
-}
-
-private fun StableTurnAborted.isIndexCancellation(): Boolean =
-    reason == TurnAbortReason.Cancelled ||
-        message?.trim()?.trimEnd('.')?.equals("Job was cancelled", ignoreCase = true) == true
-
-private fun StableTurnAborted.turnAbortDetail(): String? = message?.takeIf { value ->
-    value.isNotBlank() && (!isIndexCancellation() ||
-        !value.trim().trimEnd('.').equals("ACP turn cancelled", ignoreCase = true) &&
-        !value.trim().trimEnd('.').equals("Job was cancelled", ignoreCase = true) &&
-        !value.trim().trimEnd('.').equals("Turn cancelled", ignoreCase = true))
-}
-
-private fun StableTurnAborted.turnAbortTitle(): String = if (isIndexCancellation()) "Turn cancelled" else when (reason) {
-    TurnAbortReason.Cancelled -> "Turn cancelled"
-    TurnAbortReason.Interrupted -> "Turn interrupted"
-    TurnAbortReason.Failed -> "Turn failed"
-    TurnAbortReason.NonMessageStop -> rawStopReason?.takeIf(String::isNotBlank)
-        ?.let { "Turn stopped ($it)" }
-        ?: "Turn stopped"
 }
 
 private fun List<ContentItem>.toDisplayContent(): String = joinToString("") {

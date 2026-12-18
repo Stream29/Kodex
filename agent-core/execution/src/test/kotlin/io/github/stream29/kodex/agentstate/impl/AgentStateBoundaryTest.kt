@@ -27,7 +27,7 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         val userAt = source.appendTestCommits(testUserMessage("Question"))
         source.appendTestCommits(StableRetry(1, "retry"), LlmRequestMeta.Usage(42))
         assertEquals(AgentState.UserMessage, source.testState())
-        val compactedAt = source.appendTestCommits(StableContextCompaction(encryptedContent = "compact"))
+        val compactedAt = source.appendTestCommits(StableContextCompaction(encryptedContent = "compact"), StableResume())
         source.appendTestCommits(StableRetry(2, "observation"))
         assertEquals(AgentState.Resuming, source.testState())
         source.appendTestCommits(StableError("terminal failure"))
@@ -59,9 +59,9 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
             timeline.appendTestCommits(StableError("after commentary")) to AgentState.AssistantCommentary,
             timeline.appendTestCommits(StablePlanUpdate("plan-err", arguments = UpdatePlanArgs(plan = emptyList()))) to AgentState.ToolCompleted,
             timeline.appendTestCommits(StableError("after tool")) to AgentState.ToolCompleted,
-            timeline.appendTestCommits(StableSummaryCompaction("summary")) to AgentState.Resuming,
+            timeline.appendTestCommits(StableSummaryCompaction("summary"), StableResume()) to AgentState.Resuming,
             timeline.appendTestCommits(StableError("after summary")) to AgentState.Resuming,
-            timeline.appendTestCommits(StableContextCompaction(encryptedContent = "opaque")) to AgentState.Resuming,
+            timeline.appendTestCommits(StableContextCompaction(encryptedContent = "opaque"), StableResume()) to AgentState.Resuming,
             timeline.appendTestCommits(StableError("after native")) to AgentState.Resuming,
         )
         timeline.appendTestCommits(StableRetry(1, "obs"))
@@ -93,7 +93,7 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
 
         val tool = testCompletedTool(testFunctionCall("lookup", "call-1"), "done")
         val toolAt = storage.appendTestCommits(StableDeveloperMessage(listOf(ContentItem.InputText("Context"))), tool)
-        val compactAt = storage.appendTestCommits(StableContextCompaction(encryptedContent = "c1"), StableRetry(1, "obs"))
+        val compactAt = storage.appendTestCommits(StableContextCompaction(encryptedContent = "c1"), StableRetry(1, "obs"), StableResume())
         val errorAt = storage.appendTestCommits(StableContextCompaction(encryptedContent = "c2"), StableError("fail"))
         val clock = storage.currentHead().revertClock
         assertEquals(AgentState.ToolCompleted, storage.getStateAt(clock, toolAt))

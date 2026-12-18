@@ -163,7 +163,7 @@ private fun StoredContent(
             } else {
                 renderer.Frame {
                     renderer.ItemHeading(title, item.elapsed, HistoryTextStyle.Dim)
-                    if (item.event.reason == TurnAbortReason.Failed) {
+                    if (item.event.abortReason == TurnAbortReason.Failed) {
                         renderer.RecordedError(detail, HistoryTextStyle.Dim)
                     } else {
                         renderer.Text(detail, HistoryTextStyle.Dim)

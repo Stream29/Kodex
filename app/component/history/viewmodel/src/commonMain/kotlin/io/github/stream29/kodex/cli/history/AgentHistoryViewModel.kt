@@ -13,7 +13,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
@@ -497,7 +496,7 @@ internal class AgentHistoryViewModelImpl(
             HistoryItemKind.TurnStatus ->
                 TurnStatusHistoryItemViewModel(
                     index = descriptor.index,
-                    event = descriptor.event as StableTurnAborted,
+                    event = descriptor.event as StableError,
                     elapsed = descriptor.elapsed,
                 )
             HistoryItemKind.AgentLifecycle -> AgentLifecycleHistoryItemViewModel(
@@ -505,7 +504,7 @@ internal class AgentHistoryViewModelImpl(
             )
             HistoryItemKind.Observation -> when (val event = descriptor.event) {
                 is StableRetry -> ObservationHistoryItemViewModel(descriptor.index, event.message, event.attempt)
-                is StableError -> ObservationHistoryItemViewModel(descriptor.index, event.message, null)
+                is StableError -> ObservationHistoryItemViewModel(descriptor.index, event.detail.orEmpty(), null)
                 else -> error("Expected a history observation")
             }
         }

@@ -46,7 +46,7 @@ internal fun classifyTrack(commit: AgentCommit): TrackKind = when (commit) {
     is StableUserMessage, is StableAskUserEvent, is StableScheduleEvent, is StableTerminalExitedEvent,
     is StableSubagentCreatedEvent, is StableSubagentCompletedEvent, is StableSubagentAskEvent, is StableAssistantMessage,
     is StableDeveloperMessage, is StableAgentMessage, is StablePlanUpdate, is StableAcpPlanUpdate,
-    is StableContextCompaction, is StableSummaryCompaction, is StableTurnAborted, is StableReasoning,
+    is StableContextCompaction, is StableSummaryCompaction, is StableReasoning,
     is StableSpawnTerminal, is StableAwait, is StablePatch, is StableReadMedia, is StableFallbackJsonTool,
     is StableAcpToolCall, is StableInvalidToolCall, is StableServerToolSearch, is StableWebSearchCall,
     is StableImageGenerationCall, is StableError, is AgentLifecycleCommit,
@@ -60,7 +60,8 @@ internal fun classifyTrack(commit: AgentCommit): TrackKind = when (commit) {
 }
 
 internal fun isContinuationInvalidatingCommit(commit: AgentCommit): Boolean = when (commit) {
-    is StableAssistantMessage, is StableTurnAborted, is StableReasoning, is StableAcpToolCall,
+    is StableError -> commit.modelVisible
+    is StableAssistantMessage, is StableReasoning, is StableAcpToolCall,
     is StableAcpPlanUpdate, is StableWebSearchCall, is StableImageGenerationCall,
     -> true
     else -> false
@@ -75,7 +76,7 @@ internal fun independentTrackVectors(): List<Pair<AgentCommit, TrackKind>> = lis
     StablePlanUpdate("p1", arguments = UpdatePlanArgs(plan = emptyList())) to TrackKind.HState,
     StableContextCompaction(encryptedContent = "enc") to TrackKind.HState,
     StableSummaryCompaction(summary = "sum") to TrackKind.HState,
-    StableTurnAborted(TurnAbortReason.Cancelled, "abort") to TrackKind.HState,
+    StableError("abort", abortReason = TurnAbortReason.Cancelled) to TrackKind.HState,
     StableError("err") to TrackKind.HState,
     oracleCompletedTool(oraclePendingReadMedia(1)) to TrackKind.HState,
     StableWebSearchCall(ResponseItem.WebSearchCall(status = "completed")) to TrackKind.HState,
@@ -98,7 +99,7 @@ internal sealed interface MainTrackBatchKind {
     data class UserText(val tag: Int) : MainTrackBatchKind
     data class AssistantCommentary(val tag: Int) : MainTrackBatchKind
     data class AssistantFinal(val tag: Int) : MainTrackBatchKind
-    data class TurnAborted(val tag: Int) : MainTrackBatchKind
+    data class Cancelled(val tag: Int) : MainTrackBatchKind
     data class SubagentCreated(val tag: Int) : MainTrackBatchKind
     data class PlanUpdate(val tag: Int) : MainTrackBatchKind
     data class UserWithContinuation(val tag: Int) : MainTrackBatchKind
@@ -154,7 +155,7 @@ internal fun generateXaTrace(random: Random): List<XaAction> {
                     0 -> MainTrackBatchKind.UserText(tag++)
                     1 -> MainTrackBatchKind.AssistantCommentary(tag++)
                     2 -> MainTrackBatchKind.AssistantFinal(tag++)
-                    3 -> MainTrackBatchKind.TurnAborted(tag++)
+                    3 -> MainTrackBatchKind.Cancelled(tag++)
                     4 -> MainTrackBatchKind.SubagentCreated(tag++)
                     5 -> MainTrackBatchKind.PlanUpdate(tag++)
                     6 -> MainTrackBatchKind.UserWithContinuation(tag++)
@@ -522,9 +523,9 @@ internal class XaOracleModel {
         require(commitIndex >= -1)
         val latestPendingRow = pTrack.lastOrNull { it.index <= commitIndex }
         val latestPending = (latestPendingRow?.commit as? UnstableSnapshot)?.events.orEmpty()
-        val latestStateRow = hState.lastOrNull { it.index <= commitIndex && it.commit !is StableSubagentCreatedEvent }
+        val latestStateRow = hState.lastOrNull { it.index <= commitIndex && it.commit !is StableSubagentCreatedEvent && it.commit !is CompactionCheckpoint }
         val latestState = latestStateRow?.commit
-        val sealed = latestState is StableError || latestState is StableTurnAborted || latestState is StableAgentCompleted
+        val sealed = latestState is StableError || latestState is StableAgentCompleted
         if (latestPending.isNotEmpty() && (!sealed || checkNotNull(latestPendingRow).index > checkNotNull(latestStateRow).index)) {
             val awaits = latestPending.filterIsInstance<PendingAwaitRecord>()
             return if (awaits.size == latestPending.size) AgentState.AwaitPending(awaits) else AgentState.ToolPending(latestPending)
@@ -535,7 +536,7 @@ internal class XaOracleModel {
     fun projectErrorPredecessorAt(commitIndex: Int): AgentState {
         require(commitIndex >= -1)
         return projectNonPendingState(hState.lastOrNull {
-            it.index <= commitIndex && it.commit !is StableSubagentCreatedEvent &&
+            it.index <= commitIndex && it.commit !is StableSubagentCreatedEvent && it.commit !is CompactionCheckpoint &&
                 projectNonPendingState(it.commit) !is AgentState.Completed.Failure
         }?.commit)
     }
@@ -546,16 +547,12 @@ internal class XaOracleModel {
         is StableScheduleEvent, is StableTerminalExitedEvent, is StableSubagentCompletedEvent, is StableSubagentAskEvent,
         -> AgentState.UserMessage
         is StableAssistantMessage -> if (latestState.phase == MessagePhase.Commentary) AgentState.AssistantCommentary else AgentState.Completed.Success
-        is StableError -> AgentState.Completed.Failure(latestState.message, latestState.stopCommandId != null)
-        is StableTurnAborted -> AgentState.Completed.Failure(
-            latestState.message ?: latestState.rawStopReason, latestState.reason == TurnAbortReason.Cancelled,
-        )
+        is StableError -> AgentState.Completed.Failure(latestState.detail, latestState.wasCancelled)
         is StableAgentCompleted -> when (latestState.outcome) {
             AgentCompletionOutcome.Success -> AgentState.Completed.Success
             AgentCompletionOutcome.Failure -> AgentState.Completed.Failure(latestState.reason, false)
         }
-        is StableAgentReopened, is StableResume -> AgentState.Resuming
-        is CompactionCheckpoint -> if (latestState.resume) AgentState.Resuming else AgentState.Completed.Success
+        is StableResume -> AgentState.Resuming
         is StablePlanUpdate, is StableAcpPlanUpdate, is StableSpawnTerminal, is StableAwait,
         is StablePatch, is StableReadMedia, is StableFallbackJsonTool, is StableAcpToolCall,
         is StableInvalidToolCall, is StableServerToolSearch, is StableWebSearchCall, is StableImageGenerationCall,
@@ -625,7 +622,7 @@ internal fun buildMainTrackBatch(kind: MainTrackBatchKind, revertClock: Long, se
     is MainTrackBatchKind.UserText -> listOf(StableUserMessage(listOf(ContentItem.InputText("user-${kind.tag}"))))
     is MainTrackBatchKind.AssistantCommentary -> listOf(StableAssistantMessage(listOf(ContentItem.OutputText("commentary-${kind.tag}")), phase = MessagePhase.Commentary))
     is MainTrackBatchKind.AssistantFinal -> listOf(StableAssistantMessage(listOf(ContentItem.OutputText("final-${kind.tag}")), phase = MessagePhase.FinalAnswer))
-    is MainTrackBatchKind.TurnAborted -> listOf(StableTurnAborted(TurnAbortReason.Cancelled, "aborted-${kind.tag}"))
+    is MainTrackBatchKind.Cancelled -> listOf(StableError("aborted-${kind.tag}", abortReason = TurnAbortReason.Cancelled))
     is MainTrackBatchKind.SubagentCreated -> listOf(StableSubagentCreatedEvent(AgentId(100 + kind.tag), "child-${kind.tag}", "work-${kind.tag}"))
     is MainTrackBatchKind.PlanUpdate -> listOf(StablePlanUpdate("plan-${kind.tag}", arguments = UpdatePlanArgs("step-${kind.tag}", listOf(PlanItemArg("task-${kind.tag}", StepStatus.InProgress)))))
     is MainTrackBatchKind.UserWithContinuation -> {
@@ -641,8 +638,8 @@ internal fun buildMainTrackBatch(kind: MainTrackBatchKind, revertClock: Long, se
     is MainTrackBatchKind.PendingTwoTools -> listOf(UnstableSnapshot(listOf(oraclePendingReadMedia(kind.tag1), oraclePendingReadMedia(kind.tag2))))
     is MainTrackBatchKind.PendingMixed -> listOf(UnstableSnapshot(listOf(oraclePendingReadMedia(kind.toolTag), oraclePendingAwait(kind.awaitTag), oracleSpawnAwait(kind.awaitTag))))
     is MainTrackBatchKind.PendingAwaitOnly -> listOf(UnstableSnapshot(listOf(oraclePendingAwait(kind.awaitTag), oracleSpawnAwait(kind.awaitTag))))
-    is MainTrackBatchKind.CompactionNative -> listOf(StableContextCompaction(encryptedContent = "opaque-native-${kind.tag}", retainedItems = listOf(StableUserMessage(listOf(ContentItem.InputText("retained-${kind.tag}"))))), StableContinuationInvalid("compaction"))
-    is MainTrackBatchKind.CompactionSummary -> listOf(StableSummaryCompaction(summary = "summary-${kind.tag}", retainedItems = listOf(StableUserMessage(listOf(ContentItem.InputText("retained-${kind.tag}"))))), StableContinuationInvalid("compaction_summary"))
+    is MainTrackBatchKind.CompactionNative -> listOf(StableContextCompaction(encryptedContent = "opaque-native-${kind.tag}", retainedItems = listOf(StableUserMessage(listOf(ContentItem.InputText("retained-${kind.tag}"))))), StableContinuationInvalid("compaction"), StableResume())
+    is MainTrackBatchKind.CompactionSummary -> listOf(StableSummaryCompaction(summary = "summary-${kind.tag}", retainedItems = listOf(StableUserMessage(listOf(ContentItem.InputText("retained-${kind.tag}"))))), StableContinuationInvalid("compaction_summary"), StableResume())
     is MainTrackBatchKind.LegacyDirtyErrorWithPending -> listOf(UnstableSnapshot(listOf(oraclePendingReadMedia(kind.toolTag))), StableError("dirty-error-${kind.errorTag}"))
     MainTrackBatchKind.ReinitializeSettings -> listOf(OracleInitialSettings, LlmRequestMeta.Initialization(0L))
 }

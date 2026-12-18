@@ -1,8 +1,8 @@
 package io.github.stream29.kodex.app.history.contract.item
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.utils.applypatch.Patch
 import de.infix.testBalloon.framework.core.TestCompartment
@@ -86,7 +86,7 @@ val expandableHistoryItemContractTest by testSuite(compartment = { TestCompartme
         assertFailsWith<IllegalArgumentException> {
             TurnStatusHistoryItemViewModel(
                 index = 1,
-                event = StableTurnAborted(TurnAbortReason.Cancelled),
+                event = StableError(abortReason = TurnAbortReason.Cancelled),
                 elapsed = Duration.INFINITE,
             )
         }

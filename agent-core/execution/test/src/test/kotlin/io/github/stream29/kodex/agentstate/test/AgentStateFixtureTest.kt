@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstate.test
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -67,7 +68,7 @@ val agentStateFixtureTest by testSuite {
         assertEquals(AgentState.ToolCompleted, fixture.currentState())
         fixture.append(StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer))
         assertEquals(AgentState.Completed.Success, fixture.currentState())
-        fixture.append(StableContextCompaction(encryptedContent = "fixture"))
+        fixture.append(StableContextCompaction(encryptedContent = "fixture"), StableResume())
         assertEquals(AgentState.Resuming, fixture.currentState())
         assertEquals(AgentState.UserMessage, fixture.stateAt(user))
 

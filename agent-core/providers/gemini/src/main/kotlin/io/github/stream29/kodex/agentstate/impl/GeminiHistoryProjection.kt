@@ -179,7 +179,7 @@ private class GeminiHistoryProjection(
                 }
                 if (openRound.results.put(pair.id, pair) != null) reject(position, "Duplicate Gemini tool result.")
                 nativeResultRows[position] = pair
-            } else if (commit is StableUserMessage || commit is StableTurnAborted ||
+            } else if (commit is StableUserMessage || commit is StableError && commit.modelVisible ||
                 commit is StableAssistantMessage && commit.phase != MessagePhase.Commentary
             ) {
                 openRound = null

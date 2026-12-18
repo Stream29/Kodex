@@ -18,7 +18,7 @@ public actual fun AgentCommit.toResponseHistoryItems(): List<ResponseItem.Histor
         is StableAcpPlanUpdate -> toResponseHistoryItems()
         is StableContextCompaction -> toResponseHistoryItems()
         is StableSummaryCompaction -> toResponseHistoryItems()
-        is StableTurnAborted -> toResponseHistoryItems()
+        is StableError -> stopHistoryItems()
         is StableReasoning -> toResponseHistoryItems()
         is StableSpawnTerminal -> toResponseHistoryItems()
         is StableAwait -> toResponseHistoryItems()
@@ -30,7 +30,7 @@ public actual fun AgentCommit.toResponseHistoryItems(): List<ResponseItem.Histor
         is StableServerToolSearch -> toResponseHistoryItems()
         is StableWebSearchCall -> toResponseHistoryItems()
         is StableImageGenerationCall -> toResponseHistoryItems()
-        is StableError, is AgentLifecycleCommit, is StableGeminiModelSteps -> emptyList()
+        is AgentLifecycleCommit, is StableGeminiModelSteps -> emptyList()
         is KodexAgentSettings, is LlmRequestMeta, is UnstableSnapshot, is AskUserSnapshot,
         is ContinuationCommit, is StableRetry, is StableMessageCommit, is StableSwitchHandoff, is StableResponsesObservation,
         ->

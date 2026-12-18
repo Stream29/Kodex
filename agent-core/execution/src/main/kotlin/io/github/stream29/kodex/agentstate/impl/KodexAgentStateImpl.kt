@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.agentstorage.contract.invalidatedAfter
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
@@ -237,7 +238,7 @@ public suspend fun ProviderHost.switchLlm(
             }
             prepared
         }
-        val deltaInvalidatesContinuation = delta.any { it.commitType in AgentCommitType.ContinuationInvalidatingTypes }
+        val deltaInvalidatesContinuation = delta.any { it.invalidatesContinuation }
         val reuse = canReuseWithoutDelta && !deltaInvalidatesContinuation
 
         val deltaClean = delta.filter { it.commitType in AgentCommitType.CleanEventTypes }
@@ -359,14 +360,7 @@ private suspend fun KodexAgentStorage.activeContinuationWithOrdinalAt(
     ).lastOrNull() ?: return null
     val continuation = latest.commit as? StableContinuation ?: return null
     if (continuation.revertClock != revertClock.value) return null
-    if (latest.index < throughIndex && countCommitsIn(
-            (latest.index + 1)..throughIndex,
-            AgentCommitType.ContinuationInvalidatingTypes,
-            revertClock,
-        ) > 0
-    ) {
-        return null
-    }
+    if (invalidatedAfter(latest, throughIndex, revertClock)) return null
     return ActiveContinuationRecord(latest.index, latest.ordinal, continuation.cursor)
 }
 

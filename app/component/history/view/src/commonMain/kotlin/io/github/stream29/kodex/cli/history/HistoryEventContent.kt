@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.history
 
+import io.github.stream29.kodex.app.history.contract.item.historyDetail
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -42,7 +43,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCr
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
@@ -123,7 +123,7 @@ public actual fun HistoryEventContent(
             is StableImageGenerationCall -> renderHostedImageGeneration()
             is StableContextCompaction -> ContextCompactionEvent(summary = null)
             is StableSummaryCompaction -> ContextCompactionEvent(summary = summary)
-            is StableTurnAborted -> renderTurnAborted()
+            is StableError -> renderTurnStatus()
             is AgentLifecycleCommit -> {
                 if (this is StableAgentCompleted && outcome == AgentCompletionOutcome.Failure) {
                     renderer.Alert(historyTitle, isError = true) {
@@ -133,9 +133,6 @@ public actual fun HistoryEventContent(
                     renderer.Heading(historyTitle, TextStyle.Dim)
                     (this as? StableAgentCompleted)?.reason?.let { renderer.Text(it, TextStyle.Normal) }
                 }
-            }
-            is StableError -> renderer.Alert("Execution error", isError = true) {
-                renderer.Text(message, TextStyle.Normal)
             }
             is StableRetry -> renderer.RetryObservation("Retry $attempt", message)
             is StableMessageCommit -> renderer.Text(message, TextStyle.Normal)
@@ -325,36 +322,19 @@ private fun ContextCompactionEvent(summary: String?) {
 }
 
 @Composable
-private fun StableTurnAborted.renderTurnAborted() {
+private fun StableError.renderTurnStatus() {
     val renderer = LocalHistoryRenderer.current
     val detail = historyDetail()
-    if (isHistoryAlert()) renderer.Alert(historyTitle(), isError = false) { detail?.let { renderer.Text(it, TextStyle.Normal) } }
+    if (abortReason == null) renderer.Alert("Execution error", isError = true) { renderer.Text(detail.orEmpty(), TextStyle.Normal) }
+    else if (isHistoryAlert()) renderer.Alert(historyTitle(), isError = false) { detail?.let { renderer.Text(it, TextStyle.Normal) } }
     else {
         Header(historyTitle(), TextStyle.Dim)
-        detail?.let { if (reason == TurnAbortReason.Failed) renderer.RecordedError(it, TextStyle.Dim) else DetailText(it, TextStyle.Dim) }
+        detail?.let { if (abortReason == TurnAbortReason.Failed) renderer.RecordedError(it, TextStyle.Dim) else DetailText(it, TextStyle.Dim) }
     }
 }
 
-private fun StableTurnAborted.isHistoryCancellation(): Boolean =
-    reason == TurnAbortReason.Cancelled || message?.trim()?.trimEnd('.')?.equals("Job was cancelled", ignoreCase = true) == true
+internal fun StableError.isHistoryAlert(): Boolean = rawStopReason in setOf("max_tokens", "max_turn_requests", "refusal")
 
-internal fun StableTurnAborted.isHistoryAlert(): Boolean = rawStopReason in setOf("max_tokens", "max_turn_requests", "refusal")
-
-internal fun StableTurnAborted.historyDetail(): String? = message?.takeIf { value ->
-    value.isNotBlank() && (!isHistoryCancellation() ||
-        !value.trim().trimEnd('.').equals("ACP turn cancelled", ignoreCase = true) &&
-        !value.trim().trimEnd('.').equals("Job was cancelled", ignoreCase = true) &&
-        !value.trim().trimEnd('.').equals("Turn cancelled", ignoreCase = true))
-}
-
-internal fun StableTurnAborted.historyTitle(): String = if (isHistoryCancellation()) "Turn cancelled" else when (reason) {
-    TurnAbortReason.Cancelled -> "Turn cancelled"
-    TurnAbortReason.Interrupted -> "Turn interrupted"
-    TurnAbortReason.Failed -> "Turn failed"
-    TurnAbortReason.NonMessageStop -> rawStopReason?.takeIf(String::isNotBlank)
-        ?.let { "Turn stopped ($it)" }
-        ?: "Turn stopped"
-}
 
 @Composable
 private fun StableFallbackJsonTool.renderFallbackJsonTool() {

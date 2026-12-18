@@ -24,7 +24,7 @@ public data class StableRetry(
 @Serializable
 @SerialName("error")
 public data class StableError(
-    public val message: String,
+    public val message: String? = null,
     @OptIn(ExperimentalSerializationApi::class)
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("stop_command_id")
@@ -33,10 +33,17 @@ public data class StableError(
     public val turnClock: Long? = null,
     @SerialName("revert_clock")
     public val revertClock: Long? = null,
-    /** Null keeps the meaning of historical stop records. */
-    public val cancelled: Boolean? = null,
+    @SerialName("abort_reason") public val abortReason: TurnAbortReason? = null,
+    @SerialName("raw_stop_reason") public val rawStopReason: String? = null,
+    /** Only a provider-visible stop contributes a message to the next request. */
+    @SerialName("model_visible") public val modelVisible: Boolean = false,
 ) : IndexCommit {
-    public val wasCancelled: Boolean get() = cancelled ?: (stopCommandId != null)
+    public val wasCancelled: Boolean get() = abortReason == TurnAbortReason.Cancelled
+    public val detail: String? get() = message ?: rawStopReason
+
+    init {
+        require(!modelVisible || abortReason != null) { "A visible stop requires its original stop reason." }
+    }
 }
 
 /** The Agent's own lifecycle, distinct from messages and notifications about its children. */
@@ -49,12 +56,6 @@ public sealed interface AgentLifecycleCommit : IndexCommit
 public data class StableAgentCompleted(
     public val outcome: AgentCompletionOutcome,
     public val reason: String? = null,
-) : AgentLifecycleCommit
-
-@Serializable
-@SerialName("agent_reopened")
-public data class StableAgentReopened(
-    @SerialName("command_id") public val commandId: String? = null,
 ) : AgentLifecycleCommit
 
 /** The next request's prompt policy, shared by queued controls and committed history. */

@@ -18,7 +18,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -284,7 +283,6 @@ private class InMemoryTimeline(
         }
         val decision = revertExecutionDecision(
             resume, commandId, retainedState?.commitType,
-            retainedParkedCompaction = retainedState is CompactionCheckpoint && !retainedState.resume,
             retainedSettings = resume == true && retained.any { group -> group.records.any { it.commit is KodexAgentSettings } },
             hasReplayableHistory = resume == true && retained.any { group -> group.records.any { it.commit.commitType in RevertReplayTypes } },
             hasPending = retainedPending.isNotEmpty(),

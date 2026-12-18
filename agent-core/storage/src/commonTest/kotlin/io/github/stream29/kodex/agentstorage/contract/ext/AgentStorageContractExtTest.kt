@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.contract.ext
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -128,12 +129,13 @@ val agentStorageContractExtTest by testSuite {
     test("active message window starts at latest compaction point and preserves post-point events") {
         val mutable = storage()
         mutable.appendFixture(user("retained")) // 1
-        mutable.appendFixture(
+        mutable.appendFixture(listOf(
             StableContextCompaction(
                 encryptedContent = "encrypted",
                 retainedItems = listOf(user("retained")),
             ),
-        ) // 2
+            StableResume(),
+        )) // 2
         mutable.appendFixture(user("current")) // 3
         mutable.appendFixture(work("current-work")) // 4
 
@@ -142,6 +144,7 @@ val agentStorageContractExtTest by testSuite {
         assertEquals(
             listOf(
                 StableContextCompaction::class,
+                StableResume::class,
                 StableUserMessage::class,
                 StableWebSearchCall::class,
             ),

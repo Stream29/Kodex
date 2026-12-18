@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.contract.ext
 
+import io.github.stream29.kodex.agentstorage.contract.invalidatedAfter
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -27,9 +28,6 @@ private val ManagementInvalidationReasons: Set<String> = setOf(
     "switch_llm",
     "external_session_missing",
 )
-
-private val ContinuationAndCheckpointInvalidatingTypes: Set<AgentCommitType> =
-    AgentCommitType.ContinuationInvalidatingTypes + AgentCommitType.CompactionCheckpointTypes
 
 public actual suspend fun KodexAgentStorage.activeMessageWindowAt(
     index: Int,
@@ -117,10 +115,7 @@ private suspend fun KodexAgentStorage.latestActiveContinuationWithIndexOrThrow(
         .lastOrNull() ?: return null
     val continuation = latest.commit as? StableContinuation ?: return null
     if (continuation.revertClock != revertClock) return null
-    val invalidating = getLastCommitsIn(
-        latest.index..throughIndex, ContinuationAndCheckpointInvalidatingTypes, 1, expected,
-    ).lastOrNull()
-    if (invalidating != null && invalidating.position > latest.position) return null
+    if (invalidatedAfter(latest, throughIndex, expected)) return null
     return IndexedContinuation(
         index = latest.index,
         cursor = continuation.cursor,
@@ -288,11 +283,7 @@ public actual suspend fun KodexAgentStorage.computeAcpColdStartPlan(
                     priorCont.revertClock == expectedClock.value &&
                     priorAcp != null &&
                     priorAcp.lastDispatchedCommitIndex == null &&
-                    (prior.index >= m - 1 || countCommitsIn(
-                        (prior.index + 1)..(m - 1),
-                        ContinuationAndCheckpointInvalidatingTypes,
-                        expectedClock,
-                    ) == 0)
+                    !invalidatedAfter(prior, m - 1, expectedClock)
                 if (legacyLookbackMatched) {
                     bCold = resolveLegacyBound(stopBound = m, allowEqualBefore = false)
                     break

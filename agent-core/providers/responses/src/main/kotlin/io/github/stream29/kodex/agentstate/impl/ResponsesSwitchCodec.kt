@@ -75,7 +75,7 @@ internal fun resolveResponsesReplayCursor(
     val responsesCursor = (cursor as? ContinuationCursor.Responses)
         ?.takeIf { it.matchesResponsesBinding(settings.runner.providerConfig, settings.cwd) }
         ?: return null
-    if (suffix.any { it.commitType in AgentCommitType.ContinuationInvalidatingTypes || it is StableServerToolSearch }) {
+    if (suffix.any { it.invalidatesContinuation || it is StableServerToolSearch }) {
         return null
     }
     if (!usePreviousResponseId || responsesCursor.previousResponseId.isNullOrBlank()) return null

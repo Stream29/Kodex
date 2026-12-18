@@ -21,7 +21,7 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
         val summary = StableSummaryCompaction("existing summary")
         val after = StableUserMessage(listOf(ContentItem.InputText("new followup")))
         host.commit(host.currentFrontier(), listOf(obsolete, summary))
-        host.commit(host.currentFrontier(), listOf(StableContextCompaction(encryptedContent = "discard")))
+        host.commit(host.currentFrontier(), listOf(StableContextCompaction(encryptedContent = "discard"), StableResume()))
         val atIndex = host.commit(host.currentFrontier(), listOf(StableContinuationInvalid(), after, StableRetry(1, "excluded")))
         val frontier = host.currentFrontier()
         assertEquals(listOf(summary, after), readPlaintextCommitsForHandoff(storage, atIndex, frontier.revertClock))

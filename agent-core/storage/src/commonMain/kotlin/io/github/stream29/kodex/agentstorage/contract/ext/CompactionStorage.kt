@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.contract.ext
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -31,6 +32,7 @@ public actual suspend fun MutableKodexAgentStorage.appendCompaction(
         expected.mainTrackIndex,
         listOf(
             output,
+            StableResume(),
             nextSettings,
             LlmRequestMeta.Compaction(0L),
             continuation ?: StableContinuationInvalid(

@@ -13,7 +13,7 @@ private val indexGoldenInputs = listOf(
     """{"type":"user_message","content":[{"type":"input_text","text":"Synthetic"}]}""",
     """{"type":"context_compaction","encrypted_content":"synthetic","retained_items":[]}""",
     """{"type":"summary_compaction","summary":"Compacted summary","retained_items":[]}""",
-    """{"type":"turn_aborted","reason":"cancelled","message":"User cancelled"}""",
+    """{"type":"error","abort_reason":"cancelled","model_visible":true,"message":"User cancelled"}""",
 )
 
 private val retainedProjectionGoldens = listOf(

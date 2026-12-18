@@ -529,8 +529,7 @@ private suspend fun KodexAgentStorage.geminiCursor(
     if (covered.none { it.index == row.index && it.commit is StableGeminiModelSteps } ||
         geminiHistoryDigest(covered.map { it.commit }) != cursor.historyDigest
     ) return null
-    if (rows.any { it.position > row.position && it.commit.commitType in
-            AgentCommitType.ContinuationInvalidatingTypes + AgentCommitType.CompactionCheckpointTypes }) return null
+    if (rows.any { it.position > row.position && (it.commit.invalidatesContinuation || it.commit is CompactionCheckpoint) }) return null
     return row.position to cursor
 }
 

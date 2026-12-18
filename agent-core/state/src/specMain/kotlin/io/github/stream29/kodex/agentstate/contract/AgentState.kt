@@ -5,11 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -71,9 +67,6 @@ public suspend fun KodexAgentStorage.getLatestStateCommitAt(revertClock: RevertC
     getLastCommitsIn(0..commitIndex, AgentCommitType.StateHistoryTypes, limit = 1, expectedRevertClock = revertClock)
         .executionPositionInGroup { it.commit.commitType }
 
-public suspend fun KodexAgentStorage.isLatestStateTurnAborted(revertClock: RevertClock, commitIndex: Int): Boolean =
-    getLatestStateCommitAt(revertClock, commitIndex)?.commit?.commitType == AgentCommitType.TurnAborted
-
 /**
  * Projects the latest state-bearing group and effective pending snapshot at or before [commitIndex].
  * `-1` is the empty position. A destructive rewind invalidates the read via [revertClock]; later
@@ -117,17 +110,12 @@ private fun stateFromCommit(type: AgentCommitType?, payload: () -> AgentCommit):
         }
     }
     AgentCommitType.Error -> (payload() as StableError).let {
-        AgentState.Completed.Failure(it.message, it.wasCancelled)
+        AgentState.Completed.Failure(it.detail, it.wasCancelled)
     }
-    AgentCommitType.TurnAborted -> (payload() as StableTurnAborted).let {
-        AgentState.Completed.Failure(it.message ?: it.rawStopReason, it.reason == TurnAbortReason.Cancelled)
-    }
-    AgentCommitType.CompactionReplay -> if ((payload() as StableContextCompaction).resume) AgentState.Resuming else AgentState.Completed.Success
-    AgentCommitType.SummaryCompaction -> if ((payload() as StableSummaryCompaction).resume) AgentState.Resuming else AgentState.Completed.Success
     AgentCommitType.AssistantMessageFinal -> AgentState.Completed.Success
     AgentCommitType.AssistantMessageCommentary, AgentCommitType.DeveloperMessage, AgentCommitType.Reasoning ->
         AgentState.AssistantCommentary
-    AgentCommitType.AgentReopened, AgentCommitType.Resume -> AgentState.Resuming
+    AgentCommitType.Resume -> AgentState.Resuming
     in AgentCommitType.InboundSteerTypes -> AgentState.UserMessage
     else -> AgentState.ToolCompleted
 }

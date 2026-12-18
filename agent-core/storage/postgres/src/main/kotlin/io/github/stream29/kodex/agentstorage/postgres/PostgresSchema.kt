@@ -502,7 +502,7 @@ private fun coreDdlForSchema(schema: String): List<String> {
         add("CREATE INDEX idx_wakeup_event ON $s.pg_wakeup_outbox(event_id)")
         add("CREATE INDEX idx_pg_wakeup_outbox_live_head ON $s.pg_wakeup_outbox(agent_id, id) WHERE dead_letter_error IS NULL")
         add("CREATE INDEX idx_pg_wakeup_outbox_dead_letter ON $s.pg_wakeup_outbox(id) WHERE dead_letter_error IS NOT NULL")
-        val frontierDdl = checkNotNull(PostgresSchemaCatalog::class.java.getResource("/agent-history-frontier-v14.sql")).readText()
+        val frontierDdl = checkNotNull(PostgresSchemaCatalog::class.java.getResource("/agent-history-frontier-v15.sql")).readText()
         add("SET LOCAL search_path TO $s, pg_catalog, pg_temp;\n$frontierDdl")
         add(
             """
@@ -541,7 +541,7 @@ internal fun quotePostgresIdentifier(identifier: String): String {
 }
 
 /** Target PostgreSQL schema version for the Cloud JVM Backend store. */
-public const val PostgresSchemaVersion: Int = 14
+public const val PostgresSchemaVersion: Int = 15
 
 /** Creates the core schema on a fresh schema; refuses to overwrite existing Kodex relations. */
 public fun initializeKodexPostgresSchema(database: PostgresDatabase) {

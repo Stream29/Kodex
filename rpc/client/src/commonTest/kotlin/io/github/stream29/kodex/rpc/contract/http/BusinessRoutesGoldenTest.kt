@@ -103,13 +103,6 @@ class BusinessRoutesGoldenTest {
             setOf(BusinessErrorCode.AGENT_NOT_FOUND, BusinessErrorCode.INVALID_REQUEST),
             StatelessAgentRoutes.completeAgent.domainErrors,
         )
-        assertEquals("A66", StatelessAgentRoutes.reopenAgent.id)
-        assertEquals(BusinessHttpMethod.POST, StatelessAgentRoutes.reopenAgent.method)
-        assertEquals("/api/agents/{agentId}/reopen", StatelessAgentRoutes.reopenAgent.pathTemplate)
-        assertEquals(
-            setOf(BusinessErrorCode.AGENT_NOT_FOUND, BusinessErrorCode.INVALID_REQUEST),
-            StatelessAgentRoutes.reopenAgent.domainErrors,
-        )
         for (control in StatelessAgentRoutes.controls) {
             assertEquals(202, control.successStatus, control.id)
             assertEquals(BusinessRecovery.TurnControl, control.recovery, control.id)

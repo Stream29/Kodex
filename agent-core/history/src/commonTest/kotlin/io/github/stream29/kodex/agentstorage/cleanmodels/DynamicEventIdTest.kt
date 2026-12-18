@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
@@ -93,7 +94,7 @@ val dynamicEventIdTest by testSuite {
         val now = Instant.fromEpochSeconds(1_700_000_000L)
         val plainErrorJson = OpenAiJsonCodec.encodeToString(AgentCommit.serializer(), StableError("boom"))
         assertFalse("stop_command_id" in plainErrorJson)
-        val stopError = StableError("stopped", stopCommandId = "stop-recovery:lease-1")
+        val stopError = StableError("stopped", stopCommandId = "stop-recovery:lease-1", abortReason = TurnAbortReason.Cancelled)
         assertEquals(
             stopError,
             OpenAiJsonCodec.decodeFromString(

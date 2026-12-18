@@ -133,7 +133,6 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.SummaryCompaction to "summary_compaction",
             AgentCommitType.SwitchBoundary to "switch_boundary",
             AgentCommitType.SwitchHandoff to "switch_handoff",
-            AgentCommitType.TurnAborted to "turn_aborted",
             AgentCommitType.LlmRequestMetaUsage to "llm_request_meta_usage",
             AgentCommitType.LlmRequestMetaInitialization to "llm_request_meta_initialization",
             AgentCommitType.LlmRequestMetaCompaction to "llm_request_meta_compaction",
@@ -147,7 +146,6 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.ResponsesObservation to "responses_observation",
             AgentCommitType.GeminiModelSteps to "gemini_model_steps",
             AgentCommitType.AgentCompleted to "agent_completed",
-            AgentCommitType.AgentReopened to "agent_reopened",
             AgentCommitType.Resume to "resume",
             AgentCommitType.Error to "error",
             AgentCommitType.MessageCommit to "message_commit",
@@ -210,7 +208,7 @@ val agentCommitSerializationTest by testSuite {
         val expected = (AgentCommitType.CleanEventTypes -
             AgentCommitType.InboundSteerTypes -
             AgentCommitType.CompactionCheckpointTypes -
-            AgentCommitType.NonMainTrackTypes) +
+            AgentCommitType.NonMainTrackTypes - AgentCommitType.Resume) +
             AgentCommitType.UnstableTypes +
             setOf(AgentCommitType.LlmRequestMetaResponse, AgentCommitType.LlmRequestMetaUsage)
         assertEquals(expected, AgentCommitType.ExecutionEvidenceTypes)
@@ -221,7 +219,6 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.Reasoning,
             AgentCommitType.PlanUpdate,
             AgentCommitType.AcpPlanUpdate,
-            AgentCommitType.TurnAborted,
             AgentCommitType.Error,
             AgentCommitType.UnstableSnapshot,
             AgentCommitType.LlmRequestMetaResponse,
@@ -490,7 +487,8 @@ val agentCommitSerializationTest by testSuite {
             StableSummaryCompaction(summary = "Handed off summary", retainedItems = listOf(StableAcpPlanUpdate(samplePlan))),
             StablePlanUpdate(callId = "p1", arguments = samplePlan, result = StablePlanUpdateResult.Failure("interrupted")),
             StableAcpPlanUpdate(arguments = samplePlan),
-            StableTurnAborted(reason = TurnAbortReason.Interrupted, message = "connection lost", rawStopReason = "disconnected"),
+            StableResume(),
+            StableError(message = "connection lost", abortReason = TurnAbortReason.Interrupted, rawStopReason = "disconnected", modelVisible = true),
             StableReasoning(ResponseItem.Reasoning(ResponseItemId("r1"), emptyList())),
             StableAcpToolCall(
                 toolCallId = "acp-1",

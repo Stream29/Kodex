@@ -27,7 +27,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -116,9 +115,9 @@ internal fun AgentCommit.toHistoryItemDescriptor(
         is StableMessageCommit -> HistoryItemKind.MessageCommit
         is StableReasoning -> HistoryItemKind.Reasoning
         is CompactionCheckpoint -> HistoryItemKind.ContextCompaction
-        is StableTurnAborted -> HistoryItemKind.TurnStatus
+        is StableError -> if (abortReason == null) HistoryItemKind.Observation else HistoryItemKind.TurnStatus
         is AgentLifecycleCommit -> HistoryItemKind.AgentLifecycle
-        is StableRetry, is StableError -> HistoryItemKind.Observation
+        is StableRetry -> HistoryItemKind.Observation
         is StablePatch -> HistoryItemKind.Patch
         is PlanCommit -> HistoryItemKind.PlanUpdate
         is ExpandableToolCommit -> HistoryItemKind.Tool

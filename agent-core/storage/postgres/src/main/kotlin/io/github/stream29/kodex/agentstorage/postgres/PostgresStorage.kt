@@ -27,7 +27,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
@@ -1618,7 +1617,7 @@ public class PostgresAgentStorage private constructor(
             answer = AskUserAnswer(response, normalizedTimestamp, resolvedEpoch = locked.revertClock),
         )
         entries[position] = answered
-        if (!locked.isRoot) waitConnection.reopenAgentWithResultInTransaction(agentId)
+        if (!locked.isRoot) waitConnection.resumeCompletedChild(agentId)
         val outcome = appendBatch(
             sqlAgentId = sqlAgentId,
             locked = locked,
@@ -1696,11 +1695,8 @@ public class PostgresAgentStorage private constructor(
 
             // Pre-truncation reads (before DELETE destroys suffix evidence!).
             val preTruncAsks = latestAskUserEntries(sqlAgentId)
-            val (retainedPendingAtCut, retainedState, retainedParkedCompaction) = checkNotNull(jdbc.readAgentStateRow(agentId, commitIndex) {
-                val type = getString("state_type")?.let(AgentCommitType::fromWireName)
-                val parkedCompaction = resume == false && type != null && type in AgentCommitType.CompactionCheckpointTypes &&
-                    !(type.decodePayloadJson(getString("state_payload"), OpenAiJsonCodec) as CompactionCheckpoint).resume
-                Triple(effectivePending(), type, parkedCompaction)
+            val (retainedPendingAtCut, retainedState) = checkNotNull(jdbc.readAgentStateRow(agentId, commitIndex) {
+                effectivePending() to getString("state_type")?.let(AgentCommitType::fromWireName)
             })
             fun hasRetained(types: Set<AgentCommitType>): Boolean = AgentCommitsTable
                 .select(AgentCommitsTable.id)
@@ -1710,7 +1706,6 @@ public class PostgresAgentStorage private constructor(
                 }.limit(1).any()
             val decision = revertExecutionDecision(
                 resume, commandId, retainedState,
-                retainedParkedCompaction = retainedParkedCompaction,
                 retainedSettings = resume == true && hasRetained(AgentCommitType.SettingsTypes),
                 hasReplayableHistory = resume == true && hasRetained(RevertReplayTypes),
                 hasPending = retainedPendingAtCut.isNotEmpty(),
@@ -1998,7 +1993,7 @@ private abstract class AgentReads(
                 SELECT 1 FROM agent_commits
                 WHERE agent_id = ?
                   AND type = 'error'
-                  AND payload_json::jsonb->>'stop_command_id' = ?
+                  AND replace(replace(payload_json, '\\', '\u005c'), '\u0000', '\ufffd')::jsonb->>'stop_command_id' = ?
             )
             """.trimIndent(),
         ).use { stmt ->

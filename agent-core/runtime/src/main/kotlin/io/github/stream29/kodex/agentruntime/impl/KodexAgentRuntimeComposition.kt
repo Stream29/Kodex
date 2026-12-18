@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
@@ -634,7 +635,7 @@ private class ComposedRuntime(
         code: String,
         message: String,
         stopCommandId: String? = null,
-        cancelled: Boolean? = null,
+        cancelled: Boolean = false,
     ) {
         val frontier = host.currentFrontier()
         val pending = storage.getStateAndPendingAt(frontier.revertClock, frontier.mainTrackIndex).pending
@@ -661,7 +662,12 @@ private class ComposedRuntime(
             if (preservedAcpContinuation != null) {
                 add(preservedAcpContinuation)
             }
-            add(StableError(message, stopCommandId, frontier.turnClock.value, frontier.revertClock.value, cancelled))
+            add(
+                StableError(
+                    message, stopCommandId, frontier.turnClock.value, frontier.revertClock.value,
+                    abortReason = if (cancelled) TurnAbortReason.Cancelled else null,
+                ),
+            )
         }
         if (kind == "stop" || kind == "fail_turn") {
             AcpWaitLifecycle(storage, store, agentId, leaseId, dependencies.clock)

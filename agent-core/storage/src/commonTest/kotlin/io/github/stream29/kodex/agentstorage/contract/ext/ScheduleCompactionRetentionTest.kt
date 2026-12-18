@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentstorage.contract.ext
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
@@ -10,7 +12,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEv
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
@@ -27,11 +28,11 @@ val scheduleCompactionRetentionTest by testSuite {
         val firstCheckpoint = storage.buildCompactionRetainedItems(i0)
         assertEquals(listOf<CompactionRetainedItem>(first.copy(prompt = "")), firstCheckpoint)
         assertEquals(first, storage.getFirstCommitsIn(firstIndex..firstIndex, setOf(first.commitType), 1).single().commit)
-        storage.appendFixture(listOf(StableContextCompaction(encryptedContent = "first", retainedItems = firstCheckpoint), second))
+        storage.appendFixture(listOf(StableContextCompaction(encryptedContent = "first", retainedItems = firstCheckpoint), second, StableResume()))
         val i1 = storage.appendFixture(StableSubagentCompletedEvent(AgentId(72)))
         val retained = storage.buildCompactionRetainedItems(i1)
         assertEquals(listOf<CompactionRetainedItem>(first.copy(prompt = ""), second.copy(prompt = "")), retained)
-        val i2 = storage.appendFixture(StableContextCompaction(encryptedContent = "second", retainedItems = retained))
+        val i2 = storage.appendFixture(listOf(StableContextCompaction(encryptedContent = "second", retainedItems = retained), StableResume()))
         assertEquals(retained, storage.buildCompactionRetainedItems(i2))
     }
 
@@ -58,15 +59,15 @@ val scheduleCompactionRetentionTest by testSuite {
             ),
         )
         storage.appendFixture(StableTerminalExitedEvent(37, name = "Run fixture", command = "fixture", exitCode = 0))
-        val acpStop = StableTurnAborted(TurnAbortReason.NonMessageStop, "Done", "fixture_stop")
+        val acpStop = StableError("Done", abortReason = TurnAbortReason.NonMessageStop, rawStopReason = "fixture_stop", modelVisible = true)
         val acpIndex = storage.appendFixture(acpStop)
         val retained = storage.buildCompactionRetainedItems(acpIndex)
         assertEquals(listOf<CompactionRetainedItem>(first), retained)
-        storage.appendFixture(StableContextCompaction(encryptedContent = "first checkpoint", retainedItems = retained))
+        storage.appendFixture(listOf(StableContextCompaction(encryptedContent = "first checkpoint", retainedItems = retained), StableResume()))
         val secondIndex = storage.appendFixture(second)
         val repeated = storage.buildCompactionRetainedItems(secondIndex)
         assertEquals(listOf<CompactionRetainedItem>(first, second), repeated)
-        val checkpoint = storage.appendFixture(StableContextCompaction(encryptedContent = "second checkpoint", retainedItems = repeated))
+        val checkpoint = storage.appendFixture(listOf(StableContextCompaction(encryptedContent = "second checkpoint", retainedItems = repeated), StableResume()))
         assertEquals(repeated, storage.buildCompactionRetainedItems(checkpoint))
         assertEquals(acpStop, storage.getFirstCommitsIn(acpIndex..acpIndex, setOf(acpStop.commitType), 1).single().commit)
     }

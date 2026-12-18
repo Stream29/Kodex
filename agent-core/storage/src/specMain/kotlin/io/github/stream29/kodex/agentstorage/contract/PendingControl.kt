@@ -43,7 +43,6 @@ public fun revertExecutionDecision(
     resume: Boolean?,
     commandId: String?,
     retainedState: AgentCommitType?,
-    retainedParkedCompaction: Boolean,
     retainedSettings: Boolean,
     hasReplayableHistory: Boolean,
     hasPending: Boolean,
@@ -53,8 +52,7 @@ public fun revertExecutionDecision(
         StableResume(null, commandId)
     }
     false -> if ((retainedState != null || hasPending) &&
-        (retainedState == null || retainedState !in AgentCommitType.ExecutionResultTypes) &&
-        (!retainedParkedCompaction || hasPending)
+        (retainedState == null || retainedState !in AgentCommitType.ExecutionResultTypes)
     ) {
         StableAgentCompleted(AgentCompletionOutcome.Success)
     } else null
@@ -68,4 +66,4 @@ public class RevertContinuationUnavailableException :
 /** Lifecycle markers alone cannot supply a replay context. */
 public val RevertReplayTypes: Set<AgentCommitType> =
     AgentCommitType.StateHistoryTypes + AgentCommitType.CompactionCheckpointTypes -
-        setOf(AgentCommitType.Resume, AgentCommitType.AgentReopened, AgentCommitType.AgentCompleted, AgentCommitType.Error)
+        setOf(AgentCommitType.Resume, AgentCommitType.AgentCompleted, AgentCommitType.Error)

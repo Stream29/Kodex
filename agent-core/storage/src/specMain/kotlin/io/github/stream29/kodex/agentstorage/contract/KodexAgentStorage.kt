@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -451,6 +452,9 @@ public fun validateCommitBatch(commits: List<AgentCommit>, currentPending: () ->
     validateStoredCommitBatch(commits)
     val decision = commits.filter { it.commitType == AgentCommitType.Resume || it.commitType in AgentCommitType.ExecutionResultTypes }
     require(decision.size <= 1) { "A commit batch may contain only one resume or completion result." }
+    require(decision.isNotEmpty() || commits.none { it is CompactionCheckpoint && it.handoff == null }) {
+        "A checkpoint must have an explicit execution decision in its commit group."
+    }
     val result = decision.singleOrNull() ?: return
     val mustSettle = when (result.commitType) {
         AgentCommitType.Resume, AgentCommitType.AssistantMessageFinal -> true
@@ -461,6 +465,28 @@ public fun validateCommitBatch(commits: List<AgentCommit>, currentPending: () ->
         val pending = commits.filterIsInstance<UnstableSnapshot>().singleOrNull()?.events ?: currentPending()
         require(pending.isEmpty()) { "Cannot resume or complete successfully while tools are pending." }
     }
+}
+
+private val CursorBoundaryTypes = AgentCommitType.ContinuationInvalidatingTypes +
+    AgentCommitType.CompactionCheckpointTypes + AgentCommitType.Error
+
+/** A later internal error must not mask a preceding model output in the same suffix. */
+public suspend fun KodexAgentStorage.invalidatedAfter(
+    cursor: IndexedAgentCommit,
+    throughIndex: Int,
+    expected: RevertClock,
+): Boolean {
+    var end = throughIndex
+    while (end >= cursor.index) {
+        val group = getLastCommitsIn(cursor.index..end, CursorBoundaryTypes, 1, expected)
+        if (group.isEmpty()) return false
+        if (group.any { row ->
+                (row.index > cursor.index || row.ordinal > cursor.ordinal) &&
+                    (row.commit is CompactionCheckpoint || row.commit.invalidatesContinuation)
+            }) return true
+        end = group.first().index - 1
+    }
+    return false
 }
 
 /** Snapshot writes and sealing records are independent of the latest execution position. */

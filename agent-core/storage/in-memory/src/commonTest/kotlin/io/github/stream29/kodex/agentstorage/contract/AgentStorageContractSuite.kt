@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
 import de.infix.testBalloon.framework.core.TestFixture
 import de.infix.testBalloon.framework.core.TestSuiteScope
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -25,7 +26,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
@@ -274,6 +274,7 @@ private sealed interface CommitBatchSpec {
                 contractUser("pre-ckpt-$tag"),
                 StableContextCompaction(encryptedContent = "enc-$tag", retainedItems = listOf(contractUser("ret-$tag"))),
                 contractUser("post-ckpt-$tag"),
+                StableResume(),
             )
     }
 
@@ -609,7 +610,7 @@ private class StorageReferenceOracle {
         val continuation = latest.commit as? StableContinuation ?: return null
         if (continuation.revertClock != revertClock) return null
         val invalidated = all.any {
-            it.index > latest.index && it.commit.commitType in AgentCommitType.ContinuationInvalidatingTypes
+            it.index > latest.index && it.commit.invalidatesContinuation
         }
         return if (invalidated) null else continuation
     }
@@ -768,7 +769,7 @@ private class StorageReferenceOracle {
                             reason = if (action.summaryMode) "compaction_summary" else "compaction",
                         )
                         val index = appendGroup(
-                            listOf(checkpoint, nextSettings, LlmRequestMeta.Compaction(0L), contCommit),
+                            listOf(checkpoint, StableResume(), nextSettings, LlmRequestMeta.Compaction(0L), contCommit),
                             contractTs(action.stepTs),
                         )
                         ActionOutcome.IndexAllocated(index)

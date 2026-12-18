@@ -182,7 +182,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
         assertEquals(2, index)
         val group = storage.getCommitExact(index)
         assertEquals(output, group.first().commit)
-        assertEquals(listOf(0, 1, 2, 3), group.map { it.ordinal })
+        assertEquals(listOf(0, 1, 2, 3, 4), group.map { it.ordinal })
         assertTrue(group.all { it.createdAt == timestamp(10) })
         assertEquals(StableContinuationInvalid("compaction"), group.last().commit)
         assertEquals(previousSettings.copy(windowNumber = 1, previousWindowId = previousSettings.windowId, windowId = "window-1"),
