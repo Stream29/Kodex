@@ -56,11 +56,17 @@ public class BackendSessionManagement internal constructor(
                 hasError = it.hasError,
                 running = it.running,
             )
-        }.sortedWith(compareByDescending<SessionCatalogEntry> { it.updatedAt }.thenByDescending { it.rootAgentId })
+        }
     }
 
     override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult {
         checkAdmission()
+        val name = request.name?.let {
+            if (it.isBlank() || it.any(Char::isISOControl)) {
+                return SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
+            }
+            it.trim()
+        }
         val invalidSource = SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource)
         val inherited = request.source?.let {
             if (!invocations.isLive(it.agentId, it.invocationId)) return invalidSource
@@ -79,7 +85,7 @@ public class BackendSessionManagement internal constructor(
         }
         checkAdmission()
         return withContext(NonCancellable) {
-            val root = repository.create(settings.cwd, settings.runner.providerConfig)
+            val root = repository.create(settings.cwd, settings.runner.providerConfig, name)
             try {
                 val storage = repository.getAgentStorage(root) as MutableKodexAgentStorage
                 val initialRevertClock = storage.initialize(settings.copy(name = ""))

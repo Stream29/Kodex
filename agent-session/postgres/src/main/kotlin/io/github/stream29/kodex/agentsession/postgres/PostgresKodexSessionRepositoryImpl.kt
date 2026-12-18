@@ -5,6 +5,8 @@ import io.github.stream29.kodex.agentstorage.postgres.readAgentState
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
+import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
+import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
 import io.github.stream29.kodex.agentsession.contract.AgentSnapshotReadScope
@@ -375,6 +377,8 @@ public class PostgresKodexSessionRepository internal constructor(
     public override suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> =
         projections.listEntries(includeArchived)
 
+    public override suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage = projections.listAgents(query)
+
     public override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry =
         projections.getEntry(rootAgentId)
 
@@ -419,9 +423,10 @@ public class PostgresKodexSessionRepository internal constructor(
     public override suspend fun create(
         cwd: AgentCwd,
         providerConfig: AgentProviderConfig,
+        name: String?,
     ): AgentId = projections.withLockOnDispatcher {
         requireOpen()
-        val id = database.transaction { createRoot(cwd, providerConfig) }
+        val id = database.transaction { createRoot(cwd, providerConfig, name) }
         publishCatalogChange()
         id
     }

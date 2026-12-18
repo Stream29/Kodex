@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.cli.contract
 
 import com.github.ajalt.clikt.core.UsageError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
 import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
 import io.github.stream29.kodex.cli.contract.CliCommandId.*
 import kotlin.time.Duration.Companion.seconds
@@ -179,15 +181,51 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("max-age", "SECONDS", "Refresh only if the cached usage is at least this old."),
     ), operand("ID")) { exclusive("--cached", "--max-age") },
     CliLeaf(AcpClientDelete, "Delete an ACP client profile.", listOf(id)) { required("--id") },
-    CliLeaf(AgentSpawn, "Delegate one task as a new child of the calling Agent.", listOf(
-        opt("name", "NAME", "Child name shown in the parent's history."), message, stdin,
+    CliLeaf(AgentSpawn, "Create a child with a name and task, or an independent Session when called outside an Agent.", listOf(
+        flag("root", "Create an independent root Session instead of a direct child of the calling Agent."),
+        opt("name", "NAME", "Required for a child; optional for a root Session."), message, stdin,
     ) + spawn, stdin = textStdin) {
-        required("--name")
-        requireSyntax(option("--name")?.let { it.isNotBlank() && it.none(Char::isISOControl) } == true) {
-            "Name must be non-blank single-line text."
-        }
         validateSpawnOptions()
-        either("--message", "--stdin")
+        exclusive("--message", "--stdin")
+    },
+    CliLeaf(AgentList, "List Agents by latest activity. Defaults to unarchived roots.", listOf(
+        opt("parent", "ID", "Select only direct children of this Agent."),
+        opt("types", "TYPE[,TYPE...]", "Repeatable: ${AgentSessionType.entries.joinToString { it.wireName }}.", repeat = true),
+        opt("offset", "N", "Skip N results (default 0)."),
+        opt("limit", "N", "Return 1..200 results (default 20)."),
+    )) {
+        intRange("--parent", 0..Int.MAX_VALUE)
+        intRange("--offset", 0..Int.MAX_VALUE)
+        intRange("--limit", 1..200)
+        typeFilter()?.forEach { type ->
+            requireSyntax(AgentSessionType.entries.any { it.wireName == type }) { "Invalid session type '$type'." }
+        }
+    },
+    CliLeaf(AgentRead, "Read whole commit groups in ascending order (default: --last 20).", listOf(
+        agent,
+        opt("types", "TYPE[,TYPE...]", "Repeatable commit types: ${AgentCommitType.entries.joinToString { it.wireName }}.", repeat = true),
+        opt("from", "INDEX", "Inclusive first index (default 0)."),
+        opt("to", "INDEX", "Inclusive last index (default current head)."),
+        opt("first", "N", "Select the earliest 1..200 matching groups."),
+        opt("last", "N", "Select the latest 1..200 matching groups."),
+        opt("expected-epoch", "EPOCH", "Require the revert_clock from agent status."),
+    )) {
+        required("--agent")
+        exclusive("--first", "--last")
+        intRange("--first", 1..200)
+        intRange("--last", 1..200)
+        intRange("--from", 0..Int.MAX_VALUE)
+        intRange("--to", (option("--from")?.trim()?.toInt() ?: 0)..Int.MAX_VALUE)
+        option("--expected-epoch")?.let { raw ->
+            requireSyntax(raw.toLongOrNull()?.let { it >= 0 } == true) { "--expected-epoch must be a non-negative integer." }
+        }
+        typeFilter()?.forEach { type ->
+            requireSyntax(AgentCommitType.entries.any { it.wireName == type }) { "Invalid commit type '$type'." }
+        }
+    },
+    CliLeaf(AgentRename, "Rename a root Agent or subagent.", listOf(agent, opt("name", "TEXT", "New Agent name."))) {
+        required("--agent", "--name")
+        validateAgentName()
     },
     CliLeaf(AgentStatus, "Read Agent status or look up a manual compaction by command ID.", listOf(
         agent, opt("compact-command", "ID", "Read only this compaction result. Unknown does not mean failed; do not resubmit."),
@@ -445,7 +483,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     },
     CliLeaf(SessionList, "List the backend's Session catalog.", listOf(flag("include-archived", "Include archived Sessions."))),
     CliLeaf(SessionSpawn, "Create an independent Session, optionally submitting its first message.",
-        spawn + listOf(message, stdin), stdin = textStdin) {
+        spawn + listOf(opt("name", "NAME", "Optional Session title."), message, stdin), stdin = textStdin) {
         validateSpawnOptions()
         exclusive("--message", "--stdin")
     },
@@ -568,7 +606,16 @@ private fun CliArguments.validateShellUpsert() {
     }
 }
 
+private fun CliArguments.validateAgentName() {
+    option("--name")?.let { text ->
+        requireSyntax(text.isNotBlank() && text.none { it.isISOControl() || it == '\u2028' || it == '\u2029' }) {
+            "Name must be non-blank single-line text."
+        }
+    }
+}
+
 private fun CliArguments.validateSpawnOptions() {
+    validateAgentName()
     val responses = listOf("--provider", "--model", "--reasoning-effort", "--service-tier").any(::flag)
     val acp = flag("--acp-client") || flag("--acp-config")
     requireSyntax(!(responses && acp)) { "Responses and ACP options are mutually exclusive." }

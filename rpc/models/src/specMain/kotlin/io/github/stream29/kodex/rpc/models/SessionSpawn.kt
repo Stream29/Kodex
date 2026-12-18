@@ -16,6 +16,7 @@ public data class SessionSpawnRequest(
     public val cwd: AgentCwd? = null,
     public val providerConfig: AgentProviderSelection? = null,
     public val source: SessionSpawnSource? = null,
+    public val name: String? = null,
 )
 
 @Serializable

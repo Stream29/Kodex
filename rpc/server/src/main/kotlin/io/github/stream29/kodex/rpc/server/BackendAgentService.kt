@@ -6,6 +6,8 @@ import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
 import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentsession.contract.AgentReadService
+import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
+import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.contract.AgentSnapshotReadScope
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
@@ -134,6 +136,11 @@ public class BackendAgentService internal constructor(
     private val asks = BackendAskUserService(access, sessions, answerTransaction, turnStore, invocations, onNotification)
 
     public suspend fun getHead(agentId: AgentId): TimelineHead = access.storage(agentId).currentHead()
+
+    public suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage {
+        access.checkAdmission()
+        return sessions.listAgents(query)
+    }
 
     public suspend fun snapshot(agentId: AgentId, query: AgentSnapshotQuery): AgentSnapshotResult {
         access.checkAdmission()

@@ -67,6 +67,9 @@ public enum class CliCommandId(public val namespace: CliNamespace, vararg words:
     AcpClientUsage("acp", "client", "usage"),
     AcpClientDelete("acp", "client", "delete"),
     AgentSpawn("agent", "spawn"),
+    AgentList("agent", "list"),
+    AgentRead("agent", "read"),
+    AgentRename("agent", "rename"),
     AgentStatus("agent", "status"),
     AgentConfigGet("agent", "config", "get"),
     AgentConfigSet("agent", "config", "set"),
@@ -171,6 +174,8 @@ public class CliArguments internal constructor(
     public fun option(name: String): String? = values(name).singleOrNull()
     public fun flag(name: String): Boolean = name in options
     public fun values(name: String): List<String> = options[name].orEmpty()
+    public fun typeFilter(): Set<String>? =
+        options["--types"]?.flatMap { it.split(',') }?.toSet()
 }
 
 public sealed interface CliParseResult {

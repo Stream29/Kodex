@@ -14,6 +14,8 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import kotlinx.datetime.TimeZone
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
+import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
+import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
@@ -467,6 +469,11 @@ public class BackendGlobalService internal constructor(
 
     public suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> =
         sessions.getSessionCatalog(includeArchived)
+
+    public suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage {
+        ensureAdmission()
+        return persistence.sessionRepository.listAgents(query)
+    }
 
     public fun turnErrors(): Flow<AgentTurnError> = turnErrors
 

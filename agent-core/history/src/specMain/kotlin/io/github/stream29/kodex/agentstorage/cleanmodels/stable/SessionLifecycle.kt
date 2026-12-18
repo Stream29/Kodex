@@ -4,6 +4,32 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
 
+/** Catalog discriminator shared by persistence and CLI filters. */
+public enum class AgentSessionType(public val wireName: String) {
+    Subagent("Subagent"),
+    Active("Root.Active"),
+    Scheduled("Root.Scheduled"),
+    Archived("Root.Archived");
+
+    public fun rootLifecycle(archivedAt: Instant?): SessionLifecycle = when (this) {
+        Active -> SessionLifecycle.Active
+        Scheduled -> SessionLifecycle.Scheduled
+        Archived -> SessionLifecycle.Archived(checkNotNull(archivedAt))
+        Subagent -> error("A subagent has no root lifecycle")
+    }
+
+    public companion object {
+        public fun fromWireName(wireName: String): AgentSessionType = entries.first { it.wireName == wireName }
+
+        public fun fromLifecycle(lifecycle: SessionLifecycle?): AgentSessionType = when (lifecycle) {
+            null -> Subagent
+            SessionLifecycle.Active -> Active
+            SessionLifecycle.Scheduled -> Scheduled
+            is SessionLifecycle.Archived -> Archived
+        }
+    }
+}
+
 /**
  * Mutually exclusive root-session lifecycle partition key (`Active | Scheduled | Archived`).
  *

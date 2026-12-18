@@ -4,6 +4,10 @@ import io.github.stream29.kodex.backend.http.CliOAuthResumeTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
+import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCommitPage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -161,6 +165,13 @@ internal class CloudCliBackend(
 
     private suspend fun storage(agentId: AgentId) =
         services.sessionRepository.getAgentStorage(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
+
+    override suspend fun listAgents(query: AgentCatalogQuery) = global.listAgents(query)
+    override suspend fun renameAgent(agentId: AgentId, name: String) = agent.renameAgent(agentId, name)
+    override suspend fun readAgentCommits(
+        agentId: AgentId, types: Set<AgentCommitType>, from: Int, to: Int?,
+        first: Int?, last: Int?, expectedEpoch: RevertClock?,
+    ) = services.sessionRepository.readAgentCommits(agentId, types, from, to, first, last, expectedEpoch)
 
     override suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot {
         val storage = storage(agentId)
@@ -409,3 +420,25 @@ internal class CloudCliBackend(
     override fun observeOAuthAttempt(ref: AttemptRef) = oauthStore.observe(ref)
     override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = oauthStore.cancel(ref, pendingOnly = true)
 }
+
+internal suspend fun SessionApplicationService.readAgentCommits(
+    agentId: AgentId, types: Set<AgentCommitType>, from: Int, to: Int?,
+    first: Int?, last: Int?, expectedEpoch: RevertClock?,
+): CliCommitPage = withAgentReadSnapshot(agentId) {
+    val head = storage.currentHead()
+    if (expectedEpoch != null && expectedEpoch != head.revertClock) {
+        throw RevertClockMismatchException(expectedEpoch, head.revertClock)
+    }
+    val range = from..minOf(to ?: head.headIndex, head.headIndex)
+    if (range.isEmpty()) return@withAgentReadSnapshot CliCommitPage(head, range, emptyList(), hasMore = false)
+    val limit = first ?: last ?: 20
+    // Storage selects distinct indices after filtering and always returns ascending (index, ordinal).
+    val commits = if (first != null) {
+        storage.getFirstCommitsIn(range, types, limit + 1, expectedRevertClock = head.revertClock)
+    } else {
+        storage.getLastCommitsIn(range, types, limit + 1, expectedRevertClock = head.revertClock)
+    }
+    val groups = commits.groupBy { it.index }.values.toList()
+    val visible = if (first != null) groups.take(limit) else groups.takeLast(limit)
+    CliCommitPage(head, range, visible, hasMore = groups.size > limit)
+} ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)

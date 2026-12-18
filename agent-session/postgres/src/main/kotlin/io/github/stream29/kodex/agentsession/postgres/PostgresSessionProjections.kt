@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentsession.postgres
 
+import io.github.stream29.kodex.agentsession.contract.AgentCatalogItem
+import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
+import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
 import io.github.stream29.kodex.agentsession.contract.SessionCatalogNotifier
@@ -8,6 +11,10 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requi
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.unarchiveRootSession
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
+import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentIds
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionCatalogRow
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
@@ -23,7 +30,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.anyFrom
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.jdbc.select
 import java.sql.Connection
@@ -62,12 +72,60 @@ internal class PostgresSessionProjections(
             requireOpen()
             val entries = SessionCatalogViewTable.select(catalogColumns)
                 .where { if (includeArchived) Op.TRUE else SessionCatalogViewTable.archivedAt.isNull() }
-                .orderBy(SessionCatalogViewTable.rootAgentId to SortOrder.ASC)
+                .orderBy(
+                    SessionCatalogViewTable.updatedAt to SortOrder.DESC_NULLS_LAST,
+                    SessionCatalogViewTable.rootAgentId to SortOrder.DESC,
+                )
                 .map { it.toPostgresSessionCatalogRow() }
             entries to (connection.connection as Connection).readAgentStates(entries.map { it.rootAgentId })
         }
-        val running = runningAgents()
+        val running = runningAgents(states.keys)
         return rows.map { toEntry(it, states.getValue(it.rootAgentId), running) }
+    }
+
+    suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage {
+        val (page, pageIds) = database.suspendTransaction(dispatcher) {
+            exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            requireOpen()
+            val rows = with(AgentsTable) {
+                val parent = query.parentAgentId?.let { parentAgentId eq it.value }
+                val types = query.sessionTypes?.let { sessionType eq anyFrom(it.toList()) }
+                val filter = when {
+                    parent != null && types != null -> parent and types
+                    parent != null -> parent
+                    types != null -> types
+                    else -> sessionType inList listOf(AgentSessionType.Active.wireName, AgentSessionType.Scheduled.wireName)
+                }
+                select(agentId, parentAgentId, sessionType, name, cwdEnvironment, cwdPath, createdAt, updatedAt)
+                    .where { filter }
+                    .orderBy(updatedAt to SortOrder.DESC_NULLS_LAST, agentId to SortOrder.DESC)
+                    .limit(query.limit + 1).offset(query.offset.toLong()).toList()
+            }
+            val visible = rows.take(query.limit)
+            val ids = visible.map { AgentId(it[AgentsTable.agentId]) }
+            val parents = visible.mapNotNull { it[AgentsTable.parentAgentId]?.let(::AgentId) }
+            val roots = lookupRootAgentIds(parents)
+            val states = (connection.connection as Connection).readAgentStates(ids)
+            val items = visible.mapIndexed { index, row ->
+                val id = ids[index]
+                val parent = row[AgentsTable.parentAgentId]?.let(::AgentId)
+                AgentCatalogItem(
+                    agentId = id,
+                    rootAgentId = parent?.let(roots::getValue) ?: id,
+                    parentAgentId = parent,
+                    sessionType = row[AgentsTable.sessionType],
+                    name = row[AgentsTable.name],
+                    state = states.getValue(id),
+                    running = false,
+                    cwd = AgentCwd(row[AgentsTable.cwdEnvironment], row[AgentsTable.cwdPath]),
+                    createdAt = row[AgentsTable.createdAt],
+                    updatedAt = row[AgentsTable.updatedAt],
+                )
+            }
+            AgentCatalogPage(items, hasMore = rows.size > query.limit) to ids
+        }
+        val running = runningAgents(pageIds)
+        return page.copy(items = page.items.map { if (it.agentId in running) it.copy(running = true) else it })
     }
 
     suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry {

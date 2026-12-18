@@ -48,7 +48,7 @@ private val settings = KodexAgentSettings(
 )
 private val input = StableUserMessage(listOf(ContentItem.InputText("continue")))
 
-private suspend fun withAgentTree(
+internal suspend fun withAgentTree(
     block: suspend (PostgresDatabase, PostgresKodexSessionRepository, AgentId, AgentId) -> Unit,
 ) = withContext(Dispatchers.Default) {
     val schema = "timestamps_${UUID.randomUUID().toString().replace("-", "")}"

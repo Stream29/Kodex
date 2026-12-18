@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentsession.contract
 
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -21,6 +22,35 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
+
+/** With no filters, lists unarchived roots. A parent selects direct children only. */
+public data class AgentCatalogQuery(
+    public val parentAgentId: AgentId? = null,
+    public val sessionTypes: Set<String>? = null,
+    public val offset: Int = 0,
+    public val limit: Int = 20,
+) {
+    init {
+        require(offset >= 0)
+        require(limit in 1..200)
+    }
+}
+
+public data class AgentCatalogPage(public val items: List<AgentCatalogItem>, public val hasMore: Boolean)
+
+public data class AgentCatalogItem(
+    public val agentId: AgentId,
+    public val rootAgentId: AgentId,
+    public val parentAgentId: AgentId?,
+    public val sessionType: String,
+    public val name: String?,
+    public val state: AgentState,
+    public val running: Boolean,
+    public val cwd: AgentCwd,
+    public val createdAt: Instant?,
+    public val updatedAt: Instant?,
+)
 
 /** Reads from durable sources without opening a session, attaching ACP or renewing residency. */
 public interface AgentReadService {
@@ -68,7 +98,8 @@ public interface SessionApplicationService : AgentReadService {
 
     public suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry
     public suspend fun listEntries(includeArchived: Boolean = true): List<KodexSessionEntry>
-    public suspend fun create(cwd: AgentCwd, providerConfig: AgentProviderConfig): AgentId
+    public suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage
+    public suspend fun create(cwd: AgentCwd, providerConfig: AgentProviderConfig, name: String? = null): AgentId
     public suspend fun delete(rootAgentId: AgentId)
 
     /**

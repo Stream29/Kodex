@@ -107,7 +107,7 @@ class CliContractTest {
         assertNull(parsed("agent", "sql", "--schema").stdinSpec)
         assertIs<CliParseResult.Help>(CliContract.parse(listOf("agent", "sql", "--stdin", "--help")))
         usage("agent", "sql", "--stdin", "--schema")
-        usage("agent", "spawn", "--stdin")
+        assertEquals(StdinSpec(MaxCliStdinBytes, false), parsed("agent", "spawn", "--stdin").stdinSpec)
         usage("agent", "status", "--stdin")
         usage("config", "login", "--stdin")
         usage("config", "login", "--password-stdin")
@@ -153,6 +153,61 @@ class CliContractTest {
         usage("docs", "--stdin")
         assertIs<CliParseResult.UsageError>(CliContract.parse(listOf("unknown", "tool"), servers))
         assertEquals(CliNamespace.RemoteStatic, usage("agent", "unknown").namespace)
+    }
+
+    @Test
+    fun spawnDefersCallerRequirementsAndPreservesRootOptions() {
+        parsed("agent", "spawn")
+        parsed("agent", "spawn", "--name=child", "--message=task", "--cwd=env:/work", "--provider=p",
+            "--model=m", "--reasoning-effort=high", "--service-tier=default")
+        val call = parsed("agent", "spawn", "--root", "--name=Title", "--stdin", "--acp-client=profile",
+            "--acp-config=model=a", "--acp-config=effort=b")
+        assertTrue(call.arguments.flag("--root"))
+        assertEquals(call.remoteArgs, parsed(*call.remoteArgs.toTypedArray()).remoteArgs)
+        parsed("session", "spawn", "--name=Title")
+        usage("session", "spawn", "--root")
+        for (domain in listOf("agent", "session")) {
+            usage(domain, "spawn", "--message=task", "--stdin")
+            usage(domain, "spawn", "--model=x", "--acp-client=y")
+            usage(domain, "spawn", "--acp-config=bad")
+            usage(domain, "spawn", "--name= ")
+            usage(domain, "spawn", "--name=a\nb")
+        }
+    }
+
+    @Test
+    fun agentListAndReadValidateFiltersAndBounds() {
+        assertNull(parsed("agent", "list").arguments.typeFilter())
+        val list = parsed("agent", "list", "--parent=0", "--offset=0", "--limit=200",
+            "--types=Root.Active,Subagent", "--types=Root.Scheduled,Root.Archived")
+        assertEquals(setOf("Root.Active", "Subagent", "Root.Scheduled", "Root.Archived"),
+            parsed(*list.remoteArgs.toTypedArray()).arguments.typeFilter())
+        for (bad in listOf("--types=Root", "--types=Subagent,", "--types=message_commit", "--parent=-1",
+            "--offset=-1", "--offset=2147483648", "--limit=0", "--limit=201", "--limit=abc")) {
+            usage("agent", "list", bad)
+        }
+        parsed("agent", "read", "--agent=1")
+        val read = parsed("agent", "read", "-a0", "--from=0", "--to=0", "--first=1",
+            "--types=user_message,message_commit", "--types=settings_snapshot", "--expected-epoch=${Long.MAX_VALUE}")
+        assertEquals(setOf("user_message", "message_commit", "settings_snapshot"), read.arguments.typeFilter())
+        parsed("agent", "read", "--agent=1", "--last=200", "--expected-epoch=0")
+        usage("agent", "read")
+        usage("agent", "read", "--agent=1", "--first=1", "--last=1")
+        usage("agent", "read", "--agent=1", "--from=3", "--to=2")
+        for (bad in listOf("--from=-1", "--to=-1", "--first=0", "--last=201", "--expected-epoch=-1",
+            "--expected-epoch=9223372036854775808", "--types=Subagent", "--types=UserMessage", "--types=,user_message")) {
+            usage("agent", "read", "--agent=1", bad)
+        }
+    }
+
+    @Test
+    fun renameRequiresAgentAndSingleLineName() {
+        parsed("agent", "rename", "--agent=0", "--name= 项目 ")
+        usage("agent", "rename", "--name=x")
+        usage("agent", "rename", "--agent=1")
+        usage("agent", "rename", "--agent=-1", "--name=x")
+        for (name in listOf("", "  ", "\tx", "x\ny", "x\u007f")) usage("agent", "rename", "--agent=1", "--name=$name")
+        usage("session", "rename", "--session=1", "--name=x")
     }
 
     private fun parsed(vararg args: String): CliParseResult.ParsedCommand =

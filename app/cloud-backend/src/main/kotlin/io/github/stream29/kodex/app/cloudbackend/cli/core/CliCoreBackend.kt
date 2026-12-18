@@ -3,6 +3,11 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
+import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 
@@ -82,6 +87,7 @@ internal data class CliAgentSnapshot(
     val state: AgentStateValue,
     val tokenMeta: LlmRequestMeta? = null,
     val lifecycle: SessionLifecycle? = null,
+    @SerialName("session_type") val sessionType: String = AgentSessionType.fromLifecycle(lifecycle).wireName,
     val revertClock: RevertClock = RevertClock(1L),
     val turnClock: Long = 0L,
     val currentStopEventId: String? = null,
@@ -91,6 +97,13 @@ internal data class CliAgentSnapshot(
 )
 
 internal data class CliCompactionStatus(val receipt: IndexedAgentCommit? = null, val queued: Boolean = false)
+
+internal data class CliCommitPage(
+    val head: TimelineHead,
+    val range: IntRange,
+    val groups: List<List<IndexedAgentCommit>>,
+    val hasMore: Boolean,
+)
 
 /**
  * Decoupled server-side port backing `POST /cli` core commands and dynamic MCP dispatch.
@@ -165,6 +178,12 @@ internal interface CliCoreBackend {
     suspend fun deleteSession(rootAgentId: AgentId): Boolean
 
     // --- Agents (entity receipts + async 202 controls) ---
+    suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage
+    suspend fun renameAgent(agentId: AgentId, name: String)
+    suspend fun readAgentCommits(
+        agentId: AgentId, types: Set<AgentCommitType>, from: Int, to: Int?,
+        first: Int?, last: Int?, expectedEpoch: RevertClock?,
+    ): CliCommitPage
     suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot
     suspend fun readAgentCwd(agentId: AgentId): AgentCwd? = readAgentSnapshot(agentId).settings.cwd
     suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange, resume: Boolean): TurnControlAccepted
@@ -338,6 +357,7 @@ internal data class CliSessionCatalogRow(
 @Serializable
 internal data class CliAgentStatusOutput(
     @SerialName("agent_id") val agentId: AgentId,
+    @SerialName("session_type") val sessionType: String,
     val name: String,
     val cwd: String,
     @SerialName("runner_kind") val runnerKind: String = "responses",

@@ -63,6 +63,7 @@ internal class CliArguments internal constructor(
     fun option(name: String): String? = parsed.option(name)
     fun flag(name: String): Boolean = parsed.flag(name)
     fun values(name: String): List<String> = parsed.values(name)
+    fun typeFilter(): Set<String>? = parsed.typeFilter()
     fun operand(index: Int, name: String): String = positionals.getOrNull(index) ?: cliUsage("Missing $name.")
 
     fun operands(min: Int, max: Int = min) {
