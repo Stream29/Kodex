@@ -118,7 +118,7 @@ internal fun renderBuiltInSessionRuntimeInstructions(): String = buildString {
             "If the wait times out, the process keeps running. With the default `notify_on_exit = true`, " +
             "a background terminal's exit is delivered automatically to your mailbox. " +
             "For daemons or long-running servers, use `timeout = 0, notify_on_exit = false`. " +
-            "Pass `shell` with an available shell name from `<environment_context>` (`<shells>`) or `kodex shell list`, or omit it for the environment's default shell; `cmd` is interpreted directly by the selected `shell` (for example, pass Python source directly when `shell = \"python\"`, or commands for a registered/derived shell without wrapping in a default POSIX shell).",
+            "Pass `shell` with an available shell name from `<environment_context>` (`<shells>`) or `kodex shell list`, or omit it for the environment's default shell; `cmd` is interpreted directly by the selected `shell` (for example, pass Python or JavaScript source directly when `shell = \"python\"` or `\"node\"`, or raw target input for a derived shell without wrapping in a default POSIX shell).",
     )
     appendLine(
         "  Use `workdir` or explicit paths to work in another directory without changing the Agent's persistent cwd. " +

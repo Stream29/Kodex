@@ -14,7 +14,7 @@ public actual val SpawnTerminalParametersSchema: ObjectPropertyDefinition =
             required = true
             string {
                 description = "Nonblank command or source text to execute in a pseudoterminal, interpreted directly by the selected `shell` " +
-                    "(for example, Python source directly when `shell` is `python`, or target commands for a derived shell)."
+                    "(for example, Python or JavaScript source directly when `shell` is `python` or `node`, or raw target input for a derived shell)."
             }
         }
         property("name") {
