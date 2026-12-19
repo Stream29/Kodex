@@ -1,13 +1,5 @@
 (() => {
-    const path = require('path');
     const webpack = require('webpack');
-    const fonts = path.resolve(config.basePath, '../../../../app/web/theme/src/wasmJsMain/composeResources/font');
-    config.files.push({pattern: `${fonts}/*.ttf`, included: false, served: true, watched: false});
-    config.proxies ??= {};
-    config.proxies['/composeResources/io.github.stream29.kodex.app.ui.browser.resources/font/'] =
-        `/absolute${fonts}/`;
-    config.client ??= {};
-    config.client.mocha = {...config.client.mocha, timeout: 30000};
     // Karma loads webpack chunks as classic scripts; replace the Node-only dead branch
     // `const importMeta = import.meta;` emitted by kotlinx-io so Chrome can parse the bundle.
     if (config.webpack) {

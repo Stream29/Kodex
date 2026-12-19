@@ -48,7 +48,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.canStartSessionIn
-import io.github.stream29.kodex.app.ui.LocalBrowserDensity
 import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsRenderer
@@ -127,11 +126,10 @@ private class ComposeSessionGroupsRenderer(
                     )
                 }
             }
-            val density = LocalBrowserDensity.current
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(density.itemSpacing),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 items(rows, key = { it.lazyKey() }, contentType = { it::class }) { row ->
                     when (row) {
@@ -159,7 +157,6 @@ private class ComposeSessionGroupsRenderer(
                         )
                         is SessionGroupRow.Entry -> Box(
                             Modifier.fillMaxWidth()
-                                .observeCompactRowBounds(row.lazyKey())
                                 .then(
                                     if (row.taskStatus == null) {
                                         Modifier.sidebarTreeGuides(depth = 2, color = colors.outline)
@@ -236,7 +233,6 @@ private fun SessionEnvironmentHeader(
     onNewInEnvironment: (String) -> Unit,
     endControlInset: Dp,
 ) {
-    val density = LocalBrowserDensity.current
     val colors = MaterialTheme.colorScheme
     val isWarningStatus = header.status == EnvironmentStatus.Offline || header.status == EnvironmentStatus.Revoked
     val statusSuffix = when (header.status) {
@@ -246,7 +242,6 @@ private fun SessionEnvironmentHeader(
     }
     Row(
         Modifier.fillMaxWidth()
-            .observeCompactRowBounds("env:${header.environmentId}")
             .padding(top = 2.dp, end = endControlInset)
             .clip(RoundedCornerShape(8.dp))
             .background(colors.onSurface.copy(alpha = 0.03f)),
@@ -269,7 +264,7 @@ private fun SessionEnvironmentHeader(
                 }.joinToString("; ")
             },
             colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
-            contentPadding = PaddingValues(horizontal = 6.dp, vertical = density.verticalPadding),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
         ) {
             Icon(
                 (if (header.expanded) ToolWindowIcon.ChevronDown else ToolWindowIcon.ChevronRight).vector,
@@ -364,10 +359,8 @@ private fun SessionGroupHeader(
             showPath = true
         }
     }
-    val density = LocalBrowserDensity.current
     Row(
         Modifier.fillMaxWidth()
-            .observeCompactRowBounds(header.lazyKey())
             .sidebarTreeGuides(depth = 1, color = colors.outline)
             .onGloballyPositioned { rowBounds = it.boundsInWindow() }
             // Keep the full row as the popup's anchor; indent level-2 directory and move controls away from the splitter.
@@ -396,7 +389,7 @@ private fun SessionGroupHeader(
                     }.joinToString("; ")
                 },
                 colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
-                contentPadding = PaddingValues(horizontal = 6.dp, vertical = density.verticalPadding),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
             ) {
                 Icon(
                     (if (header.expanded) ToolWindowIcon.ChevronDown else ToolWindowIcon.ChevronRight).vector,
@@ -448,12 +441,11 @@ private fun CatalogNewSessionButton(
     status: EnvironmentStatus?,
     onClick: () -> Unit,
 ) {
-    val size = LocalBrowserDensity.current.minHeight
     if (canStartSessionIn(environmentId, status)) {
-        ToolWindowIconButton(label, ToolWindowIcon.New, onClick, size = size)
+        ToolWindowIconButton(label, ToolWindowIcon.New, onClick, size = 28.dp)
     } else {
         Box(
-            Modifier.size(size).semantics {
+            Modifier.size(28.dp).semantics {
                 role = Role.Button
                 contentDescription = "$label (environment ${status?.name?.lowercase() ?: "unavailable"})"
                 disabled()

@@ -255,11 +255,6 @@ object WebShellBuildSupport {
     const val FontFingerprintAlgorithmVersion: String = "sha256-v1"
     const val ThemeFontPrefix: String = "composeResources/io.github.stream29.kodex.app.ui.browser.resources/font/"
     const val KatexFontPrefix: String = "composeResources/com.hrm.latex.fonts.katex.resources/font/"
-    const val MiSansFontPath: String = "${ThemeFontPrefix}misans_vf.ttf"
-    const val MiSansFontSha256: String = "0ddef90648998900175cfdca9a6f087a2544c182f130b0ad4f7e94a03a115e79"
-    const val MiSansFontBytes: Long = 20_093_424L
-    const val MiSansLicensePath: String =
-        "composeResources/io.github.stream29.kodex.app.ui.browser.resources/files/fonts/LICENSE-MiSans.txt"
 
     val SqliteFileNames: List<String> = listOf(
         "kodex-sqlite-client.js",
@@ -276,7 +271,7 @@ object WebShellBuildSupport {
     )
 
     val ThemeFontRoleByPath: Map<String, String> = mapOf(
-        MiSansFontPath to "startup-font-sc",
+        "${ThemeFontPrefix}noto_sans_sc.ttf" to "startup-font-sc",
         "${ThemeFontPrefix}jetbrains_mono_regular.ttf" to "startup-font-mono-regular",
         "${ThemeFontPrefix}jetbrains_mono_bold.ttf" to "startup-font-mono-bold",
         "${ThemeFontPrefix}noto_sans_math.ttf" to "math-font",
@@ -286,7 +281,6 @@ object WebShellBuildSupport {
     )
 
     val ExpectedNoticePaths: Set<String> = setOf(
-        MiSansLicensePath,
         "composeResources/io.github.stream29.kodex.app.ui.browser.resources/files/fonts/OFL-NotoFonts.txt",
         "composeResources/io.github.stream29.kodex.app.ui.browser.resources/files/fonts/SOURCE.md",
         "third-party/compose-ui/LICENSE.txt",
@@ -297,14 +291,6 @@ object WebShellBuildSupport {
         "third-party/latex/THIRD_PARTY_NOTICES.md",
         "third-party/markdown/NOTICE.md",
     ) + DownloadMermaidAssets.Packages.map { it.noticePath }
-
-    fun checkPinnedMiSansFont(path: String, sha256: String, bytes: Long, context: String) {
-        if (path != MiSansFontPath) return
-        check(sha256 == MiSansFontSha256 && bytes == MiSansFontBytes) {
-            "Pinned MiSans VF mismatch in $context: expected $MiSansFontSha256 ($MiSansFontBytes bytes), " +
-                "got $sha256 ($bytes bytes)"
-        }
-    }
 
     val UniqueRoles: Set<String> = setOf(
         "app-license",
@@ -810,13 +796,10 @@ abstract class FingerprintFontsTask : DefaultTask() {
                 check(bytes.isNotEmpty()) { "Empty font file: ${file.name}" }
                 val logicalPath = "$prefix${file.name}"
                 WebShellBuildSupport.validateRelativePath(logicalPath)
-                val sha256 = WebShellBuildSupport.sha256Hex(bytes)
-                val byteSize = bytes.size.toLong()
-                WebShellBuildSupport.checkPinnedMiSansFont(logicalPath, sha256, byteSize, "FingerprintFontsTask")
                 WebShellBuildSupport.FontFingerprint(
                     path = logicalPath,
-                    sha256 = sha256,
-                    bytes = byteSize,
+                    sha256 = WebShellBuildSupport.sha256Hex(bytes),
+                    bytes = bytes.size.toLong(),
                 )
             }
         check(entries.size == expectedCount.get()) {
@@ -1039,7 +1022,6 @@ abstract class AssembleWebShellTask : DefaultTask() {
                     check(sha256 == expected.sha256 && byteSize == expected.bytes) {
                         "Theme font digest mismatch between isolated fingerprint and raw dist for $relPath"
                     }
-                    WebShellBuildSupport.checkPinnedMiSansFont(relPath, sha256, byteSize, "AssembleWebShellTask")
                     val role = WebShellBuildSupport.ThemeFontRoleByPath[relPath]
                         ?: error("Unknown theme font path: $relPath")
                     val policy = if (role.startsWith("startup-font-")) "immutable-sw-startup" else "immutable-sw-lazy"
@@ -1271,13 +1253,10 @@ abstract class VerifyWebMathAssetsTask : DefaultTask() {
             "third-party/compose-ui/NOTICE.md and third-party/compose-ui-text/NOTICE.md must remain distinct"
         }
 
-        // 2. Verify no root-level SQLite duplicates, no intermediate webpack role map leak, and no legacy SC font.
-        for (forbidden in WebShellBuildSupport.SqliteFileNames + listOf(
-            "wasm-roles.json",
-            "${WebShellBuildSupport.ThemeFontPrefix}noto_sans_sc.ttf",
-        )) {
+        // 2. Verify no root-level SQLite duplicates and no intermediate webpack role map leak.
+        for (forbidden in WebShellBuildSupport.SqliteFileNames + listOf("wasm-roles.json")) {
             check(!root.resolve(forbidden).exists()) {
-                "Forbidden file present in web distribution: $forbidden"
+                "Forbidden file present at web distribution root: $forbidden"
             }
         }
 
@@ -1364,32 +1343,6 @@ abstract class VerifyWebMathAssetsTask : DefaultTask() {
         check(byRole["third-party-notice"].orEmpty().size == WebShellBuildSupport.ExpectedNoticePaths.size) {
             "Expected ${WebShellBuildSupport.ExpectedNoticePaths.size} third-party-notice entries in manifest"
         }
-        val startupSc = byRole.getValue("startup-font-sc").single()
-        check(
-            startupSc.path == WebShellBuildSupport.MiSansFontPath &&
-                startupSc.url == "${startupSc.path}?h=${startupSc.sha256}" &&
-                startupSc.mime == "font/ttf" &&
-                startupSc.policy == "immutable-sw-startup",
-        ) {
-            "Invalid startup-font-sc manifest entry: $startupSc"
-        }
-        WebShellBuildSupport.checkPinnedMiSansFont(
-            startupSc.path,
-            startupSc.sha256,
-            startupSc.bytes,
-            "VerifyWebMathAssetsTask(manifest)",
-        )
-        val miSansLicense = byRole.getValue("third-party-notice").firstOrNull {
-            it.path == WebShellBuildSupport.MiSansLicensePath
-        }
-        check(
-            miSansLicense != null &&
-                miSansLicense.mime == "text/plain" &&
-                miSansLicense.policy == "entry" &&
-                root.resolve(miSansLicense.path).readText(Charsets.UTF_8).contains("MiSans"),
-        ) {
-            "Missing or invalid bundled MiSans license in web distribution: $miSansLicense"
-        }
         for (asset in model.assets) {
             WebShellBuildSupport.validateRelativePath(asset.path)
             val file = distFiles.getValue(asset.path)
@@ -1402,12 +1355,6 @@ abstract class VerifyWebMathAssetsTask : DefaultTask() {
                     check(fp.sha256 == asset.sha256 && fp.bytes == asset.bytes) {
                         "Theme font fingerprint mismatch for ${asset.path}"
                     }
-                    WebShellBuildSupport.checkPinnedMiSansFont(
-                        asset.path,
-                        asset.sha256,
-                        asset.bytes,
-                        "VerifyWebMathAssetsTask(dist)",
-                    )
                 }
                 in katexFonts -> {
                     val fp = katexFonts.getValue(asset.path)

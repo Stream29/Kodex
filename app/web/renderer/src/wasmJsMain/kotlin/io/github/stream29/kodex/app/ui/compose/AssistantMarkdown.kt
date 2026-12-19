@@ -36,6 +36,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.mikepenz.markdown.annotator.annotatorSettings
 import com.mikepenz.markdown.compose.LocalMarkdownAnnotator
 import com.mikepenz.markdown.compose.LocalMarkdownComponents
@@ -75,8 +76,6 @@ import org.intellij.markdown.flavours.gfm.GFMTokenTypes.CELL
 internal val LocalAssistantMarkdownRaw = staticCompositionLocalOf { false }
 internal val LocalAssistantStreamEligibility = staticCompositionLocalOf<(Boolean?) -> Unit> { {} }
 internal val LocalAssistantMarkdownCache = staticCompositionLocalOf<AssistantMarkdownCache?> { null }
-
-private val AssistantCodeBlockPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
 
 private fun assistantMarkdownAnnotator(images: Map<ASTNode, MarkdownImage>) = markdownAnnotator { source, node ->
     when (node.type) {
@@ -161,11 +160,7 @@ internal class AssistantStreamingMarkdownHost {
 }
 
 @Composable
-internal fun AssistantMarkdownText(
-    value: String,
-    streamingHost: AssistantStreamingMarkdownHost? = null,
-    bodyStyle: TextStyle = MaterialTheme.typography.bodyLarge,
-) {
+internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStreamingMarkdownHost? = null) {
     val isStreaming = streamingHost != null || LocalInsideStreamingItem.current
     val raw = LocalAssistantMarkdownRaw.current
     val cache = LocalAssistantMarkdownCache.current
@@ -191,11 +186,11 @@ internal fun AssistantMarkdownText(
                 Text(
                     value,
                     Modifier.fillMaxWidth(),
-                    style = bodyStyle,
+                    style = MaterialTheme.typography.bodyLarge,
                     color = colors.onSurface,
                 )
             } else {
-                val typography = assistantMarkdownTypography(bodyStyle)
+                val typography = assistantMarkdownTypography()
                 val math = rememberAssistantMarkdownMath(frame, typography)
                 val images = remember(frame, imageEnvironment, recordedImages) {
                     if ("![" in frame.source) markdownImages(frame, imageEnvironment, recordedImages) else emptyMap()
@@ -216,12 +211,12 @@ internal fun AssistantMarkdownText(
                     ),
                     typography = typography,
                     padding = markdownPadding(
-                        block = 2.dp,
-                        list = 1.dp,
-                        listItemTop = 1.dp,
-                        listItemBottom = 1.dp,
+                        block = 4.dp,
+                        list = 2.dp,
+                        listItemTop = 2.dp,
+                        listItemBottom = 2.dp,
                         listIndent = 6.dp,
-                        codeBlock = AssistantCodeBlockPadding,
+                        codeBlock = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
                     ),
                     dimens = markdownDimens(
                         codeBackgroundCornerSize = 8.dp,
@@ -273,7 +268,7 @@ private data class AssistantMarkdownMathContent(
     val layouts: Map<AssistantMarkdownMathSpec, AssistantMarkdownMathLayout>,
 )
 
-internal fun ASTNode.assistantMathStyle(typography: MarkdownTypography): TextStyle = when (
+private fun ASTNode.assistantMathStyle(typography: MarkdownTypography): TextStyle = when (
     if (type == MarkdownTokenTypes.ATX_CONTENT || type == MarkdownTokenTypes.SETEXT_CONTENT) parent?.type else type
 ) {
     MarkdownElementTypes.ATX_1, MarkdownElementTypes.SETEXT_1 -> typography.h1
@@ -469,7 +464,7 @@ private fun AssistantCodeBlockBox(code: String, language: String?, style: TextSt
         color = colors.surfaceContainer,
         shape = shape,
         border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = HistoryGuideLineAlpha)),
-        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
         showHeader = true,
         language = language?.takeIf { it.isNotBlank() } ?: "code",
         code = code,
@@ -488,7 +483,7 @@ internal fun AssistantCodeText(code: String, style: TextStyle) {
         modifier = Modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState())
-            .padding(AssistantCodeBlockPadding),
+            .padding(horizontal = 12.dp, vertical = 9.dp),
     )
 }
 
@@ -528,7 +523,7 @@ private fun IdeaWrappingMarkdownTable(
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 2.dp)
+            .padding(vertical = 4.dp)
             .clip(shape)
             .border(1.dp, colors.outlineVariant, shape)
             .background(colors.surfaceContainerLowest)
@@ -565,7 +560,7 @@ private fun IdeaWrappingMarkdownTable(
                             modifier = Modifier
                                 .weight(weights[colIndex])
                                 .fillMaxHeight()
-                                .padding(horizontal = cellHorizontalPadding, vertical = 4.dp)
+                                .padding(horizontal = cellHorizontalPadding, vertical = 7.dp)
                                 .semantics {
                                     heading()
                                     collectionItemInfo = CollectionItemInfo(
@@ -610,7 +605,7 @@ private fun IdeaWrappingMarkdownTable(
                             modifier = Modifier
                                 .weight(weights[colIndex])
                                 .fillMaxHeight()
-                                .padding(horizontal = cellHorizontalPadding, vertical = 4.dp)
+                                .padding(horizontal = cellHorizontalPadding, vertical = 6.dp)
                                 .semantics {
                                     collectionItemInfo = CollectionItemInfo(
                                         rowIndex = rowIdx + 1, rowSpan = 1,
@@ -666,15 +661,27 @@ private fun AssistantMarkdownTableCell(
 }
 
 @Composable
-internal fun assistantMarkdownTypography(
-    bodyStyle: TextStyle = MaterialTheme.typography.bodyLarge,
-): MarkdownTypography {
-    val theme = MaterialTheme.typography
+internal fun assistantMarkdownTypography(): MarkdownTypography {
     val mono = browserMonospaceFontFamily()
-    val codeStyle = theme.bodyMedium.copy(fontFamily = mono)
-    val h1 = theme.headlineSmall.copy(fontWeight = FontWeight.Bold)
-    val h2 = theme.titleLarge
-    val subheading = theme.titleMedium
+    val body = MaterialTheme.typography.bodyLarge.copy(
+        fontSize = 14.sp,
+        lineHeight = 21.sp,
+        fontWeight = FontWeight.Normal,
+        letterSpacing = 0.sp,
+    )
+    val codeStyle = body.copy(
+        fontFamily = mono,
+        fontSize = 13.sp,
+        lineHeight = 19.sp,
+    )
+    val inlineCodeStyle = body.copy(
+        fontFamily = mono,
+        fontSize = 13.sp,
+        lineHeight = 20.sp,
+    )
+    val h1 = body.copy(fontSize = 18.sp, lineHeight = 25.sp, fontWeight = FontWeight.Bold)
+    val h2 = body.copy(fontSize = 16.sp, lineHeight = 23.sp, fontWeight = FontWeight.SemiBold)
+    val subheading = body.copy(fontSize = 15.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold)
     return markdownTypography(
         h1 = h1,
         h2 = h2,
@@ -682,13 +689,13 @@ internal fun assistantMarkdownTypography(
         h4 = subheading,
         h5 = subheading,
         h6 = subheading,
-        text = bodyStyle,
+        text = body,
         code = codeStyle,
-        inlineCode = codeStyle,
-        paragraph = bodyStyle,
-        ordered = bodyStyle,
-        bullet = bodyStyle,
-        list = bodyStyle,
-        table = theme.bodyMedium,
+        inlineCode = inlineCodeStyle,
+        paragraph = body,
+        ordered = body,
+        bullet = body,
+        list = body,
+        table = body.copy(fontSize = 13.sp, lineHeight = 19.sp),
     )
 }

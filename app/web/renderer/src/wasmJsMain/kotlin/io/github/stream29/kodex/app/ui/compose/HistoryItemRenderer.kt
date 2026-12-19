@@ -68,7 +68,6 @@ import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemStatus
-import io.github.stream29.kodex.app.ui.LocalBrowserDensity
 import io.github.stream29.kodex.cli.history.*
 import io.github.stream29.kodex.cli.app.ApplicationHistoryMenuPlacement
 import kotlinx.coroutines.flow.Flow
@@ -351,15 +350,12 @@ private class ComposeHistoryItemRenderer(
     @Composable override fun MessageCommitHeading(
         item: MessageCommitHistoryItemViewModel, disclosure: HistoryDisclosureState?, onToggle: () -> Unit,
     ) {
-        val browserDensity = LocalBrowserDensity.current
         val colors = MaterialTheme.colorScheme
         val messageStyle = MaterialTheme.typography.bodyLarge
         val firstLineHeight = with(LocalDensity.current) { messageStyle.lineHeight.toDp() }
         if (disclosure == null) {
             Box(
-                Modifier.fillMaxWidth()
-                    .defaultMinSize(minHeight = browserDensity.minHeight)
-                    .padding(horizontal = 8.dp, vertical = browserDensity.verticalPadding),
+                Modifier.fillMaxWidth().defaultMinSize(minHeight = 32.dp).padding(horizontal = 8.dp, vertical = 4.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
@@ -391,7 +387,7 @@ private class ComposeHistoryItemRenderer(
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
                 Box(
-                    Modifier.width(12.dp).height(firstLineHeight).testTag("history-message-commit-disclosure"),
+                    Modifier.height(firstLineHeight).testTag("history-message-commit-disclosure"),
                     contentAlignment = Alignment.Center,
                 ) {
                     HistoryDisclosureIndicator(disclosure, colors.onSurfaceVariant)

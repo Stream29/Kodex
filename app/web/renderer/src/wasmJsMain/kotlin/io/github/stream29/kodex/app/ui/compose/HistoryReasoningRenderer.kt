@@ -175,10 +175,6 @@ internal fun HistoryReasoningDetail(text: String) {
             .padding(start = 24.dp, end = 8.dp, top = 2.dp, bottom = 4.dp)
             .testTag("history-reasoning-guide"),
     ) {
-        AssistantMarkdownText(
-            text,
-            retainedStreamingMarkdownHost(),
-            bodyStyle = MaterialTheme.typography.bodyMedium,
-        )
+        AssistantMarkdownText(text, retainedStreamingMarkdownHost())
     }
 }

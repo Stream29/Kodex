@@ -34,7 +34,6 @@ import androidx.compose.ui.viewinterop.HtmlElementView
 import androidx.navigationevent.DirectNavigationEventInput
 import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import io.github.stream29.kodex.app.ui.browser.BrowserInputFontFamily
-import io.github.stream29.kodex.app.ui.browser.MiSansRegularWeight
 import io.github.stream29.kodex.app.ui.compose.LocalSceneFocusScope
 import io.github.stream29.kodex.app.ui.compose.SceneFocusScope
 import io.github.stream29.kodex.app.ui.compose.allowsFocusProjection
@@ -83,45 +82,49 @@ internal fun BrowserUiEditor(
     val focusManager = LocalFocusManager.current
     val backAction by rememberUpdatedState(rememberBrowserEditorBackAction())
     val colors = MaterialTheme.colorScheme
-    val browserDensity = LocalBrowserDensity.current
-    val lineHeightPx = browserDensity.lineHeightPx
     val rows = if (multiline) maximumLines else 1
     val adaptive = LocalAdaptiveEditor.current && multiline
     val minimumAdaptiveLines = if (adaptive) LocalMinimumAdaptiveLines.current.coerceIn(1, rows) else 1
-    val estimatedHeightDp = estimateEditorHeightDp(adaptive, minimumAdaptiveLines, rows, lineHeightPx)
+    val minimumAdaptiveHeight = 24f * minimumAdaptiveLines
     val density = LocalDensity.current.density
-    var editorHeight by remember { mutableFloatStateOf(estimatedHeightDp) }
-    var hasMeasuredHeight by remember { mutableStateOf(false) }
+    var editorHeight by remember(minimumAdaptiveHeight) { mutableFloatStateOf(minimumAdaptiveHeight) }
     var editorWidth by remember { mutableIntStateOf(0) }
     var nativeInput by remember { mutableStateOf<HTMLTextAreaElement?>(null) }
+    val measurement = remember { EditorMeasurementFrame() }
     val currentMeasure by rememberUpdatedState {
         val input = nativeInput
-        if (input != null) {
-            val heightDp = resolveMeasuredEditorHeightDp(
-                input = input,
-                adaptive = adaptive,
-                minimumAdaptiveLines = minimumAdaptiveLines,
-                rows = rows,
-                lineHeightPx = lineHeightPx,
-                editorWidthPx = editorWidth,
-                density = density,
-            )
-            if (heightDp != null) {
-                if (!hasMeasuredHeight || kotlin.math.abs(editorHeight - heightDp) > 0.1f) {
-                    editorHeight = heightDp
-                }
-                hasMeasuredHeight = true
+        if (adaptive && input != null && input.isConnected && editorWidth > 0) {
+            val cssWidth = editorCssWidth(input)
+            if (cssWidth > 0.0) {
+                val cssHeight = measureAdaptiveEditorHeight(input, rows)
+                val heightDp = (cssHeight * editorWidth / cssWidth / density).toFloat().coerceAtLeast(minimumAdaptiveHeight)
+                if (kotlin.math.abs(editorHeight - heightDp) > 0.1f) editorHeight = heightDp
             }
         }
     }
-    val scheduler = remember { BrowserEditorMeasureScheduler { currentMeasure() } }
-    fun scheduleMeasure() = scheduler.schedule()
-    DisposableEffect(scheduler) {
-        val detach = scheduler.attach()
-        onDispose { detach() }
+    fun scheduleMeasure() {
+        if (adaptive && measurement.id == null) {
+            measurement.id = window.requestAnimationFrame {
+                measurement.id = null
+                currentMeasure()
+            }
+        }
     }
-    LaunchedEffect(browserDensity, density, adaptive, minimumAdaptiveLines, rows, text) {
-        scheduleMeasure()
+    DisposableEffect(adaptive) {
+        val remeasure: (org.w3c.dom.events.Event) -> Unit = { scheduleMeasure() }
+        val fonts = browserEditorFontEvents()
+        window.addEventListener("resize", remeasure)
+        window.addEventListener(BrowserDomFontsUpdatedEvent, remeasure)
+        fonts?.addEventListener("loadingdone", remeasure)
+        fonts?.addEventListener("loadingerror", remeasure)
+        onDispose {
+            window.removeEventListener("resize", remeasure)
+            window.removeEventListener(BrowserDomFontsUpdatedEvent, remeasure)
+            fonts?.removeEventListener("loadingdone", remeasure)
+            fonts?.removeEventListener("loadingerror", remeasure)
+            measurement.id?.let(window::cancelAnimationFrame)
+            measurement.id = null
+        }
     }
     val interactions = remember { MutableInteractionSource() }
     var focusInteraction by remember { mutableStateOf<FocusInteraction.Focus?>(null) }
@@ -156,11 +159,20 @@ internal fun BrowserUiEditor(
     ) {
         val innerField: @Composable () -> Unit = {
             HtmlElementView(
-                modifier = Modifier.fillMaxWidth().height((if (hasMeasuredHeight) editorHeight else estimatedHeightDp).dp)
+                modifier = Modifier.fillMaxWidth().height(if (adaptive) editorHeight.dp else (24f * rows).dp)
                     .onSizeChanged { if (editorWidth != it.width) { editorWidth = it.width; scheduleMeasure() } },
                 factory = {
-                    createBrowserUiEditorElement(browserDensity).apply {
+                    ensureBrowserEditorSelectionStyle()
+                    (document.createElement("textarea") as HTMLTextAreaElement).apply {
                         nativeInput = this
+                        className = "kodex-browser-editor"
+                        style.cssText = "box-sizing:border-box;width:100%;height:100%;resize:none;" +
+                            "font-size:16px;line-height:24px;font-weight:400;padding:0;" +
+                            "border:0;outline:none;overflow:auto;background:transparent;"
+                        style.fontFamily = BrowserInputFontFamily
+                        setAttribute("autocomplete", "off")
+                        setAttribute("autocapitalize", "off")
+                        spellcheck = false
                         bridge.bindFocus { focused ->
                             if (focused && policy.enabled) bridge.focusNative(this)
                             else if (!focused) bridge.restoreCanvasAfterFocusChange(this)
@@ -212,10 +224,10 @@ internal fun BrowserUiEditor(
                 update = { input ->
                     if (!interactive) bridge.deactivate()
                     configureBrowserEditorInteraction(input, enabled, obscured, sendHint)
-                    applyBrowserEditorTypography(input, browserDensity)
                     input.readOnly = readOnly
                     input.rows = rows
                     input.wrap = if (multiline) "soft" else "off"
+                    syncOverlayElement(input, singleLine = !multiline, adaptive = adaptive, maximumLines = rows)
                     input.setAttribute("aria-label", label.ifEmpty { "Message" })
                     input.style.color = (if (enabled) colors.onSurface else colors.onSurface.copy(alpha = 0.38f)).css()
                     input.style.setProperty("caret-color", colors.primary.css())
@@ -224,21 +236,12 @@ internal fun BrowserUiEditor(
                     input.style.setProperty("--kodex-sel-bg", colors.primaryContainer.css())
                     input.style.setProperty("--kodex-sel-fg", colors.onPrimaryContainer.css())
                     bridge.project(input, text, cursorOffset, revision, disabled = !enabled)
-                    syncOverlayElement(
-                        input = input,
-                        singleLine = !multiline,
-                        adaptive = adaptive,
-                        maximumLines = rows,
-                        lineHeightPx = lineHeightPx,
-                    )
                     scheduleMeasure()
                     bridge.focus(input, requested = autoFocus && enabled)
                 },
                 onRelease = { input ->
                     bridge.release()
-                    scheduler.cancel()
                     nativeInput = null
-                    hasMeasuredHeight = false
                     input.oninput = null
                     input.onfocus = null
                     input.onblur = null
@@ -333,113 +336,9 @@ internal fun editorEnterAction(
     return if (newline) EditorEnterAction.Native else EditorEnterAction.Suppress
 }
 
-internal fun createBrowserUiEditorElement(profile: BrowserDensity): HTMLTextAreaElement {
-    ensureBrowserEditorSelectionStyle()
-    return (document.createElement("textarea") as HTMLTextAreaElement).apply {
-        className = "kodex-browser-editor"
-        style.cssText = "box-sizing:border-box;width:100%;height:100%;resize:none;" +
-            "padding:0;border:0;outline:none;overflow:auto;background:transparent;"
-        applyBrowserEditorTypography(this, profile)
-        setAttribute("autocomplete", "off")
-        setAttribute("autocapitalize", "off")
-        spellcheck = false
-    }
-}
-
-internal fun applyBrowserEditorTypography(input: HTMLTextAreaElement, profile: BrowserDensity) {
-    input.style.fontSize = "${profile.fontSizePx}px"
-    input.style.lineHeight = "${profile.lineHeightPx}px"
-    input.style.fontWeight = MiSansRegularWeight.toString()
-    input.style.setProperty("font-variation-settings", "\"wght\" $MiSansRegularWeight")
-    input.style.fontFamily = BrowserInputFontFamily
-}
-
-internal fun estimateEditorHeightDp(
-    adaptive: Boolean,
-    minimumAdaptiveLines: Int,
-    rows: Int,
-    lineHeightPx: Int,
-): Float {
-    require(rows > 0)
-    require(lineHeightPx > 0)
-    val lines = if (adaptive) minimumAdaptiveLines.coerceIn(1, rows) else rows
-    return (lineHeightPx * lines).toFloat()
-}
-
-internal fun editorCssPxToDp(
-    cssPx: Double,
-    editorWidthPx: Int,
-    cssWidthPx: Double,
-    density: Float,
-): Float {
-    if (editorWidthPx > 0 && cssWidthPx > 0.0 && cssWidthPx.isFinite() && density > 0f) {
-        return (cssPx * editorWidthPx / cssWidthPx / density).toFloat()
-    }
-    return cssPx.toFloat()
-}
-
-internal fun resolveMeasuredEditorHeightDp(
-    input: HTMLTextAreaElement,
-    adaptive: Boolean,
-    minimumAdaptiveLines: Int,
-    rows: Int,
-    lineHeightPx: Int,
-    editorWidthPx: Int,
-    density: Float,
-): Float? {
-    if (!input.isConnected || editorWidthPx <= 0 || density <= 0f) return null
-    val cssWidth = editorCssWidth(input)
-    if (cssWidth <= 0.0 || !cssWidth.isFinite()) return null
-    val cssHeight = if (adaptive) {
-        measureAdaptiveEditorHeight(
-            input = input,
-            maximumLines = rows,
-            lineHeightPx = lineHeightPx,
-            minimumLines = minimumAdaptiveLines,
-        )
-    } else {
-        (lineHeightPx * rows).toDouble()
-    }
-    return editorCssPxToDp(cssHeight, editorWidthPx, cssWidth, density)
-}
-
-internal class BrowserEditorMeasureScheduler(
-    private val measure: () -> Unit,
-) {
+private class EditorMeasurementFrame {
     // Scheduling is not UI state: observing this token would schedule another measure on every echo.
-    private var frameId: Int? = null
-    private var disposed: Boolean = false
-
-    fun schedule() {
-        if (disposed || frameId != null) return
-        frameId = window.requestAnimationFrame {
-            frameId = null
-            if (!disposed) measure()
-        }
-    }
-
-    fun cancel() {
-        frameId?.let(window::cancelAnimationFrame)
-        frameId = null
-    }
-
-    fun attach(): () -> Unit {
-        disposed = false
-        val remeasure: (org.w3c.dom.events.Event) -> Unit = { schedule() }
-        val fonts = browserEditorFontEvents()
-        window.addEventListener("resize", remeasure)
-        window.addEventListener(BrowserDomFontsUpdatedEvent, remeasure)
-        fonts?.addEventListener("loadingdone", remeasure)
-        fonts?.addEventListener("loadingerror", remeasure)
-        return {
-            disposed = true
-            window.removeEventListener("resize", remeasure)
-            window.removeEventListener(BrowserDomFontsUpdatedEvent, remeasure)
-            fonts?.removeEventListener("loadingdone", remeasure)
-            fonts?.removeEventListener("loadingerror", remeasure)
-            cancel()
-        }
-    }
+    var id: Int? = null
 }
 private data class EditorProjection(val text: String, val cursor: Int, val revision: Long?)
 
@@ -782,11 +681,7 @@ internal fun adaptiveOverflowY(scrollHeight: Int, maxHeight: Int): String =
     if (scrollHeight > maxHeight) "auto" else "hidden"
 
 internal fun syncOverlayElement(
-    input: HTMLTextAreaElement,
-    singleLine: Boolean,
-    adaptive: Boolean,
-    maximumLines: Int,
-    lineHeightPx: Int,
+    input: HTMLTextAreaElement, singleLine: Boolean, adaptive: Boolean, maximumLines: Int,
 ) {
     input.style.apply {
         whiteSpace = if (singleLine) "pre" else "pre-wrap"
@@ -796,26 +691,16 @@ internal fun syncOverlayElement(
         setProperty("scrollbar-width", if (singleLine) "none" else "thin")
         setProperty("overflow-y", when {
             singleLine -> "hidden"
-            adaptive -> adaptiveOverflowY(measureEditorHeight(input).roundToInt(), lineHeightPx * maximumLines)
+            adaptive -> adaptiveOverflowY(measureEditorHeight(input).roundToInt(), 24 * maximumLines)
             else -> "auto"
         })
     }
 }
 
-internal fun measureAdaptiveEditorHeight(
-    input: HTMLTextAreaElement,
-    maximumLines: Int,
-    lineHeightPx: Int,
-    minimumLines: Int = 1,
-): Double {
-    require(maximumLines > 0)
-    require(lineHeightPx > 0)
-    val clampedMinLines = minimumLines.coerceIn(1, maximumLines)
-    val maxHeight = lineHeightPx * maximumLines
-    val minHeight = (lineHeightPx * clampedMinLines).toDouble()
+internal fun measureAdaptiveEditorHeight(input: HTMLTextAreaElement, maximumLines: Int): Double {
     val height = measureEditorHeight(input)
-    input.style.setProperty("overflow-y", adaptiveOverflowY(height.roundToInt(), maxHeight))
-    return height.coerceIn(minHeight, maxHeight.toDouble())
+    input.style.setProperty("overflow-y", adaptiveOverflowY(height.roundToInt(), 24 * maximumLines))
+    return height.coerceIn(24.0, 24.0 * maximumLines)
 }
 
 internal fun browserEditorFontEvents(): org.w3c.dom.events.EventTarget? = js(
@@ -833,8 +718,6 @@ internal fun ensureBrowserEditorSelectionStyle(): Unit = js("""{
 internal fun measureEditorHeight(input: HTMLTextAreaElement): Double = js("""{
     // Textarea scrollHeight can include glyph ink beyond the last line box (e.g. 145px for six
     // 24px lines with the browser font fallback). Size and cap the editor by line boxes instead.
-    const parent = input.parentElement;
-    if (!parent) return 0;
     const mirror = input.ownerDocument.createElement("div");
     mirror.style.cssText = input.style.cssText;
     mirror.style.setProperty("position", "fixed");
@@ -847,12 +730,10 @@ internal fun measureEditorHeight(input: HTMLTextAreaElement): Double = js("""{
     const text = input.value;
     // Keep a final empty line without adding a break opportunity to a nonempty final line.
     mirror.textContent = !text || text.endsWith("\n") ? text + "\u200b" : text;
-    parent.appendChild(mirror);
-    try {
-        return mirror.getBoundingClientRect().height;
-    } finally {
-        mirror.remove();
-    }
+    input.parentElement.appendChild(mirror);
+    const height = mirror.getBoundingClientRect().height;
+    mirror.remove();
+    return height;
 }""")
 
 internal fun HTMLElement.nativeFocused(): Boolean = nativeInputFocused(this)

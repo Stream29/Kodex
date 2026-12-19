@@ -303,11 +303,7 @@ private class ComposeHistoryContentRenderer(
                 1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), RoundedCornerShape(6.dp),
             ),
         ) {
-            HistoryPlainText(
-                value, style, mono,
-                textStyle = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            )
+            HistoryPlainText(value, style, mono, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
         }
     }
     @Composable override fun RequestUserInput(event: StableAskUserEvent, elapsed: Duration?) {
@@ -613,7 +609,7 @@ private fun PatchDiffLines(presentation: PatchPresentation, identity: Any) {
 private class ComposeHistoryToolDetails(private val style: HistoryTextStyle) : HistoryToolDetails {
     @Composable override fun Text(value: String, style: HistoryTextStyle) {
         val mono = browserMonospaceFontFamily()
-        HistoryPlainText(value, style, fontFamily = mono, textStyle = MaterialTheme.typography.bodyMedium)
+        HistoryPlainText(value, style, fontFamily = mono)
     }
     @Composable override fun RecordedMetadata(value: String, fallback: HistoryTextStyle) {
         HistoryPlainText(value, HistoryTextStyle.Dim, textStyle = MaterialTheme.typography.bodySmall)
@@ -629,7 +625,6 @@ private class ComposeHistoryToolDetails(private val style: HistoryTextStyle) : H
         ) {
             HistoryPlainText(
                 value, style, mono,
-                textStyle = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
             )
         }

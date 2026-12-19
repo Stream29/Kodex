@@ -25,8 +25,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
-import io.github.stream29.kodex.app.ui.BrowserDensity
-import io.github.stream29.kodex.app.ui.LocalBrowserDensity
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
 import io.github.stream29.kodex.cli.sessioncatalog.TasksCatalogContent
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -44,13 +42,9 @@ internal fun ComposeTasksCatalog(
 
 @Composable
 internal fun TaskGroupHeading(title: String, count: Int = 0, endControlInset: Dp = 0.dp) {
-    val density = LocalBrowserDensity.current
-    val topPadding = if (density == BrowserDensity.Desktop) 4.dp else 8.dp
     val colors = MaterialTheme.colorScheme
     Row(
-        Modifier.fillMaxWidth()
-            .observeCompactRowBounds("task-heading:$title")
-            .padding(start = 8.dp, top = topPadding, bottom = 2.dp, end = 8.dp + endControlInset),
+        Modifier.fillMaxWidth().padding(start = 8.dp, top = 8.dp, bottom = 2.dp, end = 8.dp + endControlInset),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -91,7 +85,6 @@ internal fun TaskEnvironmentHeaderRow(
     val reader = LocalAgentSummaryReader.current
     val running = !header.expanded && header.memberIds.any { reader.readSummary(it)?.running == true }
     val error = !header.expanded && header.memberIds.any { reader.readSummary(it)?.hasError == true }
-    val density = LocalBrowserDensity.current
     val colors = MaterialTheme.colorScheme
     val isWarningStatus = header.environmentStatus == EnvironmentStatus.Offline ||
         header.environmentStatus == EnvironmentStatus.Revoked
@@ -101,9 +94,7 @@ internal fun TaskEnvironmentHeaderRow(
         EnvironmentStatus.Online, null -> null
     }
     Row(
-        Modifier.fillMaxWidth()
-            .observeCompactRowBounds("taskEnv:${header.status.name}:${header.environmentId}")
-            .padding(top = 1.dp, end = endControlInset),
+        Modifier.fillMaxWidth().padding(top = 1.dp, end = endControlInset),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         CompactTextButton(
@@ -123,7 +114,7 @@ internal fun TaskEnvironmentHeaderRow(
                 }.joinToString("; ")
             },
             colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
-            contentPadding = PaddingValues(horizontal = 6.dp, vertical = density.verticalPadding),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 3.dp),
         ) {
             Icon(
                 (if (header.expanded) ToolWindowIcon.ChevronDown else ToolWindowIcon.ChevronRight).vector,

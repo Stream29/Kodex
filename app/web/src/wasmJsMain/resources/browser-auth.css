@@ -15,7 +15,7 @@ html, body, #kodex-app {
     padding: clamp(2rem, 8vh, 5rem) 1rem 2rem;
     background: light-dark(#F9F9FF, #111318);
     color: light-dark(#191C20, #E1E2E9);
-    font: 1rem/1.5 system-ui, -apple-system, sans-serif;
+    font: 1rem/1.5 system-ui, -apple-system, "Noto Sans SC", sans-serif;
 }
 
 .renderer-recovery {
@@ -45,7 +45,7 @@ html, body, #kodex-app {
     border: 1px solid light-dark(#C4C6D0, #44474F);
     background: light-dark(#F3F3FA, #191C23);
     color: light-dark(#191C20, #E1E2E9);
-    font: .875rem/1.4 system-ui, -apple-system, sans-serif;
+    font: .875rem/1.4 system-ui, -apple-system, "Noto Sans SC", sans-serif;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
 }
 
@@ -189,9 +189,7 @@ html, body, #kodex-app {
     border: 1px solid light-dark(#C4C6D0, #44474F);
     border-radius: 6px;
     padding: .5rem .75rem;
-    font-family: inherit;
-    font-size: .9375rem;
-    line-height: 1.4;
+    font: .9375rem/1.4 inherit;
     font-weight: 500;
     text-decoration: none;
     background: light-dark(#E7E8EE, #282A31);
@@ -211,29 +209,9 @@ html, body, #kodex-app {
     border: 1px solid light-dark(#74777F, #8E9099);
     border-radius: 6px;
     padding: .55rem .75rem;
-    font-family: inherit;
-    font-size: 14px;
-    line-height: 20px;
+    font: 1rem/1.5 inherit;
     background: light-dark(#FFFFFF, #111318);
     color: inherit;
-}
-
-.auth-card input {
-    font-weight: 400;
-}
-
-@media (max-width: 640px), (pointer: coarse) {
-    .auth-card input {
-        font-size: 16px;
-        line-height: 24px;
-    }
-}
-
-@supports (-webkit-touch-callout: none) {
-    .auth-card input {
-        font-size: 16px;
-        line-height: 24px;
-    }
 }
 
 .auth-card button[type="submit"],

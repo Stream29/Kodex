@@ -1,23 +1,12 @@
 plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
-    id("kodex.kmp-tests")
     id("kodex.kmp-web")
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.compose.multiplatform)
 }
 
 kotlin {
-    wasmJs {
-        browser {
-            testTask {
-                useKarma {
-                    useChromeHeadless()
-                    useConfigDirectory(projectDir.resolve("src/wasmJsTest/karma.config.d"))
-                }
-            }
-        }
-    }
     sourceSets {
         named("specMain").dependencies {
             api(compose.runtime)

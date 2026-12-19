@@ -25,7 +25,6 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import io.github.stream29.kodex.app.ui.compose.EditorDialog as ComposeDialog
@@ -33,21 +32,16 @@ import io.github.stream29.kodex.app.sessionrename.SessionRenameContent
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.ui.*
-import io.github.stream29.kodex.app.ui.browser.browserMiSansLicenseUrl
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.cli.pathpicker.DirectoryPickerRenderer
 import io.github.stream29.kodex.cli.sessionrename.SessionRenamePresentation
 import io.github.stream29.kodex.cli.settings.*
 import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryContent
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.launch
 
 @Composable
 internal fun rememberComposeSettingsRootRenderer(
     browserSession: BrowserSessionDisplay? = null,
     onFailure: (Throwable) -> Unit = { throw it },
-    openLicenseUrl: suspend (String) -> Boolean = ::openBrowserExternalUrl,
 ): SettingsRootRenderer {
     val fields = SettingsPageFields(
         preferences = rememberComposeSettingsRenderer(),
@@ -63,9 +57,8 @@ internal fun rememberComposeSettingsRootRenderer(
     val access = rememberComposeAccessSettingsRenderer()
     val session = rememberUpdatedState(browserSession)
     val failure = rememberUpdatedState(onFailure)
-    val openLicense = rememberUpdatedState(openLicenseUrl)
     return remember(fields, hooks, mcp, environments, directory, access, session) {
-        ComposeSettingsRoot(fields, hooks, mcp, environments, directory, access, session, failure, openLicense)
+        ComposeSettingsRoot(fields, hooks, mcp, environments, directory, access, session, failure)
     }
 }
 
@@ -78,7 +71,6 @@ private class ComposeSettingsRoot(
     override val access: AccessSettingsRenderer,
     private val browserSession: State<BrowserSessionDisplay?>,
     private val reportFailure: State<(Throwable) -> Unit>,
-    private val openLicenseUrl: State<suspend (String) -> Boolean>,
 ) : SettingsRootRenderer {
     override val frontendErrorHooksLabel: String = "Frontend errors"
     private var openModals by mutableIntStateOf(0)
@@ -114,7 +106,6 @@ private class ComposeSettingsRoot(
         }
         var pageHeight by remember(selectedPage, routeKey) { mutableIntStateOf(1) }
         var navigationFocused by remember { mutableStateOf(false) }
-        val scope = rememberCoroutineScope()
         val latestOnEscape by rememberUpdatedState(onEscape)
         fun escapeKey(event: KeyEvent): Boolean {
             if (event.type != KeyEventType.KeyDown || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed || event.isShiftPressed) return false
@@ -242,20 +233,6 @@ private class ComposeSettingsRoot(
                             }
                         }
                     }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    SettingsFontAttributionFooter(
-                        onOpenLicense = { url ->
-                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                                try {
-                                    openLicenseUrl.value(url)
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (failure: Throwable) {
-                                    reportFailure.value(failure)
-                                }
-                            }
-                        },
-                    )
                 }
             }
         }
@@ -323,45 +300,6 @@ private class ComposeSettingsRoot(
     @Composable
     override fun Directory(viewModel: WorkingDirectoryViewModel, onDismiss: () -> Unit) {
         WorkingDirectoryContent(viewModel, directory, onDismiss, onSelected = {})
-    }
-}
-
-@Composable
-private fun SettingsFontAttributionFooter(
-    onOpenLicense: (String) -> Unit,
-) {
-    val licenseUrl = remember { browserMiSansLicenseUrl() }
-    val density = LocalBrowserDensity.current
-    FlowRow(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        Text(
-            "本软件使用小米 MiSans 字体",
-            modifier = Modifier.align(Alignment.CenterVertically),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides density.minHeight) {
-            val (focus, border) = kodexFocusBorder()
-            TextButton(
-                onClick = { onOpenLicense(licenseUrl) },
-                modifier = Modifier.align(Alignment.CenterVertically).then(focus)
-                    .defaultMinSize(minWidth = 1.dp, minHeight = density.minHeight),
-                shape = RoundedCornerShape(4.dp),
-                border = border,
-                colors = ButtonDefaults.textButtonColors(
-                    contentColor = MaterialTheme.colorScheme.primary,
-                ),
-                contentPadding = PaddingValues(horizontal = 6.dp, vertical = density.verticalPadding),
-            ) {
-                Text(
-                    "MiSans 字体知识产权许可协议",
-                    style = MaterialTheme.typography.bodySmall.copy(textDecoration = TextDecoration.Underline),
-                )
-            }
-        }
     }
 }
 
