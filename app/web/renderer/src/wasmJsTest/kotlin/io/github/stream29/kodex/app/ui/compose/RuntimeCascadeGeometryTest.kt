@@ -50,4 +50,25 @@ val runtimeCascadeGeometryTest by testSuite {
         )
         assertEquals(IntOffset(-100, 0), position)
     }
+
+    test("handles desktop 26px and relaxed 32px row anchor and scroll reveal boundaries") {
+        val window = IntSize(300, 200)
+        val menu = IntSize(80, 60)
+        assertEquals(4, RuntimeCascadeGeometry.scrollToReveal(IntRect(0, 78, 120, 104), 0, 100))
+        assertEquals(28, RuntimeCascadeGeometry.scrollToReveal(IntRect(0, 96, 120, 128), 0, 100))
+        assertEquals(26, RuntimeCascadeGeometry.scrollToReveal(IntRect(0, 26, 120, 52), 40, 100))
+
+        assertEquals(IntOffset(20, 36), RuntimeCascadeGeometry.root(IntRect(20, 10, 120, 36), menu, window))
+        assertEquals(IntOffset(20, 42), RuntimeCascadeGeometry.root(IntRect(20, 10, 120, 42), menu, window))
+        assertEquals(IntOffset(20, 0), RuntimeCascadeGeometry.root(IntRect(20, 60, 120, 86), menu, window))
+
+        assertEquals(
+            IntOffset(150, 140),
+            RuntimeCascadeGeometry.child(IntRect(70, 0, 150, 180), IntRect(70, 154, 150, 180), menu, window),
+        )
+        assertEquals(
+            IntOffset(150, 128),
+            RuntimeCascadeGeometry.child(IntRect(70, 0, 150, 180), IntRect(70, 128, 150, 160), menu, window),
+        )
+    }
 }

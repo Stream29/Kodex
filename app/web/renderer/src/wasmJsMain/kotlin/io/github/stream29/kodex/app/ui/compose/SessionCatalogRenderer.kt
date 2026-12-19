@@ -285,6 +285,7 @@ internal fun SidebarMenuRow(
         val relativePoint = point?.let { anchor.windowOrigin + it - bounds.topLeft }
         onMenu(ComposeCatalogOrigin(anchor, relativePoint))
     }
+    val density = LocalBrowserDensity.current
     val colors = MaterialTheme.colorScheme
     Row(
         Modifier.fillMaxWidth()
@@ -325,13 +326,13 @@ internal fun SidebarMenuRow(
             colors = if (selected) ButtonDefaults.textButtonColors(
                     containerColor = colors.secondaryContainer, contentColor = colors.onSecondaryContainer,
             ) else ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
-            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = density.verticalPadding),
         ) {
             Column(Modifier.fillMaxWidth(), content = content)
         }
         val label = "Open menu for $title"
         if (hovered || focused) {
-            ToolWindowIconButton(label, ToolWindowIcon.Options, { focusRow(); showMenu() }, size = 26.dp)
+            ToolWindowIconButton(label, ToolWindowIcon.Options, { focusRow(); showMenu() }, size = density.minHeight)
         } else {
             SemanticRowMenuAction(label) {
                 if (!focusRow()) false else { showMenu(); true }
@@ -425,7 +426,7 @@ internal fun sidebarRelativeTime(timestamp: Instant, now: Instant): String {
     }
 }
 
-private class CatalogMenuPosition(private val bounds: Rect, private val point: Offset?) : PopupPositionProvider {
+internal class CatalogMenuPosition(private val bounds: Rect, private val point: Offset?) : PopupPositionProvider {
     override fun calculatePosition(
         anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize,
     ): IntOffset {

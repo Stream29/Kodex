@@ -21,7 +21,7 @@ internal fun HistoryToolDisclosureMark(
 ) {
     val density = LocalDensity.current
     val widthDp = with(density) { 20.sp.toDp() }
-    val heightDp = with(density) { 24.sp.toDp() }
+    val heightDp = with(density) { MaterialTheme.typography.bodyLarge.lineHeight.toDp() }
     val iconSizeDp = with(density) { 16.sp.toDp() }
     Box(
         Modifier

@@ -29,6 +29,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.platform.Font
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.stream29.kodex.app.ui.browser.resources.Res
@@ -41,6 +42,14 @@ private val LocalBrowserMonospaceFontFamily = staticCompositionLocalOf<FontFamil
 
 @Composable
 public actual fun browserMonospaceFontFamily(): FontFamily = LocalBrowserMonospaceFontFamily.current
+
+public actual fun browserMiSansLicenseUrl(): String {
+    ensureWebResourcesConfigured()
+    val mapped = resolvePackagedWebResourceUrl(MISANS_LICENSE_LOGICAL_PATH)
+    if (mapped.isNotEmpty()) return mapped
+    val resourceUri = Res.getUri(MISANS_LICENSE_RESOURCE_PATH)
+    return if (canResolveDomResourceUri()) resolveDomResourceUriJs(resourceUri) else resourceUri
+}
 
 private var webResourcesConfigured: Boolean = false
 
@@ -117,57 +126,31 @@ private fun OfflineCompatBrowserTheme(
     LaunchedEffect(resolver, attempt) {
         try {
             val scBytes = Res.readBytes(StartupFontKind.SC.resourcePath)
-            val scNormal = Font(
-                "NotoSansSC",
-                scBytes,
-                weight = FontWeight.Normal,
-                variationSettings = FontVariation.Settings(FontVariation.weight(400)),
-            )
-            val scMedium = Font(
-                "NotoSansSC",
-                scBytes,
-                weight = FontWeight.Medium,
-                variationSettings = FontVariation.Settings(FontVariation.weight(500)),
-            )
-            val scSemiBold = Font(
-                "NotoSansSC",
-                scBytes,
-                weight = FontWeight.SemiBold,
-                variationSettings = FontVariation.Settings(FontVariation.weight(600)),
-            )
-            val scBold = Font(
-                "NotoSansSC",
-                scBytes,
-                weight = FontWeight.Bold,
-                variationSettings = FontVariation.Settings(FontVariation.weight(700)),
-            )
-            val fallbacks = BrowserFallback.entries.flatMap { font ->
+            val fallbackBytesByKind = LinkedHashMap<BrowserFallback, ByteArray>(BrowserFallback.entries.size)
+            for (font in BrowserFallback.entries) {
                 try {
-                    val bytes = Res.readBytes(font.resourcePath)
-                    PreparedBrowserWeights.map { weight -> Font(font.family, bytes, weight = weight) }
+                    fallbackBytesByKind[font] = Res.readBytes(font.resourcePath)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
                     println("Could not load ${font.resourcePath}: ${failure.message}")
-                    emptyList()
                 }
-            }.toTypedArray()
-            val sansFamily = FontFamily(scNormal, scMedium, scSemiBold, scBold, *fallbacks)
+            }
             val monoRegBytes = Res.readBytes(StartupFontKind.MONO_REGULAR.resourcePath)
             val monoBoldBytes = Res.readBytes(StartupFontKind.MONO_BOLD.resourcePath)
-            val monoFamily = FontFamily(
-                Font("JetBrainsMono", monoRegBytes, weight = FontWeight.Normal),
-                Font("JetBrainsMono", monoBoldBytes, weight = FontWeight.Medium),
-                Font("JetBrainsMono", monoBoldBytes, weight = FontWeight.SemiBold),
-                Font("JetBrainsMono", monoBoldBytes, weight = FontWeight.Bold),
-                scNormal,
-                scMedium,
-                scSemiBold,
-                scBold,
-                *fallbacks,
+            val (sansFamily, monoFamily) = buildOfflineCompatFontFamilies(
+                scBytes = scBytes,
+                monoRegBytes = monoRegBytes,
+                monoBoldBytes = monoBoldBytes,
+                fallbackBytesByKind = fallbackBytesByKind,
             )
             resolver.preload(sansFamily)
             resolver.preload(monoFamily)
+            handOffOfflineDomFonts(
+                domFonts = defaultDocumentBrowserFontOwner.domFonts,
+                scBytes = scBytes,
+                fallbackBytesByKind = fallbackBytesByKind,
+            )
             state = BrowserFontState.Ready(sansFamily, monoFamily)
         } catch (cancelled: CancellationException) {
             state = BrowserFontState.Cancelled(attempt)
@@ -186,6 +169,55 @@ private fun OfflineCompatBrowserTheme(
         },
         content = content,
     )
+}
+
+internal fun buildOfflineCompatFontFamilies(
+    scBytes: ByteArray,
+    monoRegBytes: ByteArray,
+    monoBoldBytes: ByteArray,
+    fallbackBytesByKind: Map<BrowserFallback, ByteArray>,
+): Pair<FontFamily, FontFamily> {
+    val scFonts = PreparedBrowserWeightSlots.map { slot ->
+        Font(
+            "MiSansVF",
+            scBytes,
+            weight = slot.semanticWeight,
+            variationSettings = FontVariation.Settings(FontVariation.weight(slot.miSansAxisWeight)),
+        )
+    }
+    val fallbacks = BrowserFallback.entries.flatMap { font ->
+        val bytes = fallbackBytesByKind[font] ?: return@flatMap emptyList()
+        PreparedBrowserWeights.map { weight -> Font(font.family, bytes, weight = weight) }
+    }
+    val sansFamily = FontFamily(scFonts + fallbacks)
+    val monoFonts = PreparedBrowserWeightSlots.map { slot ->
+        Font(
+            "JetBrainsMono",
+            if (slot.useBoldMono) monoBoldBytes else monoRegBytes,
+            weight = slot.semanticWeight,
+        )
+    }
+    val monoFamily = FontFamily(monoFonts + scFonts + fallbacks)
+    return sansFamily to monoFamily
+}
+
+internal fun handOffOfflineDomFonts(
+    domFonts: DomFontCoordinator,
+    scBytes: ByteArray,
+    fallbackBytesByKind: Map<BrowserFallback, ByteArray>,
+) {
+    domFonts.scheduleScRegistration(
+        scBuffer = byteArrayToArrayBuffer(scBytes),
+        digest = "offline-sc-${scBytes.size}",
+    )
+    for (font in BrowserFallback.entries) {
+        val bytes = fallbackBytesByKind[font] ?: continue
+        domFonts.scheduleRegistration(
+            family = font.family,
+            buffer = byteArrayToArrayBuffer(bytes),
+            digest = "offline-${font.name.lowercase()}-${bytes.size}",
+        )
+    }
 }
 
 @Composable
@@ -357,68 +389,89 @@ private val BrowserDarkColors = darkColorScheme(
     background = Color(0xFF111318), onBackground = Color(0xFFE1E2E9),
 )
 
+internal val BrowserLineHeightStyle: LineHeightStyle = LineHeightStyle(
+    alignment = LineHeightStyle.Alignment.Center,
+    trim = LineHeightStyle.Trim.None,
+    mode = LineHeightStyle.Mode.Fixed,
+)
+
 internal fun browserTypography(family: FontFamily): Typography {
     val baseline = Typography()
     return baseline.copy(
         displayLarge = baseline.displayLarge.copy(
-            fontFamily = family, fontSize = 24.sp, lineHeight = 32.sp,
+            fontFamily = family, fontSize = 24.sp, lineHeight = 30.sp,
             fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp,
+            lineHeightStyle = BrowserLineHeightStyle,
         ),
         displayMedium = baseline.displayMedium.copy(
-            fontFamily = family, fontSize = 22.sp, lineHeight = 30.sp,
+            fontFamily = family, fontSize = 22.sp, lineHeight = 27.5.sp,
             fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp,
+            lineHeightStyle = BrowserLineHeightStyle,
         ),
         displaySmall = baseline.displaySmall.copy(
-            fontFamily = family, fontSize = 18.sp, lineHeight = 26.sp,
+            fontFamily = family, fontSize = 18.sp, lineHeight = 22.5.sp,
             fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp,
+            lineHeightStyle = BrowserLineHeightStyle,
         ),
         headlineLarge = baseline.headlineLarge.copy(
-            fontFamily = family, fontSize = 24.sp, lineHeight = 32.sp,
+            fontFamily = family, fontSize = 24.sp, lineHeight = 30.sp,
             fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp,
+            lineHeightStyle = BrowserLineHeightStyle,
         ),
         headlineMedium = baseline.headlineMedium.copy(
-            fontFamily = family, fontSize = 22.sp, lineHeight = 30.sp,
+            fontFamily = family, fontSize = 22.sp, lineHeight = 27.5.sp,
             fontWeight = FontWeight.Medium, letterSpacing = 0.sp,
+            lineHeightStyle = BrowserLineHeightStyle,
         ),
         headlineSmall = baseline.headlineSmall.copy(
-            fontFamily = family, fontSize = 18.sp, lineHeight = 25.sp,
+            fontFamily = family, fontSize = 18.sp, lineHeight = 22.5.sp,
             fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp,
+            lineHeightStyle = BrowserLineHeightStyle,
         ),
         titleLarge = baseline.titleLarge.copy(
-            fontFamily = family, fontSize = 16.sp, lineHeight = 22.sp,
+            fontFamily = family, fontSize = 16.sp, lineHeight = 20.sp,
             fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp,
+            lineHeightStyle = BrowserLineHeightStyle,
         ),
         titleMedium = baseline.titleMedium.copy(
-            fontFamily = family, fontSize = 15.sp, lineHeight = 22.sp,
+            fontFamily = family, fontSize = 15.sp, lineHeight = 19.sp,
             fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp,
+            lineHeightStyle = BrowserLineHeightStyle,
         ),
         titleSmall = baseline.titleSmall.copy(
-            fontFamily = family, fontSize = 14.sp, lineHeight = 20.sp,
+            fontFamily = family, fontSize = 14.sp, lineHeight = 17.5.sp,
             fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp,
+            lineHeightStyle = BrowserLineHeightStyle,
         ),
         bodyLarge = baseline.bodyLarge.copy(
-            fontFamily = family, fontSize = 14.sp, lineHeight = 21.sp,
+            fontFamily = family, fontSize = 14.sp, lineHeight = 19.sp,
             fontWeight = FontWeight.Normal, letterSpacing = 0.sp,
+            lineHeightStyle = BrowserLineHeightStyle,
         ),
         bodyMedium = baseline.bodyMedium.copy(
-            fontFamily = family, fontSize = 13.sp, lineHeight = 19.sp,
+            fontFamily = family, fontSize = 13.sp, lineHeight = 17.5.sp,
             fontWeight = FontWeight.Normal, letterSpacing = 0.sp,
+            lineHeightStyle = BrowserLineHeightStyle,
         ),
         bodySmall = baseline.bodySmall.copy(
-            fontFamily = family, fontSize = 12.sp, lineHeight = 17.sp,
+            fontFamily = family, fontSize = 12.sp, lineHeight = 16.sp,
             fontWeight = FontWeight.Normal, letterSpacing = 0.sp,
+            lineHeightStyle = BrowserLineHeightStyle,
         ),
         labelLarge = baseline.labelLarge.copy(
-            fontFamily = family, fontSize = 13.sp, lineHeight = 18.sp,
+            fontFamily = family, fontSize = 13.sp, lineHeight = 17.5.sp,
             fontWeight = FontWeight.Medium, letterSpacing = 0.sp,
+            lineHeightStyle = BrowserLineHeightStyle,
         ),
         labelMedium = baseline.labelMedium.copy(
             fontFamily = family, fontSize = 12.sp, lineHeight = 16.sp,
             fontWeight = FontWeight.Medium, letterSpacing = 0.sp,
+            lineHeightStyle = BrowserLineHeightStyle,
         ),
         labelSmall = baseline.labelSmall.copy(
             fontFamily = family, fontSize = 11.sp, lineHeight = 15.sp,
             fontWeight = FontWeight.Medium, letterSpacing = 0.sp,
+            lineHeightStyle = BrowserLineHeightStyle,
         ),
     )
 }
@@ -437,4 +490,8 @@ private fun resolvePackagedWebResourceUrl(path: String): String = js("""
 
 private fun canFetchBrowserResources(): Boolean = js(
     """typeof fetch === "function" && typeof document !== "undefined" && typeof location !== "undefined"""",
+)
+
+private fun canResolveDomResourceUri(): Boolean = js(
+    """typeof document !== "undefined" && typeof location !== "undefined" && typeof URL === "function"""",
 )

@@ -20,6 +20,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexWindow
+import io.github.stream29.kodex.app.ui.LocalBrowserDensity
 import io.github.stream29.kodex.cli.historyindex.*
 import kotlinx.coroutines.launch
 
@@ -126,6 +127,7 @@ private class ComposeHistoryIndexRenderer(
                 }
             }
         }
+        val density = LocalBrowserDensity.current
         CompositionLocalProvider(LocalIndexRowFocused provides {
             follows = false
             scope.launch {
@@ -133,7 +135,11 @@ private class ComposeHistoryIndexRenderer(
                 follows = !list.canScrollForward
             }
         }) {
-            LazyColumn(state = list, modifier = Modifier.fillMaxSize().nestedScroll(gesture)) {
+            LazyColumn(
+                state = list,
+                modifier = Modifier.fillMaxSize().nestedScroll(gesture),
+                verticalArrangement = Arrangement.spacedBy(density.itemSpacing),
+            ) {
                 content(ComposeHistoryIndexListScope(this))
             }
         }

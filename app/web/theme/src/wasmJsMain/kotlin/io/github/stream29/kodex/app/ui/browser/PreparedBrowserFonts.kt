@@ -35,20 +35,27 @@ import kotlin.math.abs
 import org.jetbrains.skia.FontVariation as SkFontVariation
 import org.jetbrains.skia.Typeface as SkTypeface
 
-internal const val NOTO_SC_FALLBACK_BYTES: Int = 17_772_300
+internal const val MISANS_VF_FALLBACK_BYTES: Int = 20_093_424
 internal const val MONO_REGULAR_FALLBACK_BYTES: Int = 264_860
 internal const val MONO_BOLD_FALLBACK_BYTES: Int = 268_484
 internal const val NOTO_MATH_FALLBACK_BYTES: Int = 1_015_396
 internal const val TOTAL_STARTUP_FONT_FALLBACK_BYTES: Long =
-    NOTO_SC_FALLBACK_BYTES.toLong() + MONO_REGULAR_FALLBACK_BYTES.toLong() + MONO_BOLD_FALLBACK_BYTES.toLong()
+    MISANS_VF_FALLBACK_BYTES.toLong() + MONO_REGULAR_FALLBACK_BYTES.toLong() + MONO_BOLD_FALLBACK_BYTES.toLong()
 
 internal const val FONT_PROGRESS_DELAY_MS: Long = 300L
 internal const val BROWSER_DOM_FONTS_UPDATED_EVENT: String = "kodex-dom-fonts-updated"
 internal const val DOM_SC_FONT_FAMILY: String = "Kodex Browser SC"
+internal const val DOM_SC_REGULAR_FONT_FAMILY: String = "Kodex Browser SC Regular"
+internal const val DOM_SC_WEIGHT_DESCRIPTOR: String = "150 700"
+internal const val DOM_SC_REGULAR_WEIGHT_DESCRIPTOR: String = "400"
+internal const val DOM_SC_REGULAR_VARIATION_SETTINGS: String = "\"wght\" $MiSansRegularWeight"
 internal const val DOM_MATH_FONT_FAMILY: String = "Kodex Browser Math"
 
 private const val THEME_FONT_LOGICAL_PREFIX: String =
     "composeResources/io.github.stream29.kodex.app.ui.browser.resources/"
+internal const val MISANS_LICENSE_RESOURCE_PATH: String = "files/fonts/LICENSE-MiSans.txt"
+internal const val MISANS_LICENSE_LOGICAL_PATH: String =
+    "${THEME_FONT_LOGICAL_PREFIX}${MISANS_LICENSE_RESOURCE_PATH}"
 
 internal enum class BrowserFallback(val resourcePath: String, val family: String, val bytes: Int) {
     MATH("font/noto_sans_math.ttf", DOM_MATH_FONT_FAMILY, NOTO_MATH_FALLBACK_BYTES),
@@ -60,12 +67,22 @@ internal enum class BrowserFallback(val resourcePath: String, val family: String
         resolveFontAssetSpec(resourcePath, THEME_FONT_LOGICAL_PREFIX + resourcePath, bytes)
 }
 
-internal val PreparedBrowserWeights: List<FontWeight> = listOf(
-    FontWeight.Normal,
-    FontWeight.Medium,
-    FontWeight.SemiBold,
-    FontWeight.Bold,
+internal data class PreparedBrowserWeightSlot(
+    val semanticWeight: FontWeight,
+    val miSansAxisWeight: Int,
+    val useBoldMono: Boolean,
 )
+
+/** Single mapping from Compose semantic weight slots to MiSans VF `wght` axes and JetBrains Mono cuts. */
+internal val PreparedBrowserWeightSlots: List<PreparedBrowserWeightSlot> = listOf(
+    PreparedBrowserWeightSlot(FontWeight.Normal, MiSansRegularWeight, useBoldMono = false),
+    PreparedBrowserWeightSlot(FontWeight.Medium, 380, useBoldMono = true),
+    PreparedBrowserWeightSlot(FontWeight.SemiBold, 520, useBoldMono = true),
+    PreparedBrowserWeightSlot(FontWeight.Bold, 630, useBoldMono = true),
+)
+
+internal val PreparedBrowserWeights: List<FontWeight> =
+    PreparedBrowserWeightSlots.map { it.semanticWeight }
 
 internal enum class StartupFontKind(
     val resourcePath: String,
@@ -73,9 +90,9 @@ internal enum class StartupFontKind(
     val fallbackBytes: Int,
 ) {
     SC(
-        resourcePath = "font/noto_sans_sc.ttf",
-        logicalPath = "${THEME_FONT_LOGICAL_PREFIX}font/noto_sans_sc.ttf",
-        fallbackBytes = NOTO_SC_FALLBACK_BYTES,
+        resourcePath = "font/misans_vf.ttf",
+        logicalPath = "${THEME_FONT_LOGICAL_PREFIX}font/misans_vf.ttf",
+        fallbackBytes = MISANS_VF_FALLBACK_BYTES,
     ),
     MONO_REGULAR(
         resourcePath = "font/jetbrains_mono_regular.ttf",
@@ -310,19 +327,23 @@ internal class PreparedBrowserFontSet private constructor(
                     )
                 }
                 val scClones = try {
-                    val weights = intArrayOf(400, 500, 600, 700)
-                    val built = ArrayList<SkTypeface>(weights.size)
-                    for (w in weights) {
+                    val built = ArrayList<SkTypeface>(PreparedBrowserWeightSlots.size)
+                    for (slot in PreparedBrowserWeightSlots) {
                         val cloned = try {
-                            track(scBase.makeClone(SkFontVariation("wght", w.toFloat())))
+                            track(scBase.makeClone(SkFontVariation("wght", slot.miSansAxisWeight.toFloat())))
                         } catch (failure: Throwable) {
                             throw StartupFontParseException(
                                 StartupFontKind.SC,
-                                "Failed to clone SC font for wght=$w.",
+                                "Failed to clone SC font for slot=${slot.semanticWeight.weight} wght=${slot.miSansAxisWeight}.",
                                 failure,
                             )
                         }
-                        validateScWeightFace(cloned, w, requiredSansSampleText)
+                        validateScWeightFace(
+                            face = cloned,
+                            semanticSlotWeight = slot.semanticWeight.weight,
+                            expectedAxisWeight = slot.miSansAxisWeight,
+                            sampleText = requiredSansSampleText,
+                        )
                         built += cloned
                     }
                     built
@@ -372,25 +393,19 @@ internal class PreparedBrowserFontSet private constructor(
                 val monoRegTag = sanitizeAliasTag(monoRegularBuffer.digest, "mr${monoRegularBuffer.byteLength}")
                 val monoBoldTag = sanitizeAliasTag(monoBoldBuffer.digest, "mb${monoBoldBuffer.byteLength}")
 
-                val sc400Entry = "kodex-pf-o$ownerId-sc-$scTag-w400" to scClones[0]
-                val sc500Entry = "kodex-pf-o$ownerId-sc-$scTag-w500" to scClones[1]
-                val sc600Entry = "kodex-pf-o$ownerId-sc-$scTag-w600" to scClones[2]
-                val sc700Entry = "kodex-pf-o$ownerId-sc-$scTag-w700" to scClones[3]
+                val scEntries = PreparedBrowserWeightSlots.mapIndexed { index, slot ->
+                    "kodex-pf-o$ownerId-sc-$scTag-w${slot.semanticWeight.weight}" to scClones[index]
+                }
                 val mono400Entry = "kodex-pf-o$ownerId-mono-$monoRegTag-w400" to monoReg
                 val mono700Entry = "kodex-pf-o$ownerId-mono-$monoBoldTag-w700" to monoBold
 
-                val sansTable: Array<List<Pair<String, SkTypeface>>> = arrayOf(
-                    listOf(sc400Entry),
-                    listOf(sc500Entry),
-                    listOf(sc600Entry),
-                    listOf(sc700Entry),
-                )
-                val monoTable: Array<List<Pair<String, SkTypeface>>> = arrayOf(
-                    listOf(mono400Entry, sc400Entry),
-                    listOf(mono700Entry, sc500Entry),
-                    listOf(mono700Entry, sc600Entry),
-                    listOf(mono700Entry, sc700Entry),
-                )
+                val sansTable: Array<List<Pair<String, SkTypeface>>> = Array(PreparedBrowserWeightSlots.size) { index ->
+                    listOf(scEntries[index])
+                }
+                val monoTable: Array<List<Pair<String, SkTypeface>>> = Array(PreparedBrowserWeightSlots.size) { index ->
+                    val monoEntry = if (PreparedBrowserWeightSlots[index].useBoldMono) mono700Entry else mono400Entry
+                    listOf(monoEntry, scEntries[index])
+                }
 
                 val preparedSans = TablePreparedTypeface(sansTable)
                 val preparedMono = TablePreparedTypeface(monoTable)
@@ -424,20 +439,28 @@ private class TablePreparedTypeface(
         table[matchPreparedWeightSlot(weight)]
 }
 
-private fun validateScWeightFace(face: SkTypeface, expectedWeight: Int, sampleText: String) {
+internal fun validateScWeightFace(
+    face: SkTypeface,
+    semanticSlotWeight: Int,
+    expectedAxisWeight: Int,
+    sampleText: String,
+) {
     try {
-        val hasWghtAxis = face.variationAxes?.any { it.tag == "wght" } == true
-        val actualWght = readFaceWghtAxis(face)
-        if (hasWghtAxis && actualWght != null) {
-            check(abs(actualWght - expectedWeight.toFloat()) <= 0.5f) {
-                "Expected SC wght=$expectedWeight, got $actualWght."
-            }
+        val wghtAxis = face.variationAxes?.firstOrNull { it.tag == "wght" }
+        checkNotNull(wghtAxis) {
+            "SC slot=$semanticSlotWeight (expected wght=$expectedAxisWeight) is missing required 'wght' variation axis."
         }
-        verifyRequiredGlyphs(face, sampleText, "SC $expectedWeight")
+        val actualWght = checkNotNull(readFaceWghtAxis(face)) {
+            "SC slot=$semanticSlotWeight (expected wght=$expectedAxisWeight) returned unreadable 'wght' axis coordinate."
+        }
+        check(abs(actualWght - expectedAxisWeight.toFloat()) <= 0.5f) {
+            "SC slot=$semanticSlotWeight expected wght=$expectedAxisWeight, got wght=$actualWght."
+        }
+        verifyRequiredGlyphs(face, sampleText, "SC slot=$semanticSlotWeight wght=$expectedAxisWeight")
     } catch (failure: Throwable) {
         throw StartupFontParseException(
             StartupFontKind.SC,
-            "SC font validation failed for weight $expectedWeight: ${failure.message}",
+            "SC font validation failed for slot=$semanticSlotWeight wght=$expectedAxisWeight: ${failure.message}",
             failure,
         )
     }
@@ -479,6 +502,7 @@ internal interface DomFontOps {
         family: String,
         buffer: JsAny,
         weightDescriptor: String?,
+        variationSettings: String?,
         digest: String,
         onSuccess: () -> Unit,
         onError: (String) -> Unit,
@@ -501,11 +525,12 @@ internal object BrowserDomFontOps : DomFontOps {
         family: String,
         buffer: JsAny,
         weightDescriptor: String?,
+        variationSettings: String?,
         digest: String,
         onSuccess: () -> Unit,
         onError: (String) -> Unit,
     ) {
-        loadAndAddDomFontFaceJs(family, buffer, weightDescriptor, digest, onSuccess, onError)
+        loadAndAddDomFontFaceJs(family, buffer, weightDescriptor, variationSettings, digest, onSuccess, onError)
     }
 
     override fun fetchAndLoadFontFace(
@@ -519,7 +544,7 @@ internal object BrowserDomFontOps : DomFontOps {
     ) {
         val request = fetchSupplementalFont(url, expectedBytes, strictBytes)
         onFontBufferJs(request, { buffer ->
-            loadAndAddFontFace(family, buffer, null, digest, onSuccess, onError)
+            loadAndAddFontFace(family, buffer, null, null, digest, onSuccess, onError)
         }, onError)
     }
 }
@@ -535,14 +560,34 @@ internal class DomFontCoordinator(
         (familyStates[family] as? DomFontFamilyState.Failed)?.diagnostic
 
     /**
-     * Synchronously hands [scBuffer] to `FontFace` construction before returning so callers can
-     * immediately drop Compose-side references, while actual font decode/registration runs
-     * asynchronously and independently of Math.
+     * Synchronously hands [scBuffer] to `FontFace` construction for both the variable SC family
+     * (`weight: "150 700"`) and the Regular-locked monospace CJK fallback alias
+     * (`weight: "400"`, `variationSettings: '"wght" 330'`) before returning so callers can
+     * immediately drop Compose-side references without re-downloading.
      */
-    fun scheduleScRegistration(scBuffer: JsAny, digest: String) =
-        scheduleRegistration(DOM_SC_FONT_FAMILY, scBuffer, digest, "100 900")
+    fun scheduleScRegistration(scBuffer: JsAny, digest: String) {
+        scheduleRegistration(
+            family = DOM_SC_FONT_FAMILY,
+            buffer = scBuffer,
+            digest = digest,
+            weight = DOM_SC_WEIGHT_DESCRIPTOR,
+        )
+        scheduleRegistration(
+            family = DOM_SC_REGULAR_FONT_FAMILY,
+            buffer = scBuffer,
+            digest = digest,
+            weight = DOM_SC_REGULAR_WEIGHT_DESCRIPTOR,
+            variationSettings = DOM_SC_REGULAR_VARIATION_SETTINGS,
+        )
+    }
 
-    fun scheduleRegistration(family: String, buffer: JsAny, digest: String, weight: String? = null) {
+    fun scheduleRegistration(
+        family: String,
+        buffer: JsAny,
+        digest: String,
+        weight: String? = null,
+        variationSettings: String? = null,
+    ) {
         val current = familyStates[family]
         if (current is DomFontFamilyState.Loaded && current.digest == digest) return
         if (current is DomFontFamilyState.Loading && current.digest == digest) return
@@ -559,6 +604,7 @@ internal class DomFontCoordinator(
             family = family,
             buffer = buffer,
             weightDescriptor = weight,
+            variationSettings = variationSettings,
             digest = digest,
             onSuccess = {
                 familyStates[family] = DomFontFamilyState.Loaded(digest)
@@ -1515,8 +1561,40 @@ private external fun fetchFontArrayBufferJs(
     onReceivedBytes: (Int) -> Unit,
 ): Promise<JsAny>
 
+@JsFun("(size) => new ArrayBuffer(size)")
+private external fun newJsArrayBuffer(size: Int): JsAny
+
+@JsFun("(buffer) => new DataView(buffer)")
+private external fun newJsDataView(buffer: JsAny): JsAny
+
+@JsFun("(view, offset, value) => { view.setInt32(offset, value, true); }")
+private external fun putJsInt32Le(view: JsAny, offset: Int, value: Int)
+
+@JsFun("(view, offset, value) => { view.setUint8(offset, value); }")
+private external fun putJsUint8(view: JsAny, offset: Int, value: Int)
+
+internal fun byteArrayToArrayBuffer(bytes: ByteArray): JsAny {
+    val buffer = newJsArrayBuffer(bytes.size)
+    val view = newJsDataView(buffer)
+    var offset = 0
+    val alignedEnd = bytes.size and 3.inv()
+    while (offset < alignedEnd) {
+        val word = (bytes[offset].toInt() and 0xFF) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 3].toInt() and 0xFF) shl 24)
+        putJsInt32Le(view, offset, word)
+        offset += 4
+    }
+    while (offset < bytes.size) {
+        putJsUint8(view, offset, bytes[offset].toInt() and 0xFF)
+        offset++
+    }
+    return buffer
+}
+
 @JsFun("""() => Boolean(typeof FontFace === "function" && typeof document !== "undefined" && document.fonts && typeof document.fonts.add === "function")""")
-private external fun isDomFontApiAvailableJs(): Boolean
+internal external fun isDomFontApiAvailableJs(): Boolean
 
 @JsFun("""(family) => {
     try {
@@ -1530,13 +1608,22 @@ private external fun isDomFontApiAvailableJs(): Boolean
     } catch {}
     return false;
 }""")
-private external fun hasLoadedDomFontFamilyJs(family: String): Boolean
+internal external fun hasLoadedDomFontFamilyJs(family: String): Boolean
 
-@JsFun("""(family, buffer, weightDescriptor, digest, onSuccess, onError) => {
+@JsFun("""(family, buffer, weightDescriptor, variationSettings, digest, onSuccess, onError) => {
     let face;
     try {
-        const options = weightDescriptor ? { weight: weightDescriptor } : undefined;
-        face = options ? new FontFace(family, buffer, options) : new FontFace(family, buffer);
+        const options = {};
+        let hasOptions = false;
+        if (weightDescriptor) {
+            options.weight = weightDescriptor;
+            hasOptions = true;
+        }
+        if (variationSettings) {
+            options.variationSettings = variationSettings;
+            hasOptions = true;
+        }
+        face = hasOptions ? new FontFace(family, buffer, options) : new FontFace(family, buffer);
         buffer = null;
     } catch (cause) {
         buffer = null;
@@ -1587,6 +1674,7 @@ private external fun loadAndAddDomFontFaceJs(
     family: String,
     buffer: JsAny,
     weightDescriptor: String?,
+    variationSettings: String?,
     digest: String,
     onSuccess: () -> Unit,
     onError: (String) -> Unit,

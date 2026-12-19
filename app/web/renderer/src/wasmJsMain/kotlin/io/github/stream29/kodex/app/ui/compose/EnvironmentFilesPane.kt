@@ -21,6 +21,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.application.contract.*
+import io.github.stream29.kodex.app.ui.LocalBrowserDensity
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentEntry
 import io.github.stream29.kodex.rpc.models.EnvironmentEntryKind
@@ -40,7 +41,9 @@ internal fun EnvironmentFilesPane(
     val location = state.location
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer)) {
         Row(
-            Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp + controlInset).heightIn(min = 38.dp),
+            Modifier.fillMaxWidth()
+                .observeCompactRowBounds("files-header")
+                .padding(start = 10.dp, end = 4.dp + controlInset).heightIn(min = 38.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text("Files", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
@@ -69,10 +72,12 @@ internal fun EnvironmentFilesPane(
             val previewRoot = (state.directories[location.rootDirectory] as? EnvironmentDirectoryState.Loaded)
                 ?.page?.directory ?: location.rootDirectory
             val rows = remember(state) { state.visibleRows(location.rootDirectory) }
+            val density = LocalBrowserDensity.current
             key(location.environmentId, location.rootDirectory) {
                 LazyColumn(
                     Modifier.fillMaxWidth().weight(1f).padding(end = controlInset),
                     contentPadding = PaddingValues(start = 5.dp, end = 5.dp, bottom = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(density.itemSpacing),
                 ) {
                     items(rows, key = EnvironmentTreeRow::key) { row ->
                         when (row) {
@@ -149,6 +154,7 @@ private fun environmentIndent(depth: Int): Dp = 12.dp * depth.coerceAtMost(8)
 
 @Composable
 private fun EnvironmentEntryRow(row: EnvironmentTreeRow.Entry, isSelected: Boolean, expanded: Boolean, onClick: () -> Unit) {
+    val density = LocalBrowserDensity.current
     val entry = row.entry
     val directory = entry.kind == EnvironmentEntryKind.Directory
     val enabled = entry.readable && entry.kind != EnvironmentEntryKind.Other
@@ -166,7 +172,9 @@ private fun EnvironmentEntryRow(row: EnvironmentTreeRow.Entry, isSelected: Boole
         else if (!enabled) add("Unsupported file type")
     }.joinToString(", ")
     Row(
-        Modifier.fillMaxWidth().clip(shape)
+        Modifier.fillMaxWidth()
+            .observeCompactRowBounds("files-entry:${entry.path}")
+            .clip(shape)
             .background(if (isSelected) colors.secondaryContainer else colors.surfaceContainer)
             .kodexFocusRing(shape, enabled)
             .semantics {
@@ -174,7 +182,13 @@ private fun EnvironmentEntryRow(row: EnvironmentTreeRow.Entry, isSelected: Boole
                 if (status.isNotEmpty()) stateDescription = status
             }
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .heightIn(min = 28.dp).padding(start = environmentIndent(row.depth) + 2.dp, end = 4.dp),
+            .heightIn(min = density.minHeight)
+            .padding(
+                start = environmentIndent(row.depth) + 2.dp,
+                top = density.verticalPadding,
+                end = 4.dp,
+                bottom = density.verticalPadding,
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {

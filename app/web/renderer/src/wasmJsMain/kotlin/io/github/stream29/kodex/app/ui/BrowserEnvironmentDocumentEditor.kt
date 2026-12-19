@@ -14,7 +14,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.viewinterop.HtmlElementView
-import io.github.stream29.kodex.app.ui.browser.BrowserInputFontFamily
+import io.github.stream29.kodex.app.ui.browser.BrowserMonoInputFontFamily
 import io.github.stream29.kodex.app.ui.compose.LocalSceneFocusScope
 import kotlinx.browser.document
 import org.w3c.dom.HTMLTextAreaElement
@@ -111,6 +111,7 @@ internal fun BrowserEnvironmentDocumentEditor(
     val focus = remember(input) { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val colors = MaterialTheme.colorScheme
+    val browserDensity = LocalBrowserDensity.current
     // Re-run projection if an authoritative draft landed during native composition.
     val composing = input.composing
     DisposableEffect(scene) {
@@ -137,18 +138,7 @@ internal fun BrowserEnvironmentDocumentEditor(
             bridge.composeFocus(it.isFocused)
         }.focusable(!obscured),
         factory = {
-            ensureBrowserEditorSelectionStyle()
-            (document.createElement("textarea") as HTMLTextAreaElement).apply {
-                className = "kodex-browser-editor"
-                setAttribute("data-kodex-environment-editor", "")
-                style.cssText = "box-sizing:border-box;width:100%;height:100%;resize:none;" +
-                    "font-size:14px;line-height:21px;padding:8px 10px;border:0;outline:none;" +
-                    "overflow:auto;background:transparent;white-space:pre;"
-                style.fontFamily = "monospace, $BrowserInputFontFamily"
-                wrap = "off"
-                spellcheck = false
-                setAttribute("autocomplete", "off")
-                setAttribute("autocapitalize", "off")
+            createBrowserEnvironmentDocumentEditorElement(browserDensity).apply {
                 input.mount(this, { latestDraft(it) }, { latestBack() })
                 bridge.bindFocus { focused ->
                     if (focused && !disabled) bridge.focusNative(this)
@@ -164,6 +154,7 @@ internal fun BrowserEnvironmentDocumentEditor(
         update = { textarea ->
             if (obscured) bridge.deactivate()
             configureBrowserEditorInteraction(textarea, enabled = true, obscured = obscured)
+            applyBrowserEnvironmentDocumentEditorTypography(textarea, browserDensity)
             textarea.readOnly = readOnly
             textarea.setAttribute("aria-label", label)
             textarea.style.color = colors.onSurface.css()
@@ -182,4 +173,31 @@ internal fun BrowserEnvironmentDocumentEditor(
             bridge.release()
         },
     )
+}
+
+internal fun createBrowserEnvironmentDocumentEditorElement(profile: BrowserDensity): HTMLTextAreaElement {
+    ensureBrowserEditorSelectionStyle()
+    return (document.createElement("textarea") as HTMLTextAreaElement).apply {
+        className = "kodex-browser-editor"
+        setAttribute("data-kodex-environment-editor", "")
+        style.cssText = "box-sizing:border-box;width:100%;height:100%;resize:none;" +
+            "padding:8px 10px;border:0;outline:none;" +
+            "overflow:auto;background:transparent;white-space:pre;"
+        applyBrowserEnvironmentDocumentEditorTypography(this, profile)
+        wrap = "off"
+        spellcheck = false
+        setAttribute("autocomplete", "off")
+        setAttribute("autocapitalize", "off")
+    }
+}
+
+internal fun applyBrowserEnvironmentDocumentEditorTypography(
+    input: HTMLTextAreaElement,
+    profile: BrowserDensity,
+) {
+    input.style.fontSize = "${profile.fontSizePx}px"
+    input.style.lineHeight = "${profile.lineHeightPx}px"
+    input.style.fontWeight = "400"
+    input.style.setProperty("font-variation-settings", "normal")
+    input.style.fontFamily = BrowserMonoInputFontFamily
 }

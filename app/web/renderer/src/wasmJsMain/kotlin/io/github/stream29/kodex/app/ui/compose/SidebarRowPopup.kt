@@ -38,6 +38,7 @@ import androidx.compose.ui.window.PopupProperties
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
+import io.github.stream29.kodex.app.ui.LocalBrowserDensity
 import kotlin.math.roundToInt
 
 internal interface ComposeSidebarMenuPlacement {
@@ -86,6 +87,7 @@ internal fun SidebarPopupRow(
     detail: String? = null,
     badge: String? = null,
 ) {
+    val density = LocalBrowserDensity.current
     val focus = origin.rowFocus
     var hovered by remember(origin) { mutableStateOf(false) }
     DisposableEffect(origin) {
@@ -108,7 +110,8 @@ internal fun SidebarPopupRow(
         }
     }
     Row(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 32.dp)
+        modifier = Modifier.fillMaxWidth().heightIn(min = density.minHeight)
+            .observeCompactRowBounds("sidebar-popup-row:$rowDescription")
             .onGloballyPositioned {
                 origin.coordinates = it
                 origin.windowOrigin = it.localToWindow(Offset.Zero)
@@ -148,7 +151,8 @@ internal fun SidebarPopupRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
-            modifier = Modifier.weight(1f).heightIn(min = 32.dp)
+            modifier = Modifier.weight(1f).heightIn(min = density.minHeight)
+                .observeCompactRowBounds("sidebar-popup-row-inner:$rowDescription")
                 .kodexFocusRing(MaterialTheme.shapes.extraSmall)
                 .semantics {
                     contentDescription = rowDescription

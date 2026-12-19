@@ -67,6 +67,7 @@ internal fun ComposeSchedulesCatalog(
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(start = 4.dp, end = 4.dp + endInset, top = 4.dp, bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(LocalBrowserDensity.current.itemSpacing),
             ) {
                 state.loadError?.let { item(key = "load-error") { UiText(it, UiTextRole.Error) } }
                 state.actionError?.takeIf { dialog == null }?.let {
@@ -166,7 +167,7 @@ private fun ScheduleGroupHeading(
             heading()
             if (path != null) contentDescription = path
             stateDescription = if (expanded) "Expanded" else "Collapsed"
-        }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+        }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = LocalBrowserDensity.current.verticalPadding),
     ) {
         Icon(disclosureIcon(expanded).vector, contentDescription = null, tint = colors.onSurfaceVariant)
         if (directory) FolderVectorIcon(colors.onSurfaceVariant)

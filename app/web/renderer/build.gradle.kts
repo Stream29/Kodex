@@ -9,6 +9,14 @@ plugins {
 
 kotlin {
     wasmJs {
+        browser {
+            testTask {
+                useKarma {
+                    useChromeHeadless()
+                    useConfigDirectory(projectDir.resolve("src/wasmJsTest/karma.config.d"))
+                }
+            }
+        }
         compilations.named("main") {
             compileTaskProvider.configure {
                 // The pinned LaTeX renderer has no public KaTeX readiness signal.
