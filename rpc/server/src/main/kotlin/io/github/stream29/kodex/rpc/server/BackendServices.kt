@@ -4,8 +4,7 @@ package io.github.stream29.kodex.rpc.server
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
-import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
+import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
@@ -81,7 +80,6 @@ public suspend fun <R> withBackendServicesWithPersistence(
     mcpRuntime: BackendMcpRuntime? = null,
     providerRepository: ProviderRepository,
     executeFrontendErrorHook: (suspend (NotificationHook, String) -> Unit)? = null,
-    answerTransaction: AskUserAnswerTransaction? = null,
     streamingContentReader: StreamingContentReader? = null,
     invocationVerifier: AgentInvocationVerifier? = null,
     acpBridgeRegistry: AcpBridgeRegistry? = null,
@@ -105,7 +103,6 @@ public suspend fun <R> withBackendServicesWithPersistence(
     providerRepository = providerRepository,
     executeFrontendErrorHook = executeFrontendErrorHook,
     settingsPersistence = settingsPersistence,
-    answerTransaction = answerTransaction,
     streamingContentReader = streamingContentReader,
     invocationVerifier = invocationVerifier,
     acpBridgeRegistry = acpBridgeRegistry,
@@ -127,7 +124,6 @@ internal suspend fun <R> withBackendServicesCore(
     mcpRuntime: BackendMcpRuntime? = null,
     providerRepository: ProviderRepository,
     executeFrontendErrorHook: (suspend (NotificationHook, String) -> Unit)? = null,
-    answerTransaction: AskUserAnswerTransaction? = null,
     streamingContentReader: StreamingContentReader? = null,
     invocationVerifier: AgentInvocationVerifier? = null,
     acpBridgeRegistry: AcpBridgeRegistry? = null,
@@ -225,7 +221,6 @@ internal suspend fun <R> withBackendServicesCore(
                 val activePersistence = createPersistence(owner, dependencies, checkAdmission)
                     .also { persistence = it }
                 val resolvedTurnStore = turnStore ?: activePersistence.sessionRepository.turnStore
-                val resolvedAnswerTransaction = answerTransaction ?: activePersistence.answerTransaction
                 val resolvedStreaming = streamingContentReader ?: activePersistence.streamingContentReader
                 val resolvedInvocations = invocationVerifier ?: activePersistence.invocationVerifier
                 val resolvedAcp = acpBridgeRegistry ?: activePersistence.acpBridgeRegistry
@@ -278,7 +273,6 @@ internal suspend fun <R> withBackendServicesCore(
                     environments = activePersistence::getEnvironments,
                     turnStore = resolvedTurnStore,
                     controls = controls,
-                    answerTransaction = resolvedAnswerTransaction,
                     streaming = resolvedStreaming,
                     invocations = resolvedInvocations,
                     acp = resolvedAcp,

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
+import io.github.stream29.kodex.eventbus.postgres.quotePostgresIdentifier
 import java.sql.Connection
 import java.sql.ResultSet
 

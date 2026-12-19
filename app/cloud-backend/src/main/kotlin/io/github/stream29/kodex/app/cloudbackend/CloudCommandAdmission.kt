@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.utils.redis.CommandAdmissionRedisRoot
+import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
@@ -8,10 +11,7 @@ import io.github.stream29.kodex.utils.redis.evalLuaScript
 import io.lettuce.core.ScriptOutputType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
-
-internal const val CommandAdmissionRedisRoot = "kodex:frontend-command-admission:v1"
 
 private val noncePattern = Regex("(0|[1-9][0-9]{0,18})\\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
@@ -64,34 +64,3 @@ internal class CloudCommandAdmission(
 
 internal fun commandAdmissionKey(namespace: String, nonce: String): String =
     "$CommandAdmissionRedisRoot:$namespace:${sha256Hex(nonce)}"
-
-private val countIpAttempt = RedisLuaScript(
-    """
-    local count = redis.call('INCR', KEYS[1])
-    if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
-    return count
-    """.trimIndent()
-)
-
-/** The first attempt opens the window. Neither success nor excess traffic shifts its expiry. */
-internal class CloudIpAttemptLimiter(
-    private val redis: SharedRedisClient,
-    namespace: String,
-    bucket: String,
-    private val maxAttempts: Int,
-    window: Duration,
-) {
-    private val prefix = "$CommandAdmissionRedisRoot:$namespace:ip:$bucket"
-    private val windowSeconds = window.inWholeSeconds.also { require(it > 0) }.toString()
-
-    suspend fun tryAcquire(ip: String): Boolean {
-        val key = "$prefix:${sha256Hex(ip.trim().ifEmpty { "unknown" })}"
-        val count = withTimeoutOrNull(2.seconds) {
-            redis.connectStrings().evalLuaScript<String, String, Long>(
-                countIpAttempt, ScriptOutputType.INTEGER, arrayOf(key), arrayOf(windowSeconds),
-            )
-        }
-        check(count != null && count > 0) { "Redis did not confirm IP admission." }
-        return count <= maxAttempts
-    }
-}

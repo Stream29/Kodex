@@ -4,7 +4,7 @@ import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
 import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
-import io.github.stream29.kodex.agentsession.contract.SessionCatalogNotifier
+import io.github.stream29.kodex.eventbus.contract.CatalogRefreshBus
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
@@ -36,7 +36,7 @@ public suspend fun CoroutineScope.PostgresKodexSessionRepository(
     dispatcher: CoroutineDispatcher = database.ioDispatcher,
     onDeleteInTransaction: (tx: JdbcTransaction, rootAgentId: AgentId) -> (suspend () -> Unit) = { _, _ -> {} },
     onTreeDeleted: suspend (Set<AgentId>) -> Unit = {},
-    catalogNotifier: SessionCatalogNotifier = SessionGroupNonces(),
+    catalogNotifier: CatalogRefreshBus = SessionGroupNonces(),
     acpBridgeRegistry: AcpBridgeRegistry? = null,
     streamPublisher: TurnStreamPublisher? = null,
     executionReconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,

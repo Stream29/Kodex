@@ -2,14 +2,12 @@ package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
-import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
-import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
+import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
@@ -48,15 +46,6 @@ public interface BackendPersistence {
 
     /** Optional ACP bridge registry for live configOptions and child retirement. */
     public val acpBridgeRegistry: AcpBridgeRegistry? get() = null
-
-    /** Persists the AskUser answer and any Turn wakeup atomically. Returns after commit. */
-    public val answerTransaction: AskUserAnswerTransaction
-        get() = AskUserAnswerTransaction { storage, askId, response, expectedRevertClock ->
-            val mutable = checkNotNull(storage as? MutableKodexAgentStorage) {
-                "Agent ${storage.agentId} storage is read-only."
-            }
-            mutable.answerAskUser(askId, response, expectedRevertClock = expectedRevertClock)
-        }
 
     /** Live typed single-stream reader supplied by the hosting backend (e.g., RedisStreamingStore). */
     public val streamingContentReader: StreamingContentReader

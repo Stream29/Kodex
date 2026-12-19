@@ -5,6 +5,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.acp.backend.AcpLlmProvider
 import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
@@ -12,8 +13,8 @@ import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
-import io.github.stream29.kodex.agentstorage.cleanmodels.encode
+import io.github.stream29.kodex.eventbus.contract.DynamicEventId
+import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -30,8 +31,8 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicTerminalEventState
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.readDynamicTerminalState
+import io.github.stream29.kodex.eventbus.postgres.DynamicTerminalEventState
+import io.github.stream29.kodex.eventbus.postgres.readDynamicTerminalState
 import io.github.stream29.kodex.tool.spawnterminal.BoundTerminalRecoveryResult
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.DisconnectReason

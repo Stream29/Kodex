@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentsession.postgres
 
+import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentTransactions
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.postgres.readAgentState
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -15,7 +16,7 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
 import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
-import io.github.stream29.kodex.agentsession.contract.SessionCatalogNotifier
+import io.github.stream29.kodex.eventbus.contract.CatalogRefreshBus
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createChild
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createRoot
@@ -31,19 +32,19 @@ import io.github.stream29.kodex.agentstorage.postgres.unarchiveAgentIfArchived
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.setDefaultRootName
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
-import io.github.stream29.kodex.agentstorage.cleanmodels.encode
+import io.github.stream29.kodex.eventbus.contract.DynamicEventId
+import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.agentstorage.postgres.LockOrderDriftException
+import io.github.stream29.kodex.eventbus.postgres.LockOrderDriftException
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.enqueueAgentTurnWakeup
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.retireEventsInStrictOrder
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.cancelScheduleJobsInOrder
+import io.github.stream29.kodex.eventbus.postgres.retireEventsInStrictOrder
+import io.github.stream29.kodex.eventbus.postgres.cancelScheduleJobsInOrder
 import io.github.stream29.kodex.agentstorage.postgres.latestAskUserEntries
-import io.github.stream29.kodex.agentstorage.postgres.normalizeToPostgresMicros
+import io.github.stream29.kodex.eventbus.postgres.normalizeToPostgresMicros
 import io.github.stream29.kodex.agentstorage.postgres.pendingAskSql
-import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
-import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
+import io.github.stream29.kodex.eventbus.postgres.pgClockTimestamp
+import io.github.stream29.kodex.eventbus.postgres.suspendTransactionRetryingDrift
 import io.github.stream29.kodex.agentstorage.postgres.touchAgentTimestamps
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -103,7 +104,7 @@ public class PostgresKodexSessionRepository internal constructor(
     private val dependencies: PostgresKodexSessionRepositoryDependencies,
     override val turnStore: TurnStore,
     private val dispatcher: CoroutineDispatcher,
-    private val catalogNotifier: SessionCatalogNotifier,
+    private val catalogNotifier: CatalogRefreshBus,
     private val onDeleteInTransaction: (tx: JdbcTransaction, rootAgentId: AgentId) -> (suspend () -> Unit),
     private val onTreeDeleted: suspend (Set<AgentId>) -> Unit,
 ) : KodexSessionRepository, CoroutineCloseable, CoroutineScope by scope {
@@ -478,6 +479,7 @@ public class PostgresKodexSessionRepository internal constructor(
                 requireRoot(rootAgentId)
                 val plan = collectTreeDeletionPlan(rootAgentId)
                 retireEventsInStrictOrder(
+                    agents = PostgresAgentTransactions,
                     schema = database.config.schema,
                     retiringEventIds = plan.retiringEventIds,
                     reason = "AGENT_DELETED",

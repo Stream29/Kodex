@@ -1,5 +1,11 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
+import io.github.stream29.kodex.backend.http.singleLineDiagnostic
+import io.github.stream29.kodex.backend.http.boundDiagnostic
+import io.github.stream29.kodex.backend.http.BusinessSseLimitReason
+import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.opentelemetry.api.trace.SpanKind
 import io.opentelemetry.api.trace.StatusCode
 import io.opentelemetry.context.Context
@@ -10,8 +16,8 @@ import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventErrorCode
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventException
+import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
+import io.github.stream29.kodex.eventbus.contract.DynamicEventException
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.backend.http.BusinessCacheControl
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
@@ -69,18 +75,6 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
-
-internal class BusinessRejected(
-    val code: BusinessErrorCode,
-    val effect: BusinessEffect? = null,
-    val sseLimit: BusinessSseLimitReason? = null,
-    message: String? = null,
-    cause: Throwable? = null,
-    val details: String? = null,
-) : Exception(message, cause)
-
-internal fun rejectBusiness(code: BusinessErrorCode, message: String? = null, cause: Throwable? = null): Nothing =
-    throw BusinessRejected(code, BusinessEffect.NotApplied, message = message, cause = cause)
 
 private class BusinessResponseInterrupted(cause: Throwable) : Exception(cause)
 

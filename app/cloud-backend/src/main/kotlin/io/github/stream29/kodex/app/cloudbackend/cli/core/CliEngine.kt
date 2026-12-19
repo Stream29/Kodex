@@ -1,10 +1,10 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
-import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
-import io.github.stream29.kodex.app.cloudbackend.boundDiagnostic
+import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.boundDiagnostic
 import io.github.stream29.kodex.app.cloudbackend.businessDiagnostic
-import io.github.stream29.kodex.app.cloudbackend.protectDiagnosticCredentials
-import io.github.stream29.kodex.app.cloudbackend.singleLineDiagnostic
+import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
+import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessWireException
 import io.github.stream29.kodex.backend.http.CliDynamicCommand

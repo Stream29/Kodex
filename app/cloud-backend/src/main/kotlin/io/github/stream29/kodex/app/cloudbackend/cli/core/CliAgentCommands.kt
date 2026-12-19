@@ -11,8 +11,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.server.toAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
-import io.github.stream29.kodex.agentstorage.cleanmodels.encode
+import io.github.stream29.kodex.eventbus.contract.DynamicEventId
+import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings

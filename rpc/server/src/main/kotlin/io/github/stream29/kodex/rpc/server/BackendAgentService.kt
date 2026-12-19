@@ -1,8 +1,7 @@
 package io.github.stream29.kodex.rpc.server
 
 
-import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
-import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
+import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentsession.contract.AgentReadService
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
@@ -21,8 +20,8 @@ import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
 import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
-import io.github.stream29.kodex.agentstorage.cleanmodels.encode
+import io.github.stream29.kodex.eventbus.contract.DynamicEventId
+import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -109,7 +108,6 @@ public class BackendAgentService internal constructor(
     private val sessions: SessionApplicationService,
     private val turnStore: TurnStore,
     controls: AgentControlSubmission,
-    answerTransaction: AskUserAnswerTransaction,
     streaming: StreamingContentReader,
     invocations: AgentInvocationVerifier,
     private val acp: AcpBridgeRegistry?,
@@ -125,7 +123,7 @@ public class BackendAgentService internal constructor(
     private val access = AgentAccess(sessions, checkAdmission)
     private val streams = RuntimeStreams(access, turnStore, streaming)
     internal val turns = BackendTurnService(access, sessions, controls, invocations)
-    private val asks = BackendAskUserService(access, sessions, answerTransaction, turnStore, invocations, onNotification)
+    private val asks = BackendAskUserService(access, sessions, clock, turnStore, invocations, onNotification)
 
     public suspend fun getHead(agentId: AgentId): TimelineHead = access.storage(agentId).currentHead()
 

@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.utils.redis.RedisIpAttemptLimiter
 import io.github.stream29.kodex.env.protocol.EnvironmentCliCore
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
 import io.github.stream29.kodex.env.protocol.EnvironmentCliLauncher
@@ -106,7 +107,7 @@ internal class CloudEnvironmentConnectStore(
 ) {
     private val keyPrefix = "kodex:env-connect:$namespace"
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = true }
-    private val rateLimiter = CloudIpAttemptLimiter(redis, namespace, "enrollment", 20, 1.minutes)
+    private val rateLimiter = RedisIpAttemptLimiter(redis, namespace, "enrollment", 20, 1.minutes)
 
     suspend fun issueConnectCommand(
         backendBaseUrl: String,

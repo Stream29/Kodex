@@ -1,57 +1,16 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
+import io.github.stream29.kodex.backend.http.singleLineDiagnostic
+import io.github.stream29.kodex.backend.http.boundDiagnostic
+import io.github.stream29.kodex.backend.http.serializationDiagnostic
 import io.github.stream29.kodex.backend.http.BusinessWireException
-import kotlinx.serialization.MissingFieldException
 import kotlinx.serialization.SerializationException
-import kotlinx.serialization.ExperimentalSerializationApi
 import java.sql.SQLException
 import java.util.Collections
 import java.util.IdentityHashMap
 
-private val credentialValue = Regex(
-    """(?im)(\b(?:proxy-authorization|authorization|set-cookie|cookie|kodex_session|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|device[_-]?token|client[_-]?token|enrollment[_-]?token|token|client[_-]?secret|code[_-]?verifier|authorization[_-]?code|password)["']?\s*[:=][ \t]*)(?:"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|[^\r\n<>,}&]+)""",
-)
-private val authScheme = Regex("""(?i)(\b(?:bearer|basic)[ \t]+)[^\s<>"',;\[\]]+""")
-private val credentialToken = Regex("""\b(?:sk-(?:proj-)?[A-Za-z0-9_+/-]{16,}={0,2}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)""")
-private val urlUserInfo = Regex("""(?i)([a-z][a-z0-9+.-]*://)[^\s/?#<>]+@""")
-private val authUrlQuery = Regex("""(?i)([?&#](?:code|state|session_state|code_challenge|device_auth_id|user_code)=)[^\s&<>"']+""")
-private val offsetPattern = Regex("""\b(?:at )?offset (\d+)""")
-private val pathPattern = Regex("""(?:at path|Path:) (\$(?:\.[a-zA-Z_][a-zA-Z_0-9]*|\[\d+])*)""")
 private val sqlDiagnostics = Regex("""(?im)\r?\n[ \t]*(?:Detail|Where|Statement|SQL):.*""")
-private val lineControl = Regex("""[\u0000-\u001f\u007f]""")
-
-/** Secondary guard for diagnostic text; credential-bearing producers must not attach raw payloads. */
-internal fun String.protectDiagnosticCredentials(): String =
-    credentialToken.replace(authScheme.replace(credentialValue.replace(
-        authUrlQuery.replace(urlUserInfo.replace(this, "$1[redacted]@"), "$1[redacted]"),
-    ) { "${it.groupValues[1]}[redacted]" }, "$1[redacted]"), "[redacted]")
-
-internal fun String.singleLineDiagnostic(): String = lineControl.replace(this) {
-    "\\u${it.value[0].code.toString(16).padStart(4, '0')}"
-}
-
-internal fun String.boundDiagnostic(maxChars: Int = 2048): String =
-    if (length <= maxChars) this else take(maxChars - 24).trimEnd { it.isHighSurrogate() } + " [diagnostic truncated]"
-
-/** Decoder messages can quote individual input values as well as a copy of the whole document. */
-@OptIn(ExperimentalSerializationApi::class)
-internal fun Throwable.serializationDiagnostic(): String {
-    val raw = message.orEmpty()
-    val category = when {
-        this is MissingFieldException -> "Missing required field(s): ${missingFields.joinToString()}"
-        "unknown key" in raw -> "Unknown JSON field"
-        "Unexpected end" in raw || "EOF" in raw -> "Unexpected end of JSON"
-        "expected" in raw.lowercase() -> "Unexpected JSON token or value type"
-        "polymorphic" in raw || "discriminator" in raw -> "Invalid or missing JSON type discriminator"
-        else -> "Invalid JSON syntax or value"
-    }
-    return buildString {
-        append(category)
-        offsetPattern.find(raw)?.groupValues?.get(1)?.let { append(" at offset ").append(it) }
-        pathPattern.find(raw)?.groupValues?.get(1)?.let { append(" at path ").append(it) }
-    }
-}
-
 private fun Throwable.diagnosticMessage(): String? = when {
     this is BusinessWireException -> message
     this is SerializationException -> serializationDiagnostic()

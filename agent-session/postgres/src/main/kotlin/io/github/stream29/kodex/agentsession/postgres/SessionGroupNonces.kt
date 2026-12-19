@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.agentsession.postgres
 
-import io.github.stream29.kodex.agentsession.contract.SessionCatalogNotifier
+import io.github.stream29.kodex.eventbus.contract.CatalogRefreshBus
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.lettuce.core.RedisCommandTimeoutException
@@ -23,7 +23,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * Catalog invalidation signals, not catalog data. Production shares a Redis client across storage
  * components. With no client, signals stay within this instance for legacy repository callers.
  */
-public class SessionGroupNonces(private val redis: SharedRedisClient? = null) : SessionCatalogNotifier {
+public class SessionGroupNonces(private val redis: SharedRedisClient? = null) : CatalogRefreshBus {
     private val localRevision = if (redis == null) MutableStateFlow(0L) else null
 
     /** Call after the catalog mutation commits. Redis Pub/Sub does not persist the signal. */
@@ -33,7 +33,7 @@ public class SessionGroupNonces(private val redis: SharedRedisClient? = null) : 
             return
         }
         withTimeoutOrNull(WIRE_CONFIRM_TIMEOUT_MS) {
-            redis.connectStrings().async().publish(SessionCatalogNotifier.Channel, "").awaitRedisCancellable()
+            redis.connectStrings().async().publish(CatalogRefreshBus.Channel, "").awaitRedisCancellable()
         } ?: throw RedisCommandTimeoutException("Timed out publishing catalog invalidation.")
     }
 
@@ -45,7 +45,7 @@ public class SessionGroupNonces(private val redis: SharedRedisClient? = null) : 
     public override fun subscribeChanges(): Flow<Unit> {
         val client = redis ?: return checkNotNull(localRevision).transform { emit(Unit) }
         return flow {
-            client.bus.withSubscription(SessionCatalogNotifier.Channel, Channel.CONFLATED, BufferOverflow.SUSPEND) { events ->
+            client.bus.withSubscription(CatalogRefreshBus.Channel, Channel.CONFLATED, BufferOverflow.SUSPEND) { events ->
                 do {
                     emit(Unit)
                 } while (withTimeoutOrNull(30_000L) { events.receiveCatching() }?.isClosed != true)

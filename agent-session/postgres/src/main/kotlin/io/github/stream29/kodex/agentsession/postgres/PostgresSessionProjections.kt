@@ -5,7 +5,7 @@ import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
-import io.github.stream29.kodex.agentsession.contract.SessionCatalogNotifier
+import io.github.stream29.kodex.eventbus.contract.CatalogRefreshBus
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.archiveRootSession
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.unarchiveRootSession
@@ -44,7 +44,7 @@ internal class PostgresSessionProjections(
     private val dispatcher: CoroutineDispatcher,
     private val turnStore: TurnStore,
     private val clock: Clock,
-    private val catalogNotifier: SessionCatalogNotifier,
+    private val catalogNotifier: CatalogRefreshBus,
     private val requireOpen: () -> Unit,
     private val publish: suspend () -> Unit,
 ) {

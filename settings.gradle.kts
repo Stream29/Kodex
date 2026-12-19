@@ -217,7 +217,9 @@ moduleTree("agent-core") {
     }
 }
 
-moduleTree("agent-eventbus") {
+moduleTree("eventbus") {
+    module("contract")
+    module("postgres")
 }
 
 moduleTree("agent-schedule") {

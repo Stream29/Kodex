@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected

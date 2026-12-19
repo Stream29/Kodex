@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.INVALID_REQUEST
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.SHELL_NOT_REGISTERED
 import io.github.stream29.kodex.env.protocol.EnvironmentId

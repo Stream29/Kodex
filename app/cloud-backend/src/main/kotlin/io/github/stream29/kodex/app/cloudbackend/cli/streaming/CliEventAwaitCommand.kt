@@ -4,15 +4,16 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
-import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.*
+import io.github.stream29.kodex.eventbus.contract.*
+import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.agentturn.contract.*
 import io.github.stream29.kodex.app.cloudbackend.AgentCliHostKey
-import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
+import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.cli.core.*
-import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
+import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.CliResumeCursor
 import io.github.stream29.kodex.backend.http.CliStreamFrame
@@ -121,10 +122,10 @@ internal class CliEventWaits(
         val handle = UUID.randomUUID().toString()
         if (scope == null) {
             if (ids.isEmpty()) cliUsage("External event await requires at least one --event ID.")
-            return external(store.registerExternalWait(context.waitPrincipal, ids, timeout, homeEventReader, handle))
+            return external(store.awaitExternal(context.waitPrincipal, ids, timeout, homeEventReader, handle))
         }
         if (timeout == null) cliUsage("Managed ACP event await requires --timeout SEC.")
-        val wait = store.registerAcpWait(
+        val wait = store.awaitManaged(
             context.waitPrincipal, checkNotNull(context.host).agentId, scope.epoch, scope.turnClock,
             scope.leaseId.value, scope.promptSeq, scope.invocationId, scope.attachmentGeneration,
             ids, timeout, homeEventReader, handle,
@@ -207,7 +208,7 @@ internal class CliEventWaits(
             gate.withLock {
                 if (!detached && !winner) {
                     try {
-                        if (pause()) store.disconnectAttachment(id, ticket)
+                        if (pause()) store.cancelAwait(id, ticket)
                     } catch (failure: Exception) {
                         logger.warn(failure) { "Wait $id left for attachment recovery" }
                     }

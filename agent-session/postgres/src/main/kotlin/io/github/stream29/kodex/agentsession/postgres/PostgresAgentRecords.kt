@@ -1,30 +1,31 @@
 package io.github.stream29.kodex.agentsession.postgres
 
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.defaultAcpControlEncoder
+import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentTransactions
+import io.github.stream29.kodex.eventbus.contract.defaultAcpControlEncoder
 import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
 import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
-import io.github.stream29.kodex.agentstorage.cleanmodels.encode
+import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
-import io.github.stream29.kodex.agentstorage.postgres.LockOrderDriftException
+import io.github.stream29.kodex.eventbus.postgres.LockOrderDriftException
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionType
 import io.github.stream29.kodex.agentstorage.postgres.unarchiveAgentIfArchived
-import io.github.stream29.kodex.agentstorage.postgres.TreeLockMode
+import io.github.stream29.kodex.eventbus.postgres.TreeLockMode
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventAwaitRecord
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.retireEventsInStrictOrder
+import io.github.stream29.kodex.eventbus.contract.EventAwaitRecord
+import io.github.stream29.kodex.eventbus.postgres.retireEventsInStrictOrder
 import io.github.stream29.kodex.agentstorage.postgres.lockSingleAgentInTree
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
-import io.github.stream29.kodex.agentstorage.postgres.normalizeToPostgresMicros
-import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
+import io.github.stream29.kodex.eventbus.postgres.normalizeToPostgresMicros
+import io.github.stream29.kodex.eventbus.postgres.pgClockTimestamp
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
@@ -291,6 +292,7 @@ internal object PostgresAgentRecords {
         if (agentId !in plan.agentIds || agentId == preRoot) return null
         val now = pgClockTimestamp()
         val proceeded = retireEventsInStrictOrder(
+            agents = PostgresAgentTransactions,
             schema = effectiveSchema,
             retiringEventIds = plan.retiringEventIds,
             reason = "AGENT_DELETED",

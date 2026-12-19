@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.rpc.server
 
-import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
+import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.TurnApplicationService
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentturn.redis
 
+import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -39,7 +40,7 @@ public sealed interface RedisTurnStreamAppendResult {
 /**
  * Redis-backed [TurnStore]. The lease and FIFO format requires a drained old namespace at cutover.
  */
-public interface RedisTurnStoreHandle : TurnStore {
+public interface RedisTurnStoreHandle : TurnStore, TimelineHeadBus {
     /** Best-effort cleanup only after durable deletion. Watchdog remains the crash fallback. */
     public suspend fun clearDeletedAgentWork(agentId: AgentId)
 

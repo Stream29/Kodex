@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.app.cloudbackend.RedisBoundedByteStream.Endpoint
+import io.github.stream29.kodex.utils.redis.RedisBoundedByteStream
+import io.github.stream29.kodex.utils.redis.RedisBoundedByteStream.Endpoint
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileReadOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileWriteOutcome

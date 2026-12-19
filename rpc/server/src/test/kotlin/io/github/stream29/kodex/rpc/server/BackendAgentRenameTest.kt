@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.rpc.server
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
+import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -39,7 +39,6 @@ val backendAgentRenameTest by testSuite {
         val invocations = AgentInvocationVerifier { _, _ -> error("Rename does not require a live invocation") }
         val service = BackendAgentService(
             sessions, store, AgentControlSubmission(sessions, store),
-            answerTransaction = { _, _, _, _ -> error("Unexpected answer") },
             streaming = { _, _ -> error("Unexpected stream") },
             invocations = invocations, acp = null,
             subagents = BackendSubagentSpawner(sessions, invocations, AgentCreationResolver(), { emptyList() }, {}),

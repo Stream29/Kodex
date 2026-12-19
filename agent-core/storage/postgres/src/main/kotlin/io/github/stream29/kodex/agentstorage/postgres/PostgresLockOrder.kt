@@ -1,15 +1,15 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
+import io.github.stream29.kodex.eventbus.postgres.LockedAgentMetadata
+import io.github.stream29.kodex.eventbus.postgres.LockOrderDriftException
+import io.github.stream29.kodex.eventbus.postgres.TreeLockMode
+import io.github.stream29.kodex.eventbus.postgres.RowLockMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import kotlinx.coroutines.CoroutineDispatcher
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
-import java.time.OffsetDateTime
-import kotlin.time.Instant
-import kotlin.time.toKotlinInstant
 
 /**
  * Advisory lock tag (`'KDXS'`) partitioning Level 1 session-tree locks in the global lock order:
@@ -18,23 +18,6 @@ import kotlin.time.toKotlinInstant
  * `-> pg_wakeup_outbox(agent_id, id ↑) -> scheduled_jobs(kind COLLATE "C", job_key COLLATE "C" ↑)`.
  */
 public const val SESSION_TREE_LOCK_TAG: Int = 0x4B445853
-
-public enum class TreeLockMode {
-    Shared,
-    Exclusive,
-}
-
-public enum class RowLockMode(internal val sqlClause: String) {
-    KeyShare("FOR KEY SHARE"),
-    NoKeyUpdate("FOR NO KEY UPDATE"),
-    Update("FOR UPDATE"),
-}
-
-/**
- * Thrown inside a transaction when lock-order pre-read participants drifted concurrently.
- * Roll back the entire transaction and retry from the unlocked pre-read phase.
- */
-public class LockOrderDriftException(message: String) : IllegalStateException(message)
 
 /**
  * Runs [block] inside a top-level transaction, rolling back and retrying on [LockOrderDriftException]
@@ -49,23 +32,6 @@ public fun <T> PostgresDatabase.transactionRetryingDrift(
     repeat(maxAttempts) {
         try {
             return transaction(block)
-        } catch (drift: LockOrderDriftException) {
-            lastDrift = drift
-        }
-    }
-    throw checkNotNull(lastDrift)
-}
-
-public suspend fun <T> PostgresDatabase.suspendTransactionRetryingDrift(
-    dispatcher: CoroutineDispatcher? = null,
-    maxAttempts: Int = 16,
-    block: JdbcTransaction.() -> T,
-): T {
-    require(maxAttempts >= 1) { "maxAttempts must be positive: $maxAttempts" }
-    var lastDrift: LockOrderDriftException? = null
-    repeat(maxAttempts) {
-        try {
-            return if (dispatcher != null) suspendTransaction(dispatcher, block) else suspendTransaction(block)
         } catch (drift: LockOrderDriftException) {
             lastDrift = drift
         }
@@ -165,17 +131,6 @@ public fun JdbcTransaction.lookupRootAgentIds(agentIds: Collection<AgentId>): Ma
     }
 }
 
-/** Locked metadata projection for an `agents` row (Level 2). */
-public data class LockedAgentMetadata(
-    public val agentId: AgentId,
-    public val rootAgentId: AgentId,
-    public val parentAgentId: AgentId?,
-    public val revertClock: RevertClock,
-    public val turnClock: TurnClock,
-) {
-    public val isRoot: Boolean get() = parentAgentId == null
-}
-
 /**
  * Locks all requested `agents` rows strictly in ascending `agent_id` order (Level 2), using each
  * agent's requested [RowLockMode].
@@ -226,31 +181,6 @@ public fun JdbcTransaction.lockSingleAgentInTree(
         throw LockOrderDriftException("Agent $agentId root drifted from $preRoot to ${locked.rootAgentId}.")
     }
     return locked
-}
-
-/** Reads PostgreSQL's authoritative `clock_timestamp()` normalized to microsecond precision. */
-public fun JdbcTransaction.pgClockTimestamp(): Instant {
-    val jdbc = connection.connection as Connection
-    return jdbc.createStatement().use { stmt ->
-        stmt.executeQuery("SELECT pg_catalog.clock_timestamp()").use { rs ->
-            check(rs.next())
-            rs.getObject(1, OffsetDateTime::class.java).toInstant().toKotlinInstant().normalizeToPostgresMicros()
-        }
-    }
-}
-
-internal fun mergeTreeLock(target: MutableMap<AgentId, TreeLockMode>, rootId: AgentId, mode: TreeLockMode) {
-    val existing = target[rootId]
-    if (existing == null || mode == TreeLockMode.Exclusive) {
-        target[rootId] = mode
-    }
-}
-
-internal fun mergeRowLock(target: MutableMap<AgentId, RowLockMode>, agentId: AgentId, mode: RowLockMode) {
-    val existing = target[agentId]
-    if (existing == null || mode.ordinal > existing.ordinal) {
-        target[agentId] = mode
-    }
 }
 
 internal fun JdbcTransaction.lockAwaitIdsAscending(awaitIds: Collection<AwaitId>): List<AwaitId> {

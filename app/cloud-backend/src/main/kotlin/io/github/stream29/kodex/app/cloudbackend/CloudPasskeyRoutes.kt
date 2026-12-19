@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.utils.redis.RedisIpAttemptLimiter
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
@@ -40,7 +41,7 @@ internal fun Route.installCloudPasskeyRoutes(
     backendId: BackendInstanceId,
     redis: SharedRedisClient,
 ) {
-    val optionsLimiter = CloudIpAttemptLimiter(redis, config.commandAdmissionNamespace, "passkey-options", 60, 5.minutes)
+    val optionsLimiter = RedisIpAttemptLimiter(redis, config.commandAdmissionNamespace, "passkey-options", 60, 5.minutes)
 
     suspend fun ApplicationCall.relyingParty(requireOperator: Boolean): PasskeyRelyingParty? {
         val origin = resolveEffectiveOrigin(this, config, proxies)

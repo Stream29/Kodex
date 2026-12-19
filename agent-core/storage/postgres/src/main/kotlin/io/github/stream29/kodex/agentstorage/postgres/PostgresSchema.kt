@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
+import io.github.stream29.kodex.eventbus.postgres.quotePostgresIdentifier
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -543,12 +544,6 @@ private fun coreDdlForSchema(schema: String): List<String> {
         add("REVOKE ALL PRIVILEGES ON TABLE ${PublicReadOnlyRelations.joinToString { "$s.${quotePostgresIdentifier(it)}" }} FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $s FROM PUBLIC")
     }
-}
-
-internal fun quotePostgresIdentifier(identifier: String): String {
-    require(identifier.isNotBlank()) { "PostgreSQL identifier must not be blank." }
-    require('\u0000' !in identifier) { "PostgreSQL identifier must not contain NUL bytes." }
-    return "\"" + identifier.replace("\"", "\"\"") + "\""
 }
 
 /** Target PostgreSQL schema version for the Cloud JVM Backend store. */

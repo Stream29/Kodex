@@ -15,8 +15,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJso
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
-import io.github.stream29.kodex.agentstorage.postgres.LockOrderDriftException
-import io.github.stream29.kodex.agentstorage.postgres.RowLockMode
+import io.github.stream29.kodex.eventbus.postgres.LockOrderDriftException
+import io.github.stream29.kodex.eventbus.postgres.RowLockMode
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId

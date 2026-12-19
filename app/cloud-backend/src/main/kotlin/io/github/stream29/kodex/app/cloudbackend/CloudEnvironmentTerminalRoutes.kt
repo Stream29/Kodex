@@ -2,34 +2,22 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentTransactions
+import io.github.stream29.kodex.backend.http.singleLineDiagnostic
+import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
-import io.github.stream29.kodex.agentstorage.cleanmodels.encode
+import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.RowLockMode
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventErrorCode
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventException
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.TerminalPreparingPayload
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.ExpireAwaitJob
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WaitResolutionResult
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.allocateAwaitId
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.ensurePendingDynamicEventInTx
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.lockDynamicEventsAscending
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.lockEventAwaitsAscending
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.resolveWaitInTx
+import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.scheduler.contract.Guard
 import io.github.stream29.kodex.scheduler.contract.ScheduleSpec
 import io.github.stream29.kodex.scheduler.contract.normalizeJobInstant
 import io.github.stream29.kodex.scheduler.postgres.withJobs
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.allocateTerminalRef
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.insertTerminalPreparingEventInTx
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.registerOwnerInterestInTx
 import io.github.stream29.kodex.agentstorage.postgres.lockSingleAgentInTree
-import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
-import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -122,7 +110,7 @@ internal class CloudTerminalOperations(
                     val lockedOwner = host?.agentId?.let { lockSingleAgentInTree(it, RowLockMode.NoKeyUpdate) }
                     val pgOwner = lockedOwner?.agentId?.takeIf { body.notifyOnExit }
                     val pgRoot = lockedOwner?.rootAgentId
-                    val allocatedRef = allocateTerminalRef(database.config.schema, creator = lockedOwner?.agentId)
+                    val allocatedRef = allocateTerminalRef(database.agentLocks, database.config.schema, creator = lockedOwner?.agentId)
                     val prepareDeadline = pgClockTimestamp() + TerminalPrepareWindow
                     insertTerminalPreparingEventInTx(
                         ref = allocatedRef,
@@ -422,7 +410,7 @@ internal suspend fun PostgresDatabase.awaitTerminalExit(
                 val wait = lockEventAwaitsAscending(listOf(awaitId))[awaitId]
                     ?: rejectBusiness(UNAVAILABLE, "Terminal wait ${awaitId.value} expired.")
                 wait.decodedOutcomeOrNull() ?: when (
-                    val result = resolveWaitInTx(schema, wait, lockDynamicEventsAscending(targets), pgClockTimestamp())
+                    val result = resolveWaitInTx(PostgresAgentTransactions, schema, wait, lockDynamicEventsAscending(targets), pgClockTimestamp())
                 ) {
                     is WaitResolutionResult.Resolved -> result.outcome
                     is WaitResolutionResult.AlreadyResolved -> result.outcome

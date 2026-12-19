@@ -10,10 +10,10 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
+import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.businessDiagnostic
 import io.github.stream29.kodex.app.cloudbackend.forDiagnosticLog
-import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
+import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderImageModelPatch

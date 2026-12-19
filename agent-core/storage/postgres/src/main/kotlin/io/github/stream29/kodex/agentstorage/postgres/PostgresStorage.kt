@@ -1,22 +1,6 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.ownerSourceEventId
-
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
-import io.github.stream29.kodex.agentstorage.contract.AcpWaitScopeKey
-import io.github.stream29.kodex.agentstorage.contract.SealedAcpWaitConsumptionResult
-import io.github.stream29.kodex.agentstorage.contract.UnconsumedAcpWaitRecord
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.*
-import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
-import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
-import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
-import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -38,11 +22,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalEx
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
+import io.github.stream29.kodex.agentstorage.contract.AcpWaitScopeKey
+import io.github.stream29.kodex.agentstorage.contract.SealedAcpWaitConsumptionResult
+import io.github.stream29.kodex.agentstorage.contract.UnconsumedAcpWaitRecord
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserCreation
@@ -72,6 +56,19 @@ import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
 import io.github.stream29.kodex.agentstorage.contract.revertExecutionDecision
 import io.github.stream29.kodex.agentstorage.contract.revertedControlSourceIds
+import io.github.stream29.kodex.eventbus.contract.*
+import io.github.stream29.kodex.eventbus.postgres.*
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
+import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.scheduler.postgres.withJobs
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -304,6 +301,7 @@ private fun JdbcTransaction.emitAskCancelledEventInTx(
 ) {
     val eventId = DynamicEventId.Resolved(locked.agentId, epoch, askId).encode()
     emitDynamicEventInTx(
+        agents = PostgresAgentTransactions,
         schema = schema,
         eventId = eventId,
         payload = DynamicEventRecordPayload(
@@ -379,14 +377,6 @@ public suspend fun PostgresDatabase.settleAgentStop(
     settleCurrentTurnInTx(config.schema, locked, turnClock)
 }
 
-internal fun JdbcTransaction.isTurnStopped(agentId: AgentId, turnClock: TurnClock): Boolean =
-    waitConnection.prepareStatement(
-        "SELECT 1 FROM dynamic_events WHERE event_id = ? AND occurred_at IS NOT NULL",
-    ).use { stmt ->
-        stmt.setString(1, DynamicEventId.Stopped(agentId, turnClock).encode())
-        stmt.executeQuery().use { it.next() }
-    }
-
 private fun JdbcTransaction.settleCurrentTurnInTx(
     schema: String,
     locked: LockedAgentMetadata,
@@ -461,6 +451,7 @@ private fun JdbcTransaction.emitAgentStoppedInTx(
     if (turnClock.value <= 0L) return false
     val eventId = DynamicEventId.Stopped(locked.agentId, turnClock).encode()
     return emitDynamicEventInTx(
+        agents = PostgresAgentTransactions,
         schema = schema,
         eventId = eventId,
         payload = DynamicEventRecordPayload(
@@ -474,7 +465,7 @@ private fun JdbcTransaction.emitAgentStoppedInTx(
         ),
         now = now,
         allowInsertOnEmit = true,
-    ) is io.github.stream29.kodex.agentstorage.postgres.eventrouter.EmitDynamicEventResult.Transitioned
+    ) is io.github.stream29.kodex.eventbus.contract.EmitDynamicEventResult.Transitioned
 }
 
 /** Borrows the caller's repeatable-read transaction; no second connection or observable state. */
@@ -522,7 +513,7 @@ public class PostgresAgentStorage private constructor(
     private val onSessionGroupsChanged: (() -> Unit)?,
     initialHead: TimelineHead,
     private val reads: StandaloneReads = StandaloneReads(agentId, database, dispatcher, requireAccess),
-) : MutableObservableKodexAgentStorage, DynamicEventAgentStorage, KodexAgentStorage by reads {
+) : MutableObservableKodexAgentStorage, AskAttachmentWriter, DynamicEventAgentStorage, KodexAgentStorage by reads {
     public constructor(
         database: PostgresDatabase,
         agentId: AgentId,
@@ -743,7 +734,7 @@ public class PostgresAgentStorage private constructor(
                 AgentsTable.select(AgentsTable.parentAgentId).where { AgentsTable.agentId eq sqlAgentId }
                     .singleOrNull()?.get(AgentsTable.parentAgentId)?.let { agents[AgentId(it)] = RowLockMode.KeyShare }
             }
-            val locks = lockWaitTargets(targets, mapOf(root to TreeLockMode.Shared), agents) {
+            val locks = lockWaitTargets(PostgresAgentTransactions, targets, mapOf(root to TreeLockMode.Shared), agents) {
                 val prior = activeBuiltinIds()
                 lockEventAwaitsAscending(prior)
                 findEventsByWaitsUnlocked(waitConnection, prior)
@@ -789,7 +780,7 @@ public class PostgresAgentStorage private constructor(
                             val validated = try {
                                 val ids = parsed.getValue(draft).getOrThrow()
                                 if (ids.isEmpty()) emptyList() else validateWaitTargets(
-                                    ids, builtinAuthorizer(locked), checkNotNull(targetLocks),
+                                    PostgresAgentTransactions, ids, builtinAuthorizer(locked), checkNotNull(targetLocks),
                                 )
                             } catch (error: DynamicEventException) {
                                 return@map PendingInvalidToolCall(
@@ -897,7 +888,7 @@ public class PostgresAgentStorage private constructor(
                 ),
             )
         }
-        val ref = allocateTerminalRef(schema, creator = agentId)
+        val ref = allocateTerminalRef(PostgresAgentTransactions, schema, creator = agentId)
         val bound = existing.copy(terminalId = ref, dispatchTicket = dispatchTicket)
         val updated = previous.toMutableList().apply { this[position] = bound }
         val index = nextIndex(tailUnsafe(sqlAgentId))
@@ -1043,6 +1034,7 @@ public class PostgresAgentStorage private constructor(
             } else {
                 when (
                     val res = resolveWaitInTx(
+                        agents = PostgresAgentTransactions,
                         schema = schema,
                         wait = wait,
                         lockedEvents = lockedEvents,
@@ -1575,8 +1567,8 @@ public class PostgresAgentStorage private constructor(
         AskUserCreation(entry, created = eventId != null)
     }
 
-    internal suspend fun createAskWithAttachment(
-        source: PostgresDatabase,
+    override suspend fun createAskWithAttachment(
+        source: EventDatabase,
         questions: RequestUserInputArgs,
         expectedRevertClock: RevertClock?,
         attach: JdbcTransaction.(AskUserEntry, RevertClock, String) -> CreatedAskWithCreatorWait,
@@ -1666,6 +1658,7 @@ public class PostgresAgentStorage private constructor(
         val eventId = DynamicEventId.Resolved(agentId, locked.revertClock, askId).encode()
         val ownerForDelivery = agentId.takeIf { entry.deliveryMode == AskUserDeliveryMode.SteerTurn }
         emitDynamicEventInTx(
+            agents = PostgresAgentTransactions,
             schema = schema,
             eventId = eventId,
             payload = DynamicEventRecordPayload(
@@ -1791,10 +1784,10 @@ public class PostgresAgentStorage private constructor(
             for (w in lockedOldWaits.values.sortedBy { it.awaitId.value }) {
                 if (w.resultJson == null) {
                     val outcome: EventOutcome = if (w.mode == EventWaitMode.AskCreator && w.askId != null) {
-                        val eventId = DynamicEventId.Resolved(agentId, locked.revertClock, w.askId).encode()
+                        val eventId = DynamicEventId.Resolved(agentId, locked.revertClock, checkNotNull(w.askId)).encode()
                         val resolvedRow = updatedAskEvents[eventId] ?: lockedEvents[eventId]
                         if (resolvedRow?.occurredAt != null && resolvedRow.payloadJson != null) {
-                            EventOutcome.Occurred(resolvedRow.eventId, resolvedRow.occurredAt, resolvedRow.payloadJson, ownerAgentId = null)
+                            EventOutcome.Occurred(resolvedRow.eventId, resolvedRow.occurredAt, checkNotNull(resolvedRow.payloadJson), ownerAgentId = null)
                         } else {
                             EventOutcome.DeliveryFailed("REVERTED")
                         }

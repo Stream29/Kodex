@@ -14,6 +14,7 @@ kotlin {
                 api(project(":acp-contract"))
                 api(project(":app-rpc-protocol"))
                 api(project(":agent-core-history"))
+                api(project(":eventbus-contract"))
                 api(project(":agent-core-turn"))
                 api(project(":agent-core-context-settings"))
                 api(project(":mcp-contract"))

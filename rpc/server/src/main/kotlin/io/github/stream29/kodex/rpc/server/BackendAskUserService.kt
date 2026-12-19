@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.server
 
-import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
 import io.github.stream29.kodex.agentsession.contract.AskUserApplicationService
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
@@ -32,7 +31,7 @@ import kotlinx.coroutines.withContext
 internal class BackendAskUserService(
     private val access: AgentAccess,
     private val sessions: SessionApplicationService,
-    private val transaction: AskUserAnswerTransaction,
+    private val clock: kotlin.time.Clock,
     private val turnStore: TurnStore,
     private val invocations: AgentInvocationVerifier,
     private val onNotification: (Notification) -> Unit,
@@ -155,9 +154,9 @@ internal class BackendAskUserService(
         if (!access.record(agentId).isAnsweredBy(caller)) {
             forbidden("Only the user may answer a root Agent, and only the direct parent may answer a subagent.")
         }
-        val storage = access.storage(agentId)
+        val storage = access.mutableStorage(agentId)
         val answered = try {
-            transaction.answer(storage, askId, response, expectedRevertClock)
+            storage.answerAskUser(askId, response, clock.now(), expectedRevertClock = expectedRevertClock)
         } catch (_: AskUserEntryNotFound) {
             throw AskAnswerRejected(alreadyAnswered = false)
         } catch (_: AskUserAlreadyAnswered) {

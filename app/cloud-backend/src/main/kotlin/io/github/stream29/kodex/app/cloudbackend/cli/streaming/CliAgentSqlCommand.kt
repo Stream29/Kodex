@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.streaming
 
-import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
+import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
 import io.github.stream29.kodex.app.cloudbackend.cli.core.cliUsage

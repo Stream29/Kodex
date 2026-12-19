@@ -8,7 +8,7 @@ dependencies {
     api(project(":rpc-client"))
     api(project(":openai-client"))
     api(project(":app-backend-settings"))
-    api(project(":agent-eventbus"))
+    api(project(":eventbus-contract"))
     api(project(":agent-schedule-contract"))
     implementation(project(":scheduler-contract"))
     api(project(":agent-session-contract"))

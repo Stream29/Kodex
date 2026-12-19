@@ -6,32 +6,18 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentTransactions
+import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
-import io.github.stream29.kodex.agentstorage.cleanmodels.encode
-import io.github.stream29.kodex.agentstorage.cleanmodels.parseDynamicEventIdOrNull
+import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.agentstorage.postgres.LockOrderDriftException
+import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.RowLockMode
-import io.github.stream29.kodex.agentstorage.postgres.TreeLockMode
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeLocks
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventAuthScope
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventBody
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventJson
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventRecordPayload
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EmitDynamicEventResult
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.TerminalPreparingPayload
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.confirmTerminalStartedInTx
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.emitDynamicEventInTx
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.lockDynamicEventsAscending
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.retireEventsInStrictOrder
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.scanExpiredTerminalPreparingTickets
 import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
-import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
-import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -675,6 +661,7 @@ internal class EnvironmentTerminalStore(
                         val authRootId = lockedOwner?.rootAgentId ?: event.rootAgentId?.let(::AgentId)
                         val pgNow = pgClockTimestamp()
                         emitDynamicEventInTx(
+                            agents = PostgresAgentTransactions,
                             schema = database.config.schema,
                             eventId = eventId,
                             payload = DynamicEventRecordPayload(
@@ -811,6 +798,7 @@ internal class EnvironmentTerminalStore(
                     if (!freezePreparingTicket(parsed.ref, ticket.payload.dispatchTicket)) continue
                     val didRetire = database.suspendTransactionRetryingDrift(dispatcher) {
                         retireEventsInStrictOrder(
+                            agents = PostgresAgentTransactions,
                             schema = database.config.schema,
                             retiringEventIds = setOf(ticket.eventId),
                             reason = "TERMINAL_PREPARING_EXPIRED",
@@ -1662,6 +1650,7 @@ internal suspend fun retireTerminalPreparingInPg(
     if (!markedExpired) return false
     return database.suspendTransactionRetryingDrift(dispatcher) {
         retireEventsInStrictOrder(
+            agents = PostgresAgentTransactions,
             schema = database.config.schema,
             retiringEventIds = setOf(eventId),
             reason = reason,

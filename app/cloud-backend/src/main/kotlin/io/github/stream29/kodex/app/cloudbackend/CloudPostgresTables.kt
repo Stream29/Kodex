@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.agentstorage.postgres.instantWithTimeZone
+import io.github.stream29.kodex.eventbus.postgres.instantWithTimeZone
 import org.jetbrains.exposed.v1.core.Table
 
 // DML mappings only. The versioned PostgreSQL schema owns constraints and indexes.

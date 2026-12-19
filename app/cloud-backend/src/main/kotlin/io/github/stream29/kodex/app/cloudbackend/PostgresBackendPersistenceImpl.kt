@@ -9,12 +9,11 @@ import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpClientConfigStore
 import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
 import io.github.stream29.kodex.acp.backend.PostgresAcpClientConfigStore
-import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
+import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreHandle
-import io.github.stream29.kodex.agenteventbus.postgresAskUserAnswerTransaction
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.FireScheduleJob
+import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
 import io.github.stream29.kodex.agentschedule.postgres.bindScheduleJob
 import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
@@ -25,11 +24,7 @@ import io.github.stream29.kodex.agentsession.postgres.SessionGroupNonces
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.PostgresListenHub
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.bindDynamicEventJobs
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.defaultAcpControlEncoder
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.ensureCollectEventsJobScheduled
-import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
+import io.github.stream29.kodex.eventbus.contract.defaultAcpControlEncoder
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
@@ -241,7 +236,7 @@ public suspend fun createPostgresBackendPersistence(
         },
         externalWakeups = listenHub.schedulerWakeups,
     ) {
-        bindDynamicEventJobs(schema = database.config.schema, acpControlEncoder = ::defaultAcpControlEncoder)
+        bindDynamicEventJobs(agents = database.agentLocks, schema = database.config.schema, acpControlEncoder = ::defaultAcpControlEncoder)
         bindScheduleJob(schema = database.config.schema)
     }
     return PostgresBackendPersistence(
@@ -295,7 +290,6 @@ internal class PostgresBackendPersistence(
     override val sessionRepository: KodexSessionRepository = sessions
     override val scheduleRepository: ScheduleRepository = schedules
     override val runnerFailure: CompletableDeferred<Throwable> = CompletableDeferred()
-    override val answerTransaction = postgresAskUserAnswerTransaction(clock = dependencies.clock)
     override val invocationVerifier = AgentInvocationVerifier { agentId, invocationId ->
         val hub = environmentBridge.currentHub() ?: return@AgentInvocationVerifier false
         val liveness = AgentCliHostLiveness(

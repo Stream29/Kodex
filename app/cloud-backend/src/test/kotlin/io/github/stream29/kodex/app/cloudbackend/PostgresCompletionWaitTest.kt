@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentTransactions
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
@@ -16,9 +17,9 @@ import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
-import io.github.stream29.kodex.agentstorage.cleanmodels.encode
+import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -42,16 +43,16 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventAuthorizer
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventBody
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventJson
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventRecordPayload
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventAwaitAttachmentStore
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.RegisterExternalWaitResult
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WakeupOutboxWorker
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.collectExpiredEventsAndAwaitsInTx
+import io.github.stream29.kodex.eventbus.contract.DynamicEventAuthorizer
+import io.github.stream29.kodex.eventbus.contract.DynamicEventBody
+import io.github.stream29.kodex.eventbus.contract.DynamicEventJson
+import io.github.stream29.kodex.eventbus.contract.DynamicEventRecordPayload
+import io.github.stream29.kodex.eventbus.postgres.EventAwaitAttachmentStore
+import io.github.stream29.kodex.eventbus.contract.RegisterExternalWaitResult
+import io.github.stream29.kodex.eventbus.postgres.WakeupOutboxWorker
+import io.github.stream29.kodex.eventbus.postgres.collectExpiredEventsAndAwaitsInTx
 import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
-import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
+import io.github.stream29.kodex.eventbus.postgres.pgClockTimestamp
 import io.github.stream29.kodex.agentstorage.postgres.readAgentState
 import io.github.stream29.kodex.agentstorage.postgres.settleAgentStop
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
@@ -110,7 +111,7 @@ private fun EventOutcome?.completion(expected: StableAgentCompleted): String {
 private class CompletionFixture(val db: PostgresDatabase, val storage: PostgresAgentStorage) {
     private val waits = EventAwaitAttachmentStore(db)
 
-    suspend fun register() = waits.registerExternalWait(
+    suspend fun register() = waits.awaitExternal(
         principal = "observer", rawEventIds = listOf(completed), timeoutDuration = null,
         authorizer = DynamicEventAuthorizer { _, _, _, agent -> agent == child },
         attachHandle = UUID.randomUUID().toString(),
@@ -360,7 +361,7 @@ val postgresCompletionWaitTest by testSuite(
             val original = assertIs<RegisterExternalWaitResult.ImmediateResult>(register()).outcome.completion(firstResult)
             db.transaction {
                 exec("DELETE FROM pg_wakeup_outbox WHERE agent_id = 1")
-                collectExpiredEventsAndAwaitsInTx(pgClockTimestamp() + 2.days)
+                collectExpiredEventsAndAwaitsInTx(PostgresAgentTransactions, pgClockTimestamp() + 2.days)
             }
             assertEquals(0, count("SELECT count(*) FROM dynamic_events WHERE event_id = '$original'"))
             val run = storage.beginTurn().second

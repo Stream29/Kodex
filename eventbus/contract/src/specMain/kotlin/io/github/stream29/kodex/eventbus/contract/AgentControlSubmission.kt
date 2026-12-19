@@ -1,0 +1,123 @@
+package io.github.stream29.kodex.eventbus.contract
+
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentturn.contract.*
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlin.uuid.Uuid
+
+public interface AgentControlTargetPort {
+    public suspend fun exists(agentId: AgentId): Boolean
+    public suspend fun currentRevertClock(agentId: AgentId): RevertClock?
+}
+
+/** Queue ingress only. The worker owns execution and publishes failures to the live error stream. */
+public class AgentControlSubmission(
+    private val agents: AgentControlTargetPort,
+    private val store: TurnStore,
+    private val checkAdmission: () -> Unit = {},
+) {
+    /** Wraps queue admission, for example to attach server-generated trace context. */
+    public var observeEnqueue: ControlEnqueueObserver? = null
+
+    public suspend fun targetEpoch(agentId: AgentId): RevertClock? =
+        agents.currentRevertClock(agentId)
+
+    @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+    internal suspend fun submitSteer(agentId: AgentId, event: AgentCommit.Steerable) {
+        checkAgent(agentId)
+        val epoch = targetEpoch(agentId)
+        // The frontier read can suspend while the target is deleted.
+        checkAgent(agentId)
+
+        val command = TurnControl.Steer(Uuid.generateV7().toString(), epoch, listOf(event))
+        val scope = if (event is StableUserMessage) {
+            ControlDeduplicationScope.Client
+        } else {
+            ControlDeduplicationScope.System
+        }
+        check(admitControl(agentId, command, scope).isAccepted) { "Control command ID collision." }
+    }
+
+    /** Returns admission for [command]'s ID, not a settlement or proof of execution. */
+    public suspend fun submitControl(
+        agentId: AgentId,
+        command: TurnControl,
+        deduplicationScope: ControlDeduplicationScope = ControlDeduplicationScope.Client,
+    ): ControlAdmission {
+        checkAgent(agentId)
+        return admitControl(agentId, command, deduplicationScope)
+    }
+
+    /**
+     * Admits [command] for an Agent whose existence was already verified by the caller
+     * (such as `SessionApplicationService.admitInteractiveControl`), skipping a redundant
+     * [AgentControlTargetPort.exists] lookup while preserving admission checks, queue-observation
+     * stripping, and [observeEnqueue].
+     */
+    public suspend fun admitVerifiedControl(
+        agentId: AgentId,
+        command: TurnControl,
+        deduplicationScope: ControlDeduplicationScope = ControlDeduplicationScope.Client,
+    ): ControlAdmission {
+        checkAdmission()
+        return admitControl(agentId, command, deduplicationScope)
+    }
+
+    private suspend fun admitControl(
+        agentId: AgentId,
+        command: TurnControl,
+        deduplicationScope: ControlDeduplicationScope,
+    ): ControlAdmission {
+        when (command) {
+            is TurnControl.Compact -> requireNotNull(command.resume) { "Compact requires an explicit resume choice." }
+            is TurnControl.ReconfigureExecution -> requireNotNull(command.resume) { "Configuration requires an explicit resume choice." }
+            is TurnControl.ClearPending -> requireNotNull(command.resume) { "Clear pending requires an explicit resume choice." }
+            is TurnControl.Revert -> requireNotNull(command.resume) { "Revert requires an explicit resume choice." }
+            else -> Unit
+        }
+        // Caller-supplied propagation metadata is never trusted.
+        val clean = command.withQueueObservation(null, null)
+        val enqueue: suspend (TurnControl) -> ControlAdmission = {
+            store.enqueueControl(agentId, it, deduplicationScope)
+        }
+        return observeEnqueue?.enqueue(clean, enqueue) ?: enqueue(clean)
+    }
+
+    public fun observeControls(agentId: AgentId): Flow<ControlsSnapshot> = flow {
+        checkAgent(agentId)
+        emitAll(store.subscribeControls(agentId))
+    }
+
+    public fun observeTurnErrors(): Flow<AgentTurnError> = flow {
+        checkAdmission()
+        emitAll(store.subscribeTurnErrors())
+    }
+
+    public suspend fun stop(agentId: AgentId): StopResult {
+        checkAgent(agentId)
+        val leaseId = (store.getTurnState(agentId) as? TurnState.Active)?.leaseId
+        return store.signalCancel(agentId, leaseId, TurnStopReason.Cancelled)
+    }
+
+    public suspend fun stop(agentId: AgentId, expectedLeaseId: TurnLeaseId?, reason: TurnStopReason): StopResult {
+        checkAgent(agentId)
+        return store.signalCancel(agentId, expectedLeaseId, reason)
+    }
+
+    private suspend fun checkAgent(agentId: AgentId) {
+        checkAdmission()
+        require(agents.exists(agentId)) { "Agent $agentId does not exist." }
+    }
+}
+
+public fun interface ControlEnqueueObserver {
+    public suspend fun enqueue(
+        command: TurnControl,
+        write: suspend (TurnControl) -> ControlAdmission,
+    ): ControlAdmission
+}

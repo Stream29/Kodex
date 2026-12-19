@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.app.cloudbackend.RedisBoundedByteStream.Claim
-import io.github.stream29.kodex.app.cloudbackend.RedisBoundedByteStream.Endpoint
+import io.github.stream29.kodex.utils.redis.RedisBoundedByteStream.Claim
+import io.github.stream29.kodex.utils.redis.RedisBoundedByteStream.Endpoint
 import io.github.stream29.kodex.env.protocol.AgentFileTransferPathPrefix
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders

@@ -1,11 +1,12 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
+import io.github.stream29.kodex.eventbus.postgres.LockedAgentMetadata
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.insertWakeupOutboxInTx
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.ownerEventCommandId
+import io.github.stream29.kodex.eventbus.postgres.insertWakeupOutboxInTx
+import io.github.stream29.kodex.eventbus.contract.ownerEventCommandId
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection

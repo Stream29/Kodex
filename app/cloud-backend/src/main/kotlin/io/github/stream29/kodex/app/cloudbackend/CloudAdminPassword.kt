@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.utils.redis.RedisIpAttemptLimiter
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
@@ -153,7 +154,7 @@ internal class CloudPasswordAuth(
     redis: SharedRedisClient,
     namespace: String,
 ) {
-    private val limiter = CloudIpAttemptLimiter(redis, namespace, "password", 10, 5.minutes)
+    private val limiter = RedisIpAttemptLimiter(redis, namespace, "password", 10, 5.minutes)
     @Volatile private var bootstrapCodeHash = bootstrapCode?.let(::sha256Hex)
     private val hashPermits = Semaphore(4)
 

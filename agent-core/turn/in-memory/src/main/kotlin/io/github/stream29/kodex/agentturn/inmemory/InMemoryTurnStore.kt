@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentturn.inmemory
 
+import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -278,7 +279,7 @@ public class InMemoryTurnStore(
     private val nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
     private val dedupTtlMs: Long = 86_400_000L,
     private val onWakeup: ((AgentId) -> Unit)? = null,
-) : TurnStore {
+) : TurnStore, TimelineHeadBus {
     init {
         require(leaseTtlMs > 0L) { "leaseTtlMs must be positive." }
         require(claimTtlMs > 0L) { "claimTtlMs must be positive." }

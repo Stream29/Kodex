@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.eventbus.contract.TurnOutputStream
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
@@ -71,7 +73,7 @@ internal class RedisStreamingStore(
     private val retention: Duration = StreamingContentRetention,
     private val readFallbackInterval: Duration = 1.seconds,
     private val bus: RedisPubSubBus = redis.bus,
-) : StreamingLogBackend, AutoCloseable {
+) : StreamingLogBackend, TurnOutputStream<StreamingCursor, StreamingDelta, StreamingContentFrame, RedisTurnStreamAppendResult>, AutoCloseable {
     private val keyPrefix = keyPrefix.trimEnd(':')
     private val closed = CompletableDeferred<Unit>()
 
@@ -115,7 +117,7 @@ internal class RedisStreamingStore(
      * The producer retains [cursor] until success. Exact duplicates are idempotent; gaps,
      * conflicts, and lease/flow fencing are returned explicitly in a single Redis Lua RTT.
      */
-    suspend fun append(
+    override suspend fun append(
         agentId: AgentId,
         leaseId: TurnLeaseId,
         cursor: StreamingCursor,
@@ -156,7 +158,7 @@ internal class RedisStreamingStore(
         )
     }
 
-    fun follow(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> = flow {
+    override fun follow(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> = flow {
         val key = key(agentId, cursor)
         bus.withSubscription(wakeup(key), Channel.CONFLATED, BufferOverflow.SUSPEND, until = closed) { notifications ->
             // Subscribe before the high-water read; notifications carry no content or cursor.

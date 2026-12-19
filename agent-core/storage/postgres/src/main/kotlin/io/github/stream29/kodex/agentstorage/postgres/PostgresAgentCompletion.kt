@@ -1,21 +1,13 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
+import io.github.stream29.kodex.eventbus.contract.*
+import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
-import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.contract.executionPositionInGroup
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventAuthScope
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventBody
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventRecordPayload
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.emitDynamicEventInTx
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.ensurePendingDynamicEventInTx
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.insertWakeupOutboxInTx
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.lockDynamicEventsAscending
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.registerOwnerInterestInTx
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
@@ -81,7 +73,7 @@ internal fun JdbcTransaction.settleCompletionWaitersInTx(
     val current = jdbc.readEffectiveCompletion(source.agentId) ?: return
     // Pin a retained fact against GC before deciding whether to recreate it.
     if (lockDynamicEventsAscending(listOf(current.eventId))[current.eventId]?.isOccurred != true) {
-        emitDynamicEventInTx(schema, current.eventId, current.waitPayload(source), current.createdAt)
+        emitDynamicEventInTx(PostgresAgentTransactions, schema, current.eventId, current.waitPayload(source), current.createdAt)
     }
     jdbc.rebindCompletionWaiters(publicId, current.eventId)
 }
@@ -103,12 +95,12 @@ internal fun JdbcTransaction.publishCompletionInTx(
     val event = lockDynamicEventsAscending(listOf(eventId))[eventId]
     if (event?.isOccurred == true) return
     val parent = source.parentAgentId
-    if (parent != null) registerOwnerInterestInTx(eventId, ownerAgentId = parent, ownerEpoch = null)
+    val ledger: EventLedger = PostgresEventLedger(this, schema, PostgresAgentTransactions)
+    if (parent != null) ledger.registerOwnerInterest(eventId, ownerAgentId = parent, ownerEpoch = null)
     // Detach this cohort from the stable address before publishing. Future registrations
     // remain on the stable address and cannot be matched by delivery of this occurrence.
     jdbc.rebindCompletionWaiters(publicId, eventId)
-    emitDynamicEventInTx(
-        schema = schema,
+    ledger.emit(
         eventId = eventId,
         payload = completionPayload(source, eventId, outcome, reason, owner = parent),
         now = now,

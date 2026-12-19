@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.agenteventbus.ControlEnqueueObserver
+import io.github.stream29.kodex.eventbus.contract.ControlEnqueueObserver
 import io.github.stream29.kodex.agentstate.impl.TurnExecutionObservation
 import io.github.stream29.kodex.agentstate.impl.TurnExecutionObserver
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId

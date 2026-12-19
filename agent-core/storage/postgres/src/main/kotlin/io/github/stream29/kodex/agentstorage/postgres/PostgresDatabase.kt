@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
+import io.github.stream29.kodex.eventbus.postgres.EventDatabase
+import io.github.stream29.kodex.eventbus.postgres.AgentTxLockPort
 import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
 import kotlinx.coroutines.CancellationException
@@ -28,18 +30,22 @@ public class PostgresDatabase internal constructor(
     internal val appDataSource: HikariDataSource,
     internal val readOnlyDataSource: HikariDataSource?,
     internal val secrets: List<String>,
-) : AutoCloseable {
+) : EventDatabase, AutoCloseable {
+    override val agentLocks: AgentTxLockPort get() = PostgresAgentTransactions
+    override val schema: String get() = config.schema
+    override val poolSize: Int get() = config.appPool.maximumPoolSize
+
     private val virtualThreadDispatcher: ExecutorCoroutineDispatcher =
         Executors.newThreadPerTaskExecutor(
             Thread.ofVirtual().name("kodex-pg-vt-", 0).factory(),
         ).asCoroutineDispatcher()
 
     /** Managed Java 25 Virtual Thread dispatcher for blocking JDBC operations on this database. */
-    public val ioDispatcher: CoroutineDispatcher
+    override val ioDispatcher: CoroutineDispatcher
         get() = virtualThreadDispatcher
 
     /** App-role JDBC DataSource for direct SQL stores sharing this pool. */
-    public val jdbcDataSource: javax.sql.DataSource
+    override val jdbcDataSource: javax.sql.DataSource
         get() = appDataSource
 
     /** Maps a PostgreSQL/JDBC failure using this database's configured secret redaction list. */
@@ -86,13 +92,13 @@ public class PostgresDatabase internal constructor(
      * [block] is non-suspending so a checked-out HikariCP JDBC connection can never be held open
      * across an external coroutine suspension point.
      */
-    public suspend fun <T> suspendTransaction(block: JdbcTransaction.() -> T): T =
+    override suspend fun <T> suspendTransaction(block: JdbcTransaction.() -> T): T =
         suspendTransaction(ioDispatcher, block)
 
     /**
      * Suspends onto [dispatcher] and runs [block] inside a top-level ACID PostgreSQL [JdbcTransaction].
      */
-    public suspend fun <T> suspendTransaction(
+    override suspend fun <T> suspendTransaction(
         dispatcher: CoroutineDispatcher,
         block: JdbcTransaction.() -> T,
     ): T {

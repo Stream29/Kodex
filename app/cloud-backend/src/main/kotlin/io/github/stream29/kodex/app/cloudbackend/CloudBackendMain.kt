@@ -22,7 +22,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.canGrantReadOnlySqlRole
 import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.PostgresListenHub
+import io.github.stream29.kodex.eventbus.postgres.PostgresListenHub
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.verifyReadOnlySqlRole

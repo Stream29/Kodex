@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
+import io.github.stream29.kodex.backend.http.boundDiagnostic
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.opentelemetry.api.trace.SpanContext
 import kotlinx.serialization.json.buildJsonObject

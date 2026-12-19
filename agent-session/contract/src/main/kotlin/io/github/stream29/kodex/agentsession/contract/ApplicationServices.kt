@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentsession.contract
 
+import io.github.stream29.kodex.eventbus.contract.AgentControlTargetPort
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -53,7 +54,10 @@ public data class AgentCatalogItem(
 )
 
 /** Reads from durable sources without opening a session, attaching ACP or renewing residency. */
-public interface AgentReadService {
+public interface AgentReadService : AgentControlTargetPort {
+    override suspend fun exists(agentId: AgentId): Boolean = getAgentRecord(agentId) != null
+    override suspend fun currentRevertClock(agentId: AgentId): RevertClock? = getAgentStorage(agentId)?.currentHead()?.revertClock
+
     public suspend fun getAgentRecord(agentId: AgentId): StoredAgent?
     public suspend fun getAgentCwd(agentId: AgentId): AgentCwd?
     public suspend fun getAgentStorage(agentId: AgentId): KodexAgentStorage?
