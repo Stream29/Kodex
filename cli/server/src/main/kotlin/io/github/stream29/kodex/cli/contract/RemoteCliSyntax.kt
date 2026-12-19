@@ -15,7 +15,8 @@ private const val eventAwaitExamples =
         "kodex event await --event agent:43:completed"
 
 private const val eventAwaitHelp =
-    "Managed ACP requires --timeout. Wait for your own notifications by default; add --event for other targets, " +
+    "Managed ACP requires --timeout. Omit --event to wait for your own notifications or a pure timed delay/recheck; " +
+        "add --event for other targets, " +
         "including across Sessions. The host can interrupt the wait and deliver the event in the next prompt.\n\n" +
         "External scripts and spawned terminals require at least one --event. Omit --timeout to wait indefinitely. " +
         "Read the single JSON result even on exit 0: occurred, timed_out, retired or delivery_failed. " +
@@ -27,7 +28,8 @@ private const val eventAwaitHelp =
         "ask create/list/get: resolved_event_id (answer or cancellation)\n\n" +
         "Schedules deliver messages directly to the root Agent and cannot be awaited manually.\n\n" +
         "If disconnected before the first resume cursor, the outcome is unknown. Check the target's state before " +
-        "retrying. Do not poll with status, read or sleep.\n\n$eventAwaitExamples"
+        "retrying. Do not poll with status, read or sleep, and do not create a kodex schedule for waiting or " +
+        "delayed follow-up checks.\n\n$eventAwaitExamples"
 
 private val askCreateHelp = """
     A root Agent asks the user; a subagent asks only its direct parent. An Agent invocation can only create on its own Agent.
@@ -68,7 +70,7 @@ internal val cliGroupHelp: Map<List<String>, String> = mapOf(
     listOf("agent", "config") to "Read or change an Agent's execution configuration.",
     listOf("ask") to "Create, inspect, or answer structured user-input questions for an Agent.",
     listOf("environment") to "Inspect, connect, rename, or remove execution environments registered on the backend.",
-    listOf("event") to "Wait for terminal exits, Agent events, question resolutions or schedule triggers.",
+    listOf("event") to "Wait for terminal exits, Agent events, question resolutions or a timeout.",
     listOf("hook") to "Manage notification hooks.",
     listOf("mcp") to "Inspect, configure, authenticate, or reconnect MCP servers.",
     listOf("provider") to "Manage configured LLM and tool Providers (ChatGPT OAuth, Codex API, DeepSeek Responses, and Gemini Interactions).",
@@ -462,8 +464,11 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("label", "LABEL", "Optional unique label for a newly created ChatGPT OAuth Provider."),
         opt("relogin", "ID", "Re-authenticate an existing ChatGPT OAuth Provider ID instead of creating a new entry."),
     )) { exclusive("--label", "--relogin") },
-    CliLeaf(ScheduleCreate, "Create a persisted schedule with --description, --message or --file, and one trigger (--delay-seconds, --at or --cron).",
-        listOf(scheduleTarget) + scheduleText + scheduleTrigger) {
+    CliLeaf(ScheduleCreate, "Create a persisted scheduled task with --description, --message or --file, and one trigger (--cron, --at or --delay-seconds).",
+        listOf(scheduleTarget) + scheduleText + scheduleTrigger,
+        epilog = "Use only when the user wants a persisted scheduled task or timed reminder. " +
+            "Do not use schedules for in-turn waiting, retry backoff, or delayed follow-up checks; " +
+            "use the built-in await_event tool or kodex event await --timeout instead.") {
         required("--description")
         either("--message", "--file")
         either("--delay-seconds", "--at", "--cron")

@@ -42,6 +42,24 @@ class CliContractTest {
     }
 
     @Test
+    fun helpDistinguishesTimedWaitsFromUserRequestedSchedules() {
+        fun help(vararg path: String): String =
+            assertIs<CliParseResult.Help>(CliContract.parse(path.toList() + "--help")).text
+                .replace(Regex("\\s+"), " ")
+
+        val event = help("event")
+        assertTrue("question resolutions or a timeout" in event)
+        assertFalse("schedule triggers" in event)
+        val await = help("event", "await")
+        assertTrue("Omit --event to wait for your own notifications or a pure timed delay/recheck" in await)
+        assertTrue("do not create a kodex schedule for waiting or delayed follow-up checks" in await)
+        val create = help("schedule", "create")
+        assertTrue("Use only when the user wants a persisted scheduled task or timed reminder" in create)
+        assertTrue("Do not use schedules for in-turn waiting, retry backoff, or delayed follow-up checks" in create)
+        assertTrue("use the built-in await_event tool or kodex event await --timeout instead" in create)
+    }
+
+    @Test
     fun eventAwaitPreservesTargetsAndDefersCallerPolicyToBackend() {
         val targets = listOf("agent:1:stopped:2", "agent:3:stopped:4")
         val call = parsed("event", "await", "--event", targets[0], "--event=${targets[1]}",

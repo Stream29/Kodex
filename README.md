@@ -135,10 +135,10 @@ New Sessions and subagents cannot select or inherit a missing target.
 ### Schedules
 
 ```sh
-kodex schedule create --agent 12 --delay-seconds 300 --description 'Check the build' --message 'Inspect CI status and summarize failures.'
+kodex schedule create --agent 12 --cron 'CRON_TZ=Asia/Shanghai 0 9 * * 1-5' --description 'Weekday CI review' --message 'Inspect CI status and summarize failures.'
 kodex schedule list --agent 12
 kodex schedule list --all
-kodex schedule update 42 --cron 'CRON_TZ=Asia/Shanghai 0 9 * * 1-5' --description 'Weekday reminder' --message 'Run the daily review.'
+kodex schedule update 42 --delay-seconds 86400 --description 'Follow up tomorrow'
 kodex schedule update 42 --enabled false
 kodex schedule delete 42
 ```
@@ -157,7 +157,8 @@ or a trigger) and leaves omitted fields unchanged. Use exactly one of `--at`
 (`CRON_TZ=<IANA_ZONE> <5-field>`, such as `'CRON_TZ=Asia/Shanghai 0 9 * * 1-5'` or
 `'CRON_TZ=UTC 0 1 * * 1-5'`); bare 5-field expressions without `CRON_TZ=` are rejected.
 Schedules are statically delivered to the target root Session and cannot be manually
-awaited via `kodex event await`.
+awaited via `kodex event await`. Use schedules only for user-requested scheduled tasks
+or reminders, not for waiting or delayed checks during active work.
 
 The **Schedules** tool window on the left in Web and TUI shows enabled and paused
 schedules grouped by session, with a current-session filter. Open an entry to

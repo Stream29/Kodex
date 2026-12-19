@@ -14,6 +14,24 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val sharedKodexCliInstructionsTest by testSuite {
+    test("shared CLI separates waits from user schedules without naming native tools") {
+        val shared = renderSharedKodexCliInstructions()
+        assertTrue("Wait for any one event (ANY) or a timeout" in shared)
+        assertTrue("timed delay/recheck when `--event` is omitted" in shared)
+        assertTrue("do not create a `kodex schedule` to wait or delay a follow-up check" in shared)
+        assertTrue("Use only when the user wants a scheduled task or timed reminder" in shared)
+        assertTrue("not for waiting, retry backoff, or agent-initiated delayed triggers" in shared)
+        assertFalse("await_event" in shared)
+    }
+
+    test("built-in waits allow timed rechecks without scheduling") {
+        val runtime = renderBuiltInSessionRuntimeInstructions()
+        assertTrue("Omit `event_ids`" in runtime)
+        assertTrue("or for a pure timed wait/recheck" in runtime)
+        assertTrue("do not use `kodex schedule` or `sleep` for waiting or delayed follow-up checks" in runtime)
+        assertFalse("or schedule trigger" in runtime)
+    }
+
     test("turn instructions render as one ordered text with workspace context last") {
         val prefix = AgentContextPrefix(
             cwd = ".",
