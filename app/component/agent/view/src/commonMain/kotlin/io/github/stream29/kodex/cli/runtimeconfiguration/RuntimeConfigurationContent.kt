@@ -6,10 +6,8 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationVie
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuOption
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
-import io.github.stream29.kodex.app.runtimeconfiguration.formatResponsesTriggerLabel
 import io.github.stream29.kodex.app.runtimeconfiguration.projectRuntimeMenuControls
 import io.github.stream29.kodex.app.runtimeconfiguration.toMenuOptions
-import io.github.stream29.kodex.openai.*
 
 @Composable
 @Suppress("UNUSED_PARAMETER")
@@ -102,12 +100,3 @@ private fun RuntimeMenuOption.toEntry(
         supportingText = description,
     )
 }
-
-public actual fun runtimeConfigurationLabel(model: OpenAiModelId, reasoning: ReasoningEffort, tier: ServiceTier): String =
-    formatResponsesTriggerLabel(
-        providerLabel = null,
-        showProviderPrefix = false,
-        model = model,
-        reasoning = reasoning,
-        tier = tier,
-    )

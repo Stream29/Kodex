@@ -28,12 +28,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
-import io.github.stream29.kodex.app.runtimeconfiguration.acpOptionMetadata
-import io.github.stream29.kodex.app.runtimeconfiguration.resolveAcpOptionValue
+import io.github.stream29.kodex.app.runtimeconfiguration.projectRuntimeMenuControls
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
@@ -50,7 +48,6 @@ import io.github.stream29.kodex.cli.app.AgentStatusMetrics
 import io.github.stream29.kodex.cli.app.agentPageStatusMetrics
 import io.github.stream29.kodex.cli.app.formatCompactTokenCount
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMenuContent
-import io.github.stream29.kodex.cli.runtimeconfiguration.runtimeConfigurationLabel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
@@ -436,24 +433,29 @@ internal fun sessionExecutionPositionBadge(state: AgentStateValue, active: Boole
 internal fun ComposeBuiltInSessionHeader(
     sessionTitle: String?,
     inputs: AgentPageMeasureInputs,
-    acpConfigOptions: List<AcpConfigOption> = emptyList(),
     executionUnavailable: ExecutionUnavailableReason? = null,
     runtimeConfiguration: RuntimeConfigurationState? = null,
     agent: AgentViewModel? = null,
     sessionConfigExpanded: Boolean = false,
+    modelSummaryModifier: Modifier = Modifier,
 ) {
     if (sessionConfigExpanded) return
     val colors = MaterialTheme.colorScheme
     val mono = browserMonospaceFontFamily()
     val unavailable = if (agent != null) agent.executionUnavailable.collectAsState().value else executionUnavailable
     val runtime = if (agent != null) agent.runtimeConfiguration.state.collectAsState().value else runtimeConfiguration
+    val controls = if (agent != null) {
+        agent.runtimeConfiguration.controls.collectAsState().value
+    } else {
+        remember(runtime) { runtime?.let(::projectRuntimeMenuControls).orEmpty() }
+    }
     val cwd = inputs.settings.cwd
     val envDescriptor = inputs.environment?.takeIf { it.environmentId.value == cwd.environmentId }
     val locationLabel = if (cwd.path.isNotBlank()) {
         formatEnvironmentDirectory(envDescriptor.workspaceDisplayName(), sidebarDirectoryName(cwd.path))
     } else sessionTitle?.takeIf(String::isNotBlank) ?: "Session"
-    val runner = inputs.settings.runner
     val warningDetail = if (inputs.providerSelectionRequired) null else executionWarningDetail(unavailable, runtime)
+    val modelSummary = sessionHeaderModelLabel(controls, inputs.providerSelectionRequired, warningDetail)
 
     SessionHeaderFrame(
         left = {
@@ -489,40 +491,43 @@ internal fun ComposeBuiltInSessionHeader(
                     }
                 }
             }
-            val modelSummary = remember(runner, acpConfigOptions, runtime, inputs.providerSelectionRequired) {
-                if (inputs.providerSelectionRequired) "Select provider"
-                else sessionHeaderModelSummary(runner, acpConfigOptions, runtime)
-            }
-            if (warningDetail != null) {
-                val tooltip = rememberTooltipState(isPersistent = true)
-                val scope = rememberCoroutineScope()
-                TooltipBox(
-                    positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
-                    tooltip = { PlainTooltip { Text(warningDetail) } },
-                    state = tooltip,
-                    focusable = false,
-                ) {
-                    CompactTextButton(
-                        onClick = {
-                            if (tooltip.isVisible) tooltip.dismiss() else scope.launch { tooltip.show() }
-                        },
-                        modifier = Modifier.widthIn(max = 220.dp).semantics { stateDescription = warningDetail },
-                        colors = ButtonDefaults.textButtonColors(
-                            containerColor = colors.errorContainer,
-                            contentColor = colors.onErrorContainer,
-                        ),
-                    ) { Text(modelSummary, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            if (modelSummary != null) {
+                if (warningDetail != null) {
+                    val tooltip = rememberTooltipState(isPersistent = true)
+                    val scope = rememberCoroutineScope()
+                    TooltipBox(
+                        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
+                        tooltip = { PlainTooltip { Text(warningDetail) } },
+                        state = tooltip,
+                        focusable = false,
+                    ) {
+                        CompactTextButton(
+                            onClick = {
+                                if (tooltip.isVisible) tooltip.dismiss() else scope.launch { tooltip.show() }
+                            },
+                            modifier = modelSummaryModifier.semantics {
+                                testTag = "session-header-model-summary"
+                                stateDescription = warningDetail
+                            },
+                            colors = ButtonDefaults.textButtonColors(
+                                containerColor = colors.errorContainer,
+                                contentColor = colors.onErrorContainer,
+                            ),
+                        ) { Text(modelSummary, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    }
+                } else {
+                    ToolWindowTooltip(modelSummary) {
+                        Text(
+                            modelSummary,
+                            modifier = modelSummaryModifier.semantics { testTag = "session-header-model-summary" },
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = mono,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
-            } else {
-                Text(
-                    modelSummary,
-                    modifier = Modifier.widthIn(max = 220.dp),
-                    style = MaterialTheme.typography.labelMedium,
-                    fontFamily = mono,
-                    color = colors.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
             }
         },
     )
@@ -719,37 +724,16 @@ private fun executionWarningDetail(
     }
 }
 
-private fun RuntimeConfigurationState.acpClientName(clientConfigId: String): String? =
-    (runner as? RuntimeRunnerConfiguration.Acp)?.takeIf { it.clientConfigId == clientConfigId }
-        ?.clientName?.takeIf(String::isNotBlank)
-        ?: acpClients.firstOrNull { it.id == clientConfigId }?.name?.takeIf(String::isNotBlank)
-
-internal fun sessionHeaderModelSummary(
-    runner: AgentRunnerSettings,
-    acpConfigOptions: List<AcpConfigOption>,
-    runtimeConfiguration: RuntimeConfigurationState? = null,
-): String = if (runtimeConfiguration?.runner is RuntimeRunnerConfiguration.Unselected) "Select provider" else when (runner) {
-    is AgentRunnerSettings.Responses -> runtimeConfigurationLabel(
-        runner.providerConfig.model, runner.reasoning.effort, runner.providerConfig.serviceTier,
-    )
-    is AgentRunnerSettings.Gemini -> runner.providerConfig.model.value
-    is AgentRunnerSettings.Acp -> {
-        val id = runner.providerConfig.clientConfigId
-        val client = runtimeConfiguration?.acpClients?.firstOrNull { it.id == id }
-        val live = acpConfigOptions.ifEmpty {
-            (runtimeConfiguration?.runner as? RuntimeRunnerConfiguration.Acp)
-                ?.takeIf { it.clientConfigId == id }?.configOptions.orEmpty()
-        }
-        val primary = acpOptionMetadata(client?.cachedConfigOptions.orEmpty(), runner.lastKnownConfigOptions, live)
-            .firstOrNull { it.category == "model" }
-        primary?.let { opt ->
-            val effectiveValue = resolveAcpOptionValue(
-                opt, runner.providerConfig.configOverrides, client?.defaults.orEmpty(), runner.lastKnownConfigOptions, live,
-            )
-            opt.options.firstOrNull { it.value == effectiveValue }?.name?.takeIf(String::isNotBlank)
-        } ?: runtimeConfiguration?.acpClientName(id) ?: "Provider"
-    }
-}
+internal fun sessionHeaderModelLabel(
+    controls: List<RuntimeMenuControl>,
+    providerSelectionRequired: Boolean,
+    warningDetail: String?,
+): String? = controls.firstOrNull { it.id == RuntimeMenuControl.ProviderModelId }
+    ?.triggerLabel
+    ?.takeIf(String::isNotBlank)
+    ?: if (providerSelectionRequired) "Select provider"
+    else if (warningDetail != null) "Provider"
+    else null
 
 private const val AcpCompactHelp =
     "Uses native /compact in the current external session when the ACP client supports it. Otherwise, Kodex summarizes locally and starts a new external session."

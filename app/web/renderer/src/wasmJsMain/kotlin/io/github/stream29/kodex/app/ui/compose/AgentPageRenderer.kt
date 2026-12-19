@@ -22,7 +22,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
@@ -48,7 +47,6 @@ internal fun rememberComposeAgentPageRenderer(
     onOpenStreamingHistoryContextMenu: ((generation: Long, item: HistoryStreamingItem.Output, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
     sessionTitle: String? = null,
     onCancel: (() -> Unit)? = null,
-    acpConfigOptions: List<AcpConfigOption> = emptyList(),
     executionUnavailable: ExecutionUnavailableReason? = null,
     runtimeConfiguration: RuntimeConfigurationState? = null,
     agent: AgentViewModel? = null,
@@ -56,7 +54,6 @@ internal fun rememberComposeAgentPageRenderer(
 ): AgentPageRenderer {
     val currentTitle = rememberUpdatedState(sessionTitle)
     val currentCancel = rememberUpdatedState(onCancel)
-    val currentAcpOptions = rememberUpdatedState(acpConfigOptions)
     val currentUnavailable = rememberUpdatedState(executionUnavailable)
     val currentRuntimeConfiguration = rememberUpdatedState(runtimeConfiguration)
     val currentConfigExpanded = rememberUpdatedState(sessionConfigExpanded)
@@ -70,7 +67,6 @@ internal fun rememberComposeAgentPageRenderer(
             onOpenStreamingHistoryContextMenu = onOpenStreamingHistoryContextMenu,
             sessionTitle = currentTitle,
             onCancel = currentCancel,
-            acpConfigOptions = currentAcpOptions,
             executionUnavailable = currentUnavailable,
             runtimeConfiguration = currentRuntimeConfiguration,
             agent = agent,
@@ -87,7 +83,6 @@ private class ComposeAgentPageRenderer(
     private val onOpenStreamingHistoryContextMenu: ((Long, HistoryStreamingItem.Output, ApplicationHistoryMenuPlacement) -> Unit)?,
     private val sessionTitle: State<String?>,
     private val onCancel: State<(() -> Unit)?>,
-    private val acpConfigOptions: State<List<AcpConfigOption>>,
     private val executionUnavailable: State<ExecutionUnavailableReason?>,
     private val runtimeConfiguration: State<RuntimeConfigurationState?>,
     private val agent: AgentViewModel?,
@@ -124,7 +119,6 @@ private class ComposeAgentPageRenderer(
                 ComposeBuiltInSessionHeader(
                     sessionTitle = sessionTitle.value,
                     inputs = inputs,
-                    acpConfigOptions = acpConfigOptions.value,
                     executionUnavailable = executionUnavailable.value,
                     runtimeConfiguration = runtimeConfiguration.value,
                     agent = agent,

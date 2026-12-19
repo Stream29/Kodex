@@ -5,7 +5,6 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationSta
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
-import io.github.stream29.kodex.openai.*
 
 /** Renderer presentation only; keys preserve provider/model/effort/tier or ACP option identity. */
 public sealed interface RuntimeMenuEntry {
@@ -80,6 +79,3 @@ public expect fun runtimeConfigurationMenu(
     state: RuntimeConfigurationState,
     onSelect: (RuntimeMenuSelection) -> Unit,
 ): RuntimeConfigurationMenu?
-
-/** Exact trigger text, also shared with Native host measurements. Only Default omits its suffix. */
-public expect fun runtimeConfigurationLabel(model: OpenAiModelId, reasoning: ReasoningEffort, tier: ServiceTier): String
