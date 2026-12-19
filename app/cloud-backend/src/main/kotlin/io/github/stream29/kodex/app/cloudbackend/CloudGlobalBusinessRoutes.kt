@@ -6,8 +6,7 @@ import io.github.stream29.kodex.agentschedule.ScheduleService
 import io.github.stream29.kodex.agentsession.AgentOperationRejected
 import io.github.stream29.kodex.agentsession.SessionOperations
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
-import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
-import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
+import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentturn.contract.AgentTurnError
 import io.github.stream29.kodex.app.backend.persistence.InvalidFrontendSettings
@@ -283,16 +282,13 @@ internal suspend inline fun <T> globalOutcome(call: () -> T): T = try {
 } catch (failure: AskAnswerRejected) {
     val code = when {
         failure.alreadyAnswered -> BusinessErrorCode.ASK_ALREADY_ANSWERED
-        failure.alreadyCancelled -> BusinessErrorCode.ASK_ALREADY_CANCELLED
-        else -> BusinessErrorCode.ASK_NOT_FOUND
+        else -> BusinessErrorCode.ASK_UNAVAILABLE
     }
     rejectBusiness(code, cause = failure)
-} catch (failure: AskUserEntryNotFound) {
-    rejectBusiness(BusinessErrorCode.ASK_NOT_FOUND, cause = failure)
+} catch (failure: AskUserUnavailable) {
+    rejectBusiness(BusinessErrorCode.ASK_UNAVAILABLE, cause = failure)
 } catch (failure: AskUserAlreadyAnswered) {
     rejectBusiness(BusinessErrorCode.ASK_ALREADY_ANSWERED, cause = failure)
-} catch (failure: AskUserAlreadyCancelled) {
-    rejectBusiness(BusinessErrorCode.ASK_ALREADY_CANCELLED, cause = failure)
 } catch (failure: DynamicEventException) {
     if (failure.code == DynamicEventErrorCode.GenerationExhausted) {
         rejectBusiness(BusinessErrorCode.GENERATION_EXHAUSTED, cause = failure)

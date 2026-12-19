@@ -33,7 +33,6 @@ import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.GlobalOperationRejected
 import io.github.stream29.kodex.eventbus.contract.CatalogRefreshBus
-import io.github.stream29.kodex.eventbus.contract.ownerEventCommandId
 import io.github.stream29.kodex.eventbus.postgres.pgClockTimestamp
 import io.github.stream29.kodex.eventbus.postgres.scheduleFireJobRef
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -98,12 +97,11 @@ private class ScheduleFixture(
 
     fun deliveries(): List<TurnControl.Steer> = db.transaction {
         (connection.connection as Connection).createStatement().use { statement ->
-            statement.executeQuery("SELECT event_id, command_id, payload_json FROM pg_wakeup_outbox ORDER BY id").use { rows ->
+            statement.executeQuery("SELECT command_id, payload_json FROM pg_wakeup_outbox ORDER BY id").use { rows ->
                 buildList {
                     while (rows.next()) {
-                        assertNull(rows.getString(1))
-                        val command = TurnControlJson.decodeFromString(TurnControl.serializer(), rows.getString(3))
-                        assertEquals(command.commandId, rows.getString(2))
+                        val command = TurnControlJson.decodeFromString(TurnControl.serializer(), rows.getString(2))
+                        assertEquals(command.commandId, rows.getString(1))
                         add(assertIs<TurnControl.Steer>(command))
                     }
                 }
@@ -213,7 +211,7 @@ val postgresScheduleRepositoryTest by testSuite(
             val steer = deliveries().single()
             assertEquals(StableScheduleEvent(id, "label", body), steer.events.single())
             assertEquals(root, steer.ownerAgentId)
-            assertEquals(RevertClock(1), steer.targetEpoch)
+            assertEquals(RevertClock(0), steer.targetEpoch)
             assertEquals("schedule:$id:fire:1", steer.sourceEventId)
             assertNull(schedules.get(id))
             assertNull(job(id))
@@ -259,10 +257,10 @@ val postgresScheduleRepositoryTest by testSuite(
             for ((index, command) in commands.withIndex()) {
                 val source = "schedule:$id:fire:${index + 1}"
                 assertEquals(source, command.sourceEventId)
-                assertEquals(ownerEventCommandId(source, root), command.commandId)
+                assertEquals(source, command.commandId)
             }
             db.transaction {
-                exec("SELECT fire_seq, (SELECT count(*) FROM dynamic_events) FROM schedules WHERE schedule_id = $id") { rows ->
+                exec("SELECT fire_seq, (SELECT count(*) FROM pending_events) FROM schedules WHERE schedule_id = $id") { rows ->
                     assertTrue(rows.next())
                     assertEquals(2L, rows.getLong(1))
                     assertEquals(0L, rows.getLong(2))

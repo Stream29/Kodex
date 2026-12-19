@@ -131,7 +131,6 @@ public class CliHandlers {
     internal var createAskAndWait: CliHandler? = null
     internal var addMcpWithOAuth: CliHandler? = null
     internal var resumeTerminal: (suspend CliContext.(CliResumeCursor.TerminalFollow) -> CliResult)? = null
-    internal var resumeEvent: (suspend CliContext.(CliResumeCursor.EventAwait) -> CliResult)? = null
     internal var resumeOAuth: (suspend CliContext.(CliResumeCursor.OAuthAttempt) -> CliResult)? = null
 
     internal fun command(id: CliCommandId, handler: CliHandler) {
@@ -153,7 +152,6 @@ public class CliHandlers {
     internal suspend fun resume(context: CliContext, cursor: CliResumeCursor): CliResult =
         when (cursor) {
             is CliResumeCursor.TerminalFollow -> resumeTerminal?.invoke(context, cursor)
-            is CliResumeCursor.EventAwait -> resumeEvent?.invoke(context, cursor)
             is CliResumeCursor.OAuthAttempt -> resumeOAuth?.invoke(context, cursor)
         } ?: cliBusinessFailure(BusinessErrorCode.UNAVAILABLE)
 }

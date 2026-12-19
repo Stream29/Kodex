@@ -17,7 +17,7 @@ dependencies {
     api(project(":environment-host"))
     api(project(":terminal"))
     api(project(":auth"))
-    api(project(":tool-await-event-backend"))
+    api(project(":eventbus-postgres"))
     api(project(":tool-request-user-input-backend"))
     implementation(project(":utils-rpc-exception"))
     implementation(project(":openai-model-catalog"))

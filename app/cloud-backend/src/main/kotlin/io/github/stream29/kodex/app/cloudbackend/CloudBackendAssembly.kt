@@ -62,7 +62,8 @@ import io.github.stream29.kodex.backend.http.globalRejection
 import io.github.stream29.kodex.cli.server.core.CliMediaGateway
 import io.github.stream29.kodex.cli.server.core.DaemonCliMediaFiles
 import io.github.stream29.kodex.cli.server.core.createCliCoreEngine
-import io.github.stream29.kodex.cli.server.streaming.CliEventWaits
+import io.github.stream29.kodex.app.backend.persistence.PostgresEventWaits
+import io.github.stream29.kodex.app.backend.persistence.PostgresTerminalEvents
 import io.github.stream29.kodex.cli.server.streaming.registerCliAgentSqlCommand
 import io.github.stream29.kodex.cli.server.streaming.registerCliAskWaitCommands
 import io.github.stream29.kodex.cli.server.streaming.registerCliEventAwaitCommand
@@ -80,7 +81,6 @@ import io.github.stream29.kodex.environment.host.OnShellsDiscovered
 import io.github.stream29.kodex.environment.host.runAgentWebSocketSession
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
-import io.github.stream29.kodex.eventbus.postgres.AskAttachmentWriter
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
 import io.github.stream29.kodex.mcp.impl.McpLogin
@@ -102,7 +102,6 @@ import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.shell.withDetectedShells
 import io.github.stream29.kodex.terminal.TerminalService
 import io.github.stream29.kodex.terminal.TerminalShellPort
-import io.github.stream29.kodex.tool.requestuserinput.AskWaits
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.redis.RedisIpAttemptLimiter
@@ -138,16 +137,12 @@ import kotlinx.coroutines.cancelAndJoin as cancelJobAndJoin
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 /** One assembly per server lifetime. Retain acquired resources even if a later constructor fails. */
 internal class CloudBackendAssembly(
@@ -404,10 +399,9 @@ internal class CloudBackendAssembly(
                 val backgroundScope = supervisorChildScope()
                 // Only a lost environment connection is generation-wide. One ACP process exit is handled by its transport.
                 activeHub.channel.onAcpEnvironmentDisconnected = acpBridges::onEnvironmentDisconnected
-                val attachmentPolicy = WaitAttachmentPolicy()
-                val attachmentStore = EventAwaitAttachmentStore(database, attachmentPolicy)
                 val sharedListenHub = persistence.listenHub
-                val terminalEvents = PostgresTerminalEvents(database, sharedListenHub.dynamicEventWakeups)
+                val waits = PostgresEventWaits(database, sharedListenHub, environmentTerminalStore::hasPendingExit)
+                val terminalEvents = PostgresTerminalEvents(database, waits)
                 val terminalOperations = TerminalService(
                     HubTerminalEnvironment(activeHub), TerminalShellPort(shellCatalog.resolver::lowerLaunch),
                     environmentTerminalStore, terminalEvents,
@@ -431,20 +425,13 @@ internal class CloudBackendAssembly(
                 )
                 val cliMedia = CliMediaGateway(cliBackend, DaemonCliMediaFiles(activeHub.channel))
                 val cliEngine = createCliCoreEngine(cliBackend, media = cliMedia, configureStreaming = {
-                    val waits = CliEventWaits(
-                        attachmentStore, turnStore, cliDrain.draining, sharedListenHub.dynamicEventWakeups,
-                        attachmentPolicy.heartbeatLease, acpBridges = acpBridges,
+                    registerCliEventAwaitCommand(
+                        database, turnStore,
                         isAcpRunner = { cliBackend.readAgentSnapshot(it).settings.runner is AgentRunnerSettings.Acp },
+                        awaitExternal = waits::await,
                     )
-                    registerCliEventAwaitCommand(waits)
                     registerCliTerminalFollowCommand(environmentTerminalStore)
-                    val askWaits = AskWaits(asks, attachmentStore) { storage, questions, principal, invocation, handle, epoch ->
-                        attachmentStore.createAskUserWithCreatorWait(
-                            storage as? AskAttachmentWriter ?: io.github.stream29.kodex.backend.http.rejectBusiness(BusinessErrorCode.UNAVAILABLE),
-                            questions, principal, invocation, handle, epoch,
-                        )
-                    }
-                    registerCliAskWaitCommands(askWaits, waits) { globalOutcome { it() } }
+                    registerCliAskWaitCommands(asks)
                     registerCliOAuthCommands(cliBackend)
                     registerCliImageCommand(cliMedia) { agentId, arguments ->
                         if (agentId == null) admission.run {
@@ -559,8 +546,6 @@ internal class CloudBackendAssembly(
 
                 var turnWorkerScope: CoroutineScope? = null
                 var turnExecutionScope: CoroutineScope? = null
-                var attachmentSweepJob: Job? = null
-                var waitConsumer: DynamicEventWaitConsumer? = null
                 var outboxWorker: WakeupOutboxWorker? = null
                 var terminalBridgeJob: Job? = null
                 var unclosedTurnScannerJob: Job? = null
@@ -577,31 +562,6 @@ internal class CloudBackendAssembly(
                     // Register in-process bounded notification hook dispatcher BEFORE readiness (§2.3.4).
                     notificationHookDispatcher.start()
                     backgroundScope.launch(CoroutineName("cloud-auth-prune")) { tokenStore.runExpiryCleanup() }
-                    attachmentSweepJob = backgroundScope.launch {
-                        val wakeups = sharedListenHub.dynamicEventWakeups
-                        while (isActive) {
-                            try {
-                                attachmentStore.sweepAttachmentsAndRetention(turnStore, onAskCancelled = { agentId, head ->
-                                    turnStore.publishHead(agentId, head)
-                                })
-                            } catch (failure: Exception) {
-                                currentCoroutineContext().ensureActive()
-                                serverLogger.warn(failure) { "Wait attachment sweep failed; retrying." }
-                            }
-                            withTimeoutOrNull(1.seconds) { wakeups.first() }
-                        }
-                    }
-                    waitConsumer = DynamicEventWaitConsumer(
-                        acpControlEncoder = ::defaultAcpControlEncoder,
-                        database = database,
-                        scope = backgroundScope,
-                        wakeups = sharedListenHub.dynamicEventWakeups,
-                        schedulerDeadLetters = persistence.schedulerDeadLetters,
-                        inspectOrphanWait = { inspectOrphanWait(database, turnStore, it) },
-                        onUnconsumedResolvedWait = { unconsumed ->
-                            formatUnconsumedWaitAlert(unconsumed)?.let { message -> serverLogger.error { message } }
-                        },
-                    )
                     val outboxAdmissionWindowMs = minOf(30_000L, (turnStore.deduplicationTtlMs / 2L).coerceAtLeast(1L))
                     // The worker uses its TurnStore-backed WakeupControlSink.
                     outboxWorker = WakeupOutboxWorker(
@@ -637,7 +597,7 @@ internal class CloudBackendAssembly(
                             serverLogger.debug { "business SSE capacity ${businessSubscriptions.snapshot()}" }
                         }
                     }
-                    terminalBridgeJob = environmentTerminalStore.startLeaseReaper(backgroundScope, terminalEvents, database) { env, ref ->
+                    terminalBridgeJob = environmentTerminalStore.startLeaseReaper(backgroundScope, terminalEvents) { env, ref ->
                         activeHub.dispatchTerminalKill(env, ref)
                     }
                     unclosedTurnScannerJob = startUnclosedTurnFallbackScanner(backgroundScope, database, turnStore)
@@ -660,7 +620,6 @@ internal class CloudBackendAssembly(
                         try {
                             closeBackendResources(null,
                                 { turnWorkerScope?.cancelAndJoin() }, { turnExecutionScope?.cancelAndJoin() },
-                                { attachmentSweepJob?.cancelJobAndJoin() }, { waitConsumer?.closeAndJoin() },
                                 { outboxWorker?.closeAndJoin() }, { terminalBridgeJob?.cancelJobAndJoin() },
                                 { unclosedTurnScannerJob?.cancelJobAndJoin() }, { backgroundScope.cancelAndJoin() },
                                 { persistence.shutdownSessions() },

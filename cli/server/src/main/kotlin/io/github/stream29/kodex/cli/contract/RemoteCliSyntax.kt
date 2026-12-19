@@ -2,7 +2,7 @@ package io.github.stream29.kodex.cli.contract
 
 import com.github.ajalt.clikt.core.UsageError
 import io.github.stream29.kodex.agentschedule.contract.parseZonedCron
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
 import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
 import io.github.stream29.kodex.cli.contract.CliCommandId.*
@@ -25,10 +25,10 @@ private const val eventAwaitHelp =
         "terminal spawn/list/details: exited_event_id\n\n" +
         "agent spawn/status: completion_event_id\n\n" +
         "agent status: current_stop_event_id, last_stop_event_id or next_stop_event_id (one specific turn)\n\n" +
-        "ask create/list/get: resolved_event_id (answer or cancellation)\n\n" +
+        "ask create/list/get: resolved_event_id (answer)\n\n" +
         "Schedules deliver messages directly to the root Agent and cannot be awaited manually.\n\n" +
-        "If disconnected before the first resume cursor, the outcome is unknown. Check the target's state before " +
-        "retrying. Do not poll with status, read or sleep, and do not create a kodex schedule for waiting or " +
+        "After a disconnect, repeat the same --event IDs to read facts retained for 24 hours. " +
+        "Do not poll with status, read or sleep, and do not create a kodex schedule for waiting or " +
         "delayed follow-up checks.\n\n$eventAwaitExamples"
 
 private val askCreateHelp = """
@@ -60,7 +60,7 @@ private val askAnswerHelp = """
 
     kodex ask answer 3483:7 --expected-epoch 0 --json '{"answers":{"q":{"answers":["Atlas"]}}}'
 
-    On an epoch conflict or if the question has already been answered or cancelled, inspect the original question with kodex ask get. Do not retry blindly with a different epoch.
+    On an epoch conflict or if the question has already been answered or withdrawn, inspect the original question with kodex ask get. Do not retry blindly with a different epoch.
 """.trimIndent()
 
 internal val cliGroupHelp: Map<List<String>, String> = mapOf(
@@ -201,8 +201,8 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     },
     CliLeaf(AgentRead, "Read whole commit groups in ascending order (default: --last 20).", listOf(
         agent,
-        opt("types", "TYPE[,TYPE...]", "Repeatable commit types: ${AgentCommitType.entries.joinToString { it.wireName }}.", repeat = true),
-        opt("from", "INDEX", "Inclusive first index (default 0)."),
+        opt("types", "TYPE[,TYPE...]", "Repeatable commit types: ${CommitType.entries.joinToString { it.wireName }}.", repeat = true),
+        opt("from", "INDEX", "Inclusive first index (default 1)."),
         opt("to", "INDEX", "Inclusive last index (default current head)."),
         opt("first", "N", "Select the earliest 1..200 matching groups."),
         opt("last", "N", "Select the latest 1..200 matching groups."),
@@ -212,13 +212,16 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         exclusive("--first", "--last")
         intRange("--first", 1..200)
         intRange("--last", 1..200)
-        intRange("--from", 0..Int.MAX_VALUE)
-        intRange("--to", (option("--from")?.trim()?.toInt() ?: 0)..Int.MAX_VALUE)
+        val from = option("--from")?.let { it.toLongOrNull() ?: 0L } ?: 1L
+        requireSyntax(from > 0L) { "--from must be a positive commit index." }
+        option("--to")?.let { end ->
+            requireSyntax(end.toLongOrNull()?.let { it >= from } == true) { "--to must be an index at or after --from." }
+        }
         option("--expected-epoch")?.let { raw ->
             requireSyntax(raw.toLongOrNull()?.let { it >= 0 } == true) { "--expected-epoch must be a non-negative integer." }
         }
         typeFilter()?.forEach { type ->
-            requireSyntax(AgentCommitType.entries.any { it.wireName == type }) { "Invalid commit type '$type'." }
+            requireSyntax(CommitType.entries.any { it.wireName == type }) { "Invalid commit type '$type'." }
         }
     },
     CliLeaf(AgentRename, "Rename a root Agent or subagent.", listOf(agent, opt("name", "TEXT", "New Agent name."))) {
@@ -262,13 +265,6 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         required("--agent")
         requireSyntax(option("--resume") in listOf("true", "false")) { "Specify --resume true or --resume false." }
     },
-    CliLeaf(AgentClearPending, "Enqueue interruption of pending tool calls and return its accepted command receipt.", listOf(
-        agent, resumeChoice, opt("include-awaits", "true|false", "Also close pending waits."),
-    )) {
-        required("--agent")
-        requireSyntax(option("--resume") in listOf("true", "false")) { "Specify --resume true or --resume false." }
-        requireSyntax(option("--include-awaits") in listOf("true", "false")) { "Specify --include-awaits true or --include-awaits false." }
-    },
     CliLeaf(AgentRevert, "Enqueue a history truncation at the observed epoch.", listOf(
         agent, resumeChoice,
         opt("until-exclusive", "INDEX", "First commit index to exclude."),
@@ -276,8 +272,8 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     )) {
         required("--agent", "--until-exclusive", "--expected-epoch")
         requireSyntax(option("--resume") in listOf("true", "false")) { "Specify --resume true or --resume false." }
-        requireSyntax(option("--until-exclusive")?.toIntOrNull()?.let { it >= 0 } == true) {
-            "--until-exclusive must be a non-negative commit index."
+        requireSyntax(option("--until-exclusive")?.toLongOrNull()?.let { it >= 1L } == true) {
+            "--until-exclusive must be a positive commit index."
         }
         requireSyntax(option("--expected-epoch")?.toLongOrNull()?.let { it >= 0L } == true) {
             "--expected-epoch must be a non-negative integer."
@@ -292,8 +288,8 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         "and expected_epoch unless --wait is set.", listOf(
         agent.copy(description = "Asking Agent ID. Defaults to the calling Agent; users may only select a root Agent."),
         json, file, flag("wait", "Wait synchronously and return the answer to this call instead " +
-            "of notifying the Agent. If this creator stays disconnected past the reconnect grace period, " +
-            "the pending question is cancelled."),
+            "of notifying the Agent. Disconnecting removes the unanswered question. " +
+            "For durable waits, create without --wait and use event await."),
     ), epilog = askCreateHelp) { either("--json", "--file") },
     CliLeaf(AskList, "List pending questions from direct children, or inspect a particular asking Agent.", listOf(
         agent.copy(description = "List pending questions for this root (user) or direct child (parent). " +
@@ -321,7 +317,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         }
         either("--json", "--file")
     },
-    CliLeaf(AskWait, "Observe an existing question. Return the answer or report cancellation.", operands = askId,
+    CliLeaf(AskWait, "Return the answer or report ASK_UNAVAILABLE for a missing or withdrawn question.", operands = askId,
         epilog = "This observer does not take ownership or redirect notifications. " +
         "Disconnecting it never cancels the question. For a new synchronous question use kodex ask create --wait.") {
         validateAskId(positionals.single())
@@ -338,15 +334,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("event", "ID", "Event ID from command output. Repeat for distinct targets.", repeat = true),
         opt("timeout", "SEC", "Positive whole seconds. Required for managed ACP; optional for external scripts."),
         opt("message", "TEXT", "Optional single-line wait description."),
-        json.copy(hidden = true), file.copy(hidden = true), flag("stdin", "Removed.").copy(hidden = true),
     ), epilog = eventAwaitHelp) {
-        if (flag("--json") || flag("--file") || flag("--stdin")) requireSyntax(false) {
-            "event await no longer accepts --json, --file or --stdin. Copy an event ID from command output, " +
-                "e.g. exited_event_id (terminal:<ref>:exited) from terminal details.\n$eventAwaitExamples\n" +
-                "The old agent_stopped idle condition with optional expected_cache_nonce differs from " +
-                "agent:<id>:stopped:<turn>, which waits for the specified turn to stop. " +
-                "Only whole seconds convert losslessly from milliseconds (duration_ms)."
-        }
         option("--timeout")?.let { raw ->
             requireSyntax(timeoutSeconds.matches(raw) && raw.toLongOrNull()?.seconds?.isFinite() == true) {
                 "--timeout must be a positive, finite integer number of seconds."

@@ -64,7 +64,6 @@ public enum class CliCommandId(public val namespace: CliNamespace, vararg words:
     AgentThrow("agent", "throw"),
     AgentFork("agent", "fork"),
     AgentCompact("agent", "compact"),
-    AgentClearPending("agent", "clear-pending"),
     AgentRevert("agent", "revert"),
     AgentSql("agent", "sql"),
     AskCreate("ask", "create"),

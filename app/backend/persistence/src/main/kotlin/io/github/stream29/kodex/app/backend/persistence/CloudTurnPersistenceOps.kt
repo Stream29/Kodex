@@ -4,9 +4,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -19,7 +17,7 @@ import io.github.stream29.kodex.agentstorage.postgres.correlatedLatestCommitInde
 import io.github.stream29.kodex.agentstorage.postgres.settleAgentStop
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
-import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
@@ -38,7 +36,7 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.select
 
 private val turnPersistenceLogger = KotlinLogging.logger {}
-private val NonMainTrackWireTypes: Array<String> = AgentCommitType.NonMainTrackTypes.map { it.wireName }.toTypedArray()
+private val NonMainTrackWireTypes = CommitType.NonMainTrackCommitTypes.map { it.wireName }.toTypedArray()
 
 private fun AgentState.toWatchdogAgentPhase(): WatchdogAgentPhase = when (this) {
     AgentState.Empty, is AgentState.Completed, is AgentState.AwaitPending -> WatchdogAgentPhase.Parked
@@ -60,7 +58,7 @@ public suspend fun readCloudAgentFrontier(
             .singleOrNull() ?: return@suspendTransaction null
         TimelineHead(
             revertClock = RevertClock(row[AgentsTable.revertClock]),
-            headIndex = row[latestExpr] ?: -1,
+            headIndex = row[latestExpr] ?: 0L,
         )
     }
 }
@@ -85,7 +83,7 @@ public suspend fun inspectPostgresAgentSnapshot(
                        SELECT max(c.commit_index)
                        FROM agent_commits c
                        WHERE c.agent_id = a.agent_id
-                         AND NOT (c.type = ANY(?))
+                         AND NOT (c.commit_type = ANY(?))
                    ) AS main_track_index, agent_state.*
             FROM agents a
             ${agentStateJoinSql("a.agent_id")}
@@ -99,16 +97,12 @@ public suspend fun inspectPostgresAgentSnapshot(
                 val revertClock = RevertClock(rows.getLong(1))
                 val turnClock = TurnClock(rows.getLong(2))
                 val state = rows.agentState()
-                val rawMainIndex = rows.getInt(3)
-                val mainTrackIndex = if (rows.wasNull()) -1 else rawMainIndex
+                val mainTrackIndex = rows.getLong(3)
                 val frontier = MainTrackFrontier(revertClock, turnClock, mainTrackIndex)
                 TurnAgentSnapshot(
                     frontier = frontier,
                     phase = state.toWatchdogAgentPhase(),
                     isError = state is AgentState.Completed.Failure,
-                    stateError = rows.getString("state_payload")
-                        ?.takeIf { rows.getString("state_type") == AgentCommitType.Error.wireName }
-                        ?.let { AgentCommitType.Error.decodePayloadJson(it) as StableError },
                 )
             }
         }
@@ -140,10 +134,12 @@ public suspend fun handleCloudTurnWakeup(
     turnScope: CoroutineScope,
 ) {
     try {
-        turnStore.clearPendingWakeup(agentId)
-        if (turnStore.getTurnState(agentId) != TurnState.NotActive) return
-        // A wakeup is not an implicit Resume. With no raw entries, only committed Resuming is work.
-        if (turnStore.listRawControlsWithVersion(agentId).entries.isEmpty() &&
+        turnStore.clearWakeup(agentId)
+        val recovery = turnStore.inspectTurnRecoveryState(agentId)
+        if (recovery.liveTurn != null) return
+        // A released Stop is work even when no control was queued.
+        if (recovery.retainedState?.phase !is TurnPhase.Cancelling &&
+            turnStore.listRawControlsWithVersion(agentId).entries.isEmpty() &&
             sessionRepository.readAgentState(agentId) != AgentState.Resuming
         ) return
         val runtime = sessionRepository.newRuntime(agentId) ?: return

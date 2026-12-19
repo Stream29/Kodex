@@ -97,10 +97,10 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.AgentRead) { args ->
         val target = args.requiredAgentId()
-        val types = args.typeFilter()?.mapTo(mutableSetOf(), AgentCommitType::fromWireName) ?: AgentCommitType.All
+        val types = args.typeFilter()?.mapTo(mutableSetOf(), CommitType::fromWireName) ?: CommitType.entries.toSet()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "read") {
             val page = backend.readAgentCommits(
-                target, types, from = args.intOption("--from") ?: 0, to = args.intOption("--to"),
+                target, types, from = args.option("--from")?.toLong() ?: 1L, to = args.option("--to")?.toLong(),
                 first = args.intOption("--first"), last = args.intOption("--last"),
                 expectedEpoch = args.option("--expected-epoch")?.let { RevertClock(it.toLong()) },
             )
@@ -113,12 +113,12 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
                 put("has_more", page.hasMore)
                 put("groups", JsonArray(page.groups.map { group ->
                     buildJsonObject {
-                        put("commit_index", group.first().index)
+                        put("commit_index", group.first().commitIndex)
                         put("created_at", group.first().createdAt.toString())
                         put("commits", JsonArray(group.map { row ->
                             buildJsonObject {
-                                put("ordinal", row.ordinal)
-                                put("type", row.commit.commitType.wireName)
+                                put("part_index", row.partIndex)
+                                put("commit_type", row.commit.commitType.wireName)
                                 put("payload", CliJson.parseToJsonElement(row.commit.encodePayloadJson()))
                             }
                         }))
@@ -154,14 +154,12 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
                     if (receipt == null) {
                         put("status", if (result.queued) "queued" else "unknown")
                     } else {
-                        val note = receipt.commit as StableMessageCommit
-                        val compaction = checkNotNull(note.compaction)
-                        put("status", CliJson.encodeToJsonElement(ManualCompactionResult.Status.serializer(), compaction.status))
-                        put("message", note.message)
-                        compaction.reason?.let { put("reason", it) }
-                        if (compaction.status == ManualCompactionResult.Status.Committed) {
-                            put("commit_index", receipt.index)
-                        }
+                        val rejection = receipt.commit as? IndexEvent.NoSteer.CompactionRejected
+                        val status = rejection?.compaction?.status ?: ManualCompactionResult.Status.Committed
+                        put("status", CliJson.encodeToJsonElement(ManualCompactionResult.Status.serializer(), status))
+                        put("message", rejection?.message ?: "Compaction committed.")
+                        rejection?.compaction?.reason?.let { put("reason", it) }
+                        if (receipt.commit is CompactionPoint) put("commit_index", receipt.commitIndex)
                     }
                 }
             }
@@ -248,7 +246,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
             val committed = backend.appendMessageCommit(target, message, todo)
             buildJsonObject {
                 put("agent_id", target.value)
-                put("commit_index", committed.index)
+                put("commit_index", committed.commitIndex)
                 put("created_at", committed.createdAt.toString())
             }
         }
@@ -352,28 +350,12 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         }
     }
 
-    command(CliCommandId.AgentClearPending) { args ->
-        args.operands(0)
-        val target = args.requiredAgentId()
-        val resume = args.option("--resume")?.toBooleanStrictOrNull() ?: cliUsage("Specify --resume true or --resume false.")
-        val includeAwaits = args.option("--include-awaits")?.toBooleanStrictOrNull()
-            ?: cliUsage("Specify --include-awaits true or --include-awaits false.")
-        executeSessionAgentEnvelope(agentId = target, initialPhase = "clear_pending", successStatus = HttpStatusCode.Accepted) {
-            val accepted = backend.clearPendingTools(target, Uuid.generateV7().toString(), includeAwaits, resume)
-            buildJsonObject {
-                put("agent_id", target.value)
-                put("command_id", accepted.commandId)
-                put("accepted", true)
-            }
-        }
-    }
-
     command(CliCommandId.AgentRevert) { args ->
         args.operands(0)
         val target = args.requiredAgentId()
         val resume = args.option("--resume")?.toBooleanStrictOrNull() ?: cliUsage("Specify --resume true or --resume false.")
-        val untilExclusive = args.option("--until-exclusive")?.toIntOrNull()?.takeIf { it >= 0 }
-            ?: cliUsage("--until-exclusive must be a non-negative commit index.")
+        val untilExclusive = args.option("--until-exclusive")?.toLongOrNull()?.takeIf { it >= 1L }
+            ?: cliUsage("--until-exclusive must be a positive commit index.")
         val epoch = args.option("--expected-epoch")?.toLongOrNull()?.takeIf { it >= 0L }
             ?: cliUsage("--expected-epoch must be a non-negative integer.")
         executeSessionAgentEnvelope(agentId = target, initialPhase = "revert", successStatus = HttpStatusCode.Accepted) {

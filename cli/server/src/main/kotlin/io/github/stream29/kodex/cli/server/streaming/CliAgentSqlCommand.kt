@@ -12,8 +12,6 @@ import io.github.stream29.kodex.rpc.models.*
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
 
-private const val MaxAgentSqlBytes: Int = 64 * 1024
-
 public fun CliHandlers.registerCliAgentSqlCommand(
     query: suspend (String) -> AgentSqlQueryResult,
     schema: suspend () -> AgentSqlSchemaResult,
@@ -26,10 +24,10 @@ public fun CliHandlers.registerCliAgentSqlCommand(
         val modes = listOf(inlineQuery != null, useFile, useSchema).count { it }
         if (modes == 0) cliUsage("Specify one of --query, --file, or --schema.")
         if (modes > 1) cliUsage("--query, --file, and --schema are mutually exclusive.")
-        if (inlineQuery != null && inlineQuery.encodeToByteArray().size > MaxAgentSqlBytes) {
-            cliUsage("--query exceeds $MaxAgentSqlBytes UTF-8 bytes.")
+        if (inlineQuery != null && inlineQuery.encodeToByteArray().size > AgentSqlInputBytes) {
+            cliUsage("--query exceeds $AgentSqlInputBytes UTF-8 bytes.")
         }
-        val sql = if (useSchema) null else inlineQuery ?: args.readFile(MaxAgentSqlBytes)!!
+        val sql = if (useSchema) null else inlineQuery ?: args.readFile(AgentSqlInputBytes)!!
 
         try {
             if (useSchema) {

@@ -825,7 +825,7 @@ public class PostgresAgentStorage private constructor(
         checkRevertClock(revertClock, locked.revertClock)
         val actualIndex = if (expectedMainTrackIndex != null) mainTrackIndex() else null
         val stopped = expectedLeaseId != null && locked.turnClock == turnClock && turnClock.value > 0 &&
-            PostgresEventLedger(this, schema).read(DynamicEventId.Stopped(agentId, turnClock).encode())?.let { it.payload == null } != true
+            PostgresEventLedger(this, schema).read(DynamicEventId.Stopped(agentId, turnClock).encode())?.payload != null
         if (locked.turnClock != turnClock || expectedMainTrackIndex != actualIndex || stopped) {
             throw MainTrackFrontierMismatchException(
                 turnClock,

@@ -227,9 +227,11 @@ class CliContractTest {
             usage("agent", "list", bad)
         }
         parsed("agent", "read", "--agent=1")
-        val read = parsed("agent", "read", "-a0", "--from=0", "--to=0", "--first=1",
-            "--types=user_message,message_commit", "--types=settings_snapshot", "--expected-epoch=${Long.MAX_VALUE}")
-        assertEquals(setOf("user_message", "message_commit", "settings_snapshot"), read.arguments.typeFilter())
+        val read = parsed("agent", "read", "-a0", "--from=2147483648", "--to=${Long.MAX_VALUE}", "--first=1",
+            "--types=IndexEvent.Steer,IndexEvent.NoSteer", "--types=Snapshot.LlmSettings", "--expected-epoch=${Long.MAX_VALUE}")
+        assertEquals(setOf("IndexEvent.Steer", "IndexEvent.NoSteer", "Snapshot.LlmSettings"), read.arguments.typeFilter())
+        usage("agent", "read", "--agent=1", "--from=0")
+        parsed("agent", "revert", "--agent=1", "--until-exclusive=2147483648", "--expected-epoch=0", "--resume=false")
         parsed("agent", "read", "--agent=1", "--last=200", "--expected-epoch=0")
         usage("agent", "read")
         usage("agent", "read", "--agent=1", "--first=1", "--last=1")

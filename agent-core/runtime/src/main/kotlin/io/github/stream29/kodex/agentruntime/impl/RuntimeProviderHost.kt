@@ -284,7 +284,9 @@ internal class RuntimeProviderHost(
     }
 
     /** Used only after the worker joins. Allows pending settlement, not provider execution. */
-    fun pendingCleanupHost(): ProviderHost = object : ProviderHost by this@RuntimeProviderHost {
+    fun pendingCleanupHost(allowStoppedTurn: Boolean = false): ProviderHost = object : ProviderHost by this@RuntimeProviderHost {
+        private val writeLeaseId: String? = if (allowStoppedTurn) null else leaseId.value
+
         override fun turnSession(factory: () -> AgentLlmTurnSession?): AgentLlmTurnSession? = null
 
         override suspend fun requireActiveTurn() {
@@ -297,7 +299,7 @@ internal class RuntimeProviderHost(
             expected: MainTrackFrontier,
             commits: List<AgentCommit>,
             replayThrough: Long?,
-        ): Long = commitStrict(expected, commits, replayThrough, cleanup = true)
+        ): Long = commitStrict(expected, commits, replayThrough, cleanup = true, writeLeaseId = writeLeaseId)
 
         override suspend fun append(
             commits: List<AgentCommit>,
@@ -312,7 +314,7 @@ internal class RuntimeProviderHost(
                 mainTrackIndex = current.mainTrackIndex,
                 commits = commits,
                 timestamp = clock.now(),
-                expectedLeaseId = leaseId.value,
+                expectedLeaseId = writeLeaseId,
                 pendingDrafts = pendingDrafts,
             ).also { commitIndex -> onCommit(current.revertClock, commitIndex, commits) }
         }
@@ -322,7 +324,7 @@ internal class RuntimeProviderHost(
             completed: AgentCommit.CompletedTool?,
             trailingCommits: List<AgentCommit>,
             patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
-        ): Long = settleAt(pending, completed, trailingCommits, patchSettings, cleanup = true)
+        ): Long = settleAt(pending, completed, trailingCommits, patchSettings, cleanup = true, writeLeaseId = writeLeaseId)
     }
 
     override fun observePreemptingControl(): Flow<Unit> =
@@ -520,6 +522,7 @@ internal class RuntimeProviderHost(
         cleanup: Boolean,
         pendingDrafts: List<PendingToolDraft>? = null,
         protectCommit: Boolean = false,
+        writeLeaseId: String? = leaseId.value,
     ): Long {
         require(replayThrough == null || !cleanup) {
             "Cleanup host does not permit replay-fenced commits."
@@ -542,7 +545,7 @@ internal class RuntimeProviderHost(
                 commits = commits,
                 timestamp = clock.now(),
                 replayThrough = replayThrough,
-                expectedLeaseId = leaseId.value,
+                expectedLeaseId = writeLeaseId,
                 pendingDrafts = pendingDrafts,
                 sourceEventIds = sourceEventIds,
             )
@@ -619,6 +622,7 @@ internal class RuntimeProviderHost(
         trailingCommits: List<AgentCommit>,
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
         cleanup: Boolean,
+        writeLeaseId: String? = leaseId.value,
     ): Long =
         writes.withLock {
             val current = ownedFrontier(cleanup)
@@ -629,7 +633,7 @@ internal class RuntimeProviderHost(
                 completed = completed,
                 timestamp = clock.now(),
                 trailingCommits = trailingCommits,
-                expectedLeaseId = leaseId.value,
+                expectedLeaseId = writeLeaseId,
                 patchSettings = patchSettings,
             ).also { commitIndex ->
                 onCommit(current.revertClock, commitIndex, listOfNotNull(completed) + trailingCommits)

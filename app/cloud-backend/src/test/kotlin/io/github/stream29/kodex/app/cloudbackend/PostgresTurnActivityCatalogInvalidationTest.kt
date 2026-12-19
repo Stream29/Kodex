@@ -14,7 +14,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
@@ -107,15 +107,16 @@ val postgresTurnActivityCatalogInvalidationTest by testSuite(
                                (3, 1, 'Subagent', 'test', '/', '{"type":"responses","providerId":"test"}')
                     """.trimIndent())
                     exec("""
-                        INSERT INTO agent_commits (agent_id, commit_index, type, created_at, payload_json)
-                        SELECT agent_id, 0, 'ask_user_snapshot', now(), '[{"answer":null}]' FROM agents
+                        INSERT INTO agent_commits (agent_id, commit_index, part_index, commit_type, created_at, payload)
+                        SELECT agent_id, 1, 0, 'Snapshot.AskUser', now(),
+                            '{"type":"Snapshot.AskUser","entries":[{"answer":null}]}'::jsonb FROM agents
                     """.trimIndent())
                     // Guard the actual lateral function calls, including the supplemental parent query.
-                    exec("ALTER FUNCTION agent_history_position(integer, integer) RENAME TO original_position")
+                    exec("ALTER FUNCTION agent_history_position(integer, bigint) RENAME TO original_position")
                     exec("""
-                        CREATE FUNCTION agent_history_position(target integer, through_index integer)
-                        RETURNS TABLE (state_id bigint, state_index integer, state_at timestamptz, state_type text,
-                            state_payload text, pending_index integer, pending_payload text)
+                        CREATE FUNCTION agent_history_position(target integer, through_index bigint)
+                        RETURNS TABLE (state_id bigint, state_index bigint, state_at timestamptz, state_type text,
+                            state_payload jsonb, pending_index bigint, pending_payload jsonb)
                         LANGUAGE plpgsql STABLE AS 'BEGIN
                             IF current_setting(''transaction_isolation'') <> ''repeatable read''
                                 OR current_setting(''transaction_read_only'') <> ''on'' THEN
@@ -191,7 +192,7 @@ val postgresTurnActivityCatalogInvalidationTest by testSuite(
                     val last = store.startTurn(root, TurnLeaseId("committed")).leaseId
                     refresh(true)
                     val frontier = storage.beginTurn().second
-                    val answer = StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer)
+                    val answer = AssistantMessage.Final(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer)
                     storage.commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(answer))
                     refresh(true) // The commit invalidation was consumed before the lease was released.
                     assertTrue(store.finishTurnIfIdle(root, last))

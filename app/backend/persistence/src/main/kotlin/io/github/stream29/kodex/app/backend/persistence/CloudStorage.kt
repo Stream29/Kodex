@@ -23,7 +23,6 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreHandle
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.eventbus.contract.defaultAcpControlEncoder
 import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.scheduler.contract.EngineOptions
 import io.github.stream29.kodex.scheduler.contract.SchedulerEngine
@@ -44,9 +43,6 @@ import kotlinx.coroutines.cancelAndJoin as cancelJobAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -153,7 +149,6 @@ public suspend fun openCloudStorage(
         managedCatalog = ManagedScheduleCatalogPort(catalog::managedSchedules),
         checkAdmission = checkAdmission,
     )
-    val deadLetters = MutableSharedFlow<SchedulerDiagnostic.DeadLettered>(extraBufferCapacity = 64)
     val schedulerEngine = postgresScheduler(
         transactions = object : PgTransactionRunner {
             override suspend fun <R> write(block: JdbcTransaction.() -> R): R =
@@ -165,9 +160,6 @@ public suspend fun openCloudStorage(
         diagnostics = { diagnostic ->
             when (diagnostic) {
                 is SchedulerDiagnostic.DeadLettered -> {
-                    if (!deadLetters.tryEmit(diagnostic)) {
-                        persistenceScope.launch { deadLetters.emit(diagnostic) }
-                    }
                     persistenceLogger.error {
                         "L0 scheduler job dead-lettered: kind=${diagnostic.record.id.kind.value}, " +
                             "key=${diagnostic.record.id.key.value}, fireSeq=${diagnostic.record.id.version.fireSeq}, " +
@@ -184,7 +176,7 @@ public suspend fun openCloudStorage(
         },
         externalWakeups = listenHub.schedulerWakeups,
     ) {
-        bindDynamicEventJobs(agents = database.agentLocks, schema = database.config.schema, acpControlEncoder = ::defaultAcpControlEncoder)
+        bindDynamicEventJobs(database.schema)
         bindScheduleJob(service = scheduleService, schema = database.config.schema)
     }
     return CloudStorage(
@@ -195,7 +187,6 @@ public suspend fun openCloudStorage(
         scheduleService = scheduleService,
         catalog = catalog,
         listenHub = listenHub,
-        schedulerDeadLetters = deadLetters.asSharedFlow(),
         schedulerEngine = schedulerEngine,
         checkAdmission = checkAdmission,
         dispatcher = dispatcher,
@@ -213,7 +204,6 @@ public class CloudStorage internal constructor(
     public val scheduleService: ScheduleService,
     public val catalog: PostgresUnifiedSessionCatalog,
     public val listenHub: PostgresListenHub,
-    public val schedulerDeadLetters: SharedFlow<SchedulerDiagnostic.DeadLettered>,
     private val schedulerEngine: SchedulerEngine,
     private val checkAdmission: () -> Unit,
     private val dispatcher: CoroutineDispatcher,
