@@ -72,7 +72,7 @@ internal suspend fun BuiltInSessionCore.switchExecution(
     intent: ExecutionConfigurationIntent,
     expectedEpoch: RevertClock,
     resume: Boolean,
-    validateDirectory: suspend (DirectoryQuery) -> DirectoryValidationResult,
+    validateEnvironmentDirectory: suspend (String, DirectoryQuery) -> DirectoryValidationResult,
 ): ReconfigureAgentExecutionResult {
     val commandId = Uuid.random().toString()
     val optionsBefore = acpConfigOptions.value
@@ -88,7 +88,7 @@ internal suspend fun BuiltInSessionCore.switchExecution(
                 ?: return@observeCommand false
             val observed = view.settings
             if (view.settingsCommitIndex > before.headIndex &&
-                observed.matchesExecution(intent, validateDirectory, view.previousSettingsCwd)
+                observed.matchesExecution(intent, validateEnvironmentDirectory, view.previousSettingsCwd)
             ) {
                 applied = ReconfigureAgentExecutionResult.Updated(
                     view.settingsCommitIndex, observed.cwd, observed.runner,
@@ -125,7 +125,7 @@ internal suspend fun BuiltInSessionCore.switchExecution(
 
 private suspend fun KodexAgentSettings.matchesExecution(
     intent: ExecutionConfigurationIntent,
-    validateDirectory: suspend (DirectoryQuery) -> DirectoryValidationResult,
+    validateEnvironmentDirectory: suspend (String, DirectoryQuery) -> DirectoryValidationResult,
     previousCwd: AgentCwd?,
 ): Boolean {
     if (intent is ExecutionConfigurationIntent.AutoCompactionTokenLimit) {
@@ -150,10 +150,10 @@ private suspend fun KodexAgentSettings.matchesExecution(
         if (cwd.path == target.path) return true
         // The daemon, not the frontend OS, resolves relative paths, ~, and symlinks.
         val query = DirectoryQuery(
-            target.path, base.path.takeIf { base.environmentId == target.environmentId }.orEmpty(), target.environmentId,
+            target.path, base.path.takeIf { base.environmentId == target.environmentId }.orEmpty(),
         )
         val result = try {
-            validateDirectory(query)
+            validateEnvironmentDirectory(target.environmentId, query)
         } catch (_: BusinessCallException) {
             return false
         }

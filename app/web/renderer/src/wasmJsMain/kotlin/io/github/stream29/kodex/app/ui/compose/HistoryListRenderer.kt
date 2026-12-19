@@ -415,7 +415,7 @@ private class ComposeHistoryListRenderer(
         }
         val messageIndex = message?.index
         CompositionLocalProvider(
-            LocalWorkspaceHistoryGeneration provides generation,
+            LocalEnvironmentHistoryGeneration provides generation,
             LocalAssistantMarkdownRaw provides (messageIndex != null && state.markdownModes.storedIsRaw(generation, messageIndex)),
         ) {
             HistoryItemContent(item, rememberComposeHistoryItemRenderer(callback))

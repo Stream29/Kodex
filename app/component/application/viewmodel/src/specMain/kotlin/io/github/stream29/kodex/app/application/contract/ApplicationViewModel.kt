@@ -65,9 +65,9 @@ public interface ApplicationViewModel : AutoCloseable {
     /** Lazily owned global schedules catalog when the host supplies a schedules port. */
     public val schedulesCatalog: SchedulesCatalogViewModel? get() = null
     public val subagentsSidebar: SubagentsSidebarViewModel? get() = null
-    /** Stable application children, available when the host supplies a workspace-files port. */
-    public val workspaceFiles: WorkspaceFilesViewModel? get() = null
-    public val workspacePreview: WorkspacePreviewViewModel? get() = null
+    /** Stable application children, available when the host supplies a environment-files port. */
+    public val environmentFiles: EnvironmentFilesViewModel? get() = null
+    public val environmentPreview: EnvironmentPreviewViewModel? get() = null
     /** Live control rejection notices. The host may supply its existing notification host. */
     public val toastHost: FrontendToastHost? get() = null
     /** The exclusive overlay; children are borrowed by its renderer. */
@@ -211,7 +211,7 @@ public interface ApplicationViewModel : AutoCloseable {
     public suspend fun openAgentWorkingDirectoryPopup(target: AgentPageActionTarget): ApplicationPopupState.WorkingDirectory? = null
 
     /** Seeds an unset Files root from the selected Agent's confirmed cwd when Files is shown. */
-    public fun initializeWorkspaceFiles(): Unit = Unit
+    public fun initializeEnvironmentFiles(): Unit = Unit
 
     /**
      * Opens the shared picker for Files. Confirmation changes only the Files root, and remains
@@ -221,7 +221,7 @@ public interface ApplicationViewModel : AutoCloseable {
      * @throws Exception if picker creation fails; the prior popup is preserved.
      * @throws kotlinx.coroutines.CancellationException if cancelled during admission.
      */
-    public suspend fun openWorkspaceFilesDirectoryPopup(): ApplicationPopupState.WorkingDirectory? = null
+    public suspend fun openEnvironmentFilesDirectoryPopup(): ApplicationPopupState.WorkingDirectory? = null
 
     /**
      * Opens a Rename child for the exact currently-owned [target].

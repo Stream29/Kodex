@@ -15,7 +15,7 @@ public enum class BusinessHttpResponse(public val status: Int, public val event:
 
 /** Business object used by the existing owner. */
 public enum class BusinessScope {
-    Global, Access, Directory, Settings, Provider, OAuthTarget, OAuthAttempt, Environment, EnvironmentTerminal,
+    Global, Access, Settings, Provider, OAuthTarget, OAuthAttempt, Environment, EnvironmentTerminal,
     SessionRoot, SpawnSource, PersistentAgent, ActiveAgent, AgentInvocation, HistoryWindow,
     CurrentTurn, ActiveOutput, Ask, McpServer, ScheduleRecord, AcpConfig,
 }

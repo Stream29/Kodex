@@ -33,8 +33,10 @@ import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
-import io.github.stream29.kodex.rpc.models.DirectoryListResult
-import io.github.stream29.kodex.rpc.models.BackendChildDirectory
+import io.github.stream29.kodex.rpc.models.EnvironmentDirectoryPage
+import io.github.stream29.kodex.rpc.models.EnvironmentEntriesResult
+import io.github.stream29.kodex.rpc.models.EnvironmentEntryKind
+import io.github.stream29.kodex.rpc.models.EnvironmentEntry
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -61,8 +63,8 @@ val rpcWireSerializersTest by testSuite {
         checkLookup<DirectoryQuery>(DirectoryQuery.serializer())
         checkLookup<DirectoryQueryFailure>(DirectoryQueryFailure.serializer())
         checkLookup<DirectoryValidationResult>(DirectoryValidationResult.serializer())
-        checkLookup<DirectoryListResult>(DirectoryListResult.serializer())
-        checkLookup<BackendChildDirectory>(BackendChildDirectory.serializer())
+        checkLookup<EnvironmentEntriesResult>(EnvironmentEntriesResult.serializer())
+        checkLookup<EnvironmentEntry>(EnvironmentEntry.serializer())
         checkLookup<AgentStateValue>(AgentStateValue.serializer())
         checkLookup<ContentItem>(ContentItem.serializer())
         checkLookup<ResponsesStreamEvent>(ResponsesStreamEvent.serializer())
@@ -130,14 +132,15 @@ val rpcWireSerializersTest by testSuite {
 
     test("directory results preserve typed failures and ordered entries") {
         val json = Json { serializersModule = RpcWireSerializers; encodeDefaults = true }
-        val listing: DirectoryListResult = DirectoryListResult.Directories(
-            """C:\launch""", """C:\""", listOf(BackendChildDirectory("""C:\launch\child""", "child")),
+        val listing: EnvironmentEntriesResult = EnvironmentDirectoryPage(
+            """C:\launch""", """C:\""", listOf(EnvironmentEntry("child", """C:\launch\child""", EnvironmentEntryKind.Directory)),
+            truncated = false, totalCount = 1,
         )
-        val failed: DirectoryListResult = DirectoryListResult.Failure(DirectoryQueryFailure.FileSystem)
+        val failed: EnvironmentEntriesResult = DirectoryValidationResult.Failure(DirectoryQueryFailure.FileSystem)
         val validation: DirectoryValidationResult =
             DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory, "/parent")
-        assertEquals(listing, json.decodeFromString<DirectoryListResult>(json.encodeToString(listing)))
-        assertEquals(failed, json.decodeFromString<DirectoryListResult>(json.encodeToString(failed)))
+        assertEquals(listing, json.decodeFromString<EnvironmentEntriesResult>(json.encodeToString(listing)))
+        assertEquals(failed, json.decodeFromString<EnvironmentEntriesResult>(json.encodeToString(failed)))
         assertEquals(validation, json.decodeFromString<DirectoryValidationResult>(json.encodeToString(validation)))
     }
 }

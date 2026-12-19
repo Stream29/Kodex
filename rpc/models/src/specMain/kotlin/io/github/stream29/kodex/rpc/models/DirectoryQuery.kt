@@ -13,7 +13,6 @@ import kotlinx.serialization.Serializable
 public data class DirectoryQuery(
     public val path: String,
     public val launchBaseDirectory: String,
-    public val environmentId: String? = null,
 )
 
 /** Structured failure classification; non-credential diagnostic details travel in `Failure.details`. */
@@ -22,10 +21,6 @@ public enum class DirectoryQueryFailure {
     InvalidPath, InvalidLaunchBase, HomeDirectoryUnavailable, NotDirectory, FileSystem, LimitExceeded,
     EnvironmentRequired, UnknownEnvironment, EnvironmentOffline, EnvironmentRevoked,
 }
-
-/** Paths and display names are backend-produced; clients must not infer parents using their OS. */
-@Serializable
-public data class BackendChildDirectory(public val path: String, public val name: String)
 
 @Serializable
 public sealed interface DirectoryValidationResult {
@@ -41,28 +36,5 @@ public sealed interface DirectoryValidationResult {
         @OptIn(ExperimentalSerializationApi::class)
         @EncodeDefault(EncodeDefault.Mode.NEVER)
         public val details: String? = null,
-    ) : DirectoryValidationResult
-}
-
-/** Complete, nonrecursive listing; failure is never a successful partial list. */
-@Serializable
-public sealed interface DirectoryListResult {
-    @Serializable
-    @SerialName("directories")
-    public data class Directories(
-        public val directory: String,
-        public val parentDirectory: String?,
-        /** Directories only, ordered by lowercase name then full path; omit dangling links. */
-        public val children: List<BackendChildDirectory>,
-    ) : DirectoryListResult
-
-    @Serializable
-    @SerialName("failure")
-    public data class Failure(
-        public val reason: DirectoryQueryFailure,
-        public val parentDirectory: String? = null,
-        @OptIn(ExperimentalSerializationApi::class)
-        @EncodeDefault(EncodeDefault.Mode.NEVER)
-        public val details: String? = null,
-    ) : DirectoryListResult
+    ) : DirectoryValidationResult, EnvironmentEntriesResult
 }

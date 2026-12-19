@@ -1,16 +1,16 @@
 package io.github.stream29.kodex.app.application.contract
 
-public actual fun resolveWorkspaceFileReference(rootDirectory: String, reference: String): String? =
-    WorkspacePath.parse(rootDirectory)?.resolveConversationLink(reference)
+public actual fun resolveEnvironmentFileReference(rootDirectory: String, reference: String): String? =
+    EnvironmentPath.parse(rootDirectory)?.resolveConversationLink(reference)
 
-internal data class WorkspacePath(
+internal data class EnvironmentPath(
     val anchor: String,
     val segments: List<String>,
     val windows: Boolean,
 ) {
     private val separator get() = if (windows) "\\" else "/"
 
-    operator fun contains(other: WorkspacePath): Boolean =
+    operator fun contains(other: EnvironmentPath): Boolean =
         anchor.equals(other.anchor, ignoreCase = windows) && segments.size <= other.segments.size &&
             segments.indices.all { segments[it].equals(other.segments[it], ignoreCase = windows) }
 
@@ -48,7 +48,7 @@ internal data class WorkspacePath(
             ?.takeIf { it.segments.size > segments.size }?.toString()
     }
 
-    private fun resolveRelative(path: String, base: List<String>, floor: Int, allowColon: Boolean = false): WorkspacePath? {
+    private fun resolveRelative(path: String, base: List<String>, floor: Int, allowColon: Boolean = false): EnvironmentPath? {
         if (path.startsWith('/') || path.startsWith('\\') || (!allowColon && ':' in path) || (!windows && '\\' in path)) return null
         val resolved = normalize(base, if (windows) path.replace('\\', '/') else path, floor) ?: return null
         return copy(segments = resolved)
@@ -84,13 +84,13 @@ internal data class WorkspacePath(
         if (segments.isEmpty()) anchor else anchor + segments.joinToString(separator)
 
     companion object {
-        fun parse(path: String): WorkspacePath? {
+        fun parse(path: String): EnvironmentPath? {
             if (path.any { it.isISOControl() }) return null
             val slashPath = path.replace('\\', '/')
             val drive = slashPath.length >= 3 && slashPath[0].isAsciiLetter() && slashPath.substring(1, 3) == ":/"
             val unc = slashPath.startsWith("//") && !slashPath.startsWith("///")
             return when {
-                drive -> WorkspacePath(
+                drive -> EnvironmentPath(
                     slashPath.take(2) + "\\",
                     normalize(emptyList(), slashPath.drop(3), 0) ?: return null,
                     windows = true,
@@ -98,14 +98,14 @@ internal data class WorkspacePath(
                 unc -> {
                     val chunks = slashPath.drop(2).split('/')
                     if (chunks.size < 2 || chunks.take(2).any { it.isBlank() || it in listOf(".", "..", "?") }) return null
-                    WorkspacePath(
+                    EnvironmentPath(
                         "\\\\${chunks[0]}\\${chunks[1]}\\",
                         normalize(emptyList(), chunks.drop(2).joinToString("/"), 0) ?: return null,
                         windows = true,
                     )
                 }
                 path.startsWith('/') && '\\' !in path ->
-                    WorkspacePath("/", normalize(emptyList(), path, 0) ?: return null, windows = false)
+                    EnvironmentPath("/", normalize(emptyList(), path, 0) ?: return null, windows = false)
                 else -> null
             }
         }

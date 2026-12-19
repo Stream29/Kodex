@@ -114,12 +114,12 @@ private fun String.markdownDestination(): String = removeSurrounding("<", ">")
 
 internal class AssistantMarkdownUriHandler(
     private val delegate: UriHandler,
-    private val workspaceReference: ((String) -> Boolean)? = null,
+    private val environmentReference: ((String) -> Boolean)? = null,
 ) : UriHandler {
     override fun openUri(uri: String) {
         val destination = uri.markdownDestination()
         if (!isSafeAssistantMarkdownUrl(destination)) {
-            workspaceReference?.invoke(destination)
+            environmentReference?.invoke(destination)
             return
         }
         try {
@@ -173,11 +173,11 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
         host?.frameFor(value)
     }
     val delegate = LocalUriHandler.current
-    val workspace = LocalWorkspaceConversationPreview.current
-    val imageWorkspace = LocalMarkdownImageWorkspace.current
+    val conversationPreview = LocalEnvironmentConversationPreview.current
+    val imageEnvironment = LocalMarkdownImageEnvironment.current
     val recordedImages = LocalMarkdownRecordedImages.current
-    val workspaceReference = workspace?.openReference
-    val guarded = remember(delegate, workspaceReference) { AssistantMarkdownUriHandler(delegate, workspaceReference) }
+    val environmentReference = conversationPreview?.openReference
+    val guarded = remember(delegate, environmentReference) { AssistantMarkdownUriHandler(delegate, environmentReference) }
     val colors = MaterialTheme.colorScheme
     CompositionLocalProvider(LocalUriHandler provides guarded) {
         val selection = if (frame == null) null else remember { MarkdownSelectionFocus() }
@@ -192,8 +192,8 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
             } else {
                 val typography = assistantMarkdownTypography()
                 val math = rememberAssistantMarkdownMath(frame, typography)
-                val images = remember(frame, imageWorkspace, recordedImages) {
-                    if ("![" in frame.source) markdownImages(frame, imageWorkspace, recordedImages) else emptyMap()
+                val images = remember(frame, imageEnvironment, recordedImages) {
+                    if ("![" in frame.source) markdownImages(frame, imageEnvironment, recordedImages) else emptyMap()
                 }
                 val annotator = remember(images) { assistantMarkdownAnnotator(images) }
                 val imageContent = remember(images) {
@@ -448,10 +448,10 @@ private fun rememberAssistantMarkdownComponents(math: AssistantMarkdownMathConte
 @Composable
 private fun AssistantMarkdownImageNode(source: String, node: ASTNode) {
     val links = LocalReferenceLinkHandler.current
-    val workspace = LocalMarkdownImageWorkspace.current
+    val imageEnvironment = LocalMarkdownImageEnvironment.current
     val recorded = LocalMarkdownRecordedImages.current
-    val image = remember(source, node, links, workspace, recorded) {
-        node.assistantMarkdownImage(source, links, workspace, recorded)
+    val image = remember(source, node, links, imageEnvironment, recorded) {
+        node.assistantMarkdownImage(source, links, imageEnvironment, recorded)
     }
     AssistantMarkdownImage(image, inline = false)
 }

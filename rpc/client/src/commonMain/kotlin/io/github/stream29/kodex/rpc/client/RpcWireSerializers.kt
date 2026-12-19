@@ -34,8 +34,8 @@ import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
-import io.github.stream29.kodex.rpc.models.DirectoryListResult
-import io.github.stream29.kodex.rpc.models.BackendChildDirectory
+import io.github.stream29.kodex.rpc.models.EnvironmentEntriesResult
+import io.github.stream29.kodex.rpc.models.EnvironmentEntry
 import kotlinx.serialization.modules.SerializersModule
 import kotlinx.serialization.modules.contextual
 
@@ -60,8 +60,8 @@ public actual val RpcWireSerializers: SerializersModule = SerializersModule {
     contextual(DirectoryQuery::class, DirectoryQuery.serializer())
     contextual(DirectoryQueryFailure::class, DirectoryQueryFailure.serializer())
     contextual(DirectoryValidationResult::class, DirectoryValidationResult.serializer())
-    contextual(DirectoryListResult::class, DirectoryListResult.serializer())
-    contextual(BackendChildDirectory::class, BackendChildDirectory.serializer())
+    contextual(EnvironmentEntriesResult::class, EnvironmentEntriesResult.serializer())
+    contextual(EnvironmentEntry::class, EnvironmentEntry.serializer())
     contextual(AgentStateValue::class, AgentStateValue.serializer())
     contextual(ContentItem::class, ContentItem.serializer())
     contextual(ResponsesStreamEvent::class, ResponsesStreamEvent.serializer())

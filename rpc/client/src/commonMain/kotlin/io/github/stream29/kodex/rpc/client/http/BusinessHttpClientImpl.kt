@@ -275,7 +275,9 @@ private suspend fun BusinessHttpReply.unexpectedReply(
     var diagnosticCause = cause
     val transient = status in setOf(502, 503, 504) && replyMediaType() != BusinessJsonContentType
     // Proxy diagnostics are bounded and must not include reflected credentials.
-    val sample = if ((transient || route.scope == BusinessScope.Directory) && content in setOf("text/html", "text/plain")) {
+    val fileRequest = route === GlobalBusinessRoutes.validateEnvironmentDirectory ||
+        route === GlobalBusinessRoutes.listEnvironmentEntries || route === GlobalBusinessRoutes.openEnvironmentFileLocally
+    val sample = if ((transient || fileRequest) && content in setOf("text/html", "text/plain")) {
         val bytes = ByteArray(512)
         var count = 0
         try {

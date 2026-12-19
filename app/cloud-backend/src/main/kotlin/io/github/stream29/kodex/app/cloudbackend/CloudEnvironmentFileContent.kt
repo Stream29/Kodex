@@ -5,17 +5,17 @@ import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
-import io.github.stream29.kodex.backend.http.WorkspaceFileConflictReasonWire
-import io.github.stream29.kodex.backend.http.WorkspaceFileConflictWire
-import io.github.stream29.kodex.backend.http.WorkspaceFileContentPath
-import io.github.stream29.kodex.backend.http.WorkspaceFileIfVersionParameter
-import io.github.stream29.kodex.backend.http.WorkspaceFileKindWire
-import io.github.stream29.kodex.backend.http.WorkspaceFilePathHeader
-import io.github.stream29.kodex.backend.http.WorkspaceFileSizeHeader
-import io.github.stream29.kodex.backend.http.WorkspaceFileStatWire
-import io.github.stream29.kodex.backend.http.WorkspaceFileVersionHeader
-import io.github.stream29.kodex.backend.http.WorkspaceFileWrittenWire
-import io.github.stream29.kodex.backend.http.WorkspaceTextMaxBytes
+import io.github.stream29.kodex.backend.http.EnvironmentFileConflictReasonWire
+import io.github.stream29.kodex.backend.http.EnvironmentFileConflictWire
+import io.github.stream29.kodex.backend.http.EnvironmentFileContentPath
+import io.github.stream29.kodex.backend.http.EnvironmentFileIfVersionParameter
+import io.github.stream29.kodex.backend.http.EnvironmentFileKindWire
+import io.github.stream29.kodex.backend.http.EnvironmentFilePathHeader
+import io.github.stream29.kodex.backend.http.EnvironmentFileSizeHeader
+import io.github.stream29.kodex.backend.http.EnvironmentFileStatWire
+import io.github.stream29.kodex.backend.http.EnvironmentFileVersionHeader
+import io.github.stream29.kodex.backend.http.EnvironmentFileWrittenWire
+import io.github.stream29.kodex.backend.http.EnvironmentTextMaxBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileReadOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileStat
@@ -49,17 +49,17 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.security.MessageDigest
 
-internal fun CloudBusinessRoutes.registerWorkspaceContent(currentHub: () -> EnvironmentConnectionHub?) {
-    val files = CloudWorkspaceFiles(currentHub)
-    binary("WorkspaceFileRead", WorkspaceFileContentPath, HttpMethod.Get) { observation ->
-        val (id, target) = workspaceTarget("maxBytes", WorkspaceFileIfVersionParameter, allowWorkingDirectory = true)
+internal fun CloudBusinessRoutes.registerEnvironmentFileContent(currentHub: () -> EnvironmentConnectionHub?) {
+    val files = CloudEnvironmentFiles(currentHub)
+    binary("EnvironmentFileRead", EnvironmentFileContentPath, HttpMethod.Get) { observation ->
+        val (id, target) = environmentTarget("maxBytes", EnvironmentFileIfVersionParameter, allowWorkingDirectory = true)
         val limit = request.queryParameters["maxBytes"]?.let {
             BusinessDecimal.longOrNull(it)?.takeIf { n -> n > 0 }
                 ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected a positive maxBytes.")
         }
-        val knownVersion = request.queryParameters[WorkspaceFileIfVersionParameter]?.also { version ->
+        val knownVersion = request.queryParameters[EnvironmentFileIfVersionParameter]?.also { version ->
             if (version.isNotEmpty() && (version.length != 64 || version.any { it !in '0'..'9' && it !in 'a'..'f' })) {
-                rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected a workspace file version.")
+                rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected a environment file version.")
             }
         }
         val gateway = files.gateway(id)
@@ -67,8 +67,8 @@ internal fun CloudBusinessRoutes.registerWorkspaceContent(currentHub: () -> Envi
         val stat = observation.measure(BusinessStage.Daemon) { gateway.statFile(target).requireValue() }
         if (!stat.exists) rejectBusiness(BusinessErrorCode.NOT_FOUND)
         if (stat.kind != FileKind.File) {
-            respondWorkspaceError(observation, BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, buildJsonObject {
-                put("category", "workspace_not_a_file")
+            respondEnvironmentError(observation, BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, buildJsonObject {
+                put("category", "environment_not_a_file")
                 put("message", "Expected a regular file.")
             })
             return@binary
@@ -81,16 +81,16 @@ internal fun CloudBusinessRoutes.registerWorkspaceContent(currentHub: () -> Envi
         val version = if (knownVersion != null) stat.metadataVersion() else null
         if (version != null && version == knownVersion) {
             fileMetadata(stat)
-            response.header(WorkspaceFileVersionHeader, version)
+            response.header(EnvironmentFileVersionHeader, version)
             observation.respond(this, 0, successfulStatus = HttpStatusCode.NoContent.value) {
                 respond(HttpStatusCode.NoContent)
             }
             return@binary
         }
-        streamWorkspaceFile(gateway, target, stat, size, limit, version, observation)
+        streamEnvironmentFile(gateway, target, stat, size, limit, version, observation)
     }
-    binary("WorkspaceFileWrite", WorkspaceFileContentPath, HttpMethod.Put) { observation ->
-        val (id, target) = workspaceTarget("expectedSha256", allowWorkingDirectory = false)
+    binary("EnvironmentFileWrite", EnvironmentFileContentPath, HttpMethod.Put) { observation ->
+        val (id, target) = environmentTarget("expectedSha256", allowWorkingDirectory = false)
         val expected = request.queryParameters["expectedSha256"]
         if (expected == null || expected.length != 64 || expected.any { it !in '0'..'9' && it !in 'a'..'f' }) {
             rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected a lowercase SHA-256 revision.")
@@ -103,46 +103,46 @@ internal fun CloudBusinessRoutes.registerWorkspaceContent(currentHub: () -> Envi
             it.singleOrNull()?.let(BusinessDecimal::longOrNull)?.takeIf { n -> n >= 0 }
                 ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected one non-negative Content-Length.")
         }
-        if (length != null && length > WorkspaceTextMaxBytes) {
-            rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "File exceeds the $WorkspaceTextMaxBytes-byte editing limit.")
+        if (length != null && length > EnvironmentTextMaxBytes) {
+            rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "File exceeds the $EnvironmentTextMaxBytes-byte editing limit.")
         }
         val gateway = files.gateway(id)
         val result = observation.measure(BusinessStage.Daemon) {
             gateway.writeFileStream(
                 target.path, FileWriteCondition.IfMatch(expected), createParents = false,
-                maxBytes = WorkspaceTextMaxBytes, contentLength = length, source = { receiveChannel() },
+                maxBytes = EnvironmentTextMaxBytes, contentLength = length, source = { receiveChannel() },
             ).requireConditionalWrite()
         }
         when (result) {
             is FileWriteOutcome.Conflict -> {
                 val reason = when (result.reason) {
-                    FileWriteConflictReason.NotFound -> WorkspaceFileConflictReasonWire.NotFound
-                    FileWriteConflictReason.RevisionMismatch -> WorkspaceFileConflictReasonWire.RevisionMismatch
+                    FileWriteConflictReason.NotFound -> EnvironmentFileConflictReasonWire.NotFound
+                    FileWriteConflictReason.RevisionMismatch -> EnvironmentFileConflictReasonWire.RevisionMismatch
                     FileWriteConflictReason.AlreadyExists -> throw BusinessRejected(
                         BusinessErrorCode.UNAVAILABLE, BusinessEffect.Unknown, message = "Unexpected conditional write receipt.",
                     )
                 }
                 val stat = result.actualStat?.let {
-                    WorkspaceFileStatWire(it.exists, when (it.kind) {
-                        FileKind.File -> WorkspaceFileKindWire.File
-                        FileKind.Directory -> WorkspaceFileKindWire.Directory
-                        FileKind.Other -> WorkspaceFileKindWire.Other
+                    EnvironmentFileStatWire(it.exists, when (it.kind) {
+                        FileKind.File -> EnvironmentFileKindWire.File
+                        FileKind.Directory -> EnvironmentFileKindWire.Directory
+                        FileKind.Other -> EnvironmentFileKindWire.Other
                     }, it.sizeBytes, it.sha256)
                 }
                 val details = Json.parseToJsonElement(BusinessJson.encode(
-                    WorkspaceFileConflictWire.serializer(), WorkspaceFileConflictWire(reason, stat),
+                    EnvironmentFileConflictWire.serializer(), EnvironmentFileConflictWire(reason, stat),
                 ))
-                respondWorkspaceError(observation, BusinessErrorCode.WORKSPACE_FILE_CONFLICT, details)
+                respondEnvironmentError(observation, BusinessErrorCode.ENVIRONMENT_FILE_CONFLICT, details)
             }
             is FileWriteOutcome.Written -> {
-                respondWorkspaceJson(observation, HttpStatusCode.OK, WorkspaceFileWrittenWire.serializer(),
-                    WorkspaceFileWrittenWire(result.stat.canonicalPath, result.bytesWritten, result.sha256))
+                respondEnvironmentJson(observation, HttpStatusCode.OK, EnvironmentFileWrittenWire.serializer(),
+                    EnvironmentFileWrittenWire(result.stat.canonicalPath, result.bytesWritten, result.sha256))
             }
         }
     }
 }
 
-private fun RoutingCall.workspaceTarget(
+private fun RoutingCall.environmentTarget(
     vararg options: String,
     allowWorkingDirectory: Boolean,
 ): Pair<String, EnvironmentOperation.StatFile> {
@@ -150,7 +150,7 @@ private fun RoutingCall.workspaceTarget(
     val allowed = setOf("environmentId", "path", *options) + if (allowWorkingDirectory) setOf("workingDirectory") else emptySet()
     for ((name, values) in query.entries()) {
         if (name !in allowed || values.size != 1) {
-            rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Unexpected or repeated workspace file parameter.")
+            rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Unexpected or repeated environment file parameter.")
         }
     }
     fun required(name: String) = query[name]?.takeIf { it.isNotBlank() && '\u0000' !in it }
@@ -158,20 +158,20 @@ private fun RoutingCall.workspaceTarget(
     return required("environmentId") to EnvironmentOperation.StatFile(required("path"), query["workingDirectory"])
 }
 
-private suspend fun RoutingCall.respondWorkspaceError(
+private suspend fun RoutingCall.respondEnvironmentError(
     observation: BusinessObservation,
     code: BusinessErrorCode,
     details: kotlinx.serialization.json.JsonElement,
 ) {
     val error = BusinessError(code, observation.requestId, BusinessEffect.NotApplied, details)
     try {
-        respondWorkspaceJson(observation, HttpStatusCode.fromValue(code.status), BusinessError.serializer(), error)
+        respondEnvironmentJson(observation, HttpStatusCode.fromValue(code.status), BusinessError.serializer(), error)
     } finally {
         observation.finishFailure(BusinessRejected(code, BusinessEffect.NotApplied), error, code.status)
     }
 }
 
-private suspend fun <T> RoutingCall.respondWorkspaceJson(
+private suspend fun <T> RoutingCall.respondEnvironmentJson(
     observation: BusinessObservation, status: HttpStatusCode, serializer: KSerializer<T>, value: T,
 ) {
     val bytes = BusinessJson.encode(serializer, value).encodeToByteArray()
@@ -179,8 +179,8 @@ private suspend fun <T> RoutingCall.respondWorkspaceJson(
 }
 
 private fun RoutingCall.fileMetadata(stat: FileStat) {
-    response.header(WorkspaceFilePathHeader, stat.canonicalPath.encodeURLParameter())
-    response.header(WorkspaceFileSizeHeader, checkNotNull(stat.sizeBytes).toString())
+    response.header(EnvironmentFilePathHeader, stat.canonicalPath.encodeURLParameter())
+    response.header(EnvironmentFileSizeHeader, checkNotNull(stat.sizeBytes).toString())
 }
 
 private fun FileStat.metadataVersion(): String? {
@@ -196,7 +196,7 @@ private fun RoutingCall.tooLarge(stat: FileStat): Nothing {
     rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "File exceeds the requested byte limit.")
 }
 
-private suspend fun RoutingCall.streamWorkspaceFile(
+private suspend fun RoutingCall.streamEnvironmentFile(
     gateway: RemoteEnvironmentExecutionGateway,
     target: EnvironmentOperation.StatFile,
     stat: FileStat,
@@ -205,7 +205,7 @@ private suspend fun RoutingCall.streamWorkspaceFile(
     version: String?,
     observation: BusinessObservation,
 ) = supervisorScope {
-    val call = this@streamWorkspaceFile
+    val call = this@streamEnvironmentFile
     val ready = CompletableDeferred<Unit>()
     val writer = CompletableDeferred<ByteWriteChannel>()
     val body = async {
@@ -222,13 +222,13 @@ private suspend fun RoutingCall.streamWorkspaceFile(
         }.requireValue()
         when (result) {
             is FileReadOutcome.TooLarge -> call.tooLarge(result.stat)
-            is FileReadOutcome.RevisionMismatch -> error("Unconditional workspace read rejected.")
+            is FileReadOutcome.RevisionMismatch -> error("Unconditional file read rejected.")
             is FileReadOutcome.Completed -> check(
                 result.stat.canonicalPath == stat.canonicalPath && result.bytesTransferred == size &&
                     result.stat.sizeBytes == size && (result.stat.sha256 == null || result.stat.sha256 == result.sha256) &&
                     (version == null || (result.stat.lastModifiedNanos == stat.lastModifiedNanos &&
                         result.stat.fileKey == stat.fileKey)),
-            ) { "Workspace file changed between stat and read." }
+            ) { "Environment file changed between stat and read." }
         }
     }
     suspend fun ByteWriteChannel.finishBody() {
@@ -249,7 +249,7 @@ private suspend fun RoutingCall.streamWorkspaceFile(
             body.onAwait { }
         }
         call.fileMetadata(stat)
-        if (version != null) call.response.header(WorkspaceFileVersionHeader, version)
+        if (version != null) call.response.header(EnvironmentFileVersionHeader, version)
         call.response.header("X-Content-Type-Options", "nosniff")
         call.response.header(HttpHeaders.ContentDisposition, "attachment")
         observation.observeTransport(call, currentCoroutineContext().job)

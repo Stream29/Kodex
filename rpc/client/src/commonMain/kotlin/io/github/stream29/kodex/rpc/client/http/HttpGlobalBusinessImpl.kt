@@ -47,12 +47,12 @@ private class HttpGlobalBusiness(
     override suspend fun changeAccessPassword(request: ChangeAccessPassword) = call(G.changeAccessPassword, request)
     override suspend fun logoutAllBrowserSessions() = call(G.logoutAllBrowserSessions)
 
-    override suspend fun validateDirectory(query: DirectoryQuery) = call(G.validateDirectory, query)
-    override suspend fun listDirectories(query: DirectoryQuery) = call(G.listDirectories, query)
-    override suspend fun listWorkspaceEntries(query: WorkspaceEntriesQuery): WorkspaceEntriesResult =
-        call(G.listWorkspaceEntries, query)
-    override suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult =
-        call(G.openWorkspaceFileLocally, query)
+    override suspend fun validateEnvironmentDirectory(environmentId: String, query: DirectoryQuery) =
+        http.unary(G.validateEnvironmentDirectory, P.Environment(EnvironmentId(environmentId)), query)
+    override suspend fun listEnvironmentEntries(environmentId: String, query: EnvironmentEntriesQuery) =
+        http.unary(G.listEnvironmentEntries, P.Environment(EnvironmentId(environmentId)), query)
+    override suspend fun openEnvironmentFileLocally(environmentId: String, query: EnvironmentFileQuery) =
+        http.unary(G.openEnvironmentFileLocally, P.Environment(EnvironmentId(environmentId)), query)
 
     override fun getFrontendSettingsFlow() = watch(G.getFrontendSettingsFlow)
     override suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings) =

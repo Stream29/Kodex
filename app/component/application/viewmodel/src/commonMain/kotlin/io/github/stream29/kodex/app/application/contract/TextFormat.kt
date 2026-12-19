@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.application.contract
 
-import io.github.stream29.kodex.backend.http.WorkspaceTextMaxBytes
+import io.github.stream29.kodex.backend.http.EnvironmentTextMaxBytes
 import org.kotlincrypto.hash.sha2.SHA256
 
 internal enum class LineEnding { LF, CRLF }
@@ -39,9 +39,9 @@ internal data class TextFormat(val hasUtf8Bom: Boolean, val lineEnding: LineEndi
     }
 }
 
-internal fun ByteArray.workspaceSha256(): String = SHA256().digest(this).toHexString()
+internal fun ByteArray.environmentSha256(): String = SHA256().digest(this).toHexString()
 
-internal const val WorkspaceTextLimitMessage = "Text exceeds the 512 KiB editing limit after UTF-8 encoding."
+internal const val EnvironmentTextLimitMessage = "Text exceeds the 512 KiB editing limit after UTF-8 encoding."
 
 internal data class LoadedTextSnapshot(
     val identity: FileIdentity,
@@ -50,25 +50,25 @@ internal data class LoadedTextSnapshot(
     val baseSha256: String,
 )
 
-internal sealed interface WorkspaceTextAdmission {
-    data class Editable(val snapshot: LoadedTextSnapshot) : WorkspaceTextAdmission
+internal sealed interface EnvironmentTextAdmission {
+    data class Editable(val snapshot: LoadedTextSnapshot) : EnvironmentTextAdmission
 
     /** An unverified read cannot establish a disk conflict. */
-    data class ReadOnly(val reason: String, val verified: Boolean = true) : WorkspaceTextAdmission
+    data class ReadOnly(val reason: String, val verified: Boolean = true) : EnvironmentTextAdmission
 }
 
-internal fun WorkspaceFilePayload.textAdmission(environmentId: String): WorkspaceTextAdmission {
-    fun readOnly(message: String) = WorkspaceTextAdmission.ReadOnly(message)
-    fun unverified(message: String) = WorkspaceTextAdmission.ReadOnly(message, verified = false)
-    if (kind == WorkspaceFileKind.TooLarge || sizeBytes > WorkspaceTextMaxBytes) {
-        return readOnly(reason ?: WorkspaceTextLimitMessage)
+internal fun EnvironmentFilePayload.textAdmission(environmentId: String): EnvironmentTextAdmission {
+    fun readOnly(message: String) = EnvironmentTextAdmission.ReadOnly(message)
+    fun unverified(message: String) = EnvironmentTextAdmission.ReadOnly(message, verified = false)
+    if (kind == EnvironmentFileKind.TooLarge || sizeBytes > EnvironmentTextMaxBytes) {
+        return readOnly(reason ?: EnvironmentTextLimitMessage)
     }
-    if ((kind != WorkspaceFileKind.Text && kind != WorkspaceFileKind.Markdown) || binaryContent != null) {
+    if ((kind != EnvironmentFileKind.Text && kind != EnvironmentFileKind.Markdown) || binaryContent != null) {
         return readOnly(reason ?: "Only plain UTF-8 text and Markdown files can be edited.")
     }
     val raw = textContent ?: return unverified("Complete file text is unavailable.")
     val digest = contentSha256 ?: return unverified("The original file checksum is unavailable.")
-    if (raw.length > WorkspaceTextMaxBytes || sizeBytes < raw.length) {
+    if (raw.length > EnvironmentTextMaxBytes || sizeBytes < raw.length) {
         return unverified("The preview does not match the complete file.")
     }
     val bytes = try {
@@ -76,13 +76,13 @@ internal fun WorkspaceFilePayload.textAdmission(environmentId: String): Workspac
     } catch (_: CharacterCodingException) {
         return unverified("The preview is not valid UTF-8 text.")
     }
-    if (bytes.size.toLong() != sizeBytes || bytes.workspaceSha256() != digest) {
+    if (bytes.size.toLong() != sizeBytes || bytes.environmentSha256() != digest) {
         return unverified("The preview does not match the original file bytes.")
     }
     if ('\u0000' in raw) return readOnly("Text containing NUL cannot be edited safely.")
     val format = TextFormat.detect(raw)
         ?: return readOnly("Mixed line endings or bare carriage returns cannot be edited safely.")
-    return WorkspaceTextAdmission.Editable(
+    return EnvironmentTextAdmission.Editable(
         LoadedTextSnapshot(FileIdentity(environmentId, canonicalPath), format, format.editableText(raw), digest),
     )
 }

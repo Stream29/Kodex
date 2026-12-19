@@ -21,8 +21,8 @@ import org.w3c.dom.HTMLTextAreaElement
 import org.w3c.dom.events.Event
 import org.w3c.dom.events.KeyboardEvent
 
-/** One native mount. The workspace ViewModel owns the draft; the DOM owns selection, undo and scroll. */
-internal class WorkspaceDocumentInput {
+/** One native mount. The preview ViewModel owns the draft; the DOM owns selection, undo and scroll. */
+internal class EnvironmentDocumentInput {
     var composing by mutableStateOf(false)
         private set
 
@@ -92,8 +92,8 @@ internal class WorkspaceDocumentInput {
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-internal fun BrowserWorkspaceDocumentEditor(
-    input: WorkspaceDocumentInput,
+internal fun BrowserEnvironmentDocumentEditor(
+    input: EnvironmentDocumentInput,
     text: String,
     revision: Long,
     label: String,
@@ -140,7 +140,7 @@ internal fun BrowserWorkspaceDocumentEditor(
             ensureBrowserEditorSelectionStyle()
             (document.createElement("textarea") as HTMLTextAreaElement).apply {
                 className = "kodex-browser-editor"
-                setAttribute("data-kodex-workspace-editor", "")
+                setAttribute("data-kodex-environment-editor", "")
                 style.cssText = "box-sizing:border-box;width:100%;height:100%;resize:none;" +
                     "font-size:14px;line-height:21px;padding:8px 10px;border:0;outline:none;" +
                     "overflow:auto;background:transparent;white-space:pre;"

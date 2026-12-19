@@ -26,8 +26,8 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.application.contract.*
-import io.github.stream29.kodex.app.ui.BrowserWorkspaceDocumentEditor
-import io.github.stream29.kodex.app.ui.WorkspaceDocumentInput
+import io.github.stream29.kodex.app.ui.BrowserEnvironmentDocumentEditor
+import io.github.stream29.kodex.app.ui.EnvironmentDocumentInput
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.app.ui.isUiEditorObscured
 import kotlinx.coroutines.CoroutineScope
@@ -36,10 +36,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun WorkspacePreviewPane(
-    state: WorkspacePreviewState,
-    viewModel: WorkspacePreviewViewModel,
-    htmlPlacement: WorkspaceHtmlPlacement,
+internal fun EnvironmentPreviewPane(
+    state: EnvironmentPreviewState,
+    viewModel: EnvironmentPreviewViewModel,
+    htmlPlacement: EnvironmentHtmlPlacement,
     environmentName: String?,
     onCollapse: () -> Unit,
     onToggleExpanded: () -> Unit,
@@ -47,27 +47,27 @@ internal fun WorkspacePreviewPane(
     onExpansionButtonFocused: () -> Unit,
     onDocumentBack: () -> (() -> Unit)? = { null },
 ) {
-    val file = state as? WorkspacePreviewState.File
-    val review = state as? WorkspacePreviewState.Review
-    val payload = (file?.loadState as? WorkspaceFileLoadState.Loaded)?.payload
+    val file = state as? EnvironmentPreviewState.File
+    val review = state as? EnvironmentPreviewState.Review
+    val payload = (file?.loadState as? EnvironmentFileLoadState.Loaded)?.payload
     val patch = review?.patches?.getOrNull(review.selectedIndex)
     val title = when (state) {
-        WorkspacePreviewState.Empty -> "Preview"
-        is WorkspacePreviewState.File -> workspaceFileName(state.target.path)
-        is WorkspacePreviewState.Review -> "Review"
+        EnvironmentPreviewState.Empty -> "Preview"
+        is EnvironmentPreviewState.File -> environmentFileName(state.target.path)
+        is EnvironmentPreviewState.Review -> "Review"
     }
     val owner = file?.identity ?: file?.target ?: review?.let { it.sourceAgentId to it.turnLabel }
     var detailsOpen by remember(owner) { mutableStateOf(false) }
     val session = file?.editSession
     val identity = file?.identity
-    val input = if (session != null && identity != null) remember(identity) { WorkspaceDocumentInput() } else null
+    val input = if (session != null && identity != null) remember(identity) { EnvironmentDocumentInput() } else null
     var focusDocumentOnEdit by remember(owner) { mutableStateOf(false) }
     val saveState = session?.saveState
-    val saving = saveState is WorkspaceSaveState.Saving
-    val conflict = saveState is WorkspaceSaveState.Failed && saveState.isConflict
+    val saving = saveState is EnvironmentSaveState.Saving
+    val conflict = saveState is EnvironmentSaveState.Failed && saveState.isConflict
     val readOnly = saving || session?.isReconciling == true
     val obscured = isUiEditorObscured()
-    fun currentEdit(): WorkspaceEditSession? = (viewModel.state.value as? WorkspacePreviewState.File)
+    fun currentEdit(): EnvironmentEditSession? = (viewModel.state.value as? EnvironmentPreviewState.File)
         ?.takeIf { it.identity == identity }?.editSession
     fun updateDraft(text: String): Long? {
         if (identity != null && currentEdit()?.draftText != text) viewModel.updateDraft(identity, text)
@@ -75,8 +75,8 @@ internal fun WorkspacePreviewPane(
     }
     val device = environmentName?.takeIf(String::isNotBlank)
     val location = file?.let { "${device ?: "Unknown device"}:${payload?.canonicalPath ?: it.target.path}" }
-    val html = payload?.kind == WorkspaceFileKind.Html
-    val bundle = (file?.htmlBundleState as? WorkspaceHtmlBundleState.Loaded)?.bundle
+    val html = payload?.kind == EnvironmentFileKind.Html
+    val bundle = (file?.htmlBundleState as? EnvironmentHtmlBundleState.Loaded)?.bundle
     val canEnlarge = html && bundle != null && file.documentMode == DocumentPreviewMode.Render
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer)) {
@@ -89,7 +89,7 @@ internal fun WorkspacePreviewPane(
                 style = MaterialTheme.typography.titleSmall,
             )
             if (review != null && patch != null) {
-                WorkspaceReviewSelector(review, patch, viewModel::selectReviewPatch, Modifier.weight(1.35f))
+                EnvironmentReviewSelector(review, patch, viewModel::selectReviewPatch, Modifier.weight(1.35f))
             }
             if (session != null && input != null && identity != null) {
                 CompactTextButton(
@@ -98,13 +98,13 @@ internal fun WorkspacePreviewPane(
                         val current = currentEdit() ?: return@save
                         if (current.isDirty || draft != current.draftText) {
                             viewModel.saveText(identity, draft)
-                            if (currentEdit()?.saveState is WorkspaceSaveState.Saving) input.lock()
+                            if (currentEdit()?.saveState is EnvironmentSaveState.Saving) input.lock()
                         }
                     },
                     // The button must admit a same-frame DOM change even before the dirty flag renders.
                     modifier = Modifier.semantics { contentDescription = "Save document" },
                     enabled = !readOnly && !obscured && !input.composing &&
-                        !conflict && saveState !is WorkspaceSaveState.OutcomeUnknown,
+                        !conflict && saveState !is EnvironmentSaveState.OutcomeUnknown,
                     contentPadding = PaddingValues(horizontal = 5.dp),
                 ) {
                     Text(if (saving) "Saving…" else "Save", style = MaterialTheme.typography.labelSmall)
@@ -129,8 +129,8 @@ internal fun WorkspacePreviewPane(
                     Text("Edit", style = MaterialTheme.typography.labelSmall)
                 }
             }
-            if (session == null && file != null && (html || payload?.kind == WorkspaceFileKind.Markdown)) {
-                WorkspaceModeControl(file.documentMode, viewModel::setMode)
+            if (session == null && file != null && (html || payload?.kind == EnvironmentFileKind.Markdown)) {
+                EnvironmentModeControl(file.documentMode, viewModel::setMode)
             }
             if (file != null && canEnlarge) {
                 val focus = remember(file.target) { FocusRequester() }
@@ -152,7 +152,7 @@ internal fun WorkspacePreviewPane(
                 CompactTextButton(
                     viewModel::openHtmlLocally,
                     modifier = Modifier.widthIn(max = 112.dp).semantics { contentDescription = label },
-                    enabled = file.openLocalState != WorkspaceOpenLocalState.Opening,
+                    enabled = file.openLocalState != EnvironmentOpenLocalState.Opening,
                     contentPadding = PaddingValues(horizontal = 4.dp),
                 ) {
                     Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
@@ -177,37 +177,37 @@ internal fun WorkspacePreviewPane(
         if (file != null && html) {
                 val result = file.openLocalState
                 val message = when (result) {
-                    WorkspaceOpenLocalState.Idle -> null
-                    WorkspaceOpenLocalState.Opening -> "Opening…"
-                    is WorkspaceOpenLocalState.Finished -> result.result.message
+                    EnvironmentOpenLocalState.Idle -> null
+                    EnvironmentOpenLocalState.Opening -> "Opening…"
+                    is EnvironmentOpenLocalState.Finished -> result.result.message
                         ?: if (result.result.started) "Device launcher accepted the request." else "The device could not open the file."
-                    is WorkspaceOpenLocalState.Failed -> result.message
+                    is EnvironmentOpenLocalState.Failed -> result.message
                 }
                 if (message != null) {
                     Text(
                         message, Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
                         style = MaterialTheme.typography.labelSmall,
                         color = when (result) {
-                            is WorkspaceOpenLocalState.Failed -> MaterialTheme.colorScheme.error
-                            is WorkspaceOpenLocalState.Finished -> if (!result.result.started) MaterialTheme.colorScheme.error
+                            is EnvironmentOpenLocalState.Failed -> MaterialTheme.colorScheme.error
+                            is EnvironmentOpenLocalState.Finished -> if (!result.result.started) MaterialTheme.colorScheme.error
                                 else MaterialTheme.colorScheme.onSurfaceVariant
                             else -> MaterialTheme.colorScheme.onSurfaceVariant
                         },
                     )
                 }
             if (bundle != null && file.documentMode == DocumentPreviewMode.Render && bundle.warnings.isNotEmpty()) {
-                WorkspacePaneMessage(
+                EnvironmentPaneMessage(
                     "${bundle.warnings.size} HTML resource or reference warnings. See Preview details.",
                 )
             }
         }
         when (state) {
-            WorkspacePreviewState.Empty ->
-                WorkspacePaneMessage("Open a file or recorded change from Files or a conversation.")
-            is WorkspacePreviewState.File -> if (session != null && input != null && identity != null) {
+            EnvironmentPreviewState.Empty ->
+                EnvironmentPaneMessage("Open a file or recorded change from Files or a conversation.")
+            is EnvironmentPreviewState.File -> if (session != null && input != null && identity != null) {
                 key(identity) {
-                    WorkspaceDocumentSaveFeedback(session, input, viewModel, ::currentEdit)
-                    BrowserWorkspaceDocumentEditor(
+                    EnvironmentDocumentSaveFeedback(session, input, viewModel, ::currentEdit)
+                    BrowserEnvironmentDocumentEditor(
                         input, session.draftText, session.draftRevision, "Edit $title", readOnly,
                         requestInitialFocus = focusDocumentOnEdit,
                         onInitialFocusConsumed = { focusDocumentOnEdit = false },
@@ -216,17 +216,17 @@ internal fun WorkspacePreviewPane(
                     )
                 }
             } else {
-                state.readOnlyReason?.let { WorkspacePaneMessage(it) }
+                state.readOnlyReason?.let { EnvironmentPaneMessage(it) }
                 key(state.target, state.documentMode) {
-                    WorkspaceFileBody(state, viewModel, htmlPlacement)
+                    EnvironmentFileBody(state, viewModel, htmlPlacement)
                 }
             }
-            is WorkspacePreviewState.Review -> if (patch == null) {
-                WorkspacePaneMessage("No recorded file changes.")
+            is EnvironmentPreviewState.Review -> if (patch == null) {
+                EnvironmentPaneMessage("No recorded file changes.")
             } else {
                 key(state.sourceAgentId, state.turnLabel, state.selectedIndex, patch.path) {
                     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                        WorkspacePatchDiff(patch.patches, patch.path)
+                        EnvironmentPatchDiff(patch.patches, patch.path)
                     }
                 }
             }
@@ -244,7 +244,7 @@ internal fun WorkspacePreviewPane(
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             if (location != null) Text(location)
                             if (payload != null) {
-                                Text(workspaceSize(payload.sizeBytes))
+                                Text(environmentSize(payload.sizeBytes))
                                 payload.mimeType?.let { Text(it) }
                                 val width = payload.imageWidth
                                 val height = payload.imageHeight
@@ -269,18 +269,18 @@ internal fun WorkspacePreviewPane(
 }
 
 @Composable
-private fun WorkspaceDocumentSaveFeedback(
-    session: WorkspaceEditSession,
-    input: WorkspaceDocumentInput,
-    viewModel: WorkspacePreviewViewModel,
-    currentEdit: () -> WorkspaceEditSession?,
+private fun EnvironmentDocumentSaveFeedback(
+    session: EnvironmentEditSession,
+    input: EnvironmentDocumentInput,
+    viewModel: EnvironmentPreviewViewModel,
+    currentEdit: () -> EnvironmentEditSession?,
 ) {
     val save = session.saveState
-    session.notice?.let { WorkspacePaneMessage(it) }
+    session.notice?.let { EnvironmentPaneMessage(it) }
     when (save) {
-        is WorkspaceSaveState.Failed -> WorkspacePaneMessage(save.message, error = true)
-        is WorkspaceSaveState.OutcomeUnknown -> {
-            WorkspacePaneMessage(save.message, error = true)
+        is EnvironmentSaveState.Failed -> EnvironmentPaneMessage(save.message, error = true)
+        is EnvironmentSaveState.OutcomeUnknown -> {
+            EnvironmentPaneMessage(save.message, error = true)
             CompactTextButton({
                 if (!input.composing) {
                     viewModel.reconcileSave()
@@ -290,9 +290,9 @@ private fun WorkspaceDocumentSaveFeedback(
                 Text(if (session.isReconciling) "Checking disk…" else "Check disk version")
             }
         }
-        WorkspaceSaveState.Idle, is WorkspaceSaveState.Saving -> Unit
+        EnvironmentSaveState.Idle, is EnvironmentSaveState.Saving -> Unit
     }
-    if (save !is WorkspaceSaveState.Failed || !save.isConflict) return
+    if (save !is EnvironmentSaveState.Failed || !save.isConflict) return
 
     val scope = rememberCoroutineScope()
     var copyStatus by remember { mutableStateOf<Boolean?>(null) }
@@ -310,9 +310,9 @@ private fun WorkspaceDocumentSaveFeedback(
             contentPadding = PaddingValues(horizontal = 5.dp),
         ) { Text(if (session.isReconciling) "Reloading…" else "Reload disk version") }
     }
-    copyStatus?.let { WorkspacePaneMessage(if (it) "Draft copied." else "Could not copy draft.", error = !it) }
+    copyStatus?.let { EnvironmentPaneMessage(if (it) "Draft copied." else "Could not copy draft.", error = !it) }
     if (confirmReload) {
-        WorkspaceDraftConfirmation(
+        EnvironmentDraftConfirmation(
             "Reload disk version?",
             "This replaces your current draft with the file on disk.",
             confirmLabel = "Reload disk version",
@@ -327,7 +327,7 @@ private fun WorkspaceDocumentSaveFeedback(
 }
 
 @Composable
-internal fun WorkspaceDraftConfirmation(
+internal fun EnvironmentDraftConfirmation(
     title: String,
     message: String,
     confirmLabel: String,
@@ -352,7 +352,7 @@ internal fun WorkspaceDraftConfirmation(
 }
 
 @Composable
-private fun WorkspaceModeControl(current: DocumentPreviewMode, onSelect: (DocumentPreviewMode) -> Unit) {
+private fun EnvironmentModeControl(current: DocumentPreviewMode, onSelect: (DocumentPreviewMode) -> Unit) {
     val colors = MaterialTheme.colorScheme
     Surface(shape = MaterialTheme.shapes.small, color = colors.surfaceContainerLow) {
         Row {
@@ -373,16 +373,16 @@ private fun WorkspaceModeControl(current: DocumentPreviewMode, onSelect: (Docume
 }
 
 @Composable
-private fun WorkspaceReviewSelector(
-    review: WorkspacePreviewState.Review,
-    selected: WorkspaceReviewPatch,
+private fun EnvironmentReviewSelector(
+    review: EnvironmentPreviewState.Review,
+    selected: EnvironmentReviewPatch,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val duplicateNames = remember(review.patches) {
-        review.patches.groupingBy { workspaceFileName(it.path) }.eachCount()
+        review.patches.groupingBy { environmentFileName(it.path) }.eachCount()
     }
-    val name = workspaceFileName(selected.path)
+    val name = environmentFileName(selected.path)
     if (review.patches.size == 1) {
         Text(
             name, modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.bodySmall,
@@ -402,7 +402,7 @@ private fun WorkspaceReviewSelector(
             }
             EditorDropdownMenu(expanded, onDismissRequest = { expanded = false }, Modifier.widthIn(max = 300.dp)) {
                 review.patches.forEachIndexed { index, patch ->
-                    val shortName = workspaceFileName(patch.path)
+                    val shortName = environmentFileName(patch.path)
                     val label = if (duplicateNames[shortName] == 1) shortName else patch.path
                     val isSelected = index == review.selectedIndex
                     val colors = MaterialTheme.colorScheme
@@ -426,55 +426,55 @@ private fun WorkspaceReviewSelector(
 }
 
 @Composable
-private fun WorkspaceFileBody(
-    file: WorkspacePreviewState.File,
-    viewModel: WorkspacePreviewViewModel,
-    htmlPlacement: WorkspaceHtmlPlacement,
+private fun EnvironmentFileBody(
+    file: EnvironmentPreviewState.File,
+    viewModel: EnvironmentPreviewViewModel,
+    htmlPlacement: EnvironmentHtmlPlacement,
 ) {
     when (val load = file.loadState) {
-        WorkspaceFileLoadState.Loading -> WorkspacePaneMessage("Loading file…")
-        is WorkspaceFileLoadState.Failed -> WorkspacePaneMessage(load.message, onRetry = viewModel::retryFile, error = true)
-        is WorkspaceFileLoadState.Loaded -> {
+        EnvironmentFileLoadState.Loading -> EnvironmentPaneMessage("Loading file…")
+        is EnvironmentFileLoadState.Failed -> EnvironmentPaneMessage(load.message, onRetry = viewModel::retryFile, error = true)
+        is EnvironmentFileLoadState.Loaded -> {
             val payload = load.payload
             when (payload.kind) {
-                WorkspaceFileKind.Text -> WorkspaceTextPreview(payload.textContent)
-                WorkspaceFileKind.Markdown -> if (file.documentMode == DocumentPreviewMode.Raw) {
-                    WorkspaceTextPreview(payload.textContent)
+                EnvironmentFileKind.Text -> EnvironmentTextPreview(payload.textContent)
+                EnvironmentFileKind.Markdown -> if (file.documentMode == DocumentPreviewMode.Raw) {
+                    EnvironmentTextPreview(payload.textContent)
                 } else {
                     val text = payload.textContent
-                    if (text == null) WorkspacePaneMessage("Text is unavailable.")
+                    if (text == null) EnvironmentPaneMessage("Text is unavailable.")
                     else key(text) {
-                        val target = file.target.copy(rootDirectory = workspaceDirectoryName(payload.canonicalPath))
+                        val target = file.target.copy(rootDirectory = environmentDirectoryName(payload.canonicalPath))
                         val images = remember(viewModel, target) {
-                            markdownImageWorkspace(target, target, viewModel::readInlineImage, viewModel::openFile)
+                            markdownImageEnvironment(target, target, viewModel::readInlineImage, viewModel::openFile)
                         }
-                        CompositionLocalProvider(LocalMarkdownImageWorkspace provides images) {
-                            WorkspaceMarkdownPreview(text)
+                        CompositionLocalProvider(LocalMarkdownImageEnvironment provides images) {
+                            EnvironmentMarkdownPreview(text)
                         }
                     }
                 }
-                WorkspaceFileKind.Html -> if (file.documentMode == DocumentPreviewMode.Raw) {
-                    WorkspaceTextPreview(payload.textContent)
+                EnvironmentFileKind.Html -> if (file.documentMode == DocumentPreviewMode.Raw) {
+                    EnvironmentTextPreview(payload.textContent)
                 } else {
                     when (val bundle = file.htmlBundleState) {
-                        WorkspaceHtmlBundleState.Idle, WorkspaceHtmlBundleState.Loading ->
-                            WorkspacePaneMessage("Preparing HTML preview…")
-                        is WorkspaceHtmlBundleState.Failed ->
-                            WorkspacePaneMessage(bundle.message, onRetry = viewModel::retryFile, error = true)
-                        is WorkspaceHtmlBundleState.Loaded -> WorkspaceHtmlPlaceholder(htmlPlacement, Modifier.fillMaxSize())
+                        EnvironmentHtmlBundleState.Idle, EnvironmentHtmlBundleState.Loading ->
+                            EnvironmentPaneMessage("Preparing HTML preview…")
+                        is EnvironmentHtmlBundleState.Failed ->
+                            EnvironmentPaneMessage(bundle.message, onRetry = viewModel::retryFile, error = true)
+                        is EnvironmentHtmlBundleState.Loaded -> EnvironmentHtmlPlaceholder(htmlPlacement, Modifier.fillMaxSize())
                     }
                 }
-                WorkspaceFileKind.Image -> WorkspaceImagePreview(payload, workspaceFileName(file.target.path))
-                WorkspaceFileKind.TooLarge -> WorkspacePaneMessage(payload.reason ?: "This file is too large to preview.")
-                WorkspaceFileKind.UnsupportedBinary ->
-                    WorkspacePaneMessage(payload.reason ?: "Preview is not supported for this file type.")
+                EnvironmentFileKind.Image -> EnvironmentImagePreview(payload, environmentFileName(file.target.path))
+                EnvironmentFileKind.TooLarge -> EnvironmentPaneMessage(payload.reason ?: "This file is too large to preview.")
+                EnvironmentFileKind.UnsupportedBinary ->
+                    EnvironmentPaneMessage(payload.reason ?: "Preview is not supported for this file type.")
             }
         }
     }
 }
 
 @Composable
-internal fun WorkspaceMarkdownPreview(text: String, scroll: ScrollState = rememberScrollState()) {
+internal fun EnvironmentMarkdownPreview(text: String, scroll: ScrollState = rememberScrollState()) {
     val scope = rememberCoroutineScope()
     val viewport = remember(scroll, scope, text) { MarkdownViewport(scroll, scope) }
     DisposableEffect(viewport) { onDispose { viewport.close() } }
@@ -543,9 +543,9 @@ internal class MarkdownViewport(private val scroll: ScrollState, private val sco
 }
 
 @Composable
-private fun WorkspaceTextPreview(text: String?) {
-    if (text == null) WorkspacePaneMessage("Text is unavailable.")
-    else if (text.isEmpty()) WorkspacePaneMessage("Empty file")
+private fun EnvironmentTextPreview(text: String?) {
+    if (text == null) EnvironmentPaneMessage("Text is unavailable.")
+    else if (text.isEmpty()) EnvironmentPaneMessage("Empty file")
     else {
         val numbers = remember(text) { (1..(1 + text.count { it == '\n' })).joinToString("\n") }
         val style = MaterialTheme.typography.bodySmall.copy(fontFamily = browserMonospaceFontFamily())
@@ -559,21 +559,21 @@ private fun WorkspaceTextPreview(text: String?) {
 }
 
 @Composable
-private fun WorkspaceImagePreview(payload: WorkspaceFilePayload, title: String) {
+private fun EnvironmentImagePreview(payload: EnvironmentFilePayload, title: String) {
     val bitmap = remember(payload.binaryContent) {
         payload.binaryContent?.let { bytes -> runCatching { bytes.decodeToImageBitmap() }.getOrNull() }
     }
-    if (bitmap == null) WorkspacePaneMessage("This image could not be displayed.", error = true)
+    if (bitmap == null) EnvironmentPaneMessage("This image could not be displayed.", error = true)
     else Image(
         bitmap, contentDescription = title, modifier = Modifier.fillMaxSize().padding(10.dp),
         contentScale = ContentScale.Inside,
     )
 }
 
-internal fun workspaceFileName(path: String): String =
+internal fun environmentFileName(path: String): String =
     path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { path }
 
-private fun workspaceDirectoryName(path: String): String {
+private fun environmentDirectoryName(path: String): String {
     val separator = maxOf(path.lastIndexOf('/'), path.lastIndexOf('\\'))
     return when {
         separator == 0 || (separator == 2 && path[1] == ':') -> path.take(separator + 1)

@@ -26,8 +26,8 @@ import androidx.compose.ui.unit.em
 import com.mikepenz.markdown.model.ReferenceLinkHandler
 import com.mikepenz.markdown.utils.resolveImageAlt
 import com.mikepenz.markdown.utils.resolveImageLink
-import io.github.stream29.kodex.app.application.contract.WorkspaceFileKind
-import io.github.stream29.kodex.app.application.contract.WorkspaceFileTarget
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileKind
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileTarget
 import io.github.stream29.kodex.utils.images.detectImageInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.await
@@ -44,7 +44,7 @@ import kotlin.js.Promise
 
 internal data class MarkdownImage(val id: String, val label: String, val source: Source?) {
     sealed interface Source {
-        data class Workspace(val owner: Any, val target: WorkspaceFileTarget) : Source
+        data class EnvironmentFile(val owner: Any, val target: EnvironmentFileTarget) : Source
         data class Recorded(val index: Int, val attachmentIndex: Int?) : Source
         data class Https(val url: String) : Source
         data class Embedded(val dataUrl: String) : Source
@@ -58,7 +58,7 @@ internal data class MarkdownImage(val id: String, val label: String, val source:
 internal fun ASTNode.assistantMarkdownImage(
     content: String,
     links: ReferenceLinkHandler,
-    workspace: MarkdownImageWorkspace?,
+    imageEnvironment: MarkdownImageEnvironment?,
     recorded: MarkdownRecordedImages?,
 ): MarkdownImage {
     val target = resolveImageLink(content, links)?.removeSurrounding("<", ">")
@@ -69,15 +69,15 @@ internal fun ASTNode.assistantMarkdownImage(
             ?.let { MarkdownImage.Source.Embedded(it) }
         target.startsWith("https://", ignoreCase = true) && isSafeAssistantMarkdownUrl(target) ->
             MarkdownImage.Source.Https(target)
-        else -> workspace?.resolve?.invoke(target)?.let { MarkdownImage.Source.Workspace(workspace.owner, it) }
+        else -> imageEnvironment?.resolve?.invoke(target)?.let { MarkdownImage.Source.EnvironmentFile(imageEnvironment.owner, it) }
     }
     val label = resolveImageAlt(content)?.takeIf { it.isNotBlank() }
         ?: when (source) {
-            is MarkdownImage.Source.Workspace -> workspaceFileName(source.target.path)
-            is MarkdownImage.Source.Https -> workspaceFileName(source.url.substringBefore('#').substringBefore('?'))
+            is MarkdownImage.Source.EnvironmentFile -> environmentFileName(source.target.path)
+            is MarkdownImage.Source.Https -> environmentFileName(source.url.substringBefore('#').substringBefore('?'))
             is MarkdownImage.Source.Recorded, is MarkdownImage.Source.Embedded -> "Image"
             null -> target?.takeUnless { it.startsWith("data:", ignoreCase = true) }
-                ?.substringBefore('#')?.substringBefore('?')?.let(::workspaceFileName)?.takeIf { it.isNotBlank() } ?: "Image"
+                ?.substringBefore('#')?.substringBefore('?')?.let(::environmentFileName)?.takeIf { it.isNotBlank() } ?: "Image"
         }
     return MarkdownImage("kodex-image-$startOffset", label, source)
 }
@@ -95,7 +95,7 @@ private fun String.nonNegativeIndex(): Int? =
 
 internal fun markdownImages(
     frame: AssistantMarkdownFrame,
-    workspace: MarkdownImageWorkspace?,
+    imageEnvironment: MarkdownImageEnvironment?,
     recorded: MarkdownRecordedImages?,
 ): Map<ASTNode, MarkdownImage> = buildMap {
     val pending = ArrayDeque<ASTNode>()
@@ -103,7 +103,7 @@ internal fun markdownImages(
     while (pending.isNotEmpty()) {
         val node = pending.removeLast()
         if (node.type == MarkdownElementTypes.IMAGE) {
-            put(node, node.assistantMarkdownImage(frame.source, frame.markdownState.referenceLinkHandler, workspace, recorded))
+            put(node, node.assistantMarkdownImage(frame.source, frame.markdownState.referenceLinkHandler, imageEnvironment, recorded))
         } else {
             node.children.forEach(pending::addLast)
         }
@@ -112,14 +112,14 @@ internal fun markdownImages(
 
 @Composable
 internal fun AssistantMarkdownImage(image: MarkdownImage, inline: Boolean) {
-    val workspace = LocalMarkdownImageWorkspace.current
+    val imageEnvironment = LocalMarkdownImageEnvironment.current
     val recorded = LocalMarkdownRecordedImages.current
     val uriHandler = LocalUriHandler.current
     val source = image.source
     val remote = source as? MarkdownImage.Source.Https
-    val file = source as? MarkdownImage.Source.Workspace
+    val file = source as? MarkdownImage.Source.EnvironmentFile
     val viewport = LocalMarkdownViewport.current
-    key(source, workspace?.owner, recorded?.owner, recorded?.generation) {
+    key(source, imageEnvironment?.owner, recorded?.owner, recorded?.generation) {
         var allowed by remember { mutableStateOf(remote == null) }
         var attempt by remember { mutableIntStateOf(0) }
         var failure by remember { mutableStateOf<String?>(null) }
@@ -129,7 +129,7 @@ internal fun AssistantMarkdownImage(image: MarkdownImage, inline: Boolean) {
         val visible = position.visibility == MermaidVisibility.Visible
         // Once invisible, drop both the bitmap and the in-flight read, not just its drawing.
         var bitmap by remember(visible, attempt) { mutableStateOf<ImageBitmap?>(null) }
-        val refresh = file != null && workspace?.refreshVisibleImages == true
+        val refresh = file != null && imageEnvironment?.refreshVisibleImages == true
         if (source != null && visible && allowed && (refresh || failure == null)) {
             LaunchedEffect(attempt) {
                 // A version belongs to this visible bitmap, never to a previous viewport or source.
@@ -138,12 +138,12 @@ internal fun AssistantMarkdownImage(image: MarkdownImage, inline: Boolean) {
                     var receivedVersion: String? = null
                     try {
                         withTimeoutOrNull<Unit>(20_000) {
-                            val next = if (file != null) checkNotNull(workspace).read(file.target, version) else null
+                            val next = if (file != null) checkNotNull(imageEnvironment).read(file.target, version) else null
                             if (file == null || next != null) {
                                 val loaded = if (next != null) {
                                     receivedVersion = next.version
                                     val payload = next.payload
-                                    require(payload.kind == WorkspaceFileKind.Image && payload.binaryContent != null) {
+                                    require(payload.kind == EnvironmentFileKind.Image && payload.binaryContent != null) {
                                         payload.reason ?: "This file is not a supported image."
                                     }
                                     checkNotNull(payload.binaryContent).decodeToImageBitmap().requireDisplayable()
@@ -174,7 +174,7 @@ internal fun AssistantMarkdownImage(image: MarkdownImage, inline: Boolean) {
         val action: (() -> Unit)? = when {
             remote != null && !allowed -> ({ allowed = true })
             remote != null && (picture != null || problem != null) -> ({ uriHandler.openUri(remote.url) })
-            file != null && workspace != null -> ({ workspace.open(file.target) })
+            file != null && imageEnvironment != null -> ({ imageEnvironment.open(file.target) })
             problem != null -> ({ failure = null; attempt++ })
             else -> null
         }
@@ -230,7 +230,7 @@ private suspend fun loadMarkdownBitmap(
     recorded: MarkdownRecordedImages?,
 ): ImageBitmap =
     when (source) {
-        is MarkdownImage.Source.Workspace -> error("Expected a recorded, embedded or external image.")
+        is MarkdownImage.Source.EnvironmentFile -> error("Expected a recorded, embedded or external image.")
         is MarkdownImage.Source.Recorded -> {
             val history = checkNotNull(recorded)
             val data = history.read(history.generation, source.index, source.attachmentIndex)

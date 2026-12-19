@@ -24,7 +24,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
-import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.EnvironmentDirectoryPage
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
@@ -35,10 +36,9 @@ import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
-import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
-import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
-import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
-import io.github.stream29.kodex.rpc.models.WorkspaceFileQuery
+import io.github.stream29.kodex.rpc.models.EnvironmentEntriesQuery
+import io.github.stream29.kodex.rpc.models.EnvironmentFileOpenLocalResult
+import io.github.stream29.kodex.rpc.models.EnvironmentFileQuery
 import io.github.stream29.kodex.utils.shellclient.ShellKind
 import kotlinx.serialization.SerializationException
 import kotlin.test.Test
@@ -54,7 +54,7 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        val expectedIds = ((1..9) + (12..13) + (15..16) + (25..27) + listOf(30, 32, 33, 36, 37, 45, 50) +
+        val expectedIds = ((1..8) + (12..13) + (15..16) + (25..27) + listOf(30, 32, 33, 36, 37, 45, 50) +
             listOf(56, 57, 61, 62, 67, 70, 71, 73, 74) + (86..87) + (89..93) + (95..96) + (98..100) +
             (102..107) + (109..112) + 114 + (116..121)).map {
             "G" + it.toString().padStart(2, '0')
@@ -110,10 +110,11 @@ class BusinessRoutesGoldenTest {
             "/api/acp/configs", "/api/acp/sessions/{acpSessionId}/prompts",
             "/api/auth/openai", "/api/models", "/api/sessions", "/api/agents/{agentId}/environment",
             "/api/events/await", "/api/tools/web-search", "/api/tools/generate-image", "/api/acp/environments",
-            "/api/agents/{agentId}/workspace/compare-and-set", "/api/agents/{agentId}/complete",
+            "/api/agents/{agentId}/complete",
         )) {
             assertFalse(routes.any { it.pathTemplate == unregistered })
         }
+        assertFalse(routes.any { "workspace" in it.pathTemplate.split('/') })
     }
 
     @Test
@@ -208,58 +209,62 @@ class BusinessRoutesGoldenTest {
     }
 
     @Test
-    fun workspaceFilesUseExactTargetQueriesAndNonReplayableOpen() = with(GlobalBusinessRoutes) {
-        val routes = listOf(listWorkspaceEntries, openWorkspaceFileLocally)
-        assertEquals(listOf("G107", "G109"), routes.map { it.id })
+    fun environmentFilesUseExactTargetQueriesAndNonReplayableOpen() = with(GlobalBusinessRoutes) {
+        val routes = listOf(validateEnvironmentDirectory, listEnvironmentEntries, openEnvironmentFileLocally)
+        assertEquals(listOf("G08", "G107", "G109"), routes.map { it.id })
         assertEquals(
-            listOf("/workspace/entries/list", "/workspace/files/open-local"),
+            listOf("validate", "list", "open-local").map { "/environments/{environmentId}/files/$it" },
             routes.map { it.relativePath },
         )
-        assertEquals(listOf(BusinessBudget.QD, BusinessBudget.W), routes.map { it.budget })
+        assertEquals(listOf(BusinessBudget.QD, BusinessBudget.QD, BusinessBudget.W), routes.map { it.budget })
         for (route in routes) {
             assertEquals(BusinessHttpMethod.POST, route.method)
-            assertEquals(BusinessScope.Directory, route.scope)
+            assertEquals(BusinessScope.Environment, route.scope)
+            val target = BusinessParameters.Environment(EnvironmentId("env-xiaoxin-ubuntu"))
+            val url = route.url.encode(target)
+            assertEquals(mapOf("environmentId" to target.environmentId.value), url.path)
+            assertEquals(target, route.url.decode(url.path.mapValues { listOf(it.value) }, emptyMap()))
         }
         assertEquals(
-            WorkspaceEntriesQuery("env", "docs", "/repo"),
+            EnvironmentEntriesQuery("docs", "/repo"),
             BusinessJson.decode(
-                assertNotNull(listWorkspaceEntries.requestSerializer),
-                """{"environmentId":"env","directory":"docs","workingDirectory":"/repo"}""",
+                assertNotNull(listEnvironmentEntries.requestSerializer),
+                """{"directory":"docs","workingDirectory":"/repo"}""",
             ),
         )
-        val file = WorkspaceFileQuery("env", "docs/index.html", "/repo")
-        val body = """{"environmentId":"env","path":"docs/index.html","workingDirectory":"/repo"}"""
-        val entriesRequest = assertNotNull(listWorkspaceEntries.requestSerializer)
-        val openRequest = assertNotNull(openWorkspaceFileLocally.requestSerializer)
+        val file = EnvironmentFileQuery("docs/index.html", "/repo")
+        val body = """{"path":"docs/index.html","workingDirectory":"/repo"}"""
+        val entriesRequest = assertNotNull(listEnvironmentEntries.requestSerializer)
+        val openRequest = assertNotNull(openEnvironmentFileLocally.requestSerializer)
         assertEquals(file, BusinessJson.decode(openRequest, body))
         assertEquals(
-            WorkspaceFileQuery("env", "/repo/docs/index.html"),
-            BusinessJson.decode(openRequest, """{"environmentId":"env","path":"/repo/docs/index.html"}"""),
+            EnvironmentFileQuery("/repo/docs/index.html"),
+            BusinessJson.decode(openRequest, """{"path":"/repo/docs/index.html"}"""),
         )
         assertFailsWith<SerializationException> {
             BusinessJson.decode(
                 entriesRequest,
-                """{"environmentId":"env","directory":"/repo/docs","rootDirectory":"/repo"}""",
+                """{"directory":"/repo/docs","rootDirectory":"/repo"}""",
             )
         }
         assertFailsWith<SerializationException> {
             BusinessJson.decode(
                 openRequest,
-                """{"environmentId":"env","path":"/repo/docs/index.html","rootDirectory":"/repo"}""",
+                """{"path":"/repo/docs/index.html","rootDirectory":"/repo"}""",
             )
         }
         assertEquals(
-            WorkspaceEntriesResult("/repo/docs", "/repo", emptyList(), truncated = false, totalCount = 0),
+            EnvironmentDirectoryPage("/repo/docs", "/repo", emptyList(), truncated = false, totalCount = 0),
             BusinessJson.decode(
-                listWorkspaceEntries.responseSerializer,
-                """{"directory":"/repo/docs","parentPath":"/repo","entries":[],"truncated":false,"totalCount":0}""",
+                listEnvironmentEntries.responseSerializer,
+                """{"type":"entries","directory":"/repo/docs","parentPath":"/repo","entries":[],"truncated":false,"totalCount":0}""",
             ),
         )
         assertEquals(
-            WorkspaceFileOpenLocalResult(started = true),
-            BusinessJson.decode(openWorkspaceFileLocally.responseSerializer, """{"started":true}"""),
+            EnvironmentFileOpenLocalResult(started = true),
+            BusinessJson.decode(openEnvironmentFileLocally.responseSerializer, """{"started":true}"""),
         )
-        assertEquals(BusinessRecovery.NeverReplay, openWorkspaceFileLocally.recovery)
+        assertEquals(BusinessRecovery.NeverReplay, openEnvironmentFileLocally.recovery)
     }
 
     @Test
@@ -456,10 +461,15 @@ class BusinessRoutesGoldenTest {
 
     @Test
     fun approvedDefaultsAndExistingDomainValues() {
-        val directories = GlobalBusinessRoutes.listDirectories
-        val request = assertNotNull(directories.requestSerializer)
+        val directories = GlobalBusinessRoutes.listEnvironmentEntries
+        val request = assertNotNull(GlobalBusinessRoutes.validateEnvironmentDirectory.requestSerializer)
         assertEquals(DirectoryQuery("子", "/tmp"), BusinessJson.decode(request, """{"path":"子","launchBaseDirectory":"/tmp"}"""))
-        val failure = DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
+        val directoryRequest = assertNotNull(directories.requestSerializer)
+        assertEquals(
+            EnvironmentEntriesQuery("子", "/tmp", directoriesOnly = true),
+            BusinessJson.decode(directoryRequest, """{"directory":"子","workingDirectory":"/tmp","directoriesOnly":true}"""),
+        )
+        val failure = DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
         assertEquals(200, directories.successStatus)
         assertEquals("""{"type":"failure","reason":"EnvironmentOffline","parentDirectory":null}""", directories.encodeValue(failure))
         assertEquals("false", GlobalBusinessRoutes.compareAndSetSettings.encodeValue(false))

@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.pathpicker.contract
 
-import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.models.EnvironmentEntriesResult
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 
 /**
@@ -33,5 +33,5 @@ public interface DirectoryPickerBrowser {
      * Returns the daemon's complete ordered listing, including its parent and display names.
      * Transport failures and cancellation propagate; domain failures are returned.
      */
-    public suspend fun load(directory: String): DirectoryListResult
+    public suspend fun load(directory: String): EnvironmentEntriesResult
 }

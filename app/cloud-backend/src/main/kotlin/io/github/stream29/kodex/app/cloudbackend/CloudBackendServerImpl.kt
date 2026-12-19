@@ -344,7 +344,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
 
             installCloudBusinessRoutes(businessAuthentication, businessSubscriptions, commandAdmission, access = ::cloudAccess) {
                 registerGlobalDomains(services)
-                registerWorkspaceContent { activeHub }
+                registerEnvironmentFileContent { activeHub }
                 registerAgentDomains(services)
                 registerOAuthDomains(oauthAttemptStore)
                 registerEnvironmentTerminalDomains(terminalOperations)

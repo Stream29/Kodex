@@ -25,27 +25,27 @@ import kotlinx.browser.document
 import org.w3c.dom.HTMLElement
 import org.w3c.dom.HTMLIFrameElement
 
-internal class WorkspaceHtmlPlacement {
-    var workspaceOrigin by mutableStateOf(Offset.Zero)
-    private var anchor by mutableStateOf<WorkspaceHtmlAnchor?>(null)
+internal class EnvironmentHtmlPlacement {
+    var environmentOrigin by mutableStateOf(Offset.Zero)
+    private var anchor by mutableStateOf<EnvironmentHtmlAnchor?>(null)
 
-    fun attach(value: WorkspaceHtmlAnchor) { anchor = value }
+    fun attach(value: EnvironmentHtmlAnchor) { anchor = value }
 
-    fun detach(value: WorkspaceHtmlAnchor) {
+    fun detach(value: EnvironmentHtmlAnchor) {
         if (anchor === value) anchor = null
     }
 
     fun bounds(): IntRect? = anchor?.let { if (it.obscured) null else it.bounds }
 }
 
-internal class WorkspaceHtmlAnchor {
+internal class EnvironmentHtmlAnchor {
     var bounds by mutableStateOf<IntRect?>(null)
     var obscured by mutableStateOf(false)
 }
 
 @Composable
-internal fun WorkspaceHtmlPlaceholder(placement: WorkspaceHtmlPlacement, modifier: Modifier = Modifier) {
-    val anchor = remember(placement) { WorkspaceHtmlAnchor() }
+internal fun EnvironmentHtmlPlaceholder(placement: EnvironmentHtmlPlacement, modifier: Modifier = Modifier) {
+    val anchor = remember(placement) { EnvironmentHtmlAnchor() }
     val obscured = isUiEditorObscured()
     SideEffect { anchor.obscured = obscured }
     DisposableEffect(placement, anchor) {
@@ -70,10 +70,10 @@ internal fun WorkspaceHtmlPlaceholder(placement: WorkspaceHtmlPlacement, modifie
  * iframe's document if its DOM node is detached, even if the same element is inserted again.
  */
 @Composable
-internal fun WorkspaceHtmlOverlay(
+internal fun EnvironmentHtmlOverlay(
     srcdoc: String,
     title: String,
-    placement: WorkspaceHtmlPlacement,
+    placement: EnvironmentHtmlPlacement,
     visible: Boolean,
 ) {
     val host = LocalBrowserFocusHost.current
@@ -82,25 +82,25 @@ internal fun WorkspaceHtmlOverlay(
     HtmlElementView(
         factory = {
             (document.createElement("iframe") as HTMLIFrameElement).apply {
-                setAttribute("data-kodex-workspace-html", "")
+                setAttribute("data-kodex-environment-html", "")
                 setAttribute("sandbox", "allow-scripts")
                 setAttribute("referrerpolicy", "no-referrer")
                 style.cssText = "display:block;width:100%;height:100%;border:0;background:white;visibility:hidden"
             }
         },
-        modifier = workspaceFrameModifier(bounds, placement.workspaceOrigin),
+        modifier = environmentFrameModifier(bounds, placement.environmentOrigin),
         update = { frame ->
             frame.title = title
             // Do not reassign src on geometry, title or visibility updates: it reloads the page.
             if (frame.getAttribute("src") != source) frame.src = source
-            frame.showWorkspaceFrame(bounds != null, host)
+            frame.showEnvironmentFrame(bounds != null, host)
         },
-        onRelease = { it.releaseWorkspaceFocus(host) },
+        onRelease = { it.releaseEnvironmentFocus(host) },
     )
 }
 
 @Composable
-internal fun workspaceFrameModifier(bounds: IntRect?, origin: Offset): Modifier {
+internal fun environmentFrameModifier(bounds: IntRect?, origin: Offset): Modifier {
     val density = LocalDensity.current
     // Keep interop placed while hidden: detaching an iframe destroys its document.
     if (bounds == null) return Modifier.size(with(density) { 1.toDp() })
@@ -109,14 +109,14 @@ internal fun workspaceFrameModifier(bounds: IntRect?, origin: Offset): Modifier 
     }.size(with(density) { bounds.width.toDp() }, with(density) { bounds.height.toDp() })
 }
 
-internal fun HTMLIFrameElement.releaseWorkspaceFocus(host: BrowserFocusHost? = null) {
+internal fun HTMLIFrameElement.releaseEnvironmentFocus(host: BrowserFocusHost? = null) {
     if (!isConnected || !nativeFocused()) return
     if (host != null) host.relinquishFrame(this) else focusCanvas()
     if (nativeFocused()) blur()
 }
 
-internal fun HTMLIFrameElement.showWorkspaceFrame(visible: Boolean, host: BrowserFocusHost? = null) {
-    if (!visible) releaseWorkspaceFocus(host)
+internal fun HTMLIFrameElement.showEnvironmentFrame(visible: Boolean, host: BrowserFocusHost? = null) {
+    if (!visible) releaseEnvironmentFocus(host)
     style.visibility = if (visible) "visible" else "hidden"
     tabIndex = if (visible) 0 else -1
     fun HTMLElement.setInteractive() {

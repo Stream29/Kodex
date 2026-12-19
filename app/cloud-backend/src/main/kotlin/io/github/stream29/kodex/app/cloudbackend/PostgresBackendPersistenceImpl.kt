@@ -36,7 +36,6 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
@@ -378,15 +377,7 @@ internal class PostgresBackendPersistence(
         return environmentBridge.validateEnvironmentDirectory(environmentId, query)
     }
 
-    override suspend fun listEnvironmentDirectories(
-        environmentId: String,
-        query: DirectoryQuery,
-    ): DirectoryListResult? {
-        ensureAdmission()
-        return environmentBridge.listEnvironmentDirectories(environmentId, query)
-    }
-
-    override val workspaceFiles = CloudWorkspaceFiles(environmentBridge::currentHub)
+    override val environmentFiles = CloudEnvironmentFiles(environmentBridge::currentHub)
     override val environmentShells: BackendEnvironmentShells = CloudEnvironmentShells(
         repository = shellRepository,
         currentHub = environmentBridge::currentHub,

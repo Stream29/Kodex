@@ -30,10 +30,9 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     val sessions = services.sessions
 
     // Selection never waits for the independently cancellable enumeration request.
-    unary(G.validateDirectory) { _, query -> daemon { global.validateDirectory(query) } }
-    unary(G.listDirectories) { _, query -> daemon { global.listDirectories(query) } }
-    unary(G.listWorkspaceEntries) { _, query -> daemon { global.listWorkspaceEntries(query) } }
-    unary(G.openWorkspaceFileLocally) { _, query -> daemon { global.openWorkspaceFileLocally(query) } }
+    unary(G.validateEnvironmentDirectory) { p, query -> daemon { global.validateEnvironmentDirectory(p.environmentId.value, query) } }
+    unary(G.listEnvironmentEntries) { p, query -> daemon { global.listEnvironmentEntries(p.environmentId.value, query) } }
+    unary(G.openEnvironmentFileLocally) { p, query -> daemon { global.openEnvironmentFileLocally(p.environmentId.value, query) } }
 
     stream(G.turnErrors) { _, _ -> global.turnErrors() }
     stream(G.unifiedSessionCatalogNonce) { _, _ ->

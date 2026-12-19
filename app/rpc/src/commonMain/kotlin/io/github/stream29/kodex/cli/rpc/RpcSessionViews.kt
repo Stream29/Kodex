@@ -79,7 +79,7 @@ import kotlin.time.Instant
 
 /** The first turn is independent of the tab's Open response and live subscriptions. */
 internal interface SessionDraftBackend {
-    suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult
+    suspend fun validateEnvironmentDirectory(environmentId: String, query: DirectoryQuery): DirectoryValidationResult
     suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
     suspend fun admitFirstSubmit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted
 }
@@ -159,8 +159,8 @@ public actual class RpcSessionViews private constructor(
                 }
                 override suspend fun readTabs(query: TabsQuery) = global.readTabs(query)
                 override suspend fun deleteSession(rootAgentId: AgentId): Boolean = global.deleteSession(rootAgentId)
-                override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
-                    global.validateDirectory(query)
+                override suspend fun validateEnvironmentDirectory(environmentId: String, query: DirectoryQuery): DirectoryValidationResult =
+                    global.validateEnvironmentDirectory(environmentId, query)
                 override suspend fun spawnSession(request: SessionSpawnRequest) = global.spawnSession(request)
                 override suspend fun admitFirstSubmit(agentId: AgentId, request: TurnControlRequests.Submit) =
                     agent.submit(agentId, request)

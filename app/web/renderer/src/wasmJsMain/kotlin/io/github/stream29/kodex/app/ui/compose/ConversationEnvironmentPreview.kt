@@ -10,12 +10,12 @@ import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
-import io.github.stream29.kodex.app.application.contract.WorkspacePreviewState
-import io.github.stream29.kodex.app.application.contract.WorkspaceFileTarget
-import io.github.stream29.kodex.app.application.contract.WorkspaceInlineImage
-import io.github.stream29.kodex.app.application.contract.WorkspaceReviewPatch
-import io.github.stream29.kodex.app.application.contract.WorkspaceSaveState
-import io.github.stream29.kodex.app.application.contract.resolveWorkspaceFileReference
+import io.github.stream29.kodex.app.application.contract.EnvironmentPreviewState
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileTarget
+import io.github.stream29.kodex.app.application.contract.EnvironmentInlineImage
+import io.github.stream29.kodex.app.application.contract.EnvironmentReviewPatch
+import io.github.stream29.kodex.app.application.contract.EnvironmentSaveState
+import io.github.stream29.kodex.app.application.contract.resolveEnvironmentFileReference
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemTarget
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
@@ -25,28 +25,28 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
-internal val LocalWorkspaceConversationPreview = staticCompositionLocalOf<ConversationWorkspacePreview?> { null }
-internal val LocalWorkspaceHistoryGeneration = compositionLocalOf<Long?> { null }
-internal val LocalMarkdownImageWorkspace = compositionLocalOf<MarkdownImageWorkspace?> { null }
+internal val LocalEnvironmentConversationPreview = staticCompositionLocalOf<ConversationEnvironmentPreview?> { null }
+internal val LocalEnvironmentHistoryGeneration = compositionLocalOf<Long?> { null }
+internal val LocalMarkdownImageEnvironment = compositionLocalOf<MarkdownImageEnvironment?> { null }
 internal val LocalMarkdownRecordedImages = compositionLocalOf<MarkdownRecordedImages?> { null }
 
-internal class MarkdownImageWorkspace(
+internal class MarkdownImageEnvironment(
     val owner: Any,
-    val resolve: (String) -> WorkspaceFileTarget?,
-    val read: suspend (WorkspaceFileTarget, String?) -> WorkspaceInlineImage?,
-    val open: (WorkspaceFileTarget) -> Unit,
+    val resolve: (String) -> EnvironmentFileTarget?,
+    val read: suspend (EnvironmentFileTarget, String?) -> EnvironmentInlineImage?,
+    val open: (EnvironmentFileTarget) -> Unit,
     val refreshVisibleImages: Boolean,
 )
 
-internal fun markdownImageWorkspace(
+internal fun markdownImageEnvironment(
     owner: Any,
-    target: WorkspaceFileTarget,
-    read: suspend (WorkspaceFileTarget, String?) -> WorkspaceInlineImage?,
-    open: (WorkspaceFileTarget) -> Unit,
+    target: EnvironmentFileTarget,
+    read: suspend (EnvironmentFileTarget, String?) -> EnvironmentInlineImage?,
+    open: (EnvironmentFileTarget) -> Unit,
     refreshVisibleImages: Boolean = false,
-): MarkdownImageWorkspace = MarkdownImageWorkspace(
+): MarkdownImageEnvironment = MarkdownImageEnvironment(
     owner,
-    { reference -> resolveWorkspaceFileReference(target.rootDirectory, reference)?.let { target.copy(path = it) } },
+    { reference -> resolveEnvironmentFileReference(target.rootDirectory, reference)?.let { target.copy(path = it) } },
     read,
     open,
     refreshVisibleImages,
@@ -58,7 +58,7 @@ internal data class MarkdownRecordedImages(
     val read: suspend (Long, Int, Int?) -> String?,
 )
 
-internal class ConversationWorkspacePreview(
+internal class ConversationEnvironmentPreview(
     val openReference: (String) -> Boolean,
     val review: (Long, PatchHistoryItemViewModel) -> Unit,
     val loadingPatchIndex: Int?,
@@ -67,14 +67,14 @@ internal class ConversationWorkspacePreview(
 )
 
 @Composable
-internal fun WithWorkspaceConversationPreview(
+internal fun WithEnvironmentConversationPreview(
     viewModel: ApplicationViewModel,
     tab: AgentTabViewModel,
     agent: AgentViewModel,
     environments: List<EnvironmentDescriptor>,
     content: @Composable () -> Unit,
 ) {
-    val preview = viewModel.workspacePreview
+    val preview = viewModel.environmentPreview
     if (preview == null) {
         content()
         return
@@ -86,15 +86,15 @@ internal fun WithWorkspaceConversationPreview(
     var pending by remember(agent) { mutableStateOf<Pair<Int, Any>?>(null) }
     var failure by remember(agent) { mutableStateOf<Pair<Int, String>?>(null) }
     val previewState by preview.state.collectAsState()
-    fun WorkspacePreviewState.isSaving() =
-        this is WorkspacePreviewState.File && editSession?.saveState is WorkspaceSaveState.Saving
+    fun EnvironmentPreviewState.isSaving() =
+        this is EnvironmentPreviewState.File && editSession?.saveState is EnvironmentSaveState.Saving
     fun committedEnvironmentName(id: String): String? =
         environments.firstOrNull { it.environmentId.value == id }?.displayName
             ?: agent.environment.value?.takeIf { it.environmentId.value == id }?.displayName
-    val actions = ConversationWorkspacePreview(
+    val actions = ConversationEnvironmentPreview(
         openReference = open@{ reference ->
             val captured = agent.settings.value.cwd
-            val path = resolveWorkspaceFileReference(captured.path, reference) ?: return@open false
+            val path = resolveEnvironmentFileReference(captured.path, reference) ?: return@open false
             preview.openFile(
                 captured.environmentId,
                 committedEnvironmentName(captured.environmentId),
@@ -127,7 +127,7 @@ internal fun WithWorkspaceConversationPreview(
                     val files = patches.flatMap { event ->
                         event.diff.hunks.map { it.path }.distinct().map { path -> path to event }
                     }.groupBy({ it.first }, { it.second }).map { (path, changes) ->
-                        WorkspaceReviewPatch(path, changes)
+                        EnvironmentReviewPatch(path, changes)
                     }
                     if (pending !== active || preview.activationRequests.value != previousActivation) return@launch
                     if (files.isEmpty()) {
@@ -138,7 +138,7 @@ internal fun WithWorkspaceConversationPreview(
                                 entry.patches.any { it.callId == clickedCallId }
                             }
                             clickedFilename != null -> files.indexOfFirst { entry ->
-                                workspaceFileName(entry.path) == clickedFilename
+                                environmentFileName(entry.path) == clickedFilename
                             }
                             else -> 0
                         }.coerceAtLeast(0)
@@ -158,21 +158,21 @@ internal fun WithWorkspaceConversationPreview(
         saving = previewState.isSaving(),
     )
     val cwd = settings.cwd
-    val imageTarget = WorkspaceFileTarget(cwd.environmentId, committedEnvironmentName(cwd.environmentId), cwd.path, "")
+    val imageTarget = EnvironmentFileTarget(cwd.environmentId, committedEnvironmentName(cwd.environmentId), cwd.path, "")
     val images = remember(agent, preview, imageTarget) {
-        markdownImageWorkspace(agent, imageTarget, preview::readInlineImage, preview::openFile, refreshVisibleImages = true)
+        markdownImageEnvironment(agent, imageTarget, preview::readInlineImage, preview::openFile, refreshVisibleImages = true)
     }
     CompositionLocalProvider(
-        LocalWorkspaceConversationPreview provides actions,
-        LocalMarkdownImageWorkspace provides images,
+        LocalEnvironmentConversationPreview provides actions,
+        LocalMarkdownImageEnvironment provides images,
         content = content,
     )
 }
 
 @Composable
-internal fun WorkspaceReviewButton(item: PatchHistoryItemViewModel) {
-    val actions = LocalWorkspaceConversationPreview.current ?: return
-    val generation = LocalWorkspaceHistoryGeneration.current ?: return
+internal fun EnvironmentReviewButton(item: PatchHistoryItemViewModel) {
+    val actions = LocalEnvironmentConversationPreview.current ?: return
+    val generation = LocalEnvironmentHistoryGeneration.current ?: return
     val loading = actions.loadingPatchIndex == item.index
     CompactTextButton(
         onClick = { actions.review(generation, item) },
@@ -189,8 +189,8 @@ internal fun WorkspaceReviewButton(item: PatchHistoryItemViewModel) {
 }
 
 @Composable
-internal fun WorkspaceReviewFailure(item: PatchHistoryItemViewModel) {
-    val actions = LocalWorkspaceConversationPreview.current ?: return
+internal fun EnvironmentReviewFailure(item: PatchHistoryItemViewModel) {
+    val actions = LocalEnvironmentConversationPreview.current ?: return
     actions.failure?.takeIf { it.first == item.index }?.let {
         Text(
             it.second,

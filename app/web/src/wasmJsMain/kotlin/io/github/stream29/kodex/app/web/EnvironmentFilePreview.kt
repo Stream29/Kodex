@@ -1,32 +1,32 @@
 package io.github.stream29.kodex.app.web
 
-import io.github.stream29.kodex.app.application.contract.WorkspaceFileKind
-import io.github.stream29.kodex.app.application.contract.WorkspaceFilePayload
-import io.github.stream29.kodex.backend.http.WorkspaceTextMaxBytes
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileKind
+import io.github.stream29.kodex.app.application.contract.EnvironmentFilePayload
+import io.github.stream29.kodex.backend.http.EnvironmentTextMaxBytes
 import io.github.stream29.kodex.utils.images.InvalidImageException
 import io.github.stream29.kodex.utils.images.detectImageInfo
 import io.github.stream29.kodex.utils.images.detectRawMediaMimeType
 
-internal const val WorkspacePreviewMaxBytes = 4L * 1024 * 1024
-private const val WorkspaceImageMaxSide = 4096
-private const val WorkspaceImageMaxPixels = 16_777_216L
+internal const val EnvironmentPreviewMaxBytes = 4L * 1024 * 1024
+private const val EnvironmentImageMaxSide = 4096
+private const val EnvironmentImageMaxPixels = 16_777_216L
 private const val BinaryMime = "application/octet-stream"
 
-internal fun workspaceFilePreview(path: String, bytes: ByteArray, maxBytes: Long): WorkspaceFilePayload {
-    val extension = path.workspaceExtension()
-    val textMime = workspaceTextMime(extension)
-    val imageMime = workspaceImageMime(extension)
-    val fontMime = workspaceFontMime(extension)
+internal fun environmentFilePreview(path: String, bytes: ByteArray, maxBytes: Long): EnvironmentFilePayload {
+    val extension = path.environmentExtension()
+    val textMime = environmentTextMime(extension)
+    val imageMime = environmentImageMime(extension)
+    val fontMime = environmentFontMime(extension)
     val detectedMedia = bytes.detectRawMediaMimeType()
-    val detectedFont = bytes.detectWorkspaceFontMime()
-    val textLimit = minOf(maxBytes, WorkspaceTextMaxBytes)
+    val detectedFont = bytes.detectEnvironmentFontMime()
+    val textLimit = minOf(maxBytes, EnvironmentTextMaxBytes)
     val limit = if (textMime != null || (detectedMedia == null && detectedFont == null)) textLimit else maxBytes
     val mime = detectedMedia ?: detectedFont ?: textMime ?: imageMime ?: fontMime ?: BinaryMime
     val size = bytes.size.toLong()
     if (size > limit) return tooLarge(path, mime, size, limit)
 
     fun unsupported(reason: String, mime: String = BinaryMime) =
-        WorkspaceFilePayload(path, mime, WorkspaceFileKind.UnsupportedBinary, size, reason = reason)
+        EnvironmentFilePayload(path, mime, EnvironmentFileKind.UnsupportedBinary, size, reason = reason)
 
     if (imageMime != null || detectedMedia?.startsWith("image/") == true) {
         if (detectedMedia?.startsWith("image/") != true || (imageMime != null && detectedMedia != imageMime) ||
@@ -34,19 +34,19 @@ internal fun workspaceFilePreview(path: String, bytes: ByteArray, maxBytes: Long
         ) {
             return unsupported("Image signature does not match the file type.", detectedMedia ?: BinaryMime)
         }
-        val dimensions = bytes.workspaceImageDimensions(detectedMedia)
+        val dimensions = bytes.environmentImageDimensions(detectedMedia)
             ?: return unsupported("Invalid image dimensions or header.", detectedMedia)
         val (width, height) = dimensions
-        if (width > WorkspaceImageMaxSide || height > WorkspaceImageMaxSide ||
-            width.toLong() * height > WorkspaceImageMaxPixels
+        if (width > EnvironmentImageMaxSide || height > EnvironmentImageMaxSide ||
+            width.toLong() * height > EnvironmentImageMaxPixels
         ) {
-            return WorkspaceFilePayload(
-                path, detectedMedia, WorkspaceFileKind.TooLarge, size, imageWidth = width, imageHeight = height,
-                reason = "Image exceeds the ${WorkspaceImageMaxSide}×$WorkspaceImageMaxSide preview limit.",
+            return EnvironmentFilePayload(
+                path, detectedMedia, EnvironmentFileKind.TooLarge, size, imageWidth = width, imageHeight = height,
+                reason = "Image exceeds the ${EnvironmentImageMaxSide}×$EnvironmentImageMaxSide preview limit.",
             )
         }
-        return WorkspaceFilePayload(
-            path, detectedMedia, WorkspaceFileKind.Image, size, binaryContent = bytes,
+        return EnvironmentFilePayload(
+            path, detectedMedia, EnvironmentFileKind.Image, size, binaryContent = bytes,
             imageWidth = width, imageHeight = height,
         )
     }
@@ -54,8 +54,8 @@ internal fun workspaceFilePreview(path: String, bytes: ByteArray, maxBytes: Long
         if (fontMime == null || fontMime != detectedFont || bytes.size < 12) {
             return unsupported("Web font signature does not match the file type.")
         }
-        return WorkspaceFilePayload(
-            path, fontMime, WorkspaceFileKind.UnsupportedBinary, size, binaryContent = bytes,
+        return EnvironmentFilePayload(
+            path, fontMime, EnvironmentFileKind.UnsupportedBinary, size, binaryContent = bytes,
             reason = "Fonts are available in HTML previews.",
         )
     }
@@ -63,19 +63,19 @@ internal fun workspaceFilePreview(path: String, bytes: ByteArray, maxBytes: Long
         return unsupported("Binary files of this type cannot be previewed.", detectedMedia ?: BinaryMime)
     }
     val text = try {
-        bytes.decodeWorkspaceText()
+        bytes.decodeEnvironmentText()
     } catch (_: CharacterCodingException) {
         return unsupported("File is not valid UTF-8.")
     }
     val kind = when (extension) {
-        "md", "markdown" -> WorkspaceFileKind.Markdown
-        "html", "htm" -> WorkspaceFileKind.Html
-        else -> WorkspaceFileKind.Text
+        "md", "markdown" -> EnvironmentFileKind.Markdown
+        "html", "htm" -> EnvironmentFileKind.Html
+        else -> EnvironmentFileKind.Text
     }
-    return WorkspaceFilePayload(path, textMime ?: "text/plain", kind, size, textContent = text)
+    return EnvironmentFilePayload(path, textMime ?: "text/plain", kind, size, textContent = text)
 }
 
-private fun ByteArray.decodeWorkspaceText(): String {
+private fun ByteArray.decodeEnvironmentText(): String {
     // Wasm's decoder can consume a leading BOM. Preserve every leading BOM for the shared codec.
     var offset = 0
     while (size - offset >= 3 && u8(offset) == 0xef && u8(offset + 1) == 0xbb && u8(offset + 2) == 0xbf) {
@@ -84,17 +84,17 @@ private fun ByteArray.decodeWorkspaceText(): String {
     return "\uFEFF".repeat(offset / 3) + decodeToString(startIndex = offset, throwOnInvalidSequence = true)
 }
 
-internal fun workspaceFileTooLarge(path: String, size: Long, limit: Long): WorkspaceFilePayload {
-    val extension = path.workspaceExtension()
-    return tooLarge(path, workspaceTextMime(extension) ?: workspaceImageMime(extension) ?: workspaceFontMime(extension) ?: BinaryMime, size, limit)
+internal fun environmentFileTooLarge(path: String, size: Long, limit: Long): EnvironmentFilePayload {
+    val extension = path.environmentExtension()
+    return tooLarge(path, environmentTextMime(extension) ?: environmentImageMime(extension) ?: environmentFontMime(extension) ?: BinaryMime, size, limit)
 }
 
-private fun String.workspaceExtension(): String = substringAfterLast('/').substringAfterLast('\\').substringAfterLast('.', "").lowercase()
+private fun String.environmentExtension(): String = substringAfterLast('/').substringAfterLast('\\').substringAfterLast('.', "").lowercase()
 
 private fun tooLarge(path: String, mime: String, size: Long, limit: Long) =
-    WorkspaceFilePayload(path, mime, WorkspaceFileKind.TooLarge, size, reason = "File exceeds the $limit-byte preview limit.")
+    EnvironmentFilePayload(path, mime, EnvironmentFileKind.TooLarge, size, reason = "File exceeds the $limit-byte preview limit.")
 
-private fun workspaceTextMime(extension: String): String? = when (extension) {
+private fun environmentTextMime(extension: String): String? = when (extension) {
     "md", "markdown" -> "text/markdown"
     "html", "htm" -> "text/html"
     "svg" -> "image/svg+xml"
@@ -106,7 +106,7 @@ private fun workspaceTextMime(extension: String): String? = when (extension) {
     else -> null
 }
 
-private fun workspaceImageMime(extension: String): String? = when (extension) {
+private fun environmentImageMime(extension: String): String? = when (extension) {
     "png" -> "image/png"
     "jpg", "jpeg", "jpe" -> "image/jpeg"
     "gif" -> "image/gif"
@@ -115,7 +115,7 @@ private fun workspaceImageMime(extension: String): String? = when (extension) {
     else -> null
 }
 
-private fun workspaceFontMime(extension: String): String? = when (extension) {
+private fun environmentFontMime(extension: String): String? = when (extension) {
     "woff" -> "font/woff"
     "woff2" -> "font/woff2"
     "ttf" -> "font/ttf"
@@ -123,7 +123,7 @@ private fun workspaceFontMime(extension: String): String? = when (extension) {
     else -> null
 }
 
-private fun ByteArray.detectWorkspaceFontMime(): String? = when {
+private fun ByteArray.detectEnvironmentFontMime(): String? = when {
     hasAscii(0, "wOFF") -> "font/woff"
     hasAscii(0, "wOF2") -> "font/woff2"
     hasAscii(0, "OTTO") -> "font/otf"
@@ -131,7 +131,7 @@ private fun ByteArray.detectWorkspaceFontMime(): String? = when {
     else -> null
 }
 
-private fun ByteArray.workspaceImageDimensions(mime: String): Pair<Int, Int>? = try {
+private fun ByteArray.environmentImageDimensions(mime: String): Pair<Int, Int>? = try {
     when (mime) {
         "image/webp" -> webpDimensions()
         "image/bmp" -> bmpDimensions()

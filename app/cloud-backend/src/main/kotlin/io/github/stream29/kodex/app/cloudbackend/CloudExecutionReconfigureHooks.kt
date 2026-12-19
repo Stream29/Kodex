@@ -86,7 +86,7 @@ internal class CloudExecutionTargetValidator(
         try {
             val generation = hub.activeGeneration(id)
             val crossEnvironment = cwd.environmentId != previous.cwd.environmentId
-            val validation = bridge.validateDirectory(
+            val validation = validateEnvironmentDirectory(
                 hub, id.value, DirectoryQuery(cwd.path, if (crossEnvironment) "" else previous.cwd.path),
                 requireAbsoluteOrHome = crossEnvironment,
             )

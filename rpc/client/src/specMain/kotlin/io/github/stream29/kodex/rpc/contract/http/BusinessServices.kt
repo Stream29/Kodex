@@ -46,18 +46,17 @@ public interface GlobalBusiness {
     public suspend fun deletePasskey(id: String): Boolean
     public suspend fun changeAccessPassword(request: ChangeAccessPassword): AccessPasswordChangeResult
     public suspend fun logoutAllBrowserSessions()
-    public suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult
-    public suspend fun listDirectories(query: DirectoryQuery): DirectoryListResult
+    public suspend fun validateEnvironmentDirectory(environmentId: String, query: DirectoryQuery): DirectoryValidationResult
     /**
-     * Lists directory metadata on the requested environment.
+     * Lists directory metadata. Directory-only queries also report validation failures and nearest ancestors.
      * @throws BusinessCallException if the target rejects the read or cannot be reached (UNAVAILABLE).
      */
-    public suspend fun listWorkspaceEntries(query: WorkspaceEntriesQuery): WorkspaceEntriesResult
+    public suspend fun listEnvironmentEntries(environmentId: String, query: EnvironmentEntriesQuery): EnvironmentEntriesResult
     /**
      * Opens the original file at the same environment path as a preview. A lost reply must not trigger replay.
      * @throws BusinessCallException if the target rejects the request or cannot be reached (UNAVAILABLE).
      */
-    public suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult
+    public suspend fun openEnvironmentFileLocally(environmentId: String, query: EnvironmentFileQuery): EnvironmentFileOpenLocalResult
     public fun getFrontendSettingsFlow(): Flow<CliFrontendSettings>
     public suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings): Boolean
     public fun getSettingsFlow(): Flow<BackendSettings>

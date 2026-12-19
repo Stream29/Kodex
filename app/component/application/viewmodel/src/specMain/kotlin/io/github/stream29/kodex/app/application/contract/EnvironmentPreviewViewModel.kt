@@ -2,9 +2,10 @@ package io.github.stream29.kodex.app.application.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.rpc.models.EnvironmentFileOpenLocalResult
 import kotlinx.coroutines.flow.StateFlow
 
-public data class WorkspaceFileTarget(
+public data class EnvironmentFileTarget(
     val environmentId: String,
     val environmentName: String?,
     /** Local base for resolving HTML preview assets; not sent with file requests. */
@@ -17,35 +18,35 @@ public data class FileIdentity(val environmentId: String, val canonicalPath: Str
 
 public enum class DocumentPreviewMode { Render, Raw }
 
-public data class WorkspaceEditSession(
+public data class EnvironmentEditSession(
     val draftText: String,
     val draftRevision: Long,
     val isDirty: Boolean,
-    val saveState: WorkspaceSaveState = WorkspaceSaveState.Idle,
+    val saveState: EnvironmentSaveState = EnvironmentSaveState.Idle,
     val notice: String? = null,
     val isReconciling: Boolean = false,
 )
 
-public sealed interface WorkspaceSaveFailureKind {
-    public data object NotSent : WorkspaceSaveFailureKind
-    public data object NotApplied : WorkspaceSaveFailureKind
-    public data object ConflictNotFound : WorkspaceSaveFailureKind
-    public data class ConflictRevisionMismatch(val actualStat: WorkspaceFileStat?) : WorkspaceSaveFailureKind
+public sealed interface EnvironmentSaveFailureKind {
+    public data object NotSent : EnvironmentSaveFailureKind
+    public data object NotApplied : EnvironmentSaveFailureKind
+    public data object ConflictNotFound : EnvironmentSaveFailureKind
+    public data class ConflictRevisionMismatch(val actualStat: EnvironmentFileStat?) : EnvironmentSaveFailureKind
 }
 
-public sealed interface WorkspaceSaveState {
-    public data object Idle : WorkspaceSaveState
+public sealed interface EnvironmentSaveState {
+    public data object Idle : EnvironmentSaveState
     public data class Saving(
         val baseSha256: String,
         val submittedText: String,
         val submittedSha256: String,
         val submittedRevision: Long,
-    ) : WorkspaceSaveState
+    ) : EnvironmentSaveState
 
-    public data class Failed(val kind: WorkspaceSaveFailureKind, val message: String) : WorkspaceSaveState {
+    public data class Failed(val kind: EnvironmentSaveFailureKind, val message: String) : EnvironmentSaveState {
         public val isConflict: Boolean
-            get() = kind == WorkspaceSaveFailureKind.ConflictNotFound ||
-                kind is WorkspaceSaveFailureKind.ConflictRevisionMismatch
+            get() = kind == EnvironmentSaveFailureKind.ConflictNotFound ||
+                kind is EnvironmentSaveFailureKind.ConflictRevisionMismatch
     }
 
     public data class OutcomeUnknown(
@@ -53,48 +54,48 @@ public sealed interface WorkspaceSaveState {
         val submittedText: String,
         val submittedSha256: String,
         val message: String,
-    ) : WorkspaceSaveState
+    ) : EnvironmentSaveState
 }
 
-public sealed interface WorkspaceFileLoadState {
-    public data object Loading : WorkspaceFileLoadState
-    public data class Loaded(val payload: WorkspaceFilePayload) : WorkspaceFileLoadState
-    public data class Failed(val message: String) : WorkspaceFileLoadState
+public sealed interface EnvironmentFileLoadState {
+    public data object Loading : EnvironmentFileLoadState
+    public data class Loaded(val payload: EnvironmentFilePayload) : EnvironmentFileLoadState
+    public data class Failed(val message: String) : EnvironmentFileLoadState
 }
 
-public sealed interface WorkspaceHtmlBundleState {
-    public data object Idle : WorkspaceHtmlBundleState
-    public data object Loading : WorkspaceHtmlBundleState
-    public data class Loaded(val bundle: HtmlPreviewBundle) : WorkspaceHtmlBundleState
-    public data class Failed(val message: String) : WorkspaceHtmlBundleState
+public sealed interface EnvironmentHtmlBundleState {
+    public data object Idle : EnvironmentHtmlBundleState
+    public data object Loading : EnvironmentHtmlBundleState
+    public data class Loaded(val bundle: HtmlPreviewBundle) : EnvironmentHtmlBundleState
+    public data class Failed(val message: String) : EnvironmentHtmlBundleState
 }
 
-public sealed interface WorkspaceOpenLocalState {
-    public data object Idle : WorkspaceOpenLocalState
-    public data object Opening : WorkspaceOpenLocalState
-    public data class Finished(val result: WorkspaceOpenLocalResult) : WorkspaceOpenLocalState
-    public data class Failed(val message: String) : WorkspaceOpenLocalState
+public sealed interface EnvironmentOpenLocalState {
+    public data object Idle : EnvironmentOpenLocalState
+    public data object Opening : EnvironmentOpenLocalState
+    public data class Finished(val result: EnvironmentFileOpenLocalResult) : EnvironmentOpenLocalState
+    public data class Failed(val message: String) : EnvironmentOpenLocalState
 }
 
 /** All recorded patch events that affect this file, in turn order. */
-public data class WorkspaceReviewPatch(val path: String, val patches: List<StablePatch>)
+public data class EnvironmentReviewPatch(val path: String, val patches: List<StablePatch>)
 
-public sealed interface WorkspacePreviewState {
-    public data object Empty : WorkspacePreviewState
+public sealed interface EnvironmentPreviewState {
+    public data object Empty : EnvironmentPreviewState
 
     public data class File(
-        val target: WorkspaceFileTarget,
+        val target: EnvironmentFileTarget,
         val documentMode: DocumentPreviewMode = DocumentPreviewMode.Render,
-        val loadState: WorkspaceFileLoadState = WorkspaceFileLoadState.Loading,
-        val htmlBundleState: WorkspaceHtmlBundleState = WorkspaceHtmlBundleState.Idle,
+        val loadState: EnvironmentFileLoadState = EnvironmentFileLoadState.Loading,
+        val htmlBundleState: EnvironmentHtmlBundleState = EnvironmentHtmlBundleState.Idle,
         val expandedInApp: Boolean = false,
-        val openLocalState: WorkspaceOpenLocalState = WorkspaceOpenLocalState.Idle,
-        val editSession: WorkspaceEditSession? = null,
+        val openLocalState: EnvironmentOpenLocalState = EnvironmentOpenLocalState.Idle,
+        val editSession: EnvironmentEditSession? = null,
         val canEdit: Boolean = false,
         val readOnlyReason: String? = null,
-    ) : WorkspacePreviewState {
+    ) : EnvironmentPreviewState {
         public val identity: FileIdentity?
-            get() = (loadState as? WorkspaceFileLoadState.Loaded)?.payload?.let {
+            get() = (loadState as? EnvironmentFileLoadState.Loaded)?.payload?.let {
                 FileIdentity(target.environmentId, it.canonicalPath)
             }
     }
@@ -104,9 +105,9 @@ public sealed interface WorkspacePreviewState {
         val sourceTitle: String,
         val environmentName: String?,
         val turnLabel: String,
-        val patches: List<WorkspaceReviewPatch>,
+        val patches: List<EnvironmentReviewPatch>,
         val selectedIndex: Int,
-    ) : WorkspacePreviewState
+    ) : EnvironmentPreviewState
 }
 
 /**
@@ -117,8 +118,8 @@ public sealed interface WorkspacePreviewState {
  * Calls are confined to the application's interaction dispatcher. The renderer borrows the
  * ViewModel and may unmount without clearing the slot or cancelling its work.
  */
-public interface WorkspacePreviewViewModel {
-    public val state: StateFlow<WorkspacePreviewState>
+public interface EnvironmentPreviewViewModel {
+    public val state: StateFlow<EnvironmentPreviewState>
 
     /**
      * Advances for accepted opens, including same-file activation and attempts that need draft
@@ -131,11 +132,11 @@ public interface WorkspacePreviewViewModel {
 
     public fun openFile(environmentId: String, environmentName: String?, rootDirectory: String, path: String)
 
-    public fun openFile(target: WorkspaceFileTarget): Unit =
+    public fun openFile(target: EnvironmentFileTarget): Unit =
         openFile(target.environmentId, target.environmentName, target.rootDirectory, target.path)
 
-    /** Reads a current workspace image without replacing the preview slot or its draft. */
-    public suspend fun readInlineImage(target: WorkspaceFileTarget, ifVersion: String?): WorkspaceInlineImage?
+    /** Reads a current environment image without replacing the preview slot or its draft. */
+    public suspend fun readInlineImage(target: EnvironmentFileTarget, ifVersion: String?): EnvironmentInlineImage?
 
     /** Replaces the slot with the supplied recorded turn, not the currently selected session. */
     public fun openReview(
@@ -143,7 +144,7 @@ public interface WorkspacePreviewViewModel {
         sourceTitle: String,
         environmentName: String?,
         turnLabel: String,
-        patches: List<WorkspaceReviewPatch>,
+        patches: List<EnvironmentReviewPatch>,
     )
 
     /** Opens the Review with the requested patch selected, including after draft confirmation. */
@@ -152,7 +153,7 @@ public interface WorkspacePreviewViewModel {
         sourceTitle: String,
         environmentName: String?,
         turnLabel: String,
-        patches: List<WorkspaceReviewPatch>,
+        patches: List<EnvironmentReviewPatch>,
         selectedIndex: Int,
     ) {
         openReview(sourceAgentId, sourceTitle, environmentName, turnLabel, patches)

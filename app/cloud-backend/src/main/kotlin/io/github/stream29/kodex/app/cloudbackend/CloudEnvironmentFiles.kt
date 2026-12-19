@@ -7,32 +7,52 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileWriteOutcome
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.FileKind
-import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
-import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
-import io.github.stream29.kodex.rpc.models.WorkspaceEntry
-import io.github.stream29.kodex.rpc.models.WorkspaceEntryKind
-import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
-import io.github.stream29.kodex.rpc.models.WorkspaceFileQuery
-import io.github.stream29.kodex.rpc.server.BackendWorkspaceFiles
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.EnvironmentDirectoryPage
+import io.github.stream29.kodex.rpc.models.EnvironmentEntriesQuery
+import io.github.stream29.kodex.rpc.models.EnvironmentEntriesResult
+import io.github.stream29.kodex.rpc.models.EnvironmentEntry
+import io.github.stream29.kodex.rpc.models.EnvironmentEntryKind
+import io.github.stream29.kodex.rpc.models.EnvironmentFileOpenLocalResult
+import io.github.stream29.kodex.rpc.models.EnvironmentFileQuery
+import io.github.stream29.kodex.rpc.server.BackendEnvironmentFiles
 
-internal class CloudWorkspaceFiles(
+internal class CloudEnvironmentFiles(
     private val currentHub: () -> EnvironmentConnectionHub?,
-) : BackendWorkspaceFiles {
-    override suspend fun listWorkspaceEntries(query: WorkspaceEntriesQuery): WorkspaceEntriesResult {
-        val listing = gateway(query.environmentId).listDirectory(
-            EnvironmentOperation.ListDirectory(query.directory, query.workingDirectory, maxEntries = query.maxEntries),
-        ).requireValue()
-        return WorkspaceEntriesResult(
+) : BackendEnvironmentFiles {
+    override suspend fun listEnvironmentEntries(environmentId: String, query: EnvironmentEntriesQuery): EnvironmentEntriesResult {
+        val hub = currentHub()
+        val operation = if (query.directoriesOnly) {
+            val validated = validateEnvironmentDirectory(
+                hub, environmentId, DirectoryQuery(query.directory, query.workingDirectory.orEmpty()), requireAbsoluteOrHome = false,
+            )
+            if (validated is DirectoryValidationResult.Failure) return validated
+            if (hub == null || currentHub() !== hub) return DirectoryValidationResult.Failure(
+                DirectoryQueryFailure.EnvironmentOffline,
+                details = "Environment connection hub changed after validating the directory.",
+            )
+            EnvironmentOperation.ListDirectory(
+                (validated as DirectoryValidationResult.Directory).path, directoriesOnly = true, maxEntries = query.maxEntries,
+            )
+        } else EnvironmentOperation.ListDirectory(query.directory, query.workingDirectory, maxEntries = query.maxEntries)
+        val result = gateway(environmentId, hub).listDirectory(operation)
+        if (query.directoriesOnly && result is RemoteExecutionResult.Failure) {
+            return DirectoryValidationResult.Failure(result.directoryFailure(), details = result.agentFacingMessage)
+        }
+        val listing = result.requireValue()
+        return EnvironmentDirectoryPage(
             directory = listing.canonicalPath,
             parentPath = listing.parentPath,
             entries = listing.entries.map {
-                WorkspaceEntry(
+                EnvironmentEntry(
                     name = it.name,
                     path = it.path,
                     kind = when (it.kind) {
-                        FileKind.Directory -> WorkspaceEntryKind.Directory
-                        FileKind.File -> WorkspaceEntryKind.File
-                        FileKind.Other -> WorkspaceEntryKind.Other
+                        FileKind.Directory -> EnvironmentEntryKind.Directory
+                        FileKind.File -> EnvironmentEntryKind.File
+                        FileKind.Other -> EnvironmentEntryKind.Other
                     },
                     sizeBytes = it.sizeBytes,
                     isSymlink = it.isSymlink,
@@ -44,20 +64,20 @@ internal class CloudWorkspaceFiles(
         )
     }
 
-    override suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult {
-        val opened = gateway(query.environmentId).openFileLocally(
+    override suspend fun openEnvironmentFileLocally(environmentId: String, query: EnvironmentFileQuery): EnvironmentFileOpenLocalResult {
+        val opened = gateway(environmentId).openFileLocally(
             EnvironmentOperation.OpenFileLocally(query.path, query.workingDirectory),
         ).requireValue(sideEffecting = true)
-        return WorkspaceFileOpenLocalResult(opened.started, opened.message)
+        return EnvironmentFileOpenLocalResult(opened.started, opened.message)
     }
 
-    fun gateway(rawId: String): RemoteEnvironmentExecutionGateway {
+    fun gateway(rawId: String, hub: EnvironmentConnectionHub? = currentHub()): RemoteEnvironmentExecutionGateway {
         val id = try {
             EnvironmentId(rawId)
         } catch (failure: IllegalArgumentException) {
-            rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Invalid workspace environment ID.", cause = failure)
+            rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Invalid environment ID.", cause = failure)
         }
-        val hub = currentHub() ?: rejectBusiness(BusinessErrorCode.UNAVAILABLE, "Workspace environment is offline.")
+        if (hub == null) rejectBusiness(BusinessErrorCode.UNAVAILABLE, "Environment is offline.")
         return RemoteEnvironmentExecutionGateway(hub, id)
     }
 }

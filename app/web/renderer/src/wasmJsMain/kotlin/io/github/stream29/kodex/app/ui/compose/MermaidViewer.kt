@@ -19,8 +19,8 @@ import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.HtmlElementView
 import io.github.stream29.kodex.app.application.contract.DocumentPreviewMode
-import io.github.stream29.kodex.app.application.contract.WorkspaceFileTarget
-import io.github.stream29.kodex.app.application.contract.WorkspacePreviewState
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileTarget
+import io.github.stream29.kodex.app.application.contract.EnvironmentPreviewState
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import kotlin.js.JsAny
 import kotlinx.coroutines.CancellationException
@@ -33,8 +33,8 @@ import org.w3c.dom.events.KeyboardEvent
 internal sealed interface EnlargedPreview
 internal object EnlargedHtml : EnlargedPreview
 
-internal class MermaidPreviewOrigin(private val target: WorkspaceFileTarget, private val activation: Long) {
-    fun isCurrent(file: WorkspacePreviewState.File?, currentActivation: Long?): Boolean =
+internal class MermaidPreviewOrigin(private val target: EnvironmentFileTarget, private val activation: Long) {
+    fun isCurrent(file: EnvironmentPreviewState.File?, currentActivation: Long?): Boolean =
         file != null && file.target == target && file.documentMode == DocumentPreviewMode.Render &&
             currentActivation == activation
 }
@@ -45,7 +45,7 @@ internal class EnlargedMermaid(
     val origin: FocusRequester,
     val previewOrigin: MermaidPreviewOrigin?,
 ) : EnlargedPreview {
-    val placement = WorkspaceHtmlPlacement()
+    val placement = EnvironmentHtmlPlacement()
     var sourceMode by mutableStateOf(false)
     var needsFocus by mutableStateOf(true)
     var retry by mutableIntStateOf(0)
@@ -70,7 +70,7 @@ internal class EnlargedMermaid(
     }
 
     fun dismiss() {
-        bridge?.frame?.releaseWorkspaceFocus()
+        bridge?.frame?.releaseEnvironmentFocus()
     }
 }
 
@@ -123,7 +123,7 @@ internal fun MermaidViewer(viewer: EnlargedMermaid, enabled: Boolean, onClose: (
         }
         if (viewer.diagramVisible) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                WorkspaceHtmlPlaceholder(viewer.placement, Modifier.fillMaxSize())
+                EnvironmentHtmlPlaceholder(viewer.placement, Modifier.fillMaxSize())
                 if (!viewer.displayed) Text("Rendering diagram…", style = MaterialTheme.typography.bodySmall)
             }
         } else {
@@ -174,12 +174,12 @@ internal fun MermaidViewerFrame(viewer: EnlargedMermaid, origin: Offset, uncover
         }
         HtmlElementView(
             factory = { port.frame },
-            modifier = workspaceFrameModifier(bounds, origin),
+            modifier = environmentFrameModifier(bounds, origin),
             update = { frame ->
-                frame.showWorkspaceFrame(bounds != null && viewer.displayed)
+                frame.showEnvironmentFrame(bounds != null && viewer.displayed)
                 port.setVisible(bounds != null)
             },
-            onRelease = { it.releaseWorkspaceFocus() },
+            onRelease = { it.releaseEnvironmentFocus() },
         )
     }
 }
@@ -313,7 +313,7 @@ internal external fun createMermaidViewerPort(
 ): MermaidViewerPort
 
 @JsFun("(event) => event.composedPath()[0] instanceof HTMLCanvasElement")
-internal external fun isWorkspaceCanvasKey(event: KeyboardEvent): Boolean
+internal external fun isEnvironmentCanvasKey(event: KeyboardEvent): Boolean
 
 @JsFun("""() => {
     if (!document.hasFocus()) return null;
@@ -321,4 +321,4 @@ internal external fun isWorkspaceCanvasKey(event: KeyboardEvent): Boolean
     while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
     return focused === document.body || focused instanceof HTMLCanvasElement ? focused : null;
 }""")
-internal external fun workspaceFocusHost(): HTMLElement?
+internal external fun environmentFocusHost(): HTMLElement?

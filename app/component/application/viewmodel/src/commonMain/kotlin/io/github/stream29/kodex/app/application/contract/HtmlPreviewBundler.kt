@@ -16,7 +16,7 @@ internal object HtmlPreviewBundler {
         rootDirectory: String,
         htmlPath: String,
         htmlText: String,
-        port: WorkspaceFilesPort,
+        port: EnvironmentFilesPort,
         maxAssets: Int = 64,
         maxBytes: Long = 8L * 1024 * 1024,
     ): HtmlPreviewBundle {
@@ -32,12 +32,12 @@ internal object HtmlPreviewBundler {
     private class BundleContext(
         private val environmentId: String,
         rootDirectory: String,
-        private val port: WorkspaceFilesPort,
+        private val port: EnvironmentFilesPort,
         private val maxAssets: Int,
         private var bytesLeft: Long,
     ) {
-        private val root = WorkspacePath.parse(rootDirectory)
-        private val assets = mutableMapOf<String, WorkspaceFilePayload?>()
+        private val root = EnvironmentPath.parse(rootDirectory)
+        private val assets = mutableMapOf<String, EnvironmentFilePayload?>()
         private val warnings = linkedSetOf<String>()
         // Each use is charged separately, so repeated imports/URLs cannot expand without limit
         // even if the raw per-path fetch cache only charged the original file once.
@@ -53,9 +53,9 @@ internal object HtmlPreviewBundler {
 
         private fun resolve(referrer: String, reference: String): String? =
             root?.resolve(reference, referencingFile = referrer)
-                .also { if (it == null) warn(reference, "external, invalid, or outside the workspace root") }
+                .also { if (it == null) warn(reference, "external, invalid, or outside the selected root") }
 
-        private suspend fun read(path: String): WorkspaceFilePayload? {
+        private suspend fun read(path: String): EnvironmentFilePayload? {
             currentCoroutineContext().ensureActive()
             if (usesLeft <= 0) {
                 warn(path, "asset use limit reached")
@@ -85,13 +85,13 @@ internal object HtmlPreviewBundler {
                 val binaryBytes = it.binaryContent?.size?.toLong() ?: 0
                 val size = maxOf(it.sizeBytes, textBytes + binaryBytes)
                 bytesLeft = (bytesLeft - size.coerceIn(0, bytesLeft)).coerceAtLeast(0)
-                val canonical = WorkspacePath.parse(it.canonicalPath)
+                val canonical = EnvironmentPath.parse(it.canonicalPath)
                 when {
                     canonical == null || root == null || canonical !in root -> {
-                        warn(path, "canonical asset path is outside the workspace root")
+                        warn(path, "canonical asset path is outside the selected root")
                         false
                     }
-                    it.kind == WorkspaceFileKind.TooLarge || size > requestedBytes -> {
+                    it.kind == EnvironmentFileKind.TooLarge || size > requestedBytes -> {
                         warn(path, "asset exceeds the remaining byte budget")
                         false
                     }
@@ -125,7 +125,7 @@ internal object HtmlPreviewBundler {
             val mime = payload.mimeType?.substringBefore(';')?.trim()?.lowercase()
             val bytes = when {
                 mime == "image/svg+xml" -> payload.textContent?.encodeToByteArray()
-                payload.kind == WorkspaceFileKind.Image || mime?.startsWith("font/") == true -> payload.binaryContent
+                payload.kind == EnvironmentFileKind.Image || mime?.startsWith("font/") == true -> payload.binaryContent
                 else -> null
             }
             if (mime == null || !binaryMime.matches(mime) || bytes == null) {

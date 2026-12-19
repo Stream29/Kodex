@@ -5,7 +5,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
-import io.github.stream29.kodex.app.application.contract.WorkspaceFilesPort
+import io.github.stream29.kodex.app.application.contract.EnvironmentFilesPort
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
@@ -24,19 +24,19 @@ import kotlinx.coroutines.flow.emptyFlow
 /**
  * Installs a typed frontend service graph, without inspecting a physical connection or a legacy
  * service proxy. Hosts own the HTTP client; domain bindings own exact objects and subscriptions.
- * [workspaceFiles], if provided, binds workspace operations to the same authenticated,
+ * [environmentFiles], if provided, binds file operations to the same authenticated,
  * failure-observed global service as the other domains.
  */
 public expect fun httpFrontendServices(
     client: BusinessHttpClient,
-    workspaceFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> WorkspaceFilesPort)? = null,
+    environmentFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> EnvironmentFilesPort)? = null,
 ): FrontendApplicationServices
 
 /** Installs the same service graph with a host-owned online signal for interrupting read backoff. */
 public expect fun httpFrontendServices(
     client: BusinessHttpClient,
     onlineWakeups: Flow<Unit>,
-    workspaceFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> WorkspaceFilesPort)? = null,
+    environmentFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> EnvironmentFilesPort)? = null,
 ): FrontendApplicationServices
 
 /** Returns whether a frontend startup read failed temporarily, rather than being rejected. */
@@ -86,5 +86,5 @@ public class FrontendApplicationBinding(
     public val schedules: SchedulesCatalogPort? = null,
     public val subagents: io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort? = null,
     public val turnErrors: (AgentTabViewModel) -> Flow<TurnError> = { emptyFlow() },
-    public val workspaceFilesPort: WorkspaceFilesPort? = null,
+    public val environmentFilesPort: EnvironmentFilesPort? = null,
 )

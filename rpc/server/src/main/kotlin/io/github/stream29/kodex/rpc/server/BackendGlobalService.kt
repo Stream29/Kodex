@@ -51,7 +51,6 @@ import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
-import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -64,10 +63,10 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
-import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
-import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
-import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
-import io.github.stream29.kodex.rpc.models.WorkspaceFileQuery
+import io.github.stream29.kodex.rpc.models.EnvironmentEntriesQuery
+import io.github.stream29.kodex.rpc.models.EnvironmentEntriesResult
+import io.github.stream29.kodex.rpc.models.EnvironmentFileOpenLocalResult
+import io.github.stream29.kodex.rpc.models.EnvironmentFileQuery
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.CancellationException
@@ -145,32 +144,22 @@ public class BackendGlobalService internal constructor(
 
     // --- Directories & Context Paths ---
 
-    public suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult {
+    public suspend fun validateEnvironmentDirectory(environmentId: String, query: DirectoryQuery): DirectoryValidationResult {
         ensureAdmission()
-        val envId = query.environmentId?.trim()?.takeIf(String::isNotEmpty)
-            ?: return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentRequired)
-        return persistence.validateEnvironmentDirectory(envId, query)
+        return persistence.validateEnvironmentDirectory(environmentId, query)
             ?: DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
     }
 
-    public suspend fun listDirectories(query: DirectoryQuery): DirectoryListResult {
+    public suspend fun listEnvironmentEntries(environmentId: String, query: EnvironmentEntriesQuery): EnvironmentEntriesResult {
         ensureAdmission()
-        val envId = query.environmentId?.trim()?.takeIf(String::isNotEmpty)
-            ?: return DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentRequired)
-        return persistence.listEnvironmentDirectories(envId, query)
-            ?: DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
+        return environmentFiles().listEnvironmentEntries(environmentId, query)
     }
 
-    public suspend fun listWorkspaceEntries(query: WorkspaceEntriesQuery): WorkspaceEntriesResult {
-        ensureAdmission()
-        return workspaceFiles().listWorkspaceEntries(query)
-    }
+    public suspend fun openEnvironmentFileLocally(environmentId: String, query: EnvironmentFileQuery): EnvironmentFileOpenLocalResult =
+        inBackend { environmentFiles().openEnvironmentFileLocally(environmentId, query) }
 
-    public suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult =
-        inBackend { workspaceFiles().openWorkspaceFileLocally(query) }
-
-    private fun workspaceFiles(): BackendWorkspaceFiles = persistence.workspaceFiles
-        ?: throw globalRejection(BusinessErrorCode.UNAVAILABLE, "Workspace environments are unavailable.")
+    private fun environmentFiles(): BackendEnvironmentFiles = persistence.environmentFiles
+        ?: throw globalRejection(BusinessErrorCode.UNAVAILABLE, "Environment files are unavailable.")
 
     // --- Settings ---
 

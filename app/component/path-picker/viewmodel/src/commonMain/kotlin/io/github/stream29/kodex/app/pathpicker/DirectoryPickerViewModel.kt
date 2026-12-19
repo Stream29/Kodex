@@ -9,7 +9,7 @@ import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.parentDirectory
 import io.github.stream29.kodex.app.workingdirectory.directoryDiagnostic
-import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.models.EnvironmentDirectoryPage
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
@@ -173,21 +173,22 @@ internal class DirectoryPickerViewModelImpl(
         scope.launch {
             val completed = try {
                 when (val result = browser.load(request.requestedDirectory)) {
-                    is DirectoryListResult.Directories ->
-                        if (!result.directory.isRepresentablePath() ||
-                            result.parentDirectory?.isRepresentablePath() == false ||
-                            result.children.any { !it.path.isRepresentablePath() }
+                    is EnvironmentDirectoryPage ->
+                        if (result.truncated) request.failed(DirectoryQueryFailure.LimitExceeded, result.parentPath)
+                        else if (!result.directory.isRepresentablePath() ||
+                            result.parentPath?.isRepresentablePath() == false ||
+                            result.entries.any { !it.path.isRepresentablePath() }
                         ) request.failed(unsupportedPathSpelling)
                         else DirectoryPickerLoadState.Ready(
                             requestId = request.requestId,
                             requestedDirectory = request.requestedDirectory,
                             directory = result.directory,
-                            children = result.children.map { it.path },
-                            parentDirectory = result.parentDirectory,
-                            childNames = result.children.associate { it.path to it.name },
+                            children = result.entries.map { it.path },
+                            parentDirectory = result.parentPath,
+                            childNames = result.entries.associate { it.path to it.name },
                         )
 
-                    is DirectoryListResult.Failure -> request.failed(result.reason, result.parentDirectory)
+                    is DirectoryValidationResult.Failure -> request.failed(result.reason, result.parentDirectory)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled

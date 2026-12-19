@@ -46,7 +46,7 @@ class BusinessV015GoldenTest {
         golden(
             ControlsSnapshot.serializer(),
             ControlsSnapshot(4, listOf(TurnControl.Compact("cmd-1", clock), TurnControl.ClearPending("cmd-2", null))),
-            """{"version":"4","commands":[{"type":"compact","commandId":"cmd-1","targetEpoch":"9007199254740993","traceparent":null,"enqueuedAtEpochMs":null},{"type":"clear_pending","commandId":"cmd-2","targetEpoch":null,"traceparent":null,"enqueuedAtEpochMs":null}]}""",
+            """{"version":"4","commands":[{"type":"compact","commandId":"cmd-1","targetEpoch":"9007199254740993","resume":null,"traceparent":null,"enqueuedAtEpochMs":null},{"type":"clear_pending","commandId":"cmd-2","targetEpoch":null,"traceparent":null,"enqueuedAtEpochMs":null,"resume":null}]}""",
         )
         assertEquals(PendingClearPartiallyCommittedCode, BusinessErrorCode.PENDING_CLEAR_PARTIALLY_COMMITTED.name)
         golden(
@@ -55,8 +55,8 @@ class BusinessV015GoldenTest {
         )
         golden(TurnControlAccepted.serializer(), TurnControlAccepted("cmd-2"), """{"commandId":"cmd-2"}""")
         golden(
-            TurnControlRequests.RevertTo.serializer(), TurnControlRequests.RevertTo("cmd-3", clock, 2),
-            """{"commandId":"cmd-3","targetEpoch":"9007199254740993","untilExclusive":2}""",
+            TurnControlRequests.RevertTo.serializer(), TurnControlRequests.RevertTo("cmd-3", clock, 2, resume = false),
+            """{"commandId":"cmd-3","targetEpoch":"9007199254740993","untilExclusive":2,"resume":false}""",
         )
     }
 

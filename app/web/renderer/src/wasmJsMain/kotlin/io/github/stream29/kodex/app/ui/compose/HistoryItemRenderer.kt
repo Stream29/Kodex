@@ -246,14 +246,14 @@ private class ComposeHistoryItemRenderer(
         }
         val patchReviewAction: (@Composable () -> Unit)? =
             patchItem?.takeIf {
-                LocalWorkspaceConversationPreview.current != null &&
-                    LocalWorkspaceHistoryGeneration.current != null &&
+                LocalEnvironmentConversationPreview.current != null &&
+                    LocalEnvironmentHistoryGeneration.current != null &&
                     when (patchState) {
                         is PatchHistoryItemState.Collapsed -> patchState.header.status == PatchHistoryItemStatus.Completed
                         is PatchHistoryItemState.Expanded -> patchState.header.status == PatchHistoryItemStatus.Completed
                         else -> false
                     }
-            }?.let { target -> { WorkspaceReviewButton(target) } }
+            }?.let { target -> { EnvironmentReviewButton(target) } }
         val colors = MaterialTheme.colorScheme
         Box(
             Modifier.fillMaxWidth().semantics { contentDescription = "History entry $storageIndex" }
@@ -305,7 +305,7 @@ private class ComposeHistoryItemRenderer(
                     } else if (item is PatchHistoryItemViewModel) {
                         Column(Modifier.fillMaxWidth()) {
                             content()
-                            WorkspaceReviewFailure(item)
+                            EnvironmentReviewFailure(item)
                         }
                     } else {
                         content()
@@ -480,7 +480,7 @@ private class ComposeHistoryItemRenderer(
         if (event is StableReadMedia && event.result is StableReadMediaResult.Success) {
             val data = (event.result as StableReadMediaResult.Success).output.imageUrl
             AssistantMarkdownImage(
-                MarkdownImage("read-media", workspaceFileName(event.arguments.path), MarkdownImage.Source.Embedded(data)),
+                MarkdownImage("read-media", environmentFileName(event.arguments.path), MarkdownImage.Source.Embedded(data)),
                 inline = false,
             )
         }

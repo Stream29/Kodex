@@ -550,7 +550,7 @@ private class ComposeHistoryContentRenderer(
 }
 
 @Composable
-internal fun WorkspacePatchDiff(patches: List<StablePatch>, path: String) {
+internal fun EnvironmentPatchDiff(patches: List<StablePatch>, path: String) {
     patches.forEachIndexed { index, patch ->
         key(index, patch.callId, path) {
             val presentation = remember(patch, path) {

@@ -110,7 +110,6 @@ internal fun resolveAgentCreation(
         DirectoryQuery(
             directoryPath,
             source?.cwd?.path.orEmpty().takeIf { sameEnvironment }.orEmpty(),
-            cwd.environmentId,
         ),
     )
 }

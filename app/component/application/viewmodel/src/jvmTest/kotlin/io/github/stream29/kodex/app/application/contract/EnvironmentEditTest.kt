@@ -6,7 +6,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
-class WorkspaceEditTest {
+class EnvironmentEditTest {
     @Test
     fun textFormatRoundTripsOriginalUtf8() {
         for ((raw, editable, lineEnding) in listOf(

@@ -52,9 +52,11 @@ class FrontendHttpModelGoldenTest {
                 """{"type":"workspace","cwd":{"path":"/repo","environmentId":"env-remote"}}""",
             ExecutionConfigurationIntent.RunnerPatch.AcpOptions(mapOf("mode" to "plan", "model" to null)) to
                 """{"type":"acp_options","overrides":{"mode":"plan","model":null}}""",
+            ExecutionConfigurationIntent.AutoCompactionTokenLimit(120_000L) to
+                """{"type":"auto_compaction_token_limit","limit":"120000"}""",
         )) {
-            val request = TurnControlRequests.SwitchLlm("configure", epoch, intent)
-            val wire = """{"commandId":"configure","targetEpoch":"7","intent":$intentWire}"""
+            val request = TurnControlRequests.SwitchLlm("configure", epoch, intent, resume = false)
+            val wire = """{"commandId":"configure","targetEpoch":"7","intent":$intentWire,"resume":false}"""
             assertEquals(wire, BusinessJson.encode(serializer, request))
             assertEquals(request, BusinessJson.decode(serializer, wire))
         }
@@ -164,7 +166,9 @@ class FrontendHttpModelGoldenTest {
             hasPendingAsk = false,
         )
         assertEquals(TaskSessionStatus.Error, summary.status)
-        val waiting = AgentStateValue.AwaitPending(listOf(PendingAwait("wait", arguments = AwaitEventArguments("event", 5))))
+        val waiting = AgentStateValue.AwaitPending(
+            listOf(PendingAwait("wait", arguments = AwaitEventArguments("event", 5), timeoutAt = archivedAt)),
+        )
         val running = summary.copy(state = AgentStateValue.Running(waiting))
         assertEquals(TaskSessionStatus.AwaitingReply, running.copy(hasPendingAsk = true).status)
         assertEquals(TaskSessionStatus.Running, running.status)

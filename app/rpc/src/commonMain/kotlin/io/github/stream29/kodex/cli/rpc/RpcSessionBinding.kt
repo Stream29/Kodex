@@ -251,10 +251,10 @@ public actual class RpcSessionBinding private constructor(
                     core.switchExecution(
                         agentId, request.executionIntent(core.settings.value),
                         request.expectNonce?.toLong()?.let(::RevertClock) ?: core.subscriptions.head.value.revertClock,
-                        resume = request.resume, validateDirectory = global::validateDirectory,
+                        resume = request.resume, validateEnvironmentDirectory = global::validateEnvironmentDirectory,
                     )
                 override suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedEpoch: RevertClock, resume: Boolean) =
-                    core.switchExecution(agentId, intent, expectedEpoch, resume, global::validateDirectory)
+                    core.switchExecution(agentId, intent, expectedEpoch, resume, global::validateEnvironmentDirectory)
                 override suspend fun renameAgent(name: String) = runtime.renameAgent(agentId, name)
             }
             return RpcSessionBinding(

@@ -2,14 +2,14 @@
 
 package io.github.stream29.kodex.app.web
 
-import io.github.stream29.kodex.app.application.contract.WorkspaceEntryKind
-import io.github.stream29.kodex.app.application.contract.WorkspaceFileConflictReason
-import io.github.stream29.kodex.app.application.contract.WorkspaceFileKind
-import io.github.stream29.kodex.app.application.contract.WorkspaceFilePayload
-import io.github.stream29.kodex.app.application.contract.WorkspaceFileStat
-import io.github.stream29.kodex.app.application.contract.WorkspaceFileUnavailableException
-import io.github.stream29.kodex.app.application.contract.WorkspaceFileWriteResult
-import io.github.stream29.kodex.app.application.contract.WorkspaceInlineImage
+import io.github.stream29.kodex.rpc.models.EnvironmentEntryKind
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileConflictReason
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileKind
+import io.github.stream29.kodex.app.application.contract.EnvironmentFilePayload
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileStat
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileUnavailableException
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileWriteResult
+import io.github.stream29.kodex.app.application.contract.EnvironmentInlineImage
 import io.github.stream29.kodex.backend.http.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.await
@@ -22,7 +22,7 @@ import kotlin.js.Promise
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
-internal class BrowserWorkspaceContent(
+internal class BrowserEnvironmentFileContent(
     private val protocol: String,
     private val observer: (BusinessCallException) -> Unit,
     private val fetch: (JsAny) -> Promise<JsAny> = ::fetchFile,
@@ -32,7 +32,7 @@ internal class BrowserWorkspaceContent(
         path: String,
         workingDirectory: String?,
         maxBytes: Long?,
-    ): WorkspaceFilePayload = checkNotNull(readVersioned(environmentId, path, workingDirectory, maxBytes)).payload
+    ): EnvironmentFilePayload = checkNotNull(readVersioned(environmentId, path, workingDirectory, maxBytes)).payload
 
     suspend fun readVersioned(
         environmentId: String,
@@ -41,52 +41,52 @@ internal class BrowserWorkspaceContent(
         maxBytes: Long?,
         acceptsCanonicalPath: ((String) -> Boolean)? = null,
         ifVersion: String? = null,
-    ): WorkspaceInlineImage? {
-        val limit = minOf(maxBytes ?: WorkspacePreviewMaxBytes, WorkspacePreviewMaxBytes)
+    ): EnvironmentInlineImage? {
+        val limit = minOf(maxBytes ?: EnvironmentPreviewMaxBytes, EnvironmentPreviewMaxBytes)
         require(limit > 0)
         val url = contentUrl(environmentId, path, workingDirectory) + "&maxBytes=$limit" +
-            (ifVersion?.let { "&$WorkspaceFileIfVersionParameter=${encodeParam(it)}" } ?: "")
+            (ifVersion?.let { "&$EnvironmentFileIfVersionParameter=${encodeParam(it)}" } ?: "")
         return exchange(url, null) { response ->
             val status = status(response)
-            val size = header(response, WorkspaceFileSizeHeader)?.toLongOrNull()
-            val name = header(response, WorkspaceFilePathHeader)?.let(::decodePath)?.takeIf { it.isNotBlank() }
+            val size = header(response, EnvironmentFileSizeHeader)?.toLongOrNull()
+            val name = header(response, EnvironmentFilePathHeader)?.let(::decodePath)?.takeIf { it.isNotBlank() }
             require(name == null || acceptsCanonicalPath?.invoke(name) != false) {
-                "The image resolves outside the workspace directory."
+                "The image resolves outside the selected directory."
             }
-            val version = header(response, WorkspaceFileVersionHeader)
+            val version = header(response, EnvironmentFileVersionHeader)
             if (status == 204) {
                 check(ifVersion?.isSha256() == true && version == ifVersion &&
-                    name != null && size != null && size in 0..limit) { "Invalid unchanged workspace file response." }
+                    name != null && size != null && size in 0..limit) { "Invalid unchanged environment file response." }
                 return@exchange null
             }
             if (status == 413 && name != null && size != null && size > limit) {
-                return@exchange WorkspaceInlineImage(workspaceFileTooLarge(name, size, limit), version = null)
+                return@exchange EnvironmentInlineImage(environmentFileTooLarge(name, size, limit), version = null)
             }
             if (status != 200) {
                 val error = readBusinessError(response)
                 val reason = when {
-                    error.code == BusinessErrorCode.NOT_FOUND -> WorkspaceFileConflictReason.NotFound
+                    error.code == BusinessErrorCode.NOT_FOUND -> EnvironmentFileConflictReason.NotFound
                     error.code == BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY &&
-                        (error.details as? JsonObject)?.get("category") == JsonPrimitive("workspace_not_a_file") ->
-                        WorkspaceFileConflictReason.RevisionMismatch
+                        (error.details as? JsonObject)?.get("category") == JsonPrimitive("environment_not_a_file") ->
+                        EnvironmentFileConflictReason.RevisionMismatch
                     else -> null
                 }
-                if (reason != null) throw WorkspaceFileUnavailableException(reason, error.asCallException().message.orEmpty())
+                if (reason != null) throw EnvironmentFileUnavailableException(reason, error.asCallException().message.orEmpty())
                 throw error.asCallException()
             }
             check(name != null && size != null && size in 0..limit &&
                 header(response, "Content-Type")?.substringBefore(';') == BinaryType &&
                 header(response, "Content-Length") == null
-            ) { "Invalid workspace file response." }
+            ) { "Invalid environment file response." }
             // A matching byte count is not EOF. The backend can still reset the stream on digest mismatch.
             val raw = readBytes(response, size.toInt()).await()
             val bytes = ByteArray(size.toInt()) { byteAt(raw, it).toByte() }
-            val preview = workspaceFilePreview(name, bytes, limit).let {
-                if (acceptsCanonicalPath == null && (it.kind == WorkspaceFileKind.Text || it.kind == WorkspaceFileKind.Markdown)) {
+            val preview = environmentFilePreview(name, bytes, limit).let {
+                if (acceptsCanonicalPath == null && (it.kind == EnvironmentFileKind.Text || it.kind == EnvironmentFileKind.Markdown)) {
                     it.copy(contentSha256 = SHA256().digest(bytes).toHexString())
                 } else it
             }
-            WorkspaceInlineImage(preview, version?.takeIf { ifVersion != null && it.isSha256() })
+            EnvironmentInlineImage(preview, version?.takeIf { ifVersion != null && it.isSha256() })
         }
     }
 
@@ -96,19 +96,19 @@ internal class BrowserWorkspaceContent(
         expectedSha256: String,
         bytes: ByteArray,
         submittedSha256: String,
-    ): WorkspaceFileWriteResult {
+    ): EnvironmentFileWriteResult {
         if (!expectedSha256.isSha256() || !submittedSha256.isSha256()) {
-            return WorkspaceFileWriteResult.NotApplied("Expected lowercase SHA-256 revisions.")
+            return EnvironmentFileWriteResult.NotApplied("Expected lowercase SHA-256 revisions.")
         }
-        if (bytes.size > WorkspaceTextMaxBytes) {
-            return WorkspaceFileWriteResult.NotApplied("Text exceeds the 512 KiB editing limit.")
+        if (bytes.size > EnvironmentTextMaxBytes) {
+            return EnvironmentFileWriteResult.NotApplied("Text exceeds the 512 KiB editing limit.")
         }
         if (environmentId.isBlank() || path.isBlank() || '\u0000' in environmentId || '\u0000' in path) {
-            return WorkspaceFileWriteResult.NotApplied("Expected a workspace environment and file path.")
+            return EnvironmentFileWriteResult.NotApplied("Expected a environment and file path.")
         }
-        val kind = workspaceFilePreview(path, bytes, WorkspaceTextMaxBytes).kind
-        if (kind != WorkspaceFileKind.Text && kind != WorkspaceFileKind.Markdown) {
-            return WorkspaceFileWriteResult.NotApplied("Only plain UTF-8 and Markdown files can be saved.")
+        val kind = environmentFilePreview(path, bytes, EnvironmentTextMaxBytes).kind
+        if (kind != EnvironmentFileKind.Text && kind != EnvironmentFileKind.Markdown) {
+            return EnvironmentFileWriteResult.NotApplied("Only plain UTF-8 and Markdown files can be saved.")
         }
         val url = contentUrl(environmentId, path, null) + "&expectedSha256=$expectedSha256"
         val body = newBytes(bytes.size)
@@ -116,15 +116,15 @@ internal class BrowserWorkspaceContent(
         return try {
             exchange(url, body) { response ->
                 if (status(response) == 200) {
-                    val written = decodeJson(response, WorkspaceFileWrittenWire.serializer())
+                    val written = decodeJson(response, EnvironmentFileWrittenWire.serializer())
                     check(written.canonicalPath == path && written.bytesWritten == bytes.size.toLong() &&
-                        written.contentSha256 == submittedSha256) { "Incorrect workspace file save receipt." }
-                    WorkspaceFileWriteResult.Written(written.canonicalPath, written.bytesWritten, written.contentSha256)
+                        written.contentSha256 == submittedSha256) { "Incorrect environment file save receipt." }
+                    EnvironmentFileWriteResult.Written(written.canonicalPath, written.bytesWritten, written.contentSha256)
                 } else {
                     val error = readBusinessError(response)
-                    if (error.code == BusinessErrorCode.WORKSPACE_FILE_CONFLICT && error.effect == BusinessEffect.NotApplied) {
-                        val conflict = BusinessJson.decode(WorkspaceFileConflictWire.serializer(), checkNotNull(error.details).toString())
-                        WorkspaceFileWriteResult.Conflict(conflict.reason.toPort(), conflict.actualStat?.toPort())
+                    if (error.code == BusinessErrorCode.ENVIRONMENT_FILE_CONFLICT && error.effect == BusinessEffect.NotApplied) {
+                        val conflict = BusinessJson.decode(EnvironmentFileConflictWire.serializer(), checkNotNull(error.details).toString())
+                        EnvironmentFileWriteResult.Conflict(conflict.reason.toPort(), conflict.actualStat?.toPort())
                     } else {
                         throw error.asCallException(writing = true)
                     }
@@ -134,16 +134,16 @@ internal class BrowserWorkspaceContent(
             val message = failure.message.orEmpty()
             val error = failure.reportedError
             when {
-                failure.failure == BusinessCallFailure.NotSent -> WorkspaceFileWriteResult.NotApplied(message)
+                failure.failure == BusinessCallFailure.NotSent -> EnvironmentFileWriteResult.NotApplied(message)
                 error != null && error.effect == BusinessEffect.NotApplied &&
-                    error.code in WriteNotAppliedCodes -> WorkspaceFileWriteResult.NotApplied(message)
-                else -> WorkspaceFileWriteResult.OutcomeUnknown(message)
+                    error.code in WriteNotAppliedCodes -> EnvironmentFileWriteResult.NotApplied(message)
+                else -> EnvironmentFileWriteResult.OutcomeUnknown(message)
             }
         }
     }
 
     private fun contentUrl(environmentId: String, path: String, workingDirectory: String?): String =
-        "$WorkspaceFileContentPath?environmentId=${encodeParam(environmentId)}&path=${encodeParam(path)}" +
+        "$EnvironmentFileContentPath?environmentId=${encodeParam(environmentId)}&path=${encodeParam(path)}" +
             (workingDirectory?.let { "&workingDirectory=${encodeParam(it)}" } ?: "")
 
     private suspend fun <T> exchange(
@@ -163,7 +163,7 @@ internal class BrowserWorkspaceContent(
             return receive(fetch(request).await())
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (unavailable: WorkspaceFileUnavailableException) {
+        } catch (unavailable: EnvironmentFileUnavailableException) {
             throw unavailable
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
@@ -173,7 +173,7 @@ internal class BrowserWorkspaceContent(
                     body == null -> BusinessCallFailure.Transient
                     else -> BusinessCallFailure.Unconfirmed
                 },
-                WorkspaceFileContentPath, cause = failure,
+                EnvironmentFileContentPath, cause = failure,
             )
             observer(error)
             throw error
@@ -199,7 +199,7 @@ private fun BusinessError.asCallException(writing: Boolean = false): BusinessCal
         if (writing && (effect != BusinessEffect.NotApplied || code !in WriteNotAppliedCodes)) {
             BusinessCallFailure.Unconfirmed
         } else BusinessCallFailure.Reported(this),
-        WorkspaceFileContentPath, reportedError = this,
+        EnvironmentFileContentPath, reportedError = this,
     )
 
 private val WriteNotAppliedCodes = setOf(
@@ -210,19 +210,19 @@ private val WriteNotAppliedCodes = setOf(
 
 private fun String.isSha256(): Boolean = length == 64 && all { it in '0'..'9' || it in 'a'..'f' }
 
-private fun WorkspaceFileConflictReasonWire.toPort() = when (this) {
-    WorkspaceFileConflictReasonWire.NotFound -> WorkspaceFileConflictReason.NotFound
-    WorkspaceFileConflictReasonWire.RevisionMismatch -> WorkspaceFileConflictReason.RevisionMismatch
+private fun EnvironmentFileConflictReasonWire.toPort() = when (this) {
+    EnvironmentFileConflictReasonWire.NotFound -> EnvironmentFileConflictReason.NotFound
+    EnvironmentFileConflictReasonWire.RevisionMismatch -> EnvironmentFileConflictReason.RevisionMismatch
 }
 
-private fun WorkspaceFileStatWire.toPort(): WorkspaceFileStat {
+private fun EnvironmentFileStatWire.toPort(): EnvironmentFileStat {
     val sizeBytes = this.sizeBytes
     val sha256 = this.sha256
     check((sizeBytes == null || sizeBytes >= 0) && (sha256 == null || sha256.isSha256()))
-    return WorkspaceFileStat(exists, when (kind) {
-        WorkspaceFileKindWire.File -> WorkspaceEntryKind.File
-        WorkspaceFileKindWire.Directory -> WorkspaceEntryKind.Directory
-        WorkspaceFileKindWire.Other -> WorkspaceEntryKind.Other
+    return EnvironmentFileStat(exists, when (kind) {
+        EnvironmentFileKindWire.File -> EnvironmentEntryKind.File
+        EnvironmentFileKindWire.Directory -> EnvironmentEntryKind.Directory
+        EnvironmentFileKindWire.Other -> EnvironmentEntryKind.Other
         null -> null
     }, sizeBytes, sha256)
 }
@@ -274,7 +274,7 @@ private external fun header(response: JsAny, key: String): String?
             bytes.set(value, cursor);
             cursor += value.byteLength;
         }
-        if (cursor !== size) throw new Error('Incomplete workspace file');
+        if (cursor !== size) throw new Error('Incomplete environment file');
         return bytes;
     } finally { reader.releaseLock(); }
 })()""")
@@ -289,7 +289,7 @@ private external fun byteAt(bytes: JsAny, index: Int): Int
             const {value, done} = await reader.read();
             if (done) return text + decoder.decode();
             remaining -= value.byteLength;
-            if (remaining < 0) throw new Error('Oversized workspace error');
+            if (remaining < 0) throw new Error('Oversized file error');
             text += decoder.decode(value, {stream:true});
         }
     } finally { reader.releaseLock(); }

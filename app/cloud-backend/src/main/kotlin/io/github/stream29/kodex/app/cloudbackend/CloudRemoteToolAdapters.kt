@@ -48,9 +48,7 @@ import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.workspace.QualifiedCwd
 import io.github.stream29.kodex.env.workspace.isCwdEnvironmentName
 import io.github.stream29.kodex.openai.ToolSpec
-import io.github.stream29.kodex.rpc.models.BackendChildDirectory
 import io.github.stream29.kodex.rpc.models.BackendSettings
-import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -361,89 +359,56 @@ public class CloudEnvironmentRuntimeBridge(
     public suspend fun validateEnvironmentDirectory(
         environmentId: String,
         query: DirectoryQuery,
-    ): DirectoryValidationResult = validateDirectory(currentHub(), environmentId, query, requireAbsoluteOrHome = false)
+    ): DirectoryValidationResult = validateEnvironmentDirectory(currentHub(), environmentId, query, requireAbsoluteOrHome = false)
+}
 
-    internal suspend fun validateDirectory(
-        hub: EnvironmentConnectionHub?,
-        environmentId: String,
-        query: DirectoryQuery,
-        requireAbsoluteOrHome: Boolean,
-    ): DirectoryValidationResult {
-        if (query.path.isBlank() || '\u0000' in query.path) {
-            return DirectoryValidationResult.Failure(
-                DirectoryQueryFailure.InvalidPath,
-                details = "Directory path must not be blank or contain a NUL character.",
-            )
-        }
-        if (hub == null) return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
-        val id = try {
-            EnvironmentId(environmentId)
-        } catch (failure: IllegalArgumentException) {
-            return DirectoryValidationResult.Failure(DirectoryQueryFailure.UnknownEnvironment, details = failure.businessDiagnostic())
-        }
-        val descriptor = hub.listEnvironments().firstOrNull { it.environmentId == id }
-        descriptor.directoryAvailabilityFailure()?.let { return DirectoryValidationResult.Failure(it) }
-        val gateway = RemoteEnvironmentExecutionGateway(hub, id)
-        val targetPath = resolveRemoteQueryPath(query, checkNotNull(descriptor).osPlatform, requireAbsoluteOrHome)
-            ?: return DirectoryValidationResult.Failure(
-                DirectoryQueryFailure.InvalidLaunchBase,
-                details = if (requireAbsoluteOrHome) "Changing environments requires an absolute or home-relative path."
-                else "The directory path could not be resolved against the daemon's launch base.",
-            )
-        return when (val result = gateway.statFile(EnvironmentOperation.StatFile(targetPath))) {
-            is RemoteExecutionResult.Success -> {
-                val validated = result.value
-                val canonical = validated.canonicalPath
-                if (validated.exists && validated.kind == FileKind.Directory && validated.readable) {
-                    DirectoryValidationResult.Directory(canonical)
-                } else {
-                    DirectoryValidationResult.Failure(
-                        reason = DirectoryQueryFailure.NotDirectory,
-                        parentDirectory = validated.nearestExistingAncestor,
-                        details = when {
-                            !validated.exists -> "Path does not exist."
-                            validated.kind != FileKind.Directory -> "Path is not a directory."
-                            else -> "Directory is not readable."
-                        },
-                    )
-                }
-            }
-            is RemoteExecutionResult.Failure ->
-                DirectoryValidationResult.Failure(result.directoryFailure(), details = result.agentFacingMessage)
-        }
-    }
-
-    public suspend fun listEnvironmentDirectories(
-        environmentId: String,
-        query: DirectoryQuery,
-    ): DirectoryListResult {
-        val hub = currentHub()
-        val validated = validateDirectory(hub, environmentId, query, requireAbsoluteOrHome = false)
-        val canonicalDir = when (validated) {
-            is DirectoryValidationResult.Directory -> validated.path
-            is DirectoryValidationResult.Failure ->
-                return DirectoryListResult.Failure(validated.reason, validated.parentDirectory, validated.details)
-        }
-        if (hub == null || currentHub() !== hub) return DirectoryListResult.Failure(
-            DirectoryQueryFailure.EnvironmentOffline,
-            details = "Environment connection hub changed after validating the directory.",
+internal suspend fun validateEnvironmentDirectory(
+    hub: EnvironmentConnectionHub?,
+    environmentId: String,
+    query: DirectoryQuery,
+    requireAbsoluteOrHome: Boolean,
+): DirectoryValidationResult {
+    if (query.path.isBlank() || '\u0000' in query.path) {
+        return DirectoryValidationResult.Failure(
+            DirectoryQueryFailure.InvalidPath,
+            details = "Directory path must not be blank or contain a NUL character.",
         )
-        val gateway = RemoteEnvironmentExecutionGateway(hub, EnvironmentId(environmentId))
-        return when (val result = gateway.listDirectory(
-            EnvironmentOperation.ListDirectory(canonicalDir, directoriesOnly = true, maxEntries = Int.MAX_VALUE),
-        )) {
-            is RemoteExecutionResult.Success -> {
-                val listing = result.value
-                val children = listing.entries.map { BackendChildDirectory(path = it.path, name = it.name) }
-                DirectoryListResult.Directories(
-                    directory = listing.canonicalPath,
-                    parentDirectory = listing.parentPath,
-                    children = children,
+    }
+    if (hub == null) return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
+    val id = try {
+        EnvironmentId(environmentId)
+    } catch (failure: IllegalArgumentException) {
+        return DirectoryValidationResult.Failure(DirectoryQueryFailure.UnknownEnvironment, details = failure.businessDiagnostic())
+    }
+    val descriptor = hub.listEnvironments().firstOrNull { it.environmentId == id }
+    descriptor.directoryAvailabilityFailure()?.let { return DirectoryValidationResult.Failure(it) }
+    val gateway = RemoteEnvironmentExecutionGateway(hub, id)
+    val targetPath = resolveRemoteQueryPath(query, checkNotNull(descriptor).osPlatform, requireAbsoluteOrHome)
+        ?: return DirectoryValidationResult.Failure(
+            DirectoryQueryFailure.InvalidLaunchBase,
+            details = if (requireAbsoluteOrHome) "Changing environments requires an absolute or home-relative path."
+            else "The directory path could not be resolved against the daemon's launch base.",
+        )
+    return when (val result = gateway.statFile(EnvironmentOperation.StatFile(targetPath))) {
+        is RemoteExecutionResult.Success -> {
+            val validated = result.value
+            val canonical = validated.canonicalPath
+            if (validated.exists && validated.kind == FileKind.Directory && validated.readable) {
+                DirectoryValidationResult.Directory(canonical)
+            } else {
+                DirectoryValidationResult.Failure(
+                    reason = DirectoryQueryFailure.NotDirectory,
+                    parentDirectory = validated.nearestExistingAncestor,
+                    details = when {
+                        !validated.exists -> "Path does not exist."
+                        validated.kind != FileKind.Directory -> "Path is not a directory."
+                        else -> "Directory is not readable."
+                    },
                 )
             }
-            is RemoteExecutionResult.Failure ->
-                DirectoryListResult.Failure(result.directoryFailure(), details = result.agentFacingMessage)
         }
+        is RemoteExecutionResult.Failure ->
+            DirectoryValidationResult.Failure(result.directoryFailure(), details = result.agentFacingMessage)
     }
 }
 
@@ -975,7 +940,7 @@ private fun EnvironmentDescriptor?.directoryAvailabilityFailure(): DirectoryQuer
     EnvironmentStatus.Revoked -> DirectoryQueryFailure.EnvironmentRevoked
 }
 
-private fun RemoteExecutionResult.Failure.directoryFailure(): DirectoryQueryFailure = when (val failure = state) {
+internal fun RemoteExecutionResult.Failure.directoryFailure(): DirectoryQueryFailure = when (val failure = state) {
     is RemoteCallState.FailedNotDispatched ->
         if (failure.reason == NotDispatchedReason.EnvironmentOffline) DirectoryQueryFailure.EnvironmentOffline
         else DirectoryQueryFailure.FileSystem

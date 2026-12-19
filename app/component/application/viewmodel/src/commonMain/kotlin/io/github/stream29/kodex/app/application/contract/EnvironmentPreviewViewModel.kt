@@ -1,7 +1,8 @@
 package io.github.stream29.kodex.app.application.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.backend.http.WorkspaceTextMaxBytes
+import io.github.stream29.kodex.backend.http.EnvironmentTextMaxBytes
+import io.github.stream29.kodex.rpc.models.EnvironmentEntryKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -14,11 +15,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration.Companion.minutes
 
-internal class WorkspacePreviewViewModelImpl(
+internal class EnvironmentPreviewViewModelImpl(
     private val scope: CoroutineScope,
-    private val port: WorkspaceFilesPort,
-) : WorkspacePreviewViewModel {
-    private val mutableState = MutableStateFlow<WorkspacePreviewState>(WorkspacePreviewState.Empty)
+    private val port: EnvironmentFilesPort,
+) : EnvironmentPreviewViewModel {
+    private val mutableState = MutableStateFlow<EnvironmentPreviewState>(EnvironmentPreviewState.Empty)
     override val state = mutableState.asStateFlow()
     private val mutableActivationRequests = MutableStateFlow(0L)
     override val activationRequests = mutableActivationRequests.asStateFlow()
@@ -34,8 +35,8 @@ internal class WorkspacePreviewViewModelImpl(
     private var localOpenJob: Job? = null
 
     private sealed interface Replacement {
-        data class OpenFile(val target: WorkspaceFileTarget) : Replacement
-        data class OpenReview(val review: WorkspacePreviewState.Review) : Replacement
+        data class OpenFile(val target: EnvironmentFileTarget) : Replacement
+        data class OpenReview(val review: EnvironmentPreviewState.Review) : Replacement
         data object ExitEdit : Replacement
     }
 
@@ -49,7 +50,7 @@ internal class WorkspacePreviewViewModelImpl(
             return
         }
         if (editIsBusy()) return
-        requestReplacement(Replacement.OpenFile(WorkspaceFileTarget(environmentId, environmentName, rootDirectory, path)))
+        requestReplacement(Replacement.OpenFile(EnvironmentFileTarget(environmentId, environmentName, rootDirectory, path)))
     }
 
     override fun retryFile() {
@@ -58,13 +59,13 @@ internal class WorkspacePreviewViewModelImpl(
         if (file.editSession == null) readFile(file.target)
     }
 
-    override suspend fun readInlineImage(target: WorkspaceFileTarget, ifVersion: String?): WorkspaceInlineImage? {
-        val root = WorkspacePath.parse(target.rootDirectory)
+    override suspend fun readInlineImage(target: EnvironmentFileTarget, ifVersion: String?): EnvironmentInlineImage? {
+        val root = EnvironmentPath.parse(target.rootDirectory)
         fun isWithinRoot(path: String): Boolean {
-            val file = WorkspacePath.parse(path) ?: return false
+            val file = EnvironmentPath.parse(path) ?: return false
             return root != null && file in root && file.segments.size > root.segments.size
         }
-        require(isWithinRoot(target.path)) { "The image is outside the workspace directory." }
+        require(isWithinRoot(target.path)) { "The image is outside the selected directory." }
         return port.readInlineImage(target.environmentId, target.path, ::isWithinRoot, ifVersion)
     }
 
@@ -73,7 +74,7 @@ internal class WorkspacePreviewViewModelImpl(
         val file = currentFile() ?: return
         val base = textSnapshot?.takeIf { it.identity == file.identity } ?: return
         if (file.editSession != null) return
-        publishSession(file, WorkspaceEditSession(base.baseText, ++draftRevision, isDirty = false))
+        publishSession(file, EnvironmentEditSession(base.baseText, ++draftRevision, isDirty = false))
     }
 
     override fun updateDraft(identity: FileIdentity, text: String) {
@@ -89,27 +90,27 @@ internal class WorkspacePreviewViewModelImpl(
         val file = currentFile()?.takeIf { it.identity == identity } ?: return
         val session = file.editSession ?: return
         val base = textSnapshot ?: return
-        if (session.saveState is WorkspaceSaveState.OutcomeUnknown || session.saveState.isConflict()) return
+        if (session.saveState is EnvironmentSaveState.OutcomeUnknown || session.saveState.isConflict()) return
         val draft = updateDraft(session, base, text)
         if (!draft.isDirty) {
-            publishSession(file, draft.copy(saveState = WorkspaceSaveState.Idle))
+            publishSession(file, draft.copy(saveState = EnvironmentSaveState.Idle))
             return
         }
         fun reject(message: String) = publishSession(
-            file, draft.copy(saveState = WorkspaceSaveState.Failed(WorkspaceSaveFailureKind.NotSent, message)),
+            file, draft.copy(saveState = EnvironmentSaveState.Failed(EnvironmentSaveFailureKind.NotSent, message)),
         )
         if ('\u0000' in text) return reject("Text containing NUL cannot be saved.")
         if ('\r' in text) return reject("Editor text must use LF line endings.")
-        if (text.length > WorkspaceTextMaxBytes) return reject(WorkspaceTextLimitMessage)
+        if (text.length > EnvironmentTextMaxBytes) return reject(EnvironmentTextLimitMessage)
         val raw = base.format.rawText(text)
         val bytes = try {
             raw.encodeToByteArray(throwOnInvalidSequence = true)
         } catch (_: CharacterCodingException) {
             return reject("Text contains an invalid Unicode surrogate and cannot be saved.")
         }
-        if (bytes.size > WorkspaceTextMaxBytes) return reject(WorkspaceTextLimitMessage)
+        if (bytes.size > EnvironmentTextMaxBytes) return reject(EnvironmentTextLimitMessage)
 
-        val saving = WorkspaceSaveState.Saving(base.baseSha256, text, bytes.workspaceSha256(), draft.draftRevision)
+        val saving = EnvironmentSaveState.Saving(base.baseSha256, text, bytes.environmentSha256(), draft.draftRevision)
         val request = generation
         publishSession(file, draft.copy(saveState = saving, notice = null))
         scope.launch {
@@ -120,15 +121,15 @@ internal class WorkspacePreviewViewModelImpl(
                     // Owner cancellation is not an observable save result. A timed-out or broken
                     // port call whose owner is still alive cannot establish that nothing was written.
                     ensureActive()
-                    WorkspaceFileWriteResult.OutcomeUnknown(describeFrontendFailure(failure))
+                    EnvironmentFileWriteResult.OutcomeUnknown(describeFrontendFailure(failure))
                 }
-            } ?: WorkspaceFileWriteResult.OutcomeUnknown("Save timed out before a receipt arrived.")
+            } ?: EnvironmentFileWriteResult.OutcomeUnknown("Save timed out before a receipt arrived.")
             if (!isActive) return@launch
             val current = currentFile(request)?.takeIf { it.identity == identity } ?: return@launch
             val editing = current.editSession?.takeIf { it.saveState == saving } ?: return@launch
             val bytesWritten = bytes.size.toLong()
             when (result) {
-                is WorkspaceFileWriteResult.Written -> {
+                is EnvironmentFileWriteResult.Written -> {
                     if (result.canonicalPath == identity.canonicalPath &&
                         result.contentSha256 == saving.submittedSha256 && result.bytesWritten == bytesWritten
                     ) {
@@ -137,10 +138,10 @@ internal class WorkspacePreviewViewModelImpl(
                         publishUnknown(current, editing, saving, "The save receipt did not match the submitted file.")
                     }
                 }
-                is WorkspaceFileWriteResult.Conflict -> {
+                is EnvironmentFileWriteResult.Conflict -> {
                     val actual = result.actualStat
-                    if (result.reason == WorkspaceFileConflictReason.RevisionMismatch &&
-                        actual?.exists == true && actual.kind == WorkspaceEntryKind.File &&
+                    if (result.reason == EnvironmentFileConflictReason.RevisionMismatch &&
+                        actual?.exists == true && actual.kind == EnvironmentEntryKind.File &&
                         actual.sha256 == saving.submittedSha256
                     ) {
                         acceptSave(current, editing, base, text, raw, saving.submittedSha256, bytesWritten,
@@ -149,10 +150,10 @@ internal class WorkspacePreviewViewModelImpl(
                         publishSession(current, editing.copy(saveState = conflict(result.reason, actual)))
                     }
                 }
-                is WorkspaceFileWriteResult.NotApplied -> publishSession(
-                    current, editing.copy(saveState = WorkspaceSaveState.Failed(WorkspaceSaveFailureKind.NotApplied, result.message)),
+                is EnvironmentFileWriteResult.NotApplied -> publishSession(
+                    current, editing.copy(saveState = EnvironmentSaveState.Failed(EnvironmentSaveFailureKind.NotApplied, result.message)),
                 )
-                is WorkspaceFileWriteResult.OutcomeUnknown -> publishUnknown(current, editing, saving, result.message)
+                is EnvironmentFileWriteResult.OutcomeUnknown -> publishUnknown(current, editing, saving, result.message)
             }
         }
     }
@@ -174,7 +175,7 @@ internal class WorkspacePreviewViewModelImpl(
         if (!acceptsInteraction()) return
         val file = currentFile() ?: return
         val session = file.editSession ?: return
-        val unknown = session.saveState as? WorkspaceSaveState.OutcomeUnknown ?: return
+        val unknown = session.saveState as? EnvironmentSaveState.OutcomeUnknown ?: return
         rereadDisk(file, session) { current, editing, result ->
             when (result) {
                 is DiskRead.Failed -> publishSession(current, editing.copy(notice = result.message))
@@ -182,10 +183,10 @@ internal class WorkspacePreviewViewModelImpl(
                 is DiskRead.Loaded -> {
                     val reread = result.admission
                     when {
-                        reread is WorkspaceTextAdmission.ReadOnly -> {
+                        reread is EnvironmentTextAdmission.ReadOnly -> {
                             if (!reread.verified) publishSession(current, editing.copy(notice = reread.reason))
                             else publishSession(current, editing.copy(saveState = conflict(
-                                WorkspaceFileConflictReason.RevisionMismatch, result.payload.asFileStat(), reread.reason,
+                                EnvironmentFileConflictReason.RevisionMismatch, result.payload.asFileStat(), reread.reason,
                             )))
                         }
                         result.payload.contentSha256 == unknown.submittedSha256 -> {
@@ -195,11 +196,11 @@ internal class WorkspacePreviewViewModelImpl(
                                 "Confirmed on disk: the file matches this submission.")
                         }
                         result.payload.contentSha256 == unknown.baseSha256 -> publishSession(
-                            current, editing.copy(saveState = WorkspaceSaveState.Idle,
+                            current, editing.copy(saveState = EnvironmentSaveState.Idle,
                                 notice = "Disk still shows the original version. The save has not been observed; you can try Save again."),
                         )
                         else -> publishSession(current, editing.copy(saveState = conflict(
-                            WorkspaceFileConflictReason.RevisionMismatch, result.payload.asFileStat(),
+                            EnvironmentFileConflictReason.RevisionMismatch, result.payload.asFileStat(),
                         )))
                     }
                 }
@@ -217,13 +218,13 @@ internal class WorkspacePreviewViewModelImpl(
                 is DiskRead.Changed -> publishSession(current, editing.copy(saveState = result.conflict))
                 is DiskRead.Loaded -> {
                     val admission = result.admission
-                    if (admission is WorkspaceTextAdmission.ReadOnly && !admission.verified) {
+                    if (admission is EnvironmentTextAdmission.ReadOnly && !admission.verified) {
                         publishSession(current, editing.copy(notice = admission.reason))
                     } else {
                         val updated = installPayload(current, result.payload, admission)
                         val base = textSnapshot
                         if (base == null) mutableState.value = updated // The disk version is now read-only.
-                        else publishSession(updated, WorkspaceEditSession(base.baseText, ++draftRevision, isDirty = false))
+                        else publishSession(updated, EnvironmentEditSession(base.baseText, ++draftRevision, isDirty = false))
                         bundleIfNeeded(updated, result.payload, generation)
                     }
                 }
@@ -236,7 +237,7 @@ internal class WorkspacePreviewViewModelImpl(
         sourceTitle: String,
         environmentName: String?,
         turnLabel: String,
-        patches: List<WorkspaceReviewPatch>,
+        patches: List<EnvironmentReviewPatch>,
     ) = openReview(sourceAgentId, sourceTitle, environmentName, turnLabel, patches, selectedIndex = 0)
 
     override fun openReview(
@@ -244,11 +245,11 @@ internal class WorkspacePreviewViewModelImpl(
         sourceTitle: String,
         environmentName: String?,
         turnLabel: String,
-        patches: List<WorkspaceReviewPatch>,
+        patches: List<EnvironmentReviewPatch>,
         selectedIndex: Int,
     ) {
         if (!acceptsInteraction() || patches.isEmpty()) return
-        requestReplacement(Replacement.OpenReview(WorkspacePreviewState.Review(
+        requestReplacement(Replacement.OpenReview(EnvironmentPreviewState.Review(
             sourceAgentId, sourceTitle, environmentName, turnLabel,
             patches.map { it.copy(patches = it.patches.toList()) },
             selectedIndex = selectedIndex.takeIf { it in patches.indices } ?: 0,
@@ -257,7 +258,7 @@ internal class WorkspacePreviewViewModelImpl(
 
     override fun selectReviewPatch(index: Int) {
         if (!acceptsInteraction()) return
-        val review = state.value as? WorkspacePreviewState.Review ?: return
+        val review = state.value as? EnvironmentPreviewState.Review ?: return
         if (index in review.patches.indices) mutableState.value = review.copy(selectedIndex = index)
     }
 
@@ -279,7 +280,7 @@ internal class WorkspacePreviewViewModelImpl(
     override fun toggleExpanded() {
         if (!acceptsInteraction()) return
         val file = currentFile() ?: return
-        if (file.documentMode == DocumentPreviewMode.Render && file.htmlBundleState is WorkspaceHtmlBundleState.Loaded) {
+        if (file.documentMode == DocumentPreviewMode.Render && file.htmlBundleState is EnvironmentHtmlBundleState.Loaded) {
             mutableState.value = file.copy(expandedInApp = !file.expandedInApp)
         }
     }
@@ -287,17 +288,17 @@ internal class WorkspacePreviewViewModelImpl(
     override fun openHtmlLocally() {
         if (!acceptsInteraction()) return
         val file = currentFile() ?: return
-        if (file.payload()?.kind != WorkspaceFileKind.Html || file.openLocalState == WorkspaceOpenLocalState.Opening) return
+        if (file.payload()?.kind != EnvironmentFileKind.Html || file.openLocalState == EnvironmentOpenLocalState.Opening) return
         val target = file.target
         val request = generation
-        mutableState.value = file.copy(openLocalState = WorkspaceOpenLocalState.Opening)
+        mutableState.value = file.copy(openLocalState = EnvironmentOpenLocalState.Opening)
         localOpenJob = scope.launch(start = CoroutineStart.LAZY) {
             val opened = try {
-                WorkspaceOpenLocalState.Finished(port.openLocally(target.environmentId, target.path))
+                EnvironmentOpenLocalState.Finished(port.openLocally(target.environmentId, target.path))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                WorkspaceOpenLocalState.Failed(describeFrontendFailure(failure))
+                EnvironmentOpenLocalState.Failed(describeFrontendFailure(failure))
             }
             if (isActive) currentFile(request)?.let { mutableState.value = it.copy(openLocalState = opened) }
         }
@@ -307,7 +308,7 @@ internal class WorkspacePreviewViewModelImpl(
     private fun acceptsInteraction(): Boolean = scope.isActive && replacement == null && !editIsBusy()
 
     private fun editIsBusy(): Boolean = currentFile()?.editSession?.let {
-        it.saveState is WorkspaceSaveState.Saving || it.isReconciling
+        it.saveState is EnvironmentSaveState.Saving || it.isReconciling
     } == true
 
     private fun requestReplacement(requested: Replacement) {
@@ -332,34 +333,34 @@ internal class WorkspacePreviewViewModelImpl(
         }
     }
 
-    private fun updateDraft(session: WorkspaceEditSession, base: LoadedTextSnapshot, text: String): WorkspaceEditSession {
+    private fun updateDraft(session: EnvironmentEditSession, base: LoadedTextSnapshot, text: String): EnvironmentEditSession {
         if (session.draftText == text) return session
         val previous = session.saveState
         return session.copy(
             draftText = text,
             draftRevision = ++draftRevision,
             isDirty = text != base.baseText,
-            saveState = if (previous is WorkspaceSaveState.Failed && !previous.isConflict) WorkspaceSaveState.Idle else previous,
+            saveState = if (previous is EnvironmentSaveState.Failed && !previous.isConflict) EnvironmentSaveState.Idle else previous,
             notice = null,
         )
     }
 
-    private fun publishSession(file: WorkspacePreviewState.File, session: WorkspaceEditSession?) {
+    private fun publishSession(file: EnvironmentPreviewState.File, session: EnvironmentEditSession?) {
         mutableState.value = file.copy(editSession = session)
     }
 
     private fun publishUnknown(
-        file: WorkspacePreviewState.File,
-        editing: WorkspaceEditSession,
-        saving: WorkspaceSaveState.Saving,
+        file: EnvironmentPreviewState.File,
+        editing: EnvironmentEditSession,
+        saving: EnvironmentSaveState.Saving,
         message: String,
-    ) = publishSession(file, editing.copy(saveState = WorkspaceSaveState.OutcomeUnknown(
+    ) = publishSession(file, editing.copy(saveState = EnvironmentSaveState.OutcomeUnknown(
         saving.baseSha256, saving.submittedText, saving.submittedSha256, message,
     )))
 
     private fun acceptSave(
-        file: WorkspacePreviewState.File,
-        editing: WorkspaceEditSession,
+        file: EnvironmentPreviewState.File,
+        editing: EnvironmentEditSession,
         oldBase: LoadedTextSnapshot,
         submittedText: String,
         rawText: String,
@@ -369,21 +370,21 @@ internal class WorkspacePreviewViewModelImpl(
     ) {
         textSnapshot = oldBase.copy(baseText = submittedText, baseSha256 = digest)
         val payload = checkNotNull(file.payload()).copy(textContent = rawText, contentSha256 = digest, sizeBytes = sizeBytes)
-        publishSession(file.copy(loadState = WorkspaceFileLoadState.Loaded(payload)), editing.copy(
-            isDirty = editing.draftText != submittedText, saveState = WorkspaceSaveState.Idle, notice = notice,
+        publishSession(file.copy(loadState = EnvironmentFileLoadState.Loaded(payload)), editing.copy(
+            isDirty = editing.draftText != submittedText, saveState = EnvironmentSaveState.Idle, notice = notice,
         ))
     }
 
     private sealed interface DiskRead {
-        data class Loaded(val payload: WorkspaceFilePayload, val admission: WorkspaceTextAdmission) : DiskRead
-        data class Changed(val conflict: WorkspaceSaveState.Failed) : DiskRead
+        data class Loaded(val payload: EnvironmentFilePayload, val admission: EnvironmentTextAdmission) : DiskRead
+        data class Changed(val conflict: EnvironmentSaveState.Failed) : DiskRead
         data class Failed(val message: String) : DiskRead
     }
 
     private fun rereadDisk(
-        file: WorkspacePreviewState.File,
-        session: WorkspaceEditSession,
-        consume: (WorkspacePreviewState.File, WorkspaceEditSession, DiskRead) -> Unit,
+        file: EnvironmentPreviewState.File,
+        session: EnvironmentEditSession,
+        consume: (EnvironmentPreviewState.File, EnvironmentEditSession, DiskRead) -> Unit,
     ) {
         val identity = checkNotNull(file.identity)
         val request = generation
@@ -396,10 +397,10 @@ internal class WorkspacePreviewViewModelImpl(
                     if (payload.canonicalPath == identity.canonicalPath) {
                         DiskRead.Loaded(payload, payload.textAdmission(identity.environmentId))
                     } else {
-                        DiskRead.Changed(conflict(WorkspaceFileConflictReason.RevisionMismatch, details =
+                        DiskRead.Changed(conflict(EnvironmentFileConflictReason.RevisionMismatch, details =
                             "The path now resolves to a different file."))
                     }
-                } catch (unavailable: WorkspaceFileUnavailableException) {
+                } catch (unavailable: EnvironmentFileUnavailableException) {
                     DiskRead.Changed(conflict(unavailable.reason, details = unavailable.message))
                 } catch (failure: Exception) {
                     ensureActive()
@@ -414,40 +415,40 @@ internal class WorkspacePreviewViewModelImpl(
     }
 
     private fun conflict(
-        reason: WorkspaceFileConflictReason,
-        actual: WorkspaceFileStat? = null,
+        reason: EnvironmentFileConflictReason,
+        actual: EnvironmentFileStat? = null,
         details: String? = null,
-    ): WorkspaceSaveState.Failed = when {
-        reason == WorkspaceFileConflictReason.NotFound || actual?.exists == false ->
-            WorkspaceSaveState.Failed(WorkspaceSaveFailureKind.ConflictNotFound, "The file no longer exists on disk.")
-        else -> WorkspaceSaveState.Failed(
-            WorkspaceSaveFailureKind.ConflictRevisionMismatch(actual),
+    ): EnvironmentSaveState.Failed = when {
+        reason == EnvironmentFileConflictReason.NotFound || actual?.exists == false ->
+            EnvironmentSaveState.Failed(EnvironmentSaveFailureKind.ConflictNotFound, "The file no longer exists on disk.")
+        else -> EnvironmentSaveState.Failed(
+            EnvironmentSaveFailureKind.ConflictRevisionMismatch(actual),
             when (actual?.kind) {
-                WorkspaceEntryKind.Directory -> "The file path is now a directory."
-                WorkspaceEntryKind.Other -> "The path no longer refers to a regular file."
+                EnvironmentEntryKind.Directory -> "The file path is now a directory."
+                EnvironmentEntryKind.Other -> "The path no longer refers to a regular file."
                 else -> details ?: "The file has changed on disk."
             },
         )
     }
 
-    private fun WorkspaceSaveState.isConflict() = this is WorkspaceSaveState.Failed && isConflict
+    private fun EnvironmentSaveState.isConflict() = this is EnvironmentSaveState.Failed && isConflict
 
-    private fun WorkspaceFilePayload.asFileStat() = WorkspaceFileStat(true, WorkspaceEntryKind.File, sizeBytes, contentSha256)
+    private fun EnvironmentFilePayload.asFileStat() = EnvironmentFileStat(true, EnvironmentEntryKind.File, sizeBytes, contentSha256)
 
-    private fun readFile(target: WorkspaceFileTarget) {
+    private fun readFile(target: EnvironmentFileTarget) {
         val request = replaceContent()
-        mutableState.value = WorkspacePreviewState.File(target)
+        mutableState.value = EnvironmentPreviewState.File(target)
         loadJob = scope.launch(start = CoroutineStart.LAZY) {
             val loaded = try {
-                WorkspaceFileLoadState.Loaded(port.readFile(target.environmentId, target.path))
+                EnvironmentFileLoadState.Loaded(port.readFile(target.environmentId, target.path))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                WorkspaceFileLoadState.Failed(describeFrontendFailure(failure))
+                EnvironmentFileLoadState.Failed(describeFrontendFailure(failure))
             }
             if (!isActive) return@launch
             val file = currentFile(request) ?: return@launch
-            val payload = (loaded as? WorkspaceFileLoadState.Loaded)?.payload
+            val payload = (loaded as? EnvironmentFileLoadState.Loaded)?.payload
             val updated = if (payload == null) file.copy(loadState = loaded)
             else installPayload(file, payload, payload.textAdmission(target.environmentId))
             mutableState.value = updated
@@ -457,42 +458,42 @@ internal class WorkspacePreviewViewModelImpl(
     }
 
     private fun installPayload(
-        file: WorkspacePreviewState.File,
-        payload: WorkspaceFilePayload,
-        admission: WorkspaceTextAdmission,
-    ): WorkspacePreviewState.File {
-        textSnapshot = (admission as? WorkspaceTextAdmission.Editable)?.snapshot
+        file: EnvironmentPreviewState.File,
+        payload: EnvironmentFilePayload,
+        admission: EnvironmentTextAdmission,
+    ): EnvironmentPreviewState.File {
+        textSnapshot = (admission as? EnvironmentTextAdmission.Editable)?.snapshot
         val identity = FileIdentity(file.target.environmentId, payload.canonicalPath)
         return file.copy(
-            loadState = WorkspaceFileLoadState.Loaded(payload),
+            loadState = EnvironmentFileLoadState.Loaded(payload),
             documentMode = if (payload.kind.isDocument()) modes[identity] ?: DocumentPreviewMode.Render
             else DocumentPreviewMode.Render,
             editSession = null,
             canEdit = textSnapshot != null,
-            readOnlyReason = (admission as? WorkspaceTextAdmission.ReadOnly)?.reason,
+            readOnlyReason = (admission as? EnvironmentTextAdmission.ReadOnly)?.reason,
         )
     }
 
-    private fun bundleIfNeeded(file: WorkspacePreviewState.File, payload: WorkspaceFilePayload, request: Long) {
-        if (payload.kind != WorkspaceFileKind.Html || file.documentMode != DocumentPreviewMode.Render ||
-            file.htmlBundleState != WorkspaceHtmlBundleState.Idle
+    private fun bundleIfNeeded(file: EnvironmentPreviewState.File, payload: EnvironmentFilePayload, request: Long) {
+        if (payload.kind != EnvironmentFileKind.Html || file.documentMode != DocumentPreviewMode.Render ||
+            file.htmlBundleState != EnvironmentHtmlBundleState.Idle
         ) return
         val text = payload.textContent
         if (text == null) {
-            mutableState.value = file.copy(htmlBundleState = WorkspaceHtmlBundleState.Failed("HTML source is unavailable."))
+            mutableState.value = file.copy(htmlBundleState = EnvironmentHtmlBundleState.Failed("HTML source is unavailable."))
             return
         }
         val target = file.target
-        mutableState.value = file.copy(htmlBundleState = WorkspaceHtmlBundleState.Loading)
+        mutableState.value = file.copy(htmlBundleState = EnvironmentHtmlBundleState.Loading)
         bundleJob = scope.launch(start = CoroutineStart.LAZY) {
             val bundled = try {
-                WorkspaceHtmlBundleState.Loaded(
+                EnvironmentHtmlBundleState.Loaded(
                     HtmlPreviewBundler.bundle(target.environmentId, target.rootDirectory, payload.canonicalPath, text, port),
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                WorkspaceHtmlBundleState.Failed(describeFrontendFailure(failure))
+                EnvironmentHtmlBundleState.Failed(describeFrontendFailure(failure))
             }
             if (isActive) currentFile(request)?.let { mutableState.value = it.copy(htmlBundleState = bundled) }
         }
@@ -511,10 +512,10 @@ internal class WorkspacePreviewViewModelImpl(
         return generation
     }
 
-    private fun currentFile() = state.value as? WorkspacePreviewState.File
+    private fun currentFile() = state.value as? EnvironmentPreviewState.File
     private fun currentFile(request: Long) = if (request == generation) currentFile() else null
-    private fun WorkspacePreviewState.File.payload() = (loadState as? WorkspaceFileLoadState.Loaded)?.payload
-    private fun WorkspaceFileKind.isDocument() = this == WorkspaceFileKind.Html || this == WorkspaceFileKind.Markdown
+    private fun EnvironmentPreviewState.File.payload() = (loadState as? EnvironmentFileLoadState.Loaded)?.payload
+    private fun EnvironmentFileKind.isDocument() = this == EnvironmentFileKind.Html || this == EnvironmentFileKind.Markdown
 
     private companion object {
         // Bound local waiting independently of the receiver; timeout is not proof of non-application.

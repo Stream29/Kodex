@@ -94,15 +94,15 @@ private fun GraphicalApplication(
     val configuration = sidebarSettings.state.collectAsState().value
     val observedWidths = sidebarSettings.requestedWidths.collectAsState()
     val actions = rememberApplicationRootActions(viewModel, onOperationFailure)
-    val files = viewModel.workspaceFiles
-    val preview = viewModel.workspacePreview
+    val files = viewModel.environmentFiles
+    val preview = viewModel.environmentPreview
     val workspaceAvailable = files != null && preview != null
     val filesState = files?.state?.collectAsState()?.value
-    val previewState = preview?.state?.collectAsState()?.value ?: WorkspacePreviewState.Empty
+    val previewState = preview?.state?.collectAsState()?.value ?: EnvironmentPreviewState.Empty
     val pendingPreviewReplacement = preview?.pendingReplacement?.collectAsState()?.value == true
-    val previewFile = previewState as? WorkspacePreviewState.File
-    val htmlBundle = (previewFile?.htmlBundleState as? WorkspaceHtmlBundleState.Loaded)?.bundle
-    val htmlPlacement = remember { WorkspaceHtmlPlacement() }
+    val previewFile = previewState as? EnvironmentPreviewState.File
+    val htmlBundle = (previewFile?.htmlBundleState as? EnvironmentHtmlBundleState.Loaded)?.bundle
+    val htmlPlacement = remember { EnvironmentHtmlPlacement() }
     val mermaidCache = rememberMermaidCache()
     val environments = if (workspaceAvailable) viewModel.newSession.environments.collectAsState().value else emptyList()
     val filesEnvironment = environments.firstOrNull { it.environmentId.value == filesState?.location?.environmentId }
@@ -218,7 +218,7 @@ private fun GraphicalApplication(
                     )
                 }
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().onGloballyPositioned {
-                    htmlPlacement.workspaceOrigin = it.positionInRoot()
+                    htmlPlacement.environmentOrigin = it.positionInRoot()
                 }) {
                     val railWidth = minOf(40.dp, maxWidth / 4f)
                     val viewportPixels = with(density) { maxWidth.toPx() }
@@ -265,7 +265,7 @@ private fun GraphicalApplication(
                     if (filesShown && filesState?.location == null) {
                         val activeAgentWorkspace = frame.selectedAgent?.settings?.collectAsState()?.value?.cwd
                         LaunchedEffect(viewModel, frame.selectedAgent, activeAgentWorkspace) {
-                            viewModel.initializeWorkspaceFiles()
+                            viewModel.initializeEnvironmentFiles()
                         }
                     }
                     val previewShown = rightShown && rightTool == ToolWindowId.Preview
@@ -343,9 +343,9 @@ private fun GraphicalApplication(
                     fun togglePreviewExpansion() {
                         if (mermaid != null) return
                         val model = preview ?: return
-                        val current = model.state.value as? WorkspacePreviewState.File ?: return
+                        val current = model.state.value as? EnvironmentPreviewState.File ?: return
                         if (current.target != previewFile?.target || current.expandedInApp != enlargedHtml ||
-                            current.documentMode != DocumentPreviewMode.Render || current.htmlBundleState !is WorkspaceHtmlBundleState.Loaded
+                            current.documentMode != DocumentPreviewMode.Render || current.htmlBundleState !is EnvironmentHtmlBundleState.Loaded
                         ) return
                         model.toggleExpanded()
                         previewFocusPending.value = true
@@ -359,9 +359,9 @@ private fun GraphicalApplication(
                     }
                     fun enlarge(source: String, requester: FocusRequester, fromPreview: Boolean) {
                         if (!stillCurrent() || hasEnlargedPreview || mermaid != null) return
-                        val file = preview?.state?.value as? WorkspacePreviewState.File
+                        val file = preview?.state?.value as? EnvironmentPreviewState.File
                         if (previewShown && file?.expandedInApp == true && file.documentMode == DocumentPreviewMode.Render &&
-                            file.htmlBundleState is WorkspaceHtmlBundleState.Loaded
+                            file.htmlBundleState is EnvironmentHtmlBundleState.Loaded
                         ) return
                         val previewOrigin = if (fromPreview) {
                             if (!previewShown || previewFile == null || preview == null || file == null) return
@@ -376,7 +376,7 @@ private fun GraphicalApplication(
                         if (mermaid !== viewer || !stillCurrent()) return
                         viewer.dismiss()
                         mermaid = null
-                        restore = workspaceFocusHost()?.let { viewer to it }
+                        restore = environmentFocusHost()?.let { viewer to it }
                     }
                     LaunchedEffect(restore) {
                         val pending = restore ?: return@LaunchedEffect
@@ -385,12 +385,12 @@ private fun GraphicalApplication(
                         restore = null
                         // A new Compose target can own the very same canvas after the viewer detaches.
                         val (returning, host) = pending
-                        if (!stillCurrent() || mermaid != null || scene?.hasFocus == true || workspaceFocusHost() !== host) {
+                        if (!stillCurrent() || mermaid != null || scene?.hasFocus == true || environmentFocusHost() !== host) {
                             return@LaunchedEffect
                         }
                         val origin = returning.previewOrigin
                         if (origin != null) {
-                            val file = preview?.state?.value as? WorkspacePreviewState.File
+                            val file = preview?.state?.value as? EnvironmentPreviewState.File
                             if (!origin.isCurrent(file, preview?.activationRequests?.value)) return@LaunchedEffect
                         }
                         val focused = try { returning.origin.requestFocus() } catch (_: IllegalStateException) { false }
@@ -404,7 +404,7 @@ private fun GraphicalApplication(
                             CompositionLocalProvider(LocalEnlargeMermaid provides { source, requester ->
                                 enlarge(source, requester, true)
                             }) {
-                                WorkspacePreviewPane(
+                                EnvironmentPreviewPane(
                                     previewState, preview, htmlPlacement, previewEnvironment?.displayName,
                                     onCollapse = {
                                         if (enlargedHtml) togglePreviewExpansion()
@@ -418,18 +418,18 @@ private fun GraphicalApplication(
                                 )
                             }
                         } else {
-                            WorkspacePaneMessage("Preview unavailable.")
+                            EnvironmentPaneMessage("Preview unavailable.")
                         }
                     }
                     val leftPanel: @Composable (Modifier) -> Unit = { modifier ->
                         Box(modifier.semantics { contentDescription = "Left sidebar" }) {
                             if (configuration.activeLeft == ToolWindowId.Files) {
                                 if (files != null && filesState != null && preview != null) {
-                                    WorkspaceFilesPane(
+                                    EnvironmentFilesPane(
                                         state = filesState,
                                         selectedFile = previewFile?.target,
                                         environmentStatus = filesEnvironment?.status,
-                                        onBrowse = { command { viewModel.openWorkspaceFilesDirectoryPopup() } },
+                                        onBrowse = { command { viewModel.openEnvironmentFilesDirectoryPopup() } },
                                         onCollapse = { collapsePanel(ToolWindowSide.Left) },
                                         onToggleDirectory = files::toggleDirectory,
                                         onRefreshDirectory = files::refreshDirectory,
@@ -437,7 +437,7 @@ private fun GraphicalApplication(
                                         controlInset = leftControlInset,
                                     )
                                 } else {
-                                    WorkspacePaneMessage("Files unavailable.")
+                                    EnvironmentPaneMessage("Files unavailable.")
                                 }
                                 return@Box
                             }
@@ -647,7 +647,7 @@ private fun GraphicalApplication(
                                         CompositionLocalProvider(LocalEnlargeMermaid provides { source, requester ->
                                             enlarge(source, requester, false)
                                         }) {
-                                            WithWorkspaceConversationPreview(viewModel, selected, agent, environments) {
+                                            WithEnvironmentConversationPreview(viewModel, selected, agent, environments) {
                                                 AgentPageContent(
                                                     agent, currentNewLineKey, renderer,
                                                     {
@@ -786,9 +786,9 @@ private fun GraphicalApplication(
                     }
                     if (htmlBundle != null) {
                         key(previewFile.target) {
-                            WorkspaceHtmlOverlay(
+                            EnvironmentHtmlOverlay(
                                 srcdoc = htmlBundle.srcdoc,
-                                title = workspaceFileName(previewFile.target.path),
+                                title = environmentFileName(previewFile.target.path),
                                 placement = htmlPlacement,
                                 visible = rightShown && rightTool == ToolWindowId.Preview &&
                                     activeEnlarged !is EnlargedMermaid &&
@@ -798,7 +798,7 @@ private fun GraphicalApplication(
                         }
                     }
                     if (activeEnlarged is EnlargedMermaid) {
-                        MermaidViewerFrame(activeEnlarged, htmlPlacement.workspaceOrigin, overlaysUncovered && !modalCovered) {
+                        MermaidViewerFrame(activeEnlarged, htmlPlacement.environmentOrigin, overlaysUncovered && !modalCovered) {
                             closeViewer(activeEnlarged)
                         }
                     }
@@ -865,7 +865,7 @@ private fun GraphicalApplication(
                 onOperationFailure, openExternalUrl,
             )
             if (pendingPreviewReplacement) {
-                WorkspaceDraftConfirmation(
+                EnvironmentDraftConfirmation(
                     "Discard unsaved changes?",
                     "Your draft has not been saved. Discard it to continue.",
                     confirmLabel = "Discard changes",
@@ -897,7 +897,7 @@ private class InSceneOverlayBack {
             // dispatch so holding Escape after leaving a focused iframe cannot also pop a drawer.
             val filter: (Event) -> Unit = { event ->
                 if (event is KeyboardEvent && event.key == "Escape" &&
-                    (event.repeat || event.isComposing || event.keyCode == 229) && isWorkspaceCanvasKey(event)
+                    (event.repeat || event.isComposing || event.keyCode == 229) && isEnvironmentCanvasKey(event)
                 ) event.stopPropagation()
             }
             if (enabled) {

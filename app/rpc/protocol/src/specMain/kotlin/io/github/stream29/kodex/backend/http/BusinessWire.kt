@@ -15,13 +15,14 @@ import kotlin.time.Duration.Companion.seconds
 public const val BusinessHttpPrefix: String = "/api"
 /** Request header carrying the client's Kodex release version for business compatibility. */
 public const val BusinessProtocolHeader: String = "X-Kodex-Protocol"
-public const val WorkspaceFileContentPath: String = "/api/workspace/files/content"
-public const val WorkspaceFileSizeHeader: String = "X-Kodex-File-Size"
-public const val WorkspaceFilePathHeader: String = "X-Kodex-File-Path"
-public const val WorkspaceFileSha256Header: String = "X-Kodex-File-Sha256"
+/** Binary GET and PUT require environmentId and path as query parameters. */
+public const val EnvironmentFileContentPath: String = "/api/environments/files/content"
+public const val EnvironmentFileSizeHeader: String = "X-Kodex-File-Size"
+public const val EnvironmentFilePathHeader: String = "X-Kodex-File-Path"
+public const val EnvironmentFileSha256Header: String = "X-Kodex-File-Sha256"
 /** Opt in to metadata versioning; an empty value requests the initial version. A match returns 204. */
-public const val WorkspaceFileIfVersionParameter: String = "ifVersion"
-public const val WorkspaceFileVersionHeader: String = "X-Kodex-File-Version"
+public const val EnvironmentFileIfVersionParameter: String = "ifVersion"
+public const val EnvironmentFileVersionHeader: String = "X-Kodex-File-Version"
 
 public const val BusinessJsonContentType: String = "application/json"
 public const val BusinessSseContentType: String = "text/event-stream; charset=utf-8"
@@ -97,7 +98,7 @@ public enum class BusinessErrorCode(public val status: Int) {
     NOT_FOUND(404),
     SESSION_HAS_RUNNING_SUBAGENTS(409), SESSION_HAS_SCHEDULES(409),
     CACHE_NONCE_MISMATCH(409), TURN_BUSY(409), OAUTH_BUSY(409), MCP_SERVER_DISABLED(409), CREDENTIAL_LABEL_CONFLICT(409),
-    PROVIDER_GENERATION_CONFLICT(409), WORKSPACE_FILE_CONFLICT(409),
+    PROVIDER_GENERATION_CONFLICT(409), ENVIRONMENT_FILE_CONFLICT(409),
     ASK_ALREADY_ANSWERED(409), ASK_ALREADY_CANCELLED(409), SHELL_STDIN_CLOSED(409), OUTPUT_NOT_CURRENT(409),
     COMMAND_ATTEMPT_UNCONFIRMED(409), GENERATION_EXHAUSTED(409),
     UNISSUED_GENERATION(409), STALE_GENERATION(409), SCHEDULE_DEAD_LETTERED(409),

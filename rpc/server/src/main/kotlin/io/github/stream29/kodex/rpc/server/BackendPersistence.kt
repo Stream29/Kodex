@@ -20,7 +20,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
-import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
@@ -94,13 +93,8 @@ public interface BackendPersistence {
         query: DirectoryQuery,
     ): DirectoryValidationResult? = null
 
-    public suspend fun listEnvironmentDirectories(
-        environmentId: String,
-        query: DirectoryQuery,
-    ): DirectoryListResult? = null
-
     /** Live daemon operations supplied by the hosting backend; no local filesystem fallback. */
-    public val workspaceFiles: BackendWorkspaceFiles? get() = null
+    public val environmentFiles: BackendEnvironmentFiles? get() = null
 
     /** Per-environment shell catalog operations supplied by the hosting backend. */
     public val environmentShells: BackendEnvironmentShells? get() = null

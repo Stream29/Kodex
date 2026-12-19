@@ -19,11 +19,11 @@ import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatal
 import io.github.stream29.kodex.app.application.contract.FrontendToastHost
 import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort
-import io.github.stream29.kodex.app.application.contract.WorkspaceFilesLocation
-import io.github.stream29.kodex.app.application.contract.WorkspaceFilesPort
-import io.github.stream29.kodex.app.application.contract.WorkspaceFilesViewModelImpl
-import io.github.stream29.kodex.app.application.contract.WorkspacePreviewViewModel
-import io.github.stream29.kodex.app.application.contract.WorkspacePreviewViewModelImpl
+import io.github.stream29.kodex.app.application.contract.EnvironmentFilesLocation
+import io.github.stream29.kodex.app.application.contract.EnvironmentFilesPort
+import io.github.stream29.kodex.app.application.contract.EnvironmentFilesViewModelImpl
+import io.github.stream29.kodex.app.application.contract.EnvironmentPreviewViewModel
+import io.github.stream29.kodex.app.application.contract.EnvironmentPreviewViewModelImpl
 import io.github.stream29.kodex.app.sessiondelete.createSessionDeleteViewModel
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteDependencies
 import io.github.stream29.kodex.app.sessionrename.createSessionRenameViewModel
@@ -75,11 +75,11 @@ public actual fun createApplicationViewModel(
     subagents: SubagentsCatalogPort?,
     turnErrors: (AgentTabViewModel) -> Flow<TurnError>,
     toastHost: FrontendToastHost?,
-    workspaceFilesPort: WorkspaceFilesPort?,
+    environmentFilesPort: EnvironmentFilesPort?,
 ): ApplicationViewModel = ApplicationViewModelImpl(
     sessions, newSessionFactory,
     settingsFactory, loginFactory, { path, _ -> createDirectoryPicker(path) }, newSessionArguments,
-    ownerScope, sessionGroups, schedules, subagents, turnErrors, toastHost, workspaceFilesPort,
+    ownerScope, sessionGroups, schedules, subagents, turnErrors, toastHost, environmentFilesPort,
 )
 
 public actual fun createApplicationViewModel(
@@ -95,11 +95,11 @@ public actual fun createApplicationViewModel(
     subagents: SubagentsCatalogPort?,
     turnErrors: (AgentTabViewModel) -> Flow<TurnError>,
     toastHost: FrontendToastHost?,
-    workspaceFilesPort: WorkspaceFilesPort?,
+    environmentFilesPort: EnvironmentFilesPort?,
 ): ApplicationViewModel = ApplicationViewModelImpl(
     sessions, newSessionFactory,
     settingsFactory, loginFactory, createDirectoryPicker, newSessionArguments,
-    ownerScope, sessionGroups, schedules, subagents, turnErrors, toastHost, workspaceFilesPort,
+    ownerScope, sessionGroups, schedules, subagents, turnErrors, toastHost, environmentFilesPort,
 )
 
 /**
@@ -121,7 +121,7 @@ internal class ApplicationViewModelImpl(
     subagents: SubagentsCatalogPort? = null,
     private val turnErrors: (AgentTabViewModel) -> Flow<TurnError> = { emptyFlow() },
     toastHost: FrontendToastHost? = null,
-    workspaceFilesPort: WorkspaceFilesPort? = null,
+    environmentFilesPort: EnvironmentFilesPort? = null,
 ) : ApplicationViewModel {
     constructor(
         sessions: AgentTabRegistry,
@@ -148,9 +148,9 @@ internal class ApplicationViewModelImpl(
     private val commands = CoroutineScope(ownerScope.coroutineContext + commandOwner)
     private val closed = MutableStateFlow(false)
     override val toastHost: FrontendToastHost = toastHost ?: FrontendToastHost(commands)
-    override val workspaceFiles = workspaceFilesPort?.let { WorkspaceFilesViewModelImpl(commands, it) }
-    override val workspacePreview: WorkspacePreviewViewModel? =
-        workspaceFilesPort?.let { WorkspacePreviewViewModelImpl(commands, it) }
+    override val environmentFiles = environmentFilesPort?.let { EnvironmentFilesViewModelImpl(commands, it) }
+    override val environmentPreview: EnvironmentPreviewViewModel? =
+        environmentFilesPort?.let { EnvironmentPreviewViewModelImpl(commands, it) }
     // Owned by commandMutex. A restored handle leaves dormant on its first selection.
     private val dormant = mutableMapOf<AgentId, AgentTabViewModel>()
     private val tabObservers = mutableMapOf<AgentId, Pair<AgentTabViewModel, Job>>()
@@ -232,7 +232,7 @@ internal class ApplicationViewModelImpl(
 
     init {
         commandOwner.invokeOnCompletion { closeOwnedResources() }
-        workspaceFiles?.let { files ->
+        environmentFiles?.let { files ->
             commands.launch {
                 newSession.environments.collect { inventory ->
                     val location = files.state.value.location ?: return@collect
@@ -667,21 +667,21 @@ internal class ApplicationViewModelImpl(
             installPopup(created)
         }
 
-    override fun initializeWorkspaceFiles() {
-        val files = workspaceFiles ?: return
+    override fun initializeEnvironmentFiles() {
+        val files = environmentFiles ?: return
         if (files.state.value.location != null || !commandOwner.isActive) return
         val agent = navigation.value.selectedTab?.agent?.value ?: return
         val cwd = agent.settings.value.cwd
         val name = workspaceEnvironmentName(cwd.environmentId)
             ?: agent.environment.value?.takeIf { it.environmentId.value == cwd.environmentId }?.displayName
-        files.selectLocation(WorkspaceFilesLocation(cwd.environmentId, name, cwd.path))
+        files.selectLocation(EnvironmentFilesLocation(cwd.environmentId, name, cwd.path))
     }
 
-    override suspend fun openWorkspaceFilesDirectoryPopup(): ApplicationPopupState.WorkingDirectory? =
+    override suspend fun openEnvironmentFilesDirectoryPopup(): ApplicationPopupState.WorkingDirectory? =
         commandMutex.withLock {
             ensureOpen()
-            val files = workspaceFiles ?: return@withLock null
-            initializeWorkspaceFiles()
+            val files = environmentFiles ?: return@withLock null
+            initializeEnvironmentFiles()
             val location = files.state.value.location
             val draft = newSession.settings.value.cwd
             val envId = location?.environmentId ?: draft?.environmentId ?: newSession.environmentId.value
@@ -698,7 +698,7 @@ internal class ApplicationViewModelImpl(
                     ensureOpen()
                     check(mutablePopup.value === created) { "The Files directory picker is no longer current." }
                     check(selectedEnvironment.isNotBlank()) { "Select an execution environment to browse Files." }
-                    files.selectLocation(WorkspaceFilesLocation(
+                    files.selectLocation(EnvironmentFilesLocation(
                         selectedEnvironment, workspaceEnvironmentName(selectedEnvironment), selectedDirectory,
                     ))
                 }

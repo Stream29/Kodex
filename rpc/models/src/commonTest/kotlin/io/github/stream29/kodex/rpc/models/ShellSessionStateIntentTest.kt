@@ -38,7 +38,7 @@ val shellSessionStateIntentTest by testSuite {
         }
     }
 
-    test("SessionSpawnRequest preserves cwd and provider overrides; DirectoryQuery retains its environment") {
+    test("SessionSpawnRequest preserves cwd and provider overrides; DirectoryQuery contains only paths") {
         val spawn = SessionSpawnRequest(
             cwd = AgentCwd("env-macbook-pro", "/work/root/sub"),
             providerConfig = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture")).toSelection(),
@@ -53,8 +53,8 @@ val shellSessionStateIntentTest by testSuite {
         val query = DirectoryQuery(
             path = "sub",
             launchBaseDirectory = "/work/root",
-            environmentId = "env-xiaoxin-ubuntu",
         )
+        assertEquals("""{"path":"sub","launchBaseDirectory":"/work/root"}""", Json.encodeToString(DirectoryQuery.serializer(), query))
         assertEquals(
             query,
             Json.decodeFromString<DirectoryQuery>(Json.encodeToString(DirectoryQuery.serializer(), query)),

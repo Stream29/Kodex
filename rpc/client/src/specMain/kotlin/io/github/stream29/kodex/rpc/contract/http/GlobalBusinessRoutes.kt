@@ -55,12 +55,6 @@ public object GlobalBusinessRoutes {
     public val logoutAllBrowserSessions: BusinessHttpRoute<Unit, Unit, Unit> =
         g("G07", GlobalBusiness::logoutAllBrowserSessions, "/access/browser-sessions/logout-all", Access)
         .command(noUrl, W)
-    public val validateDirectory: BusinessHttpRoute<Unit, DirectoryQuery, DirectoryValidationResult> =
-        g("G08", GlobalBusiness::validateDirectory, "/directories/validate", Directory)
-        .post(DirectoryQuery.serializer(), DirectoryValidationResult.serializer(), QD)
-    public val listDirectories: BusinessHttpRoute<Unit, DirectoryQuery, DirectoryListResult> =
-        g("G09", GlobalBusiness::listDirectories, "/directories/list", Directory)
-        .post(DirectoryQuery.serializer(), DirectoryListResult.serializer(), QD)
     public val getFrontendSettingsFlow: BusinessHttpRoute<Unit, Unit, CliFrontendSettings> =
         g("G12", GlobalBusiness::getFrontendSettingsFlow, "/settings/frontend/changes", Settings)
         .watch(noUrl, CliFrontendSettings.serializer())
@@ -237,15 +231,17 @@ public object GlobalBusinessRoutes {
             errors = arrayOf(AGENT_NOT_FOUND, INVALID_REQUEST))
         .post(agentUrl, SubagentsQuery.serializer(), SubagentsSnapshot.serializer(), QX)
 
-    // Workspace metadata and local open target the requested environment directly.
-    public val listWorkspaceEntries: BusinessHttpRoute<Unit, WorkspaceEntriesQuery, WorkspaceEntriesResult> =
-        g("G107", GlobalBusiness::listWorkspaceEntries, "/workspace/entries/list", Directory,
+    public val validateEnvironmentDirectory: BusinessHttpRoute<BusinessParameters.Environment, DirectoryQuery, DirectoryValidationResult> =
+        g("G08", GlobalBusiness::validateEnvironmentDirectory, "/environments/{environmentId}/files/validate", Environment)
+        .post(environmentUrl, DirectoryQuery.serializer(), DirectoryValidationResult.serializer(), QD)
+    public val listEnvironmentEntries: BusinessHttpRoute<BusinessParameters.Environment, EnvironmentEntriesQuery, EnvironmentEntriesResult> =
+        g("G107", GlobalBusiness::listEnvironmentEntries, "/environments/{environmentId}/files/list", Environment,
             errors = arrayOf(INVALID_ENVIRONMENT_OR_DIRECTORY))
-        .post(WorkspaceEntriesQuery.serializer(), WorkspaceEntriesResult.serializer(), QD)
-    public val openWorkspaceFileLocally: BusinessHttpRoute<Unit, WorkspaceFileQuery, WorkspaceFileOpenLocalResult> =
-        g("G109", GlobalBusiness::openWorkspaceFileLocally, "/workspace/files/open-local", Directory,
+        .post(environmentUrl, EnvironmentEntriesQuery.serializer(), EnvironmentEntriesResult.serializer(), QD)
+    public val openEnvironmentFileLocally: BusinessHttpRoute<BusinessParameters.Environment, EnvironmentFileQuery, EnvironmentFileOpenLocalResult> =
+        g("G109", GlobalBusiness::openEnvironmentFileLocally, "/environments/{environmentId}/files/open-local", Environment,
             errors = arrayOf(INVALID_ENVIRONMENT_OR_DIRECTORY))
-        .post(WorkspaceFileQuery.serializer(), WorkspaceFileOpenLocalResult.serializer(), W)
+        .post(environmentUrl, EnvironmentFileQuery.serializer(), EnvironmentFileOpenLocalResult.serializer(), W)
 
     // --- Environment Shell Catalog ---
     public val listEnvironmentShells: BusinessHttpRoute<BusinessParameters.Environment, Unit, EnvironmentShellCatalog> =
@@ -284,7 +280,7 @@ public object GlobalBusinessRoutes {
 
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
         listDeviceTokens, createDeviceToken, revokeDeviceToken, listPasskeys, deletePasskey, changeAccessPassword,
-        logoutAllBrowserSessions, validateDirectory, listDirectories,
+        logoutAllBrowserSessions, validateEnvironmentDirectory,
         getFrontendSettingsFlow, compareAndSetFrontendSettings, getSettingsFlow, compareAndSetSettings,
         getProvidersFlow, upsertApiKeyProvider, updateProvider, deleteProvider, testProviderConnection,
         getProviderCatalogsFlow, refreshProviderModelCatalog,
@@ -300,7 +296,7 @@ public object GlobalBusinessRoutes {
         getSchedulesFlow, updateSchedule,
         turnErrors,
         readCatalog, readTabs, listTaskSessions, unifiedSessionCatalogNonce, listSubagents,
-        listWorkspaceEntries, openWorkspaceFileLocally,
+        listEnvironmentEntries, openEnvironmentFileLocally,
         listEnvironmentShells, upsertEnvironmentShell, deleteEnvironmentShell,
         refreshEnvironmentShells,
         observeOAuthAttempt, releasePendingOAuthAttempt,

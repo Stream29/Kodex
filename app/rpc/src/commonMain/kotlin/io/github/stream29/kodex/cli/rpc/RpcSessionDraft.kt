@@ -266,8 +266,8 @@ public actual class RpcSessionDraft actual constructor(
     private suspend fun resolveHome(expected: DraftLocation) {
         if (expected.path != "~" || expected.environmentId !in environments.value.onlineIds()) return
         val validated = try {
-            backend.validateDirectory(
-                DirectoryQuery(path = "~", launchBaseDirectory = "", environmentId = expected.environmentId),
+            backend.validateEnvironmentDirectory(
+                expected.environmentId, DirectoryQuery(path = "~", launchBaseDirectory = ""),
             )
         } catch (cancelled: CancellationException) {
             throw cancelled

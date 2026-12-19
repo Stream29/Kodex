@@ -38,8 +38,8 @@ public actual suspend fun <R> withFrontendApplication(
 @OptIn(ExperimentalCoroutinesApi::class)
 public actual fun httpFrontendServices(
     client: BusinessHttpClient,
-    workspaceFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> WorkspaceFilesPort)?,
-): FrontendApplicationServices = httpFrontendServices(client, kotlinx.coroutines.flow.emptyFlow(), workspaceFiles)
+    environmentFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> EnvironmentFilesPort)?,
+): FrontendApplicationServices = httpFrontendServices(client, kotlinx.coroutines.flow.emptyFlow(), environmentFiles)
 
 public actual fun Throwable.isRetryableFrontendReadFailure(): Boolean =
     isRetryableRpcRead()
@@ -48,7 +48,7 @@ public actual fun Throwable.isRetryableFrontendReadFailure(): Boolean =
 public actual fun httpFrontendServices(
     client: BusinessHttpClient,
     onlineWakeups: kotlinx.coroutines.flow.Flow<Unit>,
-    workspaceFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> WorkspaceFilesPort)?,
+    environmentFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> EnvironmentFilesPort)?,
 ): FrontendApplicationServices =
     FrontendApplicationServices { context ->
         context.onlineWakeups = onlineWakeups
@@ -128,7 +128,7 @@ public actual fun httpFrontendServices(
                 global::listSubagents, domains.catalogChanges, context.rpcReconnectNotifications(), catalog.environments,
             ),
             turnErrors = { tab -> liveErrors.forAgent(tab.agentId) },
-            workspaceFilesPort = workspaceFiles?.invoke(global, observer),
+            environmentFilesPort = environmentFiles?.invoke(global, observer),
         )
     }
 
@@ -254,7 +254,7 @@ private suspend fun <R> assembleFrontendApplication(
             subagents = binding.subagents,
             turnErrors = binding.turnErrors,
             toastHost = toasts,
-            workspaceFilesPort = binding.workspaceFilesPort,
+            environmentFilesPort = binding.environmentFilesPort,
         )
         application = root
         supervisedScope.launch(start = CoroutineStart.UNDISPATCHED) {
