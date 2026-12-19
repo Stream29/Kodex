@@ -17,16 +17,13 @@ import io.github.stream29.kodex.mcp.impl.validateMcpConfigurationUpdate
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
-import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.update
 
 internal class CloudSettingsEdits(
     private val unified: PostgresUnifiedSettingsStore,
@@ -36,20 +33,16 @@ internal class CloudSettingsEdits(
 ) {
     private val settings get() = unified.settings
     /** Synchronously projects configured-not-yet-ready servers in the same generation. */
-    fun projectedMcpServers(): List<McpManagedServerState> =
+    fun projectedMcpServers(snapshot: BackendSettings = settings.value): List<McpManagedServerState> =
         projectMcpServers(
-            configs = settings.value.mcpServers,
+            configs = snapshot.mcpServers,
             clients = mcpService.clients.value,
             authStates = mcpManager.currentAuthenticationStates(),
         )
 
     val projectedMcpServersFlow: Flow<List<McpManagedServerState>> =
         combine(settings, mcpManager.servers) { currentSettings, _ ->
-            projectMcpServers(
-                configs = currentSettings.mcpServers,
-                clients = mcpService.clients.value,
-                authStates = mcpManager.currentAuthenticationStates(),
-            )
+            projectedMcpServers(currentSettings)
         }.distinctUntilChanged()
 
     suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState {
@@ -109,12 +102,7 @@ internal class CloudSettingsEdits(
                             stdioRejection, "MCP stdio environment '$id' does not exist or is revoked.",
                         )
                     }
-                    validateHookEnvironmentsUpdate(current.hooks, proposed.hooks) { id ->
-                        if (id in unavailableHooks) throw globalRejection(
-                            BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
-                            "Notification hook environment '$id' does not exist or is revoked.",
-                        )
-                    }
+                    validateHookEnvironmentsUpdate(current.hooks, proposed.hooks, unavailableHooks)
                 } catch (failure: IllegalArgumentException) {
                     if (failure.cause is GlobalOperationRejected) throw failure
                     // This block is only the pure validator, not a store write or MCP reconnect.
@@ -130,12 +118,7 @@ internal class CloudSettingsEdits(
         if (snapshot.frontend != expect) return false
         val unavailableHooks = unavailableHookEnvironments(expect.hooks, update.hooks)
         return unified.compareAndSetFrontend(snapshot, update) { current, proposed ->
-            validateHookEnvironmentsUpdate(current.hooks, proposed.hooks) { id ->
-                if (id in unavailableHooks) throw globalRejection(
-                    BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
-                    "Notification hook environment '$id' does not exist or is revoked.",
-                )
-            }
+            validateHookEnvironmentsUpdate(current.hooks, proposed.hooks, unavailableHooks)
         }
     }
 
@@ -154,8 +137,8 @@ internal class CloudSettingsEdits(
     }
 
     private suspend fun unavailableHookEnvironments(
-        before: List<io.github.stream29.kodex.rpc.models.NotificationHook>,
-        after: List<io.github.stream29.kodex.rpc.models.NotificationHook>,
+        before: List<NotificationHook>,
+        after: List<NotificationHook>,
     ): Set<String> {
         if (before == after) return emptySet()
         val previousByName = before.associateBy { it.name }
@@ -167,16 +150,17 @@ internal class CloudSettingsEdits(
     }
 
     private fun validateHookEnvironmentsUpdate(
-        before: List<io.github.stream29.kodex.rpc.models.NotificationHook>,
-        after: List<io.github.stream29.kodex.rpc.models.NotificationHook>,
-        requireAvailable: (String) -> Unit,
+        before: List<NotificationHook>,
+        after: List<NotificationHook>,
+        unavailable: Set<String>,
     ) {
         val previousByName = before.associateBy { it.name }
         for (hook in after) {
             val previous = previousByName[hook.name]
-            if (hook.environmentId != previous?.environmentId) {
-                requireAvailable(hook.environmentId)
-            }
+            if (hook.environmentId != previous?.environmentId && hook.environmentId in unavailable) throw globalRejection(
+                BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
+                "Notification hook environment '${hook.environmentId}' does not exist or is revoked.",
+            )
         }
     }
 
@@ -201,11 +185,6 @@ internal class BackendMcpConfigurationStore(
 
     override suspend fun update(
         transform: (Map<String, McpServerConfiguration>) -> Map<String, McpServerConfiguration>,
-    ): Map<String, McpServerConfiguration> {
-        val next = store.update { current ->
-            val updated = transform(current.mcpServers)
-            current.copy(mcpServers = updated)
-        }
-        return next.mcpServers
-    }
+    ): Map<String, McpServerConfiguration> =
+        store.update { it.copy(mcpServers = transform(it.mcpServers)) }.mcpServers
 }

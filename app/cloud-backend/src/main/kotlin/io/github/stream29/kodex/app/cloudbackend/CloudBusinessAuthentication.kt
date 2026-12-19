@@ -1,9 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.app.backend.persistence.CloudAgentCliHostLiveness
 import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.auth.AgentCliHostLiveness
 import io.github.stream29.kodex.auth.AuthenticatedPrincipal
@@ -16,7 +13,6 @@ import io.github.stream29.kodex.auth.verifyBrowserSession
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.backend.http.rejectBusiness
-import io.github.stream29.kodex.terminal.TerminalStore
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.server.request.httpMethod
@@ -38,22 +34,6 @@ internal class CloudBusinessAuthentication(
     private val isTokenActive: suspend (String) -> Boolean,
     private val isLiveHost: AgentCliHostLiveness,
 ) : BusinessAuthenticator {
-    constructor(
-        protocolVersion: String,
-        config: CloudBackendServerConfig,
-        proxies: TrustedProxyAllowlist,
-        database: PostgresDatabase,
-        tokens: PostgresAuthTokenStore,
-        agentCli: AgentCliCredentialRegistry,
-        activeHub: EnvironmentConnectionHub,
-        turnStore: TurnStore?,
-        acpBridges: AcpBridgeRegistry?,
-        terminalStore: TerminalStore,
-    ) : this(
-        protocolVersion, config, proxies, database, tokens, agentCli,
-        CloudAgentCliHostLiveness(database, activeHub::activeGeneration, turnStore, acpBridges, terminalStore),
-    )
-
     constructor(
         protocolVersion: String,
         config: CloudBackendServerConfig,

@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleTargetGua
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleWakeupPort
 import io.github.stream29.kodex.agentschedule.postgres.bindScheduleJob
 import io.github.stream29.kodex.agentsession.BackendStopping
+import io.github.stream29.kodex.agentsession.closeBackendResources
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentsession.postgres.SessionGroupNonces
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
@@ -73,7 +74,6 @@ public suspend fun openCloudStorage(
     database: PostgresDatabase,
     effectiveDependencies: KodexAgentDependencies,
     checkAdmission: () -> Unit,
-    dispatcher: CoroutineDispatcher,
     redis: SharedRedisClient?,
     environments: () -> List<EnvironmentDescriptor>,
     environmentChanges: Flow<List<EnvironmentDescriptor>>,
@@ -83,6 +83,7 @@ public suspend fun openCloudStorage(
     executionReconfigureHooks: ExecutionReconfigureHooks,
     streamPublisher: TurnStreamPublisher?,
 ): CloudStorage {
+    val dispatcher = database.ioDispatcher
     val listenHub = PostgresListenHub(database = database, scope = persistenceScope)
     val refresh = SessionGroupNonces(redis)
     lateinit var schedules: PostgresScheduleStore
@@ -117,10 +118,7 @@ public suspend fun openCloudStorage(
             },
         )
     } catch (failure: Throwable) {
-        withContext(NonCancellable) {
-            runCatching { listenHub.closeAndJoin() }.onFailure { failure.addSuppressed(it) }
-            runCatching { persistenceScope.cancelAndJoin() }.onFailure { failure.addSuppressed(it) }
-        }
+        closeBackendResources(failure, { listenHub.closeAndJoin() }, { persistenceScope.cancelAndJoin() })
         throw failure
     }
     try {
@@ -135,11 +133,7 @@ public suspend fun openCloudStorage(
             scheduleWakeups = listenHub.scheduleWakeups,
         )
     } catch (failure: Throwable) {
-        withContext(NonCancellable) {
-            runCatching { sessions.closeAndJoin() }.onFailure { failure.addSuppressed(it) }
-            runCatching { listenHub.closeAndJoin() }.onFailure { failure.addSuppressed(it) }
-            runCatching { persistenceScope.cancelAndJoin() }.onFailure { failure.addSuppressed(it) }
-        }
+        closeBackendResources(failure, { sessions.closeAndJoin() }, { listenHub.closeAndJoin() }, { persistenceScope.cancelAndJoin() })
         throw failure
     }
     val catalog = PostgresUnifiedSessionCatalog(
@@ -295,27 +289,11 @@ public class CloudStorage internal constructor(
     public suspend fun closeAndDrain(): Unit = withContext(NonCancellable) {
         drainMutex.withLock {
             val result = drainResult ?: runCatching {
-                val schedJob = synchronized(schedulerStartLock) {
-                    stopping = true
-                    scheduleRunnerJob?.also { it.cancel() }
-                }
-                var firstError: Throwable? = null
-                suspend fun runStep(step: suspend () -> Unit) {
-                    try {
-                        step()
-                    } catch (error: Throwable) {
-                        if (firstError == null) firstError = error else firstError.addSuppressed(error)
-                    }
-                }
-                runStep { schedJob?.cancelJobAndJoin() }
-                runStep { listenHub.closeAndJoin() }
-                runStep { schedules.closeAndJoin() }
-                runStep { catalog.closeAndJoin() }
-                runStep { sessions.closeAndJoin() }
-                runStep { acpAccountUsageStore.close() }
-                runStep { persistenceScope.cancelAndJoin() }
-                firstError?.let { throw it }
-                Unit
+                closeBackendResources(null,
+                    { shutdownSessions() }, { listenHub.closeAndJoin() }, { schedules.closeAndJoin() },
+                    { catalog.closeAndJoin() }, { sessions.closeAndJoin() }, { acpAccountUsageStore.close() },
+                    { persistenceScope.cancelAndJoin() },
+                )
             }.also { drainResult = it }
             result.getOrThrow()
         }

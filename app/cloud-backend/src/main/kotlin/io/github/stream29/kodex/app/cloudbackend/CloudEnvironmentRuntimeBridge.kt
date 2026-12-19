@@ -1,18 +1,14 @@
 @file:OptIn(
-    ExperimentalCoroutinesApi::class,
+    kotlinx.coroutines.ExperimentalCoroutinesApi::class,
     kotlin.time.ExperimentalTime::class,
 )
 
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentMount
-import io.github.stream29.kodex.acp.backend.AcpLlmProvider
-import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
-import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
-import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
@@ -29,6 +25,7 @@ import io.github.stream29.kodex.eventbus.postgres.readDynamicTerminalState
 import io.github.stream29.kodex.mcp.impl.RemoteStdioBinding
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.shell.ShellCatalogService
+import io.github.stream29.kodex.terminal.TerminalService
 import io.github.stream29.kodex.terminal.TerminalShellPort
 import io.github.stream29.kodex.terminal.TerminalStore
 import io.github.stream29.kodex.tool.applypatch.createRemoteApplyPatchTool
@@ -40,7 +37,6 @@ import kotlin.time.Clock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -124,22 +120,8 @@ public class CloudEnvironmentRuntimeBridge(
         payloadJson: String,
     ) {
         val hub = currentHub() ?: return
-        val gateway = EnvironmentFileSystem(
-            hub = hub.channel,
-            environmentId = EnvironmentId(hook.environmentId),
-            agentId = null, // Never issue or inject AgentCli credentials for hooks.
-        )
-        val result = gateway.invokeHook(
-            EnvironmentOperation.InvokeEnvironmentHook(
-                hookName = hook.name,
-                command = hook.command,
-                payloadJson = payloadJson,
-            ),
-        )
-        if (result is RemoteExecutionResult.Failure) {
-            remoteToolLogger.warn {
-                "Remote notification hook '${hook.name}' failed on env='${hook.environmentId}': ${result.agentFacingMessage}"
-            }
+        hub.invokeRemoteHook(hook, payloadJson)?.let { message ->
+            remoteToolLogger.warn { "Remote notification hook '${hook.name}' failed on env='${hook.environmentId}': $message" }
         }
     }
 
@@ -147,36 +129,6 @@ public class CloudEnvironmentRuntimeBridge(
         val hub = currentHub() ?: return null
         return hub.channel.inventory.rename(environmentId, displayName)
     }
-
-    internal fun wrapDependencies(
-        base: KodexAgentDependencies,
-        acpBridgeRegistry: DefaultAcpBridgeRegistry,
-        loadAgentPath: (suspend (AgentId) -> List<Int>)? = base.loadAgentPath,
-        readAgentState: (suspend (AgentId) -> AgentState?)? = base.readAgentState,
-        shellCatalog: ShellCatalogService? = null,
-    ): KodexAgentDependencies = base.copy(
-        loadAgentPath = loadAgentPath,
-        readAgentState = readAgentState,
-        availableShellsProvider = base.availableShellsProvider ?: shellCatalog?.let { repository ->
-            { environmentId -> readAvailableShellNames(repository, environmentId) }
-        },
-        additionalToolSpecs = (base.additionalToolSpecs + SpawnTerminalTools.spec).distinct(),
-        toolSetFactory = { storage, dependencies, invocationId ->
-            base.toolSetFactory?.invoke(storage, dependencies, invocationId)
-                ?: createRemoteToolSet(storage, invocationId, dependencies.clock)
-        },
-        acpProviderFactory = { agentId, cwd, config, dependencies ->
-            base.acpProviderFactory?.create(agentId, cwd, config, dependencies)
-                ?: AcpLlmProvider(
-                    agentId = agentId,
-                    registry = acpBridgeRegistry,
-                )
-        },
-        remoteContextProvider = { agentId, cwd, sources ->
-            base.remoteContextProvider?.invoke(agentId, cwd, sources)
-                ?: provideRemoteContext(agentId, cwd, sources)
-        },
-    )
 
     internal fun createRemoteToolSet(
         storage: KodexAgentStorage,
@@ -298,7 +250,7 @@ internal fun RemoteCallState.canDegradeContextScan(): Boolean = when (this) {
 /** Retires only this Agent's running terminals on the previous environment. */
 internal suspend fun EnvironmentConnectionHub.retireAgentEnvironment(agentId: AgentId, environmentId: EnvironmentId) {
     val store = checkNotNull(terminalStore) { "Terminal storage is unavailable." }
-    val operations = terminalService(store)
+    val operations = TerminalService(HubTerminalEnvironment(this), TerminalShellPort(shellCatalog.resolver::lowerLaunch), store)
     for (terminal in store.list(environmentId, agentId)) {
         if (terminal.lifecycle != TerminalLifecycle.Running) continue
         try {

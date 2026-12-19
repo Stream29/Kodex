@@ -9,19 +9,24 @@ import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentturn.contract.AgentTurnError
 import io.github.stream29.kodex.app.backend.persistence.InvalidFrontendSettings
+import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSessionCatalog
 import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
+import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.DeviceTokenRecord
+import io.github.stream29.kodex.backend.http.DeviceTokenTarget
 import io.github.stream29.kodex.backend.http.GlobalOperationRejected
 import io.github.stream29.kodex.backend.http.globalRejection
 import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.environment.host.InvalidEnvironmentConnectRequest
-import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
 import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
 import io.github.stream29.kodex.eventbus.contract.DynamicEventException
 import io.github.stream29.kodex.mcp.contract.McpOperationRejected
@@ -29,7 +34,12 @@ import io.github.stream29.kodex.mcp.impl.McpLogin
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.provider.ProviderOAuth
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
+import io.github.stream29.kodex.rpc.models.AccessDeviceRole
+import io.github.stream29.kodex.rpc.models.AccessDeviceToken
+import io.github.stream29.kodex.rpc.models.AccessPasskey
+import io.github.stream29.kodex.rpc.models.IssuedAccessDeviceToken
 import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
@@ -38,7 +48,10 @@ import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
 import io.github.stream29.kodex.utils.rpcexception.SessionHasSchedules
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.days
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 
 /**
  * Registers Global business HTTP/SSE routes onto [CloudBusinessRoutes].
@@ -58,7 +71,8 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     oauthStore: ProviderOAuth,
     connectStore: EnvironmentInventory,
     environmentBridge: CloudEnvironmentRuntimeBridge,
-    controls: AgentControlSubmission,
+    turnErrors: Flow<AgentTurnError>,
+    reportFrontendError: suspend (String?) -> Unit,
     catalogNonce: Flow<Long>,
     catalog: PostgresUnifiedSessionCatalog,
 ) {
@@ -70,7 +84,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     } } }
     unary(G.openEnvironmentFileLocally) { p, query -> daemon { admission.run { EnvironmentFileSystem.bind(environmentBridge.currentHub()?.channel, p.environmentId.value).openFileLocally(query) } } }
 
-    stream(G.turnErrors) { _, _ -> controls.observeTurnErrors() }
+    stream(G.turnErrors) { _, _ -> turnErrors }
     stream(G.unifiedSessionCatalogNonce) { _, _ ->
         requireProjectionOperator()
         admission.read { catalogNonce }
@@ -104,15 +118,13 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
         } }
     }
 
-    registerAccountAccessDomains()
-
     stream(G.getFrontendSettingsFlow) { _, _ -> admission.read { unified.frontendSettings } }
     unary(G.compareAndSetFrontendSettings) { _, b ->
         globalOutcome { admission.run { edits.compareAndSetFrontendSettings(b.expect, b.update) } }
     }
     stream(G.getSettingsFlow) { _, _ -> admission.read { unified.settings } }
     unary(G.compareAndSetSettings) { _, b -> globalOutcome { admission.run { edits.updateBackend(b.expect, b.update, providers, acp) } } }
-    unary(G.reportFrontendError) { _, b -> admission.run { environmentBridge.reportFrontendError(unified, b.message) } }
+    unary(G.reportFrontendError) { _, b -> admission.run { reportFrontendError(b.message) } }
 
     // G89–G100: Providers Registry, Per-Provider Catalogs & Per-Provider Usage
     stream(G.getProvidersFlow) { _, _ -> admission.read { providers.providersFlow } }
@@ -155,7 +167,6 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     stream(G.getEnvironmentsFlow) { _, _ -> admission.read { environmentBridge.getEnvironmentsFlow() } }
     unary(G.revokeEnvironment) { _, b -> admission.run { connectStore.revoke(b.environmentId) } }
     unary(G.renameEnvironment) { _, b -> globalOutcome { admission.run { connectStore.renameChecked(b.environmentId, b.displayName) } } }
-    unary(G.createEnvironmentConnectCommand) { _, b -> globalOutcome { access.createEnvironmentConnectCommand(b) } }
     unary(G.listEnvironmentShells) { p, _ -> globalOutcome { admission.read { shells.list(p.environmentId) } } }
     unary(G.upsertEnvironmentShell) { _, b -> globalOutcome { admission.run { shells.upsert(b) } } }
     unary(G.deleteEnvironmentShell) { _, b -> globalOutcome { admission.run { shells.removeDerived(b) } } }
@@ -174,19 +185,84 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     unary(G.unarchiveSession) { p, _ -> globalOutcome { sessions.unarchiveSession(p.rootAgentId) } }
 }
 
-internal fun CloudBusinessRoutes.registerAccountAccessDomains() {
-    unary(G.listDeviceTokens) { _, _ -> requireBusinessOperator(); access.listDeviceTokens() }
-    unary(G.createDeviceToken) { _, b -> requireBusinessOperator(); globalOutcome { access.createDeviceToken(b) } }
-    unary(G.revokeDeviceToken) { _, b -> requireBusinessOperator(); access.revokeDeviceToken(b.id) }
-    unary(G.listPasskeys) { _, _ -> requireBusinessOperator(); access.listPasskeys() }
-    unary(G.deletePasskey) { _, b -> requireBusinessOperator(); access.deletePasskey(b.id) }
-    unary(G.changeAccessPassword) { _, b -> requireBusinessOperator(); access.changeAccessPassword(b) }
-    unary(G.logoutAllBrowserSessions) { _, _ -> requireBusinessOperator(); access.logoutAllBrowserSessions() }
+internal fun CloudBusinessRoutes.registerAccountAccessDomains(
+    auth: AuthService,
+    tokenStore: PostgresAuthTokenStore,
+    inventory: EnvironmentInventory,
+    config: CloudBackendServerConfig,
+    proxies: TrustedProxyAllowlist,
+    onTokenRevoked: (String) -> Unit,
+) {
+    val io = tokenStore.ioDispatcher
+    fun CloudBusinessCall.accessOrigin(): Pair<String, String> =
+        resolveEffectiveOrigin(requestCall, config, proxies).effectivePublicBaseUrl to clientIpRateLimitKey(requestCall, proxies)
+
+    fun <P, B, R> account(spec: BusinessHttpRoute<P, B, R>, handle: suspend (B, String) -> R) {
+        unary(spec) { _, body ->
+            requireProjectionOperator()
+            handle(body, accessOrigin().second)
+        }
+    }
+    unary(G.createEnvironmentConnectCommand) { _, body ->
+        globalOutcome { inventory.createConnectCommand(accessOrigin().first, body) }
+    }
+    account(G.listDeviceTokens) { _, _ -> withContext(io) { auth.listTokens().map { it.accessInfo() } } }
+    account(G.createDeviceToken) { request, _ -> globalOutcome {
+        val wireRole = if (request.role == AccessDeviceRole.Frontend) "frontend" else "agent"
+        val target = DeviceTokenTarget.parse(wireRole, request.label, request.environmentId)
+            ?: throw IllegalArgumentException(
+                "Use a device label and role frontend, or role agent with an environment ID.", InvalidAccessDeviceTarget(),
+            )
+        val expiresAt = request.expiresInDays?.let {
+            if (it !in 1..3650) throw IllegalArgumentException("Device token lifetime must be 1–3650 days.", InvalidAccessDeviceTarget())
+            Clock.System.now() + it.days
+        }
+        withContext(io) {
+            val issued = auth.createToken(target, expiresAt)
+            IssuedAccessDeviceToken(issued.record.accessInfo(), issued.plaintextToken)
+        }
+    } }
+    account(G.revokeDeviceToken) { request, _ ->
+        val id = request.id.trim()
+        val revoked = withContext(io) { auth.revokeToken(id) }
+        if (revoked) onTokenRevoked(id)
+        revoked
+    }
+    account(G.listPasskeys) { _, _ -> withContext(io) {
+        auth.listPasskeys().map { AccessPasskey(it.id, it.label, it.createdAt, it.lastUsedAt) }
+    } }
+    account(G.deletePasskey) { request, _ -> withContext(io) { auth.deletePasskey(request.id) } }
+    account(G.changeAccessPassword) { request, rateLimitIp ->
+        val current = request.currentPassword.toCharArray()
+        val replacement = request.newPassword.toCharArray()
+        try {
+            withContext(io) { auth.changePassword(rateLimitIp, current, replacement) }
+        } finally {
+            current.fill('\u0000')
+            replacement.fill('\u0000')
+        }
+    }
+
+    account(G.logoutAllBrowserSessions) { _, _ -> withContext(io) { auth.logoutAllBrowserSessions() } }
 }
 
-internal fun CloudBusinessCall.requireProjectionOperator() = requireBusinessOperator()
+internal class InvalidAccessDeviceTarget : Exception()
 
-private fun CloudBusinessCall.requireBusinessOperator() {
+private fun DeviceTokenRecord.accessInfo(): AccessDeviceToken = AccessDeviceToken(
+    id = tokenId,
+    label = label,
+    role = when (role) {
+        TokenRole.FrontendClient -> AccessDeviceRole.Frontend
+        TokenRole.EnvironmentAgent -> AccessDeviceRole.Agent
+        TokenRole.AgentCli -> error("CLI credentials are not durable device tokens.")
+    },
+    environmentId = boundEnvironmentId?.value,
+    createdAt = createdAt,
+    expiresAt = expiresAt,
+    revokedAt = revokedAt,
+)
+
+internal fun CloudBusinessCall.requireProjectionOperator() {
     if (identity.caller != BusinessCaller.OperatorBearer && identity.caller != BusinessCaller.OperatorCookie) {
         rejectBusiness(BusinessErrorCode.FORBIDDEN)
     }

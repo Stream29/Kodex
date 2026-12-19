@@ -8,8 +8,6 @@ import io.github.stream29.kodex.acp.backend.AcpUsageProbePort
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.backend.persistence.CloudByteStreams
 import io.github.stream29.kodex.app.backend.persistence.CloudEnvironmentAuth
-import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
-import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentShellStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentStore
 import io.github.stream29.kodex.app.backend.persistence.RedisAcpBridges
 import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentCommandStore
@@ -38,7 +36,6 @@ import io.github.stream29.kodex.mcp.impl.EnvironmentStdioMcpControl
 import io.github.stream29.kodex.mcp.impl.StdioMcpDirectory
 import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.shell.ShellProbePort
-import io.github.stream29.kodex.shell.withDetectedShells
 import io.github.stream29.kodex.terminal.TerminalStore
 import io.github.stream29.kodex.utils.redis.RedisBoundedByteStream
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
@@ -53,10 +50,13 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.withContext
 
 /** Cloud resources shared by the live environment channel, terminal catalog and ACP workers. */
-public class EnvironmentConnectionHub(
-    tokenStore: PostgresAuthTokenStore,
+public class EnvironmentConnectionHub internal constructor(
+    auth: CloudEnvironmentAuth,
+    injector: EnvironmentEnvInjector,
+    onShellsDiscovered: OnShellsDiscovered,
+    onRevoked: OnEnvironmentRevoked,
     environments: PostgresEnvironmentStore,
-    shells: PostgresEnvironmentShellStore,
+    internal val shellCatalog: ShellCatalogService,
     internal val config: EnvironmentHubConfig = EnvironmentHubConfig(),
     internal val backendUrlProvider: () -> String = { "" },
     internal val clock: Clock = Clock.System,
@@ -67,10 +67,8 @@ public class EnvironmentConnectionHub(
     internal val replicaId: String,
 ) {
     private val job = SupervisorJob()
-    private val auth = CloudEnvironmentAuth(redis, tokenStore, namespace)
     internal val owners = RedisEnvironmentOwnerDirectory(bus, redis, namespace, config.deadTimeoutMillis)
     internal val acp: RedisAcpBridges = RedisAcpBridges(::currentChannel, owners, agentCliRegistry, CoroutineScope(Dispatchers.Default + job), redis, bus, namespace, replicaId)
-    internal val shellCatalog = ShellCatalogService(shells, shellProbe { this })
     private val stateLock = Any()
     internal val stdioMcp: EnvironmentStdioMcpControl = EnvironmentStdioMcpControl(
         stateLock = stateLock,
@@ -91,11 +89,9 @@ public class EnvironmentConnectionHub(
         admitStdio = stdioMcp::admitsLocked,
         store = environments,
         auth = auth,
-        injector = CloudEnvironmentInjector(agentCliRegistry, config, backendUrlProvider, auth),
-        onShellsDiscovered = OnShellsDiscovered { id, detected, default ->
-            shells.updateBlocking(id) { it.withDetectedShells(detected, default) }
-        },
-        onRevoked = OnEnvironmentRevoked { environments.revokeEnvironmentAndTokens(it, tokenStore) },
+        injector = injector,
+        onShellsDiscovered = onShellsDiscovered,
+        onRevoked = onRevoked,
         owners = owners,
         commands = RedisEnvironmentCommandStore(redis, owners, namespace),
         replicaId = replicaId,
@@ -162,7 +158,7 @@ public class EnvironmentConnectionHub(
     }
 }
 
-private class CloudEnvironmentInjector(
+internal class CloudEnvironmentInjector(
     private val agentCliRegistry: AgentCliCredentialRegistry,
     private val config: EnvironmentHubConfig,
     private val backendUrlProvider: () -> String,

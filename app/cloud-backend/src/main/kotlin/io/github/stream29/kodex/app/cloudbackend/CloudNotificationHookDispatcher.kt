@@ -71,40 +71,6 @@ internal class CloudNotificationHookDispatcher(
     private val queueCapacity: Int = NotificationHookQueueCapacity,
     private val executeHook: suspend (NotificationHook, String) -> Unit,
 ) {
-    constructor(
-        parentScope: CoroutineScope,
-        events: Flow<CloudNotificationHookEvent>,
-        hooksProvider: () -> List<NotificationHook>,
-        agents: AgentReadService,
-        queueCapacity: Int = NotificationHookQueueCapacity,
-        executeHook: suspend (NotificationHook, String) -> Unit,
-    ) : this(
-        parentScope = parentScope,
-        hooksProvider = hooksProvider,
-        agents = agents,
-        events = events,
-        notifications = null,
-        queueCapacity = queueCapacity,
-        executeHook = executeHook,
-    )
-
-    constructor(
-        parentScope: CoroutineScope,
-        hooksProvider: () -> List<NotificationHook>,
-        agents: AgentReadService,
-        hub: EnvironmentConnectionHub,
-        notifications: Flow<Notification>? = null,
-        queueCapacity: Int = NotificationHookQueueCapacity,
-    ) : this(
-        parentScope = parentScope,
-        hooksProvider = hooksProvider,
-        agents = agents,
-        events = null,
-        notifications = notifications,
-        queueCapacity = queueCapacity,
-        executeHook = { hook, payload -> executeRemoteHook(hub, hook, payload) },
-    )
-
     init {
         require(queueCapacity > 0) { "queueCapacity must be positive, got $queueCapacity." }
     }
@@ -288,13 +254,12 @@ internal class CloudNotificationHookDispatcher(
     }
 }
 
-private suspend fun executeRemoteHook(
-    hub: EnvironmentConnectionHub,
+internal suspend fun EnvironmentConnectionHub.invokeRemoteHook(
     hook: NotificationHook,
     payloadJson: String,
-) {
+): String? {
     val gateway = EnvironmentFileSystem(
-        hub = hub.channel,
+        hub = channel,
         environmentId = EnvironmentId(hook.environmentId),
         agentId = null, // Never issue or inject AgentCli credentials for hooks.
     )
@@ -305,9 +270,13 @@ private suspend fun executeRemoteHook(
             payloadJson = payloadJson,
         ),
     )
-    if (result is RemoteExecutionResult.Failure) {
+    return (result as? RemoteExecutionResult.Failure)?.agentFacingMessage
+}
+
+internal suspend fun EnvironmentConnectionHub.executeBackendHook(hook: NotificationHook, payload: String) {
+    invokeRemoteHook(hook, payload)?.let { message ->
         hookDispatcherLogger.warn {
-            "Remote notification hook '${hook.name}' failed on env='${hook.environmentId}': ${result.agentFacingMessage.protectDiagnosticCredentials().singleLineDiagnostic()}"
+            "Remote notification hook '${hook.name}' failed on env='${hook.environmentId}': ${message.protectDiagnosticCredentials().singleLineDiagnostic()}"
         }
     }
 }

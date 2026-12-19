@@ -84,30 +84,10 @@ internal fun interface BusinessAuthenticator {
 internal class CloudBusinessCall(
     private val observation: BusinessObservation,
     val identity: CloudBusinessIdentity,
-    accessOperations: () -> CloudAccessOperations,
+    val requestCall: RoutingCall,
 ) {
-    val access by lazy(LazyThreadSafetyMode.SYNCHRONIZED, accessOperations)
-
     /** A directory adapter may time the real daemon operation (not the HTTP caller's path). */
     suspend fun <T> daemon(block: suspend () -> T): T = observation.measure(BusinessStage.Daemon, block)
-}
-
-/**
- * Composition-root extension point. Each domain registers constants one by one and supplies typed
- * handlers. No dispatch by operation name or default handler.
- */
-internal fun Route.installCloudBusinessRoutes(
-    authentication: BusinessAuthenticator,
-    subscriptions: CloudBusinessSubscriptions,
-    commandAdmission: BusinessCommandAdmission,
-    access: (RoutingCall) -> CloudAccessOperations,
-    timing: BusinessIoTiming = BusinessIoTiming(),
-    observe: (BusinessObservationEvent) -> Unit = ::logBusinessObservation,
-    register: CloudBusinessRoutes.() -> Unit,
-) {
-    route(BusinessHttpPrefix) {
-        CloudBusinessRoutes(this, authentication, subscriptions, commandAdmission, access, timing, observe).register()
-    }
 }
 
 internal class CloudBusinessRoutes(
@@ -115,9 +95,8 @@ internal class CloudBusinessRoutes(
     private val authentication: BusinessAuthenticator,
     private val subscriptions: CloudBusinessSubscriptions,
     private val commandAdmission: BusinessCommandAdmission,
-    private val access: (RoutingCall) -> CloudAccessOperations,
-    private val timing: BusinessIoTiming,
-    private val observe: (BusinessObservationEvent) -> Unit,
+    private val timing: BusinessIoTiming = BusinessIoTiming(),
+    private val observe: (BusinessObservationEvent) -> Unit = ::logBusinessObservation,
 ) {
     private val registered = mutableSetOf<String>()
 
@@ -311,7 +290,7 @@ internal class CloudBusinessRoutes(
         if (body is BusinessRequests.FrontendError &&
             body.message?.let { BusinessUtf8.byteCount(it) > BusinessFrontendErrorMaxTextBytes.toUInt() } == true
         ) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "Frontend error message exceeds $BusinessFrontendErrorMaxTextBytes bytes.")
-        return Triple(CloudBusinessCall(observation, identity) { access(this) }, parameters, body)
+        return Triple(CloudBusinessCall(observation, identity, this), parameters, body)
     }
 }
 

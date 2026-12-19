@@ -9,8 +9,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
-import io.github.stream29.kodex.environment.host.RequestedEnvironmentResolution
-import io.github.stream29.kodex.environment.host.resolveRequestedEnvironment
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
@@ -18,21 +16,19 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
+import io.github.stream29.kodex.environment.host.RequestedEnvironmentResolution
 import io.github.stream29.kodex.environment.host.protectEnvironmentDiagnostic
+import io.github.stream29.kodex.environment.host.resolveRequestedEnvironment
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.terminal.*
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
 private val terminalRoutesLogger = KotlinLogging.logger {}
 private val BestEffortKillTimeout = 3.seconds
 
-internal fun EnvironmentConnectionHub.terminalService(store: TerminalStore, events: TerminalEventPort? = null): TerminalService =
-    TerminalService(HubTerminalEnvironment(this), TerminalShellPort(shellCatalog.resolver::lowerLaunch), store, events)
-
-private class HubTerminalEnvironment(private val hub: EnvironmentConnectionHub) : TerminalEnvironmentPort {
+internal class HubTerminalEnvironment(private val hub: EnvironmentConnectionHub) : TerminalEnvironmentPort {
     override suspend fun resolve(name: String?, host: AgentCliHostKey?): EnvironmentId =
         hub.channel.inventory.list().resolveEnvironmentDescriptor(name, host, requireOnline = true).environmentId
 

@@ -1,10 +1,5 @@
 package io.github.stream29.kodex.provider
 
-import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerationResult
-import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerator
-import io.github.stream29.kodex.agentsession.contract.SessionTitleInputLimit
-import io.github.stream29.kodex.agentsession.contract.sanitizeGeneratedSessionTitle
-import io.github.stream29.kodex.agentsession.contract.truncateSessionTitleInput
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -18,29 +13,34 @@ import io.github.stream29.kodex.openai.TextFormat
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.collectResponseEvents
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.schema.json.PropertyBuilder
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
-import kotlin.uuid.ExperimentalUuidApi
-import kotlin.uuid.Uuid
 
-/** OpenAI-backed [SessionTitleGenerator] adapter owned by the provider domain. */
+/** Decoded provider response, before the caller applies its title policy. */
+public sealed interface OpenAiTitleResult {
+    public data class Generated(public val title: String) : OpenAiTitleResult
+    public data class Rejected(public val reason: String) : OpenAiTitleResult
+}
+
 public class OpenAiSessionTitleGenerator(
     private val client: OpenAiClient,
     private val targetResolver: suspend () -> SessionTitleTarget?,
-) : SessionTitleGenerator {
+) {
     @OptIn(ExperimentalUuidApi::class)
-    public override suspend fun generateTitle(
+    public suspend fun generateTitle(
         userText: String,
         model: OpenAiModelId,
         reasoningEffort: ReasoningEffort,
-    ): SessionTitleGenerationResult {
+    ): OpenAiTitleResult {
         val current = targetResolver()
-            ?: return SessionTitleGenerationResult.Rejected("No title provider is configured.")
+            ?: return OpenAiTitleResult.Rejected("No title provider is configured.")
         if (current.selection.model != model || current.selection.reasoningEffort != reasoningEffort) {
-            return SessionTitleGenerationResult.Rejected("The title model or reasoning effort has changed.")
+            return OpenAiTitleResult.Rejected("The title model or reasoning effort has changed.")
         }
         val target = current.target
         var terminal: TitleStreamTerminal = TitleStreamTerminal.Open
@@ -58,7 +58,7 @@ public class OpenAiSessionTitleGenerator(
                     role = MessageRole.User,
                     content = listOf(
                         ContentItem.InputText(
-                            "User prompt:\n${truncateSessionTitleInput(userText, SessionTitleInputLimit).trim()}\n",
+                            "User prompt:\n${userText.trim()}\n",
                         ),
                     ),
                 ),
@@ -94,24 +94,22 @@ public class OpenAiSessionTitleGenerator(
         }
 
         val completed = when (val result = terminal) {
-            TitleStreamTerminal.Open -> return SessionTitleGenerationResult.Rejected(
+            TitleStreamTerminal.Open -> return OpenAiTitleResult.Rejected(
                 "The title stream closed before response.completed.",
             )
 
-            is TitleStreamTerminal.Rejected -> return SessionTitleGenerationResult.Rejected(result.reason)
+            is TitleStreamTerminal.Rejected -> return OpenAiTitleResult.Rejected(result.reason)
             is TitleStreamTerminal.Completed -> result.response
         }
         val rawTitle = completed.output.joinToString(separator = "") { item -> item.outputTextOrNull().orEmpty() }
             .ifBlank { completed.outputText.orEmpty() }
         if (rawTitle.isBlank()) {
-            return SessionTitleGenerationResult.Rejected("The completed title response contained no text.")
+            return OpenAiTitleResult.Rejected("The completed title response contained no text.")
         }
         val decodedTitle = runCatching {
             OpenAiJsonCodec.decodeFromString<SessionTitleOutput>(rawTitle).title
         }.getOrDefault(rawTitle)
-        val normalized = sanitizeGeneratedSessionTitle(decodedTitle)
-            ?: return SessionTitleGenerationResult.Rejected("The generated title was invalid after normalization.")
-        return SessionTitleGenerationResult.Generated(normalized)
+        return OpenAiTitleResult.Generated(decodedTitle)
     }
 }
 

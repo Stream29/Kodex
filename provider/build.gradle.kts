@@ -8,7 +8,6 @@ dependencies {
     api(project(":app-rpc-protocol"))
     api(project(":rpc-models"))
     api(project(":agent-core-history"))
-    api(project(":agent-session-contract"))
     api(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.schema.json)
     implementation(libs.kotlinx.serialization.json)
