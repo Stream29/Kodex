@@ -1,12 +1,6 @@
-package io.github.stream29.kodex.app.cloudbackend
+package io.github.stream29.kodex.acp.backend
 
-import io.github.stream29.kodex.environment.host.AcpBridgeCloseCause
-import io.github.stream29.kodex.utils.redis.RedisBoundedByteStream
-import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.acp.backend.AcpBridgeDirectory
-import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
-import io.github.stream29.kodex.acp.backend.AcpEnvironmentDescriptor
-import io.github.stream29.kodex.acp.backend.AcpStreamLineDecoder
+import io.github.stream29.kodex.env.protocol.AcpBridgeCloseCause
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -24,51 +18,61 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicReference
 
-private val acpTransportLogger = KotlinLogging.logger {}
+public interface RemoteAcpBridgeTransport : AcpBridgeDirectory {
+    public suspend fun open(
+        id: EnvironmentId, command: String, args: List<String>, agent: AgentId?, invocationId: String?, url: String,
+    ): Pair<Long, AcpTransport>
+}
+
+public interface AcpEnvironmentMount {
+    public val acp: RemoteAcpBridgeTransport
+    public val environments: List<EnvironmentDescriptor>
+    public fun backendUrl(): String
+}
 
 internal fun EnvironmentDescriptor.acpDescriptor(): AcpEnvironmentDescriptor = AcpEnvironmentDescriptor(
     environmentId.value, displayName, status == EnvironmentStatus.Online && connectionGeneration != null,
     connectionGeneration?.value,
 )
 
-internal class HubAcpEnvironmentBridgeProvider(
-    private val runtimeBridge: CloudEnvironmentRuntimeBridge,
+public class HubAcpEnvironmentBridgeProvider(
+    private val currentMount: () -> AcpEnvironmentMount?,
     private val invocationIdForAgent: (AgentId) -> String? = { null },
 ) : AcpEnvironmentBridgeProvider, AcpBridgeDirectory {
     // The synchronous provider contract projects the hub's MGET-backed snapshot. Launch and
     // authentication always fence against Redis itself, even when this view is catching up.
-    override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> =
-        runtimeBridge.currentHub()?.channel?.inventory?.environmentsFlow?.value.orEmpty().map { it.acpDescriptor() }
+    public override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> =
+        currentMount()?.environments.orEmpty().map { it.acpDescriptor() }
 
-    override fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor? =
+    public override fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor? =
         when (val match = listAcpEnvironments().matchEnvironment(name, { it.environmentId }) { it.displayName }) {
             is CwdEnvironmentMatch.Unique -> match.environment
             else -> null
         }
 
-    override fun resolveEnvironmentById(environmentId: String): AcpEnvironmentDescriptor? =
-        runtimeBridge.currentHub()?.channel?.inventory?.environmentsFlow?.value?.firstOrNull { it.environmentId.value == environmentId }?.acpDescriptor()
+    public override fun resolveEnvironmentById(environmentId: String): AcpEnvironmentDescriptor? =
+        currentMount()?.environments?.firstOrNull { it.environmentId.value == environmentId }?.acpDescriptor()
 
-    override suspend fun hasLiveBridge(agentId: AgentId, invocationId: String, envId: String, generation: Long): Boolean =
-        runtimeBridge.currentHub()?.acp?.hasLiveBridge(agentId, invocationId, envId, generation) == true
+    public override suspend fun hasLiveBridge(agentId: AgentId, invocationId: String, envId: String, generation: Long): Boolean =
+        currentMount()?.acp?.hasLiveBridge(agentId, invocationId, envId, generation) == true
 
-    override suspend fun currentLiveAttachment(
+    public override suspend fun currentLiveAttachment(
         agentId: AgentId, invocationId: String, envId: String, generation: Long,
-    ): LiveAcpAttachment? = runtimeBridge.currentHub()?.acp?.currentLiveAttachment(agentId, invocationId, envId, generation)
+    ): LiveAcpAttachment? = currentMount()?.acp?.currentLiveAttachment(agentId, invocationId, envId, generation)
 
-    override suspend fun publishAttachment(attachment: LiveAcpAttachment) {
-        checkNotNull(runtimeBridge.currentHub()).acp.publishAttachment(attachment)
+    public override suspend fun publishAttachment(attachment: LiveAcpAttachment) {
+        checkNotNull(currentMount()).acp.publishAttachment(attachment)
     }
 
-    override suspend fun closeAgent(agentId: AgentId) {
-        runtimeBridge.currentHub()?.acp?.closeAgent(agentId)
+    public override suspend fun closeAgent(agentId: AgentId) {
+        currentMount()?.acp?.closeAgent(agentId)
     }
 
-    override suspend fun openTransport(
+    public override suspend fun openTransport(
         environmentId: String, command: String, args: List<String>, agentId: AgentId?,
     ): Pair<Long, AcpTransport> = open(environmentId, command, args, agentId, agentId?.let(invocationIdForAgent))
 
-    override suspend fun openTransport(
+    public override suspend fun openTransport(
         environmentId: String, command: String, args: List<String>, agentId: AgentId, invocationId: String,
     ): Pair<Long, AcpTransport> {
         require(invocationId.isNotBlank()) { "An agent-bound ACP bridge needs an invocation ID." }
@@ -79,33 +83,34 @@ internal class HubAcpEnvironmentBridgeProvider(
         environmentId: String, command: String, args: List<String>, agentId: AgentId?, invocationId: String?,
     ): Pair<Long, AcpTransport> {
         require(command.isNotBlank()) { "ACP bridge command must not be blank." }
-        val mount = runtimeBridge.currentMount() ?: error("The ACP environment is no longer available.")
+        val mount = currentMount() ?: error("The ACP environment is no longer available.")
         val url = if (agentId == null) "" else mount.backendUrl().trim().also {
             check(it.isNotEmpty()) { "The ACP backend URL is not available." }
         }
-        return mount.hub.acp.open(EnvironmentId(environmentId), command, args, agentId, invocationId, url)
+        return mount.acp.open(EnvironmentId(environmentId), command, args, agentId, invocationId, url)
     }
 }
 
-internal class RedisAcpTransport(
-    override val bridgeId: String,
-    private val c2d: RedisBoundedByteStream.Endpoint,
-    private val d2c: RedisBoundedByteStream.Endpoint,
+public class RemoteAcpTransport(
+    public override val bridgeId: String,
+    private val send: suspend (ByteArray) -> Unit,
+    private val consume: suspend (suspend (ByteArray) -> Unit) -> String,
+    private val complete: suspend (String) -> Unit,
 ) : AcpTransport {
     private val sendLock = Mutex()
     private val reason = AtomicReference<String?>(null)
-    val closed = CompletableDeferred<AcpBridgeCloseCause?>()
-    override val isOpen: Boolean get() = reason.get() == null
+    public val closed: CompletableDeferred<AcpBridgeCloseCause?> = CompletableDeferred()
+    public override val isOpen: Boolean get() = reason.get() == null
 
     private fun checkOpen() {
         reason.get()?.let { throw CancellationException(it) }
     }
 
-    override val incomingLines: Flow<String> = flow {
+    public override val incomingLines: Flow<String> = flow {
         checkOpen()
         val decoder = AcpStreamLineDecoder(AcpStreamMaxLineBytes)
         try {
-            d2c.consume { chunk ->
+            consume { chunk ->
                 checkOpen()
                 // Returning from this callback acknowledges *this chunk*, including when the
                 // decoder has only a partial line. A single line may span eight Redis windows.
@@ -123,7 +128,7 @@ internal class RedisAcpTransport(
             // Only a clean process exit finishes d2c. Keep the stream alive until the WS
             // replica sees the receipt and retires the route, rather than racing its read
             // with our own cancellation of both endpoints.
-            d2c.complete("")
+            complete("")
             closed.await()
         } catch (failure: java.io.IOException) {
             checkOpen()
@@ -133,12 +138,12 @@ internal class RedisAcpTransport(
         }
     }
 
-    override suspend fun sendLine(jsonRpcLine: String) = sendLock.withLock {
+    public override suspend fun sendLine(jsonRpcLine: String): Unit = sendLock.withLock {
         checkOpen()
         val line = (jsonRpcLine + '\n').encodeToByteArray()
         require(line.size - 1 <= AcpStreamMaxLineBytes) { "ACP JSON-RPC line exceeds 32 MiB" }
         try {
-            c2d.send(line)
+            send(line)
         } catch (failure: Throwable) {
             // A failed write may have published a prefix. Never append a new RPC to it.
             end(AcpBridgeCloseCause.LostOwner)
@@ -146,7 +151,7 @@ internal class RedisAcpTransport(
         }
     }
 
-    fun disconnect(diagnostic: String) {
+    public fun disconnect(diagnostic: String) {
         if (reason.compareAndSet(null, diagnostic)) closed.complete(null)
     }
 
@@ -154,5 +159,5 @@ internal class RedisAcpTransport(
         if (reason.compareAndSet(null, cause.diagnostic(bridgeId))) closed.complete(cause)
     }
 
-    override fun close() = end(AcpBridgeCloseCause.LocalClose)
+    public override fun close(): Unit = end(AcpBridgeCloseCause.LocalClose)
 }

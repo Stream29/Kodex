@@ -1,7 +1,5 @@
-package io.github.stream29.kodex.app.cloudbackend
+package io.github.stream29.kodex.mcp.impl
 
-import io.github.stream29.kodex.environment.host.StdioMcpTarget
-import io.github.stream29.kodex.environment.host.enabledStdioTarget
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
@@ -9,10 +7,6 @@ import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
-import io.github.stream29.kodex.mcp.impl.McpServiceImpl
-import io.github.stream29.kodex.mcp.impl.validateMcpConfigurationUpdate
-import io.github.stream29.kodex.rpc.models.BackendSettings
-import io.github.stream29.kodex.rpc.server.BackendMcpRuntime
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
@@ -22,29 +16,18 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 
-internal fun CloudEnvironmentRuntimeBridge.cloudMcpRuntime(
-    tokenStore: PostgresDeviceTokenStore,
-    persistence: PostgresUnifiedSettingsPersistence? = null,
-): BackendMcpRuntime =
-    BackendMcpRuntime(
-        createService = { settings, store, refresher ->
-            cloudMcpService(settings, store, refresher, this@cloudMcpRuntime, persistence?.let(::PostgresMcpRefresh))
-        },
-        isStdioEnvironmentAvailable = tokenStore::isMcpStdioEnvironmentAvailable,
-    )
-
-internal fun CoroutineScope.cloudMcpService(
-    settings: StateFlow<BackendSettings>,
+public fun CoroutineScope.remoteMcpService(
+    settings: StateFlow<McpSettings>,
     store: McpConfigurationStore,
     refresher: McpOAuthTokenRefresher,
-    bridge: CloudEnvironmentRuntimeBridge,
-    coordinator: PostgresMcpRefresh? = null,
-): McpService {
+    bridge: RemoteStdioBinding,
+    coordinator: McpRefreshCoordinator? = null,
+): RemoteMcpService {
     val initial = settings.value.mcpServers
     validateMcpConfigurationUpdate(initial, initial)
     val scope = supervisorChildScope()
     return try {
-        CloudMcpService(scope, settings, store, refresher, bridge, coordinator)
+        RemoteMcpService(scope, settings, store, refresher, bridge, coordinator)
     } catch (failure: Throwable) {
         scope.cancel()
         throw failure
@@ -52,13 +35,13 @@ internal fun CoroutineScope.cloudMcpService(
 }
 
 /** Stdio is unrepresentable in the input to the cloud's local client service. */
-private class CloudMcpService(
+public class RemoteMcpService internal constructor(
     private val scope: CoroutineScope,
-    settings: StateFlow<BackendSettings>,
+    settings: StateFlow<McpSettings>,
     store: McpConfigurationStore,
     refresher: McpOAuthTokenRefresher,
-    bridge: CloudEnvironmentRuntimeBridge,
-    coordinator: PostgresMcpRefresh?,
+    bridge: RemoteStdioBinding,
+    coordinator: McpRefreshCoordinator?,
 ) : McpService {
     private val httpSettings: StateFlow<McpSettings> = settings.map(::httpOnlySettings)
         .stateIn(scope, SharingStarted.Eagerly, httpOnlySettings(settings.value))
@@ -71,37 +54,37 @@ private class CloudMcpService(
     )
     private val remoteStdioProxyClients = RemoteStdioProxyClients(scope, settings, bridge)
 
-    override val clients: StateFlow<Map<String, McpClient>> =
+    public override val clients: StateFlow<Map<String, McpClient>> =
         combine(settings, localHttpClients.clients, remoteStdioProxyClients.clients, ::routeClients)
             .stateIn(scope, SharingStarted.Eagerly, routeClients(
                 settings.value, localHttpClients.clients.value, remoteStdioProxyClients.clients.value,
             ))
 
-    override val authentication: StateFlow<Map<String, McpAuthenticationState>> =
+    public override val authentication: StateFlow<Map<String, McpAuthenticationState>> =
         combine(settings, localHttpClients.authentication, ::routeAuthentication)
             .stateIn(scope, SharingStarted.Eagerly, routeAuthentication(
                 settings.value, localHttpClients.authentication.value,
             ))
 
-    override fun close() {
+    public override fun close() {
         scope.cancel()
         remoteStdioProxyClients.close()
         localHttpClients.close()
     }
 }
 
-internal fun BackendSettings.enabledStdioTargets(): Map<String, StdioMcpTarget> =
+internal fun McpSettings.enabledStdioTargets(): Map<String, StdioMcpTarget> =
     mcpServers.mapNotNull { (name, config) -> config.enabledStdioTarget()?.let { name to it } }.toMap()
 
-private fun httpOnlySettings(settings: BackendSettings): McpSettings =
+private fun httpOnlySettings(settings: McpSettings): McpSettings =
     HttpMcpSettings(settings.mcpServers.filterValues { it is McpServerConfiguration.StreamableHttp })
 
 private data class HttpMcpSettings(
-    override val mcpServers: Map<String, McpServerConfiguration>,
+    public override val mcpServers: Map<String, McpServerConfiguration>,
 ) : McpSettings
 
 private fun routeClients(
-    settings: BackendSettings,
+    settings: McpSettings,
     http: Map<String, McpClient>,
     stdio: Map<String, RemoteStdioMcpClient>,
 ): Map<String, McpClient> = settings.mcpServers.mapNotNull { (name, config) ->
@@ -114,7 +97,7 @@ private fun routeClients(
 }.toMap()
 
 private fun routeAuthentication(
-    settings: BackendSettings, http: Map<String, McpAuthenticationState>,
+    settings: McpSettings, http: Map<String, McpAuthenticationState>,
 ): Map<String, McpAuthenticationState> = settings.mcpServers.mapValues { (name, config) ->
     when (config) {
         is McpServerConfiguration.StreamableHttp -> http[name] ?: McpAuthenticationState.NotConfigured

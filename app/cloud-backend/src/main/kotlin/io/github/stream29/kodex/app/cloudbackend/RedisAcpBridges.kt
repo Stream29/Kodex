@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.environment.host.AcpBridgeCloseCause
+import io.github.stream29.kodex.env.protocol.AcpBridgeCloseCause
 import io.github.stream29.kodex.environment.host.AcpOpenRequest
 import io.github.stream29.kodex.environment.host.EnvironmentAcpTransport
 import io.github.stream29.kodex.environment.host.EnvironmentOwner
@@ -8,7 +8,8 @@ import io.github.stream29.kodex.environment.host.LiveAgentSession
 import io.github.stream29.kodex.environment.host.forwardAcpOpen
 import io.github.stream29.kodex.utils.redis.RedisBoundedByteStream
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.acp.backend.AcpBridgeDirectory
+import io.github.stream29.kodex.acp.backend.RemoteAcpBridgeTransport
+import io.github.stream29.kodex.acp.backend.RemoteAcpTransport
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentOfflineException
 import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -62,7 +63,7 @@ internal class RedisAcpBridges(
     private val bus: RedisPubSubBus,
     namespace: String,
     private val replicaId: String,
-) : AcpBridgeDirectory {
+) : RemoteAcpBridgeTransport {
     private val prefix = "${namespace.trimEnd(':')}:acp"
     private val streams = RedisBoundedByteStream(redis, bus, namespace, replicaId)
 
@@ -118,9 +119,9 @@ internal class RedisAcpBridges(
         }
     }
 
-    suspend fun open(
+    override suspend fun open(
         id: EnvironmentId, command: String, args: List<String>, agent: AgentId?, invocationId: String?, url: String,
-    ): Pair<Long, RedisAcpTransport> {
+    ): Pair<Long, RemoteAcpTransport> {
         val environment = hub.owners.current(id) ?: throw AcpEnvironmentOfflineException(id.value)
         val request = AcpOpenRequest(id, UUID.randomUUID().toString(), replicaId, agent?.value, invocationId, command, args, url)
         val route = Route(request, environment)
@@ -131,7 +132,7 @@ internal class RedisAcpBridges(
             runCatching { c2d.cancel() }.onFailure(failure::addSuppressed)
             throw failure
         }
-        val transport = RedisAcpTransport(route.id, c2d, d2c)
+        val transport = RemoteAcpTransport(route.id, c2d::send, d2c::consume, d2c::complete)
         val ready = CompletableDeferred<Unit>()
         val worker = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {

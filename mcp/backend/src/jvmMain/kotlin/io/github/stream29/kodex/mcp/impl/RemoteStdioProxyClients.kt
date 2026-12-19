@@ -1,11 +1,7 @@
-package io.github.stream29.kodex.app.cloudbackend
+package io.github.stream29.kodex.mcp.impl
 
-import io.github.stream29.kodex.environment.host.StdioEnvironmentOffline
-import io.github.stream29.kodex.environment.host.StdioMcpCatalog
-import io.github.stream29.kodex.environment.host.StdioMcpDispatchAdmission
-import io.github.stream29.kodex.environment.host.StdioMcpTarget
-import io.github.stream29.kodex.environment.host.enabledStdioTarget
-import io.github.stream29.kodex.environment.host.formatRemoteCallFailureForAgent
+import io.github.stream29.kodex.env.protocol.StdioMcpDispatchAdmission
+import io.github.stream29.kodex.mcp.contract.McpSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
@@ -16,8 +12,6 @@ import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpTool
 import io.github.stream29.kodex.openai.CallToolResult
-import io.github.stream29.kodex.rpc.models.BackendSettings
-import io.github.stream29.kodex.rpc.server.validateImagePayloadBudget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -34,12 +28,46 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
+/** Binds the live settings source synchronously, including across hub replacement. */
+public class RemoteStdioBinding(
+    initial: EnvironmentStdioMcpControl?,
+    internal val formatFailure: (EnvironmentId, RemoteCallState) -> String,
+    internal val validateResult: (CallToolResult) -> Unit,
+) {
+    private val mounted = MutableStateFlow(initial)
+    internal val controls = mounted.asStateFlow()
+    private var source: StateFlow<McpSettings>? = null
+
+    public fun mount(control: EnvironmentStdioMcpControl?): Unit = synchronized(this) {
+        mounted.value?.takeIf { it !== control }?.bindTargets(null)
+        control?.bindTargets(source?.let { settings -> { settings.value.enabledStdioTargets() } })
+        mounted.value = control
+    }
+
+    internal fun bind(settings: StateFlow<McpSettings>): Unit = synchronized(this) {
+        check(source == null) { "An MCP service is already bound to this environment bridge." }
+        mounted.value?.bindTargets { settings.value.enabledStdioTargets() }
+        source = settings
+    }
+
+    internal fun refresh(settings: StateFlow<McpSettings>): Unit = synchronized(this) {
+        if (source === settings) mounted.value?.refreshTargets()
+    }
+
+    internal fun unbind(settings: StateFlow<McpSettings>): Unit = synchronized(this) {
+        if (source === settings) {
+            source = null
+            mounted.value?.bindTargets(null)
+        }
+    }
+}
+
 /** Publishes fixed catalog generations while retaining a client's catalog across unavailability. */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class RemoteStdioProxyClients(
     scope: CoroutineScope,
-    private val settings: StateFlow<BackendSettings>,
-    private val bridge: CloudEnvironmentRuntimeBridge,
+    private val settings: StateFlow<McpSettings>,
+    private val bridge: RemoteStdioBinding,
 ) {
     private val lock = Any()
     private var closed = false
@@ -47,23 +75,23 @@ internal class RemoteStdioProxyClients(
     val clients = mutableClients.asStateFlow()
 
     init {
-        bridge.bindStdioSettings(settings)
+        bridge.bind(settings)
         reconcile()
         scope.launch {
-            bridge.hubs.collectLatest { hub ->
-                if (hub != null) hub.channel.stdioMcp.runDirectory(StdioMcpDirectory(hub))
+            bridge.controls.collectLatest { control ->
+                control?.runDirectory()
             }
         }
-        scope.launch { settings.collect { bridge.refreshStdioSettings(settings) } }
+        scope.launch { settings.collect { bridge.refresh(settings) } }
         scope.launch {
-            val runtimes = bridge.hubs.flatMapLatest { it?.channel?.stdioMcp?.runtimes ?: flowOf(emptyMap()) }
+            val runtimes = bridge.controls.flatMapLatest { it?.runtimes ?: flowOf(emptyMap()) }
             combine(settings, runtimes) { _, _ -> Unit }.collect { reconcile() }
         }
     }
 
     private fun reconcile() = synchronized(lock) {
         if (closed) return@synchronized
-        val runtimes = bridge.currentHub()?.channel?.stdioMcp?.runtimes?.value.orEmpty()
+        val runtimes = bridge.controls.value?.runtimes?.value.orEmpty()
         val previous = mutableClients.value
         val next = settings.value.enabledStdioTargets().mapValues { (name, target) ->
             val runtime = runtimes[name]?.takeIf { it.target == target }
@@ -73,7 +101,7 @@ internal class RemoteStdioProxyClients(
             if (old != null && old.catalog === catalog) {
                 old.also { it.publish(state) }
             } else {
-                RemoteStdioMcpClient(name, target, catalog, state, ::dispatch)
+                RemoteStdioMcpClient(name, target, catalog, state, bridge, ::dispatch)
             }
         }
         previous.forEach { (name, old) ->
@@ -83,24 +111,21 @@ internal class RemoteStdioProxyClients(
     }
 
     private suspend fun dispatch(client: RemoteStdioMcpClient, operation: EnvironmentOperation): RemoteCallState {
-        val hub = bridge.currentHub()
+        val control = bridge.controls.value
         val environmentId = client.environmentId
         val catalog = client.catalog
-        if (hub == null || environmentId == null || catalog == null || client.state.value == McpClientState.Closed ||
+        if (control == null || environmentId == null || catalog == null || client.state.value == McpClientState.Closed ||
             settings.value.mcpServers[client.serverName].enabledStdioTarget() != client.target ||
-            hub.channel.stdioMcp.runtimes.value[client.serverName]?.catalog !== catalog
+            control.runtimes.value[client.serverName]?.catalog !== catalog
         ) {
             return RemoteCallState.FailedNotDispatched(
                 NotDispatchedReason.EnvironmentOffline, "The remote MCP environment is unavailable.",
             )
         }
-        return hub.channel.dispatchCall(
+        return control.transport.dispatch(
             environmentId = environmentId,
             operation = operation,
-            agentId = null,
-            callId = null,
-            invocationId = null,
-            stdioAdmission = StdioMcpDispatchAdmission(
+            admission = StdioMcpDispatchAdmission(
                 client.serverName, client.target.commandHash, catalog.generation, catalog.remoteGeneration,
             ),
         )
@@ -112,7 +137,7 @@ internal class RemoteStdioProxyClients(
             mutableClients.value.values.forEach { it.publish(McpClientState.Closed) }
             mutableClients.value = emptyMap()
         }
-        bridge.unbindStdioSettings(settings)
+        bridge.unbind(settings)
     }
 }
 
@@ -121,6 +146,7 @@ internal class RemoteStdioMcpClient(
     val target: StdioMcpTarget,
     val catalog: StdioMcpCatalog?,
     initialState: McpClientState,
+    private val bridge: RemoteStdioBinding,
     private val dispatch: suspend (RemoteStdioMcpClient, EnvironmentOperation) -> RemoteCallState,
 ) : McpClient {
     val environmentId = target.id
@@ -140,7 +166,7 @@ internal class RemoteStdioMcpClient(
             return mcpError("MCP server '$serverName' is unavailable ($current). The tool was not executed; safe to retry.")
         }
         return dispatch(this, EnvironmentOperation.McpCallTool(serverName, toolName, arguments))
-            .toMcpToolResult(environmentId)
+            .toMcpToolResult(environmentId, bridge)
     }
 
     override suspend fun reconnect() {
@@ -151,7 +177,7 @@ internal class RemoteStdioMcpClient(
             }
             is RemoteCallState.CancelledByBackend -> throw CancellationException(outcome.reason ?: "Remote MCP reconnect cancelled.")
             else -> error(
-                if (environmentId != null) outcome.mcpFailureMessage(environmentId)
+                if (environmentId != null) outcome.mcpFailureMessage(environmentId, bridge)
                 else "The remote MCP environment is unavailable. Reconnect was not executed; safe to retry.",
             )
         }
@@ -172,19 +198,19 @@ private class RemoteStdioMcpTool(
     override suspend fun call(arguments: JsonObject): CallToolResult = owner.call(toolName, arguments)
 }
 
-internal fun RemoteCallState.toMcpToolResult(environmentId: EnvironmentId): CallToolResult = when (this) {
+internal fun RemoteCallState.toMcpToolResult(environmentId: EnvironmentId, bridge: RemoteStdioBinding): CallToolResult = when (this) {
     is RemoteCallState.Succeeded -> (result as? EnvironmentOperationResult.McpCallToolOutput)?.result
-        ?.also { it.validateImagePayloadBudget() }
+        ?.also(bridge.validateResult)
         ?: mcpError("Remote MCP tool returned an unexpected result type.")
     is RemoteCallState.CancelledByBackend -> throw CancellationException(reason ?: "Remote MCP tool cancelled.")
     is RemoteCallState.FailedNotDispatched,
     is RemoteCallState.FailedToolError,
     is RemoteCallState.FailedDisconnectedUnknownOutcome,
-    -> mcpError(mcpFailureMessage(environmentId))
+    -> mcpError(mcpFailureMessage(environmentId, bridge))
 }
 
-private fun RemoteCallState.mcpFailureMessage(environmentId: EnvironmentId): String =
-    formatRemoteCallFailureForAgent(environmentId, this) + when (this) {
+private fun RemoteCallState.mcpFailureMessage(environmentId: EnvironmentId, bridge: RemoteStdioBinding): String =
+    bridge.formatFailure(environmentId, this) + when (this) {
         is RemoteCallState.FailedNotDispatched -> " The operation was not executed; safe to retry."
         is RemoteCallState.FailedDisconnectedUnknownOutcome -> " The outcome is unknown; do not retry automatically."
         else -> ""

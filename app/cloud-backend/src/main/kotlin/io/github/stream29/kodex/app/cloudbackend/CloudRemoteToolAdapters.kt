@@ -13,6 +13,7 @@ import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.environment.host.formatRemoteCallFailureForAgent
 import io.github.stream29.kodex.environment.host.isAbsolutePathForPlatform
 import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.acp.backend.AcpEnvironmentMount
 import io.github.stream29.kodex.acp.backend.AcpLlmProvider
 import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
@@ -54,7 +55,8 @@ import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.QualifiedCwd
 import io.github.stream29.kodex.env.protocol.isCwdEnvironmentName
 import io.github.stream29.kodex.openai.ToolSpec
-import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.mcp.impl.RemoteStdioBinding
+import io.github.stream29.kodex.rpc.server.validateImagePayloadBudget
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
@@ -111,8 +113,10 @@ private val remoteToolLogger = io.github.oshai.kotlinlogging.KotlinLogging.logge
 internal class MountedEnvironmentHub(
     val hub: EnvironmentConnectionHub,
     private val fallbackBackendUrl: () -> String = { "" },
-) {
-    fun backendUrl(): String = hub.backendUrlProvider().ifBlank(fallbackBackendUrl)
+) : AcpEnvironmentMount {
+    override val acp get() = hub.acp
+    override val environments get() = hub.channel.inventory.environmentsFlow.value
+    override fun backendUrl(): String = hub.backendUrlProvider().ifBlank(fallbackBackendUrl)
 }
 
 /**
@@ -131,8 +135,9 @@ public class CloudEnvironmentRuntimeBridge(
     private var attachedDatabase: PostgresDatabase? = database
     private val hubState = MutableStateFlow(initialHub?.let { MountedEnvironmentHub(it) })
     internal val hubs: Flow<EnvironmentConnectionHub?> = hubState.map { it?.hub }.distinctUntilChanged()
-    private val stdioSettingsLock = Any()
-    private var stdioSettings: StateFlow<BackendSettings>? = null
+    internal val stdio = RemoteStdioBinding(initialHub?.stdioMcp, ::formatRemoteCallFailureForAgent) {
+        it.validateImagePayloadBudget()
+    }
 
     internal fun attachDatabase(database: PostgresDatabase?) {
         attachedDatabase = database
@@ -144,33 +149,15 @@ public class CloudEnvironmentRuntimeBridge(
 
     public fun attachHub(hub: EnvironmentConnectionHub): Unit = attachHub(hub) { "" }
 
-    internal fun attachHub(hub: EnvironmentConnectionHub, fallbackBackendUrl: () -> String): Unit = synchronized(stdioSettingsLock) {
-        currentHub()?.takeIf { it !== hub }?.channel?.stdioMcp?.bindTargets(null)
-        hub.channel.stdioMcp.bindTargets(stdioSettings?.let { settings -> { settings.value.enabledStdioTargets() } })
+    internal fun attachHub(hub: EnvironmentConnectionHub, fallbackBackendUrl: () -> String): Unit = synchronized(stdio) {
+        stdio.mount(hub.stdioMcp)
         hubState.value = MountedEnvironmentHub(hub, fallbackBackendUrl)
     }
 
-    public fun detachHub(hub: EnvironmentConnectionHub): Unit = synchronized(stdioSettingsLock) {
+    public fun detachHub(hub: EnvironmentConnectionHub): Unit = synchronized(stdio) {
         if (currentHub() === hub) {
             hubState.value = null
-            hub.channel.stdioMcp.bindTargets(null)
-        }
-    }
-
-    internal fun bindStdioSettings(settings: StateFlow<BackendSettings>) = synchronized(stdioSettingsLock) {
-        check(stdioSettings == null) { "An MCP service is already bound to this environment bridge." }
-        stdioSettings = settings
-        currentHub()?.channel?.stdioMcp?.bindTargets { settings.value.enabledStdioTargets() }
-    }
-
-    internal fun refreshStdioSettings(settings: StateFlow<BackendSettings>) = synchronized(stdioSettingsLock) {
-        if (stdioSettings === settings) currentHub()?.channel?.stdioMcp?.refreshTargets()
-    }
-
-    internal fun unbindStdioSettings(settings: StateFlow<BackendSettings>) = synchronized(stdioSettingsLock) {
-        if (stdioSettings === settings) {
-            stdioSettings = null
-            currentHub()?.channel?.stdioMcp?.bindTargets(null)
+            stdio.mount(null)
         }
     }
 

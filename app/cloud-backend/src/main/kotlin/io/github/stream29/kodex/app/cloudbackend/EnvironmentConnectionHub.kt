@@ -2,10 +2,19 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.terminal.TerminalStore
+import io.github.stream29.kodex.acp.backend.AcpShellCommandResult
+import io.github.stream29.kodex.acp.backend.AcpShellExecutionResult
+import io.github.stream29.kodex.acp.backend.AcpUsageProbePort
+import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.env.protocol.StdioMcpDispatchAdmission
+import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.shell.withDetectedShells
+import io.github.stream29.kodex.terminal.TerminalStore
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.mcp.impl.EnvironmentStdioMcpControl
+import io.github.stream29.kodex.mcp.impl.StdioMcpDirectory
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
@@ -46,7 +55,22 @@ public class EnvironmentConnectionHub(
     internal val owners = RedisEnvironmentOwnerDirectory(bus, redis, namespace, config.deadTimeoutMillis)
     internal val acp = RedisAcpBridges(this, CoroutineScope(Dispatchers.Default + job), redis, bus, namespace, replicaId)
     internal val shellCatalog = ShellCatalogService(tokenStore.shells, shellProbe { this })
+    private val stateLock = Any()
+    internal val stdioMcp: EnvironmentStdioMcpControl = EnvironmentStdioMcpControl(
+        stateLock = stateLock,
+        transport = ::dispatchStdio,
+        directory = StdioMcpDirectory(RedisStdioMcpStore(this)),
+    )
+
+    private suspend fun dispatchStdio(
+        id: EnvironmentId, operation: EnvironmentOperation, admission: StdioMcpDispatchAdmission,
+    ): RemoteCallState = channel.dispatchCall(id, operation, stdioAdmission = admission)
     public val channel: EnvironmentChannel = EnvironmentChannel(
+        stateLock = stateLock,
+        onStdioConnected = stdioMcp::connectedLocked,
+        onStdioDisconnected = stdioMcp::disconnectedLocked,
+        onStdioState = stdioMcp::accept,
+        admitStdio = stdioMcp::admitsLocked,
         store = tokenStore.environments,
         auth = auth,
         injector = CloudEnvironmentInjector(agentCliRegistry, config, backendUrlProvider, auth),
@@ -68,6 +92,35 @@ public class EnvironmentConnectionHub(
             override fun describe(failure: Throwable) = failure.businessDiagnostic()
         },
     )
+
+    internal val usageProbe: AcpUsageProbePort = object : AcpUsageProbePort {
+        override suspend fun isActive(id: EnvironmentId): Boolean = activeGeneration(id) != null
+
+        override suspend fun execute(
+            id: EnvironmentId, command: EnvironmentOperation.RunOneShotCommand,
+        ): AcpShellExecutionResult {
+            val result = EnvironmentFileSystem(channel, id).runOneShot(command)
+            return when (result) {
+                is RemoteExecutionResult.Success -> {
+                    val out = result.value
+                    AcpShellExecutionResult.Completed(
+                        AcpShellCommandResult(
+                            exitCode = out.exitCode,
+                            output = out.output,
+                            timedOut = out.timedOut,
+                            outputTruncated = out.outputTruncated,
+                        ),
+                    )
+                }
+                is RemoteExecutionResult.Failure -> when (result.state) {
+                    is RemoteCallState.FailedDisconnectedUnknownOutcome,
+                    is RemoteCallState.FailedNotDispatched,
+                    -> AcpShellExecutionResult.EnvironmentOffline(result.agentFacingMessage)
+                    else -> AcpShellExecutionResult.Failed(result.agentFacingMessage)
+                }
+            }
+        }
+    }
 
     @Volatile
     internal var terminalStore: TerminalStore? = null

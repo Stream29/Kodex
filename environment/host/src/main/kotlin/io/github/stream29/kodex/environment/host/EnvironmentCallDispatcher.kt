@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.environment.host
 
+import io.github.stream29.kodex.env.protocol.StdioMcpDispatchAdmission
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
@@ -72,7 +73,7 @@ internal suspend fun EnvironmentChannel.executeDispatchCall(
                 exactSession?.let { it.disconnect?.describe(environmentId, it.generation) }
                     ?: "Environment '${environmentId.value}' has no active connection.",
             )
-            isStdio && (stdioAdmission == null || !stdioMcp.admitsLocked(live, stdioAdmission, operation)) -> null to RemoteCallState.FailedNotDispatched(
+            isStdio && (stdioAdmission == null || !admitStdio(live.environmentId, stdioAdmission, operation)) -> null to RemoteCallState.FailedNotDispatched(
                 NotDispatchedReason.EnvironmentOffline,
                 "The remote MCP server is unavailable or its configuration or catalog has changed.",
             )

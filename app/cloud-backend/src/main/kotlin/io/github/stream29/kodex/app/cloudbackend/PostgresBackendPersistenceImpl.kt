@@ -11,7 +11,8 @@ import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpClientConfigStore
 import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
-import io.github.stream29.kodex.acp.backend.PostgresAcpClientConfigStore
+import io.github.stream29.kodex.acp.backend.HubAcpEnvironmentBridgeProvider
+import io.github.stream29.kodex.acp.backend.HubAcpEnvironmentUsagePort
 import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreHandle
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
@@ -113,8 +114,10 @@ public suspend fun createPostgresBackendPersistence(
         owner.coroutineContext.minusKey(Job) + SupervisorJob() +
             (CloudTelemetry.active()?.turnObserver ?: kotlin.coroutines.EmptyCoroutineContext),
     )
-    val acpEnvironments = HubAcpEnvironmentBridgeProvider(activeBridge)
-    val acpUsage = AcpAccountUsageStore(persistenceScope, acpConfigStore::getClientConfig, HubAcpEnvironmentUsagePort(activeBridge))
+    val acpEnvironments = HubAcpEnvironmentBridgeProvider(activeBridge::currentMount)
+    val acpUsage = AcpAccountUsageStore(persistenceScope, acpConfigStore::getClientConfig, HubAcpEnvironmentUsagePort(
+        activeBridge.getEnvironmentsFlow(), activeBridge::currentMount, { activeBridge.currentHub()?.usageProbe },
+    ))
     val acpClientConfigService = AcpClientConfigService(persistenceScope, acpConfigStore, acpEnvironments, acpUsage)
     val storageForAgent: suspend (AgentId) -> PostgresAgentStorage = { agentId ->
         sessions.openAgentStorage(agentId) {} ?: throw NoSuchElementException("Agent $agentId does not exist.")

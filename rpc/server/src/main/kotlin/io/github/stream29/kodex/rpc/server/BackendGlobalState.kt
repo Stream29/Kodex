@@ -59,7 +59,7 @@ internal suspend fun <R> withBackendGlobalState(
     loginPreparer = loginPreparer,
     serviceFactory = { settings, configurations ->
         if (mcpRuntime != null) {
-            mcpRuntime.createService(this, unified.backendStore.settings, configurations, tokenRefresher)
+            mcpRuntime.createService(this, settings, configurations, tokenRefresher)
         } else {
             McpServiceImpl(settings, configurations, tokenRefresher)
         }
@@ -84,9 +84,8 @@ internal suspend fun <R> withBackendGlobalState(
     try {
         owner.launch { unified.observeRevisions() }
         val configurations = BackendMcpConfigurationStore(store)
-        val mcpSettings = store.settings.project(owner) { McpSnapshot(it.mcpServers) }
         val context = store.settings.project(owner) { ContextSnapshot(it.contextSources) }
-        service = owner.serviceFactory(mcpSettings, configurations)
+        service = owner.serviceFactory(store.settings, configurations)
         manager = owner.McpManagerImpl(
             store = configurations,
             service = service,
@@ -309,7 +308,5 @@ internal class BackendMcpConfigurationStore(
 
 private fun <T, R> StateFlow<T>.project(owner: CoroutineScope, transform: (T) -> R): StateFlow<R> =
     map(transform).stateIn(owner, SharingStarted.Eagerly, transform(value))
-
-private data class McpSnapshot(override val mcpServers: Map<String, McpServerConfiguration>) : McpSettings
 
 private data class ContextSnapshot(override val sources: AgentContextSourceSettings) : AgentContextSettings

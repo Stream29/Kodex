@@ -24,6 +24,7 @@ import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.mcp.contract.McpSettings
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
 import io.github.stream29.kodex.openai.client.OpenAiClient
@@ -65,7 +66,7 @@ import kotlinx.serialization.json.buildJsonObject
 /** Transport composition and durable environment admission supplied by the hosting backend. */
 public class BackendMcpRuntime(
     public val createService: CoroutineScope.(
-        StateFlow<BackendSettings>, McpConfigurationStore, McpOAuthTokenRefresher,
+        StateFlow<McpSettings>, McpConfigurationStore, McpOAuthTokenRefresher,
     ) -> McpService,
     public val isStdioEnvironmentAvailable: suspend (String) -> Boolean,
 )

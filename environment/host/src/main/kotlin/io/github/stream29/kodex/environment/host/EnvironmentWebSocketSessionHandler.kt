@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.environment.host
 
+import io.github.stream29.kodex.env.protocol.AcpBridgeCloseCause
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.backend.http.boundDiagnostic
 import io.github.stream29.kodex.backend.http.serializationDiagnostic
@@ -23,7 +24,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.RemoteCallState
-import io.github.stream29.kodex.env.protocol.RemoteStdioMcpState
 import io.github.stream29.kodex.env.protocol.validateAgentHandshake
 import io.github.stream29.kodex.utils.zlib.BlockCodecErrorKind
 import io.github.stream29.kodex.utils.zlib.BlockCodecException
@@ -435,8 +435,6 @@ public class LiveAgentSession internal constructor(
     internal val pendingCalls: MutableMap<ExecutionCallId, PendingCallHandle> = mutableMapOf()
     // Accessed only under the hub state lock.
     internal val acpBridges: MutableMap<String, EnvironmentAcpTransport> = mutableMapOf()
-    internal var stdioSync: EnvironmentControlFrame.McpStdioConfigSync? = null
-    internal var stdioStates: Map<String, RemoteStdioMcpState> = emptyMap()
 }
 
 public suspend fun EnvironmentChannel.runAgentWebSocketSession(
@@ -587,7 +585,7 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
             if (!isCurrent(created)) return@withLock null
             synchronized(stateLock) {
                 liveSessions[hello.environmentId] = created
-                stdioMcp.connectedLocked(created)
+                onStdioConnected(created.environmentId, created.generation, created.outgoing::enqueueConfigSync)
             }
             inventory.refreshEnvironments()
             created
@@ -829,7 +827,7 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
                                         val cause = if (failure.kind == BlockCodecErrorKind.OutputLimitExceeded) {
                                             AcpBridgeCloseCause.OversizedChunk
                                         } else {
-                                            AcpBridgeCloseCause.InvalidCompressedChunk(failure.kind)
+                                            AcpBridgeCloseCause.InvalidCompressedChunk(failure.kind.toString())
                                         }
                                         bridge.end(cause)
                                         continue
@@ -963,7 +961,9 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
                     }
                 }
 
-                is EnvironmentControlFrame.McpStdioStatePush -> hub.stdioMcp.accept(receivingSession, controlFrame)
+                is EnvironmentControlFrame.McpStdioStatePush -> if (controlFrame.generation == receivingSession.generation) {
+                    hub.onStdioState(receivingSession.environmentId, controlFrame)
+                }
                 is EnvironmentControlFrame.AcpBridgeStatePush -> hub.acceptAcpState(receivingSession, controlFrame)
 
                 is EnvironmentControlFrame.AgentHello,

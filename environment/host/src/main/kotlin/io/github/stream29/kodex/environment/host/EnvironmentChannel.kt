@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.environment.host
 
+import io.github.stream29.kodex.env.protocol.StdioMcpDispatchAdmission
+import io.github.stream29.kodex.env.protocol.AcpBridgeCloseCause
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.IpAttemptLimiter
@@ -29,6 +31,11 @@ internal const val DbHeartbeatPersistMinIntervalMillis: Long = 30_000L
 
 /** One live socket per environment, fenced by both the durable generation and its replica lease. */
 public class EnvironmentChannel(
+    internal val stateLock: Any,
+    internal val onStdioConnected: (EnvironmentId, ConnectionGeneration, (EnvironmentControlFrame.McpStdioConfigSync) -> Boolean) -> Unit,
+    internal val onStdioDisconnected: (EnvironmentId) -> Unit,
+    internal val onStdioState: (EnvironmentId, EnvironmentControlFrame.McpStdioStatePush) -> Unit,
+    internal val admitStdio: (EnvironmentId, StdioMcpDispatchAdmission, EnvironmentOperation) -> Boolean,
     internal val store: EnvironmentStore,
     internal val auth: EnvironmentAuthPort,
     internal val injector: EnvironmentEnvInjector,
@@ -48,10 +55,8 @@ public class EnvironmentChannel(
     public val inventory: EnvironmentInventory = EnvironmentInventory(this, rateLimiter, newEnrollmentToken)
     public val backendInstanceId: BackendInstanceId = auth.backendInstanceId
     public val fileTransfers: FileTransferHub = FileTransferHub(streams, owners, diagnostics)
-    internal val stateLock: Any = Any()
     private val admissionLocks: ConcurrentHashMap<EnvironmentId, Mutex> = ConcurrentHashMap()
     internal val liveSessions: MutableMap<EnvironmentId, LiveAgentSession> = mutableMapOf()
-    public val stdioMcp: EnvironmentStdioMcpControl = EnvironmentStdioMcpControl(stateLock, liveSessions)
 
     internal fun liveSession(id: EnvironmentId): LiveAgentSession? = synchronized(stateLock) { liveSessions[id] }
 
@@ -222,7 +227,7 @@ public class EnvironmentChannel(
             val unsentCallIds = live.outgoing.closeAndCollectUnsentCallIds()
             if (liveSessions[live.environmentId] === live) {
                 liveSessions.remove(live.environmentId)
-                stdioMcp.disconnectedLocked()
+                onStdioDisconnected(live.environmentId)
             }
             acpBridges = live.acpBridges.values.toList()
             live.acpBridges.clear()

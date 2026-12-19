@@ -5,6 +5,7 @@ import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.mcp.contract.McpSettings
 import kotlinx.serialization.Serializable
 
 /**
@@ -28,9 +29,9 @@ public data class BackendSettings(
     public val contextSources: AgentContextSourceSettings,
     public val newSession: KodexNewSessionSettings,
     public val sessionTitle: SessionTitleSettings,
-    public val mcpServers: Map<String, McpServerConfiguration>,
+    public override val mcpServers: Map<String, McpServerConfiguration>,
     public val hooks: List<NotificationHook> = emptyList(),
-) {
+) : McpSettings {
     init {
         require(hooks.map { it.name }.distinct().size == hooks.size) { "Backend Hook names must be unique." }
     }
