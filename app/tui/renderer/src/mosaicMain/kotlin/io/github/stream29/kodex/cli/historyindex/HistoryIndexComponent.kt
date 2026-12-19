@@ -29,12 +29,12 @@ public actual class HistoryIndexInteractionRequest actual constructor(
     public actual val side: HistoryIndexSide,
     public actual val viewModel: HistoryIndexViewModel,
     public actual val generation: Long,
-    public actual val index: Int,
+    public actual val index: Long,
     public actual val anchor: TuiPopupAnchor,
     public actual val revision: Long,
-    public actual val ordinal: Int?,
+    public actual val partIndex: Int?,
 ) {
-    internal val sharedTarget = HistoryIndexTarget(viewModel, generation, index, revision, ordinal)
+    internal val sharedTarget = HistoryIndexTarget(viewModel, generation, index, revision, partIndex)
 
     public actual fun isCurrent(): Boolean = sharedTarget.isCurrent()
 }
@@ -83,7 +83,7 @@ internal fun MosaicHistoryIndexRowText(
 internal fun BoxScope.HistoryIndexContextMenuPopup(
     anchor: TuiPopupAnchor,
     clickPosition: IntOffset?,
-    index: Int,
+    index: Long,
     timestamp: String?,
     actions: List<HistoryIndexMenuAction>,
     onDismissRequest: () -> Unit,

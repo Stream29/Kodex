@@ -19,8 +19,8 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 
 internal sealed interface SubagentReturnAnchorResult {
-    data class Found(val index: Int, val revertClock: RevertClock, val ordinal: Int) : SubagentReturnAnchorResult
-    data class Missing(val checkedThrough: Int) : SubagentReturnAnchorResult
+    data class Found(val index: Long, val revertClock: RevertClock, val partIndex: Int) : SubagentReturnAnchorResult
+    data class Missing(val checkedThrough: Long) : SubagentReturnAnchorResult
     data object Invalidated : SubagentReturnAnchorResult
     data class ReadFailed(val cause: Throwable) : SubagentReturnAnchorResult
 }
@@ -28,7 +28,7 @@ internal sealed interface SubagentReturnAnchorResult {
 /** Every continuation belongs to the same parent, clock and upper boundary. */
 internal suspend fun findSubagentReturnAnchor(
     projection: HistoryProjectionPort, childAgentId: AgentId, event: ChildKind,
-    atHead: TimelineHead = projection.currentHead(), afterExclusive: Int = -1,
+    atHead: TimelineHead = projection.currentHead(), afterExclusive: Long = 0L,
     isBound: () -> Boolean,
 ): SubagentReturnAnchorResult {
     suspend fun current(): Boolean {
@@ -48,7 +48,7 @@ internal suspend fun findSubagentReturnAnchor(
             val last = before?.commitIndex?.minus(1) ?: atHead.headIndex
             when (val match = result.match) {
                 is ChildMatch.Matched -> return SubagentReturnAnchorResult.Found(
-                    match.row.index, atHead.revertClock, match.row.ordinal,
+                    match.row.commitIndex, atHead.revertClock, match.row.partIndex,
                 )
                 is ChildMatch.ScanBudgetReached -> {
                     check(match.resumeCursor > afterExclusive && match.resumeCursor <= last &&
@@ -78,12 +78,12 @@ internal fun HistoryProjectionPort.observeSubagentCompletionAnchor(
     childAgentId: AgentId, isBound: () -> Boolean,
 ): Flow<Boolean> = flow {
     var observedClock: RevertClock? = null
-    var checkedThrough = -1
+    var checkedThrough = 0L
     var found = false
     head.collect { position ->
         if (position.revertClock != observedClock) {
             observedClock = position.revertClock
-            checkedThrough = -1
+            checkedThrough = 0L
             found = false
             emit(false)
         }

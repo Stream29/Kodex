@@ -10,44 +10,14 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
 val workGroupHistoryItemContractTest by testSuite {
-    test("an open note requires owned work or a live tail and nonnegative finite metadata") {
-        val live = MessageCommitHistoryItemState.Open(hasLiveTail = true)
-        assertEquals(true, live.expanded)
-        assertEquals(0, live.committedWorkCount)
-        assertEquals(1, MessageCommitHistoryItemState.Open(pendingWorkCount = 1).pendingWorkCount)
-        assertEquals(false, MessageCommitHistoryItemState.Open(expanded = false, committedWorkCount = 1).expanded)
-        assertFailsWith<IllegalArgumentException> { MessageCommitHistoryItemState.Open() }
-        assertFailsWith<IllegalArgumentException> {
-            MessageCommitHistoryItemState.Open(committedWorkCount = -1, hasLiveTail = true)
-        }
-        assertFailsWith<IllegalArgumentException> {
-            MessageCommitHistoryItemState.Open(pendingWorkCount = -1, hasLiveTail = true)
-        }
-        for (elapsed in listOf((-1).milliseconds, Duration.INFINITE)) {
-            assertFailsWith<IllegalArgumentException> { MessageCommitHistoryItemState.Open(hasLiveTail = true, elapsed = elapsed) }
-        }
-    }
-
-    test("work groups accept notes while note expansions contain only actual actions") {
-        val note = object : MessageCommitHistoryItemViewModel {
-            override val commitIndex = 9
-            override val message = "progress\nnote"
-            override val workItemCount = 1
-            override val elapsed = 8.milliseconds
-            override val state = MutableStateFlow<MessageCommitHistoryItemState>(MessageCommitHistoryItemState.Collapsed)
-            override fun toggle() = Unit
-        }
-        val bare = ReasoningHistoryItemViewModel(index = 8, elapsed = Duration.ZERO)
-        val action = ReasoningHistoryItemViewModel(index = 10, elapsed = Duration.ZERO)
-        assertEquals(9, note.index)
-        assertEquals(listOf(note, bare), WorkGroupHistoryItemState.Expanded(listOf(note, bare), Duration.ZERO).children)
-        val expanded = MessageCommitHistoryItemState.Expanded(listOf(action))
-        assertEquals(listOf(HistoryRowKey(10, 0)), expanded.childKeys)
-        assertFailsWith<IllegalArgumentException> { MessageCommitHistoryItemState.Expanded(listOf(note)) }
-        assertFailsWith<IllegalArgumentException> { MessageCommitHistoryItemState.Expanded(listOf(bare, action)) }
-        assertFailsWith<IllegalArgumentException> {
-            MessageCommitHistoryItemState.Expanded(listOf(action), listOf(HistoryRowKey(9, 0)))
-        }
+    test("work group children use both coordinates of a one-based commit") {
+        val index = Int.MAX_VALUE + 1L
+        val children = List(2) { ReasoningHistoryItemViewModel(index, Duration.ZERO) }
+        val keys = listOf(HistoryRowKey(index, 1), HistoryRowKey(index, 0))
+        assertEquals(keys, WorkGroupHistoryItemState.Expanded(children, Duration.ZERO, keys).childKeys)
+        assertFailsWith<IllegalArgumentException> { WorkGroupHistoryItemState.Expanded(children, Duration.ZERO, keys.reversed()) }
+        assertFailsWith<IllegalArgumentException> { WorkGroupHistoryItemState.Expanded(children, Duration.ZERO) }
+        assertFailsWith<IllegalArgumentException> { ReasoningHistoryItemViewModel(0L, Duration.ZERO) }
     }
 
     test("expandedStateAcceptsAnyNonEmptyNewestFirstChildren") {
@@ -86,7 +56,7 @@ val workGroupHistoryItemContractTest by testSuite {
 }
 
 private class TestToolHistoryItemViewModel(
-    override val index: Int,
+    override val index: Long,
 ) : ToolHistoryItemViewModel {
     override val state: StateFlow<ToolHistoryItemState> =
         MutableStateFlow(ToolHistoryItemState.Failed(
@@ -99,7 +69,7 @@ private class TestToolHistoryItemViewModel(
 }
 
 private class TestPatchHistoryItemViewModel(
-    override val index: Int,
+    override val index: Long,
 ) : PatchHistoryItemViewModel {
     override val state: StateFlow<PatchHistoryItemState> =
         MutableStateFlow(PatchHistoryItemState.Failed(

@@ -237,13 +237,6 @@ public interface AgentViewModel :
     public fun cancel(): Unit
 
     /**
-     * Enqueues ClearPending via [AgentTimelineControls]; 202 does not establish an effect.
-     * Closed owners ignore the intent.
-     * @throws CancellationException when the captured binding is already closed at admission.
-     */
-    public fun clearPending(includeAwaits: Boolean, resume: Boolean): Unit
-
-    /**
      * Enqueues Compact via [AgentTimelineControls]; 202 does not establish an effect.
      * Closed owners ignore the intent.
      * @throws CancellationException when the captured binding is already closed at admission.
@@ -258,7 +251,7 @@ public interface AgentViewModel :
      * @throws CacheNonceMismatch when [expectedGeneration] is stale.
      * @throws IllegalArgumentException when [untilExclusive] fails to preserve initialization or exceeds latest + 1.
      */
-    public fun requestHistoryRevert(untilExclusive: Int, expectedGeneration: Long): Long
+    public fun requestHistoryRevert(untilExclusive: Long, expectedGeneration: Long): Long
 
     /**
      * Copies this exact Agent's history through the exclusive boundary into a new
@@ -266,7 +259,7 @@ public interface AgentViewModel :
      * [expectedGeneration] is the backend cache nonce captured with the boundary.
      * A stale binding or nonce is rejected, never refreshed and retried.
      */
-    public suspend fun forkHistory(untilExclusive: Int, expectedGeneration: Long): AgentId
+    public suspend fun forkHistory(untilExclusive: Long, expectedGeneration: Long): AgentId
 
     /**
      * Requests removal of records at or after [untilExclusive], without asking for confirmation.
@@ -283,7 +276,7 @@ public interface AgentViewModel :
      * @throws CacheNonceMismatch when [expectedGeneration] no longer matches the stored history.
      * @throws Exception when backend boundary/generation/admission validation or the revert fails.
      */
-    public suspend fun revertHistory(untilExclusive: Int, expectedGeneration: Long, resume: Boolean): Unit
+    public suspend fun revertHistory(untilExclusive: Long, expectedGeneration: Long, resume: Boolean): Unit
 
     /** Dismisses only the matching pending request; a stale request id does nothing. */
     public fun dismissHistoryRevert(requestId: Long): Unit

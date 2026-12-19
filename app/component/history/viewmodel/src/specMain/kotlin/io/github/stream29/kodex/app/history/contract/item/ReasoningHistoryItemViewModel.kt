@@ -7,16 +7,16 @@ import kotlin.time.Duration
  * One stable Reasoning row, initially collapsed. Blank summaries have no disclosure affordance.
  */
 public interface ReasoningHistoryItemViewModel : WorkGroupChildHistoryItemViewModel {
-    public override val index: Int
+    public override val index: Long
     public val elapsed: Duration
     public val summary: String
     public val expanded: StateFlow<Boolean>
     public fun toggleExpanded()
 }
 
-/** @throws IllegalArgumentException if [index] is negative or [elapsed] is negative/infinite. */
+/** @throws IllegalArgumentException if [index] is not positive or [elapsed] is negative/infinite. */
 public expect fun ReasoningHistoryItemViewModel(
-    index: Int,
+    index: Long,
     elapsed: Duration,
     summary: String = "",
 ): ReasoningHistoryItemViewModel

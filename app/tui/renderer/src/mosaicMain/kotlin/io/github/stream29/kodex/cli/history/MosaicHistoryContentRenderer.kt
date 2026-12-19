@@ -65,7 +65,7 @@ internal class MosaicHistoryContentRenderer : HistoryContentRenderer {
             content()
         }
     }
-    @Composable override fun subagentNavigation(child: AgentId, creationIndex: Int?): (() -> Unit)? =
+    @Composable override fun subagentNavigation(child: AgentId, creationIndex: Long?): (() -> Unit)? =
         creationIndex?.let { subagentNavigation(child, HistoryRowKey(it, 0)) }
     @Composable override fun subagentNavigation(child: AgentId, rowKey: HistoryRowKey): (() -> Unit)? {
         val navigation = LocalHistorySubagentNavigation.current ?: return null

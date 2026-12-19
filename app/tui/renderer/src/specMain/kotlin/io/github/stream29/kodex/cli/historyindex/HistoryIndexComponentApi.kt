@@ -13,18 +13,18 @@ public expect class HistoryIndexInteractionRequest(
     side: HistoryIndexSide,
     viewModel: HistoryIndexViewModel,
     generation: Long,
-    index: Int,
+    index: Long,
     anchor: TuiPopupAnchor,
     revision: Long = viewModel.window.value.revision,
-    ordinal: Int? = null,
+    partIndex: Int? = null,
 ) {
     public val side: HistoryIndexSide
     public val viewModel: HistoryIndexViewModel
     public val generation: Long
-    public val index: Int
+    public val index: Long
     public val anchor: TuiPopupAnchor
     public val revision: Long
-    public val ordinal: Int?
+    public val partIndex: Int?
 
     /** No latest selected-Agent lookup. Host separately checks its selected stable child identity. */
     public fun isCurrent(): Boolean

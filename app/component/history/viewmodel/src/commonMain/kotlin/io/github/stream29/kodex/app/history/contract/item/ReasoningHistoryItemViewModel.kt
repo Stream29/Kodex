@@ -7,11 +7,11 @@ import kotlinx.coroutines.flow.update
 import kotlin.time.Duration
 
 public actual fun ReasoningHistoryItemViewModel(
-    index: Int, elapsed: Duration, summary: String,
+    index: Long, elapsed: Duration, summary: String,
 ): ReasoningHistoryItemViewModel = ReasoningItem(index, elapsed, summary)
 
 private class ReasoningItem(
-    override val index: Int,
+    override val index: Long,
     override val elapsed: Duration,
     override val summary: String,
 ) : ReasoningHistoryItemViewModel {

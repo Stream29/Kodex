@@ -3,10 +3,10 @@ package io.github.stream29.kodex.cli.history
 import de.infix.testBalloon.framework.core.TestSuiteScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
@@ -15,8 +15,6 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
-import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
@@ -77,7 +75,7 @@ val historyHeadStateMachineTest by testSuite {
         edgeCases = mapOf(
             "same-index-clock-bump-replaces-content-and-instances" to listOf(
                 HistoryHeadAction.AppendUser(label = "u0", sparseMetaBefore = 1),
-                HistoryHeadAction.AppendMultiOrdinal(count = 2, labelPrefix = "m"),
+                HistoryHeadAction.AppendMultiPart(count = 2, labelPrefix = "m"),
                 HistoryHeadAction.AppendUser(label = "u1", sparseMetaBefore = 0),
                 HistoryHeadAction.SeekByFraction(numerator = 1, denominator = 2),
                 HistoryHeadAction.SameIndexClockBump(replacementLabel = "rewritten-same-index"),
@@ -160,7 +158,7 @@ val historyHeadStateMachineTest by testSuite {
 
 private sealed interface HistoryHeadAction {
     data class AppendUser(val label: String, val sparseMetaBefore: Int) : HistoryHeadAction
-    data class AppendMultiOrdinal(val count: Int, val labelPrefix: String) : HistoryHeadAction
+    data class AppendMultiPart(val count: Int, val labelPrefix: String) : HistoryHeadAction
     data class AppendWork(val count: Int, val labelPrefix: String) : HistoryHeadAction
     data class AppendAssistantFinal(val label: String) : HistoryHeadAction
     data class AppendBatch(val count: Int, val sparseStride: Int, val labelPrefix: String) : HistoryHeadAction
@@ -197,7 +195,7 @@ private sealed interface RefRow {
 
 private data class HistoryHeadObservation(
     val revertClock: Long,
-    val headIndex: Int,
+    val headIndex: Long,
     val loadReady: Boolean,
     val hasPendingEffect: Boolean,
 )
@@ -215,7 +213,7 @@ private class HistoryHeadReferenceModel {
     var sawEvictionOpportunity: Boolean = false
         private set
 
-    val headIndex: Int get() = groups.lastIndex
+    val headIndex: Long get() = groups.size.toLong()
 
     fun observe(): HistoryHeadObservation = HistoryHeadObservation(
         revertClock = revertClock,
@@ -235,22 +233,22 @@ private class HistoryHeadReferenceModel {
             if (hasAnchor) {
                 sealedWorkCount += group.count { it is RefCommit.WorkTool }
                 if (sealedWorkCount > 0) {
-                    ascending += RefRow.WorkGroup(HistoryRowKey(commitIndex, -1), sealedWorkCount)
+                    ascending += RefRow.WorkGroup(HistoryRowKey(commitIndex + 1L, -1), sealedWorkCount)
                     sealedWorkCount = 0
                 }
-                for ((ordinal, commit) in group.withIndex()) {
+                for ((partIndex, commit) in group.withIndex()) {
                     when (commit) {
-                        is RefCommit.User -> ascending += RefRow.Message(HistoryRowKey(commitIndex, ordinal), true, commit.text)
-                        is RefCommit.AssistantFinal -> ascending += RefRow.Message(HistoryRowKey(commitIndex, ordinal), false, commit.text)
+                        is RefCommit.User -> ascending += RefRow.Message(HistoryRowKey(commitIndex + 1L, partIndex), true, commit.text)
+                        is RefCommit.AssistantFinal -> ascending += RefRow.Message(HistoryRowKey(commitIndex + 1L, partIndex), false, commit.text)
                         is RefCommit.WorkTool, RefCommit.InvisibleMeta -> Unit
                     }
                 }
             } else if (commitIndex <= latestAnchorIndex) {
                 sealedWorkCount += group.count { it is RefCommit.WorkTool }
             } else {
-                for ((ordinal, commit) in group.withIndex()) {
+                for ((partIndex, commit) in group.withIndex()) {
                     if (commit is RefCommit.WorkTool) {
-                        ascending += RefRow.OpenTool(HistoryRowKey(commitIndex, ordinal), commit.callId)
+                        ascending += RefRow.OpenTool(HistoryRowKey(commitIndex + 1L, partIndex), commit.callId)
                     }
                 }
             }
@@ -268,9 +266,9 @@ private class HistoryHeadReferenceModel {
                     mustBeAtNewest = false
                 }
             }
-            is HistoryHeadAction.AppendMultiOrdinal -> {
+            is HistoryHeadAction.AppendMultiPart -> {
                 val hadRows = fullVisibleRows().isNotEmpty()
-                groups += List(action.count) { ordinal -> RefCommit.User("${action.labelPrefix}-$ordinal") }
+                groups += List(action.count) { partIndex -> RefCommit.User("${action.labelPrefix}-$partIndex") }
                 if (!followsLatest && hadRows) {
                     mustBeAtNewest = false
                 }
@@ -405,7 +403,7 @@ private class HistoryHeadTestStorage : KodexAgentStorage {
     private var tickSeconds = 1L
     private var pendingGate: DelayedReadGate? = null
 
-    val head = MutableStateFlow(TimelineHead(RevertClock(0), -1))
+    val head = MutableStateFlow(TimelineHead(RevertClock(0), 0L))
 
     suspend fun armNextRead(failWithMismatch: Boolean): DelayedReadGate = mutex.withLock {
         DelayedReadGate(failWithMismatch).also { pendingGate = it }
@@ -419,7 +417,7 @@ private class HistoryHeadTestStorage : KodexAgentStorage {
     private fun nextTimestamp(): Instant = Instant.fromEpochSeconds(tickSeconds++)
 
     private fun publishHeadLocked() {
-        head.value = TimelineHead(clock, groups.lastIndex)
+        head.value = TimelineHead(clock, groups.size.toLong())
     }
 
     suspend fun appendGroups(batches: List<List<AgentCommit>>) {
@@ -427,16 +425,16 @@ private class HistoryHeadTestStorage : KodexAgentStorage {
             for (commits in batches) {
                 val index = groups.size
                 val ts = nextTimestamp()
-                groups += commits.mapIndexed { ordinal, commit -> IndexedAgentCommit(index, commit, ts, ordinal) }
+                groups += commits.mapIndexed { partIndex, commit -> IndexedAgentCommit(index + 1L, commit, ts, partIndex) }
             }
             publishHeadLocked()
         }
     }
 
-    suspend fun revert(untilExclusive: Int) {
+    suspend fun revert(untilExclusive: Long) {
         mutex.withLock {
-            if (untilExclusive <= groups.lastIndex) {
-                groups.subList(untilExclusive, groups.size).clear()
+            if (untilExclusive <= groups.size) {
+                groups.subList((untilExclusive - 1).toInt(), groups.size).clear()
             }
             clock = RevertClock(clock.value + 1)
             publishHeadLocked()
@@ -448,7 +446,7 @@ private class HistoryHeadTestStorage : KodexAgentStorage {
             if (groups.isNotEmpty() && replacement != null) {
                 val index = groups.lastIndex
                 val ts = nextTimestamp()
-                groups[index] = replacement.mapIndexed { ordinal, commit -> IndexedAgentCommit(index, commit, ts, ordinal) }
+                groups[index] = replacement.mapIndexed { partIndex, commit -> IndexedAgentCommit(index + 1L, commit, ts, partIndex) }
             }
             clock = RevertClock(clock.value + 1)
             publishHeadLocked()
@@ -458,7 +456,7 @@ private class HistoryHeadTestStorage : KodexAgentStorage {
     override suspend fun currentHead(): TimelineHead = mutex.withLock { head.value }
 
     override suspend fun currentMainTrackFrontier(): MainTrackFrontier = mutex.withLock {
-        MainTrackFrontier(clock, TurnClock(0), groups.lastIndex)
+        MainTrackFrontier(clock, TurnClock(0), groups.size.toLong())
     }
 
     private fun verifyLocked(expected: RevertClock?) {
@@ -468,16 +466,16 @@ private class HistoryHeadTestStorage : KodexAgentStorage {
     }
 
     private fun readLocked(
-        range: IntRange,
-        types: Set<AgentCommitType>,
+        range: LongRange,
+        types: Set<CommitType>,
         limit: Int,
         reverse: Boolean,
     ): List<IndexedAgentCommit> {
-        val bounded = maxOf(0, range.first)..minOf(groups.lastIndex, range.last)
+        val bounded = maxOf(1L, range.first)..minOf(groups.size.toLong(), range.last)
         if (bounded.isEmpty()) return emptyList()
         val indexes = if (reverse) bounded.reversed() else bounded
         val selected = indexes.asSequence()
-            .map { index -> groups[index].filter { it.commit.commitType in types } }
+            .map { index -> groups[(index - 1).toInt()].filter { it.commit.commitType in types } }
             .filter { it.isNotEmpty() }
             .take(limit)
             .toList()
@@ -520,8 +518,8 @@ private class HistoryHeadTestStorage : KodexAgentStorage {
     }
 
     override suspend fun countCommitsIn(
-        range: IntRange,
-        types: Set<AgentCommitType>,
+        range: LongRange,
+        types: Set<CommitType>,
         expectedRevertClock: RevertClock?,
     ): Int = mutex.withLock {
         verifyLocked(expectedRevertClock)
@@ -529,8 +527,8 @@ private class HistoryHeadTestStorage : KodexAgentStorage {
     }
 
     override suspend fun getFirstCommitsIn(
-        range: IntRange,
-        types: Set<AgentCommitType>,
+        range: LongRange,
+        types: Set<CommitType>,
         limit: Int,
         expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit> = guardedRead(
@@ -541,29 +539,16 @@ private class HistoryHeadTestStorage : KodexAgentStorage {
     }
 
     override suspend fun getLastCommitsIn(
-        range: IntRange,
-        types: Set<AgentCommitType>,
+        range: LongRange,
+        types: Set<CommitType>,
         limit: Int,
         expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit> = guardedRead(
         expectedRevertClock = expectedRevertClock,
-        interceptable = AgentCommitType.UserMessage in types,
+        interceptable = CommitType.IndexEventSteer in types,
     ) {
         readLocked(range, types, limit, reverse = true)
     }
-
-    override suspend fun summarizeWorkIntervals(ranges: List<WorkIntervalRange>): List<WorkIntervalSummary> =
-        mutex.withLock {
-            ranges.map { range ->
-                val work = readLocked(range.toIntRange(), AgentCommitType.WorkTypes, Int.MAX_VALUE, reverse = false)
-                WorkIntervalSummary(
-                    firstIndex = work.firstOrNull()?.index,
-                    lastIndex = work.lastOrNull()?.index,
-                    itemCount = work.size,
-                    lastCreatedAt = work.lastOrNull()?.createdAt,
-                )
-            }
-        }
 }
 
 private class HistoryHeadSut(
@@ -640,11 +625,11 @@ private class HistoryHeadSut(
                 storage.appendGroups(batches)
                 awaitRefreshSettled(prev, newIndex)
             }
-            is HistoryHeadAction.AppendMultiOrdinal -> {
+            is HistoryHeadAction.AppendMultiPart -> {
                 val prev = model.historyItems.value
                 lastSupersededWindow = prev
-                val commits = List(action.count) { ordinal ->
-                    StableUserMessage(listOf(ContentItem.InputText("${action.labelPrefix}-$ordinal")))
+                val commits = List(action.count) { partIndex ->
+                    StableUserMessage(listOf(ContentItem.InputText("${action.labelPrefix}-$partIndex")))
                 }
                 val newIndex = storage.head.value.headIndex + 1
                 storage.appendGroups(listOf(commits))
@@ -673,7 +658,7 @@ private class HistoryHeadSut(
                 lastSupersededWindow = prev
                 val newIndex = storage.head.value.headIndex + 1
                 storage.appendGroups(
-                    listOf(listOf(StableAssistantMessage(listOf(ContentItem.OutputText(action.label)), phase = MessagePhase.FinalAnswer))),
+                    listOf(listOf(AssistantMessage.Final(listOf(ContentItem.OutputText(action.label)), phase = MessagePhase.FinalAnswer))),
                 )
                 awaitRefreshSettled(prev, newIndex)
             }
@@ -753,28 +738,28 @@ private class HistoryHeadSut(
             }
             is HistoryHeadAction.RevertByFraction -> {
                 captureOldGenerationItems()
-                val size = storage.head.value.headIndex + 1
+                val size = storage.head.value.headIndex
                 val untilExclusive = if (size <= 0) {
-                    0
+                    0L
                 } else {
                     ((size * action.keepNumerator) / action.keepDenominator.coerceAtLeast(1)).coerceIn(0, size)
                 }
                 val expectedClock = storage.head.value.revertClock.value + 1
-                storage.revert(untilExclusive)
+                storage.revert(untilExclusive + 1L)
                 awaitGenerationAndReady(expectedClock)
                 assertNull(model.pendingScrollEffect.value)
             }
             HistoryHeadAction.RevertToEmpty -> {
                 captureOldGenerationItems()
                 val expectedClock = storage.head.value.revertClock.value + 1
-                storage.revert(0)
+                storage.revert(1L)
                 awaitGenerationAndReady(expectedClock, expectedMinVisibleOrEmpty = 0)
                 assertNull(model.pendingScrollEffect.value)
             }
             is HistoryHeadAction.SameIndexClockBump -> {
                 captureOldGenerationItems()
                 val expectedClock = storage.head.value.revertClock.value + 1
-                val hasEntries = storage.head.value.headIndex >= 0
+                val hasEntries = storage.head.value.headIndex > 0
                 storage.sameIndexClockBump(
                     if (hasEntries) listOf(StableUserMessage(listOf(ContentItem.InputText(action.replacementLabel)))) else null,
                 )
@@ -792,7 +777,7 @@ private class HistoryHeadSut(
                         val anchor = current.peek(pos)
                         model.reportViewport(current, listOf(anchor))
                         true
-                    } else if (storage.head.value.headIndex >= 0) {
+                    } else if (storage.head.value.headIndex > 0) {
                         model.requestScrollToLatest()
                         true
                     } else {
@@ -802,14 +787,14 @@ private class HistoryHeadSut(
                         withTimeout(5.seconds) { gate.entered.await() }
                     }
                     if (action.sameIndex) {
-                        val hasEntries = storage.head.value.headIndex >= 0
+                        val hasEntries = storage.head.value.headIndex > 0
                         storage.sameIndexClockBump(
                             if (hasEntries) listOf(StableUserMessage(listOf(ContentItem.InputText(action.replacementLabel)))) else null,
                         )
                     } else {
-                        val size = storage.head.value.headIndex + 1
-                        val cut = if (size > 2) (size / 2).coerceAtLeast(1) else 0
-                        storage.revert(cut)
+                        val size = storage.head.value.headIndex
+                        val cut = if (size > 2) (size / 2).coerceAtLeast(1) else 0L
+                        storage.revert(cut + 1L)
                     }
                     gate.release.complete(Unit)
                 } finally {
@@ -833,7 +818,7 @@ private class HistoryHeadSut(
         }
     }
 
-    private suspend fun awaitRefreshSettled(previous: HistoryItemWindow, newHeadIndex: Int) {
+    private suspend fun awaitRefreshSettled(previous: HistoryItemWindow, newHeadIndex: Long) {
         withTimeout(10.seconds) {
             if ((model.followsLatest.value || previous.size == 0) && !previous.hasNewer) {
                 model.historyItems.first { window ->
@@ -851,10 +836,10 @@ private class HistoryHeadSut(
 
     private suspend fun pickSeekableMessageKey(numerator: Int, denominator: Int): HistoryRowKey? {
         val head = storage.currentHead()
-        if (head.headIndex < 0) return null
+        if (head.headIndex == 0L) return null
         val commits = storage.getFirstCommitsIn(
-            0..head.headIndex,
-            setOf(AgentCommitType.UserMessage, AgentCommitType.AssistantMessageFinal),
+            1L..head.headIndex,
+            setOf(CommitType.IndexEventSteer, CommitType.AssistantMessageFinal),
             Int.MAX_VALUE,
             head.revertClock,
         )
@@ -862,7 +847,7 @@ private class HistoryHeadSut(
         val newestFirst = commits.asReversed()
         val idx = ((newestFirst.lastIndex * numerator) / denominator.coerceAtLeast(1)).coerceIn(0, newestFirst.lastIndex)
         val chosen = newestFirst[idx]
-        return HistoryRowKey(chosen.index, chosen.ordinal)
+        return HistoryRowKey(chosen.commitIndex, chosen.partIndex)
     }
 
     suspend fun observe(): HistoryHeadObservation {
@@ -940,7 +925,7 @@ private suspend fun assertContiguousProjectionAndEdgeFlags(model: HistoryHeadRef
                 )
                 val actualText = when (val ev = ready.event) {
                     is StableUserMessage -> (ev.content.single() as ContentItem.InputText).text
-                    is StableAssistantMessage -> (ev.content.single() as ContentItem.OutputText).text
+                    is AssistantMessage -> (ev.content.single() as ContentItem.OutputText).text
                     else -> error("Unexpected message event: $ev")
                 }
                 assertEquals(ref.text, actualText, "Message content at ${ref.key} must match reference projection.")
@@ -1044,7 +1029,7 @@ private fun generateHistoryHeadTrace(random: Random): List<HistoryHeadAction> {
         }
         when (random.nextInt(100)) {
             in 0..17 -> HistoryHeadAction.AppendUser("u-${seq++}", sparseMetaBefore = random.nextInt(0, 3))
-            in 18..25 -> HistoryHeadAction.AppendMultiOrdinal(random.nextInt(2, 5), "mo-${seq++}")
+            in 18..25 -> HistoryHeadAction.AppendMultiPart(random.nextInt(2, 5), "mo-${seq++}")
             in 26..33 -> HistoryHeadAction.AppendWork(random.nextInt(1, 4), "wk-${seq++}")
             in 34..42 -> HistoryHeadAction.AppendAssistantFinal("a-${seq++}")
             in 43..48 -> HistoryHeadAction.AppendBatch(random.nextInt(65, 140), random.nextInt(1, 3), "bg-${seq++}")

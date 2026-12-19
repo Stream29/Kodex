@@ -15,6 +15,7 @@ import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
 import io.github.stream29.kodex.app.agent.contract.ComposerState
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
+import io.github.stream29.kodex.cli.agent.AgentIdleControl
 import io.github.stream29.kodex.cli.agent.AgentIdleControl.*
 import io.github.stream29.kodex.cli.agent.ComposerPrimaryAction
 import io.github.stream29.kodex.cli.agent.ComposerPrimaryAction.Send
@@ -55,8 +56,8 @@ private val matrix = mapOf(
     AgentStateSnapshot(AgentStateValue.Completed.Failure("error", false), canResume = true) to listOf(Resume),
     AgentStateSnapshot(AgentStateValue.ToolPending(listOf(PendingReadMedia(
         "media-1", arguments = ReadMediaToolArguments(path = "/tmp/example.png"),
-    ))), canResume = true) to listOf(Resume, ClearPending, ClearPendingAndResume),
-) + awaits.associate { AgentStateSnapshot(AgentStateValue.AwaitPending(listOf(it))) to listOf(ClearPending, ClearPendingAndResume) }
+    ))), canResume = true) to listOf(Resume),
+) + awaits.associate { AgentStateSnapshot(AgentStateValue.AwaitPending(listOf(it))) to emptyList<AgentIdleControl>() }
 
 val agentRuntimeControlTest by testSuite {
     matrix.forEach { (state, expected) ->

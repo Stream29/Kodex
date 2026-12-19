@@ -53,7 +53,7 @@ internal class MosaicHistoryListRenderer(
     private val viewState: AgentHistoryViewState,
     private val onOpenEntryContextMenu: ((
         generation: Long,
-        storageIndex: Int,
+        storageIndex: Long,
         item: HistoryItemViewModel,
         anchor: TuiPopupAnchor,
         clickPosition: IntOffset?,

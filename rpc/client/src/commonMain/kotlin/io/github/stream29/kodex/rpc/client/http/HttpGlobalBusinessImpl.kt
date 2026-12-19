@@ -139,7 +139,7 @@ private class HttpGlobalBusiness(
         enabled: Boolean?,
     ) = call(G.updateSchedule, B.UpdateSchedule(scheduleId, trigger, description, message, enabled))
 
-    override suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long) =
+    override suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Long, expectedCacheNonce: Long) =
         http.unary(G.forkAgentHistory, P.Agent(agentId), B.HistoryBoundary(untilExclusive, expectedCacheNonce))
     override suspend fun deleteSession(rootAgentId: AgentId) = http.unary(G.deleteSession, P.Root(rootAgentId), Unit)
     override suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt =

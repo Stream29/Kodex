@@ -60,7 +60,7 @@ internal interface SessionBindingActions {
     suspend fun stop()
     fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame>
     suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef)
-    suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId
+    suspend fun forkHistory(untilExclusive: Long, selectedCacheNonce: Long): AgentId
     suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult
     suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedEpoch: RevertClock, resume: Boolean): ReconfigureAgentExecutionResult
     suspend fun renameAgent(name: String)
@@ -170,7 +170,7 @@ internal class RpcSessionBinding private constructor(
             actions.renameAgent(name)
             onAgentRenamed(name)
         }
-    suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId =
+    suspend fun forkHistory(untilExclusive: Long, selectedCacheNonce: Long): AgentId =
         command { actions.forkHistory(untilExclusive, selectedCacheNonce) }
     suspend fun readCreatedAt(): Instant? =
         initialOpen.metadata.selected.createdAt?.takeUnless { it == Instant.DISTANT_PAST }
@@ -245,7 +245,7 @@ internal class RpcSessionBinding private constructor(
                     global.followEnvironmentTerminalOutput(ref, offset)
                 override suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef) =
                     global.killEnvironmentTerminal(ref)
-                override suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long) =
+                override suspend fun forkHistory(untilExclusive: Long, selectedCacheNonce: Long) =
                     global.forkAgentHistory(agentId, untilExclusive, selectedCacheNonce)
                 override suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult =
                     core.switchExecution(

@@ -15,11 +15,11 @@ public sealed interface HistoryItemViewModel
 
 /** Stable indexed item which may be nested in a folded [WorkGroupHistoryItemViewModel]. */
 public sealed interface WorkGroupChildHistoryItemViewModel : HistoryItemViewModel {
-    public val index: Int
+    public val index: Long
 }
 
-internal fun requireHistoryItemIndex(index: Int) {
-    require(index >= 0) { "A history item index must be non-negative." }
+internal fun requireHistoryItemIndex(index: Long) {
+    require(index > 0) { "A history item index must be positive." }
 }
 
 internal fun requireHistoryItemElapsed(elapsed: Duration) {

@@ -29,7 +29,7 @@ public sealed interface WorkingDirectoryTarget {
 
 public sealed interface ChildNavigationOrigin {
     public class HistoryIndex(
-        public val generation: Long, public val revision: Long, public val index: Int, public val ordinal: Int?,
+        public val generation: Long, public val revision: Long, public val index: Long, public val partIndex: Int?,
     ) : ChildNavigationOrigin
     public class MainHistory(public val generation: Long, public val rowKey: HistoryRowKey) : ChildNavigationOrigin
 }

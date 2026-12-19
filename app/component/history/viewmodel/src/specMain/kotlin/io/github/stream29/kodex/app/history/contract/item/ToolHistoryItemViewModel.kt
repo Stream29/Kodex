@@ -19,7 +19,7 @@ import kotlin.time.Duration
 
 /** One completed ordinary tool call which can reveal its complete stable event on demand. */
 public interface ToolHistoryItemViewModel : WorkGroupChildHistoryItemViewModel {
-    public override val index: Int
+    public override val index: Long
     public val state: StateFlow<ToolHistoryItemState>
 
     /** Requests `Collapsed -> Expanded`; all other states are unchanged. */

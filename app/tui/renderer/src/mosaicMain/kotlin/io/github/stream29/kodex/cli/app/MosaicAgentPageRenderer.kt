@@ -27,7 +27,7 @@ public actual fun AgentRuntimeScreen(
     newLineKey: NewLineKey,
     dropdowns: RuntimeConfigurationDropdowns,
     onOpenHistoryEntryContextMenu: (
-        generation: Long, storageIndex: Int, item: HistoryItemViewModel,
+        generation: Long, storageIndex: Long, item: HistoryItemViewModel,
         anchor: TuiPopupAnchor, clickPosition: IntOffset?,
     ) -> Unit,
     onBrowseWorkingDirectory: () -> Unit,
@@ -62,7 +62,7 @@ private class MosaicAgentPageRenderer(
     dropdowns: RuntimeConfigurationDropdowns,
     private val runtimeState: RuntimeConfigurationState,
     private val executionUnavailable: ExecutionUnavailableReason?,
-    private val onOpenHistoryEntryContextMenu: (Long, Int, HistoryItemViewModel, TuiPopupAnchor, IntOffset?) -> Unit,
+    private val onOpenHistoryEntryContextMenu: (Long, Long, HistoryItemViewModel, TuiPopupAnchor, IntOffset?) -> Unit,
     private val composerFocusRequester: FocusRequester?,
     private val historyViewState: AgentHistoryViewState,
 ) : AgentPageRenderer {
@@ -162,7 +162,7 @@ internal class MosaicAskFocus(
 private class MosaicAgentPageScope(
     private val columns: Int,
     private val layout: AgentPageLayout,
-    private val onOpenHistoryEntryContextMenu: (Long, Int, HistoryItemViewModel, TuiPopupAnchor, IntOffset?) -> Unit,
+    private val onOpenHistoryEntryContextMenu: (Long, Long, HistoryItemViewModel, TuiPopupAnchor, IntOffset?) -> Unit,
     private val composerFocusRequester: FocusRequester?,
     private val historyViewState: AgentHistoryViewState,
     private val providerSelectionRequired: Boolean,

@@ -44,7 +44,7 @@ val historyPagingContractTest by testSuite {
                 peak = maxOf(peak, next.size)
                 page = next
             }
-            assertEquals(3, (page.peek(page.size - 1) as MessageHistoryItemViewModel).index)
+            assertEquals(4L, (page.peek(page.size - 1) as MessageHistoryItemViewModel).index)
             assertTrue(page.hasNewer)
             while (page.hasNewer) {
                 val anchor = page.peek(HistoryPaging.PrefetchDistance / 2)
@@ -55,7 +55,7 @@ val historyPagingContractTest by testSuite {
                 peak = maxOf(peak, next.size)
                 page = next
             }
-            assertEquals(3_000, (page.peek(0) as MessageHistoryItemViewModel).index)
+            assertEquals(3_001L, (page.peek(0) as MessageHistoryItemViewModel).index)
             assertTrue(peak <= HistoryPaging.MaxSize, "Peak retained $peak top-level items.")
             assertFalse(model.followsLatest.value, "Paging alone cannot restore follow intent.")
         }
@@ -99,5 +99,5 @@ private suspend fun AgentHistoryViewModel.awaitPageAfter(previous: HistoryItemWi
 
 private fun assertContiguousSparseIndexes(window: HistoryItemWindow) {
     val indexes = List(window.size) { (window.peek(it) as MessageHistoryItemViewModel).index }
-    assertTrue(indexes.zipWithNext().all { (newer, older) -> newer - older == 3 })
+    assertTrue(indexes.zipWithNext().all { (newer, older) -> newer - older == 3L })
 }

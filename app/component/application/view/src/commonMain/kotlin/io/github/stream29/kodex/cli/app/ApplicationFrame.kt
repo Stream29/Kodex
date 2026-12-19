@@ -139,7 +139,7 @@ public actual fun rememberApplicationIndexNavigation(
             enterChild = { target, child ->
                 if (target.viewModel === agent.historyIndex) command { source ->
                     viewModel.enterChild(source, child, ChildNavigationOrigin.HistoryIndex(
-                        target.generation, target.revision, target.index, target.ordinal,
+                        target.generation, target.revision, target.index, target.partIndex,
                     ))
                 }
             },

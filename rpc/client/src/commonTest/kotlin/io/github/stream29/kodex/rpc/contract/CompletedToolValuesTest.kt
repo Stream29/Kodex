@@ -63,11 +63,7 @@ val completedToolValuesTest by testSuite {
     }
 
     test("completion encoding agrees with the existing timeline unions") {
-        assertEquals(
-            Json.encodeToJsonElement(IndexCommit.serializer(), planUpdate),
-            Json.encodeToJsonElement(serializer, planUpdate),
-        )
-        for (event in listOf(readMedia, work)) {
+        for (event in listOf(planUpdate, readMedia, work)) {
             assertEquals(
                 Json.encodeToJsonElement(WorkCommit.serializer(), event),
                 Json.encodeToJsonElement(serializer, event),

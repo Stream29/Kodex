@@ -44,8 +44,6 @@ private class HttpAgentBusinessAdapter(
         accept(R.switchLlm, agentId, request, request.commandId)
     override suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo) =
         accept(R.revertTo, agentId, request, request.commandId)
-    override suspend fun clearPending(agentId: AgentId, request: TurnControlRequests.ClearPending) =
-        accept(R.clearPending, agentId, request, request.commandId)
     override suspend fun stop(agentId: AgentId, request: AgentControlStopRequest) =
         client.unary(R.stop, P.Agent(agentId), request)
 

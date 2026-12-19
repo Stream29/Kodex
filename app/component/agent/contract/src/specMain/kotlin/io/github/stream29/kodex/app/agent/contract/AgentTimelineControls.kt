@@ -36,10 +36,8 @@ public interface AgentTimelineControls {
      * Throws [AgentTimelineControlRejected] or [AgentTimelineControlOutcomeUnknown] on a non-successful
      * settlement. The visible history independently invalidates on the shared Head stream.
      */
-    public suspend fun revert(untilExclusive: Int, expectedEpoch: RevertClock, resume: Boolean): Unit
+    public suspend fun revert(untilExclusive: Long, expectedEpoch: RevertClock, resume: Boolean): Unit
 
-    /** Duplicate input while another timeline command is in progress is ignored. */
-    public suspend fun clearPending(includeAwaits: Boolean, resume: Boolean): Unit
 
     /** Duplicate input while another timeline command is in progress is ignored. */
     public suspend fun compact(resume: Boolean): Unit
@@ -49,7 +47,7 @@ public interface AgentTimelineControls {
  * Reconciles one action at a time. The caller may stop waiting without cancelling the
  * Agent-owned operation; closing [owner] cancels observation, never the admitted backend work.
  * [submit] must send the original command ID and epoch. [publishedCore] supplies the
- * durable evidence for Compact and ClearPending independently of the live head stream.
+ * durable evidence for Compact independently of the live head stream.
  */
 public expect fun createAgentTimelineControls(
     owner: CoroutineScope,

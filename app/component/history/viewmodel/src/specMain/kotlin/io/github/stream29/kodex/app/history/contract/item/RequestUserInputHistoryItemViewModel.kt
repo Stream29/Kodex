@@ -12,7 +12,7 @@ import kotlin.time.Duration
  * automatic work folding.
  */
 public interface RequestUserInputHistoryItemViewModel : HistoryItemViewModel {
-    public val index: Int
+    public val index: Long
     public val state: StateFlow<RequestUserInputHistoryItemState>
 }
 

@@ -22,12 +22,8 @@ public actual fun AgentHistoryContent(
     // The live tail belongs after the newest committed item, not before a bounded
     // window whose newer pages have not been loaded yet.
     val showLiveTail = !window.hasNewer
-    val tailState = if (showLiveTail) window.openMessageCommitTailState else OpenMessageCommitTailState.None
-    val collapsed = tailState == OpenMessageCommitTailState.Collapsed
-    val liveTailDepth = if (tailState == OpenMessageCommitTailState.Expanded) 1 else 0
-    val ownedStream = streaming?.belongsToOpenMessageCommit() == true
-    val visibleStreaming = streaming.takeIf { showLiveTail && !(collapsed && ownedStream) }
-    val pending = if (showLiveTail && !collapsed) pendingTools.asReversed() else emptyList()
+    val visibleStreaming = streaming.takeIf { showLiveTail }
+    val pending = if (showLiveTail) pendingTools.asReversed() else emptyList()
     val visiblePendingFailure = pendingFailure.takeIf { showLiveTail }
     val pendingFailureKey = visiblePendingFailure?.let {
         HistoryMarkerKey(window.generation, HistoryMarker.PendingFailure)
@@ -49,7 +45,7 @@ public actual fun AgentHistoryContent(
     renderer.List(model, window, follows, effect, prefix, latestKey) { list ->
         visibleStreaming?.let { output ->
             list.Row(output.historyIdentity(), output.historyContentType()) {
-                renderer.NestedRow(if (ownedStream) liveTailDepth else 0) {
+                renderer.NestedRow(0) {
                     renderer.StreamingItem(model, window.generation, output) {
                         HistoryStreamingContent(output, renderer) { renderer.streamingContentChanged(model) }
                     }
@@ -68,7 +64,7 @@ public actual fun AgentHistoryContent(
                     val expanded = event.toolCallId in pendingExpansion.collectAsState().value
                     PendingAcpDisclosure(expanded) { model.setPendingAcpExpanded(window.generation, event.toolCallId, !expanded) }
                 } else null
-                renderer.NestedRow(liveTailDepth) {
+                renderer.NestedRow(0) {
                     CompositionLocalProvider(LocalPendingAcpDisclosure provides disclosure) {
                         HistoryEventContent(event, renderer)
                     }
@@ -99,14 +95,13 @@ public actual fun AgentHistoryContent(
 
 private fun HistoryItemViewModel.historyContentType(): HistoryContentType = when (this) {
     is MessageHistoryItemViewModel -> HistoryContentType.Message
-    is MessageCommitHistoryItemViewModel -> HistoryContentType.MessageCommit
     is ReasoningHistoryItemViewModel -> HistoryContentType.Reasoning
     is ToolHistoryItemViewModel, is RequestUserInputHistoryItemViewModel,
     is PlanUpdateHistoryItemViewModel -> HistoryContentType.CompletedTool
     is PatchHistoryItemViewModel -> HistoryContentType.Patch
     is ContextCompactionHistoryItemViewModel -> HistoryContentType.Context
-    is TurnStatusHistoryItemViewModel, is AgentLifecycleHistoryItemViewModel -> HistoryContentType.TurnStatus
-    is ObservationHistoryItemViewModel -> HistoryContentType.TurnStatus
+    is TurnStatusHistoryItemViewModel, is NoticeHistoryItemViewModel -> HistoryContentType.TurnStatus
+    is WorkEventHistoryItemViewModel -> HistoryContentType.TurnStatus
     is WorkGroupHistoryItemViewModel -> HistoryContentType.WorkGroup
 }
 
@@ -147,5 +142,5 @@ private data object CompactingHistoryKey
 private enum class HistoryMarker { Loading, Failure, PendingFailure, Empty }
 private enum class HistoryContentType {
     StreamingStatus, StreamingMessage, StreamingReasoning, StreamingTool, Message, Reasoning,
-    CompletedTool, PendingTool, Patch, Context, TurnStatus, WorkGroup, MessageCommit, Marker,
+    CompletedTool, PendingTool, Patch, Context, TurnStatus, WorkGroup, Marker,
 }

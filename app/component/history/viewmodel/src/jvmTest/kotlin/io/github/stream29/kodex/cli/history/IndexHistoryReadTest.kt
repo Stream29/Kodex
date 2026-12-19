@@ -34,19 +34,19 @@ val indexHistoryReadTest by testSuite {
                 storage.commit(LlmRequestMeta.Response(0L, elapsedNanoseconds = 1_000_000L, outputTokens = 0), Instant.fromEpochSeconds(0))
             }
         }
-        val expected = storage.readBackward(2_100, size = 1)
-        assertEquals(expected, storage.readBackward(2_100, HistoryPaging.PageSize))
+        val expected = storage.readBackward(2_101, size = 1)
+        assertEquals(expected, storage.readBackward(2_101, HistoryPaging.PageSize))
         assertEquals(expected, storage.readForward(HistoryPaging.PageSize))
     }
 }
 
-private suspend fun KodexAgentStorage.readBackward(from: Int, size: Int): List<UnitRow> {
+private suspend fun KodexAgentStorage.readBackward(from: Long, size: Int): List<UnitRow> {
     val items = mutableListOf<UnitRow>()
     var before = from
     while (true) {
         val page = olderWindow(before, size)
         items += page.items
-        val next = page.older.resumeIndex ?: return items
+        val next = page.older.cursorOrNull ?: return items
         assertTrue(next < before)
         before = next
     }
@@ -54,11 +54,11 @@ private suspend fun KodexAgentStorage.readBackward(from: Int, size: Int): List<U
 
 private suspend fun KodexAgentStorage.readForward(size: Int): List<UnitRow> {
     val items = mutableListOf<UnitRow>()
-    var after = 0
+    var after = 0L
     while (true) {
         val page = newerWindow(after, size)
         items.addAll(0, page.items)
-        val next = page.newer.resumeIndex ?: return items
+        val next = page.newer.cursorOrNull ?: return items
         assertTrue(next > after)
         after = next
     }
