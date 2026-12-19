@@ -1,0 +1,410 @@
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
+package io.github.stream29.kodex.cli.server.core
+
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentsession.AgentCommitPage
+import io.github.stream29.kodex.agentsession.BackendAskReceipt
+import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
+import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.*
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.mcp.contract.McpManagedServerState
+import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.flow.Flow
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+
+/** Snapshot of an Agent's current durable/live status used by `kodex agent status` and spawn inheritance. */
+public data class CliAgentSnapshot(
+    public val latestIndex: Int,
+    public val settings: KodexAgentSettings,
+    public val state: AgentStateValue,
+    public val tokenMeta: LlmRequestMeta? = null,
+    public val lifecycle: SessionLifecycle? = null,
+    @SerialName("session_type") public val sessionType: String = AgentSessionType.fromLifecycle(lifecycle).wireName,
+    public val revertClock: RevertClock = RevertClock(1L),
+    public val turnClock: Long = 0L,
+    public val currentStopEventId: String? = null,
+    public val lastStopEventId: String? = null,
+    public val nextStopEventId: String? = null,
+    public val completionEventId: String? = null,
+)
+
+public data class CliCompactionStatus(public val receipt: IndexedAgentCommit? = null, public val queued: Boolean = false)
+
+/**
+ * Decoupled server-side port backing `POST /cli` core commands and dynamic MCP dispatch.
+ *
+ * Implementations (wired by T20) delegate directly to stateless Agent/Session/Turn services,
+ * [TerminalStore], atomic [ScheduleService], provider/ACP/MCP services, and settings stores.
+ * Account security mutations (password, passkeys, browser logout, device tokens) and plaintext
+ * upstream provider credentials are deliberately absent from this contract.
+ */
+public interface CliCoreBackend {
+    public val clock: Clock get() = Clock.System
+    public val publicBackendUrl: String? get() = null
+    public val mcpConnectTimeout: Duration get() = 15.seconds
+
+    // --- Environments ---
+    public suspend fun getEnvironments(): List<EnvironmentDescriptor>
+    public suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand
+    public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor
+    public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean
+
+    // --- Environment Shells ---
+    public suspend fun listEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog
+    public suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog
+    public suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog
+    public suspend fun refreshEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog
+
+    // --- Terminals (non-follow) ---
+    public suspend fun spawnEnvironmentTerminal(
+        host: AgentCliHostKey?,
+        request: EnvironmentTerminalSpawnRequest,
+    ): EnvironmentTerminalOutputResult
+    public suspend fun listEnvironmentTerminals(environmentName: String?): List<EnvironmentTerminalSummary>
+    public suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalDetails
+    public suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): StdoutSlice
+    public suspend fun writeEnvironmentTerminal(
+        host: AgentCliHostKey?,
+        ref: EnvironmentTerminalRef,
+        request: EnvironmentTerminalWriteRequest,
+    ): EnvironmentTerminalOutputResult
+    public suspend fun killEnvironmentTerminal(host: AgentCliHostKey?, ref: EnvironmentTerminalRef): Unit
+
+    // --- AskUser ---
+    public suspend fun createAskUserWithEpoch(
+        agentId: AgentId,
+        arguments: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SynchronousCli,
+    ): Pair<AskUserEntry, RevertClock>
+    public suspend fun readAskUserAtCurrentEpoch(agentId: AgentId, askId: AskId): Pair<AskUserEntry, RevertClock>?
+    public suspend fun listAskUsers(agentId: AgentId?): List<BackendAskReceipt>
+    public suspend fun submitAskUserAnswer(
+        agentId: AgentId,
+        askId: AskId,
+        expectedEpoch: RevertClock,
+        response: RequestUserInputResponse,
+    ): AskUserEntry
+
+    // --- Schedules ---
+    public suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String, message: String): ScheduleRecord
+    public suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord>
+    public suspend fun listAllSchedules(): List<ManagedScheduleEntry>
+    public suspend fun updateSchedule(
+        scheduleId: Long,
+        trigger: ScheduleTriggerSpec?,
+        description: String?,
+        message: String?,
+        enabled: Boolean?,
+    ): ScheduleRecord
+    public suspend fun deleteSchedule(scheduleId: Long): Boolean
+
+    // --- Sessions ---
+    public suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry>
+    public suspend fun isRootAgent(agentId: AgentId): Boolean
+    public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
+    public suspend fun renameSession(rootAgentId: AgentId, name: String): Unit
+    public suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt
+    public suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveReceipt
+    public suspend fun deleteSession(rootAgentId: AgentId): Boolean
+
+    // --- Agents (entity receipts + async 202 controls) ---
+    public suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage
+    public suspend fun renameAgent(agentId: AgentId, name: String): Unit
+    public suspend fun readAgentCommits(
+        agentId: AgentId, types: Set<AgentCommitType>, from: Int, to: Int?,
+        first: Int?, last: Int?, expectedEpoch: RevertClock?,
+    ): AgentCommitPage
+    public suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot
+    public suspend fun readAgentCwd(agentId: AgentId): AgentCwd? = readAgentSnapshot(agentId).settings.cwd
+    public suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange, resume: Boolean): TurnControlAccepted
+    public suspend fun appendMessageCommit(agentId: AgentId, message: String): IndexedAgentCommit
+    public suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult
+    public suspend fun submitAgentMessage(
+        agentId: AgentId,
+        commandId: String,
+        content: List<ContentItem>,
+        expectedInvocationId: String? = null,
+    ): TurnControlAccepted
+    public suspend fun resumeAgent(agentId: AgentId, commandId: String): TurnControlAccepted
+    public suspend fun compactAgent(agentId: AgentId, commandId: String, resume: Boolean): TurnControlAccepted
+    public suspend fun readCompactionStatus(agentId: AgentId, commandId: String): CliCompactionStatus
+    public suspend fun clearPendingTools(agentId: AgentId, commandId: String, includeAwaits: Boolean, resume: Boolean): TurnControlAccepted
+    public suspend fun revertAgent(agentId: AgentId, commandId: String, expectedEpoch: RevertClock, untilExclusive: Int, resume: Boolean): TurnControlAccepted
+    public suspend fun getActiveTurnLeaseId(agentId: AgentId): TurnLeaseId?
+    public suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult
+    public suspend fun throwAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String): StopResult
+    public suspend fun forkAgent(agentId: AgentId): AgentId
+
+    // --- ACP ---
+    public suspend fun listAcpEnvironments(): List<AcpEnvironmentSummary>
+    public suspend fun listAcpClientConfigs(): List<AcpClientConfig>
+    public suspend fun getAcpClientAccountUsage(id: String): io.github.stream29.kodex.acp.contract.AcpAccountUsageState
+    public suspend fun refreshAcpClientAccountUsage(id: String, maxAgeSeconds: Long?): io.github.stream29.kodex.acp.contract.AcpAccountUsageState
+    public suspend fun upsertAcpClientConfig(
+        id: String?,
+        name: String,
+        environmentId: String,
+        command: String,
+        args: List<String>,
+        defaults: Map<String, String>,
+    ): AcpClientConfig
+    public suspend fun probeAcpClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig
+    public suspend fun deleteAcpClientConfig(id: String): Boolean
+
+    // --- MCP (non-OAuth management + dynamic tools) ---
+    public suspend fun getMcpServers(): List<McpManagedServerState>
+    public fun observeMcpServers(): Flow<List<McpManagedServerState>>
+    public suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState
+    public suspend fun reconnectMcpServer(serverName: String): Unit
+    public suspend fun logoutMcpServer(serverName: String): Unit
+    public suspend fun listMcpTools(): List<McpCatalogTool>
+    public suspend fun callMcpTool(serverName: String, toolName: String, arguments: JsonObject): CallToolResult
+
+    // --- Providers (non-OAuth; masked summaries only) ---
+    public suspend fun listProviders(): List<ProviderSummary>
+    public suspend fun getProviderCatalogs(): List<ProviderCatalogEntry>
+    public suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary
+    public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary
+    public suspend fun deleteProvider(providerId: String): Boolean
+    public suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult
+    public suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult
+
+    // --- Settings & Hooks ---
+    public suspend fun getSettings(): BackendSettings
+    public suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean
+    public suspend fun getFrontendSettings(): CliFrontendSettings
+    public suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings): Boolean
+
+    // --- Search ---
+    public suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands): SearchResponse
+}
+
+public data class CliAgentConfigChange(
+    public val cwd: String?,
+    public val providerId: String?,
+    public val model: OpenAiModelId?,
+    public val reasoningEffort: ReasoningEffort?,
+    public val serviceTier: ServiceTier?,
+    public val acpClientId: String?,
+    public val acpOverrides: Map<String, String?>,
+) {
+    public val hasResponsesOptions: Boolean get() = providerId != null || model != null || reasoningEffort != null || serviceTier != null
+    public val hasAcpOptions: Boolean get() = acpClientId != null || acpOverrides.isNotEmpty()
+}
+
+@Serializable
+internal data class CliOperationEnvelope(
+    val ok: Boolean,
+    val result: JsonElement? = null,
+    val error: CliOperationFailure? = null,
+)
+
+@Serializable
+internal data class CliOperationFailure(
+    val code: String,
+    val message: String,
+    val phase: String,
+    val outcome: CliOperationOutcome,
+    @SerialName("root_agent_id") val rootAgentId: AgentId? = null,
+    @SerialName("agent_id") val agentId: AgentId? = null,
+    @SerialName("parent_agent_id") val parentAgentId: AgentId? = null,
+)
+
+@Serializable
+internal enum class CliOperationOutcome {
+    @SerialName("rejected") Rejected,
+    @SerialName("failed") Failed,
+    @SerialName("unknown") Unknown,
+}
+
+@Serializable
+internal data class CliEnvironmentListRow(
+    @SerialName("env_name") val envName: String?,
+    val status: String,
+    @SerialName("cwd_unusable_reason") val cwdUnusableReason: String? = null,
+)
+
+@Serializable
+internal data class CliEnvironmentConnectOutput(
+    @SerialName("unix_command") val unixCommand: String,
+    @SerialName("windows_command") val windowsCommand: String,
+    @SerialName("expires_at") val expiresAt: String,
+    @SerialName("display_name") val displayName: String? = null,
+    val foreground: Boolean = false,
+) {
+    override fun toString(): String =
+        "CliEnvironmentConnectOutput(unixCommand=<redacted>, windowsCommand=<redacted>, expiresAt=$expiresAt, displayName=$displayName, foreground=$foreground)"
+}
+
+@Serializable
+internal data class CliEnvironmentRenameOutput(
+    @SerialName("env_name") val envName: String,
+    val status: String,
+)
+
+@Serializable
+internal data class CliEnvironmentRemoveOutput(
+    @SerialName("env_name") val envName: String,
+    val removed: Boolean,
+)
+
+@Serializable
+internal data class CliEnvironmentTerminalKillOutput(
+    val ref: EnvironmentTerminalRef,
+    val terminated: Boolean,
+)
+
+@Serializable
+public data class CliScheduleDeleteOutput(
+    @SerialName("schedule_id") public val scheduleId: Long,
+    public val deleted: Boolean,
+)
+
+@Serializable
+internal data class CliManagedScheduleEntry(
+    val record: ScheduleRecord,
+    @SerialName("root_agent_id") val rootAgentId: AgentId? = null,
+    @SerialName("session_name") val sessionName: String? = null,
+    val cwd: String? = null,
+    @SerialName("environment_id") val environmentId: String = "",
+)
+
+@Serializable
+internal data class CliSessionCatalogOutput(val sessions: List<CliSessionCatalogRow>)
+
+@Serializable
+internal data class CliSessionCatalogRow(
+    @SerialName("root_agent_id") val rootAgentId: AgentId,
+    val name: String?,
+    val lifecycle: SessionLifecycle = SessionLifecycle.Active,
+    @SerialName("has_error") val hasError: Boolean = false,
+    val running: Boolean,
+    @SerialName("is_active") val isActive: Boolean,
+    @SerialName("created_at") val createdAt: String?,
+    @SerialName("updated_at") val updatedAt: String?,
+)
+
+@Serializable
+internal data class CliAgentStatusOutput(
+    @SerialName("agent_id") val agentId: AgentId,
+    @SerialName("session_type") val sessionType: String,
+    val name: String,
+    val cwd: String,
+    @SerialName("runner_kind") val runnerKind: String = "responses",
+    @SerialName("provider_id") val providerId: String? = null,
+    @SerialName("client_config_id") val clientConfigId: String? = null,
+    val model: OpenAiModelId? = null,
+    @SerialName("reasoning_effort") val reasoningEffort: ReasoningEffort? = null,
+    @SerialName("service_tier") val serviceTier: ServiceTier? = null,
+    val state: AgentStateValue,
+    @SerialName("turn_clock") val turnClock: Long = 0L,
+    @SerialName("current_stop_event_id") val currentStopEventId: String? = null,
+    @SerialName("last_stop_event_id") val lastStopEventId: String? = null,
+    @SerialName("next_stop_event_id") val nextStopEventId: String? = null,
+    @SerialName("completion_event_id") val completionEventId: String? = null,
+    @SerialName("latest_index") val latestIndex: Int,
+    @SerialName("revert_clock") val revertClock: Long,
+    val lifecycle: SessionLifecycle? = null,
+    val now: String,
+    @SerialName("context_window") val contextWindow: CliContextWindowSummary? = null,
+)
+
+@Serializable
+internal data class CliContextWindowSummary(
+    @SerialName("effective_window_tokens") val effectiveWindowTokens: Long,
+    @SerialName("used_tokens") val usedTokens: Long? = null,
+    @SerialName("remaining_tokens") val remainingTokens: Long? = null,
+    @SerialName("remaining_percent") val remainingPercent: Int? = null,
+)
+
+@Serializable
+internal data class CliMcpServerSummary(
+    val state: McpManagedServerState,
+    @SerialName("reserved_name_conflict") val reservedNameConflict: Boolean,
+)
+
+@Serializable
+internal data class CliMcpServerDetail(
+    val state: McpManagedServerState,
+    @SerialName("reserved_name_conflict") val reservedNameConflict: Boolean,
+    val tools: List<McpCatalogTool>,
+)
+
+@Serializable
+internal data class CliMcpAddOutput(
+    val name: String,
+    val transport: String,
+    val enabled: Boolean,
+    @SerialName("env_name") val envName: String? = null,
+    @SerialName("oauth_enabled") val oauthEnabled: Boolean? = null,
+)
+
+@Serializable
+internal data class CliMcpRemoveOutput(
+    val name: String,
+    val removed: Boolean,
+)
+
+@Serializable
+internal data class CliMcpLogoutOutput(
+    val name: String,
+    @SerialName("logged_out") val loggedOut: Boolean,
+)
+
+@Serializable
+internal data class CliProviderListOutput(
+    @SerialName("tool_routing") val toolRouting: ToolRoutingSettings,
+    @SerialName("default_provider_id") val defaultProviderId: String? = null,
+    val providers: List<ProviderSummary>,
+)
+
+@Serializable
+internal data class CliProviderDeleteOutput(
+    @SerialName("provider_id") val providerId: String,
+    val deleted: Boolean,
+)
+
+@Serializable
+internal data class CliHookRow(
+    val scope: String,
+    val name: String,
+    @SerialName("env_name") val envName: String?,
+    @SerialName("env_status") val envStatus: String,
+    val types: List<NotificationHookType>,
+    val command: String,
+)
+
+@Serializable
+internal data class CliHookMutationResult(
+    val scope: String,
+    val name: String,
+    @SerialName("env_name") val envName: String? = null,
+    val removed: Boolean = false,
+)
+
+public class CliOperationRejected(public val code: String, public val diagnostic: String) : Exception(diagnostic)

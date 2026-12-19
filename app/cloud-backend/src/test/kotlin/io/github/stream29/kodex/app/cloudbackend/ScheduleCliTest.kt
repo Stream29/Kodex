@@ -10,8 +10,8 @@ import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleStore
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleTargetGuard
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleWakeupPort
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCoreBackend
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliScheduleDeleteOutput
+import io.github.stream29.kodex.cli.server.core.CliCoreBackend
+import io.github.stream29.kodex.cli.server.core.CliScheduleDeleteOutput
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.Json
 import kotlin.test.assertEquals

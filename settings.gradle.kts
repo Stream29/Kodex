@@ -232,13 +232,16 @@ moduleTree("agent-session") {
     module("contract")
 }
 
+moduleTree("cli") {
+    module("contract")
+    module("server")
+}
+
 moduleTree("app") {
     moduleTree("backend") {
         module("settings")
     }
-    moduleTree("cli") {
-        module("contract")
-    }
+    module("cli")
     module("launcher")
     module("client-agent")
     module("cloud-backend")
@@ -346,14 +349,18 @@ moduleTree("terminal") {}
 
 moduleTree("tool") {
     module("apply-patch")
-    module("await-event")
+    moduleTree("await-event") {
+        module("backend")
+    }
     module("core")
     module("intent-name")
     module("plan")
     moduleTree("read-media") {
         module("contract")
     }
-    module("request-user-input")
+    moduleTree("request-user-input") {
+        module("backend")
+    }
     moduleTree("spawn-terminal") {
         module("contract")
     }

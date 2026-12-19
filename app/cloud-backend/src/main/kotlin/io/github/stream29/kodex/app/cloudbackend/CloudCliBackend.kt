@@ -32,7 +32,7 @@ import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCompactionStatus
+import io.github.stream29.kodex.cli.server.core.CliCompactionStatus
 
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -56,13 +56,13 @@ import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerChange
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliAgentConfigChange
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliOperationRejected
-import io.github.stream29.kodex.app.cloudbackend.cli.core.canBeUnqualifiedCwd
-import io.github.stream29.kodex.app.cloudbackend.cli.core.isTombstoneEnvironment
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliAgentSnapshot
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCoreBackend
-import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliOAuthBackend
+import io.github.stream29.kodex.cli.server.core.CliAgentConfigChange
+import io.github.stream29.kodex.cli.server.core.CliOperationRejected
+import io.github.stream29.kodex.cli.server.core.canBeUnqualifiedCwd
+import io.github.stream29.kodex.cli.server.core.isTombstoneEnvironment
+import io.github.stream29.kodex.cli.server.core.CliAgentSnapshot
+import io.github.stream29.kodex.cli.server.core.CliCoreBackend
+import io.github.stream29.kodex.cli.server.streaming.CliOAuthBackend
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest

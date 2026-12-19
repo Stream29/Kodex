@@ -5,8 +5,8 @@ import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
 import io.github.stream29.kodex.utils.shellclient.ShellKind
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCoreBackend
-import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
+import io.github.stream29.kodex.cli.server.core.CliCoreBackend
+import io.github.stream29.kodex.cli.server.core.createCliCoreEngine
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus

@@ -55,18 +55,19 @@ import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
 import io.github.stream29.kodex.agentturn.core.TurnWakeupWorker
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliDrain
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliMediaGateway
-import io.github.stream29.kodex.app.cloudbackend.cli.core.DaemonCliMediaFiles
-import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
+import io.github.stream29.kodex.cli.server.core.CliMediaGateway
+import io.github.stream29.kodex.cli.server.core.DaemonCliMediaFiles
+import io.github.stream29.kodex.cli.server.core.createCliCoreEngine
 import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
-import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliEventWaits
-import io.github.stream29.kodex.app.cloudbackend.cli.streaming.asCliTerminalFollowBackend
-import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliAgentSqlCommand
-import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliAskWaitCommands
-import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliEventAwaitCommand
-import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliImageCommand
-import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliOAuthCommands
-import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliTerminalFollowCommand
+import io.github.stream29.kodex.cli.server.streaming.CliEventWaits
+import io.github.stream29.kodex.tool.requestuserinput.AskWaits
+import io.github.stream29.kodex.eventbus.postgres.AskAttachmentWriter
+import io.github.stream29.kodex.cli.server.streaming.registerCliAgentSqlCommand
+import io.github.stream29.kodex.cli.server.streaming.registerCliAskWaitCommands
+import io.github.stream29.kodex.cli.server.streaming.registerCliEventAwaitCommand
+import io.github.stream29.kodex.cli.server.streaming.registerCliImageCommand
+import io.github.stream29.kodex.cli.server.streaming.registerCliOAuthCommands
+import io.github.stream29.kodex.cli.server.streaming.registerCliTerminalFollowCommand
 import io.github.stream29.kodex.auth.AgentPrincipal
 import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.auth.monitorAuthRevocations
@@ -326,7 +327,7 @@ internal suspend fun <R> withCloudBackendServer(
                     resolvedBackendUrl::get, activeHub.clock,
                     environmentBridge,
                 )
-                val cliMedia = CliMediaGateway(cliBackend, DaemonCliMediaFiles(activeHub))
+                val cliMedia = CliMediaGateway(cliBackend, DaemonCliMediaFiles(activeHub.channel))
                 val cliEngine = createCliCoreEngine(cliBackend, media = cliMedia, configureStreaming = {
                     val waits = CliEventWaits(
                         attachmentStore, turnStore, cliDrain.draining, sharedListenHub.dynamicEventWakeups,
@@ -334,8 +335,14 @@ internal suspend fun <R> withCloudBackendServer(
                         isAcpRunner = { cliBackend.readAgentSnapshot(it).settings.runner is AgentRunnerSettings.Acp },
                     )
                     registerCliEventAwaitCommand(waits)
-                    registerCliTerminalFollowCommand(environmentTerminalStore.asCliTerminalFollowBackend())
-                    registerCliAskWaitCommands(asks, waits)
+                    registerCliTerminalFollowCommand(environmentTerminalStore)
+                    val askWaits = AskWaits(asks, attachmentStore) { storage, questions, principal, invocation, handle, epoch ->
+                        attachmentStore.createAskUserWithCreatorWait(
+                            storage as? AskAttachmentWriter ?: io.github.stream29.kodex.backend.http.rejectBusiness(BusinessErrorCode.UNAVAILABLE),
+                            questions, principal, invocation, handle, epoch,
+                        )
+                    }
+                    registerCliAskWaitCommands(askWaits, waits) { globalOutcome { it() } }
                     registerCliOAuthCommands(cliBackend)
                     registerCliImageCommand(cliMedia) { agentId, arguments ->
                         if (agentId == null) admission.run {

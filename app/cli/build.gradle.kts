@@ -31,7 +31,7 @@ kotlin {
             implementation(libs.kotlinx.serialization.json)
             implementation(libs.ktor.client.core)
             implementation(project(":app-client-agent"))
-            implementation(project(":app-cli-contract"))
+            implementation(project(":cli-contract"))
             implementation(project(":app-rpc"))
             implementation(project(":app-rpc-protocol"))
             implementation(project(":app-tui-host"))

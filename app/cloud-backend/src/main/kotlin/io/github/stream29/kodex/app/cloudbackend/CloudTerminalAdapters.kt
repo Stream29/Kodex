@@ -10,14 +10,13 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
-import io.github.stream29.kodex.env.protocol.CwdEnvironmentMatch
+import io.github.stream29.kodex.environment.host.RequestedEnvironmentResolution
+import io.github.stream29.kodex.environment.host.resolveRequestedEnvironment
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.RemoteCallState
-import io.github.stream29.kodex.env.protocol.matchEnvironment
-import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.environment.host.protectEnvironmentDiagnostic
@@ -98,44 +97,6 @@ private suspend fun EnvironmentConnectionHub.dispatchTerminalKill(
     }
     terminalRoutesLogger.warn {
         "KillTerminal for ${ref.value} on ${environmentId.value} was not confirmed ($diagnostic); HTTP 410 fence remains active."
-    }
-}
-
-internal sealed interface RequestedEnvironmentResolution {
-    data class Matched(val descriptor: EnvironmentDescriptor) : RequestedEnvironmentResolution
-    data class Failure(val message: String) : RequestedEnvironmentResolution
-}
-
-/** CLI and tools accept an exact ID first, then a unique display name, then a unique hostname. */
-internal fun Iterable<EnvironmentDescriptor>.resolveRequestedEnvironment(requested: String): RequestedEnvironmentResolution {
-    fun failure(reason: String) = RequestedEnvironmentResolution.Failure(
-        "FAILED_NOT_DISPATCHED: $reason; command was NOT dispatched and no side effects occurred.",
-    )
-    val query = try {
-        normalizeOptionalEnvironmentDisplayName(requested)
-    } catch (_: IllegalArgumentException) {
-        null
-    } ?: return failure("Environment is invalid")
-    var revoked = false
-    fun EnvironmentDescriptor.alias(value: String): String? {
-        if (status != EnvironmentStatus.Revoked) return value.trim()
-        if (value.trim().equals(query, ignoreCase = true)) revoked = true
-        return null
-    }
-    val byName = matchEnvironment(query, id = { it.environmentId.value }, ignoreCase = true) { it.alias(it.displayName) }
-    val match = when (byName) {
-        is CwdEnvironmentMatch.Unique -> byName.environment
-        CwdEnvironmentMatch.Ambiguous -> return failure("Environment name '$query' is ambiguous; specify an exact environment ID")
-        CwdEnvironmentMatch.Unknown -> when (val host = matchEnvironment(query, ignoreCase = true) { it.alias(it.hostname) }) {
-            is CwdEnvironmentMatch.Unique -> host.environment
-            CwdEnvironmentMatch.Ambiguous -> return failure("Environment hostname '$query' is ambiguous; specify an exact environment ID")
-            CwdEnvironmentMatch.Unknown -> null
-        }
-    }
-    return when {
-        match == null && !revoked -> failure("Unknown environment '$query'")
-        match == null || match.status == EnvironmentStatus.Revoked -> failure("Environment '$query' is revoked")
-        else -> RequestedEnvironmentResolution.Matched(match)
     }
 }
 

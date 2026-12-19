@@ -40,6 +40,33 @@ public class TerminalService(
     private val terminalStore: TerminalStore,
     private val events: TerminalEventPort? = null,
 ) {
+    public companion object {
+        public suspend fun freezeUnclaimed(
+            store: TerminalStore, events: TerminalEventPort?, ref: EnvironmentTerminalRef, ticket: String, reason: String,
+        ): Unit = withContext(NonCancellable) {
+            if (runCatching { store.freezePreparingTicket(ref, ticket) }.getOrDefault(false)) {
+                runCatching { events?.retire(ref, ticket, reason) }
+            }
+        }
+
+        /** A frozen ticket is never dispatched. Preserve the original exception if cleanup fails. */
+        public suspend fun reserveAndClaim(
+            store: TerminalStore, events: TerminalEventPort?, ref: EnvironmentTerminalRef, ticket: String, deadlineMs: Long?,
+            reserve: suspend () -> EnvironmentTerminalSummary,
+        ): EnvironmentTerminalSummary? {
+            try {
+                val summary = reserve()
+                if (store.claimDispatchTicket(ref, ticket, deadlineMs)) return summary
+            } catch (failure: Exception) {
+                val reason = if (failure is CancellationException) "TERMINAL_PREPARE_CANCELLED" else "TERMINAL_PREPARE_FAILED"
+                freezeUnclaimed(store, events, ref, ticket, reason)
+                throw failure
+            }
+            freezeUnclaimed(store, events, ref, ticket, "TERMINAL_TICKET_FROZEN")
+            return null
+        }
+    }
+
     public suspend fun handleOutputPush(
         ref: EnvironmentTerminalRef, environmentId: EnvironmentId, offset: ULong, deltaBytes: ByteArray,
     ): TerminalHttpReportResult = terminalStore.acceptHttpReport(ref, environmentId, offset, deltaBytes, null)
@@ -78,54 +105,13 @@ public class TerminalService(
                 throw exhausted
             }
             ref = prepared.ref
-            initialSummary = try {
+            initialSummary = reserveAndClaim(terminalStore, events, ref, ticket, prepared.prepareDeadlineEpochMs) {
                 terminalStore.reserveTerminalTicket(
-                    ref = ref,
-                    dispatchTicket = ticket,
+                    ref, ticket, environmentId, host?.agentId, prepared.rootAgentId,
+                    body.notifyOnExit, resolvedName, body.command, body.cwd, launch.displayShellName, body.ttlSeconds,
                     prepareDeadlineEpochMs = prepared.prepareDeadlineEpochMs,
-                    environmentId = environmentId,
-                    agentId = host?.agentId,
-                    rootAgentId = prepared.rootAgentId,
-                    notifyOnExit = body.notifyOnExit,
-                    name = resolvedName,
-                    command = body.command,
-                    cwd = body.cwd,
-                    shell = launch.displayShellName,
-                    ttlSeconds = body.ttlSeconds,
                 )
-            } catch (cancelled: CancellationException) {
-                withContext(NonCancellable) {
-                    if (runCatching { terminalStore.freezePreparingTicket(ref, ticket) }.getOrDefault(false)) {
-                        runCatching { events.retire(ref, ticket, "TERMINAL_PREPARE_CANCELLED") }
-                    }
-                }
-                throw cancelled
-            } catch (failure: Exception) {
-                withContext(NonCancellable) {
-                    if (runCatching { terminalStore.freezePreparingTicket(ref, ticket) }.getOrDefault(false)) {
-                        runCatching { events.retire(ref, ticket, "TERMINAL_PREPARE_FAILED") }
-                    }
-                }
-                throw failure
-            }
-            val claimed = try {
-                terminalStore.claimDispatchTicket(ref, ticket, prepared.prepareDeadlineEpochMs)
-            } catch (cancelled: CancellationException) {
-                withContext(NonCancellable) {
-                    if (runCatching { terminalStore.freezePreparingTicket(ref, ticket) }.getOrDefault(false)) {
-                        runCatching { events.retire(ref, ticket, "TERMINAL_PREPARE_CANCELLED") }
-                    }
-                }
-                throw cancelled
-            }
-            if (!claimed) {
-                withContext(NonCancellable) {
-                    if (runCatching { terminalStore.freezePreparingTicket(ref, ticket) }.getOrDefault(false)) {
-                        runCatching { events.retire(ref, ticket, "TERMINAL_TICKET_FROZEN") }
-                    }
-                }
-                rejectBusiness(UNAVAILABLE, "Terminal dispatch ticket for ${ref.value} was frozen before dispatch.")
-            }
+            } ?: rejectBusiness(UNAVAILABLE, "Terminal dispatch ticket for ${ref.value} was frozen before dispatch.")
         } else {
             dispatchTicket = null
             val creator = host?.agentId

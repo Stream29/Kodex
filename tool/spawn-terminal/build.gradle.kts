@@ -20,5 +20,10 @@ kotlin {
             implementation(project(":utils-test-model-dsl"))
             implementation(libs.kotlinx.serialization.json)
         }
+        jvmMain.dependencies {
+            api(project(":terminal"))
+            api(project(":environment-host"))
+            implementation(libs.kotlin.logging)
+        }
     }
 }

@@ -1,15 +1,16 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
 import io.github.stream29.kodex.auth.CallerIdentity
-import io.github.stream29.kodex.auth.withAuthenticatedAgentCaller
+import io.github.stream29.kodex.cli.server.core.*
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.cloudbackend.AgentCliHostKey
+
+
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.BusinessSlowWriter
 import io.github.stream29.kodex.app.cloudbackend.CloudBusinessAuthentication
 import io.github.stream29.kodex.app.cloudbackend.RpcProtocolVersionPlugin
+import io.github.stream29.kodex.app.cloudbackend.businessDiagnostic
 import io.github.stream29.kodex.app.cloudbackend.forDiagnosticLog
 import io.github.stream29.kodex.app.cloudbackend.isDisconnectedWrite
 import io.github.stream29.kodex.app.cloudbackend.observeJettyWriteFailure
@@ -61,41 +62,6 @@ import java.io.OutputStream
 import java.nio.charset.CharacterCodingException
 
 private val cliRouteLogger = KotlinLogging.logger {}
-
-internal class CliContext(
-    val identity: CallerIdentity.Cli,
-    val request: CliInvocation,
-    agentHeader: String? = null,
-    invocationHeader: String? = null,
-) {
-    val host: AgentCliHostKey? = when (identity) {
-        is CallerIdentity.AgentCli -> identity.host
-        is CallerIdentity.OperatorBearer -> null
-    }
-    val agentId: Int? = host?.agentId?.value ?: agentHeader?.trim()?.toIntOrNull()?.takeIf { it >= 0 }
-    val invocationId: String? = host?.invocationId ?: invocationHeader?.takeIf { it.isNotBlank() }
-
-    suspend fun <T> withVerifiedCaller(block: suspend () -> T): T = when (identity) {
-        is CallerIdentity.OperatorBearer -> block()
-        is CallerIdentity.AgentCli -> withAuthenticatedAgentCaller(identity.host.agentId, identity.host.invocationId, block)
-    }
-}
-
-/** An explicit target changes the resource, never the calling identity. */
-internal fun CliContext.agentOrDefaultTarget(args: CliArguments): AgentId =
-    optionalAgentTarget(args) ?: cliUsage("Specify --agent or use an Agent execution context.")
-
-/** Optional target resolution for commands like `search` that do not require an Agent. */
-internal fun CliContext.optionalAgentTarget(args: CliArguments): AgentId? =
-    args.explicitAgentId() ?: agentId?.let(::AgentId)
-
-/** Target resolution for commands requiring an explicit `--agent` flag. */
-internal fun CliArguments.requiredAgentId(): AgentId =
-    explicitAgentId() ?: cliUsage("Missing required --agent ID.")
-
-private fun CliArguments.explicitAgentId(): AgentId? = option("--agent")?.let { raw ->
-    AgentId(raw.toIntOrNull()?.takeIf { it >= 0 } ?: cliUsage("Invalid --agent ID."))
-}
 
 /** Admission covers command execution too: a ticket may already exist before the first frame. */
 internal class CliDrain {
@@ -162,12 +128,13 @@ internal fun Route.installCloudCliRoute(
                 val context = when (identity) {
                     is CallerIdentity.AgentCli -> {
                         if (!identity.credential.verify()) rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
-                        CliContext(identity, request)
+                        CliContext(identity, request, describe = Throwable::businessDiagnostic, forLog = Throwable::forDiagnosticLog)
                     }
                     is CallerIdentity.OperatorBearer -> CliContext(
                         identity, request,
                         headers.getAll(CliWireProtocol.AgentIdHeader)?.singleOrNull(),
                         headers.getAll(CliWireProtocol.InvocationIdHeader)?.singleOrNull(),
+                        Throwable::businessDiagnostic, Throwable::forDiagnosticLog,
                     )
                 }
                 if (request is CliInvocation.DiscoverDynamicCommands) {
@@ -177,7 +144,7 @@ internal fun Route.installCloudCliRoute(
             }
         } catch (failure: BusinessRejected) {
             if (call.response.isCommitted) throw failure
-            cliBusinessFailure(failure)
+            cliBusinessFailure(failure, describe = Throwable::businessDiagnostic)
         } catch (failure: CancellationException) {
             throw failure
         } catch (failure: Exception) {
