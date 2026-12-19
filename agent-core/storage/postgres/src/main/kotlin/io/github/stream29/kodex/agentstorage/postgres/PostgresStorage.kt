@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -58,7 +57,6 @@ import io.github.stream29.kodex.agentstorage.contract.revertExecutionDecision
 import io.github.stream29.kodex.agentstorage.contract.revertedControlSourceIds
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
-import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -1244,18 +1242,28 @@ public class PostgresAgentStorage private constructor(
         }
         check(row.mode == EventWaitMode.Acp && row.agentId == agentId && row.epoch == revertClock)
         check(row.decodedOutcomeOrNull() == outcome) { "Sealed outcome differs from wait $awaitId" }
-        val owner = (outcome as? EventOutcome.Occurred)?.takeIf {
-            it.ownerAgentId == agentId && queryCommittedSourceEventIds(sqlAgentId, setOf(it.ownerSourceEventId())).isEmpty()
-        }
-        val commit = if (owner != null) {
-            val payload = DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), owner.payloadJson)
-            checkNotNull(payload.toOwnerSteerableOrNull())
+        val ownerCommit = (outcome as? EventOutcome.Occurred)
+            ?.takeIf { it.ownerAgentId == agentId }
+            ?.let { occurred ->
+                val payload = DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), occurred.payloadJson)
+                val sourceEventId = (payload.body as? DynamicEventBody.SubagentCompleted)?.sourceEventId ?: occurred.eventId
+                if (queryCommittedSourceEventIds(sqlAgentId, setOf(sourceEventId)).isEmpty()) {
+                    checkNotNull(payload.toOwnerSteerableOrNull()) to sourceEventId
+                } else {
+                    null
+                }
+            }
+        val result = if (ownerCommit != null) {
+            val (commit, sourceEventId) = ownerCommit
+            val index = nextIndex(tailUnsafe(sqlAgentId))
+            appendBatch(
+                sqlAgentId, locked, index, listOf(commit), timestamp,
+                SealedAcpWaitConsumptionResult(false, index),
+                explicitSourceEventIds = mapOf(0 to sourceEventId),
+            )
         } else {
-            StableDeveloperMessage(listOf(ContentItem.InputText("event await ${awaitId.value}: ${row.resultJson}")))
+            WriteOutcome(null, SealedAcpWaitConsumptionResult(false, null))
         }
-        val index = nextIndex(tailUnsafe(sqlAgentId))
-        val result = appendBatch(sqlAgentId, locked, index, listOf(commit), timestamp,
-            SealedAcpWaitConsumptionResult(false, index), explicitSourceEventIds = owner?.let { mapOf(0 to it.ownerSourceEventId()) }.orEmpty())
         finishAcpWaits(listOf(row), "CONSUMED")
         result
     }

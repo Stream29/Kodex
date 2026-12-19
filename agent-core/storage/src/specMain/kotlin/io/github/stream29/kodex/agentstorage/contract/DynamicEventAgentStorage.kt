@@ -60,6 +60,11 @@ public data class UnconsumedAcpWaitRecord(
     public val outcome: EventOutcome?,
 )
 
+/**
+ * When [alreadyConsumedOrTerminated] is true, the wait was missing or already consumed and nothing was appended.
+ * Otherwise this call consumed the wait atomically: [commitIndex] identifies the missing Owner event
+ * appended by this call, or is null when consumption succeeded without a new main-track event.
+ */
 public data class SealedAcpWaitConsumptionResult(
     public val alreadyConsumedOrTerminated: Boolean,
     public val commitIndex: Int?,
@@ -110,7 +115,12 @@ public interface DynamicEventAgentStorage : MutableKodexAgentStorage {
 
     public suspend fun inspectManagedWaits(awaitIds: Collection<AwaitId>): Map<AwaitId, ManagedWaitSnapshot>
 
-    /** Commit missing inbound data and consume the sealed wait atomically. Replays must not append again. */
+    /**
+     * Atomically consume the sealed wait and append only a missing inbound event owned by this agent.
+     * Timeouts, retirement, delivery failures, non-owner observations and previously committed Owner
+     * events return `(false, null)`. A new Owner event returns `(false, index)`; replaying a consumed
+     * or missing wait returns `(true, null)` without writing again.
+     */
     public suspend fun consumeSealedAcpWaitIfAt(
         revertClock: RevertClock,
         turnClock: TurnClock,

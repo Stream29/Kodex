@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.contract.AcpWaitScopeKey
@@ -15,7 +16,10 @@ import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import kotlinx.coroutines.CancellationException
 import kotlin.time.Clock
+
+private val acpWaitLogger = KotlinLogging.logger {}
 
 internal fun TurnControl.AcpAwaitEvent.matches(scope: AcpPromptScope): Boolean =
     leaseId == scope.leaseId && turnClock == scope.turnClock && promptSeq == scope.promptSeq && targetEpoch == scope.epoch
@@ -118,8 +122,16 @@ internal class AcpWaitLifecycle(
         val result = storage.consumeSealedAcpWaitIfAt(
             frontier.revertClock, frontier.turnClock, leaseId.value, id, control.outcome, clock.now(),
         )
-        check(result.alreadyConsumedOrTerminated || result.commitIndex != null)
-        if (result.commitIndex != null) store.publishHead(agentId, storage.currentHead())
+        // A previous attempt may have committed the Owner event but crashed before publishing its head.
+        if (result.commitIndex != null || result.alreadyConsumedOrTerminated) {
+            try {
+                store.publishHead(agentId, storage.currentHead())
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                acpWaitLogger.warn(failure) { "Failed to publish head for agent $agentId after consuming ACP wait $id." }
+            }
+        }
         ackWait(entry, version, id)
         return true
     }
