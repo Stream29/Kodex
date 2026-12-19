@@ -4,7 +4,6 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.backend.http.BusinessRejected
@@ -22,17 +21,9 @@ import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.environment.host.protectEnvironmentDiagnostic
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.terminal.*
-import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineName
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 private val terminalRoutesLogger = KotlinLogging.logger {}
@@ -74,7 +65,7 @@ private class HubTerminalEnvironment(private val hub: EnvironmentConnectionHub) 
     override fun failure(state: RemoteCallState): BusinessRejected = mapShellFailure(state)
 }
 
-private suspend fun EnvironmentConnectionHub.dispatchTerminalKill(
+internal suspend fun EnvironmentConnectionHub.dispatchTerminalKill(
     environmentId: EnvironmentId,
     ref: EnvironmentTerminalRef,
     agentId: AgentId? = null,
@@ -138,51 +129,4 @@ internal fun mapShellFailure(
         else -> "Unexpected terminal call state: ${state::class.simpleName}."
     }
     return BusinessRejected(code, message = message.protectEnvironmentDiagnostic())
-}
-
-internal fun startEnvironmentTerminalLeaseReaper(
-    scope: CoroutineScope,
-    hub: EnvironmentConnectionHub,
-    terminalStore: RedisEnvironmentTerminalStore,
-    events: TerminalEventPort,
-    database: PostgresDatabase? = null,
-    clock: Clock = Clock.System,
-) = scope.launch(CoroutineName("cloud-env-terminal-lease-reaper")) {
-    val drainRequests = Channel<Unit>(Channel.CONFLATED)
-    if (database != null) {
-        terminalStore.triggerTerminalEventDrain = { drainRequests.trySend(Unit) }
-        drainRequests.trySend(Unit)
-        launch(CoroutineName("cloud-env-terminal-outbox-fast-path")) {
-            try {
-                for (ignored in drainRequests) {
-                    try {
-                        terminalStore.drainTerminalExitOutbox(events)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        terminalRoutesLogger.warn(failure) { "Terminal outbox fast drain failed" }
-                    }
-                }
-            } finally {
-                terminalStore.triggerTerminalEventDrain = {}
-            }
-        }
-    }
-    while (isActive) {
-        delay(1.seconds)
-        try {
-            val due = terminalStore.reapHardDeadlines(clock.now())
-            coroutineScope {
-                for ((ref, env) in due) launch { hub.dispatchTerminalKill(env, ref) }
-            }
-            if (database != null) {
-                terminalStore.reapExpiredTerminals(events) { env, ref -> hub.dispatchTerminalKill(env, ref) }
-                terminalStore.scanExpiredPreparingTickets(database)
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Throwable) {
-            terminalRoutesLogger.warn(failure) { "Environment terminal lease reaper failed" }
-        }
-    }
 }

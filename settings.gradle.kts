@@ -239,7 +239,7 @@ moduleTree("cli") {
 
 moduleTree("app") {
     moduleTree("backend") {
-        module("settings")
+        module("persistence")
     }
     module("cli")
     module("launcher")

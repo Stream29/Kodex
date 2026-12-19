@@ -1,34 +1,27 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
-
-import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
-import io.github.stream29.kodex.environment.host.RemoteExecutionResult
-import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
-import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.contract.AgentReadService
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
-import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.app.backend.persistence.CloudNotificationHookEvent
+import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
+import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
+import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
@@ -37,48 +30,12 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
-import java.util.concurrent.atomic.AtomicLong
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 
 private val hookDispatcherLogger = KotlinLogging.logger {}
 internal const val NotificationHookQueueCapacity: Int = 64
-
-/**
- * Live edges supplied directly by the Turn/AskUser producers at commit/release points rather than
- * reconstructed by reverse-querying durable rows on every head update.
- */
-internal sealed interface CloudNotificationHookEvent {
-    val agentId: AgentId
-    val revertClock: RevertClock
-    val isTerminal: Boolean
-
-    data class TurnCompleted(
-        override val agentId: AgentId,
-        override val revertClock: RevertClock,
-        val commitIndex: Int,
-        val ordinal: Int,
-        val message: StableAssistantMessage? = null,
-    ) : CloudNotificationHookEvent {
-        override val isTerminal: Boolean get() = true
-    }
-
-    data class AskUserCreated(
-        override val agentId: AgentId,
-        override val revertClock: RevertClock,
-        val askId: AskId,
-        val entry: AskUserEntry? = null,
-    ) : CloudNotificationHookEvent {
-        override val isTerminal: Boolean get() = false
-    }
-
-    /** Live failure from turn execution. */
-    data class TurnFailed(
-        override val agentId: AgentId,
-        override val revertClock: RevertClock,
-        val error: TurnError,
-    ) : CloudNotificationHookEvent {
-        override val isTerminal: Boolean get() = true
-    }
-}
 
 internal suspend fun Notification.toCloudAskHookEvent(agents: AgentReadService): CloudNotificationHookEvent? {
     if (this !is Notification.AskUserCreated) return null
@@ -303,9 +260,10 @@ internal class CloudNotificationHookDispatcher(
         val storage = agents.getAgentStorage(agentId) ?: return null
         return when (event) {
             is CloudNotificationHookEvent.TurnCompleted -> {
-                val message = if (event.message != null) {
+                val cachedMessage = event.message
+                val message = if (cachedMessage != null) {
                     if (storage.currentHead().revertClock != event.revertClock) return null
-                    event.message
+                    cachedMessage
                 } else {
                     storage.getCommitExact(event.commitIndex, expectedRevertClock = event.revertClock)
                         .firstOrNull { it.ordinal == event.ordinal }?.commit as? StableAssistantMessage ?: return null
@@ -354,7 +312,7 @@ private suspend fun executeRemoteHook(
     }
 }
 
-internal suspend fun CloudEnvironmentRuntimeBridge.reportFrontendError(unified: UnifiedSettingsStore, message: String?) {
+internal suspend fun CloudEnvironmentRuntimeBridge.reportFrontendError(unified: PostgresUnifiedSettingsStore, message: String?) {
     require(message == null || (message.length <= 8192 && message.encodeToByteArray().size <= 8192)) {
         "Frontend error message exceeds the permitted size"
     }

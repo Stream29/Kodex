@@ -2,47 +2,22 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.environment.host.runAgentWebSocketSession
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentsession.*
-import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
-import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
+import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
+import io.github.stream29.kodex.acp.backend.AcpClientConfigService
+import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
+import io.github.stream29.kodex.acp.backend.HubAcpEnvironmentBridgeProvider
+import io.github.stream29.kodex.acp.backend.HubAcpEnvironmentUsagePort
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.auth.AuthenticatedAgentCaller
-import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
-import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
-import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
-import io.github.stream29.kodex.cli.settings.SessionTitleSettings
-import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
-import io.github.stream29.kodex.backend.http.globalRejection
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.provider.ProviderManager
-import io.github.stream29.kodex.provider.ProviderOAuth
-import io.github.stream29.kodex.provider.ToolRoutingConfigPort
-import io.github.stream29.kodex.provider.OpenAiSessionTitleGenerator
-import io.github.stream29.kodex.provider.generateImageForCli
-import io.github.stream29.kodex.openai.client.OpenAiLoginClient
-import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient as LoginClient
-import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
-import io.github.stream29.kodex.mcp.impl.McpManagerImpl
-import io.github.stream29.kodex.mcp.impl.RemoteMcpService
-import io.github.stream29.kodex.mcp.impl.remoteMcpService
-import io.github.stream29.kodex.mcp.impl.McpLogin
-import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
-import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
-import io.github.stream29.kodex.rpc.models.BackendSettings
-import io.github.stream29.kodex.rpc.models.OAuthTarget
-import io.github.stream29.kodex.rpc.models.Notification
-import kotlin.time.Clock
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.channels.BufferOverflow
+import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
+import io.github.stream29.kodex.agentsession.*
+import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
+import io.github.stream29.kodex.agentsession.contract.getAgentAncestry
+import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.scanUnclosedTurnAgents
 import io.github.stream29.kodex.agentstorage.postgres.settleAgentStop
@@ -54,29 +29,75 @@ import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
 import io.github.stream29.kodex.agentturn.core.TurnWakeupWorker
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
+import io.github.stream29.kodex.app.backend.persistence.CloudAgentCliHostLiveness
+import io.github.stream29.kodex.app.backend.persistence.CloudCommandAdmission
+import io.github.stream29.kodex.app.backend.persistence.CloudStorage
+import io.github.stream29.kodex.app.backend.persistence.CloudTurnStreaming
+import io.github.stream29.kodex.app.backend.persistence.PostgresAcpClientConfigStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresAdminUserStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresDeviceAuthStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentShellStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresOAuthAttemptStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresPasskeyStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresProviderStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
+import io.github.stream29.kodex.app.backend.persistence.RedisAgentCliCredentialStore
+import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentTerminalStore
+import io.github.stream29.kodex.app.backend.persistence.authRevocationPublisher
+import io.github.stream29.kodex.app.backend.persistence.handleCloudTurnWakeup
+import io.github.stream29.kodex.app.backend.persistence.listenForAuthRevocations
+import io.github.stream29.kodex.app.backend.persistence.openCloudStorage
+import io.github.stream29.kodex.app.backend.persistence.sealAndInspectPostgresAgentSnapshot
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliDrain
 import io.github.stream29.kodex.cli.server.core.CliMediaGateway
 import io.github.stream29.kodex.cli.server.core.DaemonCliMediaFiles
 import io.github.stream29.kodex.cli.server.core.createCliCoreEngine
 import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
+import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.cli.server.streaming.CliEventWaits
-import io.github.stream29.kodex.tool.requestuserinput.AskWaits
-import io.github.stream29.kodex.eventbus.postgres.AskAttachmentWriter
 import io.github.stream29.kodex.cli.server.streaming.registerCliAgentSqlCommand
 import io.github.stream29.kodex.cli.server.streaming.registerCliAskWaitCommands
 import io.github.stream29.kodex.cli.server.streaming.registerCliEventAwaitCommand
 import io.github.stream29.kodex.cli.server.streaming.registerCliImageCommand
 import io.github.stream29.kodex.cli.server.streaming.registerCliOAuthCommands
 import io.github.stream29.kodex.cli.server.streaming.registerCliTerminalFollowCommand
+import io.github.stream29.kodex.eventbus.postgres.AskAttachmentWriter
+import io.github.stream29.kodex.tool.requestuserinput.AskWaits
 import io.github.stream29.kodex.auth.AgentPrincipal
 import io.github.stream29.kodex.auth.AuthService
+import io.github.stream29.kodex.auth.AuthenticatedAgentCaller
 import io.github.stream29.kodex.auth.monitorAuthRevocations
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
+import io.github.stream29.kodex.backend.http.globalRejection
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
+import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.environment.host.runAgentWebSocketSession
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
+import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
+import io.github.stream29.kodex.mcp.impl.McpLogin
+import io.github.stream29.kodex.mcp.impl.McpManagerImpl
+import io.github.stream29.kodex.mcp.impl.RemoteMcpService
+import io.github.stream29.kodex.mcp.impl.remoteMcpService
+import io.github.stream29.kodex.openai.client.OpenAiLoginClient
+import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
+import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient as LoginClient
+import io.github.stream29.kodex.provider.OpenAiSessionTitleGenerator
+import io.github.stream29.kodex.provider.ProviderManager
+import io.github.stream29.kodex.provider.ProviderOAuth
+import io.github.stream29.kodex.provider.generateImageForCli
+import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.Notification
+import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.redis.RedisIpAttemptLimiter
@@ -100,22 +121,29 @@ import java.io.File
 import java.sql.Connection
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin as cancelJobAndJoin
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -129,7 +157,6 @@ internal suspend fun <R> withCloudBackendServer(
     protocolVersion: String,
     config: CloudBackendServerConfig,
     database: PostgresDatabase,
-    tokenStore: PostgresDeviceTokenStore,
     createClient: () -> ModelClient,
     checkAdmission: () -> Unit,
     checkRedisReady: suspend () -> Boolean,
@@ -152,32 +179,30 @@ internal suspend fun <R> withCloudBackendServer(
     var storage: CloudStorage? = null
     var failure: Throwable? = null
     try {
-        val settings = PostgresUnifiedSettingsPersistence(database, sharedRedis, config.commandAdmissionNamespace)
-        val unified = UnifiedSettingsStore.open(settings, BackendSettings(
+        val onRevoked = authRevocationPublisher(sharedRedis, config.commandAdmissionNamespace)
+        val tokenStore = PostgresAuthTokenStore(database, onRevoked = onRevoked)
+        val environmentStore = PostgresEnvironmentStore(database, onRevoked = onRevoked)
+        val unified = PostgresUnifiedSettingsStore.open(database, sharedRedis, config.commandAdmissionNamespace, BackendSettings(
             toolRouting = ToolRoutingSettings(), contextSources = AgentContextSourceSettings(),
             newSession = KodexNewSessionSettings(), sessionTitle = SessionTitleSettings(), mcpServers = emptyMap(),
         ))
-        val store = unified.backendStore
         val login = OpenAiLoginClient().also { loginClient = it }
         val api = createClient().also { client = it }
         val providers = ProviderManager(
-            owner, PostgresProviderRepository(database), object : ToolRoutingConfigPort {
-                override val settings = store.settings
-                override suspend fun update(transform: (BackendSettings) -> BackendSettings) = store.update(transform)
-            }, login, api,
+            owner, PostgresProviderStore(database), unified, login, api,
         ).also { providerManager = it; it.start() }
         owner.launch { unified.observeRevisions() }
         val oauth = ProviderOAuth(providers, login)
         val mcpOAuth = owner.DefaultMcpOAuthClient()
-        val configurations = BackendMcpConfigurationStore(store)
-        val remote = owner.remoteMcpService(store.settings, configurations, mcpOAuth, environmentBridge.stdio, PostgresMcpRefresh(settings))
+        val configurations = BackendMcpConfigurationStore(unified)
+        val remote = owner.remoteMcpService(unified.settings, configurations, mcpOAuth, environmentBridge.stdio, unified.mcpRefresh)
             .also { remoteService = it }
         val mcp = owner.McpManagerImpl(store = configurations, service = remote, loginPreparer = mcpOAuth).also { manager = it }
         val mcpLogin = McpLogin(mcp, mcpOAuth)
-        val edits = CloudSettingsEdits(unified, mcp, remote, tokenStore::isMcpStdioEnvironmentAvailable)
+        val edits = CloudSettingsEdits(unified, mcp, remote, environmentStore::isMcpStdioEnvironmentAvailable)
         owner.launch(start = CoroutineStart.UNDISPATCHED) {
-            var previous = store.settings.value.mcpServers
-            store.settings.collect { next ->
+            var previous = unified.settings.value.mcpServers
+            unified.settings.collect { next ->
                 for ((name, configBefore) in previous) {
                     val old = configBefore as? McpServerConfiguration.StreamableHttp ?: continue
                     if (old.oauth == null) continue
@@ -190,8 +215,8 @@ internal suspend fun <R> withCloudBackendServer(
         val dependencies = KodexAgentDependencies(
             client = api,
             modelCatalog = providers.catalog.asDefaultModelCatalogStore(),
-            contextSettings = store.settings.map { ContextSnapshot(it.contextSources) }
-                .stateIn(owner, SharingStarted.Eagerly, ContextSnapshot(store.settings.value.contextSources)),
+            contextSettings = unified.settings.map { ContextSnapshot(it.contextSources) }
+                .stateIn(owner, SharingStarted.Eagerly, ContextSnapshot(unified.settings.value.contextSources)),
             clock = Clock.System,
             turnStore = turnStore,
             providerResolver = { providers.execution.resolveLlmExecutionTarget(it) },
@@ -199,14 +224,69 @@ internal suspend fun <R> withCloudBackendServer(
             resolveResponses = providers.execution::resolveResponses,
             modelResolver = { id, model -> providers.execution.resolveModel(id, model) },
         )
+        val shellStore = PostgresEnvironmentShellStore(database, dependencies.clock)
+        val dispatcher = database.ioDispatcher
+        val acpConfigStore = PostgresAcpClientConfigStore(database.jdbcDataSource)
+        lateinit var sessionStore: PostgresKodexSessionRepository
+        val persistenceScope = CoroutineScope(
+            owner.coroutineContext.minusKey(Job) + SupervisorJob() +
+                (CloudTelemetry.active()?.turnObserver ?: kotlin.coroutines.EmptyCoroutineContext),
+        )
+        val acpEnvironments = HubAcpEnvironmentBridgeProvider(environmentBridge::currentMount)
+        val acpUsage = AcpAccountUsageStore(persistenceScope, acpConfigStore::getClientConfig, HubAcpEnvironmentUsagePort(
+            environmentBridge.getEnvironmentsFlow(), environmentBridge::currentMount, { environmentBridge.currentHub()?.usageProbe },
+        ))
+        val acpClientConfigService = AcpClientConfigService(persistenceScope, acpConfigStore, acpEnvironments, acpUsage)
+        val storageForAgent: suspend (AgentId) -> PostgresAgentStorage = { agentId ->
+            sessionStore.openAgentStorage(agentId) {} ?: throw NoSuchElementException("Agent $agentId does not exist.")
+        }
+        val loadAgentPath: suspend (AgentId) -> List<Int> = { agentId ->
+            val agent = checkNotNull(sessionStore.getAgentRecord(agentId)) { "Missing agent $agentId." }
+            sessionStore.getAgentAncestry(agent).map { it.value }
+        }
+        val shellCatalog = ShellCatalogService(shellStore, shellProbe(environmentBridge::currentHub))
+        val acpBridges = DefaultAcpBridgeRegistry(
+            persistenceScope, acpClientConfigService, acpEnvironments, storageForAgent,
+            injectKodexSystemPrompt = config.injectKodexSystemPrompt,
+            loadAgentPath = loadAgentPath,
+        )
+        val effectiveDependencies = environmentBridge.wrapDependencies(
+            dependencies, acpBridges, loadAgentPath = loadAgentPath,
+            readAgentState = { sessionStore.readAgentState(it) },
+            shellCatalog = shellCatalog,
+        )
         val persistence = openCloudStorage(
-            owner, database, dependencies, checkAdmission, environmentBridge = environmentBridge,
-            injectKodexSystemPromptForAcp = config.injectKodexSystemPrompt, streamPublisher = turnStreaming,
+            persistenceScope, database, effectiveDependencies, checkAdmission, dispatcher, sharedRedis,
+            environments = { environmentBridge.currentHub()?.channel?.inventory?.environmentsFlow?.value.orEmpty() },
+            environmentChanges = environmentBridge.getEnvironmentsFlow(),
+            acpClientConfigService = acpClientConfigService, acpUsage = acpUsage, acpBridges = acpBridges,
+            executionReconfigureHooks = CloudExecutionReconfigureHooks(
+                CloudExecutionTargetValidator(
+                    environmentBridge, acpClientConfigService::getClientConfig,
+                    resolveResponses = { previous, patch -> effectiveDependencies.resolveResponses?.invoke(previous, patch) },
+                    resolveGemini = { config ->
+                        config.takeIf {
+                            effectiveDependencies.geminiProviderResolver?.invoke(it.providerId)
+                                ?.baseModels?.any { model -> model.slug == it.model } == true
+                        }
+                    },
+                ),
+                environmentBridge,
+                acpBridges,
+            ),
+            streamPublisher = turnStreaming,
         ).also { storage = it }
-        val repository = persistence.sessionRepository
+        sessionStore = persistence.sessions
+        val repository: KodexSessionRepository = sessionStore
+        val invocations = InvocationVerifierPort { agentId, invocationId ->
+            val hub = environmentBridge.currentHub() ?: return@InvocationVerifierPort false
+            val liveness = CloudAgentCliHostLiveness(
+                database, hub::activeGeneration, sessionStore.turnStore, acpBridges, environmentBridge.currentTerminalStore(),
+            )
+            hub.agentCliRegistry.hasLiveInvocation(agentId, invocationId, liveness)
+        }
         val admission = CloudAdmission(owner, persistence::ensureAdmission)
         val controls = AgentControlSubmission(agents = repository, store = turnStore, checkAdmission = persistence::ensureAdmission)
-        val invocations = InvocationVerifierPort(persistence.invocationVerifier::isLive)
         val caller = CallerContextPort {
             currentCoroutineContext()[AuthenticatedAgentCaller]?.let { AuthenticatedCaller(it.agentId, it.invocationId) }
         }
@@ -215,9 +295,9 @@ internal suspend fun <R> withCloudBackendServer(
         val sessions = SessionOperations(
             repository, invocations,
             creation = AgentCreationResolver(
-                defaults = { store.settings.value.newSession },
+                defaults = { unified.settings.value.newSession },
                 resolveCatalog = providers.execution::resolveCreationCatalog,
-                acpClientLookup = AcpClientConfigLookup(persistence.acpClientConfigService::getClientConfig),
+                acpClientLookup = AcpClientConfigLookup(acpClientConfigService::getClientConfig),
                 environments = environments,
                 cwdValidator = CwdValidatorPort { id, query ->
                     admission.read { EnvironmentFileSystem.validateDirectory(environmentBridge.currentHub()?.channel, id, query) }
@@ -227,12 +307,11 @@ internal suspend fun <R> withCloudBackendServer(
             catalogChanges = persistence.unifiedSessionCatalogNonce,
             checkAdmission = persistence::ensureAdmission,
             titleGeneration = SessionTitleGenerationConfig(
-                owner, turnStore::listControlsWithVersion, { store.settings.value.sessionTitle },
+                owner, turnStore::listControlsWithVersion, { unified.settings.value.sessionTitle },
                 OpenAiSessionTitleGenerator(api, targetResolver = providers.execution::resolveSessionTitleTarget),
             ),
         )
         val heads = turnStore.asTimelineHeadBus()
-        val acpBridges = persistence.acpBridgeRegistry
         val agent = AgentControlOperations(
             repository, turnStore, controls, streamingReader, invocations, caller, acpBridges, persistence::ensureAdmission,
             environments = environments, headBus = heads, sessionTitles = sessions,
@@ -257,7 +336,7 @@ internal suspend fun <R> withCloudBackendServer(
                 val configureConnector = cloudBackendConnector(config)
                 val namespace = config.commandAdmissionNamespace
                 val bus = sharedRedis.bus
-                val adminStore = CloudAdminStore(database, onRevoked = authRevocationPublisher(sharedRedis, namespace))
+                val adminStore = PostgresAdminUserStore(database, onRevoked = onRevoked)
                 val bootstrapCode = withContext(database.ioDispatcher) {
                     if (adminStore.read() == null) randomUrlSafeToken(24) else null
                 }
@@ -266,6 +345,8 @@ internal suspend fun <R> withCloudBackendServer(
                 val effectiveRegistry = AgentCliCredentialRegistry(RedisAgentCliCredentialStore(sharedRedis, namespace), java.util.UUID.randomUUID().toString())
                 val activeHub = EnvironmentConnectionHub(
                     tokenStore = tokenStore,
+                    environments = environmentStore,
+                    shells = shellStore,
                     config = config.environmentHub,
                     backendUrlProvider = resolvedBackendUrl::get,
                     agentCliRegistry = effectiveRegistry,
@@ -283,7 +364,7 @@ internal suspend fun <R> withCloudBackendServer(
                     clock = activeHub.clock,
                 )
                 val auth = AuthService(
-                    adminStore, tokenStore.tokens, CloudPasskeyStore(database), PostgresDeviceAuthStore(database),
+                    adminStore, tokenStore, PostgresPasskeyStore(database), PostgresDeviceAuthStore(database),
                     activeHub.channel.backendInstanceId.value, bootstrapCode, RedisIpAttemptLimiter(sharedRedis, namespace, "password", 10, 5.minutes),
                 )
                 val previousBridgeDatabase = environmentBridge.currentDatabase()
@@ -321,8 +402,8 @@ internal suspend fun <R> withCloudBackendServer(
                     sharedRedis, config.commandAdmissionNamespace, persistence::ensureAdmission,
                 )
                 val cliBackend = CloudCliBackend(
-                    admission, sessions, persistence.scheduleService, providers, unified, edits, persistence.acpClientConfigService,
-                    persistence.acpAccountUsageStore, persistence.environmentShells, mcp, mcpLogin, agent, asks, repository, remote, api,
+                    admission, sessions, persistence.scheduleService, providers, unified, edits, acpClientConfigService,
+                    acpUsage, shellCatalog, mcp, mcpLogin, agent, asks, repository, remote, api,
                     turnStore, terminalOperations, environmentConnectStore, oauth,
                     resolvedBackendUrl::get, activeHub.clock,
                     environmentBridge,
@@ -428,7 +509,7 @@ internal suspend fun <R> withCloudBackendServer(
                         installCloudBusinessRoutes(businessAuthentication, businessSubscriptions, commandAdmission, access = ::cloudAccess) {
                             registerGlobalDomains(
                                 admission, sessions, persistence.scheduleService, providers, unified, edits,
-                                persistence.acpClientConfigService, persistence.acpAccountUsageStore, persistence.environmentShells,
+                                acpClientConfigService, acpUsage, shellCatalog,
                                 mcp, mcpLogin, oauth, environmentConnectStore, environmentBridge, controls,
                                 persistence.unifiedSessionCatalogNonce, persistence.catalog,
                             )
@@ -542,14 +623,9 @@ internal suspend fun <R> withCloudBackendServer(
                             serverLogger.debug { "business SSE capacity ${businessSubscriptions.snapshot()}" }
                         }
                     }
-                    terminalBridgeJob = startEnvironmentTerminalLeaseReaper(
-                        scope = backgroundScope,
-                        hub = activeHub,
-                        terminalStore = environmentTerminalStore,
-                        events = terminalEvents,
-                        database = database,
-                        clock = activeHub.clock,
-                    )
+                    terminalBridgeJob = environmentTerminalStore.startLeaseReaper(backgroundScope, terminalEvents, database) { env, ref ->
+                        activeHub.dispatchTerminalKill(env, ref)
+                    }
                     unclosedTurnScannerJob = startUnclosedTurnFallbackScanner(backgroundScope, database, turnStore)
                     val activeTurnWatchdog = run {
                         val workerScope = supervisorChildScope().also { turnWorkerScope = it }

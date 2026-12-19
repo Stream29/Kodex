@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.auth.AdminPasswordHash
 import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.auth.EffectiveRequestOrigin
@@ -46,7 +47,7 @@ internal class CliPasswordLoginRequest(
 /** An explicit bearer never falls back to cookie/public access, including on public login endpoints. */
 internal suspend fun ApplicationCall.allowAuthFacadeRequest(
     database: PostgresDatabase,
-    tokenStore: PostgresDeviceTokenStore,
+    tokenStore: PostgresAuthTokenStore,
     agentCliRegistry: AgentCliCredentialRegistry,
     origin: EffectiveRequestOrigin,
     requireOrigin: Boolean = false,
@@ -92,7 +93,7 @@ internal fun Route.installCloudPasswordRoutes(
     config: CloudBackendServerConfig,
     proxies: TrustedProxyAllowlist,
     database: PostgresDatabase,
-    tokenStore: PostgresDeviceTokenStore,
+    tokenStore: PostgresAuthTokenStore,
     registry: AgentCliCredentialRegistry,
     passwordAuth: AuthService,
     backendId: BackendInstanceId,

@@ -1,16 +1,20 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentsession.AgentControlOperations
+import io.github.stream29.kodex.app.backend.persistence.RedisStreamingStore
 import io.github.stream29.kodex.auth.BusinessCredential
 import io.github.stream29.kodex.auth.BusinessCredentialKey
-
-import io.github.stream29.kodex.backend.http.BusinessSseLimitReason
-import io.github.stream29.kodex.backend.http.rejectBusiness
-import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.BusinessSseInFlightBytes
+import io.github.stream29.kodex.backend.http.BusinessSseLimitReason
+import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
-import io.github.stream29.kodex.agentsession.AgentControlOperations
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -26,10 +30,6 @@ import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.time.Clock
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.seconds
 
 internal enum class BusinessSubscriptionEnd(val code: BusinessErrorCode) {
     Revoked(BusinessErrorCode.UNAUTHENTICATED),

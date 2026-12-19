@@ -1,80 +1,76 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.agentsession.readAgentCommits
-import io.github.stream29.kodex.agentsession.SessionOperations
-import io.github.stream29.kodex.agentschedule.ScheduleService
-import io.github.stream29.kodex.provider.ProviderManager
-import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
-import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
-import io.github.stream29.kodex.shell.ShellCatalogService
-import io.github.stream29.kodex.mcp.impl.McpManagerImpl
-import io.github.stream29.kodex.mcp.impl.McpLogin
-import io.github.stream29.kodex.backend.http.globalRejection
-import io.github.stream29.kodex.agentsession.AgentControlOperations
-import io.github.stream29.kodex.agentsession.AskOperations
-import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
-import io.github.stream29.kodex.mcp.impl.RemoteMcpService
-import io.github.stream29.kodex.mcp.contract.McpCatalogTool
-import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.provider.searchForCli
-import io.github.stream29.kodex.terminal.TerminalService
-import io.github.stream29.kodex.environment.host.EnvironmentInventory
-import io.github.stream29.kodex.provider.ProviderOAuth
-import io.github.stream29.kodex.backend.http.rejectBusiness
-import io.github.stream29.kodex.backend.http.CliOAuthResumeTarget
-import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
-
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
-import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
-import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
-import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
-import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.cli.server.core.CliCompactionStatus
-
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.Validation
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.agentschedule.ScheduleService
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentsession.AgentControlOperations
+import io.github.stream29.kodex.agentsession.AgentOperationRejected
+import io.github.stream29.kodex.agentsession.AgentProviderUnavailable
+import io.github.stream29.kodex.agentsession.AskOperations
+import io.github.stream29.kodex.agentsession.SessionOperations
+import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
+import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
+import io.github.stream29.kodex.agentsession.readAgentCommits
 import io.github.stream29.kodex.agentsession.toAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.getStateAt
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
-import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
-import io.github.stream29.kodex.agentturn.contract.TurnState
-import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerChange
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
+import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
 import io.github.stream29.kodex.cli.server.core.CliAgentConfigChange
+import io.github.stream29.kodex.cli.server.core.CliAgentSnapshot
+import io.github.stream29.kodex.cli.server.core.CliCompactionStatus
+import io.github.stream29.kodex.cli.server.core.CliCoreBackend
 import io.github.stream29.kodex.cli.server.core.CliOperationRejected
 import io.github.stream29.kodex.cli.server.core.canBeUnqualifiedCwd
 import io.github.stream29.kodex.cli.server.core.isTombstoneEnvironment
-import io.github.stream29.kodex.cli.server.core.CliAgentSnapshot
-import io.github.stream29.kodex.cli.server.core.CliCoreBackend
 import io.github.stream29.kodex.cli.server.streaming.CliOAuthBackend
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
-import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
+import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.backend.http.CliOAuthResumeTarget
+import io.github.stream29.kodex.backend.http.globalRejection
+import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.env.protocol.CwdEnvironmentMatch
+import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.matchCwdEnvironment
 import io.github.stream29.kodex.env.protocol.parseQualifiedCwd
+import io.github.stream29.kodex.environment.host.EnvironmentInventory
+import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.mcp.impl.McpLogin
+import io.github.stream29.kodex.mcp.impl.McpManagerImpl
+import io.github.stream29.kodex.mcp.impl.RemoteMcpService
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
+import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.provider.ProviderManager
+import io.github.stream29.kodex.provider.ProviderOAuth
+import io.github.stream29.kodex.provider.searchForCli
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
@@ -84,23 +80,25 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
-import io.github.stream29.kodex.agentsession.AgentOperationRejected
-import io.github.stream29.kodex.agentsession.AgentProviderUnavailable
+import io.github.stream29.kodex.shell.ShellCatalogService
+import io.github.stream29.kodex.terminal.TerminalService
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import kotlinx.serialization.json.JsonObject
+import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlin.time.Clock
+import kotlinx.serialization.json.JsonObject
 
 internal class CloudCliBackend(
     private val admission: CloudAdmission,
     private val sessions: SessionOperations,
     private val schedules: ScheduleService,
     private val providers: ProviderManager,
-    private val unified: UnifiedSettingsStore,
+    private val unified: PostgresUnifiedSettingsStore,
     private val edits: CloudSettingsEdits,
     private val acp: AcpClientConfigService,
     private val usage: AcpAccountUsageStore,
@@ -427,7 +425,7 @@ internal class CloudCliBackend(
         admission.run(cancelWithCaller = true) {
             val client = remote.clients.value[serverName]
                 ?: run {
-                    val code = when (unified.backendStore.settings.value.mcpServers[serverName]?.enabled) {
+                    val code = when (unified.settings.value.mcpServers[serverName]?.enabled) {
                         null -> BusinessErrorCode.MCP_SERVER_NOT_FOUND
                         false -> BusinessErrorCode.MCP_SERVER_DISABLED
                         true -> BusinessErrorCode.UNAVAILABLE
@@ -457,7 +455,7 @@ internal class CloudCliBackend(
     override suspend fun refreshProviderModelCatalog(providerId: String) =
         globalOutcome { admission.run { providers.catalog.refreshModelCatalog(providerId) } }
 
-    override suspend fun getSettings() = admission.read { unified.backendStore.settings.value }
+    override suspend fun getSettings() = admission.read { unified.settings.value }
     override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings) =
         globalOutcome { admission.run { edits.updateBackend(expect, update, providers, acp) } }
     override suspend fun getFrontendSettings() = admission.read { unified.current.frontend }

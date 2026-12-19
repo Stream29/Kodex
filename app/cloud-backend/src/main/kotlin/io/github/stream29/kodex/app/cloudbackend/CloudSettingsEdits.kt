@@ -1,13 +1,12 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
+import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
+import io.github.stream29.kodex.app.backend.persistence.UnifiedSettings
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.GlobalOperationRejected
 import io.github.stream29.kodex.backend.http.globalRejection
-import io.github.stream29.kodex.cli.settings.BackendSettingsStore
-import io.github.stream29.kodex.cli.settings.UnifiedSettings
-import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
@@ -30,12 +29,12 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 
 internal class CloudSettingsEdits(
-    private val unified: UnifiedSettingsStore,
+    private val unified: PostgresUnifiedSettingsStore,
     private val mcpManager: McpManagerImpl,
     private val mcpService: RemoteMcpService,
     private val isAvailable: suspend (String) -> Boolean,
 ) {
-    private val settings get() = unified.backendStore.settings
+    private val settings get() = unified.settings
     /** Synchronously projects configured-not-yet-ready servers in the same generation. */
     fun projectedMcpServers(): List<McpManagedServerState> =
         projectMcpServers(
@@ -185,7 +184,7 @@ internal class CloudSettingsEdits(
 
 /** Token refresh and manager edits share the same revision as settings CAS. */
 internal class BackendMcpConfigurationStore(
-    private val store: BackendSettingsStore,
+    private val store: PostgresUnifiedSettingsStore,
 ) : McpConfigurationStore {
     // A retry after completing preparation must see its saved registration, even before
     // collectors have processed the settings publication.

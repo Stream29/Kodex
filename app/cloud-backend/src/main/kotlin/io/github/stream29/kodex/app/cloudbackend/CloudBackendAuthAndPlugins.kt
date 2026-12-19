@@ -2,11 +2,14 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.auth.AgentPrincipal
 import io.github.stream29.kodex.auth.AuthenticatedPrincipal
 import io.github.stream29.kodex.auth.VerifiedBrowserSession
 import io.github.stream29.kodex.auth.readToken
 import io.github.stream29.kodex.auth.resolvePrincipal
+import io.github.stream29.kodex.auth.verifyBrowserSession
+import io.github.stream29.kodex.auth.verifyDeviceToken
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.backend.http.DeviceTokenRecord
 import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
@@ -260,7 +263,7 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
     config: CloudBackendServerConfig,
     trustedProxies: TrustedProxyAllowlist,
     database: PostgresDatabase,
-    tokenStore: PostgresDeviceTokenStore,
+    tokenStore: PostgresAuthTokenStore,
     agentCliRegistry: AgentCliCredentialRegistry,
 ) {
     install(DefaultHeaders) {
@@ -284,7 +287,7 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
                         "Token role ${TokenRole.AgentCli} is forbidden on $AgentConnectWebSocketPath.",
                     )
                 }
-                val tokenContext = withContext(database.ioDispatcher) { tokenStore.tokens.readToken(rawToken) }
+                val tokenContext = withContext(database.ioDispatcher) { tokenStore.readToken(rawToken) }
                 if (tokenContext == null || tokenContext.revokedAt != null) {
                     return@authenticate rejectAuth(HttpStatusCode.Unauthorized, "Invalid or revoked EnvironmentAgent token.")
                 }
@@ -303,7 +306,7 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
 
 internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
     database: PostgresDatabase,
-    tokenStore: PostgresDeviceTokenStore,
+    tokenStore: PostgresAuthTokenStore,
     agentCliRegistry: AgentCliCredentialRegistry,
 ): AuthenticatedPrincipal? = resolveOptionalSessionPrincipal(
     agentCliRegistry,

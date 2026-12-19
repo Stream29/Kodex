@@ -373,7 +373,7 @@ dependencies {
     implementation(project(":agent-schedule"))
     implementation(project(":agent-core-runtime"))
     implementation(project(":agent-core-context"))
-    implementation(project(":app-backend-settings"))
+    api(project(":app-backend-persistence"))
     implementation(project(":acp-contract"))
     implementation(project(":openai-model-catalog"))
     api(project(":auth"))

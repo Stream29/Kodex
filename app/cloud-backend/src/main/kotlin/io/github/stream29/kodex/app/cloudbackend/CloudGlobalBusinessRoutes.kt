@@ -1,36 +1,36 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.agentsession.SessionOperations
-import io.github.stream29.kodex.agentschedule.ScheduleService
-import io.github.stream29.kodex.provider.ProviderManager
-import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
-import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
-import io.github.stream29.kodex.shell.ShellCatalogService
-import io.github.stream29.kodex.mcp.impl.McpManagerImpl
-import io.github.stream29.kodex.mcp.impl.McpLogin
-import io.github.stream29.kodex.backend.http.globalRejection
-import io.github.stream29.kodex.provider.ProviderOAuth
-import io.github.stream29.kodex.environment.host.EnvironmentInventory
-import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
-import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
-import kotlinx.coroutines.flow.Flow
-import io.github.stream29.kodex.backend.http.GlobalOperationRejected
-import io.github.stream29.kodex.environment.host.InvalidEnvironmentConnectRequest
-import io.github.stream29.kodex.backend.http.rejectBusiness
-import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.acp.backend.AcpClientConfigService
+import io.github.stream29.kodex.agentschedule.ScheduleService
+import io.github.stream29.kodex.agentsession.AgentOperationRejected
+import io.github.stream29.kodex.agentsession.SessionOperations
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
-import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
-import io.github.stream29.kodex.eventbus.contract.DynamicEventException
+import io.github.stream29.kodex.app.backend.persistence.InvalidFrontendSettings
+import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSessionCatalog
+import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.cli.settings.InvalidFrontendSettings
+import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.GlobalOperationRejected
+import io.github.stream29.kodex.backend.http.globalRejection
+import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.environment.host.EnvironmentInventory
+import io.github.stream29.kodex.environment.host.InvalidEnvironmentConnectRequest
+import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
+import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
+import io.github.stream29.kodex.eventbus.contract.DynamicEventException
 import io.github.stream29.kodex.mcp.contract.McpOperationRejected
+import io.github.stream29.kodex.mcp.impl.McpLogin
+import io.github.stream29.kodex.mcp.impl.McpManagerImpl
+import io.github.stream29.kodex.provider.ProviderManager
+import io.github.stream29.kodex.provider.ProviderOAuth
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
-import io.github.stream29.kodex.agentsession.AgentOperationRejected
+import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
@@ -38,6 +38,7 @@ import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
 import io.github.stream29.kodex.utils.rpcexception.SessionHasSchedules
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
+import kotlinx.coroutines.flow.Flow
 
 /**
  * Registers Global business HTTP/SSE routes onto [CloudBusinessRoutes].
@@ -47,7 +48,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     sessions: SessionOperations,
     schedules: ScheduleService,
     providers: ProviderManager,
-    unified: UnifiedSettingsStore,
+    unified: PostgresUnifiedSettingsStore,
     edits: CloudSettingsEdits,
     acp: AcpClientConfigService,
     usage: AcpAccountUsageStore,
@@ -109,7 +110,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     unary(G.compareAndSetFrontendSettings) { _, b ->
         globalOutcome { admission.run { edits.compareAndSetFrontendSettings(b.expect, b.update) } }
     }
-    stream(G.getSettingsFlow) { _, _ -> admission.read { unified.backendStore.settings } }
+    stream(G.getSettingsFlow) { _, _ -> admission.read { unified.settings } }
     unary(G.compareAndSetSettings) { _, b -> globalOutcome { admission.run { edits.updateBackend(b.expect, b.update, providers, acp) } } }
     unary(G.reportFrontendError) { _, b -> admission.run { environmentBridge.reportFrontendError(unified, b.message) } }
 

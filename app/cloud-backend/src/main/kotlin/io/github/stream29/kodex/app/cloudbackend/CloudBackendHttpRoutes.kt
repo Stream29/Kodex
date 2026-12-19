@@ -1,6 +1,9 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.app.backend.persistence.CloudMcpOAuthCallbackPath
+import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresOAuthAttemptStore
 import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.auth.PasskeyRelyingParty
 import io.github.stream29.kodex.env.protocol.TokenRole
@@ -74,7 +77,7 @@ internal fun Routing.installCloudHttpRoutes(
     sharedRedis: SharedRedisClient,
     trustedProxies: TrustedProxyAllowlist,
     database: PostgresDatabase,
-    tokenStore: PostgresDeviceTokenStore,
+    tokenStore: PostgresAuthTokenStore,
     agentCliRegistry: AgentCliCredentialRegistry,
     auth: AuthService,
     activeHub: EnvironmentConnectionHub,

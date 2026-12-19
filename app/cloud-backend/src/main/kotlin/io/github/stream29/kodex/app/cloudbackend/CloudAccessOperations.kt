@@ -1,10 +1,11 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.backend.http.DeviceTokenRecord
 import io.github.stream29.kodex.backend.http.DeviceTokenTarget
-import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.rpc.models.AccessDeviceRole
 import io.github.stream29.kodex.rpc.models.AccessDeviceToken
 import io.github.stream29.kodex.rpc.models.AccessPasskey
@@ -19,7 +20,7 @@ import kotlin.time.Duration.Companion.days
 import kotlinx.coroutines.withContext
 
 internal class CloudAccessOperations(
-    private val tokenStore: PostgresDeviceTokenStore,
+    private val tokenStore: PostgresAuthTokenStore,
     private val auth: AuthService,
     private val rateLimitIp: String,
     private val onTokenRevoked: (String) -> Unit,

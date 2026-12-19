@@ -1,6 +1,9 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.app.backend.persistence.credentialOperation
+
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.auth.DeviceAuthPoll
 import io.github.stream29.kodex.auth.EffectiveRequestOrigin
@@ -55,7 +58,7 @@ internal fun Route.installCloudDeviceAuthApi(
     config: CloudBackendServerConfig,
     proxies: TrustedProxyAllowlist,
     database: PostgresDatabase,
-    tokenStore: PostgresDeviceTokenStore,
+    tokenStore: PostgresAuthTokenStore,
     registry: AgentCliCredentialRegistry,
     deviceAuth: AuthService,
 ) {
@@ -109,7 +112,7 @@ internal fun Route.installCloudDeviceApproval(
     config: CloudBackendServerConfig,
     proxies: TrustedProxyAllowlist,
     database: PostgresDatabase,
-    tokenStore: PostgresDeviceTokenStore,
+    tokenStore: PostgresAuthTokenStore,
     registry: AgentCliCredentialRegistry,
     deviceAuth: AuthService,
 ) {

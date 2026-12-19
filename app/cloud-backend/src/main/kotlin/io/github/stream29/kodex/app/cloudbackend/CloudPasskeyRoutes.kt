@@ -1,7 +1,10 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.app.backend.persistence.credentialOperation
+
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.auth.PasskeyRejected
 import io.github.stream29.kodex.auth.PasskeyRelyingParty
@@ -39,7 +42,7 @@ internal fun Route.installCloudPasskeyRoutes(
     config: CloudBackendServerConfig,
     proxies: TrustedProxyAllowlist,
     database: PostgresDatabase,
-    tokenStore: PostgresDeviceTokenStore,
+    tokenStore: PostgresAuthTokenStore,
     registry: AgentCliCredentialRegistry,
     auth: AuthService,
     backendId: BackendInstanceId,

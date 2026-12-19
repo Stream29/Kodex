@@ -1,0 +1,71 @@
+package io.github.stream29.kodex.app.backend.persistence
+
+import io.github.stream29.kodex.auth.sha256Hex
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.utils.redis.CommandAdmissionRedisRoot
+import io.github.stream29.kodex.utils.redis.RedisLuaScript
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.evalLuaScript
+import io.lettuce.core.ScriptOutputType
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
+
+private val noncePattern = Regex("(0|[1-9][0-9]{0,18})\\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+private val reserveNonce = RedisLuaScript(
+    """
+    local t = redis.call('TIME')
+    local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+    local issued = tonumber(ARGV[1])
+    local latest = issued + 120000
+    if now > latest or issued > now + 15000 then return 0 end
+    -- The last admissible millisecond is inclusive. Expire no earlier than its successor.
+    if redis.call('SET', KEYS[1], '1', 'NX', 'PXAT', string.format('%.0f', latest + 1)) then return 1 end
+    return 0
+    """.trimIndent()
+)
+
+public class CloudCommandAdmission(
+    private val redis: SharedRedisClient,
+    private val namespace: String,
+    // Fixture may prevent the HTTP waiter from learning a real Lua result. Never passed wire data.
+    private val awaitReceipt: suspend (Long?) -> Long? = { it },
+) : BusinessCommandAdmission {
+    override suspend fun requireFirst(header: List<String>?) {
+        val nonce = header?.singleOrNull() ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected exactly one command nonce header.")
+        val issued = noncePattern.matchEntire(nonce)?.groupValues?.get(1)?.toLongOrNull()
+            ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Command nonce must contain an issue time and a v4 UUID.")
+        val result = try {
+            withTimeoutOrNull(2.seconds) {
+                val receipt = redis.connectStrings().evalLuaScript<String, String, Long>(
+                    reserveNonce, ScriptOutputType.INTEGER, arrayOf(commandAdmissionKey(namespace, nonce)), arrayOf(issued.toString()),
+                )
+                awaitReceipt(receipt)
+            }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: Exception) {
+            // Unknown even if Redis ran the script. No retry here and no local fallback.
+            throw BusinessRejected(BusinessErrorCode.UNAVAILABLE, BusinessEffect.Unknown,
+                message = "Redis did not confirm command admission.", cause = failure)
+        }
+        when (result) {
+            1L -> Unit
+            0L -> throw BusinessRejected(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED, BusinessEffect.Unknown,
+                message = "Redis rejected the command nonce as duplicate or outside the admission window.")
+            else -> throw BusinessRejected(BusinessErrorCode.UNAVAILABLE, BusinessEffect.Unknown,
+                message = "Command admission returned no valid Redis receipt within 2s.")
+        }
+    }
+}
+
+internal fun commandAdmissionKey(namespace: String, nonce: String): String =
+    "$CommandAdmissionRedisRoot:$namespace:${sha256Hex(nonce)}"
+
+public fun interface BusinessCommandAdmission {
+    public suspend fun requireFirst(header: List<String>?)
+}

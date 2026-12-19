@@ -2,13 +2,6 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.environment.host.EnvironmentAuthPort
-import io.github.stream29.kodex.environment.host.EnvironmentInventory
-import io.github.stream29.kodex.environment.host.RedeemEnrollmentResult
-import io.github.stream29.kodex.environment.host.StoredEnvironmentEnrollment
-import io.github.stream29.kodex.environment.host.posixSingleQuote
-import io.github.stream29.kodex.environment.host.psSingleQuote
-import io.github.stream29.kodex.utils.redis.RedisIpAttemptLimiter
 import io.github.stream29.kodex.env.protocol.EnvironmentCliCore
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
 import io.github.stream29.kodex.env.protocol.EnvironmentCliLauncher
@@ -20,9 +13,10 @@ import io.github.stream29.kodex.env.protocol.EnvironmentConnectUnixScriptPath
 import io.github.stream29.kodex.env.protocol.EnvironmentConnectWindowsScriptPath
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemPath
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemRequest
-import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.utils.redis.SharedRedisClient
-import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
+import io.github.stream29.kodex.environment.host.EnvironmentInventory
+import io.github.stream29.kodex.environment.host.RedeemEnrollmentResult
+import io.github.stream29.kodex.environment.host.posixSingleQuote
+import io.github.stream29.kodex.environment.host.psSingleQuote
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -39,13 +33,6 @@ import io.ktor.server.routing.Routing
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runInterruptible
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.InputStream
 import java.net.URI
@@ -54,8 +41,8 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.net.http.HttpTimeoutException
-import java.nio.file.Files
 import java.nio.file.FileSystemException
+import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
@@ -63,8 +50,13 @@ import java.security.MessageDigest
 import java.time.Duration as JavaDuration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.GZIPInputStream
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.minutes
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 
 internal object CloudBackendBuildInfo {
     val version: String by lazy {
@@ -82,39 +74,6 @@ internal object CloudBackendBuildInfo {
 
 internal fun defaultCliReleaseBaseUrl(): String =
     "https://github.com/Stream29/Kodex/releases/download/v${CloudBackendBuildInfo.version}"
-
-internal class CloudEnvironmentAuth(
-    private val redis: SharedRedisClient,
-    private val tokenStore: PostgresDeviceTokenStore,
-    namespace: String,
-) : EnvironmentAuthPort {
-    private val keyPrefix = "kodex:env-connect:$namespace"
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = true }
-    val rateLimiter = RedisIpAttemptLimiter(redis, namespace, "enrollment", 20, 1.minutes)
-
-    override val backendInstanceId = tokenStore.getBackendInstanceId()
-    override fun isTokenActive(tokenId: String) = tokenStore.isTokenActive(tokenId)
-
-    override suspend fun issueEnrollment(token: String, enrollment: StoredEnvironmentEnrollment, ttl: Duration) {
-        val key = "$keyPrefix:${sha256Hex(token)}"
-        val ttlSeconds = ttl.inWholeSeconds.coerceAtLeast(1L)
-        redis.connectStrings().async().setex(key, ttlSeconds, json.encodeToString(StoredEnvironmentEnrollment.serializer(), enrollment))
-            .awaitRedisCancellable()
-
-    }
-
-    override suspend fun consumeEnrollment(token: String): StoredEnvironmentEnrollment? {
-        val key = "$keyPrefix:${sha256Hex(token)}"
-        val raw = redis.connectStrings().async().getdel(key).awaitRedisCancellable() ?: return null
-        return runCatching { json.decodeFromString(StoredEnvironmentEnrollment.serializer(), raw) }.getOrNull()
-    }
-
-    override suspend fun issueDeviceTokens(environmentId: EnvironmentId, displayName: String): Pair<String, String> =
-        withContext(tokenStore.ioDispatcher) {
-            val (agent, client) = tokenStore.createEnrolledEnvironmentTokens(environmentId, displayName)
-            agent.plaintextToken to client.plaintextToken
-        }
-}
 
 private val ReleaseDiagnosticUrl = Regex("""(?i)https?://[^\s<>"']+""")
 

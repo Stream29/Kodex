@@ -1,26 +1,12 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.backend.http.GlobalOperationRejected
-
-import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
-import io.github.stream29.kodex.backend.http.singleLineDiagnostic
-import io.github.stream29.kodex.backend.http.boundDiagnostic
-import io.github.stream29.kodex.backend.http.BusinessSseLimitReason
-import io.github.stream29.kodex.backend.http.rejectBusiness
-import io.github.stream29.kodex.backend.http.BusinessRejected
-import io.opentelemetry.api.trace.SpanKind
-import io.opentelemetry.api.trace.StatusCode
-import io.opentelemetry.context.Context
-import io.opentelemetry.extension.kotlin.asContextElement
-
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentsession.BackendStopping
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
-import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
-import io.github.stream29.kodex.eventbus.contract.DynamicEventException
-import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
+import io.github.stream29.kodex.app.backend.persistence.BusinessCommandAdmission
 import io.github.stream29.kodex.backend.http.BusinessCacheControl
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -29,8 +15,18 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessMaxUrlBytes
+import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.BusinessSseLimitReason
 import io.github.stream29.kodex.backend.http.BusinessSseWriteTimeout
 import io.github.stream29.kodex.backend.http.BusinessUtf8
+import io.github.stream29.kodex.backend.http.BusinessWireException
+import io.github.stream29.kodex.backend.http.GlobalOperationRejected
+import io.github.stream29.kodex.backend.http.boundDiagnostic
+import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
+import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.backend.http.singleLineDiagnostic
+import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
+import io.github.stream29.kodex.eventbus.contract.DynamicEventException
 import io.github.stream29.kodex.rpc.contract.http.BusinessFrontendErrorMaxTextBytes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
@@ -38,7 +34,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
-import io.github.stream29.kodex.agentsession.BackendStopping
+import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
@@ -47,43 +43,42 @@ import io.ktor.http.content.OutgoingContent
 import io.ktor.server.application.install
 import io.ktor.server.http.HttpRequestLifecycle
 import io.ktor.server.plugins.callid.callId
+import io.ktor.server.request.httpMethod
 import io.ktor.server.request.receiveChannel
 import io.ktor.server.request.uri
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
-import io.ktor.server.request.httpMethod
 import io.ktor.server.response.respondBytes
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.RoutingCall
 import io.ktor.server.routing.route
-import io.ktor.util.toMap
 import io.ktor.util.cio.ChannelWriteException
+import io.ktor.util.toMap
 import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeFully
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.KSerializer
-import io.github.stream29.kodex.backend.http.BusinessWireException
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
+import io.opentelemetry.api.trace.SpanKind
+import io.opentelemetry.api.trace.StatusCode
+import io.opentelemetry.context.Context
+import io.opentelemetry.extension.kotlin.asContextElement
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 private class BusinessResponseInterrupted(cause: Throwable) : Exception(cause)
 
 internal fun interface BusinessAuthenticator {
     suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity
-}
-
-internal fun interface BusinessCommandAdmission {
-    suspend fun requireFirst(header: List<String>?)
 }
 
 internal class CloudBusinessCall(

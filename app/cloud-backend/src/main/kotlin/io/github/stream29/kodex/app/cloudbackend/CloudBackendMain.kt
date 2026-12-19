@@ -2,14 +2,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.auth.AdminPasswordHash
-import io.github.stream29.kodex.auth.CloudTlsConfig
-import io.github.stream29.kodex.auth.validAdminUsername
-import io.github.stream29.kodex.backend.http.DeviceTokenRecord
-import io.github.stream29.kodex.backend.http.IssuedDeviceToken
-import io.github.stream29.kodex.environment.host.PersistedEnvironmentRecord
-import com.github.ajalt.clikt.core.CoreCliktCommand
 import com.github.ajalt.clikt.core.Context
+import com.github.ajalt.clikt.core.CoreCliktCommand
 import com.github.ajalt.clikt.core.UsageError
 import com.github.ajalt.clikt.core.context
 import com.github.ajalt.clikt.core.main as cliktMain
@@ -22,6 +16,8 @@ import com.github.ajalt.clikt.parameters.options.split
 import com.github.ajalt.clikt.parameters.types.int
 import com.github.ajalt.clikt.parameters.types.long
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentsession.BackendStopping
+import io.github.stream29.kodex.agentsession.StreamingContentReader
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
@@ -33,18 +29,32 @@ import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.verifyReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
+import io.github.stream29.kodex.app.backend.persistence.CloudTurnStreaming
+import io.github.stream29.kodex.app.backend.persistence.PostgresAdminUserStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentStore
+import io.github.stream29.kodex.app.backend.persistence.RedisStreamingStore
+import io.github.stream29.kodex.auth.AdminPasswordHash
+import io.github.stream29.kodex.auth.CloudTlsConfig
+import io.github.stream29.kodex.auth.validAdminUsername
+import io.github.stream29.kodex.backend.http.DeviceTokenRecord
+import io.github.stream29.kodex.backend.http.DeviceTokenTarget
+import io.github.stream29.kodex.backend.http.IssuedDeviceToken
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.environment.host.PersistedEnvironmentRecord
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiClientConfig
 import io.github.stream29.kodex.openai.client.OpenAiTransportObserver
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
-import io.github.stream29.kodex.agentsession.StreamingContentReader
-import io.github.stream29.kodex.agentsession.BackendStopping
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTlsConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.days
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.io.files.Path
@@ -53,10 +63,6 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import java.util.UUID
-import java.util.concurrent.CountDownLatch
-import kotlin.time.Clock
-import kotlin.time.Duration.Companion.days
 
 private val cliLogger by lazy { KotlinLogging.logger {} }
 
@@ -224,7 +230,7 @@ internal class UserInitCommand : AdminPasswordCommand(name = "init") {
         val hash = readNewPasswordHash()
         openPostgresDatabase(includeReadOnly = false).use { database ->
             ensureKodexPostgresSchema(database)
-            if (!CloudAdminStore(database).initialize(username, hash)) {
+            if (!PostgresAdminUserStore(database).initialize(username, hash)) {
                 throw UsageError("An administrator already exists; use user reset-password.")
             }
         }
@@ -239,7 +245,7 @@ internal class UserResetPasswordCommand : AdminPasswordCommand(name = "reset-pas
         val hash = readNewPasswordHash()
         openPostgresDatabase(includeReadOnly = false).use { database ->
             requireKodexPostgresSchema(database)
-            if (!CloudAdminStore(database).resetPassword(hash)) {
+            if (!PostgresAdminUserStore(database).resetPassword(hash)) {
                 throw UsageError("No administrator exists; use user init.")
             }
         }
@@ -474,10 +480,6 @@ internal open class ServeCommand(
                             streamKey = wakeupStreamKey,
                         ).use { turnWakeups ->
                             runBlocking {
-                                val tokenStore = PostgresDeviceTokenStore(
-                                    database,
-                                    onRevoked = authRevocationPublisher(sharedRedis, serverConfig.commandAdmissionNamespace),
-                                )
                                 val environmentBridge = CloudEnvironmentRuntimeBridge(
                                     dispatcher = database.ioDispatcher,
                                     sharedRedis = sharedRedis,
@@ -498,7 +500,6 @@ internal open class ServeCommand(
                                         protocolVersion = CloudBackendBuildInfo.version,
                                         config = serverConfig,
                                         database = database,
-                                        tokenStore = tokenStore,
                                         createClient = effectiveCreateClient,
                                         checkAdmission = { if (shutdownSignal.isCompleted) throw BackendStopping() },
                                         checkRedisReady = CloudRedisReadiness(sharedRedis)::check,
@@ -573,13 +574,8 @@ internal class TokenCreateCommand : PostgresCliCommand(name = "create") {
         }
         openPostgresDatabase(includeReadOnly = false).use { database ->
             ensureKodexPostgresSchema(database)
-            val store = PostgresDeviceTokenStore(database)
-            val issued = store.createToken(
-                label = label,
-                role = role,
-                boundEnvironmentId = boundEnvironmentId,
-                expiresAt = expiresAt,
-            )
+            val store = PostgresAuthTokenStore(database)
+            val issued = store.issueToken(null, DeviceTokenTarget(role, label, boundEnvironmentId), expiresAt)
             echo(CliJson.encodeToString(IssuedDeviceToken.serializer(), issued))
         }
     }
@@ -599,8 +595,7 @@ internal class EnvListCommand : PostgresCliCommand(name = "list") {
     override fun run() {
         openPostgresDatabase(includeReadOnly = false).use { database ->
             requireKodexPostgresSchema(database)
-            val store = PostgresDeviceTokenStore(database)
-            val environments = store.listEnvironments()
+            val environments = PostgresEnvironmentStore(database).listEnvironments()
             echo(CliJson.encodeToString(ListSerializer(PersistedEnvironmentRecord.serializer()), environments))
         }
     }
@@ -616,8 +611,7 @@ internal class EnvRevokeCommand : PostgresCliCommand(name = "revoke") {
         val envId = EnvironmentId(environmentId.trim())
         openPostgresDatabase(includeReadOnly = false).use { database ->
             requireKodexPostgresSchema(database)
-            val store = PostgresDeviceTokenStore(database)
-            val revoked = store.revokeEnvironment(envId)
+            val revoked = PostgresEnvironmentStore(database).revokeEnvironmentAndTokens(envId, PostgresAuthTokenStore(database)).first
             echo(
                 CliJson.encodeToString(
                     kotlinx.serialization.json.JsonObject.serializer(),
@@ -637,7 +631,7 @@ internal class TokenListCommand : PostgresCliCommand(name = "list") {
     override fun run() {
         openPostgresDatabase(includeReadOnly = false).use { database ->
             requireKodexPostgresSchema(database)
-            val store = PostgresDeviceTokenStore(database)
+            val store = PostgresAuthTokenStore(database)
             val tokens = store.listTokens()
             echo(CliJson.encodeToString(ListSerializer(DeviceTokenRecord.serializer()), tokens))
         }
@@ -652,7 +646,7 @@ internal class TokenRevokeCommand : PostgresCliCommand(name = "revoke") {
     override fun run() {
         openPostgresDatabase(includeReadOnly = false).use { database ->
             requireKodexPostgresSchema(database)
-            val store = PostgresDeviceTokenStore(database)
+            val store = PostgresAuthTokenStore(database)
             val revoked = store.revokeToken(tokenId)
             echo(
                 CliJson.encodeToString(

@@ -1,9 +1,10 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.terminal.TerminalStore
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.app.backend.persistence.CloudAgentCliHostLiveness
+import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.auth.AgentCliHostLiveness
 import io.github.stream29.kodex.auth.AuthenticatedPrincipal
 import io.github.stream29.kodex.auth.BusinessCredential
@@ -11,9 +12,11 @@ import io.github.stream29.kodex.auth.CallerIdentity
 import io.github.stream29.kodex.auth.classifyCaller
 import io.github.stream29.kodex.auth.isValidAuthority
 import io.github.stream29.kodex.auth.originsMatch
+import io.github.stream29.kodex.auth.verifyBrowserSession
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.terminal.TerminalStore
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.server.request.httpMethod
@@ -40,7 +43,7 @@ internal class CloudBusinessAuthentication(
         config: CloudBackendServerConfig,
         proxies: TrustedProxyAllowlist,
         database: PostgresDatabase,
-        tokens: PostgresDeviceTokenStore,
+        tokens: PostgresAuthTokenStore,
         agentCli: AgentCliCredentialRegistry,
         activeHub: EnvironmentConnectionHub,
         turnStore: TurnStore?,
@@ -48,7 +51,7 @@ internal class CloudBusinessAuthentication(
         terminalStore: TerminalStore,
     ) : this(
         protocolVersion, config, proxies, database, tokens, agentCli,
-        CloudAgentCliHostLiveness(database, activeHub, turnStore, acpBridges, terminalStore),
+        CloudAgentCliHostLiveness(database, activeHub::activeGeneration, turnStore, acpBridges, terminalStore),
     )
 
     constructor(
@@ -56,7 +59,7 @@ internal class CloudBusinessAuthentication(
         config: CloudBackendServerConfig,
         proxies: TrustedProxyAllowlist,
         database: PostgresDatabase,
-        tokens: PostgresDeviceTokenStore,
+        tokens: PostgresAuthTokenStore,
         agentCli: AgentCliCredentialRegistry,
         isLiveHost: AgentCliHostLiveness,
     ) : this(

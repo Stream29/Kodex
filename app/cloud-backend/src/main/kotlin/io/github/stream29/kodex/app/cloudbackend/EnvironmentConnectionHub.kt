@@ -5,27 +5,41 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.acp.backend.AcpShellCommandResult
 import io.github.stream29.kodex.acp.backend.AcpShellExecutionResult
 import io.github.stream29.kodex.acp.backend.AcpUsageProbePort
-import io.github.stream29.kodex.env.protocol.RemoteCallState
-import io.github.stream29.kodex.env.protocol.StdioMcpDispatchAdmission
-import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
-import io.github.stream29.kodex.environment.host.RemoteExecutionResult
-import io.github.stream29.kodex.shell.ShellCatalogService
-import io.github.stream29.kodex.shell.withDetectedShells
-import io.github.stream29.kodex.terminal.TerminalStore
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.mcp.impl.EnvironmentStdioMcpControl
-import io.github.stream29.kodex.mcp.impl.StdioMcpDirectory
+import io.github.stream29.kodex.app.backend.persistence.CloudByteStreams
+import io.github.stream29.kodex.app.backend.persistence.CloudEnvironmentAuth
+import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentShellStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentStore
+import io.github.stream29.kodex.app.backend.persistence.RedisAcpBridges
+import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentCommandStore
+import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentOwnerDirectory
+import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentTerminalStore
+import io.github.stream29.kodex.app.backend.persistence.RedisStdioMcpStore
+import io.github.stream29.kodex.app.backend.persistence.revokeByEnvironment
+import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
+import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.env.protocol.StdioMcpDispatchAdmission
 import io.github.stream29.kodex.environment.host.EnvironmentAuthPort
 import io.github.stream29.kodex.environment.host.EnvironmentChannel
 import io.github.stream29.kodex.environment.host.EnvironmentDiagnostics
 import io.github.stream29.kodex.environment.host.EnvironmentEnvInjector
+import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.EnvironmentHubConfig
 import io.github.stream29.kodex.environment.host.InjectedEnvironment
 import io.github.stream29.kodex.environment.host.OnEnvironmentRevoked
 import io.github.stream29.kodex.environment.host.OnShellsDiscovered
+import io.github.stream29.kodex.environment.host.RemoteExecutionResult
+import io.github.stream29.kodex.mcp.impl.EnvironmentStdioMcpControl
+import io.github.stream29.kodex.mcp.impl.StdioMcpDirectory
+import io.github.stream29.kodex.shell.ShellCatalogService
+import io.github.stream29.kodex.shell.ShellProbePort
+import io.github.stream29.kodex.shell.withDetectedShells
+import io.github.stream29.kodex.terminal.TerminalStore
 import io.github.stream29.kodex.utils.redis.RedisBoundedByteStream
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
@@ -40,7 +54,9 @@ import kotlinx.coroutines.withContext
 
 /** Cloud resources shared by the live environment channel, terminal catalog and ACP workers. */
 public class EnvironmentConnectionHub(
-    private val tokenStore: PostgresDeviceTokenStore,
+    tokenStore: PostgresAuthTokenStore,
+    environments: PostgresEnvironmentStore,
+    shells: PostgresEnvironmentShellStore,
     internal val config: EnvironmentHubConfig = EnvironmentHubConfig(),
     internal val backendUrlProvider: () -> String = { "" },
     internal val clock: Clock = Clock.System,
@@ -53,14 +69,16 @@ public class EnvironmentConnectionHub(
     private val job = SupervisorJob()
     private val auth = CloudEnvironmentAuth(redis, tokenStore, namespace)
     internal val owners = RedisEnvironmentOwnerDirectory(bus, redis, namespace, config.deadTimeoutMillis)
-    internal val acp = RedisAcpBridges(this, CoroutineScope(Dispatchers.Default + job), redis, bus, namespace, replicaId)
-    internal val shellCatalog = ShellCatalogService(tokenStore.shells, shellProbe { this })
+    internal val acp: RedisAcpBridges = RedisAcpBridges(::currentChannel, owners, agentCliRegistry, CoroutineScope(Dispatchers.Default + job), redis, bus, namespace, replicaId)
+    internal val shellCatalog = ShellCatalogService(shells, shellProbe { this })
     private val stateLock = Any()
     internal val stdioMcp: EnvironmentStdioMcpControl = EnvironmentStdioMcpControl(
         stateLock = stateLock,
         transport = ::dispatchStdio,
-        directory = StdioMcpDirectory(RedisStdioMcpStore(this)),
+        directory = StdioMcpDirectory(RedisStdioMcpStore(redis, bus, owners, namespace, replicaId, Throwable::forDiagnosticLog)),
     )
+
+    private fun currentChannel(): EnvironmentChannel = channel
 
     private suspend fun dispatchStdio(
         id: EnvironmentId, operation: EnvironmentOperation, admission: StdioMcpDispatchAdmission,
@@ -71,13 +89,13 @@ public class EnvironmentConnectionHub(
         onStdioDisconnected = stdioMcp::disconnectedLocked,
         onStdioState = stdioMcp::accept,
         admitStdio = stdioMcp::admitsLocked,
-        store = tokenStore.environments,
+        store = environments,
         auth = auth,
         injector = CloudEnvironmentInjector(agentCliRegistry, config, backendUrlProvider, auth),
-        onShellsDiscovered = OnShellsDiscovered { id, shells, default ->
-            tokenStore.shells.updateBlocking(id) { it.withDetectedShells(shells, default) }
+        onShellsDiscovered = OnShellsDiscovered { id, detected, default ->
+            shells.updateBlocking(id) { it.withDetectedShells(detected, default) }
         },
-        onRevoked = OnEnvironmentRevoked(tokenStore::revokeEnvironmentAndCollectTokenIds),
+        onRevoked = OnEnvironmentRevoked { environments.revokeEnvironmentAndTokens(it, tokenStore) },
         owners = owners,
         commands = RedisEnvironmentCommandStore(redis, owners, namespace),
         replicaId = replicaId,
@@ -189,3 +207,46 @@ private class CloudEnvironmentInjector(
         agentCliRegistry.revokeByEnvironment(environmentId, generation)
     }
 }
+
+internal fun shellProbe(currentHub: () -> EnvironmentConnectionHub?): ShellProbePort =
+    ShellProbePort { environmentId ->
+        val hub = currentHub()
+            ?: rejectBusiness(
+                BusinessErrorCode.UNAVAILABLE,
+                "Environment hub is unavailable; cannot refresh shells for '${environmentId.value}'.",
+            )
+        when (val outcome = hub.channel.dispatchCall(environmentId, EnvironmentOperation.ProbeShells)) {
+            is RemoteCallState.Succeeded -> {
+                val probed = outcome.result as? EnvironmentOperationResult.ShellsProbed
+                    ?: throw BusinessRejected(
+                        BusinessErrorCode.INTERNAL,
+                        BusinessEffect.NotApplied,
+                        message = "Unexpected ProbeShells result type: ${outcome.result::class.simpleName}.",
+                    )
+                probed
+            }
+            is RemoteCallState.FailedToolError -> throw BusinessRejected(
+                BusinessErrorCode.UNAVAILABLE,
+                BusinessEffect.NotApplied,
+                message = "Failed to probe shells on environment '${environmentId.value}': ${outcome.message}",
+            )
+            is RemoteCallState.FailedNotDispatched -> throw BusinessRejected(
+                BusinessErrorCode.UNAVAILABLE,
+                BusinessEffect.NotApplied,
+                message = "Environment '${environmentId.value}' is unavailable for shell refresh (${outcome.reason}): ${outcome.message}",
+            )
+            is RemoteCallState.FailedDisconnectedUnknownOutcome -> throw BusinessRejected(
+                BusinessErrorCode.UNAVAILABLE,
+                BusinessEffect.Unknown,
+                message = "Environment '${environmentId.value}' disconnected during shell refresh: ${outcome.message}",
+            )
+            is RemoteCallState.CancelledByBackend -> throw BusinessRejected(
+                BusinessErrorCode.UNAVAILABLE,
+                BusinessEffect.NotApplied,
+                message = "Shell refresh for environment '${environmentId.value}' was cancelled: ${outcome.reason ?: "cancelled"}",
+            )
+        }
+    }
+
+public typealias AgentCliHostKey = io.github.stream29.kodex.rpc.models.AgentCliHostKey
+public typealias AgentCliCredentialRegistry = io.github.stream29.kodex.auth.AgentCliCredentialRegistry
