@@ -50,13 +50,13 @@ private val awaits: List<PendingAwaitRecord> = listOf(
 
 private val matrix = mapOf(
     AgentStateSnapshot(AgentStateValue.Empty) to emptyList(),
-    AgentStateSnapshot(AgentStateValue.Resuming, canResume = true, canCompact = true) to listOf(Resume, Compact),
-    AgentStateSnapshot(AgentStateValue.Completed.Success, canCompact = true) to listOf(Compact),
+    AgentStateSnapshot(AgentStateValue.Resuming, canResume = true, canCompact = true) to listOf(Resume, Compact, CompactAndResume),
+    AgentStateSnapshot(AgentStateValue.Completed.Success, canCompact = true) to listOf(Compact, CompactAndResume),
     AgentStateSnapshot(AgentStateValue.Completed.Failure("error", false), canResume = true) to listOf(Resume),
     AgentStateSnapshot(AgentStateValue.ToolPending(listOf(PendingReadMedia(
         "media-1", arguments = ReadMediaToolArguments(path = "/tmp/example.png"),
-    ))), canResume = true) to listOf(Resume, ClearPending),
-) + awaits.associate { AgentStateSnapshot(AgentStateValue.AwaitPending(listOf(it))) to listOf(ClearPending) }
+    ))), canResume = true) to listOf(Resume, ClearPending, ClearPendingAndResume),
+) + awaits.associate { AgentStateSnapshot(AgentStateValue.AwaitPending(listOf(it))) to listOf(ClearPending, ClearPendingAndResume) }
 
 val agentRuntimeControlTest by testSuite {
     matrix.forEach { (state, expected) ->
@@ -71,16 +71,16 @@ val agentRuntimeControlTest by testSuite {
     test("only the Cancelling phase of an active turn is cancelling") {
         assertFalse(TurnState.NotActive.isCancelling())
         val phases = listOf(TurnPhase.Running, TurnPhase.RequestLlm(), TurnPhase.ExecuteTool,
-            TurnPhase.Compacting, TurnPhase.Cancelling)
+            TurnPhase.Compacting, TurnPhase.Cancelling())
         for (phase in phases) {
             val active = TurnState.Active(TurnLeaseId("test-lease"), TurnClock(1), phase)
-            assertEquals(phase == TurnPhase.Cancelling, active.isCancelling(), phase.toString())
+            assertEquals(phase is TurnPhase.Cancelling, active.isCancelling(), phase.toString())
         }
     }
     test("composer projects all ten idle, running and cancelling truth-table rows") {
         val idle = TurnState.NotActive
         val running = TurnState.Active(TurnLeaseId("test-lease"), TurnClock(1), TurnPhase.Running)
-        val cancelling = running.copy(phase = TurnPhase.Cancelling)
+        val cancelling = running.copy(phase = TurnPhase.Cancelling())
         val ready = AgentCoreSyncState.Ready
         val notReady = AgentCoreSyncState.entries.filter { it != ready }
         val blank = ComposerState(ComposerOwnerId("agent-1"), text = " \t\n")
