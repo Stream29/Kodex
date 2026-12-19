@@ -68,6 +68,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -94,11 +95,21 @@ internal class BuiltInSessionCore(
         val published: AgentSnapshotResult? = null,
         val publishedWindowHead: TimelineHead? = null,
         val open: AgentSnapshotResult.Open? = null,
+        // A50 also invalidates unversioned ACP options. A read covers only frames seen at start.
+        val arrivals: Long = 0,
+        val covered: Long = 0,
         val round: Round? = null,
         val disconnected: AgentCoreSyncState = AgentCoreSyncState.Reconnecting,
     ) {
         val publishedDerivedHead get() = published?.head
         val head = observedHead.newest(publishedDerivedHead).newest(publishedWindowHead)
+        val refreshTarget: TimelineHead? get() {
+            val derived = published ?: return null
+            val target = head ?: return null
+            if (observedHead?.revertClock != target.revertClock) return null
+            val acpDirty = derived.core.settings.runner is AgentRunnerSettings.Acp && arrivals > covered
+            return target.takeIf { it != derived.head || acpDirty }
+        }
         val writableRound get() = round?.takeIf {
             !it.failure.isCompleted && observedHead != null &&
                 observedHead.revertClock == head?.revertClock &&
@@ -175,11 +186,11 @@ internal class BuiltInSessionCore(
     val acpConfigOptions = publishedCore.projectState { it?.core?.acpConfigOptions.orEmpty() }
     val state = publishedCore.projectState { checkNotNull(it).core.state }
     val settings = publishedCore.projectState { checkNotNull(it).core.settings }
-    val askUserUpdates = publishedCore.projectState { checkNotNull(it).core.ask }
-    val askUserTrackUpdates = publishedCore.projectState {
-        val observed = checkNotNull(it)
-        AskUserTrackSnapshot(observed.head.revertClock, observed.core.ask)
+    val askUserTrackUpdates = projections.projectState { current ->
+        val clock = checkNotNull(current.head).revertClock
+        AskUserTrackSnapshot(clock, current.published?.takeIf { it.head.revertClock == clock }?.core?.ask)
     }
+    val askUserUpdates = askUserTrackUpdates.projectState { it.snapshot }
     val pendingAskUser = askUserUpdates.projectState { snapshot ->
         snapshot?.entries?.filter(AskUserEntry::isPending)?.minByOrNull(AskUserEntry::askId)
     }
@@ -278,7 +289,8 @@ internal class BuiltInSessionCore(
                 if (!initialized.isCompleted && opening == null) {
                     opening = async {
                         try {
-                            refreshSnapshot()
+                            openSnapshot()
+                            initialized.complete(Unit)
                             null
                         } catch (cancelled: CancellationException) {
                             throw cancelled
@@ -287,12 +299,17 @@ internal class BuiltInSessionCore(
                         }
                     }
                 }
+                val round = Round()
+                val attempt = async { runRound(outage, recovering, round) }
                 val cold = opening
-                val attempt = async { runRound(outage, recovering, cold) }
+                val watching = cold?.let {
+                    launch { it.await()?.let { failure -> round.failure.complete(failure) } }
+                }
                 val result = select<Pair<RoundFailure, Boolean>?> {
                     expired.onAwait { null }
                     attempt.onAwait { it }
                 }
+                watching?.cancel()
                 if (result == null) {
                     attempt.cancel()
                     break
@@ -334,40 +351,51 @@ internal class BuiltInSessionCore(
     private suspend fun runRound(
         outage: RpcOutage,
         recovering: Boolean,
-        opening: Deferred<RoundFailure?>?,
+        round: Round,
     ): Pair<RoundFailure, Boolean> = coroutineScope {
-        val round = Round()
         val haveHead = CompletableDeferred<Unit>()
         val haveTurn = CompletableDeferred<Unit>()
         val haveQueue = CompletableDeferred<Unit>()
-        var cold = opening
         val derivedScheduler = createTrailingRefreshScheduler(
             scope = this,
             window = derivedRefreshWindow,
-            initialDirty = cold != null,
         ) {
+            val current = projections.value
+            val target = current.refreshTarget ?: return@createTrailingRefreshScheduler
+            if (round.failure.isCompleted) return@createTrailingRefreshScheduler
             try {
-                val initial = cold
-                if (initial != null) {
-                    cold = null
-                    initial.await()?.let { round.failure.complete(it) }
-                } else {
-                    refreshSnapshot(round)
+                val result = runtime.snapshot(agentId, AgentSnapshotQuery.Core(target))
+                currentCoroutineContext().ensureActive()
+                if (round.failure.isCompleted) return@createTrailingRefreshScheduler
+                check(result is AgentSnapshotResult.Core && result.head == target)
+                projections.update { latest ->
+                    latest.checkGeneration(target)
+                    latest.copy(published = result, covered = maxOf(latest.covered, current.arrivals))
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                round.failure.complete(RoundFailure("state snapshot", failure))
+                if (!failure.isHeadMismatch()) {
+                    round.failure.complete(RoundFailure("state snapshot", failure))
+                    return@createTrailingRefreshScheduler
+                }
+                // A higher index in the rejected generation is not evidence of a new branch.
+                val rejected = target.revertClock.value
+                if (checkNotNull(projections.value.head).revertClock.value > rejected) return@createTrailingRefreshScheduler
+                val calibrated = withTimeoutOrNull(HeadCalibrationWait) {
+                    projections.first { (it.observedHead?.revertClock?.value ?: rejected) > rejected }
+                }
+                if (calibrated == null) {
+                    round.failure.complete(RoundFailure("state snapshot", BusinessCallException(
+                        BusinessCallFailure.Transient, "A67", "Snapshot generation changed", failure,
+                    )))
+                }
             }
         }
         launch {
-            // No new At while A50 is behind a newer Open/Window generation.
+            // Re-evaluate after every publication, including Open and A68, and on round entry.
             haveHead.await()
-            projections.projectState { current ->
-                current.head?.takeIf {
-                    current.observedHead?.revertClock == it.revertClock && current.publishedDerivedHead != it
-                }
-            }.collect { if (it != null) derivedScheduler.requestRefresh() }
+            projections.collect { if (it.refreshTarget != null) derivedScheduler.requestRefresh() }
         }
         launch {
             haveHead.await()
@@ -409,17 +437,13 @@ internal class BuiltInSessionCore(
             projections.update { previous ->
                 previous.copy(
                     observedHead = previous.observedHead.newest(it),
+                    arrivals = previous.arrivals + 1,
                     publishedWindowHead = previous.publishedWindowHead?.takeUnless { window ->
                         window.revertClock.value < it.revertClock.value
                     },
                 )
             }
             if (it.revertClock == projections.value.observedHead?.revertClock) haveHead.complete(Unit)
-            // ACP can change without committing history, including while opening or disconnected.
-            val published = projections.value.published
-            if (published == null || (published.head == it && published.core.settings.runner is AgentRunnerSettings.Acp)) {
-                derivedScheduler.requestRefresh()
-            }
         }
         val failure = round.failure.await()
         derivedScheduler.close()
@@ -430,45 +454,27 @@ internal class BuiltInSessionCore(
         failure to round.healthy
     }
 
-    private suspend fun refreshSnapshot(round: Round? = null) {
-        repeat(2) { attempt ->
-            if (round?.failure?.isCompleted == true) return
-            val current = projections.value
-            val target = current.head
-            val query = when {
-                current.open == null -> AgentSnapshotQuery.Open(initialWindow)
-                target == null -> return
-                target == current.publishedDerivedHead && current.published?.core?.settings?.runner !is AgentRunnerSettings.Acp -> return
-                current.observedHead?.revertClock != target.revertClock -> return
-                else -> AgentSnapshotQuery.Core(target)
-            }
+    private suspend fun openSnapshot() {
+        val query = AgentSnapshotQuery.Open(initialWindow)
+        var retried = false
+        while (true) {
+            val captured = projections.value.arrivals
             try {
                 val result = runtime.snapshot(agentId, query)
                 currentCoroutineContext().ensureActive()
-                if (round?.failure?.isCompleted == true) return
-                when (query) {
-                    is AgentSnapshotQuery.Open -> check(result is AgentSnapshotResult.Open)
-                    is AgentSnapshotQuery.Core -> check(result is AgentSnapshotResult.Core && result.head == query.atHead)
-                }
+                check(result is AgentSnapshotResult.Open)
                 projections.update { latest ->
-                    latest.checkGeneration(result.head)
-                    if (result is AgentSnapshotResult.Open) {
-                        latest.acceptWindow(result.head).copy(open = result, published = result)
-                    } else {
-                        latest.copy(published = result)
-                    }
+                    latest.acceptWindow(result.head).copy(
+                        open = result, published = result, covered = maxOf(latest.covered, captured),
+                    )
                 }
-                initialized.complete(Unit)
                 return
             } catch (failure: Exception) {
-                if (!failure.isHeadMismatch()) throw failure
-                if (query is AgentSnapshotQuery.Open && (query.window as? InitialWindow.Around)?.expectedClock != null) {
-                    throw failure
-                }
-                if (attempt != 0) {
-                    if (round != null && target != projections.value.head) return // A newer signal owns the trailing read.
+                if (!failure.isHeadMismatch() || (initialWindow as? InitialWindow.Around)?.expectedClock != null) throw failure
+                if (retried) {
                     throw BusinessCallException(BusinessCallFailure.Transient, "A67", "Snapshot generation changed", failure)
                 }
+                retried = true
             }
         }
     }
@@ -504,6 +510,7 @@ internal class SessionRecoveryBackoff(
 }
 
 private val DefaultDerivedRefreshWindow: Duration = 120.milliseconds
+private val HeadCalibrationWait = 500.milliseconds
 
 private fun Throwable.isHeadMismatch(): Boolean = when (this) {
     is RevertClockMismatchException, is CacheNonceMismatch -> true

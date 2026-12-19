@@ -73,6 +73,27 @@ val webAskFocusTest by testSuite {
         live = RequestUserInputState.Idle
         assertFalse(blur.depart())
     }
+    test("a mounted editable or submitted Ask survives reconnect but not an overlay") {
+        val host = SceneFocusHost(null)
+        val scene = SceneFocusScope(host)
+        host.enter(scene)
+        for (submitted in listOf(false, true)) for (obscured in listOf(false, true)) {
+            val owner = WebAskFocusOwner()
+            var live: RequestUserInputState = pending
+            val ask = WebAskFocus(scene) { live }
+            owner.mount(ask)
+            owner.update(obscured = false, ready = true)
+            ask.focusChanged(true)
+            if (submitted) ask.submit { live = pending.copy(submission = RequestUserInputSubmissionState.Accepted) }
+            owner.update(obscured, ready = false)
+            assertSame(ask, owner.mountedAsk)
+            owner.update(obscured = false, ready = true)
+            live = RequestUserInputState.Idle
+            owner.unmount(ask)
+            assertEquals(!obscured, owner.consume(ask) && ask.canReturn())
+            assertFalse(owner.consume(ask))
+        }
+    }
     test("native editor hands a connected textarea to canvas across a Compose generation change") {
         val container = document.createElement("div") as HTMLElement
         val canvas = document.createElement("canvas") as HTMLElement

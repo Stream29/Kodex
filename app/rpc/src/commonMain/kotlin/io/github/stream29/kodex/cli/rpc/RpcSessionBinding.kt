@@ -97,11 +97,12 @@ internal class RpcSessionBinding private constructor(
     internal val timelineControls: AgentTimelineControls = agent.timelineControls
     internal val askUserUpdates = core.askUserUpdates
     internal val askUserTrackUpdates = core.askUserTrackUpdates
+    internal val pendingAskUser = core.pendingAskUser
     val environmentTerminals: StateFlow<Map<EnvironmentTerminalRef, EnvironmentTerminalSummary>> =
         terminalSnapshot.projectState { it.sessions }
     internal fun observeStreamingContent(cursor: StreamingCursor) = agent.subscriptions.observeStreamingContent(cursor)
     internal suspend fun submitAskUserAnswer(askId: AskId, request: BusinessRequests.SubmitAnswer) =
-        command { agent.submitAskUserAnswer(askId, request) }
+        command(requiresCore = false) { agent.submitAskUserAnswer(askId, request) }
     internal suspend fun admitSubmit(request: TurnControlRequests.Submit) = command { agent.admitSubmit(request) }
     val llmRequestMeta: StateFlow<LlmRequestMeta?> = publishedCore.projectState { it?.core?.llmRequestMeta }
     val tokenCount: StateFlow<LlmRequestMeta?> = llmRequestMeta
