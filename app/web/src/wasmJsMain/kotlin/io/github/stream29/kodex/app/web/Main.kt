@@ -37,6 +37,7 @@ import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
 import io.github.stream29.kodex.rpc.browser.CloudSessionException
 import io.github.stream29.kodex.rpc.browser.CloudSessionStatus
 import io.github.stream29.kodex.rpc.browser.withCloudBrowserBusinessClient
+import io.github.stream29.kodex.rpc.client.http.withFailureObserver
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreLocation
 import io.github.stream29.kodex.utils.localstorage.openClientLocalStore
@@ -44,6 +45,7 @@ import kotlinx.browser.document
 import kotlinx.browser.window
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.await
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
@@ -54,6 +56,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.w3c.dom.HTMLElement
 import org.w3c.dom.events.Event
@@ -91,6 +94,8 @@ internal val LocalClientLocalStore = staticCompositionLocalOf<ClientLocalStore> 
 internal fun openWebClientLocalStore(): ClientLocalStore = openClientLocalStore(ClientLocalStoreLocation.Default)
 
 public actual fun main(args: Array<String>) {
+    val protocolVersion = GeneratedKodexApplicationVersion
+    registerBrowserProtocol(protocolVersion)
     markBrowserAppAwaitingReady()
     observeSkikoReadiness(
         promise = awaitSkiko,
@@ -102,7 +107,6 @@ public actual fun main(args: Array<String>) {
                     val app = document.getElementById("kodex-app") as HTMLElement
                     ensureBrowserRendererFailureListener()
                     markBootAppMounted()
-                    val protocolVersion = GeneratedKodexApplicationVersion
                     ComposeViewport(app) {
                         val host = remember { BrowserCloudHost(protocolVersion) }
                         WithBrowserViewportFocusHost("kodex-app") {
@@ -131,6 +135,8 @@ internal interface CloudBrowserHost {
     fun isSessionGenerationCurrent(generation: Int): Boolean = true
     fun onSignOutStarted() {}
     fun onSessionRevoked() {}
+    fun requestUpdateCheck(conflict: Boolean) {}
+    suspend fun saveBeforeWorkspaceExit() {}
     fun onWorkspaceActive(
         active: Boolean,
         onBfCacheExpire: ((String) -> Unit)? = null,
@@ -157,6 +163,13 @@ internal class CloudWorkspace(
 internal class TemporaryBrowserSessionFailure(message: String) : CloudSessionException(message)
 internal class ReleaseMismatchSessionFailure(message: String) : CloudSessionException(message)
 internal class ProtocolConflictSessionFailure(message: String) : CloudSessionException(message)
+
+// Busy operations and business deadlines can be retryable without a connection outage.
+private fun Throwable.isConnectionOutage(): Boolean = when ((this as? BusinessCallException)?.reportedError?.code) {
+    null -> isRetryableFrontendReadFailure()
+    BusinessErrorCode.UNAVAILABLE -> true
+    else -> false
+}
 
 private class BrowserCloudHost(private val protocolVersion: String) : CloudBrowserHost {
     private var lastSessionGeneration: Int = 0
@@ -194,6 +207,14 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
         revokeBrowserSessionUi()
     }
 
+    override fun requestUpdateCheck(conflict: Boolean) {
+        requestBrowserUpdateCheck(conflict)
+    }
+
+    override suspend fun saveBeforeWorkspaceExit() {
+        saveBrowserWorkspaceBeforeExit().await()
+    }
+
     override fun onWorkspaceActive(
         active: Boolean,
         onBfCacheExpire: ((String) -> Unit)?,
@@ -218,9 +239,17 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
 
     override suspend fun withWorkspace(show: suspend (CloudWorkspace) -> Unit) {
         withCloudBrowserBusinessClient(protocolVersion) { http ->
+            // Subscriptions can reconnect without ever unwinding withWorkspace.
+            val observed = http.withFailureObserver { failure ->
+                if (failure.isConnectionOutage()) requestUpdateCheck(conflict = false)
+            }
             withFrontendApplication(
-                httpFrontendServices(http, onlineWakeups, environmentFiles = { global, observer ->
-                    BrowserEnvironmentFilesPort(global, BrowserEnvironmentFileContent(protocolVersion, observer))
+                httpFrontendServices(observed, onlineWakeups, environmentFiles = { global, observer ->
+                    val content = BrowserEnvironmentFileContent(protocolVersion, observer = { failure ->
+                        if (failure.isConnectionOutage()) requestUpdateCheck(conflict = false)
+                        observer(failure)
+                    })
+                    BrowserEnvironmentFilesPort(global, content)
                 }),
             ) { app ->
                 show(CloudWorkspace(
@@ -326,6 +355,7 @@ internal fun CloudBrowserApplication(
                 if (status.businessProtocol != protocolVersion) {
                     tokenLabel = null
                     host.onSessionRevoked()
+                    host.requestUpdateCheck(conflict = true)
                     message = protectBrowserDiagnostic(
                         "Cloud backend business protocol (${status.businessProtocol}) is incompatible with this Web client ($protocolVersion).",
                     )
@@ -423,12 +453,19 @@ internal fun CloudBrowserApplication(
                                 }
                             }
                         } finally {
-                            // Imperative frameless close barrier: unregister flush hook, await controllerJob, then close store.
-                            host.onWorkspaceActive(false, null, null)
-                            barrier.beginAsyncClose()
-                            activeWorkspace = null
-                            tokenLabel = null
-                            barrier.closeAndAwait()
+                            try {
+                                // An upgrade cancels this scope before the outer catch sees UPGRADE_REQUIRED.
+                                // Keep the real flush bridge registered through the shell's bounded receipt wait.
+                                if (exitReason == null) {
+                                    withContext(NonCancellable) { host.saveBeforeWorkspaceExit() }
+                                }
+                            } finally {
+                                host.onWorkspaceActive(false, null, null)
+                                barrier.beginAsyncClose()
+                                activeWorkspace = null
+                                tokenLabel = null
+                                barrier.closeAndAwait()
+                            }
                         }
                     }
                     null
@@ -444,12 +481,12 @@ internal fun CloudBrowserApplication(
                         }
                         else -> {
                             transientUnavailable = failure is TemporaryBrowserSessionFailure || failure.isRetryableFrontendReadFailure()
+                            if (failure.isConnectionOutage()) host.requestUpdateCheck(conflict = false)
                             failure.browserDiagnostic()
                         }
                     }
                 } finally {
                     activeWorkspace = null
-                    host.onWorkspaceActive(false, null, null)
                     tokenLabel = null
                 }
 
@@ -514,6 +551,12 @@ internal fun CloudBrowserApplication(
                 (failure as? BusinessCallException)?.reportedError?.code == BusinessErrorCode.UPGRADE_REQUIRED
             if (reload) {
                 host.onSessionRevoked()
+            }
+            // Session conflicts and TemporaryBrowserSessionFailure already signalled in workspaceSession().
+            if (failure is BusinessCallException && failure.reportedError?.code == BusinessErrorCode.UPGRADE_REQUIRED) {
+                host.requestUpdateCheck(conflict = true)
+            } else if (failure.isConnectionOutage()) {
+                host.requestUpdateCheck(conflict = false)
             }
             transientUnavailable = failure is TemporaryBrowserSessionFailure || failure.isRetryableFrontendReadFailure()
             message = listOfNotNull(workspaceFailure, failure.browserDiagnostic()).joinToString("\n")
@@ -654,6 +697,15 @@ private external fun observeSkikoReadiness(
     onReady: () -> Unit,
     onError: (JsAny?) -> Unit,
 )
+
+@JsFun("(protocol) => { globalThis.kodexBrowserAuth?.registerProtocol?.(protocol); }")
+private external fun registerBrowserProtocol(protocol: String)
+
+@JsFun("(conflict) => { globalThis.kodexBrowserAuth?.requestUpdateCheck?.(conflict); }")
+private external fun requestBrowserUpdateCheck(conflict: Boolean)
+
+@JsFun("() => globalThis.kodexBrowserAuth?.saveBeforeWorkspaceExit?.() ?? Promise.resolve(null)")
+private external fun saveBrowserWorkspaceBeforeExit(): Promise<JsAny?>
 
 @JsFun("() => { globalThis.kodexBrowserAuth?.markAppAwaitingReady?.(); }")
 private external fun markBrowserAppAwaitingReady()
