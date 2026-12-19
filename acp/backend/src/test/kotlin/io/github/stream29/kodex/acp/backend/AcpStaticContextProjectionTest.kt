@@ -66,4 +66,31 @@ class AcpStaticContextProjectionTest {
         assertTrue("--file [<env>:]<path>" in rendered)
         assertTrue("kodex agent sql (--schema | --query <SQL> | --file [<env>:]<path>)" in rendered)
     }
+
+    @Test
+    fun systemPromptAppendGuidesStructuredKodexAskAndDisablesNativeQuestionTools() {
+        val rendered = renderAcpSystemPromptAppend(listOf(1))
+        assertTrue("use `kodex ask create` instead of asking only in plain text" in rendered)
+        assertTrue("Do not use the ACP host's native question tools (such as `ask_question`)" in rendered)
+        assertTrue("`/artifact`" in rendered)
+        assertTrue("Use `--wait` when you need the answer directly in the shell call." in rendered)
+        assertTrue("omit `--wait` and use `kodex event await`" in rendered)
+        assertTrue("`kodex ask wait` only observes an existing question." in rendered)
+        assertFalse("--stdin" in rendered)
+    }
+
+    @Test
+    fun runtimeStateDeltaOnlyRendersShellsWithoutAskGuidance() {
+        val delta = renderAcpRuntimeStateDelta(
+            AgentContextPrefix(
+                cwd = "/repo",
+                agentPath = listOf(1),
+                availableShells = listOf("bash", "python"),
+            ),
+        )
+        assertTrue("<acp_runtime_state>" in delta)
+        assertTrue("<shells>" in delta)
+        assertTrue("<shell>bash</shell>" in delta)
+        assertFalse("kodex ask" in delta)
+    }
 }
