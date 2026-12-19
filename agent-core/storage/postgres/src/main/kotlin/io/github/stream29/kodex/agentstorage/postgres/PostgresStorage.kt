@@ -60,6 +60,7 @@ private data class WriteOutcome<out T>(
     val result: T,
     val catalogChanged: Boolean = false,
     val changedTypes: Set<CommitType>? = null,
+    val publishHead: Boolean = true,
 )
 
 private data class RawIndexedCommitRow(
@@ -394,7 +395,7 @@ public class PostgresAgentStorage private constructor(
     public override val agentId: AgentId,
     private val dispatcher: CoroutineDispatcher,
     private val requireAccess: () -> Unit,
-    private val onHistoryChanged: ((Set<CommitType>?) -> Unit)?,
+    private val onHistoryChanged: ((TimelineHead, Set<CommitType>?) -> Unit)?,
     private val onSessionGroupsChanged: (() -> Unit)?,
     initialHead: TimelineHead,
     private val reads: StandaloneReads = StandaloneReads(agentId, database, dispatcher, requireAccess),
@@ -404,7 +405,7 @@ public class PostgresAgentStorage private constructor(
         agentId: AgentId,
         dispatcher: CoroutineDispatcher = database.ioDispatcher,
         requireAccess: () -> Unit = {},
-        onHistoryChanged: ((Set<CommitType>?) -> Unit)? = null,
+        onHistoryChanged: ((TimelineHead, Set<CommitType>?) -> Unit)? = null,
         onSessionGroupsChanged: (() -> Unit)? = null,
     ) : this(
         database = database,
@@ -422,7 +423,7 @@ public class PostgresAgentStorage private constructor(
             agentId: AgentId,
             dispatcher: CoroutineDispatcher = database.ioDispatcher,
             requireAccess: () -> Unit = {},
-            onHistoryChanged: ((Set<CommitType>?) -> Unit)? = null,
+            onHistoryChanged: ((TimelineHead, Set<CommitType>?) -> Unit)? = null,
             onSessionGroupsChanged: (() -> Unit)? = null,
         ): PostgresAgentStorage {
             require(agentId.value >= 0) { "Agent ID must be non-negative: $agentId" }
@@ -473,9 +474,12 @@ public class PostgresAgentStorage private constructor(
                         val locked = lockForWrite?.invoke(this) ?: lockSelfInTree(lockParentAscending)
                         block(locked)
                     }
-                    outcome.head?.let(::publishTimelineHead)
-                    if (outcome.catalogChanged) onSessionGroupsChanged?.invoke()
-                    if (outcome.head != null) onHistoryChanged?.invoke(outcome.changedTypes)
+                    outcome.head?.let { head ->
+                        publishTimelineHead(head)
+                        // These hooks only enqueue facts. Never do network I/O under publishMutex.
+                        if (outcome.publishHead) onHistoryChanged?.invoke(head, outcome.changedTypes)
+                        if (outcome.catalogChanged) onSessionGroupsChanged?.invoke()
+                    }
                     outcome.result
                 }
             }
@@ -1159,8 +1163,10 @@ public class PostgresAgentStorage private constructor(
             if (deleted != 0) recomputeAgentExecution(agentId, locked.isRoot)
             val head = appended?.head ?: TimelineHead(nextClock, retainedHead)
             WriteOutcome(
-                head, head, catalogChanged = locked.isRoot && (deleted != 0 || appended != null),
+                head, head, catalogChanged = !locked.isRoot || deleted != 0 || appended != null,
                 changedTypes = if (deleted == 0) appended?.changedTypes else null,
+                // The runtime retires the ACP bridge before publishing the new generation.
+                publishHead = false,
             )
         }
     }

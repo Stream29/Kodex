@@ -164,23 +164,24 @@ internal object PostgresAgentRecords {
         } != 0
     }
 
-    fun JdbcTransaction.lockAgentForChildInsert(parentAgentId: AgentId): StoredAgent? {
+    fun JdbcTransaction.lockAgentForChildInsert(parentAgentId: AgentId): Pair<StoredAgent, RevertClock>? {
         val initialRootId = lookupRootAgentId(parentAgentId) ?: return null
         acquireSessionTreeSharedLock(initialRootId)
-        val locked = AgentsTable
+        val row = AgentsTable
             .select(
                 AgentsTable.agentId,
                 AgentsTable.parentAgentId,
+                AgentsTable.revertClock,
             )
             .where { AgentsTable.agentId eq parentAgentId.value }
             .forUpdate()
             .singleOrNull()
-            ?.let { row -> lookupRootAgentId(parentAgentId)?.let { root -> row.toStoredAgent(root) } }
             ?: return null
+        val locked = row.toStoredAgent(lookupRootAgentId(parentAgentId) ?: return null)
         if (locked.rootAgentId != initialRootId) {
             throw LockOrderDriftException("Parent Agent $parentAgentId root changed from $initialRootId to ${locked.rootAgentId.value}.")
         }
-        return locked
+        return locked to RevertClock(row[AgentsTable.revertClock])
     }
 
     fun JdbcTransaction.insertChildWithRevertClock(
@@ -209,7 +210,7 @@ internal object PostgresAgentRecords {
     }
 
     fun JdbcTransaction.createChild(parentAgentId: AgentId, cwd: AgentCwd, providerConfig: AgentProviderConfig): StoredAgent {
-        val parent = lockAgentForChildInsert(parentAgentId)
+        val (parent, _) = lockAgentForChildInsert(parentAgentId)
             ?: throw IllegalArgumentException("Parent Agent $parentAgentId does not exist.")
         return insertChildWithRevertClock(parent.agentId, parent.rootAgentId, cwd, providerConfig).first
     }

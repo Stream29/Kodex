@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentsession.postgres
 
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 
 import io.github.stream29.kodex.agentstorage.postgres.*
 import io.github.stream29.kodex.eventbus.postgres.*
@@ -105,6 +106,7 @@ public class PostgresKodexSessionRepository internal constructor(
     private val onTreeDeleted: suspend (Set<AgentId>) -> Unit,
 ) : KodexSessionRepository, CoroutineCloseable, CoroutineScope by scope {
     private val historyInvalidations = Channel<Unit>(Channel.CONFLATED)
+    private val enqueueHead = scope.postgresHeadPublisher(turnStore::publishHead)
     private val projections = PostgresSessionProjections(
         database = database,
         dispatcher = dispatcher,
@@ -227,7 +229,10 @@ public class PostgresKodexSessionRepository internal constructor(
             agentId = record.agentId,
             dispatcher = dispatcher,
             requireAccess = requireAccess,
-            onHistoryChanged = { if (record.parentAgentId != null) historyInvalidations.trySend(Unit) },
+            onHistoryChanged = { head, _ ->
+                enqueueHead(record.agentId, head)
+                if (record.parentAgentId != null) historyInvalidations.trySend(Unit)
+            },
             onSessionGroupsChanged = { historyInvalidations.trySend(Unit) },
         )
 
@@ -332,8 +337,23 @@ public class PostgresKodexSessionRepository internal constructor(
         parentAgentId: AgentId,
         settings: KodexAgentSettings,
         initialMessage: StableUserMessage,
-    ): StoredAgent = dbTransaction {
-        val parent = lockAgentForChildInsert(parentAgentId)
+    ): StoredAgent {
+        currentCoroutineContext().ensureActive()
+        val child = withContext(NonCancellable) {
+            val (agent, head) = dbTransaction { insertSubagent(parentAgentId, settings, initialMessage) }
+            enqueueHead(parentAgentId, head)
+            agent
+        }
+        publishCatalogChange()
+        return child
+    }
+
+    private fun JdbcTransaction.insertSubagent(
+        parentAgentId: AgentId,
+        settings: KodexAgentSettings,
+        initialMessage: StableUserMessage,
+    ): Pair<StoredAgent, TimelineHead> {
+        val (parent, parentClock) = lockAgentForChildInsert(parentAgentId)
             ?: throw IllegalStateException("Parent Agent $parentAgentId does not exist.")
         val (agent, childRevertClock) = insertChildWithRevertClock(
             parent.agentId,
@@ -368,8 +388,8 @@ public class PostgresKodexSessionRepository internal constructor(
             childRevertClock,
             listOf(initialMessage),
         ))
-        agent
-    }.also { publishCatalogChange() }
+        return agent to TimelineHead(parentClock, index)
+    }
 
     public override suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> =
         projections.listEntries(includeArchived)

@@ -13,9 +13,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
+import io.github.stream29.kodex.agentstorage.contract.DynamicEventAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
 import io.github.stream29.kodex.rpc.models.Notification
@@ -32,7 +34,16 @@ public data class BackendAskReceipt(
     public val epoch: RevertClock,
 )
 
-/** Concrete parallel-track AskUser service; persists answers and publishes head updates via [TimelineHeadBus]. */
+/** The transactional event store enqueues its own heads. Local stores have no repository callback. */
+internal suspend fun TimelineHeadBus.notifyLocalWrite(
+    agentId: AgentId,
+    storage: MutableKodexAgentStorage,
+    previous: TimelineHead? = null,
+) {
+    if (storage is DynamicEventAgentStorage) return
+    if (previous == null || storage.currentHead() != previous) publishDurableHead(agentId, storage)
+}
+
 public class AskOperations(
     private val sessions: SessionApplicationService,
     private val headBus: TimelineHeadBus,
@@ -66,6 +77,7 @@ public class AskOperations(
         val storage = access.mutableStorage(agentId)
         val head = storage.currentHead()
         val (entry, result) = create(storage, head.revertClock)
+        headBus.notifyLocalWrite(agentId, storage, head)
         if (record.parentAgentId == null && entry.isPending) {
             try {
                 onNotification(Notification.AskUserCreated(record.rootAgentId, entry, agentId))
@@ -154,7 +166,7 @@ public class AskOperations(
         } catch (_: AskUserAlreadyAnswered) {
             throw AgentOperationRejected(BusinessErrorCode.ASK_ALREADY_ANSWERED, "Question already answered.")
         }
-        headBus.publishDurableHead(agentId, storage)
+        headBus.notifyLocalWrite(agentId, storage)
         answered
     }
 
@@ -172,7 +184,7 @@ public class AskOperations(
             if (snapshot.revertClock == epoch && storage.readEntriesThrough(snapshot.headIndex, epoch).any {
                     it.askId == askId && it.deliveryMode == AskUserDeliveryMode.SynchronousCli && it.isPending
                 } && storage.removePendingAskUser(askId, epoch, clock.now())) {
-                headBus.publishDurableHead(agentId, storage)
+                headBus.notifyLocalWrite(agentId, storage)
             }
         }
     }
