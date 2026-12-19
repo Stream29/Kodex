@@ -192,7 +192,7 @@ private fun StoredContent(
             val state by item.state.collectAsState()
             when (val current = state) {
                 is RequestUserInputHistoryItemState.Failed -> renderer.Error("Could not load input request: ${current.failure.message}")
-                is RequestUserInputHistoryItemState.Ready -> {
+                is RequestUserInputHistoryItemState.Ready -> renderer.Frame {
                     renderer.Text("Ask ${current.agentId.value}:${current.event.askId.value}", HistoryTextStyle.Dim)
                     renderer.Event(current.event, current.elapsed, null)
                 }

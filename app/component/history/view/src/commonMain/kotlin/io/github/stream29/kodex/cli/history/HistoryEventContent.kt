@@ -129,7 +129,7 @@ public actual fun HistoryEventContent(
                     renderer.Alert(historyTitle, isError = true) {
                         reason?.let { renderer.Text(it, TextStyle.Normal) }
                     }
-                } else {
+                } else renderer.Frame {
                     renderer.Heading(historyTitle, TextStyle.Dim)
                     (this as? StableAgentCompleted)?.reason?.let { renderer.Text(it, TextStyle.Normal) }
                 }
@@ -317,8 +317,10 @@ private fun StableReasoning.renderReasoning() {
 
 @Composable
 private fun ContextCompactionEvent(summary: String?) {
-    Header("Context compacted", TextStyle.Dim)
-    summary?.takeIf(String::isNotBlank)?.let { DetailText(it, TextStyle.Dim) }
+    LocalHistoryRenderer.current.Frame {
+        Header("Context compacted", TextStyle.Dim)
+        summary?.takeIf(String::isNotBlank)?.let { DetailText(it, TextStyle.Dim) }
+    }
 }
 
 @Composable
@@ -327,7 +329,7 @@ private fun StableError.renderTurnStatus() {
     val detail = historyDetail()
     if (abortReason == null) renderer.Alert("Execution error", isError = true) { renderer.Text(detail.orEmpty(), TextStyle.Normal) }
     else if (isHistoryAlert()) renderer.Alert(historyTitle(), isError = false) { detail?.let { renderer.Text(it, TextStyle.Normal) } }
-    else {
+    else renderer.Frame {
         Header(historyTitle(), TextStyle.Dim)
         detail?.let { if (abortReason == TurnAbortReason.Failed) renderer.RecordedError(it, TextStyle.Dim) else DetailText(it, TextStyle.Dim) }
     }

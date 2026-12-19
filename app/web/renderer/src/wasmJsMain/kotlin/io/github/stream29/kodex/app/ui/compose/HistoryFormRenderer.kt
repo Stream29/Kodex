@@ -65,7 +65,7 @@ private object ComposeHistoryFormRenderer : HistoryFormRenderer {
 /** History-only answer rows; Index and suggestion forms retain their existing renderer. */
 internal object ComposeAnsweredQuestionHistoryFormRenderer : HistoryFormRenderer {
     @Composable override fun Frame(content: @Composable () -> Unit) {
-        ComposeHistoryFormRenderer.Frame(content)
+        Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) { content() }
     }
 
     @Composable override fun Row(row: RequestUserInputHistoryRowModel) {

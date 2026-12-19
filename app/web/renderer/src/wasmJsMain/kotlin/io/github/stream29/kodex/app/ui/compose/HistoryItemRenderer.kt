@@ -299,16 +299,11 @@ private class ComposeHistoryItemRenderer(
                             )
                             readyUser.turnDuration?.let { TurnMarker(it) }
                         }
-                    } else if (item is MessageCommitHistoryItemViewModel) {
-                        // Keep the retry error below the button, inside the same menu anchor.
-                        Column(Modifier.fillMaxWidth()) { content() }
-                    } else if (item is PatchHistoryItemViewModel) {
+                    } else {
                         Column(Modifier.fillMaxWidth()) {
                             content()
-                            EnvironmentReviewFailure(item)
+                            if (item is PatchHistoryItemViewModel) EnvironmentReviewFailure(item)
                         }
-                    } else {
-                        content()
                     }
                 }
                 if (depth == 0) {
@@ -473,16 +468,18 @@ private class ComposeHistoryItemRenderer(
     @Composable override fun Event(
         event: AgentCommit, elapsed: Duration, onCollapse: (() -> Unit)?,
     ) {
-        HistoryEventContent(
-            event, rememberComposeHistoryContentRenderer(elapsed, onCollapse?.let { true }, onCollapse),
-            elapsed,
-        )
+        val renderer = rememberComposeHistoryContentRenderer(elapsed, onCollapse?.let { true }, onCollapse)
         if (event is StableReadMedia && event.result is StableReadMediaResult.Success) {
             val data = (event.result as StableReadMediaResult.Success).output.imageUrl
-            AssistantMarkdownImage(
-                MarkdownImage("read-media", environmentFileName(event.arguments.path), MarkdownImage.Source.Embedded(data)),
-                inline = false,
-            )
+            Column(Modifier.fillMaxWidth()) {
+                HistoryEventContent(event, renderer, elapsed)
+                AssistantMarkdownImage(
+                    MarkdownImage("read-media", environmentFileName(event.arguments.path), MarkdownImage.Source.Embedded(data)),
+                    inline = false,
+                )
+            }
+        } else {
+            HistoryEventContent(event, renderer, elapsed)
         }
     }
 }
