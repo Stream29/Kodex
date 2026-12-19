@@ -3,13 +3,13 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.streaming
 
 import io.github.stream29.kodex.backend.http.BusinessRejected
-import io.github.stream29.kodex.app.cloudbackend.EnvironmentTerminalStore
+import io.github.stream29.kodex.terminal.TerminalStore
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliJson
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
 import io.github.stream29.kodex.app.cloudbackend.cli.core.cliUsage
 import io.github.stream29.kodex.app.cloudbackend.cli.core.parseTerminalRef
-import io.github.stream29.kodex.app.cloudbackend.requireChunk
+import io.github.stream29.kodex.terminal.requireChunk
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.CliResumeCursor
 import io.github.stream29.kodex.backend.http.CliStreamFrame
@@ -191,8 +191,8 @@ internal fun renderUtf8SafeTerminalSlice(
     )
 }
 
-/** Production adapter bridging [EnvironmentTerminalStore] to [CliTerminalFollowBackend] for T20 wiring. */
-internal fun EnvironmentTerminalStore.asCliTerminalFollowBackend(): CliTerminalFollowBackend = object : CliTerminalFollowBackend {
+/** Production adapter bridging [TerminalStore] to [CliTerminalFollowBackend] for T20 wiring. */
+internal fun TerminalStore.asCliTerminalFollowBackend(): CliTerminalFollowBackend = object : CliTerminalFollowBackend {
     override suspend fun validateFollow(ref: EnvironmentTerminalRef, offset: ULong) {
         readOutput(ref, offset, 0u).requireChunk()
     }

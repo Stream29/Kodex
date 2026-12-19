@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.terminal.TerminalStore
+import io.github.stream29.kodex.shell.ShellCatalogService
+import io.github.stream29.kodex.shell.withDetectedShells
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -42,11 +45,14 @@ public class EnvironmentConnectionHub(
     private val auth = CloudEnvironmentAuth(redis, tokenStore, namespace)
     internal val owners = RedisEnvironmentOwnerDirectory(bus, redis, namespace, config.deadTimeoutMillis)
     internal val acp = RedisAcpBridges(this, CoroutineScope(Dispatchers.Default + job), redis, bus, namespace, replicaId)
+    internal val shellCatalog = ShellCatalogService(tokenStore.shells, shellProbe { this })
     public val channel: EnvironmentChannel = EnvironmentChannel(
         store = tokenStore.environments,
         auth = auth,
         injector = CloudEnvironmentInjector(agentCliRegistry, config, backendUrlProvider, auth),
-        onShellsDiscovered = OnShellsDiscovered { id, shells, default -> tokenStore.syncAutoDetectedShells(id, shells, default) },
+        onShellsDiscovered = OnShellsDiscovered { id, shells, default ->
+            tokenStore.shells.updateBlocking(id) { it.withDetectedShells(shells, default) }
+        },
         onRevoked = OnEnvironmentRevoked(tokenStore::revokeEnvironmentAndCollectTokenIds),
         owners = owners,
         commands = RedisEnvironmentCommandStore(redis, owners, namespace),
@@ -64,16 +70,13 @@ public class EnvironmentConnectionHub(
     )
 
     @Volatile
-    internal var terminalStore: EnvironmentTerminalStore? = null
+    internal var terminalStore: TerminalStore? = null
         private set
 
-    internal fun attachTerminalStore(store: EnvironmentTerminalStore?) {
+    internal fun attachTerminalStore(store: RedisEnvironmentTerminalStore?) {
         terminalStore = store
         store?.onTerminalTerminated = { ref -> agentCliRegistry.revokeByTerminal(ref) }
     }
-
-    internal suspend fun resolveShellLaunch(environmentId: EnvironmentId, requestedShell: String?, command: String): LoweredShellLaunch =
-        withContext(tokenStore.ioDispatcher) { tokenStore.resolveShellLaunch(environmentId, requestedShell, command) }
 
     public suspend fun activeGeneration(environmentId: EnvironmentId): ConnectionGeneration? = channel.activeGeneration(environmentId)
 

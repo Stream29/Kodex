@@ -7,18 +7,12 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentTransactions
-import io.github.stream29.kodex.backend.http.rejectBusiness
-import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeLocks
-import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
-import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.ActiveTextMaxChunkBytes
@@ -30,7 +24,10 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRetention
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
+import io.github.stream29.kodex.terminal.*
 import io.github.stream29.kodex.tool.intentname.isValidIntentName
+import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
@@ -56,16 +53,12 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import java.sql.Connection
-import java.time.ZoneOffset
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
-import kotlin.time.toJavaInstant
 import kotlin.uuid.Uuid
 
 private val terminalStoreLogger = KotlinLogging.logger {}
@@ -81,73 +74,12 @@ private val TerminalOutboxJson: Json = Json {
     explicitNulls = false
 }
 
-internal data class StoredTerminalRecord(
-    val summary: EnvironmentTerminalSummary,
-    val totalByteCount: ULong,
-    val retainedStartOffset: ULong,
-    val updatedAt: Instant,
-    val storageExpireAt: Instant,
-) {
-    fun toDetails(): EnvironmentTerminalDetails = EnvironmentTerminalDetails(
-        ref = summary.ref,
-        environmentId = summary.environmentId,
-        environmentName = summary.environmentName,
-        agentId = summary.agentId,
-        name = summary.name,
-        command = summary.command,
-        cwd = summary.cwd,
-        shell = summary.shell,
-        lifecycle = summary.lifecycle,
-        createdAt = summary.createdAt,
-        updatedAt = updatedAt,
-        totalByteCount = totalByteCount,
-        retainedStartOffset = retainedStartOffset,
-        hardDeadlineAt = summary.hardDeadlineAt,
-    )
-}
-
-internal sealed interface ReadTerminalResult {
-    data object NotFound : ReadTerminalResult
-    data object NotRetained : ReadTerminalResult
-    data class OffsetOutOfRange(val totalByteCount: ULong) : ReadTerminalResult
-    data class Chunk(val record: StoredTerminalRecord, val slice: StdoutSlice) : ReadTerminalResult
-}
-
-internal fun ReadTerminalResult.requireChunk(): ReadTerminalResult.Chunk = when (this) {
-    ReadTerminalResult.NotFound -> rejectBusiness(BusinessErrorCode.SHELL_NOT_REGISTERED)
-    ReadTerminalResult.NotRetained -> rejectBusiness(BusinessErrorCode.OUTPUT_NOT_RETAINED)
-    is ReadTerminalResult.OffsetOutOfRange -> rejectBusiness(BusinessErrorCode.OFFSET_OUT_OF_RANGE)
-    is ReadTerminalResult.Chunk -> this
-}
-
-internal sealed interface TerminalHttpReportResult {
-    data class Accepted(val acceptedOffset: ULong, val leaseSeconds: Long) : TerminalHttpReportResult
-    data class Conflict(val expectedOffset: ULong) : TerminalHttpReportResult
-    data object Forbidden : TerminalHttpReportResult
-    data object Gone : TerminalHttpReportResult
-}
-
-@Serializable
-private data class TerminalOutboxEvent(
-    val ref: EnvironmentTerminalRef,
-    val dispatchTicket: String,
-    val version: Long,
-    val environmentId: String = "",
-    val ownerAgentId: Int? = null,
-    val rootAgentId: Int? = null,
-    val notifyOnExit: Boolean = false,
-    val name: String = "",
-    val command: String = "",
-    val status: StableTerminalExitedEvent.Status,
-    val exitCode: Int? = null,
-)
-
 /**
  * Redis-backed store for environment terminal lifecycles, bounded 256 KiB UTF-8-safe head/tail
  * output buffers, 60s rolling leases, 1m post-exit/kill retention, O(n) ZSET indexes, and
  * Pub/Sub change/output wakeups.
  */
-internal class EnvironmentTerminalStore(
+internal class RedisEnvironmentTerminalStore(
     private val redis: SharedRedisClient,
     private val bus: RedisPubSubBus,
     namespace: String,
@@ -158,7 +90,7 @@ internal class EnvironmentTerminalStore(
     private val clock: Clock = Clock.System,
     headTailRetentionPercent: Int = StdoutBufferHeadTailRetentionPercent,
     private val emptyListRecheck: Duration = TerminalKeepalive,
-) : AutoCloseable {
+) : TerminalStore, AutoCloseable {
     init {
         require(emptyListRecheck.isFinite() && emptyListRecheck.inWholeMilliseconds > 0L)
         require(activeLease.isPositive())
@@ -210,7 +142,7 @@ internal class EnvironmentTerminalStore(
 
     private fun EnvironmentDescriptor.terminalName() = displayName.ifBlank { hostname }.ifBlank { environmentId.value }
 
-    fun environmentName(id: String): String = environments.value.firstOrNull { it.environmentId.value == id }
+    override fun environmentName(id: String): String = environments.value.firstOrNull { it.environmentId.value == id }
         ?.terminalName() ?: id
 
     private fun List<EnvironmentDescriptor>.namesById() = associate { it.environmentId.value to it.terminalName() }
@@ -221,19 +153,19 @@ internal class EnvironmentTerminalStore(
      *
      * Rejects late reservations if the ticket was already frozen or claimed/terminated.
      */
-    suspend fun reserveTerminalTicket(
+    override suspend fun reserveTerminalTicket(
         ref: EnvironmentTerminalRef,
         dispatchTicket: String,
         environmentId: EnvironmentId,
-        agentId: AgentId? = null,
-        rootAgentId: AgentId? = null,
-        notifyOnExit: Boolean = true,
-        name: String = "",
+        agentId: AgentId?,
+        rootAgentId: AgentId?,
+        notifyOnExit: Boolean,
+        name: String,
         command: String,
         cwd: String,
-        shell: String? = null,
-        ttlSeconds: Long? = null,
-        prepareDeadlineEpochMs: Long? = null,
+        shell: String?,
+        ttlSeconds: Long?,
+        prepareDeadlineEpochMs: Long?,
     ): EnvironmentTerminalSummary {
         require(dispatchTicket.isNotBlank()) { "dispatchTicket must not be blank." }
         val now = clock.now()
@@ -303,10 +235,10 @@ internal class EnvironmentTerminalStore(
      * its rolling active lease (and optional `--ttl` hard deadline). Returns `false` if the ticket
      * is frozen, missing, already claimed/terminated, or carries a different [dispatchTicket].
      */
-    suspend fun claimDispatchTicket(
+    override suspend fun claimDispatchTicket(
         ref: EnvironmentTerminalRef,
         dispatchTicket: String,
-        prepareDeadlineEpochMs: Long? = null,
+        prepareDeadlineEpochMs: Long?,
     ): Boolean {
         val activeLeaseMs = activeLease.inWholeMilliseconds.coerceAtLeast(1L)
         return conn().evalLuaScript<ByteArray, ByteArray, Long>(
@@ -334,7 +266,7 @@ internal class EnvironmentTerminalStore(
      * Returns `false` if [claimDispatchTicket] already transitioned the ticket to `dispatching`
      * or if a different ticket owns [ref].
      */
-    suspend fun freezePreparingTicket(
+    override suspend fun freezePreparingTicket(
         ref: EnvironmentTerminalRef,
         dispatchTicket: String,
     ): Boolean = conn().evalLuaScript<ByteArray, ByteArray, Long>(
@@ -365,16 +297,16 @@ internal class EnvironmentTerminalStore(
      * claims it into `dispatching` with a 60s rolling lease. Production paths use the two-step PG
      * preparing ledger + [reserveTerminalTicket] + [claimDispatchTicket].
      */
-    suspend fun createPendingRunning(
-        ref: EnvironmentTerminalRef = EnvironmentTerminalRef.random(),
+    override suspend fun createPendingRunning(
+        ref: EnvironmentTerminalRef,
         environmentId: EnvironmentId,
-        agentId: AgentId? = null,
-        name: String = "",
+        agentId: AgentId?,
+        name: String,
         command: String,
         cwd: String,
-        shell: String? = null,
-        ttlSeconds: Long? = null,
-        notifyOnExit: Boolean = true,
+        shell: String?,
+        ttlSeconds: Long?,
+        notifyOnExit: Boolean,
     ): EnvironmentTerminalSummary {
         val ticket = Uuid.generateV7().toString()
         val summary = reserveTerminalTicket(
@@ -399,11 +331,11 @@ internal class EnvironmentTerminalStore(
      * starting (e.g. offline, bad cwd, tool error). Emits no exit outbox event, freezes the
      * ticket if supplied, clears provenance/lease, and revokes any issued terminal CLI credential.
      */
-    suspend fun rollbackSpawn(
+    override suspend fun rollbackSpawn(
         ref: EnvironmentTerminalRef,
         environmentId: EnvironmentId,
-        agentId: AgentId? = null,
-        dispatchTicket: String? = null,
+        agentId: AgentId?,
+        dispatchTicket: String?,
     ) {
         val sessionKey = agentId?.let(::sessionZsetKey) ?: byteArrayOf()
         conn().evalLuaScript<ByteArray, ByteArray, Long>(
@@ -442,7 +374,7 @@ internal class EnvironmentTerminalStore(
      * refreshes the 60s rolling lease (or seals `exited` with 1m retention), and atomically writes ALL
      * terminal exits (including `notifyOnExit = false` and ownerless terminals) to `terminal-event-outbox`.
      */
-    suspend fun acceptHttpReport(
+    override suspend fun acceptHttpReport(
         ref: EnvironmentTerminalRef,
         callerEnvironmentId: EnvironmentId,
         offset: ULong,
@@ -510,7 +442,7 @@ internal class EnvironmentTerminalStore(
      * so subsequent HTTP reports immediately receive `410 Gone` and kill the remote process tree,
      * while unconditionally recording the `Killed` fact in `terminal-event-outbox`.
      */
-    suspend fun markKilled(ref: EnvironmentTerminalRef): Boolean =
+    override suspend fun markKilled(ref: EnvironmentTerminalRef): Boolean =
         killBatch(ref, clock.now()).isNotEmpty()
 
     /** Only the replica winning the Redis transition dispatches KillTerminal. */
@@ -553,7 +485,7 @@ internal class EnvironmentTerminalStore(
      * Disables future Owner steer notifications for a running terminal (while keeping `Exited`
      * fact emission intact for any waiting `event_awaits`).
      */
-    suspend fun disableExitNotification(ref: EnvironmentTerminalRef) {
+    override suspend fun disableExitNotification(ref: EnvironmentTerminalRef) {
         conn().evalLuaScript<ByteArray, ByteArray, Long>(
             LUA_DISABLE_NOTIFY,
             ScriptOutputType.INTEGER,
@@ -562,7 +494,7 @@ internal class EnvironmentTerminalStore(
         )
     }
 
-    suspend fun markStdinClosed(ref: EnvironmentTerminalRef): Boolean =
+    override suspend fun markStdinClosed(ref: EnvironmentTerminalRef): Boolean =
         conn().evalLuaScript<ByteArray, ByteArray, Long>(
             LUA_TOUCH_RUNNING,
             ScriptOutputType.INTEGER,
@@ -573,10 +505,10 @@ internal class EnvironmentTerminalStore(
     /**
      * Fast Redis liveness check for terminal-bound `AgentCli` credentials.
      */
-    suspend fun isTerminalRunning(
+    override suspend fun isTerminalRunning(
         ref: EnvironmentTerminalRef,
         environmentId: EnvironmentId,
-        agentId: AgentId? = null,
+        agentId: AgentId?,
     ): Boolean {
         val fields = readMeta(ref)
         if (fields["status"] != "running") return false
@@ -596,8 +528,7 @@ internal class EnvironmentTerminalStore(
      * resurrects retired or GC'd rows (`allowInsertOnEmit = false`).
      */
     suspend fun drainTerminalExitOutbox(
-        database: PostgresDatabase,
-        dispatcher: CoroutineDispatcher = database.ioDispatcher,
+        events: TerminalEventPort,
     ): Int = deliveryLock.withLock {
         val async = conn().async()
         var cursor: ScanCursor = ScanCursor.INITIAL
@@ -636,66 +567,8 @@ internal class EnvironmentTerminalStore(
                         }
                         continue
                     }
-                    val eventId = DynamicEventId.Exited(event.ref).encode()
-                    val safeName = event.name.takeIf(String::isValidIntentName)
-                        ?: event.command.takeIf(String::isValidIntentName)
-                        ?: "Terminal command"
-                    val emitResult = database.suspendTransactionRetryingDrift(dispatcher) {
-                        val candidateOwner = event.ownerAgentId?.let(::AgentId)
-                        val preRootId = candidateOwner?.let { lookupRootAgentId(it) }
-                        if (preRootId != null) {
-                            acquireSessionTreeLocks(mapOf(preRootId to TreeLockMode.Shared))
-                        }
-                        val lockedOwner = if (candidateOwner != null && preRootId != null) {
-                            lockAgentsAscending(mapOf(candidateOwner to RowLockMode.KeyShare))[candidateOwner]?.also {
-                                if (it.rootAgentId != preRootId) {
-                                    throw LockOrderDriftException(
-                                        "Terminal ${event.ref.value} owner $candidateOwner root drifted from $preRootId to ${it.rootAgentId}.",
-                                    )
-                                }
-                            }
-                        } else {
-                            null
-                        }
-                        val effectiveOwner = lockedOwner?.agentId?.takeIf { event.notifyOnExit }
-                        val authRootId = lockedOwner?.rootAgentId ?: event.rootAgentId?.let(::AgentId)
-                        val pgNow = pgClockTimestamp()
-                        emitDynamicEventInTx(
-                            agents = PostgresAgentTransactions,
-                            schema = database.config.schema,
-                            eventId = eventId,
-                            payload = DynamicEventRecordPayload(
-                                ownerAgentId = effectiveOwner,
-                                authScope = DynamicEventAuthScope(
-                                    rootAgentId = authRootId,
-                                    agentId = candidateOwner,
-                                    parentAgentId = lockedOwner?.parentAgentId,
-                                    environmentId = event.environmentId.takeIf(String::isNotBlank),
-                                ),
-                                body = DynamicEventBody.TerminalExited(
-                                    terminalId = event.ref,
-                                    name = safeName,
-                                    command = event.command,
-                                    status = event.status,
-                                    exitCode = event.exitCode,
-                                ),
-                            ),
-                            now = pgNow,
-                            allowInsertOnEmit = false,
-                            expectedDispatchTicket = event.dispatchTicket,
-                            epochlessOwnerSteer = true,
-                        )
-                    }
-                    val clearProvenance = when (emitResult) {
-                        is EmitDynamicEventResult.Transitioned,
-                        is EmitDynamicEventResult.AlreadyOccurred,
-                        EmitDynamicEventResult.RetiredOrMissing,
-                        -> true
-                        is EmitDynamicEventResult.TicketMismatch -> {
-                            terminalStoreLogger.error { "PG dispatch ticket mismatch for $rawRef; isolating exit." }
-                            false
-                        }
-                    }
+                    val clearProvenance = events.publish(event)
+                    if (!clearProvenance) terminalStoreLogger.error { "Dispatch ticket mismatch for $rawRef; isolating exit." }
                     ackTerminalOutbox(refBytes, payloadBytes, event.takeIf { clearProvenance })
                     if (clearProvenance) drained++
                 } catch (cancelled: CancellationException) {
@@ -715,8 +588,7 @@ internal class EnvironmentTerminalStore(
      * and then drains the outbox into PostgreSQL via [drainTerminalExitOutbox].
      */
     suspend fun reapExpiredTerminals(
-        database: PostgresDatabase,
-        dispatcher: CoroutineDispatcher = database.ioDispatcher,
+        events: TerminalEventPort,
         dispatchKill: suspend (EnvironmentId, EnvironmentTerminalRef) -> Unit,
     ): Int {
         val nowMs = clock.now().toEpochMilliseconds()
@@ -767,7 +639,7 @@ internal class EnvironmentTerminalStore(
             }
             if (reapedThisPass == 0 || due.size < ReapBatchSize.toInt()) break
         }
-        drainTerminalExitOutbox(database, dispatcher)
+        drainTerminalExitOutbox(events)
         return totalReaped
     }
 
@@ -845,13 +717,13 @@ internal class EnvironmentTerminalStore(
     private suspend fun readMeta(ref: EnvironmentTerminalRef): Map<String, String> =
         conn().async().hgetall(metaKey(ref)).awaitRedisCancellable().orEmpty().decodeFields()
 
-    suspend fun get(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary? =
+    override suspend fun get(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary? =
         getRecord(ref)?.summary
 
-    suspend fun getRecord(ref: EnvironmentTerminalRef): StoredTerminalRecord? =
+    override suspend fun getRecord(ref: EnvironmentTerminalRef): TerminalRecord? =
         parseMeta(readMeta(ref))
 
-    suspend fun getDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalDetails? =
+    override suspend fun getDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalDetails? =
         getRecord(ref)?.toDetails()
 
     private data class TerminalListSnapshot(
@@ -863,7 +735,7 @@ internal class EnvironmentTerminalStore(
      * O(n) listing over the narrowest ZSET index (`session`, `env`, or `all`), lazily pruning
      * expired entries before reading metadata.
      */
-    suspend fun list(environmentId: EnvironmentId? = null, agentId: AgentId? = null): List<EnvironmentTerminalSummary> =
+    override suspend fun list(environmentId: EnvironmentId?, agentId: AgentId?): List<EnvironmentTerminalSummary> =
         listWithEarliestExpiry(environmentId, agentId).summaries
 
     private suspend fun listWithEarliestExpiry(environmentId: EnvironmentId?, agentId: AgentId?): TerminalListSnapshot {
@@ -896,7 +768,7 @@ internal class EnvironmentTerminalStore(
         )
     }
 
-    fun observeList(environmentId: EnvironmentId? = null, agentId: AgentId? = null): Flow<List<EnvironmentTerminalSummary>> = flow {
+    override fun observeList(environmentId: EnvironmentId?, agentId: AgentId?): Flow<List<EnvironmentTerminalSummary>> = flow {
         bus.withSubscription(changesChannel(environmentId, agentId)) { events ->
             while (true) {
                 val (summaries, earliestScoreMs) = listWithEarliestExpiry(environmentId, agentId)
@@ -924,24 +796,24 @@ internal class EnvironmentTerminalStore(
      * retained bytes; retry with a larger limit. The skipped retention gap does not
      * consume the limit.
      */
-    suspend fun readOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): ReadTerminalResult {
+    override suspend fun readOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): TerminalReadResult {
         val raw = conn().evalLuaScript<ByteArray, ByteArray, List<Any?>>(
             LUA_READ,
             ScriptOutputType.MULTI,
             arrayOf(metaKey(ref), bufKey(ref)),
             arrayOf(offset.toString().encodeToByteArray(), limit.toString().encodeToByteArray()),
-        ) ?: return ReadTerminalResult.NotFound
+        ) ?: return TerminalReadResult.NotFound
         val code = (raw.getOrNull(0) as? Number)?.toLong() ?: -1L
         fun count(index: Int) = (raw[index] as Number).toLong().toULong()
         return when (code) {
-            -1L -> ReadTerminalResult.NotFound
-            -2L -> ReadTerminalResult.OffsetOutOfRange(count(1))
+            -1L -> TerminalReadResult.NotFound
+            -2L -> TerminalReadResult.OffsetOutOfRange(count(1))
             else -> {
                 val fields = (raw[7] as List<*>).chunked(2).associate { (key, value) ->
                     (key as ByteArray).decodeToString() to (value as ByteArray).decodeToString()
                 }
-                val record = parseMeta(fields) ?: return ReadTerminalResult.NotFound
-                ReadTerminalResult.Chunk(
+                val record = parseMeta(fields) ?: return TerminalReadResult.NotFound
+                TerminalReadResult.Chunk(
                     record = record,
                     slice = StdoutSlice(
                         head = raw[2] as ByteArray,
@@ -960,7 +832,7 @@ internal class EnvironmentTerminalStore(
         (scoreMs - clock.now().toEpochMilliseconds() + ExpiryWakeupSlackMs)
             .coerceIn(MinExpiryWakeupMs, TerminalKeepalive.inWholeMilliseconds)
 
-    fun followOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> = flow {
+    override fun followOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> = flow {
         bus.withSubscription(channel(ref)) { wakeups ->
             var cursor = offset
             var initialEmitted = false
@@ -987,7 +859,7 @@ internal class EnvironmentTerminalStore(
     }
 
     /** Subscribe before the first read so an exit between admission and collection cannot be missed. */
-    fun observe(ref: EnvironmentTerminalRef): Flow<EnvironmentTerminalSummary?> = flow {
+    override fun observe(ref: EnvironmentTerminalRef): Flow<EnvironmentTerminalSummary?> = flow {
         bus.withSubscription(channel(ref)) { wakeups ->
             while (true) {
                 val summary = get(ref)
@@ -1004,7 +876,7 @@ internal class EnvironmentTerminalStore(
     private fun Map<ByteArray, ByteArray>.decodeFields(): Map<String, String> =
         entries.associate { it.key.decodeToString() to it.value.decodeToString() }
 
-    private fun parseMeta(m: Map<String, String>, names: Map<String, String>? = null): StoredTerminalRecord? {
+    private fun parseMeta(m: Map<String, String>, names: Map<String, String>? = null): TerminalRecord? {
         val ref = runCatching { EnvironmentTerminalRef(m["ref"] ?: return null) }.getOrNull() ?: return null
         val envId = m["environmentId"] ?: return null
         val command = m["command"] ?: ""
@@ -1014,7 +886,7 @@ internal class EnvironmentTerminalStore(
             "killed" -> TerminalLifecycle.Killed
             else -> return null
         }
-        return StoredTerminalRecord(
+        return TerminalRecord(
             summary = EnvironmentTerminalSummary(
                 ref = ref,
                 environmentId = envId,
@@ -1598,64 +1470,6 @@ internal class EnvironmentTerminalStore(
             if omitted == 0 then head, tail = head .. tail, '' end
             return result(head, tail, omitted, offset, cursor)
             """.trimIndent(),
-        )
-    }
-}
-
-internal suspend fun confirmTerminalStartedInPg(
-    database: PostgresDatabase,
-    ref: EnvironmentTerminalRef,
-    dispatchTicket: String,
-): Boolean = database.suspendTransactionRetryingDrift { confirmTerminalStartedInTx(ref, dispatchTicket) }
-
-internal fun terminalExitBody(ref: EnvironmentTerminalRef, payload: String): DynamicEventBody.TerminalExited {
-    val body = DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), payload).body
-    check(body is DynamicEventBody.TerminalExited && body.terminalId == ref) { "Unexpected exit payload for ${ref.value}" }
-    return body
-}
-
-/**
- * Immediately retires an un-dispatched terminal preparing ticket in PostgreSQL after Redis has
- * already frozen or rolled back [dispatchTicket]. Expires `deadline` to `pgClockTimestamp()` in
- * Level 6 first, then runs [retireEventsInStrictOrder] with `allowDeleteTerminalPreparing = true`.
- */
-internal suspend fun retireTerminalPreparingInPg(
-    database: PostgresDatabase,
-    ref: EnvironmentTerminalRef,
-    dispatchTicket: String,
-    reason: String = "TERMINAL_SPAWN_FAILED",
-    dispatcher: CoroutineDispatcher = database.ioDispatcher,
-): Boolean {
-    val eventId = DynamicEventId.Exited(ref).encode()
-    val markedExpired = database.suspendTransactionRetryingDrift(dispatcher) {
-        val row = lockDynamicEventsAscending(listOf(eventId))[eventId] ?: return@suspendTransactionRetryingDrift false
-        val rawPayload = row.payloadJson
-        if (!row.isTerminalPreparing || rawPayload == null) return@suspendTransactionRetryingDrift false
-        val preparing = DynamicEventJson.decodeFromString(TerminalPreparingPayload.serializer(), rawPayload)
-        if (preparing.dispatchTicket != dispatchTicket) return@suspendTransactionRetryingDrift false
-        val pgNow = pgClockTimestamp()
-        val jdbc = connection.connection as Connection
-        jdbc.prepareStatement(
-            """
-            UPDATE dynamic_events
-            SET deadline = LEAST(deadline, ?)
-            WHERE event_id = ? AND occurred_at IS NULL AND deadline IS NOT NULL
-            """.trimIndent(),
-        ).use { stmt ->
-            stmt.setObject(1, pgNow.toJavaInstant().atOffset(ZoneOffset.UTC))
-            stmt.setString(2, eventId)
-            stmt.executeUpdate() == 1
-        }
-    }
-    if (!markedExpired) return false
-    return database.suspendTransactionRetryingDrift(dispatcher) {
-        retireEventsInStrictOrder(
-            agents = PostgresAgentTransactions,
-            schema = database.config.schema,
-            retiringEventIds = setOf(eventId),
-            reason = reason,
-            now = pgClockTimestamp(),
-            allowDeleteTerminalPreparing = true,
         )
     }
 }

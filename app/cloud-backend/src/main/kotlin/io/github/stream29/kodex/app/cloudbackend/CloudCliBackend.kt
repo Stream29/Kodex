@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.terminal.TerminalService
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.provider.ProviderOAuth
 import io.github.stream29.kodex.backend.http.rejectBusiness
@@ -82,7 +83,7 @@ import kotlin.time.Clock
 internal class CloudCliBackend(
     private val services: BackendServices,
     private val turnStore: TurnStore,
-    private val terminals: CloudTerminalOperations,
+    private val terminals: TerminalService,
     private val connectStore: EnvironmentInventory,
     private val oauthStore: ProviderOAuth,
     private val backendUrl: () -> String,

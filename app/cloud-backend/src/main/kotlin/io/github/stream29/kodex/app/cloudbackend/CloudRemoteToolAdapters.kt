@@ -5,6 +5,9 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.terminal.TerminalReadResult
+import io.github.stream29.kodex.terminal.TerminalStore
+import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.environment.host.formatRemoteCallFailureForAgent
@@ -137,7 +140,7 @@ public class CloudEnvironmentRuntimeBridge(
 
     internal fun currentDatabase(): PostgresDatabase? = attachedDatabase
 
-    internal fun currentTerminalStore(): EnvironmentTerminalStore? = currentHub()?.terminalStore
+    internal fun currentTerminalStore(): TerminalStore? = currentHub()?.terminalStore
 
     public fun attachHub(hub: EnvironmentConnectionHub): Unit = attachHub(hub) { "" }
 
@@ -224,11 +227,11 @@ public class CloudEnvironmentRuntimeBridge(
         acpBridgeRegistry: DefaultAcpBridgeRegistry,
         loadAgentPath: (suspend (AgentId) -> List<Int>)? = base.loadAgentPath,
         readAgentState: (suspend (AgentId) -> AgentState?)? = base.readAgentState,
-        shellRepository: EnvironmentShellRepository? = null,
+        shellCatalog: ShellCatalogService? = null,
     ): KodexAgentDependencies = base.copy(
         loadAgentPath = loadAgentPath,
         readAgentState = readAgentState,
-        availableShellsProvider = base.availableShellsProvider ?: shellRepository?.let { repository ->
+        availableShellsProvider = base.availableShellsProvider ?: shellCatalog?.let { repository ->
             { environmentId -> readAvailableShellNames(repository, environmentId) }
         },
         additionalToolSpecs = (base.additionalToolSpecs + SpawnTerminalTools.spec).distinct(),
@@ -357,7 +360,7 @@ public class CloudEnvironmentRuntimeBridge(
 }
 
 internal suspend fun readAvailableShellNames(
-    repository: EnvironmentShellRepository,
+    repository: ShellCatalogService,
     environmentId: String,
 ): List<String> {
     val parsedId = try {
@@ -365,20 +368,14 @@ internal suspend fun readAvailableShellNames(
     } catch (_: IllegalArgumentException) {
         return emptyList()
     }
-    val catalog = try {
-        repository.getCatalog(parsedId)
+    return try {
+        repository.availableNames(parsedId)
     } catch (rejected: BusinessRejected) {
         if (rejected.code == BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY) {
             return emptyList()
         }
         throw rejected
     }
-    return catalog.shells.asSequence()
-        .filter { it.available }
-        .map { it.name }
-        .distinct()
-        .sorted()
-        .toList()
 }
 
 internal fun RemoteCallState.canDegradeContextScan(): Boolean = when (this) {
@@ -397,7 +394,7 @@ internal data class RemoteWorkspaceTarget(
 /** Retires only this Agent's running terminals on the previous environment. */
 internal suspend fun EnvironmentConnectionHub.retireAgentEnvironment(agentId: AgentId, environmentId: EnvironmentId) {
     val store = checkNotNull(terminalStore) { "Terminal storage is unavailable." }
-    val operations = CloudTerminalOperations(this, store)
+    val operations = terminalService(store)
     for (terminal in store.list(environmentId, agentId)) {
         if (terminal.lifecycle != TerminalLifecycle.Running) continue
         try {
@@ -412,7 +409,7 @@ internal suspend fun EnvironmentConnectionHub.retireAgentEnvironment(agentId: Ag
 
 internal class RemoteSpawnTerminalClient(
     private val targetProvider: suspend () -> RemoteWorkspaceTarget,
-    private val terminalStoreProvider: () -> EnvironmentTerminalStore?,
+    private val terminalStoreProvider: () -> TerminalStore?,
     private val clock: Clock = Clock.System,
     private val databaseProvider: () -> PostgresDatabase? = { null },
 ) : SpawnTerminalClient {
@@ -421,7 +418,7 @@ internal class RemoteSpawnTerminalClient(
 
     override val activeSessions: StateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>> = emptySessions
 
-    private fun terminalStore(): EnvironmentTerminalStore =
+    private fun terminalStore(): TerminalStore =
         terminalStoreProvider() ?: throw SpawnTerminalToolException("Terminal storage is unavailable.")
 
     override suspend fun spawnTerminal(
@@ -460,7 +457,7 @@ internal class RemoteSpawnTerminalClient(
             }
             val cwd = resolveRemoteSubpath(baseWorkdir, arguments.workdir)
             val launch = try {
-                checkNotNull(mountedHub).resolveShellLaunch(environmentId, arguments.shell, arguments.cmd)
+                checkNotNull(mountedHub).shellCatalog.resolver.lowerLaunch(environmentId, arguments.shell, arguments.cmd)
             } catch (rejected: BusinessRejected) {
                 freezeAndRetireIfUnclaimed("TERMINAL_SHELL_INVALID")
                 throw SpawnTerminalToolException(
@@ -629,7 +626,7 @@ internal class RemoteSpawnTerminalClient(
         timedOut: Boolean,
     ): SpawnTerminalOutput? {
         val store = terminalStore()
-        val (record, slice) = store.readOutput(terminalId, 0uL, UInt.MAX_VALUE) as? ReadTerminalResult.Chunk ?: return null
+        val (record, slice) = store.readOutput(terminalId, 0uL, UInt.MAX_VALUE) as? TerminalReadResult.Chunk ?: return null
         val summary = record.summary
         val formatted = slice.renderedBytes().decodeToString().truncateSpawnTerminalOutputToTokenBudget(maxOutputTokens)
         val status = when (summary.lifecycle) {

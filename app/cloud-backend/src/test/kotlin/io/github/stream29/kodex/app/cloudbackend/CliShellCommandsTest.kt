@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.shell.*
+import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
+import io.github.stream29.kodex.utils.shellclient.ShellKind
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCoreBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
@@ -11,8 +15,8 @@ import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.EnvironmentShellDescriptor
 import io.github.stream29.kodex.rpc.models.EnvironmentShellSpec
+import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
-import io.github.stream29.kodex.rpc.server.InMemoryBackendEnvironmentShells
 import kotlinx.serialization.json.Json
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -20,16 +24,31 @@ import kotlin.test.assertTrue
 val cliShellCommandsTest by testSuite {
     test("shell add, partial updates, list, refresh and remove preserve literal script input") {
         val env = EnvironmentDescriptor(EnvironmentId("env-test"), "local", OsPlatform.Linux, "host", EnvironmentStatus.Online)
-        val shells = InMemoryBackendEnvironmentShells { listOf(env) }
+        val direct = listOf(
+            AutoDetectedShell("bash", ShellKind.Bash, "/bin/bash", version = "5.2"),
+            AutoDetectedShell("sh", ShellKind.Sh, "/bin/sh", version = "ok"),
+        )
+        val store = object : EnvironmentShellStore {
+            var state = EnvironmentShellState(env.environmentId, env.osPlatform, direct)
+            override suspend fun read(environmentId: EnvironmentId) = state
+            override suspend fun update(
+                environmentId: EnvironmentId,
+                transform: (EnvironmentShellState) -> EnvironmentShellState,
+            ) = transform(state).also { state = it }
+        }
+        val shells = ShellCatalogService(store) { EnvironmentOperationResult.ShellsProbed(direct) }
         var refreshes = 0
         val cli = createCliCoreEngine(object : CliCoreBackend by unusedPorts {
             override suspend fun getEnvironments() = listOf(env)
-            override suspend fun listEnvironmentShells(environmentId: EnvironmentId) = shells.listEnvironmentShells(environmentId)
-            override suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest) = shells.upsertEnvironmentShell(request)
-            override suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest) = shells.deleteEnvironmentShell(request)
+            override suspend fun listEnvironmentShells(environmentId: EnvironmentId) = shells.list(environmentId)
+            override suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest) = when (request.mode) {
+                UpsertEnvironmentShellMode.CreateOnly -> shells.addDerived(request)
+                UpsertEnvironmentShellMode.UpdateOnly -> shells.updateDerived(request)
+            }
+            override suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest) = shells.removeDerived(request)
             override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog {
                 refreshes++
-                return shells.refreshEnvironmentShells(environmentId)
+                return shells.refresh(environmentId)
             }
         })
         suspend fun command(vararg args: String, stdin: String? = null) =

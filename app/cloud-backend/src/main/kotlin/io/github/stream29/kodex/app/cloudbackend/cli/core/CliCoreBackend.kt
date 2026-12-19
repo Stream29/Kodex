@@ -108,7 +108,7 @@ internal data class CliCommitPage(
  * Decoupled server-side port backing `POST /cli` core commands and dynamic MCP dispatch.
  *
  * Implementations (wired by T20) delegate directly to stateless Agent/Session/Turn services,
- * [EnvironmentTerminalStore], atomic [ScheduleRepository], provider/ACP/MCP services, and settings stores.
+ * [TerminalStore], atomic [ScheduleRepository], provider/ACP/MCP services, and settings stores.
  * Account security mutations (password, passkeys, browser logout, device tokens) and plaintext
  * upstream provider credentials are deliberately absent from this contract.
  */

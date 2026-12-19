@@ -8,6 +8,7 @@ dependencies {
     api(project(":rpc-client"))
     api(project(":auth"))
     api(project(":provider"))
+    api(project(":shell"))
     api(project(":environment-host"))
     api(project(":openai-client"))
     api(project(":app-backend-settings"))

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.auth.AgentInvocationVerifier
 import io.github.stream29.kodex.environment.host.EnvironmentChannel
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
@@ -81,7 +82,7 @@ public interface BackendPersistence {
     public val environmentChannel: EnvironmentChannel? get() = null
 
     /** Per-environment shell catalog operations supplied by the hosting backend. */
-    public val environmentShells: BackendEnvironmentShells? get() = null
+    public val environmentShells: ShellCatalogService? get() = null
 
     public suspend fun shutdownSessions(): Unit
     public suspend fun closeAndDrain(): Unit

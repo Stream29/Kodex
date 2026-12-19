@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.terminal.TerminalStore
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -49,7 +50,7 @@ internal class CloudAgentCliHostLiveness(
         activeHub: EnvironmentConnectionHub,
         turnStore: TurnStore?,
         acpBridges: AcpBridgeRegistry?,
-        terminalStore: EnvironmentTerminalStore?,
+        terminalStore: TerminalStore?,
     ) : this(
         readAgent = { agentId ->
             database.suspendTransaction {

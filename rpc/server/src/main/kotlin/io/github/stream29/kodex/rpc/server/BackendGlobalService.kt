@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.backend.http.GlobalOperationRejected
 import io.github.stream29.kodex.backend.http.globalRejection
@@ -68,6 +69,7 @@ import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
+import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentEntriesQuery
 import io.github.stream29.kodex.rpc.models.EnvironmentEntriesResult
@@ -432,19 +434,24 @@ public class BackendGlobalService internal constructor(
 
     public suspend fun listEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog {
         ensureAdmission()
-        return environmentShells().listEnvironmentShells(environmentId)
+        return environmentShells().list(environmentId)
     }
 
     public suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog =
-        inBackend { environmentShells().upsertEnvironmentShell(request) }
+        inBackend {
+            when (request.mode) {
+                UpsertEnvironmentShellMode.CreateOnly -> environmentShells().addDerived(request)
+                UpsertEnvironmentShellMode.UpdateOnly -> environmentShells().updateDerived(request)
+            }
+        }
 
     public suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog =
-        inBackend { environmentShells().deleteEnvironmentShell(request) }
+        inBackend { environmentShells().removeDerived(request) }
 
     public suspend fun refreshEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog =
-        inBackend { environmentShells().refreshEnvironmentShells(environmentId) }
+        inBackend { environmentShells().refresh(environmentId) }
 
-    private fun environmentShells(): BackendEnvironmentShells = persistence.environmentShells
+    private fun environmentShells(): ShellCatalogService = persistence.environmentShells
         ?: throw globalRejection(BusinessErrorCode.UNAVAILABLE, "Environment shell management is unavailable.")
 
     // --- Session Catalog & Lifecycle ---

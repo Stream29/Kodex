@@ -14,8 +14,6 @@ import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
-import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
-import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineDispatcher
@@ -34,7 +32,7 @@ public class PostgresDeviceTokenStore(
 ) {
     internal val tokens = CloudAuthTokenStore(database, clock, touchMinIntervalMillis, onRevoked)
     internal val environments = CloudEnvironmentRepository(database, clock)
-    private val shells = EnvironmentShellRepository(database, clock)
+    internal val shells = EnvironmentShellRepository(database, clock)
 
     public val ioDispatcher: CoroutineDispatcher get() = database.ioDispatcher
 
@@ -95,15 +93,6 @@ public class PostgresDeviceTokenStore(
 
     public fun renameEnvironment(environmentId: EnvironmentId, displayName: String): PersistedEnvironmentRecord? =
         environments.renameEnvironment(environmentId, displayName)
-
-    public fun syncAutoDetectedShells(
-        environmentId: EnvironmentId,
-        discoveredShells: List<AutoDetectedShell>,
-        hostDefaultShell: String?,
-    ): EnvironmentShellCatalog = shells.syncAutoDetectedShellsBlocking(environmentId, discoveredShells, hostDefaultShell)
-
-    public fun resolveShellLaunch(environmentId: EnvironmentId, requestedShell: String?, command: String): LoweredShellLaunch =
-        shells.resolveShellLaunchBlocking(environmentId, requestedShell, command)
 
     public fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant? = null): Boolean =
         environments.updateEnvironmentHeartbeat(environmentId, heartbeatAt ?: clock.now())

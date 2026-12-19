@@ -341,6 +341,10 @@ moduleTree("scheduler") {
     module("in-memory")
 }
 
+moduleTree("shell") {}
+
+moduleTree("terminal") {}
+
 moduleTree("tool") {
     module("apply-patch")
     module("await-event")

@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.terminal.TerminalHttpReportResult
+import io.github.stream29.kodex.terminal.TerminalService
 import io.github.stream29.kodex.auth.AgentPrincipal
 
 import io.github.stream29.kodex.backend.http.serializationDiagnostic
@@ -69,9 +71,12 @@ private sealed interface TerminalReportParseOutcome {
 }
 
 internal fun Route.installCloudAgentTerminalReportRoutes(
-    terminalStore: EnvironmentTerminalStore,
+    terminals: TerminalService,
 ) {
-    installCloudAgentTerminalReportRoutes(TerminalReportSink(terminalStore::acceptHttpReport))
+    installCloudAgentTerminalReportRoutes(TerminalReportSink { ref, env, offset, bytes, exitCode ->
+        if (exitCode == null) terminals.handleOutputPush(ref, env, offset, bytes)
+        else terminals.handleExitedPush(ref, env, offset, bytes, exitCode)
+    })
 }
 
 internal fun Route.installCloudAgentTerminalReportRoutes(

@@ -1,4 +1,4 @@
-package io.github.stream29.kodex.app.cloudbackend
+package io.github.stream29.kodex.shell
 
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import de.infix.testBalloon.framework.core.testSuite
@@ -10,6 +10,7 @@ import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode.CreateOnly
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode.UpdateOnly
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
+import io.github.stream29.kodex.utils.shellclient.LoweredShellLaunch
 import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
 import io.github.stream29.kodex.utils.shellclient.ShellKind
 import kotlin.test.assertContains
@@ -20,7 +21,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 val environmentShellResolverTest by testSuite {
-    val resolver = EnvironmentShellResolver
+    val resolver = ShellRules
     val id = EnvironmentId("env-shell-unit")
     val bash = AutoDetectedShell("bash", ShellKind.Bash, "/bin/bash", listOf("--norc"), "5.2")
     val python = AutoDetectedShell("python", ShellKind.Python, "/usr/bin/python3", version = "3.12")

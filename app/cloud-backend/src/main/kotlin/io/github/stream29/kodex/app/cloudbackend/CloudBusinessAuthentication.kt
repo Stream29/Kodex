@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.terminal.TerminalStore
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -44,7 +45,7 @@ internal class CloudBusinessAuthentication(
         activeHub: EnvironmentConnectionHub,
         turnStore: TurnStore?,
         acpBridges: AcpBridgeRegistry?,
-        terminalStore: EnvironmentTerminalStore,
+        terminalStore: TerminalStore,
     ) : this(
         protocolVersion, config, proxies, database, tokens, agentCli,
         CloudAgentCliHostLiveness(database, activeHub, turnStore, acpBridges, terminalStore),

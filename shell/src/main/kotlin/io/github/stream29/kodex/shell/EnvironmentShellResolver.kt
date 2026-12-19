@@ -1,4 +1,4 @@
-package io.github.stream29.kodex.app.cloudbackend
+package io.github.stream29.kodex.shell
 
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.INVALID_REQUEST
@@ -11,6 +11,7 @@ import io.github.stream29.kodex.rpc.models.EnvironmentShellSpec
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
+import io.github.stream29.kodex.utils.shellclient.LoweredShellLaunch
 import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
 import io.github.stream29.kodex.utils.shellclient.ShellName
 
@@ -35,15 +36,15 @@ internal data class AutoDetectedShellSyncResult(
     val resolvedHostDefault: String?,
 )
 
-/** Tickets display the requested name and original input. Only the direct launch goes to the daemon. */
-public data class LoweredShellLaunch(
-    public val displayShellName: String,
-    public val directShell: ResolvedShellSpec,
-    public val command: String,
-    public val extraEnv: Map<String, String> = emptyMap(),
-)
+public class EnvironmentShellResolver(private val store: EnvironmentShellStore) {
+    public suspend fun lowerLaunch(
+        envId: EnvironmentId,
+        requestedShell: String?,
+        rawCommand: String,
+    ): LoweredShellLaunch = ShellRules.resolveLaunch(store.read(envId), requestedShell, rawCommand)
+}
 
-public object EnvironmentShellResolver {
+internal object ShellRules {
     private fun defaultName(shells: List<AutoDetectedShell>, hostDefault: String?): String? =
         hostDefault?.takeIf { name -> shells.any { it.name == name } } ?: shells.firstOrNull()?.name
 

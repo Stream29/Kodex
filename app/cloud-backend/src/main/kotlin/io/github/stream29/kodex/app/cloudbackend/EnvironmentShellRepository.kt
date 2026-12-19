@@ -4,7 +4,6 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.BusinessRejected
-import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -13,12 +12,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
-import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
-import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
-import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
-import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
-import io.github.stream29.kodex.rpc.server.BackendEnvironmentShells
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
+import io.github.stream29.kodex.shell.*
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -30,8 +25,6 @@ import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import kotlin.time.Clock
-
-private val shellRepoLogger = KotlinLogging.logger {}
 
 private val ShellCatalogJson = Json {
     encodeDefaults = true
@@ -50,122 +43,71 @@ private val AutoDetectedShellListSerializer = ListSerializer(AutoDetectedShell.s
 public class EnvironmentShellRepository(
     private val database: PostgresDatabase,
     private val clock: Clock = Clock.System,
-) {
-    public suspend fun getShellState(environmentId: EnvironmentId): EnvironmentShellState =
-        withContext(database.ioDispatcher) {
-            database.transaction { loadState(environmentId, forUpdate = false) }
-        }
-
-    public suspend fun getCatalog(environmentId: EnvironmentId): EnvironmentShellCatalog =
-        EnvironmentShellResolver.buildCatalog(getShellState(environmentId))
-
-    internal fun resolveShellLaunchBlocking(
-        environmentId: EnvironmentId,
-        requestedShell: String?,
-        command: String,
-    ): LoweredShellLaunch = database.transaction {
-        EnvironmentShellResolver.resolveLaunch(loadState(environmentId, forUpdate = false), requestedShell, command)
+) : EnvironmentShellStore {
+    override suspend fun read(environmentId: EnvironmentId): EnvironmentShellState = withContext(database.ioDispatcher) {
+        database.transaction { loadState(environmentId, forUpdate = false) }
     }
 
-    public suspend fun syncAutoDetectedShells(
+    override suspend fun update(
         environmentId: EnvironmentId,
-        discoveredShells: List<AutoDetectedShell>,
-        hostDefaultShell: String?,
-    ): EnvironmentShellCatalog = withContext(database.ioDispatcher) {
-        syncAutoDetectedShellsBlocking(environmentId, discoveredShells, hostDefaultShell)
-    }
+        transform: (EnvironmentShellState) -> EnvironmentShellState,
+    ): EnvironmentShellState = withContext(database.ioDispatcher) { updateBlocking(environmentId, transform) }
 
-    internal fun syncAutoDetectedShellsBlocking(
-        environmentId: EnvironmentId,
-        discoveredShells: List<AutoDetectedShell>,
-        hostDefaultShell: String?,
-    ): EnvironmentShellCatalog = database.transaction {
-        val state = loadState(environmentId, forUpdate = true)
-        val filtered = EnvironmentShellResolver.filterAutoDetectedConflicts(
-            discovered = discoveredShells,
-            hostDefaultShell = hostDefaultShell,
-            registered = state.registered,
-        )
-        if (filtered.skippedConflicts.isNotEmpty()) {
-            shellRepoLogger.warn {
-                "Skipped auto-detected shell(s) on environment '${environmentId.value}' because they conflict " +
-                    "with user-registered shell names: ${filtered.skippedConflicts.joinToString(", ")}"
+    internal fun updateBlocking(
+        id: EnvironmentId,
+        transform: (EnvironmentShellState) -> EnvironmentShellState,
+    ): EnvironmentShellState = database.transaction {
+        val before = loadState(id, forUpdate = true)
+        val after = transform(before)
+        if (before.autoDetected != after.autoDetected || before.hostDefaultShell != after.hostDefaultShell) {
+            CloudEnvironmentsTable.update({ CloudEnvironmentsTable.environmentId eq id.value }) {
+                it[autoDetectedShellsJson] = ShellCatalogJson.encodeToString(AutoDetectedShellListSerializer, after.autoDetected)
+                it[hostDefaultShell] = after.hostDefaultShell
             }
         }
-        val encoded = ShellCatalogJson.encodeToString(AutoDetectedShellListSerializer, filtered.surviving)
-        CloudEnvironmentsTable.update({ CloudEnvironmentsTable.environmentId eq environmentId.value }) {
-            it[autoDetectedShellsJson] = encoded
-            it[CloudEnvironmentsTable.hostDefaultShell] = filtered.resolvedHostDefault
-        }
-        EnvironmentShellResolver.buildCatalog(
-            state.copy(
-                autoDetected = filtered.surviving,
-                hostDefaultShell = filtered.resolvedHostDefault,
-            ),
-        )
-    }
-
-    public suspend fun upsertShell(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog =
-        withContext(database.ioDispatcher) {
-            database.transaction {
-                val state = loadState(request.environmentId, forUpdate = true)
-                val validated = EnvironmentShellResolver.validateUpsert(state, request)
-                val now = clock.now()
-                when (request.mode) {
-                    UpsertEnvironmentShellMode.CreateOnly -> {
-                        CloudEnvironmentShellsTable.insert {
-                            it[environmentId] = request.environmentId.value
-                            it[name] = validated.name
-                            it[baseShell] = validated.base
-                            it[script] = validated.script
-                            it[description] = validated.description
-                            it[createdAt] = now
-                            it[updatedAt] = now
-                        }
-                    }
-                    UpsertEnvironmentShellMode.UpdateOnly -> {
-                        val updatedRows = CloudEnvironmentShellsTable.update({
-                            (CloudEnvironmentShellsTable.environmentId eq request.environmentId.value) and
-                                (CloudEnvironmentShellsTable.name eq validated.name)
-                        }) {
-                            it[baseShell] = validated.base
-                            it[script] = validated.script
-                            it[description] = validated.description
-                            it[updatedAt] = now
-                        }
-                        if (updatedRows == 0) {
-                            rejectBusiness(
-                                BusinessErrorCode.SHELL_NOT_REGISTERED,
-                                "Registered shell '${validated.name}' was not found on environment '${request.environmentId.value}'.",
-                            )
-                        }
-                    }
-                }
-                val updatedRegistered = state.registered.filterNot { it.name == validated.name } + validated
-                EnvironmentShellResolver.buildCatalog(state.copy(registered = updatedRegistered))
-            }
-        }
-
-    public suspend fun deleteShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog =
-        withContext(database.ioDispatcher) {
-            database.transaction {
-                val state = loadState(request.environmentId, forUpdate = true)
-                val targetName = EnvironmentShellResolver.validateDelete(state, request.name)
+        if (before.registered !== after.registered) {
+            val old = before.registered.associateBy { it.name }
+            val current = after.registered.associateBy { it.name }
+            for (removed in old.keys - current.keys) {
                 val deleted = CloudEnvironmentShellsTable.deleteWhere {
-                    (CloudEnvironmentShellsTable.environmentId eq request.environmentId.value) and
-                        (CloudEnvironmentShellsTable.name eq targetName)
+                    (CloudEnvironmentShellsTable.environmentId eq id.value) and (CloudEnvironmentShellsTable.name eq removed)
                 }
-                if (deleted == 0) {
-                    rejectBusiness(
-                        BusinessErrorCode.SHELL_NOT_REGISTERED,
-                        "Registered shell '$targetName' was not found on environment '${request.environmentId.value}'.",
-                    )
+                if (deleted == 0) missingShell(removed, id)
+            }
+            val now = clock.now()
+            for ((key, shell) in current) {
+                val previous = old[key]
+                if (previous === shell) continue
+                if (previous == null) {
+                    CloudEnvironmentShellsTable.insert {
+                        it[environmentId] = id.value
+                        it[name] = shell.name
+                        it[baseShell] = shell.base
+                        it[script] = shell.script
+                        it[description] = shell.description
+                        it[createdAt] = now
+                        it[updatedAt] = now
+                    }
+                } else {
+                    val updated = CloudEnvironmentShellsTable.update({
+                        (CloudEnvironmentShellsTable.environmentId eq id.value) and (CloudEnvironmentShellsTable.name eq key)
+                    }) {
+                        it[baseShell] = shell.base
+                        it[script] = shell.script
+                        it[description] = shell.description
+                        it[updatedAt] = now
+                    }
+                    if (updated == 0) missingShell(key, id)
                 }
-                EnvironmentShellResolver.buildCatalog(
-                    state.copy(registered = state.registered.filterNot { it.name == targetName }),
-                )
             }
         }
+        after
+    }
+
+    private fun missingShell(name: String, id: EnvironmentId): Nothing = rejectBusiness(
+        BusinessErrorCode.SHELL_NOT_REGISTERED,
+        "Registered shell '$name' was not found on environment '${id.value}'.",
+    )
 
     private fun JdbcTransaction.loadState(
         environmentId: EnvironmentId,
@@ -228,32 +170,14 @@ public class EnvironmentShellRepository(
             ?: error("Unknown os_platform in cloud_environments: '$raw'")
 }
 
-/**
- * Cloud-backend implementation of [BackendEnvironmentShells] pairing PG persistence with live
- * `EnvironmentOperation.ProbeShells` dispatch for on-demand refresh (`G114`).
- */
-internal class CloudEnvironmentShells(
-    private val repository: EnvironmentShellRepository,
-    private val currentHub: () -> EnvironmentConnectionHub?,
-) : BackendEnvironmentShells {
-    override suspend fun listEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog =
-        repository.getCatalog(environmentId)
-
-    override suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog =
-        repository.upsertShell(request)
-
-    override suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog =
-        repository.deleteShell(request)
-
-    override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog {
-        // Fail fast with INVALID_ENVIRONMENT_OR_DIRECTORY if environment does not exist or is revoked.
-        repository.getCatalog(environmentId)
+internal fun shellProbe(currentHub: () -> EnvironmentConnectionHub?): ShellProbePort =
+    ShellProbePort { environmentId ->
         val hub = currentHub()
             ?: rejectBusiness(
                 BusinessErrorCode.UNAVAILABLE,
                 "Environment hub is unavailable; cannot refresh shells for '${environmentId.value}'.",
             )
-        return when (val outcome = hub.channel.dispatchCall(environmentId, EnvironmentOperation.ProbeShells)) {
+        when (val outcome = hub.channel.dispatchCall(environmentId, EnvironmentOperation.ProbeShells)) {
             is RemoteCallState.Succeeded -> {
                 val probed = outcome.result as? EnvironmentOperationResult.ShellsProbed
                     ?: throw BusinessRejected(
@@ -261,11 +185,7 @@ internal class CloudEnvironmentShells(
                         BusinessEffect.NotApplied,
                         message = "Unexpected ProbeShells result type: ${outcome.result::class.simpleName}.",
                     )
-                repository.syncAutoDetectedShells(
-                    environmentId = environmentId,
-                    discoveredShells = probed.discoveredShells,
-                    hostDefaultShell = probed.hostDefaultShell,
-                )
+                probed
             }
             is RemoteCallState.FailedToolError -> throw BusinessRejected(
                 BusinessErrorCode.UNAVAILABLE,
@@ -289,4 +209,3 @@ internal class CloudEnvironmentShells(
             )
         }
     }
-}

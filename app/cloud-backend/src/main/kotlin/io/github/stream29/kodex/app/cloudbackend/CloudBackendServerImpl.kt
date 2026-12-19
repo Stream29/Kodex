@@ -196,7 +196,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
         replicaId = effectiveRegistry.replicaId,
     )
     val environmentConnectStore = activeHub.channel.inventory
-    val environmentTerminalStore = EnvironmentTerminalStore(
+    val environmentTerminalStore = RedisEnvironmentTerminalStore(
         redis = sharedRedis,
         bus = bus,
         namespace = "${config.turnKeyPrefix.trimEnd(':')}:env-terminal",
@@ -231,7 +231,8 @@ internal suspend fun <R> withCloudBackendServerInternal(
     val attachmentStore = EventAwaitAttachmentStore(database, attachmentPolicy)
     val persistence = lookupPostgresPersistence(services.sessionRepository)
     val sharedListenHub = listenHub ?: persistence?.listenHub
-    val terminalOperations = CloudTerminalOperations(activeHub, environmentTerminalStore, database, sharedListenHub?.dynamicEventWakeups)
+    val terminalEvents = PostgresTerminalEvents(database, sharedListenHub?.dynamicEventWakeups)
+    val terminalOperations = activeHub.terminalService(environmentTerminalStore, terminalEvents)
     val cliDrain = CliDrain()
     val businessSubscriptions = CloudBusinessSubscriptions(backgroundScope, config)
     val businessAuthentication = CloudBusinessAuthentication(
@@ -357,7 +358,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
                 }
             }
 
-            installCloudAgentTerminalReportRoutes(environmentTerminalStore)
+            installCloudAgentTerminalReportRoutes(terminalOperations)
             installCloudAgentFileTransferRoutes(activeHub.channel.fileTransfers)
 
             installCloudStaticWebRoutes(config, webAssets = webAssets)
@@ -447,6 +448,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
             scope = backgroundScope,
             hub = activeHub,
             terminalStore = environmentTerminalStore,
+            events = terminalEvents,
             database = database,
             clock = activeHub.clock,
         )

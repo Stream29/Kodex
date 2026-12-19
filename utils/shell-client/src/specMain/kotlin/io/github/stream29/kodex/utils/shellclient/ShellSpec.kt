@@ -62,3 +62,11 @@ public fun Shell.toResolvedSpec(): ResolvedShellSpec {
     }
     return ResolvedShellSpec(kind.name.lowercase(), kind, path.toString())
 }
+
+/** Tickets display the requested name and original input. Only the direct launch goes to the daemon. */
+public data class LoweredShellLaunch(
+    public val displayShellName: String,
+    public val directShell: ResolvedShellSpec,
+    public val command: String,
+    public val extraEnv: Map<String, String> = emptyMap(),
+)

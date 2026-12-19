@@ -366,6 +366,8 @@ tasks.named<ProcessResources>("processResources") {
 
 dependencies {
     api(project(":environment-protocol"))
+    api(project(":shell"))
+    implementation(project(":terminal"))
     api(project(":environment-host"))
     api(project(":rpc-server"))
     api(project(":auth"))

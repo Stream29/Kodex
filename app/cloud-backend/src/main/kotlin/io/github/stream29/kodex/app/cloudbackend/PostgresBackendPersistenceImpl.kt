@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.auth.AgentInvocationVerifier
 import io.github.stream29.kodex.environment.host.EnvironmentChannel
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -34,7 +35,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
-import io.github.stream29.kodex.rpc.server.BackendEnvironmentShells
 import io.github.stream29.kodex.rpc.server.BackendPersistence
 import io.github.stream29.kodex.rpc.server.BackendStopping
 import io.github.stream29.kodex.scheduler.contract.EngineOptions
@@ -123,7 +123,7 @@ public suspend fun createPostgresBackendPersistence(
         val agent = checkNotNull(sessions.getAgentRecord(agentId)) { "Missing agent $agentId." }
         sessions.getAgentAncestry(agent).map { it.value }
     }
-    val shellRepository = EnvironmentShellRepository(database, dependencies.clock)
+    val shellCatalog = ShellCatalogService(EnvironmentShellRepository(database, dependencies.clock), shellProbe(activeBridge::currentHub))
     val acpBridges = DefaultAcpBridgeRegistry(
         persistenceScope, acpClientConfigService, acpEnvironments, storageForAgent,
         injectKodexSystemPrompt = injectKodexSystemPromptForAcp,
@@ -132,7 +132,7 @@ public suspend fun createPostgresBackendPersistence(
     val effectiveDependencies = activeBridge.wrapDependencies(
         dependencies, acpBridges, loadAgentPath = loadAgentPath,
         readAgentState = { sessions.readAgentState(it) },
-        shellRepository = shellRepository,
+        shellCatalog = shellCatalog,
     )
     val listenHub = PostgresListenHub(database = database, scope = persistenceScope)
     lateinit var schedules: PostgresScheduleRepository
@@ -253,7 +253,7 @@ public suspend fun createPostgresBackendPersistence(
         acpClientConfigService = acpClientConfigService,
         acpAccountUsageStore = acpUsage,
         acpBridgeRegistry = acpBridges,
-        shellRepository = shellRepository,
+        environmentShells = shellCatalog,
     )
 }
 
@@ -272,7 +272,7 @@ internal class PostgresBackendPersistence(
     override val acpClientConfigService: AcpClientConfigService,
     override val acpAccountUsageStore: AcpAccountUsageStore,
     override val acpBridgeRegistry: DefaultAcpBridgeRegistry,
-    private val shellRepository: EnvironmentShellRepository,
+    override val environmentShells: ShellCatalogService,
 ) : BackendPersistence {
     private val schedulerStartLock = Any()
     private val drainMutex = Mutex()
@@ -363,10 +363,6 @@ internal class PostgresBackendPersistence(
     }
 
     override val environmentChannel: EnvironmentChannel? get() = environmentBridge.currentHub()?.channel
-    override val environmentShells: BackendEnvironmentShells = CloudEnvironmentShells(
-        repository = shellRepository,
-        currentHub = environmentBridge::currentHub,
-    )
 
     override fun startScheduleRunner(controls: AgentControlSubmission) {
         synchronized(schedulerStartLock) {
