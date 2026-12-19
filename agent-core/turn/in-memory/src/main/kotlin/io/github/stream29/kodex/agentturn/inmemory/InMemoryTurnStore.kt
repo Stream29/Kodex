@@ -290,6 +290,7 @@ public class InMemoryTurnStore(
     private var closed = false
     private val agents = mutableMapOf<AgentId, AgentSlot>()
     private val errors = Topic<AgentTurnError>(TURN_ERROR_CHANNEL_CAPACITY, BufferOverflow.DROP_OLDEST)
+    private val activeAgentChanges = Topic<Unit>(Channel.CONFLATED, BufferOverflow.SUSPEND)
     private val watchdog = mutableMapOf<AgentId, Long>()
     private val admissions = mutableMapOf<AdmissionKey, Admission>()
     private val expirations = PriorityQueue(compareBy(Admission::expiresAt))
@@ -333,6 +334,7 @@ public class InMemoryTurnStore(
         slot.wakeupUntil = null
         watchdog[agentId] = deadline
         slot.states.publish(state)
+        activeAgentChanges.publish(Unit)
         TurnLease(leaseId, deadline, leaseTtlMs)
     }
 
@@ -351,6 +353,7 @@ public class InMemoryTurnStore(
         slot.active = null
         disarm(agentId, slot)
         slot.states.publish(TurnState.NotActive)
+        activeAgentChanges.publish(Unit)
         true
     }
 
@@ -378,6 +381,7 @@ public class InMemoryTurnStore(
                 false
             }
             slot.states.publish(TurnState.NotActive)
+            activeAgentChanges.publish(Unit)
             releasePhase to wake
         }
         if (wake) onWakeup?.invoke(agentId)
@@ -406,6 +410,8 @@ public class InMemoryTurnStore(
 
     override suspend fun getTurnState(agentId: AgentId): TurnState =
         access { liveState(agentId, nowMs()) ?: TurnState.NotActive }
+
+    override fun activeAgentInvalidations(): Flow<Unit> = subscribe { activeAgentChanges to Unit }
 
     override suspend fun listActiveAgents(agentIds: Collection<AgentId>?): Set<AgentId> = access {
         val now = nowMs()
@@ -1009,6 +1015,7 @@ public class InMemoryTurnStore(
             entry
         }
         evicted.forEach { if (it.active == null) it.states.publish(TurnState.NotActive) }
+        if (evicted.isNotEmpty()) activeAgentChanges.publish(Unit)
         claims
     }
 
@@ -1095,6 +1102,7 @@ public class InMemoryTurnStore(
             if (closed) return
             closed = true
             errors.close()
+            activeAgentChanges.close()
             agents.values.forEach(AgentSlot::close)
             agents.clear()
             watchdog.clear()

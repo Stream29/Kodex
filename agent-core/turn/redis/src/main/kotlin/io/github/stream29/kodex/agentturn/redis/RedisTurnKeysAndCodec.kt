@@ -52,6 +52,7 @@ internal class RedisTurnKeys(
     fun headChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:events:head"
     fun headKey(agentId: AgentId): String = "${agentPrefix(agentId)}:head"
     val errorChannel: String = "$prefix:events:error"
+    val activeTurnsChannel: String = "$prefix:events:active_turns"
     val watchdogKey: String = "$prefix:watchdog:active_turns"
     val watchdogStatesKey: String = "$prefix:watchdog:turn_states"
     val watchdogClaimsKey: String = "$prefix:watchdog:claims"

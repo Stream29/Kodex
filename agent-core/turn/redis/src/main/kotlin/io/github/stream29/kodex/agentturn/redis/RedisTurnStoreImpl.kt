@@ -38,12 +38,15 @@ import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.redis.evalLuaScript
 import io.lettuce.core.RedisCommandExecutionException
+import io.lettuce.core.RedisCommandTimeoutException
+import io.lettuce.core.RedisConnectionException
 import io.lettuce.core.ScanArgs
 import io.lettuce.core.ScanCursor
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -51,6 +54,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
@@ -146,6 +150,24 @@ internal class RedisTurnStoreImpl(
     override suspend fun getTurnState(agentId: AgentId): TurnState {
         val result = runTurnScript<List<String>>(agentId, LUA_GET_TURN, ScriptOutputType.MULTI)
         return if (result.isEmpty()) TurnState.NotActive else decodeTurn(result.single(), agentId, keys.turnKey(agentId))
+    }
+
+    override fun activeAgentInvalidations(): Flow<Unit> = flow {
+        checkOpen()
+        pubSubBus.withSubscription(keys.activeTurnsChannel, Channel.CONFLATED, BufferOverflow.SUSPEND, until = closed) { events ->
+            emit(Unit)
+            for (event in events) emit(Unit)
+        }
+    }.retryWhen { cause, attempt ->
+        currentCoroutineContext().ensureActive()
+        if (closed.isCompleted || sharedClient.isClosed || (cause !is RedisConnectionException &&
+                cause !is RedisCommandTimeoutException && cause !is TimeoutCancellationException)) {
+            false
+        } else {
+            // An established subscription reconnects on the bus. Only retry transient setup failures.
+            withTimeoutOrNull(minOf(attempt + 1, 5L) * 1_000L) { closed.await() }
+            !closed.isCompleted && !sharedClient.isClosed
+        }
     }
 
     override suspend fun listActiveAgents(agentIds: Collection<AgentId>?): Set<AgentId> {
@@ -558,7 +580,7 @@ internal class RedisTurnStoreImpl(
         val claimId = UUID.randomUUID().toString()
         val result = requireNotNull(getConnection().evalLuaScript<String, String, List<String>>(
             LUA_CLAIM_EXPIRED_WATCHDOG, ScriptOutputType.MULTI,
-            arrayOf(keys.watchdogKey, keys.watchdogStatesKey, keys.watchdogClaimsKey),
+            arrayOf(keys.watchdogKey, keys.watchdogStatesKey, keys.watchdogClaimsKey, keys.activeTurnsChannel),
             arrayOf(clockOverride(), claimTtlMs.toString(), limit.toString(), keys.prefix, claimId),
         ))
         val deadline = result.first().toLong()
@@ -741,6 +763,7 @@ internal class RedisTurnStoreImpl(
                 keys.controlsChannel(agentId), keys.admissionKey(agentId, deduplicationScope, commandId),
                 keys.legacyAdmissionKey(agentId, commandId),
                 keys.acpScopeKey(agentId), keys.acpWaitsKey(agentId),
+                keys.activeTurnsChannel,
             ),
             arrayOf(
                 clockOverride(), agentId.value.toString(), leaseTtlMs.toString(), claimTtlMs.toString(),

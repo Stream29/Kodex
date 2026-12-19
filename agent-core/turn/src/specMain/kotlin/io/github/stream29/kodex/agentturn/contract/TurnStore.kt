@@ -81,6 +81,14 @@ public interface TurnStore : AutoCloseable {
     /** Returns a single observation of the live leases, optionally intersected with [agentIds]. */
     public suspend fun listActiveAgents(agentIds: Collection<AgentId>? = null): Set<AgentId>
 
+    /**
+     * Emits after subscription is established, on reconnect, on explicit `NotActive <-> Active`
+     * transitions (acquisition, release or live deleted-agent cleanup), and when Watchdog first
+     * evicts an expired lease. Phase changes and heartbeats do not invalidate the active set.
+     * Signals may coalesce; reread [listActiveAgents] rather than counting frames.
+     */
+    public fun activeAgentInvalidations(): Flow<Unit>
+
     /** Subscribe before reading current state; publish idle on release/eviction and refetch on reconnect. */
     public fun subscribeTurnState(agentId: AgentId): Flow<TurnState>
 

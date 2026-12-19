@@ -24,6 +24,8 @@ import io.github.stream29.kodex.agentstorage.postgres.toPostgresSessionCatalogRo
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -61,10 +63,17 @@ internal class PostgresSessionProjections(
     suspend fun <T> withLockOnDispatcher(block: suspend () -> T): T =
         mutex.withLock { withContext(dispatcher) { block() } }
 
-    val catalogNonce: Flow<Long> = flow {
+    private fun Flow<Unit>.revisions(source: String): Flow<Long> = flow {
         var nonce = 0L
-        catalogNotifier.subscribeChanges().collect { emit(nonce++) }
+        collect { emit(++nonce) }
+        check(closed) { "$source invalidations completed while the session repository was open" }
     }
+
+    // Neither side emits until subscribed. A synthetic initial value would leave a read/subscribe gap.
+    val catalogNonce: Flow<Long> = combine(
+        catalogNotifier.subscribeChanges().revisions("Catalog"),
+        turnStore.activeAgentInvalidations().revisions("Turn"),
+    ) { catalog, turns -> catalog + turns }.conflate()
 
     suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> {
         val (rows, states) = database.suspendTransaction(dispatcher) {

@@ -221,6 +221,19 @@ val inMemoryTurnStoreTest by testSuite(
         }
     }
 
+    test("active set invalidates on acquisition and release, not phase changes") {
+        InMemoryTurnStore().use { TurnStoreContractTests.testActiveAgentInvalidations(it) }
+    }
+
+    test("first Watchdog eviction invalidates the active set once per batch") {
+        val clock = FakeClock()
+        InMemoryTurnStore(nowMs = clock::now).use { TurnStoreContractTests.testActiveAgentEviction(it, clock::advance) }
+    }
+
+    test("a slow active set collector receives the trailing invalidation") {
+        InMemoryTurnStore().use { TurnStoreContractTests.testSlowActiveAgentCollector(it) }
+    }
+
     test("active lease snapshot matches per-agent observations at the deadline") {
         val clock = FakeClock()
         InMemoryTurnStore(nowMs = clock::now).use { store ->

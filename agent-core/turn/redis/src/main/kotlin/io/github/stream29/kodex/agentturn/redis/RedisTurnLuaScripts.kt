@@ -58,6 +58,7 @@ internal fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
     local turn, controls, version, watchdog, states, claims = unpack(KEYS, 1, 6)
     local stream, queued, turnEvents, controlEvents, admission, legacyAdmission = unpack(KEYS, 7, 12)
     local acpScope, waits = unpack(KEYS, 13, 14)
+    local activeTurnsEvents = KEYS[15]
     local member, leaseTtl, claimTtl, maxStreamLen, dedupTtl = unpack(ARGV, 2, 6)
     local now = nowMs(ARGV[1])
 
@@ -186,6 +187,7 @@ internal val LUA_START_TURN = turnScript("""
     redis.call('DEL', queued)
     redis.call('ZADD', watchdog, deadline, member)
     redis.call('PUBLISH', turnEvents, 'changed')
+    redis.call('PUBLISH', activeTurnsEvents, 'changed')
     return deadline
 """)
 
@@ -254,6 +256,7 @@ internal val LUA_RELEASE_TURN = turnScript("""
       queueWakeup()
     end
     redis.call('PUBLISH', turnEvents, 'changed')
+    redis.call('PUBLISH', activeTurnsEvents, 'changed')
     if cancelling then return 'OK_CANCELLING' end
     return 'OK_ACTIVE'
 """)
@@ -405,6 +408,8 @@ internal val LUA_PUBLISH_HEAD = RedisLuaScript("""
 internal val LUA_CLAIM_EXPIRED_WATCHDOG = RedisLuaScript("""
     $CLOCK
     local watchdog, states, claims = KEYS[1], KEYS[2], KEYS[3]
+    local activeTurnsEvents = KEYS[4]
+    local evicted = false
     local now = nowMs(ARGV[1])
     local deadline = now + tonumber(ARGV[2])
     local expired = redis.call('ZRANGEBYSCORE', watchdog, '-inf', now, 'LIMIT', 0, ARGV[3])
@@ -416,11 +421,15 @@ internal val LUA_CLAIM_EXPIRED_WATCHDOG = RedisLuaScript("""
       redis.call('DEL', base .. ':turn')
       redis.call('ZADD', watchdog, deadline, member)
       redis.call('HSET', claims, member, ARGV[5])
-      if previous and firstEviction then redis.call('PUBLISH', base .. ':events:turn', 'changed') end
+      if previous and firstEviction then
+        evicted = true
+        redis.call('PUBLISH', base .. ':events:turn', 'changed')
+      end
       result[#result + 1] = member
       result[#result + 1] = previous and '1' or '0'
       result[#result + 1] = previous or ''
     end
+    if evicted then redis.call('PUBLISH', activeTurnsEvents, 'changed') end
     return result
 """.trimIndent())
 
@@ -476,9 +485,15 @@ internal val LUA_RESOLVE_WATCHDOG = turnScript("""
 """)
 
 internal val LUA_CLEAR_DELETED_AGENT_WORK = turnScript("""
+    local wasLive = liveTurn() ~= nil
     redis.call('DEL', acpScope, waits)
     if redis.call('DEL', controls) == 1 then controlsChanged() end
-    if redis.call('DEL', turn) == 1 then redis.call('PUBLISH', turnEvents, 'changed') end
+    redis.call('DEL', turn)
+    disarm()
+    if wasLive then
+      redis.call('PUBLISH', turnEvents, 'changed')
+      redis.call('PUBLISH', activeTurnsEvents, 'changed')
+    end
     return 1
 """)
 
