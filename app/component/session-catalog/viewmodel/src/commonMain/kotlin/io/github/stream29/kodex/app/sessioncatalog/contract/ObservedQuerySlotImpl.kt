@@ -50,7 +50,7 @@ public actual fun <Q : Any, R> observeQuery(
                         scheduler.requestImmediateRefresh()
                     }
                 }
-                scheduler.setActive(true)
+                scheduler.setRefreshEnabled(true)
                 try { awaitCancellation() } finally {
                     epoch = wanted.value
                     scheduler.close()

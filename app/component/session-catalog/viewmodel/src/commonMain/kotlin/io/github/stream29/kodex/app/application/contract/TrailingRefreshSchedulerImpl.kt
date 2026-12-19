@@ -88,7 +88,7 @@ private class TrailingRefreshSchedulerImpl(
         if (shouldWake) wakeups.trySend(Unit)
     }
 
-    override fun setActive(active: Boolean) {
+    override fun setRefreshEnabled(active: Boolean) {
         var shouldWake = false
         state.update { current ->
             if (current.closed || current.active == active) {

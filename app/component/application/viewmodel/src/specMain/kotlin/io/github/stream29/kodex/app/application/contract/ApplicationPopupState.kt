@@ -28,39 +28,40 @@ public sealed interface ApplicationPopupState {
     public data object Closed : ApplicationPopupState
 
     /** Exact open handle accepted by [ApplicationViewModel.dismissPopup]. */
-    public sealed interface Open : ApplicationPopupState
+    public sealed interface Open : ApplicationPopupState {
+        public val owner: AgentTabViewModel?
+    }
 
     /** Captured persisted tab or no target; null never rebinds to later selection. */
     public class Settings(
         public val target: AgentTabViewModel?,
         public val viewModel: SettingsViewModel,
-        public val owner: AgentTabViewModel? = target,
+        override val owner: AgentTabViewModel? = target,
     ) : Open
 
     /** Render the Rename child's draft and confirmation for its captured target. */
     public class RenameSession(
-        public val viewModel: RenameSessionPopupViewModel,
+        public val viewModel: SessionRenameViewModel,
+        override val owner: AgentTabViewModel? = null,
     ) : Open
 
     /** Render the Delete child for its captured persisted index. */
     public class DeleteSession(
         public val viewModel: SessionDeleteViewModel,
+        override val owner: AgentTabViewModel? = null,
     ) : Open
 
     /** Render Login instead of Settings; dismissal restores the same Settings child. */
     public class Login(
         public val viewModel: OpenAiLoginViewModel,
         public val returnTo: Settings,
-    ) : Open
+    ) : Open {
+        override val owner: AgentTabViewModel? get() = returnTo.owner
+    }
 
     /** Render the directory picker child bound to the captured owner. */
     public class WorkingDirectory(
         public val viewModel: WorkingDirectoryViewModel,
+        override val owner: AgentTabViewModel? = null,
     ) : Open
-}
-
-/** Application ownership adapter; interaction behavior is defined by [SessionRenameViewModel]. */
-public interface RenameSessionPopupViewModel : SessionRenameViewModel {
-    /** Optional exact tab owner; directory Rename need not open or select a tab. */
-    public val target: AgentTabViewModel?
 }

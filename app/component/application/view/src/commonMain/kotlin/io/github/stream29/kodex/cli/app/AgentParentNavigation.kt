@@ -1,7 +1,9 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.app.ui.readSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.role
+import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.rememberCoroutineScope
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
@@ -17,18 +19,13 @@ public actual fun AgentParentNavigation(
     onFailure: (Throwable) -> Unit,
     content: @Composable (label: String, onReturn: () -> Unit) -> Unit,
 ) {
-    val navigation = application.navigation.collectAsState().value
-    val role = target.tab.role.collectAsState().value as? AgentTabRole.Subagent ?: return
-    val parentId = role.parentId
-    val parentTab = navigation.builtInTabs.firstOrNull { it.agentId == parentId }
-    val name = target.tab.parentNameFlow.collectAsState().value?.takeIf(String::isNotBlank)
-        ?: parentTab?.name?.collectAsState()?.value?.takeIf(String::isNotBlank)
-        ?: "Agent #${parentId.value}"
+    val role = readSummary(target.tab.agentId)?.role as? AgentTabRole.Subagent ?: return
+    val name = readSummary(role.parentId)?.displayTitle() ?: "Agent #${role.parentId.value}"
     val scope = rememberCoroutineScope()
     content("← $name") {
         scope.launch {
             try {
-                if (target.isCurrent() && target.tab.role.value == role) application.returnToParent(target)
+                if (target.isCurrent() && application.summaries.value[target.tab.agentId]?.role == role) application.returnToParent(target)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {

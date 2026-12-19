@@ -15,6 +15,7 @@ val sessionTabKeysTest by testSuite {
         assertNotEquals(initial[0].second, readmitted[0].second)
         assertEquals(initial[1].second, readmitted[1].second)
         assertSame(first, readmitted[0].first)
+        assertFalse(readmitted.any { it.second == initial.first().second })
     }
     test("value equality cannot merge distinct owners or resurrect a departed owner key") {
         data class EqualChild(val value: Int)

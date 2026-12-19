@@ -10,38 +10,20 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
  * [shutdown] ends the local registry, not the shared connection or Home scope.
  */
 public interface AgentTabRegistry {
-    /**
-     * Opens/reuses one local Session view without changing persisted completion.
-     * @throws IllegalStateException if the registry is closed.
-     * @throws Exception if initial activation or reads fail.
-     * @throws kotlinx.coroutines.CancellationException if caller waiting or owner is cancelled.
-     */
-    public suspend fun open(rootAgentId: AgentId): AgentTabViewModel
+    /** Restored handles reported missing before their first successful activation. */
+    public val initialNotFound: kotlinx.coroutines.flow.Flow<AgentTabViewModel>
 
-    /** Opens one exact Agent without changing persisted Session state. */
-    public suspend fun openAgent(agentId: AgentId): AgentTabViewModel
+    /** Local admission only. An inactive acquisition restores a tab without starting a binding. */
+    public suspend fun acquire(
+        agentId: AgentId, activate: Boolean = true, retainOnInitialFailure: Boolean = true,
+    ): AgentTabViewModel
 
-    /** Starts opening an exact Agent and returns the handle without waiting for its binding. */
-    public suspend fun openImmediate(agentId: AgentId): AgentTabViewModel
+    /** Wait outside navigation admission. A role mismatch rejects only this waiter. */
+    public suspend fun awaitReady(target: AgentTabViewModel, rootOnly: Boolean = false): Unit
 
-    /** Creates a placeholder without starting tasks, subscriptions or reads. Never deactivates an existing tab. */
-    public suspend fun dormant(agentId: AgentId): AgentTabViewModel
-
-    /**
-     * Refreshes dormant metadata in one batch. Apply results only to the same still-dormant handles.
-     * Returns only those handles authoritatively reported missing; transport failure is not absence.
-     */
-    public suspend fun refreshDormant(tabs: List<AgentTabViewModel>): List<AgentTabViewModel>
-
-    /** Releases only the captured local Agent page. */
-    public suspend fun releaseAgent(target: AgentTabViewModel): Unit
-
-    /**
-     * Releases the current opened child without deleting data or stopping backend work.
-     * A late release must not close a different view opened after that child was removed.
-     * @throws kotlinx.coroutines.CancellationException if caller cleanup waiting is cancelled.
-     */
-    public suspend fun release(rootAgentId: AgentId): Unit
+    /** Detach this exact handle. The caller waits for shutdown outside navigation admission. */
+    public suspend fun release(target: AgentTabViewModel): Unit
+    public suspend fun renameAgent(agentId: AgentId, name: String): Unit
 
     /** Archives the exact persisted root Session without releasing its local tab. */
     public suspend fun archiveSession(rootAgentId: AgentId): Unit
@@ -53,7 +35,7 @@ public interface AgentTabRegistry {
     public suspend fun resumeAgent(agentId: AgentId): Unit
 
     /**
-     * Deletes persisted data and releases a matching local child on true.
+     * Deletes persisted data and invalidates matching local children on true.
      * False means data was absent; errors are not converted to false.
      * @throws Exception if deletion/storage/transport fails.
      * @throws kotlinx.coroutines.CancellationException if caller waiting is cancelled;

@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
+import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataSource
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsSnapshot
@@ -38,8 +39,8 @@ internal class RpcSessionSettingsSource private constructor(
         view: RpcAgentTab, binding: RpcSessionBinding, scope: CoroutineScope, isPageCurrent: () -> Boolean,
     ) : this(
         binding, scope, view.binding.map { it === binding },
-        { view.isOpenBinding(binding) && view.role.value == AgentTabRole.Root && isPageCurrent() },
-        view.role.value == AgentTabRole.Root, view.name,
+        { view.isOpenBinding(binding) && view.summary?.role == AgentTabRole.Root && isPageCurrent() },
+        view.summary?.role == AgentTabRole.Root, binding.summaryName,
     )
 
     internal constructor(

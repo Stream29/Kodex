@@ -5,20 +5,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
-import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
-import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
 
 /** Read-only observations of one exact tab child, not another registry or execution owner. */
 public data class SessionTabRenderState(
     public val target: AgentTabViewModel,
-    public val selected: Boolean,
-    public val sessionName: String,
-    public val running: Boolean = false,
     public val agent: AgentViewModel? = null,
-    public val role: AgentTabRole = target.role.value,
+    public val identity: SessionTabIdentity,
 )
 
 /** Prunes widget state only, by exact currently owned History child; never closes a child. */
@@ -38,7 +33,6 @@ public interface ApplicationTabBarProjection {
     /** Root IDs with at least one open tab holding an active Turn. */
     public val runningRootAgentIds: Set<AgentId>
     public fun targetFor(identity: SessionTabIdentity): AgentTabViewModel?
-    public fun applicationTargetFor(identity: SessionTabIdentity): ApplicationTab?
 }
 
 /** Retains renderer keys by exact child; an observed departure retires its key before readmission. */
@@ -48,7 +42,6 @@ public expect fun collectApplicationTabBar(navigation: ApplicationNavigationStat
 /** Object identity denotes one fresh menu opening, not a value-equal route or retained Session. */
 public class ApplicationTabMenuTarget(
     public val target: AgentTabViewModel,
-    public val label: String,
     public val placement: SessionTabMenuPlacement,
 )
 

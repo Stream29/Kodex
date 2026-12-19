@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
+import io.github.stream29.kodex.app.ui.readSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMenus
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexInteractionRequest
@@ -86,6 +89,7 @@ public actual fun SessionTreeCliScreen(
     dismissToast: (Long) -> Unit,
     openMcpUrl: suspend (String) -> Boolean,
 ): Unit = io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+    CompositionLocalProvider(LocalAgentSummaryReader provides rememberApplicationSummaries(viewModel)) {
     val terminal = LocalTerminalState.current
     val frame = collectApplicationFrame(viewModel)
     val navigation = frame.navigation
@@ -119,8 +123,7 @@ public actual fun SessionTreeCliScreen(
     val activeRight = preferredRight.takeIf { subagentsSelected || rightContent != SidebarContent.None }
     val overlays = rememberApplicationOverlays(selectedAgent, SidebarContent.None, rightContent, popup)
     val historyRenderStates = rememberHistoryRenderStates(tabStates)
-    val agentSummary = summarizeOpenAgents(tabStates)
-    TerminalTitleEffect(agentSummary.agentCount, agentSummary.runningAgentCount)
+    TerminalTitleEffect(navigation.tabs)
 
     val columns = terminal.size.columns.coerceAtLeast(1)
     val rows = (terminal.size.rows - 1 - reservedRows.coerceAtLeast(0)).coerceAtLeast(1)
@@ -438,7 +441,7 @@ public actual fun SessionTreeCliScreen(
                                     val catalog = viewModel.tasksCatalog
                                     if (catalog == null || groupsRenderer == null) Text("Tasks unavailable", Modifier.width(panelColumns))
                                     else TasksCatalogContent(
-                                        catalog, navigation.selectedRootAgentId, groupsRenderer,
+                                        catalog, navigation.selectedTab?.let { readSummary(it.agentId)?.rootAgentId }, groupsRenderer,
                                         onFailure = onOperationFailure, onCopyId = copySessionId,
                                         onCollapse = { collapseWindow(ToolWindowSide.Left) },
                                     )
@@ -473,14 +476,14 @@ public actual fun SessionTreeCliScreen(
                                         newLineKey = currentNewLineKey,
                                         dropdowns = runtimeDropdowns,
                                         onSubmit = submit,
-                                        onBrowseWorkingDirectory = { rootActions.browseWorkingDirectory(draft) },
+                                        onBrowseWorkingDirectory = { rootActions.browseWorkingDirectory() },
                                         onOpenSettings = { rootActions.openSettings(null) },
                                     )
                                 },
                                 agentTab = { selected ->
                                     ApplicationPersistedSurfaceContent(frame, agent = { agent ->
                                         val pageTarget = rememberAgentPageActionTarget(selected, agent)
-                                        val hasParent = frame.tabs.tabs.any { it.target === selected && it.role is AgentTabRole.Subagent }
+                                        val hasParent = readSummary(selected.agentId)?.role is AgentTabRole.Subagent
                                         Column(Modifier.width(contentColumns).height(contentRows)) {
                                         if (hasParent && contentRows > 0) {
                                             AgentParentNavigation(viewModel, pageTarget, onOperationFailure) { label, onReturn ->
@@ -692,6 +695,7 @@ public actual fun SessionTreeCliScreen(
                 viewModel, popup, rememberMosaicApplicationPopupRenderer(), onOperationFailure, openMcpUrl,
             )
         }
+    }
     }
     }
 }

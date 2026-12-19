@@ -1,14 +1,14 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.backend.http.BusinessCallException
-import io.github.stream29.kodex.agentturn.contract.TurnError
-import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
+import io.github.stream29.kodex.rpc.models.AgentTurnError
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummaryStore
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.application.contract.EnvironmentFilesPort
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
-import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
 import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
@@ -74,7 +74,8 @@ public class FrontendApplicationContext internal constructor(
 /** Domain registrations are assembled by the host; the application lends them only to their consumers. */
 public class FrontendApplicationBinding(
     public val sessions: AgentTabRegistry,
-    public val sessionGroups: ApplicationSessionCatalog,
+    public val summaries: AgentSummaryStore,
+    public val sessionGroups: SessionGroupReads,
     public val newSession: NewSessionViewModelFactory,
     public val settings: (root: () -> ApplicationViewModel) -> SettingsViewModelFactory,
     public val login: OpenAiLoginViewModelFactory,
@@ -85,6 +86,6 @@ public class FrontendApplicationBinding(
     public val reportFrontendError: suspend (String?) -> Unit,
     public val schedules: SchedulesCatalogPort? = null,
     public val subagents: io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort? = null,
-    public val turnErrors: (AgentTabViewModel) -> Flow<TurnError> = { emptyFlow() },
+    public val turnErrors: Flow<AgentTurnError> = emptyFlow(),
     public val environmentFilesPort: EnvironmentFilesPort? = null,
 )

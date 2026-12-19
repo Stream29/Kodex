@@ -23,7 +23,7 @@ public interface TrailingRefreshScheduler : AutoCloseable {
      * Updates whether normal refreshes are eligible to run. Becoming active while dirty flushes
      * pending dirtiness immediately without waiting for the trailing window.
      */
-    public fun setActive(active: Boolean): Unit
+    public fun setRefreshEnabled(active: Boolean): Unit
 
     override fun close(): Unit
 }

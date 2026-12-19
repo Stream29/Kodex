@@ -12,6 +12,14 @@ import kotlin.test.*
 import kotlin.time.Duration
 
 val applicationMenuContentTest by testSuite {
+    test("unresolved roles never acquire root management actions even with a ready binding") {
+        val entries = applicationTabMenuEntries(
+            AgentId(7), "Loading", AgentTabRole.Resolving, true, null, null, null, true,
+            null, {}, {}, {}, {},
+        )
+        assertEquals(listOf("copy-id", "close"), entries.filterIsInstance<ApplicationMenuEntry.Action>().map { it.key })
+    }
+
     test("subagent tabs offer Resume only after completion and keep tab actions") {
         var resumed = false
         fun actions(completion: AgentStateValue.Completed?, running: Boolean = false) = applicationTabMenuEntries(

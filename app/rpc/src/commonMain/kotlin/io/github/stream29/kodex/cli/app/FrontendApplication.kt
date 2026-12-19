@@ -9,6 +9,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
+import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
@@ -93,21 +94,10 @@ public actual fun httpFrontendServices(
             override fun reportFailure(failure: Throwable) = context.reportUnhandledError(failure)
         }
         val draftFactory = DefaultNewSessionViewModelFactory(views, views, domains.settings, frontendScope, acpClientsPort)
-        val catalog = domains.sessionGroups(
-            open = { id, name, environmentId, lifecycle, hasError ->
-                views.openImmediate(
-                    id,
-                    initialName = name,
-                    initialEnvironmentId = environmentId,
-                    initialSessionLifecycle = lifecycle,
-                    initialHasError = hasError,
-                )
-            },
-            rename = agent::renameAgent,
-        )
         FrontendApplicationBinding(
             sessions = views,
-            sessionGroups = catalog,
+            sessionGroups = domains.sessionGroups,
+            summaries = views.summaries,
             newSession = draftFactory,
             settings = frontendSettingsFactory(
                 settings = domains.settings,
@@ -125,9 +115,9 @@ public actual fun httpFrontendServices(
             reportFrontendError = global::reportFrontendError,
             schedules = RpcSchedulesCatalog(global, domains.catalogChanges),
             subagents = RpcSubagentsSidebar(
-                global::listSubagents, domains.catalogChanges, context.rpcReconnectNotifications(), catalog.environments,
+                global::listSubagents, domains.catalogChanges, context.rpcReconnectNotifications(), domains.sessionGroups.environments,
             ),
-            turnErrors = { tab -> liveErrors.forAgent(tab.agentId) },
+            turnErrors = liveErrors,
             environmentFilesPort = environmentFiles?.invoke(global, observer),
         )
     }
@@ -145,7 +135,7 @@ private fun frontendSettingsFactory(
             is RpcAgentTab -> {
                 val selected = arguments.agent
                 val captured = target.current()
-                check(target.role.value == AgentTabRole.Root && (selected == null || target.agent.value === selected))
+                check(target.summary?.role == AgentTabRole.Root && (selected == null || target.agent.value === selected))
                 RpcSessionSettingsSource(target, captured, frontendScope, arguments.isAgentPageCurrent)
             }
             null -> arguments.agent?.let { selected ->
@@ -158,7 +148,7 @@ private fun frontendSettingsFactory(
         }
         val targetEnvId = arguments.agent?.environmentId?.value?.trim()
             ?.takeIf(String::isNotEmpty)
-            ?: arguments.target?.environmentId?.value?.trim()
+            ?: arguments.target?.let { root().summaries.value[it.agentId]?.environmentId?.trim() }
                 ?.takeIf(String::isNotEmpty)
             ?: resolveAncestorEnvironmentId(root(), arguments.agent)
         createSettingsViewModel(
@@ -184,16 +174,15 @@ private fun frontendSettingsFactory(
 
 private fun resolveAncestorEnvironmentId(root: ApplicationViewModel, agent: AgentViewModel?): String {
     val nav = root.navigation.value
-    val tabs = nav.builtInTabs
-    val tab = tabs.firstOrNull { it.agent.value === agent }
-    var ancestor = tab?.let { nav.parentAgentIds[it.agentId] }
+    val table = root.summaries.value
+    val id = nav.tabs.firstOrNull { agent != null && it.agent.value === agent }?.agentId ?: return ""
+    fun parent(id: AgentId) = table[id]?.parentAgentId?.value ?: nav.returnLinks[id]
+    var ancestor = parent(id)
     val visited = mutableSetOf<AgentId>()
     var found: String? = null
     while (ancestor != null && visited.add(ancestor) && found == null) {
-        found = tabs.firstOrNull { it.agentId == ancestor }
-            ?.environmentId?.value?.trim()
-            ?.takeIf(String::isNotEmpty)
-        ancestor = nav.parentAgentIds[ancestor]
+        found = table[ancestor]?.environmentId?.trim()?.takeIf(String::isNotEmpty)
+        ancestor = parent(ancestor)
     }
     return found.orEmpty()
 }
@@ -249,6 +238,7 @@ private suspend fun <R> assembleFrontendApplication(
             binding.sessions, binding.newSession, binding.settings { root }, binding.login, binding.directoryPicker,
             NewSessionViewModelArguments(cwd, binding.recentEnvironment, backendUrl),
             supervisedScope,
+            summaryStore = binding.summaries,
             sessionGroups = binding.sessionGroups,
             schedules = binding.schedules,
             subagents = binding.subagents,

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -38,7 +39,7 @@ public actual fun ApplicationMenusContent(
     val copy by rememberUpdatedState(onCopyText)
     fun consumeTab(request: ApplicationTabMenuTarget): Boolean =
         renderer.isTabPlaced(request.placement) &&
-            viewModel.navigation.value.builtInTabs.any { it === request.target } && acceptTab(request)
+            viewModel.navigation.value.tabs.any { it === request.target } && acceptTab(request)
     fun isCurrentHistory(request: ApplicationHistoryMenuOpening): Boolean {
         val agent = request.agent
         return currentAgent === agent && viewModel.isSelectedHistoryAgent(request.tab, agent) && agent.canEditBoundHistory() &&
@@ -54,13 +55,14 @@ public actual fun ApplicationMenusContent(
             catch (failure: Throwable) { report(failure) }
         }
     }
+    fun AgentTabViewModel.summary() = viewModel.summaries.value[agentId]
     fun tabCommand(request: ApplicationTabMenuTarget, block: suspend (AgentTabViewModel) -> Unit) {
         val tab = request.target
         val binding = tab.agent.value ?: return
-        val role = tab.role.value
+        val role = tab.summary()?.role ?: return
         if (role == AgentTabRole.Resolving || !consumeTab(request)) return
         command {
-            if (viewModel.navigation.value.builtInTabs.any { it === tab } && tab.role.value == role &&
+            if (viewModel.navigation.value.tabs.any { it === tab } && tab.summary()?.role == role &&
                 tab.lifecycle.value == PersistedSessionLifecycleState.Open && tab.agent.value === binding &&
                 binding.lifecycle.value == AgentLifecycleState.Open
             ) block(tab)
@@ -69,23 +71,23 @@ public actual fun ApplicationMenusContent(
     val subtreeRunning = tabOpening != null &&
         tabOpening.target.agentId in (tabs ?: collectApplicationTabBar(navigation)).runningRootAgentIds
     ApplicationTabMenuContent(
-        tabOpening, navigation.builtInTabs.any { it === tabOpening?.target }, renderer,
+        tabOpening, navigation.tabs.any { it === tabOpening?.target }, renderer,
         onDismiss = { acceptTab(it) },
         onClose = { request -> if (consumeTab(request)) command { viewModel.closeTab(request.target) } },
         onResume = { request ->
             tabCommand(request) { tab ->
-                if (tab.role.value is AgentTabRole.Subagent && tab.completion.value != null && !tab.running.value) {
+                if (tab.summary()?.role is AgentTabRole.Subagent && tab.summary()?.durablePosition?.completion != null && tab.summary()?.running == false) {
                     viewModel.resumeAgent(tab)
                 }
             }
         },
         onRename = { request ->
-            tabCommand(request) { tab -> if (tab.role.value == AgentTabRole.Root) viewModel.openRenameSessionPopup(tab) }
+            tabCommand(request) { tab -> if (tab.summary()?.role == AgentTabRole.Root) viewModel.openRename(tab.agentId, tab) }
         },
         onDelete = { request ->
             tabCommand(request) { tab ->
-                if (tab.role.value == AgentTabRole.Root && viewModel.canDeleteOpenRoot(tab.agentId)) {
-                    viewModel.openDeleteSessionPopup(tab)
+                if (tab.summary()?.role == AgentTabRole.Root && viewModel.canDeleteOpenRoot(tab.agentId)) {
+                    viewModel.openDelete(tab.agentId, tab)
                 }
             }
         },
@@ -95,15 +97,15 @@ public actual fun ApplicationMenusContent(
         },
         onSetArchived = { request, archived ->
             tabCommand(request) { tab ->
-                if (tab.role.value != AgentTabRole.Root) return@tabCommand
-                val live = tab.sessionLifecycle.value
+                if (tab.summary()?.role != AgentTabRole.Root) return@tabCommand
+                val live = tab.summary()?.lifecycle?.value
                 if (archived && live == SessionLifecycle.Active) viewModel.archiveSession(tab, closeTab = false)
                 else if (!archived && live?.isArchived == true) viewModel.unarchiveSession(tab)
             }
         },
         onArchiveAndClose = { request ->
             tabCommand(request) { tab ->
-                if (tab.role.value == AgentTabRole.Root && tab.sessionLifecycle.value == SessionLifecycle.Active) {
+                if (tab.summary()?.role == AgentTabRole.Root && tab.summary()?.lifecycle?.value == SessionLifecycle.Active) {
                     viewModel.archiveSession(tab, closeTab = true)
                 }
             }

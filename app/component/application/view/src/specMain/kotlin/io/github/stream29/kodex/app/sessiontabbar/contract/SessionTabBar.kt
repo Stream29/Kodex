@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.sessiontabbar.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import androidx.compose.runtime.Composable
 
 /**
@@ -14,22 +15,8 @@ public data class SessionTabIdentity(public val value: String) {
     }
 }
 
-/**
- * Immutable tab presentation supplied by Application. The component does not
- * retain a registry, query a selected tab, or derive this value from another
- * mutable source. The list order is the render order and is preserved exactly.
- *
- * @throws IllegalArgumentException if [label] is blank.
- */
-public data class SessionTabPresentation(
-    public val identity: SessionTabIdentity,
-    public val label: String,
-    public val running: Boolean = false,
-) {
-    init {
-        require(label.isNotBlank()) { "A Session tab label must not be blank." }
-    }
-}
+/** Only identity and routing are frozen. The renderer reads display fields at the leaf. */
+public data class SessionTabPresentation(public val identity: SessionTabIdentity, public val agentId: AgentId)
 
 /**
  * Atomic immutable snapshot consumed by the renderer. A null [selected] means

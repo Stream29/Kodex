@@ -1,18 +1,13 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.cli.rpc.RpcCatalogReads
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginDependencies
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.createAccessSettingsViewModel
-import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.settings.createOpenAiLoginViewModel
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.cli.rpc.RpcAccessSettingsDataSource
@@ -90,23 +85,6 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
         sidebarSettings = createSidebarSettingsViewModel(settings, scope, applicationWidth != null),
         recentEnvironment = recent.orEmpty(),
         catalogChanges = reads.unifiedSessionCatalogNonce(),
-        catalog = { openEntry, renameEntry -> rpcApplicationSessionCatalog(reads, openEntry, renameEntry) },
+        sessionGroups = reads,
     )
-}
-
-internal fun rpcApplicationSessionCatalog(
-    reads: SessionGroupReads,
-    openEntry: suspend (AgentId, String?, String, SessionLifecycle?, Boolean) -> AgentTabViewModel,
-    renameEntry: suspend (AgentId, String) -> Unit,
-): ApplicationSessionCatalog = object : ApplicationSessionCatalog, SessionGroupReads by reads {
-    override suspend fun open(id: AgentId, name: String?, environmentId: String) =
-        openEntry(id, name, environmentId, null, false)
-    override suspend fun open(
-        id: AgentId,
-        name: String?,
-        environmentId: String,
-        lifecycle: SessionLifecycle?,
-        hasError: Boolean,
-    ) = openEntry(id, name, environmentId, lifecycle, hasError)
-    override suspend fun rename(id: AgentId, name: String) = renameEntry(id, name)
 }

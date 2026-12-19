@@ -33,7 +33,7 @@ public actual fun ApplicationPopupContent(
                 onClose = { viewModel.dismissPopup(popup) },
                 onLogin = { target ->
                     scope.launch {
-                        try { viewModel.openLoginPopup(popup, target) }
+                        try { viewModel.openLogin(popup, target) }
                         catch (cancelled: CancellationException) { throw cancelled }
                         catch (failure: Throwable) { report(failure) }
                     }

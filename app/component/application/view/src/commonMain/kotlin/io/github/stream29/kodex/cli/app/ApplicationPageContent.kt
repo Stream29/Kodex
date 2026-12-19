@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
-import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
@@ -30,9 +29,9 @@ public actual fun ApplicationPageContent(
                 }
             }
         }
-        is ApplicationTabSelection.SelectedTab -> when (val selected = navigation.selectedApplicationTab) {
-            is ApplicationTab.BuiltInAgent -> key(ApplicationChildKey(selected.tab)) { agentTab(selected.tab) }
-            null -> Unit
+        is ApplicationTabSelection.SelectedTab -> {
+            val selected = requireNotNull(navigation.selectedTab)
+            key(ApplicationChildKey(selected)) { agentTab(selected) }
         }
     }
 }

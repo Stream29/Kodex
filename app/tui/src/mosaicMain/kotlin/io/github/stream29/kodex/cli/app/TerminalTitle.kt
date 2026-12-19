@@ -1,20 +1,10 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.app.ui.readSummary
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.rememberUpdatedState
-
-internal data class OpenAgentSummary(
-    val agentCount: Int,
-    val runningAgentCount: Int,
-)
-
-internal fun summarizeOpenAgents(tabs: List<SessionTabRenderState>): OpenAgentSummary {
-    return OpenAgentSummary(
-        agentCount = tabs.size,
-        runningAgentCount = tabs.count(SessionTabRenderState::running),
-    )
-}
 
 internal fun terminalTitleText(agentCount: Int, runningCount: Int): String {
     require(agentCount >= 0) { "Agent count cannot be negative." }
@@ -41,11 +31,10 @@ public actual fun resetTerminalTitle(): Unit {
 
 @Composable
 internal fun TerminalTitleEffect(
-    agentCount: Int,
-    runningCount: Int,
+    tabs: List<AgentTabViewModel>,
     write: (String) -> Unit = { sequence -> print(sequence) },
 ) {
-    val title = terminalTitleText(agentCount, runningCount)
+    val title = terminalTitleText(tabs.size, tabs.count { readSummary(it.agentId)?.running == true })
     val currentWrite = rememberUpdatedState(write)
     DisposableEffect(title) {
         writeTerminalTitle(title, currentWrite.value)

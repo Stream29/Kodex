@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.sessiontabbar
 
+import io.github.stream29.kodex.app.ui.readSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
 import androidx.compose.runtime.*
 import com.jakewharton.mosaic.focus.focusCursor
 import com.jakewharton.mosaic.focus.focusable
@@ -36,7 +38,7 @@ public actual fun MosaicApplicationTabBar(
 ) {
     val scope = rememberCoroutineScope()
     val report by rememberUpdatedState(onOperationFailure)
-    val runningFrame = rememberRunningIndicatorFrame(tabs.state.tabs.any { it.running })
+    val runningFrame = rememberRunningIndicatorFrame(tabs.state.tabs.any { readSummary(it.agentId)?.running == true })
     ApplicationTabBarContent(
         viewModel, navigation, tabs, rememberMosaicSessionTabBarRenderer(columns, runningFrame),
         onOperationFailure, onOpenTabMenu,
@@ -156,8 +158,12 @@ private class TabPointerInteraction {
     var middlePressed = false
 }
 
-private fun terminalTabLabel(tab: SessionTabPresentation, frame: String): String =
-    runningIndicatorLabel(tab.label, tab.running, frame).ellipsizeToTerminalWidth(MaximumTabLabelColumns)
+@Composable
+private fun terminalTabLabel(tab: SessionTabPresentation, frame: String): String {
+    val summary = readSummary(tab.agentId)
+    return runningIndicatorLabel(summary?.displayTitle() ?: "Agent #${tab.agentId}", summary?.running == true, frame)
+        .ellipsizeToTerminalWidth(MaximumTabLabelColumns)
+}
 
 internal fun sessionTabBounds(labels: List<String>, index: Int): SessionTabBounds? {
     if (index !in labels.indices) return null

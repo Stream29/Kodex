@@ -1,14 +1,14 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
-import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummaryStore
 import io.github.stream29.kodex.app.application.contract.FrontendToastHost
 import io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort
 import io.github.stream29.kodex.app.application.contract.EnvironmentFilesPort
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
-import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
 import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
@@ -24,7 +24,7 @@ import kotlinx.coroutines.flow.emptyFlow
  * Its CoroutineExceptionHandler is the existing unhandled-error outlet for an
  * accepted submission whose renderer waiter has gone away.
  * No renderer, RPC transport or backend lifetime is created here.
- * [turnErrors] borrows the live, non-replaying error feed for an exact tab.
+ * [turnErrors] borrows the live, non-replaying error feed for all Agents.
  * The binding owns the five subscriptions and follows binding replacement;
  * this observer never opens an additional transport subscription.
  * Pass the frontend's existing [toastHost] to share notifications with the host.
@@ -34,32 +34,14 @@ public expect fun createApplicationViewModel(
     newSessionFactory: NewSessionViewModelFactory,
     settingsFactory: SettingsViewModelFactory,
     loginFactory: OpenAiLoginViewModelFactory,
-    createDirectoryPicker: (String) -> DirectoryPickerViewModel,
-    newSessionArguments: NewSessionViewModelArguments,
-    ownerScope: CoroutineScope,
-    sessionGroups: ApplicationSessionCatalog? = null,
-    schedules: SchedulesCatalogPort? = null,
-    subagents: SubagentsCatalogPort? = null,
-    turnErrors: (AgentTabViewModel) -> Flow<TurnError> = { emptyFlow() },
-    toastHost: FrontendToastHost? = null,
-    environmentFilesPort: EnvironmentFilesPort? = null,
-): ApplicationViewModel
-
-/**
- * Multi-environment overload passing `(initialDirectory, environmentId)` when opening a directory picker.
- */
-public expect fun createApplicationViewModel(
-    sessions: AgentTabRegistry,
-    newSessionFactory: NewSessionViewModelFactory,
-    settingsFactory: SettingsViewModelFactory,
-    loginFactory: OpenAiLoginViewModelFactory,
     createDirectoryPicker: (initialDirectory: String, environmentId: String) -> DirectoryPickerViewModel,
     newSessionArguments: NewSessionViewModelArguments,
     ownerScope: CoroutineScope,
-    sessionGroups: ApplicationSessionCatalog? = null,
+    summaryStore: AgentSummaryStore,
+    sessionGroups: SessionGroupReads? = null,
     schedules: SchedulesCatalogPort? = null,
     subagents: SubagentsCatalogPort? = null,
-    turnErrors: (AgentTabViewModel) -> Flow<TurnError> = { emptyFlow() },
+    turnErrors: Flow<AgentTurnError> = emptyFlow(),
     toastHost: FrontendToastHost? = null,
     environmentFilesPort: EnvironmentFilesPort? = null,
 ): ApplicationViewModel

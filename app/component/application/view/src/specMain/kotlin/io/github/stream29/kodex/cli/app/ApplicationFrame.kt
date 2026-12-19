@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.app.ui.AgentSummaryReader
 import androidx.compose.runtime.Composable
-import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
@@ -18,6 +18,10 @@ public interface ApplicationFrame {
     public val selectedAgent: AgentViewModel?
     public val selectedLifecycle: PersistedSessionLifecycleState?
 }
+
+/** One read-only Compose bridge per mounted application. */
+@Composable
+public expect fun rememberApplicationSummaries(viewModel: ApplicationViewModel): AgentSummaryReader
 
 /** Observes each tab's Agent once and keys selected lifecycle observation by exact child. */
 @Composable
@@ -46,7 +50,7 @@ public expect fun ApplicationPersistedSurfaceContent(
 /** Captured root targets; callers never replace them with the selected tab after suspension. */
 public interface ApplicationRootActions {
     public fun openNewSession()
-    public fun browseWorkingDirectory(owner: ExecutionSettingsEditor): Unit
+    public fun browseWorkingDirectory(): Unit
     /** Opens Current Session for a captured target, or New Session for the singleton draft. */
     public fun openSettings(target: AgentTabViewModel?): Unit
     public fun browseAgentWorkingDirectory(target: AgentPageActionTarget): Unit

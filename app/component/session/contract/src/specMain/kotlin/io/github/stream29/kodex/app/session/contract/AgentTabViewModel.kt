@@ -1,13 +1,8 @@
 package io.github.stream29.kodex.app.session.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
-import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
-import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlin.time.Instant
@@ -20,43 +15,25 @@ public enum class AgentParentAnchor { Creation, Completion }
  * commands must recheck the captured handle, its role and the current ready binding.
  * Cancellation stops waiting without undoing or replaying accepted backend work.
  */
-public interface AgentTabViewModel : AgentSettingsViewModel, AutoCloseable {
+public interface AgentTabViewModel : AutoCloseable {
     public val agentId: AgentId
-    public val role: StateFlow<AgentTabRole>
-    /** Dormant metadata until activation, then live turn activity of this exact Agent. */
-    public val running: StateFlow<Boolean>
-    public val name: StateFlow<String>
     /** Null until a binding is ready and while it is being replaced. */
     public val agent: StateFlow<AgentViewModel?>
     public val lifecycle: StateFlow<PersistedSessionLifecycleState>
-    /** Persisted root Session lifecycle (`Active | Scheduled | Archived(at)`), or null for subagents and before first metadata load. */
-    public val sessionLifecycle: StateFlow<SessionLifecycle?> get() = noSessionLifecycle
-    /** Result at the current durable position, for either a root or a child. */
-    public val completion: StateFlow<AgentStateValue.Completed?> get() = noCompletion
-    /** Includes a directory hint until metadata arrives. */
-    public val hasError: StateFlow<Boolean> get() = noError
-    /** Live display name of the immediate parent, where applicable. */
-    public val parentNameFlow: StateFlow<String?> get() = noParentName
     public suspend fun readCreatedAt(): Instant? = null
     public suspend fun readUpdatedAt(): Instant? = null
     /** Starts a new open attempt for a retryable failure; otherwise does nothing. */
     public fun retry(): Unit = Unit
 
-    /** First activation starts a dormant tab in place, once. Deactivation keeps an opened binding alive. */
-    public fun setActive(active: Boolean): Unit = Unit
-
-    /** Renames the captured root Session only while its binding is ready. */
-    public suspend fun rename(name: String): Unit
+    /** Once activated, a background tab keeps its live binding and receives turn errors. */
+    public val activated: Boolean
+    public fun activate(): Unit
 
     /** Idempotently withdraws the local binding without stopping backend work or closing shared transport. */
     override fun close(): Unit
 
     /** Closes this handle and waits for its local resources to be released. */
     public suspend fun shutdown(): Unit
-
-    /** Daemon binding of this tab's root Session, or empty until loaded. */
-    public val environmentId: StateFlow<String>
-        get() = defaultAgentEnvironmentIdState()
 
     /** Borrows this already-open page's current binding; never opens or renews another page. */
     public fun observeCompletionAnchor(childAgentId: AgentId): Flow<Boolean> = flowOf(false)
@@ -66,8 +43,3 @@ public interface AgentTabViewModel : AgentSettingsViewModel, AutoCloseable {
         source: AgentViewModel, childAgentId: AgentId, anchor: AgentParentAnchor, isCurrent: () -> Boolean,
     ): Unit = Unit
 }
-
-private val noSessionLifecycle: StateFlow<SessionLifecycle?> = MutableStateFlow(null)
-private val noCompletion: StateFlow<AgentStateValue.Completed?> = MutableStateFlow(null)
-private val noError: StateFlow<Boolean> = MutableStateFlow(false)
-private val noParentName: StateFlow<String?> = MutableStateFlow(null)

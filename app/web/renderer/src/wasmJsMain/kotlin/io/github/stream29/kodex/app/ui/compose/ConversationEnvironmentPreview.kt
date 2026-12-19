@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.ui.compose
 
+import io.github.stream29.kodex.app.ui.readSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
@@ -79,7 +81,7 @@ internal fun WithEnvironmentConversationPreview(
         content()
         return
     }
-    val title by tab.name.collectAsState()
+    val title = readSummary(tab.agentId)?.displayTitle() ?: "Agent #${tab.agentId}"
     val settings by agent.settings.collectAsState()
     val scope = rememberCoroutineScope()
     var request by remember(agent) { mutableStateOf<Job?>(null) }

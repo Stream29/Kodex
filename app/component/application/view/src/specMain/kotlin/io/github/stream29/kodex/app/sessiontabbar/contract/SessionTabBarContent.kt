@@ -8,7 +8,6 @@ public interface SessionTabMenuPlacement
 /** Each activation is a fresh opening even for identical target and placement values. */
 public class SessionTabMenuRequest(
     public val identity: SessionTabIdentity,
-    public val label: String,
     public val placement: SessionTabMenuPlacement,
 )
 

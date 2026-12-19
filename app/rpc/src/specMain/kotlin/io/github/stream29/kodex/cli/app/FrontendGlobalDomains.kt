@@ -1,11 +1,8 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
-import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.settings.contract.AccessSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
@@ -29,18 +26,9 @@ public class FrontendGlobalDomains internal constructor(
     public val newLineKey: StateFlow<NewLineKey>,
     public val sidebarSettings: SidebarSettingsViewModel,
     public val recentEnvironment: String,
-    private val catalog: (
-        suspend (AgentId, String?, String, SessionLifecycle?, Boolean) -> AgentTabViewModel,
-        suspend (AgentId, String) -> Unit,
-    ) -> ApplicationSessionCatalog,
+    public val sessionGroups: SessionGroupReads,
     public val catalogChanges: SharedFlow<Long>,
-) {
-    /** Opens a local tab using the row's last observed display metadata as initial values. */
-    public fun sessionGroups(
-        open: suspend (AgentId, String?, String, SessionLifecycle?, Boolean) -> AgentTabViewModel,
-        rename: suspend (AgentId, String) -> Unit,
-    ): ApplicationSessionCatalog = catalog(open, rename)
-}
+)
 
 public expect suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     global: GlobalBusiness,

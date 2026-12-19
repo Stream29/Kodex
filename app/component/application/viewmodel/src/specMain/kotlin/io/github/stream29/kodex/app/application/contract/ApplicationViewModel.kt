@@ -2,7 +2,7 @@ package io.github.stream29.kodex.app.application.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
-import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummary
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
@@ -17,12 +17,29 @@ import kotlinx.coroutines.flow.StateFlow
 
 private val idleNewSessionSubmission: StateFlow<Boolean> = MutableStateFlow(false)
 
+public sealed interface SettingsPopupTarget {
+    public data object Global : SettingsPopupTarget
+    public class Session(public val tab: AgentTabViewModel) : SettingsPopupTarget
+}
+
+public sealed interface WorkingDirectoryTarget {
+    public data object NewSession : WorkingDirectoryTarget
+    public data object EnvironmentFiles : WorkingDirectoryTarget
+}
+
+public sealed interface ChildNavigationOrigin {
+    public class HistoryIndex(
+        public val generation: Long, public val revision: Long, public val index: Int, public val ordinal: Int?,
+    ) : ChildNavigationOrigin
+    public class MainHistory(public val generation: Long, public val rowKey: HistoryRowKey) : ChildNavigationOrigin
+}
+
 /** An already selected Agent under its exact tab. Selection lifetime is supplied by the page host. */
 public class AgentPageActionTarget(
     public val tab: AgentTabViewModel,
     public val agent: AgentViewModel,
     private val isSelected: () -> Boolean,
-) {
+) : SettingsPopupTarget, WorkingDirectoryTarget {
     public fun isCurrent(): Boolean = isSelected() && agent.lifecycle.value == AgentLifecycleState.Open
 }
 
@@ -53,6 +70,7 @@ public class AgentPageActionTarget(
  * delete persisted Sessions, or close the shared RPC transport.
  */
 public interface ApplicationViewModel : AutoCloseable {
+    public val summaries: StateFlow<Map<AgentId, AgentSummary>>
     /** Atomic tab order/selection; do not mirror child state into this snapshot. */
     public val navigation: StateFlow<ApplicationNavigationState>
     /** Stable reusable child, separate from persisted tabs; never recreated by navigation. */
@@ -82,9 +100,6 @@ public interface ApplicationViewModel : AutoCloseable {
      */
     public suspend fun openSession(rootAgentId: AgentId): AgentTabViewModel
 
-    /** Opens or reuses an exact Agent without mutating persisted state. */
-    public suspend fun openAgent(agentId: AgentId): AgentTabViewModel
-
     /**
      * Restores tab order only while [expected] is still the initial navigation snapshot.
      * Returns after publishing the handles, without waiting for the foreground open or the
@@ -96,31 +111,9 @@ public interface ApplicationViewModel : AutoCloseable {
         selected: AgentId?,
     ): Unit
 
-    /** Validates the exact creation row both before and after opening its child. */
-    public suspend fun enterChild(
-        source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: AgentId,
-    ): Unit
-
-    /** Validates the exact creation row (including optional ordinal) both before and after opening its child. */
-    public suspend fun enterChild(
-        source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: AgentId,
-        ordinal: Int?,
-    ): Unit = enterChild(source, index, generation, revision, childAgentId)
-
-    /** Validates a main-history subagent row (created or completed) both before and after opening its child. */
-    public suspend fun enterChildFromHistory(
-        source: AgentPageActionTarget,
-        generation: Long,
-        rowKey: HistoryRowKey,
-        childAgentId: AgentId,
-    ): Unit = Unit
-
-    /** Selects the direct parent without closing the child, then attempts the requested anchor. */
-    public suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor): Unit
-
-    /** Selects the immediate parent without moving its history viewport. */
-    public suspend fun returnToParent(source: AgentPageActionTarget): Unit =
-        returnToParent(source, AgentParentAnchor.Creation)
+    /** Revalidates both the selected binding and the exact history row after waiting. */
+    public suspend fun enterChild(source: AgentPageActionTarget, childAgentId: AgentId, origin: ChildNavigationOrigin): Unit
+    public suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor? = null): Unit
 
     /**
      * Selects the captured [target] at its current position after acquiring admission.
@@ -190,90 +183,25 @@ public interface ApplicationViewModel : AutoCloseable {
      * @throws kotlinx.coroutines.CancellationException if caller waiting is cancelled;
      * backend work already accepted is not cancelled or automatically retried.
      */
-    public suspend fun submitNewSession(expectedRevision: Long): ApplicationTab?
+    public suspend fun submitNewSession(expectedRevision: Long): AgentTabViewModel?
 
-    /**
-     * Opens Settings for the exact currently-owned [target], or no Session for null.
-     * @throws IllegalArgumentException if target is no longer owned.
-     * @throws IllegalStateException if the Application is closed.
-     * @throws Exception if child creation fails, preserving the current popup.
-     * @throws kotlinx.coroutines.CancellationException if cancelled during admission.
-     */
-    public suspend fun openSettingsPopup(
-        target: AgentTabViewModel?,
-        initialPage: SettingsPage,
-    ): ApplicationPopupState.Settings
+    /** Rejects a foreign Session with IllegalArgumentException; a stale page returns null. */
+    public suspend fun openSettings(
+        target: SettingsPopupTarget = SettingsPopupTarget.Global, initialPage: SettingsPage,
+    ): ApplicationPopupState.Settings?
 
-    /** Opens settings for the bound Agent; returns null if its page is no longer selected. */
-    public suspend fun openAgentSettingsPopup(target: AgentPageActionTarget): ApplicationPopupState.Settings? = null
-
-    /** Opens a working-directory picker whose eventual selection still requires the captured Agent page. */
-    public suspend fun openAgentWorkingDirectoryPopup(target: AgentPageActionTarget): ApplicationPopupState.WorkingDirectory? = null
-
-    /** Seeds an unset Files root from the selected Agent's confirmed cwd when Files is shown. */
     public fun initializeEnvironmentFiles(): Unit = Unit
-
-    /**
-     * Opens the shared picker for Files. Confirmation changes only the Files root, and remains
-     * valid through tab changes while this exact popup stays open. Returns null without the port.
-     *
-     * @throws IllegalStateException if the application owner is closed.
-     * @throws Exception if picker creation fails; the prior popup is preserved.
-     * @throws kotlinx.coroutines.CancellationException if cancelled during admission.
-     */
-    public suspend fun openEnvironmentFilesDirectoryPopup(): ApplicationPopupState.WorkingDirectory? = null
-
-    /**
-     * Opens a Rename child for the exact currently-owned [target].
-     * @throws IllegalArgumentException if target is no longer owned.
-     * @throws IllegalStateException if the Application is closed.
-     * @throws Exception if child creation fails, preserving the current popup.
-     * @throws kotlinx.coroutines.CancellationException if cancelled during admission.
-     */
-    public suspend fun openRenameSessionPopup(
-        target: AgentTabViewModel,
+    public suspend fun openWorkingDirectory(target: WorkingDirectoryTarget): ApplicationPopupState.WorkingDirectory?
+    public suspend fun openRename(
+        rootAgentId: AgentId, ownerTab: AgentTabViewModel? = null,
     ): ApplicationPopupState.RenameSession
-
-    /** True unless an open tab in this root's subtree holds an active Turn. */
     public fun canDeleteOpenRoot(rootAgentId: AgentId): Boolean
-
-    /**
-     * Opens a Delete child for the captured persisted index, even without an open root tab.
-     * Returns null if an open tab in the subtree holds an active Turn.
-     * @throws IllegalStateException if the Application is closed.
-     * @throws Exception if child creation fails, preserving the current popup.
-     * @throws kotlinx.coroutines.CancellationException if cancelled during admission.
-     */
-    public suspend fun openDeleteSessionPopup(
-        rootAgentId: AgentId,
+    public suspend fun openDelete(
+        rootAgentId: AgentId, ownerTab: AgentTabViewModel? = null,
     ): ApplicationPopupState.DeleteSession?
-
-    /** Opens Delete only for the captured root tab, not for a same-index replacement. */
-    public suspend fun openDeleteSessionPopup(target: AgentTabViewModel): ApplicationPopupState.DeleteSession?
-
-    /**
-     * Opens independently disposable Login, retaining the exact Settings [returnTo].
-     * Dismissal restores that same Settings child; target closure closes both.
-     * @throws IllegalStateException if closed or returnTo is not the current popup.
-     * @throws Exception if Login creation fails, preserving Settings.
-     * @throws kotlinx.coroutines.CancellationException if cancelled during admission.
-     */
-    public suspend fun openLoginPopup(
-        returnTo: ApplicationPopupState.Settings,
-        target: io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget =
-            io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget.CreateNew(),
+    public suspend fun openLogin(
+        returnTo: ApplicationPopupState.Settings, target: io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget,
     ): ApplicationPopupState.Login
-
-    /**
-     * Opens a directory picker for the singleton, an owned Session or exact Agent.
-     * @throws IllegalArgumentException if target is no longer owned/current.
-     * @throws IllegalStateException if the Application is closed.
-     * @throws Exception if child creation fails, preserving the current popup.
-     * @throws kotlinx.coroutines.CancellationException if cancelled during admission.
-     */
-    public suspend fun openWorkingDirectoryPopup(
-        target: ExecutionSettingsEditor,
-    ): ApplicationPopupState.WorkingDirectory
 
     /**
      * Dismisses/closes [expected] only while it is the current exact open instance.

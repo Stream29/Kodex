@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.ui.compose
 
+import io.github.stream29.kodex.app.ui.readSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -216,6 +218,9 @@ private class ComposeSessionTabBarRenderer(
         tab: SessionTabPresentation, selected: Boolean, first: Boolean,
         onSelect: () -> Unit, onClose: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,
     ) {
+        val summary = readSummary(tab.agentId)
+        val label = summary?.displayTitle() ?: "Agent #${tab.agentId}"
+        val running = summary?.running == true
         val origin = remember(tab.identity) { ComposeMenuOrigin() }
         val focus = remember(origin) { FocusRequester() }
         val coordinatesRef = remember(origin) { object { var value: LayoutCoordinates? = null } }
@@ -286,18 +291,18 @@ private class ComposeSessionTabBarRenderer(
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                 modifier = Modifier.widthIn(max = (tabMaximum - closeWidth).coerceAtLeast(0.dp)).focusRequester(focus)
                     .semantics {
-                        this[SemanticsProperties.ContentDescription] = listOf(tab.label, "Session tab: ${tab.identity.value}")
+                        this[SemanticsProperties.ContentDescription] = listOf(label, "Session tab: ${tab.identity.value}")
                         role = Role.Tab
                         this.selected = selected
-                        stateDescription = if (tab.running) "Running" else "Idle"
+                        stateDescription = when (summary?.running) { true -> "Running"; false -> "Idle"; null -> "Unknown" }
                     },
             ) {
-                if (tab.running) {
+                if (running) {
                     RunningSpinner()
                     Spacer(Modifier.width(5.dp))
                 }
                 Text(
-                    tab.label,
+                    label,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.labelLarge,
@@ -308,10 +313,10 @@ private class ComposeSessionTabBarRenderer(
                 onClick = onClose,
                 // The tab is the keyboard stop; its menu exposes the same close command.
                 modifier = Modifier.width(closeWidth).focusProperties { canFocus = false }
-                    .semantics { contentDescription = "Close tab: ${tab.label}" },
+                    .semantics { contentDescription = "Close tab: ${label}" },
                 contentPadding = PaddingValues(0.dp),
             ) { Text("×") }
-            SemanticRowMenuAction("Open menu for ${tab.label}") { showMenu() }
+            SemanticRowMenuAction("Open menu for ${label}") { showMenu() }
         }
     }
 }

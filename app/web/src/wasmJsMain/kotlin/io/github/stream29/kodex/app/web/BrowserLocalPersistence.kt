@@ -482,7 +482,7 @@ internal class BrowserLocalPersistenceController(
     private fun collectLiveActiveComposers(): List<Pair<String, ComposerViewModel>> {
         val out = mutableListOf<Pair<String, ComposerViewModel>>()
         out += NewSessionDraftKey to viewModel.newSession.composer
-        for (tab in viewModel.navigation.value.builtInTabs) {
+        for (tab in viewModel.navigation.value.tabs) {
             val agent = tab.agent.value ?: continue
             out += agentDraftStorageKey(tab.agentId) to agent.composer
         }
@@ -538,7 +538,7 @@ internal class BrowserLocalPersistenceController(
         if (sessionDurabilityInvalidatedByPageHide) {
             return BrowserPersistenceFlushResult(confirmed = false, reason = "pagehide-durability-unverified")
         }
-        // A dormant tab has no local edits. Its ID is already covered by the tabs receipt.
+        // An inactive tab has no local edits. Its ID is already covered by the tabs receipt.
         val selected = viewModel.navigation.value.selectedTab
         if (selected != null && selected.agent.value == null) {
             return BrowserPersistenceFlushResult(confirmed = false, reason = "tab-agent-loading")
@@ -613,7 +613,7 @@ internal class BrowserLocalPersistenceController(
         val activeTabJobs = mutableMapOf<AgentId, Pair<AgentTabViewModel, Job>>()
         try {
             viewModel.navigation.collect { nav ->
-                val currentTabs = nav.builtInTabs.associateBy { it.agentId }
+                val currentTabs = nav.tabs.associateBy { it.agentId }
                 val removedIds = activeTabJobs.entries
                     .filter { (agentId, tracked) -> currentTabs[agentId] !== tracked.first }
                     .map { it.key }
@@ -1146,7 +1146,7 @@ private fun ComposerState.canRestoreDraft(): Boolean =
 
 private fun ApplicationNavigationState.toPersistedTabsSnapshot(): PersistedTabsSnapshot =
     boundPersistedTabs(
-        tabs = builtInTabs.map { it.agentId },
+        tabs = tabs.map { it.agentId },
         selected = selectedTab?.agentId,
     )
 

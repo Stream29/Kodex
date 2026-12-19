@@ -5,24 +5,31 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.*
 import kotlin.test.*
 import kotlin.time.Instant
 
 private class TabBackend(val lookup: suspend (TabsQuery) -> TabsSnapshot) : SessionViewsBackend {
     var archives = 0
+    var openFailure: Exception? = null
     override suspend fun readTabs(query: TabsQuery) = lookup(query)
     override suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt {
         archives++
         return SessionArchiveReceipt(rootAgentId, SessionLifecycle.Archived(Instant.fromEpochMilliseconds(1)), true)
     }
     override suspend fun unarchiveSession(rootAgentId: AgentId) = SessionArchiveReceipt(rootAgentId, SessionLifecycle.Active, true)
+    override suspend fun renameAgent(agentId: AgentId, name: String) = error("unexpected rename")
     override suspend fun resumeAgent(agentId: AgentId) = error("unexpected resume")
     override suspend fun deleteSession(rootAgentId: AgentId) = true
     override suspend fun openBinding(agentId: AgentId, scope: CoroutineScope, onAgentRenamed: (String) -> Unit,
-        invalidate: (Throwable) -> Unit): RpcSessionBinding = awaitCancellation()
+        invalidate: (Throwable) -> Unit): RpcSessionBinding {
+        openFailure?.let { throw it }
+        awaitCancellation()
+    }
     override suspend fun validateEnvironmentDirectory(environmentId: String, query: DirectoryQuery) = error("unexpected validation")
     override suspend fun spawnSession(request: SessionSpawnRequest) = error("unexpected spawn")
     override suspend fun admitFirstSubmit(agentId: AgentId, request: TurnControlRequests.Submit) = error("unexpected submit")
@@ -34,6 +41,19 @@ class RpcTabSummaryTest {
         id, parent ?: id, parent, "title-${id.value}", AgentCwd("test", "/"),
         if (parent == null) SessionLifecycle.Active else null, AgentStateValue.Running(AgentStateValue.Empty),
     )
+
+    @Test fun transientFailureRejectsUnretainedOpenWithoutBackoff() = runTest {
+        val backend = TabBackend { TabsSnapshot(it.agentIds.map { id -> found(id) }) }
+        backend.openFailure = BusinessTransportUnavailable()
+        val views = RpcSessionViews.createForTest(backgroundScope, backend, MutableSharedFlow())
+        try {
+            val tab = views.acquire(AgentId(5), retainOnInitialFailure = false)
+            assertFailsWith<BusinessTransportUnavailable> { views.awaitReady(tab, rootOnly = true) }
+            assertEquals(0L, currentTime)
+            views.release(tab)
+            tab.shutdown()
+        } finally { views.shutdown() }
+    }
 
     @Test fun chunksAreSerialAndSupplementalParentsCannotReviveExplicitMissing() = runTest {
         val calls = mutableListOf<List<AgentId>>()
@@ -52,15 +72,16 @@ class RpcTabSummaryTest {
         }
         val views = RpcSessionViews.createForTest(backgroundScope, backend, MutableSharedFlow(replay = 1))
         try {
-            val tabs = (1..33).map { views.dormant(AgentId(it)) }
+            val tabs = (1..33).map { views.acquire(AgentId(it), activate = false) }
             runCurrent()
             assertEquals(listOf(32), calls.map { it.size })
             gate.complete(Unit)
             runCurrent()
             assertEquals(listOf(32, 1), calls.take(2).map { it.size })
-            assertEquals(listOf(tabs.first()), views.refreshDormant(tabs))
-            assertEquals("title-99", tabs[1].parentNameFlow.value)
-            assertNull(tabs.last().parentNameFlow.value)
+            assertSame(tabs.first(), views.initialNotFound.first())
+            fun RpcAgentTab.parentName() = summary?.parentAgentId?.value?.let { views.summaries.summaries.value[it]?.name?.value }
+            assertEquals("title-99", tabs[1].parentName())
+            assertNull(tabs.last().parentName())
             assertTrue(calls.drop(2).none { missing in it })
         } finally { views.shutdown() }
     }
@@ -76,24 +97,25 @@ class RpcTabSummaryTest {
         }
         val views = RpcSessionViews.createForTest(backgroundScope, backend, revisions)
         try {
-            val tab = views.openImmediate(id)
+            val tab = views.acquire(id)
             runCurrent()
-            assertEquals("title-4", tab.name.value)
+            assertEquals("title-4", tab.summary?.name?.value)
             views.archiveSession(id)
             assertEquals(1, backend.archives)
-            assertTrue(tab.sessionLifecycle.value is SessionLifecycle.Archived)
+            assertTrue(tab.summary?.lifecycle?.value is SessionLifecycle.Archived)
             views.unarchiveSession(id)
-            assertEquals(SessionLifecycle.Active, tab.sessionLifecycle.value)
+            assertEquals(SessionLifecycle.Active, tab.summary?.lifecycle?.value)
             revisions.emit(2L)
             advanceTimeBy(301)
             runCurrent()
             assertEquals(SessionViewStatus.Missing, tab.status.value)
-            assertEquals("title-4", tab.name.value)
+            assertEquals("title-4", tab.summary?.name?.value)
             revisions.emit(3L)
             advanceTimeBy(301)
             runCurrent()
             assertEquals(2, calls)
-            views.releaseAgent(tab)
+            views.release(tab)
+            tab.shutdown()
             assertTrue(views.summaries.summaries.value.isEmpty())
         } finally { views.shutdown() }
     }

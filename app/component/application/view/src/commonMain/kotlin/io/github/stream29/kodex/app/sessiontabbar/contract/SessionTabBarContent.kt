@@ -31,7 +31,7 @@ public actual fun SessionTabBarContent(
                     },
                     onMenu = { placement ->
                         if (currentState.tabs.any { it.identity == tab.identity }) {
-                            currentOnOpenTabMenu(SessionTabMenuRequest(tab.identity, tab.label, placement))
+                            currentOnOpenTabMenu(SessionTabMenuRequest(tab.identity, placement))
                         }
                     },
                 )

@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.app.ui.compose
 
+import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
+import io.github.stream29.kodex.app.ui.readSummary
+import io.github.stream29.kodex.app.application.contract.WorkingDirectoryTarget
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -68,7 +71,10 @@ public actual fun ComposeApplicationScreen(
     capabilities: SettingsHostCapabilities,
     browserSession: BrowserSessionDisplay?,
 ) {
-    CompositionLocalProvider(LocalGraphicalHostCapabilities provides capabilities) {
+    CompositionLocalProvider(
+        LocalGraphicalHostCapabilities provides capabilities,
+        LocalAgentSummaryReader provides rememberApplicationSummaries(viewModel),
+    ) {
         key(GraphicalRootOwnerKey(viewModel), GraphicalRootOwnerKey(sidebarSettings)) {
             GraphicalApplication(viewModel, newLineKey, sidebarSettings, onOperationFailure, openExternalUrl, browserSession)
         }
@@ -208,7 +214,7 @@ private fun GraphicalApplication(
             Column(
                 Modifier.fillMaxSize().onKeyEvent(overlayBack::onKeyEvent),
             ) {
-                WorkspaceTopBar({ openSettings { viewModel.openSettingsPopup(null, SettingsPage.General) } }) { tabMaximum ->
+                WorkspaceTopBar({ openSettings { viewModel.openSettings(initialPage = SettingsPage.General) } }) { tabMaximum ->
                     ApplicationTabBarContent(
                         viewModel, frame.navigation, frame.tabs, rememberComposeSessionTabBarRenderer(tabMaximum),
                         onOperationFailure, onOpenTabMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
@@ -429,7 +435,7 @@ private fun GraphicalApplication(
                                         state = filesState,
                                         selectedFile = previewFile?.target,
                                         environmentStatus = filesEnvironment?.status,
-                                        onBrowse = { command { viewModel.openEnvironmentFilesDirectoryPopup() } },
+                                        onBrowse = { command { viewModel.openWorkingDirectory(WorkingDirectoryTarget.EnvironmentFiles) } },
                                         onCollapse = { collapsePanel(ToolWindowSide.Left) },
                                         onToggleDirectory = files::toggleDirectory,
                                         onRefreshDirectory = files::refreshDirectory,
@@ -444,7 +450,7 @@ private fun GraphicalApplication(
                             if (configuration.activeLeft == ToolWindowId.Tasks) {
                                 val catalog = viewModel.tasksCatalog
                                 if (catalog != null) {
-                                    ComposeTasksCatalog(catalog, frame.navigation.selectedRootAgentId,
+                                    ComposeTasksCatalog(catalog, frame.navigation.selectedTab?.let { readSummary(it.agentId)?.rootAgentId },
                                         leftControlInset, frame.tabs.runningRootAgentIds,
                                         onCopyId = { copyId(it.value.toString(), "Session ID copied") },
                                         onCollapse = { collapsePanel(ToolWindowSide.Left) }, onFailure = onOperationFailure)
@@ -461,7 +467,7 @@ private fun GraphicalApplication(
                                         environments.associate { it.environmentId.value to it.displayName }
                                     }
                                     ComposeSchedulesCatalog(
-                                        catalog, leftControlInset, onOperationFailure, frame.navigation.selectedRootAgentId, labels,
+                                        catalog, leftControlInset, onOperationFailure, frame.navigation.selectedTab?.let { readSummary(it.agentId)?.rootAgentId }, labels,
                                         onCopyId = copyId,
                                         deleteEnabled = { it !in frame.tabs.runningRootAgentIds },
                                         onCollapse = { collapsePanel(ToolWindowSide.Left) },
@@ -532,7 +538,7 @@ private fun GraphicalApplication(
                                                         }
                                                     },
                                                     onOpenSettings = {
-                                                        openSettings { viewModel.openAgentSettingsPopup(pageTarget) }
+                                                        openSettings { viewModel.openSettings(pageTarget, SettingsPage.CurrentSession) }
                                                     },
                                                     onOperationFailure = onOperationFailure,
                                                     isCurrent = {
@@ -592,8 +598,8 @@ private fun GraphicalApplication(
                                         newLineKey = currentNewLineKey,
                                         onSubmit = submit,
                                         submissionPending = viewModel.newSessionSubmitting,
-                                        onBrowseWorkingDirectory = { actions.browseWorkingDirectory(draft) },
-                                        onOpenSettings = { openSettings { viewModel.openSettingsPopup(null, SettingsPage.NewSession) } },
+                                        onBrowseWorkingDirectory = { actions.browseWorkingDirectory() },
+                                        onOpenSettings = { openSettings { viewModel.openSettings(initialPage = SettingsPage.NewSession) } },
                                         onOperationFailure = onOperationFailure,
                                         isConfigurationCurrent = {
                                             viewModel.navigation.value.selection == ApplicationTabSelection.NewSession
@@ -655,7 +661,7 @@ private fun GraphicalApplication(
                                                             actions.browseAgentWorkingDirectory(pageTarget)
                                                         }
                                                     },
-                                                    { openSettings { viewModel.openAgentSettingsPopup(pageTarget) } },
+                                                    { openSettings { viewModel.openSettings(pageTarget, SettingsPage.CurrentSession) } },
                                                 )
                                             }
                                         }
