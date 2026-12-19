@@ -26,6 +26,8 @@ public data class HistoryPlanModel(
     public val pending: Boolean,
     public val emptyLabel: String?,
     public val failureMessage: String? = null,
+    /** Steps under an existing message heading, without a separate plan title or explanation. */
+    public val inline: Boolean = false,
 )
 
 /** Shared History/Index elapsed display, rounding nearest-millisecond ties away from zero. */

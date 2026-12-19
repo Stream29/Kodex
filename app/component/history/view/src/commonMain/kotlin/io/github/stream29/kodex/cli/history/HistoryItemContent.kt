@@ -9,6 +9,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.app.history.contract.item.*
+import io.github.stream29.kodex.openai.StepStatus
 import kotlin.time.Duration
 
 @Composable
@@ -93,6 +94,7 @@ private fun MessageCommitContent(
                 renderer.Error("Could not load commit actions: ${current.failure.message}", onRetry = item::toggle)
             }
         }
+        if (current.showsTodoBody) item.todo?.let { renderer.InlineTodo(it) }
         if (current is MessageCommitHistoryItemState.Expanded) renderer.NestedItems {
             for (index in current.children.indices.reversed()) key(current.childKeys[index]) {
                 HistoryItemContent(current.children[index], renderer)
@@ -100,6 +102,10 @@ private fun MessageCommitContent(
         }
     }
 }
+
+private val MessageCommitHistoryItemState.showsTodoBody: Boolean
+    get() = this == MessageCommitHistoryItemState.Leaf || this is MessageCommitHistoryItemState.Expanded ||
+        (this is MessageCommitHistoryItemState.Open && expanded)
 
 @Composable
 public actual fun messageCommitMetadata(
@@ -111,9 +117,13 @@ public actual fun messageCommitMetadata(
     val open = state as? MessageCommitHistoryItemState.Open
     val committed = open?.committedWorkCount ?: item.workItemCount
     val count = committed.toLong() + (open?.pendingWorkCount ?: 0)
-    if (count == 0L) return ""
+    val progress = if (state.showsTodoBody) null else item.todo?.let { steps ->
+        if (steps.isEmpty()) TodoCleared else "${steps.count { it.status == StepStatus.Completed }}/${steps.size}"
+    }
+    if (count == 0L) return progress.orEmpty()
     val elapsed = if (committed > 0) formatElapsed(open?.elapsed ?: item.elapsed) else ""
-    return "$count ${if (count == 1L) "action" else "actions"}$elapsed"
+    val actions = "$count ${if (count == 1L) "action" else "actions"}$elapsed"
+    return if (progress == null) actions else "$progress $actions"
 }
 
 @Composable

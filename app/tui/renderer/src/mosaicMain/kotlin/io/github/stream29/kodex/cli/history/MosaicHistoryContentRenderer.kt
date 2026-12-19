@@ -106,25 +106,30 @@ internal class MosaicHistoryContentRenderer : HistoryContentRenderer {
     }
     @Composable override fun Plan(value: HistoryPlanModel) {
         Column(Modifier.fillMaxWidth()) {
-            Heading(
-                if (value.pending) "• Updating Plan" else "• Update Plan",
-                if (value.pending) HistoryTextStyle.Dim else HistoryTextStyle.Bold,
-            )
-            value.explanation?.let { Text("  └ $it", HistoryTextStyle.Dim) }
-            if (value.steps.isEmpty()) {
-                val indent = if (value.explanation == null) "  └ " else "    "
-                value.emptyLabel?.let { Text("$indent$it", HistoryTextStyle.Dim) }
-            } else value.steps.forEachIndexed { index, item ->
-                val indent = if (value.explanation == null && index == 0) "  └ " else "    "
-                val marker = when (item.status) {
-                    StepStatus.Pending -> "[ ]"
-                    StepStatus.InProgress -> "[>]"
-                    StepStatus.Completed -> "[x]"
-                }
-                Text("$indent$marker ${item.step}", if (value.pending) HistoryTextStyle.Dim else HistoryTextStyle.Normal)
+            if (!value.inline) {
+                Heading(
+                    if (value.pending) "• Updating Plan" else "• Update Plan",
+                    if (value.pending) HistoryTextStyle.Dim else HistoryTextStyle.Bold,
+                )
+                value.explanation?.let { Text("  └ $it", HistoryTextStyle.Dim) }
             }
+            PlanSteps(value)
         }
         value.failureMessage?.let { RecordedError(it, HistoryTextStyle.Dim) }
+    }
+    @Composable private fun PlanSteps(value: HistoryPlanModel) {
+        val firstIndent = if (value.inline || value.explanation == null) "  └ " else "    "
+        if (value.steps.isEmpty()) {
+            value.emptyLabel?.let { Text("$firstIndent$it", HistoryTextStyle.Dim) }
+        } else value.steps.forEachIndexed { index, item ->
+            val indent = if (index == 0) firstIndent else "    "
+            val marker = when (item.status) {
+                StepStatus.Pending -> "[ ]"
+                StepStatus.InProgress -> "[>]"
+                StepStatus.Completed -> "[x]"
+            }
+            Text("$indent$marker ${item.step}", if (value.pending) HistoryTextStyle.Dim else HistoryTextStyle.Normal)
+        }
     }
     @Composable override fun Tool(
         summary: String, rawName: String?, status: String, expansionKey: Any,

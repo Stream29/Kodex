@@ -25,6 +25,13 @@ public actual fun HistoryPlanContent(event: PendingPlanUpdate, renderer: History
     PlanContent(event.arguments.explanation, event.arguments.plan, true, renderer)
 }
 
+internal const val TodoCleared = "Todo cleared"
+
+@Composable
+internal fun HistoryContentRenderer.InlineTodo(steps: List<PlanItemArg>) {
+    Plan(HistoryPlanModel(null, steps, pending = false, emptyLabel = TodoCleared, inline = true))
+}
+
 @Composable
 private fun PlanContent(
     explanation: String?, plan: List<PlanItemArg>, pending: Boolean, renderer: HistoryContentRenderer,

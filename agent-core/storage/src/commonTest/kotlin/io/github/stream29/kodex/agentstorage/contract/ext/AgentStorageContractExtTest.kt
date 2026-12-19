@@ -11,15 +11,25 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.InitialWindow
+import io.github.stream29.kodex.agentstorage.contract.UnitRow
+import io.github.stream29.kodex.agentstorage.contract.WindowQuery
+import io.github.stream29.kodex.agentstorage.contract.readHistory
+import io.github.stream29.kodex.agentstorage.contract.readHistoryWindow
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.PlanItemArg
+import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.ResponseItem
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -27,6 +37,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 internal suspend fun MutableKodexAgentStorage.appendFixture(commit: AgentCommit): Int =
@@ -58,6 +69,37 @@ private fun work(status: String): StableWebSearchCall =
     StableWebSearchCall(ResponseItem.WebSearchCall(status = status))
 
 val agentStorageContractExtTest by testSuite {
+    test("a todo travels with its own note through paging, sealing and work group expansion") {
+        val mutable = storage()
+        val snapshots = listOf(listOf(PlanItemArg("Review", StepStatus.Pending)), null, emptyList())
+        val notes = snapshots.mapIndexed { position, todo ->
+            val time = Instant.fromEpochSeconds(10L * position + 1)
+            val row = mutable.appendMessageCommit("note $position", time, todo = todo)
+            val tail = mutable.readHistoryWindow(InitialWindow.Latest(1), mutable.currentHead())
+            val stable = tail.items.single() as UnitRow.Stable
+            assertEquals(todo, (stable.row.commit as StableMessageCommit).todo)
+            if (position != 1) mutable.appendFixture(listOf(work("completed")), time + 3.seconds)
+            row.index
+        }
+        mutable.appendMessageCommit("next", Instant.fromEpochSeconds(31))
+        val head = mutable.currentHead()
+        val sealed = notes.map { index ->
+            mutable.readHistoryWindow(WindowQuery.Older(head, index, 1), head).items.single() as UnitRow.MessageGroup
+        }
+        assertEquals(snapshots, sealed.map { it.todo })
+        assertEquals(listOf(1, 0, 1), sealed.map { it.workItemCount })
+        assertEquals(listOf(3.seconds, 0.seconds, 3.seconds), sealed.map { it.elapsed })
+
+        mutable.appendFixture(user("seal"))
+        val latest = mutable.currentHead()
+        val group = mutable.readHistoryWindow(InitialWindow.Latest(2), latest).items.filterIsInstance<UnitRow.WorkGroup>().single()
+        assertEquals(2, group.itemCount)
+        assertEquals(4, group.messageCommitCount)
+        val expanded = mutable.readHistory(AgentHistoryQuery.Group(latest, group.indexRange), latest) as AgentHistoryResult.Group
+        assertEquals(sealed, expanded.messages.dropLast(1))
+        assertEquals(null, expanded.messages.last().todo)
+    }
+
     test("interval summary includes message-only spans and the latest timestamp across both types") {
         val mutable = storage()
         val notesTime = Instant.fromEpochSeconds(2)

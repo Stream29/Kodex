@@ -73,7 +73,7 @@ public interface HistoryItemRenderer : HistoryContentRenderer {
     )
 }
 
-/** Action count and committed elapsed time, or an empty string when no actions exist. */
+/** Compact todo progress when steps are hidden, followed by action count and committed elapsed time. */
 @Composable
 public expect fun messageCommitMetadata(
     item: MessageCommitHistoryItemViewModel,

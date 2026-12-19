@@ -7,6 +7,9 @@ plugins {
 
 kotlin {
     sourceSets {
+        named("mosaicTest").dependencies {
+            implementation(libs.mosaic.testing)
+        }
         named("specMain").dependencies {
             api(project(":app-component-application-view"))
             api(project(":app-component-schedules-viewmodel"))

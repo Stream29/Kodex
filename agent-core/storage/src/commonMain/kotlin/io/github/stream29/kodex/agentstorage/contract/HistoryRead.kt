@@ -157,10 +157,12 @@ internal fun List<MessageSpan>.groups(summaries: List<WorkIntervalSummary>): Lis
     val remaining = summaries.iterator()
     return map { (row, interval) ->
         val summary = interval?.let { remaining.next() }
+        val commit = row.commit as StableMessageCommit
         UnitRow.MessageGroup(
-            row.key, (row.commit as StableMessageCommit).message, row.createdAt,
+            row.key, commit.message, row.createdAt,
             interval?.let { Span(it.startIndex, it.endIndex) }, summary?.itemCount ?: 0,
             elapsedBetween(row.createdAt, summary?.lastCreatedAt),
+            todo = commit.todo,
         )
     }.also { check(!remaining.hasNext()) }
 }

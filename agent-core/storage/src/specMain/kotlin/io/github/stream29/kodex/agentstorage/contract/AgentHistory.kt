@@ -5,6 +5,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCo
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.openai.PlanItemArg
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Duration
@@ -236,6 +239,7 @@ public sealed interface UnitRow {
         public val messageCommitCount: Int,
     ) : UnitRow
 
+    @OptIn(ExperimentalSerializationApi::class)
     @Serializable @SerialName("message_group")
     public data class MessageGroup(
         public val key: Row,
@@ -244,6 +248,8 @@ public sealed interface UnitRow {
         public val workIndexRange: Span?,
         public val workItemCount: Int,
         public val elapsed: Duration,
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        public val todo: List<PlanItemArg>? = null,
     ) : UnitRow
 }
 

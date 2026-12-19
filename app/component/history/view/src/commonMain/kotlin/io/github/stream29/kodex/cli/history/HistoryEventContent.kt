@@ -135,7 +135,14 @@ public actual fun HistoryEventContent(
                 }
             }
             is StableRetry -> renderer.RetryObservation("Retry $attempt", message)
-            is StableMessageCommit -> renderer.Text(message, TextStyle.Normal)
+            is StableMessageCommit -> {
+                val steps = todo
+                if (steps == null) renderer.Text(message, TextStyle.Normal)
+                else renderer.Frame {
+                    renderer.Text(message, TextStyle.Normal)
+                    renderer.InlineTodo(steps)
+                }
+            }
             is StablePatch -> renderer.StablePatch(this)
             is StableAwait -> renderAwaitEvent()
             is StableSpawnTerminal -> HistorySpawnTerminalContent(this, renderer)

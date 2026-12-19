@@ -310,6 +310,10 @@ private class ComposeHistoryContentRenderer(
         HistoryRequestUserInputContent(event, elapsed, ComposeAnsweredQuestionHistoryFormRenderer)
     }
     @Composable override fun Plan(value: HistoryPlanModel) {
+        if (value.inline) {
+            ComposeHistoryPlanBody(value, showGuideLine = false, showExplanation = false)
+            return
+        }
         val colors = MaterialTheme.colorScheme
         val typography = MaterialTheme.typography
         val failed = value.failureMessage != null
@@ -694,6 +698,9 @@ internal fun ComposeHistoryPlanBody(
                 xOffset = 13.5.dp, topInset = 1.dp, bottomInset = 2.dp,
             )
             .padding(start = 26.dp, end = 8.dp, top = 2.dp, bottom = 2.dp)
+    } else if (value.inline) {
+        Modifier.historyNestingGuides(LocalHistoryNestingDepth.current, colors.outlineVariant.copy(alpha = HistoryGuideLineAlpha))
+            .padding(start = 24.dp, end = 8.dp)
     } else {
         Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
     }

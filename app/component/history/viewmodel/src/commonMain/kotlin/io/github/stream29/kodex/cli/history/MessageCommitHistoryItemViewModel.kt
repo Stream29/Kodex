@@ -7,6 +7,7 @@ import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryIt
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupChildHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.requireHistoryItemElapsed
 import io.github.stream29.kodex.app.history.contract.item.requireHistoryItemIndex
+import io.github.stream29.kodex.openai.PlanItemArg
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,6 +24,7 @@ internal class MessageCommitHistoryItemViewModelImpl(
     private val context: HistoryItemLoadContext,
     private val workIndexRange: IntRange = IntRange.EMPTY,
     private val onToggleOpen: (() -> Unit)? = null,
+    override val todo: List<PlanItemArg>? = null,
     private val childFactory: suspend () -> List<Pair<HistoryRowKey, WorkGroupChildHistoryItemViewModel>>,
 ) : MessageCommitHistoryItemViewModel, ReleasableHistoryItem {
     init {

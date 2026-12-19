@@ -459,10 +459,14 @@ internal class AgentHistoryViewModelImpl(
             HistoryItemKind.Message ->
                 MessageHistoryItemViewModelImpl(descriptor.index, descriptor, context)
 
-            HistoryItemKind.MessageCommit -> MessageCommitHistoryItemViewModelImpl(
-                descriptor.index, (descriptor.event as StableMessageCommit).message, 0, descriptor.elapsed, context,
-                onToggleOpen = { commands.trySend(HistoryCommand.ToggleOpenMessageCommit(descriptor.key, generation)) },
-            ) { emptyList() }
+            HistoryItemKind.MessageCommit -> {
+                val commit = descriptor.event as StableMessageCommit
+                MessageCommitHistoryItemViewModelImpl(
+                    descriptor.index, commit.message, 0, descriptor.elapsed, context,
+                    onToggleOpen = { commands.trySend(HistoryCommand.ToggleOpenMessageCommit(descriptor.key, generation)) },
+                    todo = commit.todo,
+                ) { emptyList() }
+            }
 
             HistoryItemKind.Reasoning -> {
                 val reasoning = descriptor.event as StableReasoning
@@ -553,6 +557,7 @@ internal class AgentHistoryViewModelImpl(
     ): MessageCommitHistoryItemViewModelImpl = MessageCommitHistoryItemViewModelImpl(
         group.key.commitIndex, group.message, group.workItemCount, group.elapsed, itemContext(head.revertClock.value),
         group.workIndexRange?.toIntRange() ?: IntRange.EMPTY,
+        todo = group.todo,
     ) {
         val query = AgentHistoryQuery.MessageWork(head, checkNotNull(group.workIndexRange))
         val result = projection.readAt(query) as AgentHistoryResult.MessageWork
