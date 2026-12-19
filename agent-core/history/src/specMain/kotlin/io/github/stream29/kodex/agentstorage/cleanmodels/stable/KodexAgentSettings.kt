@@ -12,6 +12,7 @@ import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.ThreadGoal
 import io.github.stream29.kodex.openai.ToolChoice
 import io.github.stream29.kodex.openai.UpdatePlanArgs
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -55,6 +56,8 @@ public data class KodexAgentSettings(
     /** Context-window id represented by this settings snapshot. */
     public val windowId: String = "",
     public val autoCompactionTokenLimit: Long? = null,
+    /** Read legacy snapshots only. New todo snapshots belong to [StableMessageCommit]. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
     public val plan: UpdatePlanArgs = UpdatePlanArgs(plan = emptyList()),
     public val goal: ThreadGoal? = null,
     public val instructions: String = "",

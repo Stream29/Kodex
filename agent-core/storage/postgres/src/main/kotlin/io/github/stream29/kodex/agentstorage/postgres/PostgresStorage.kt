@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
+import io.github.stream29.kodex.openai.PlanItemArg
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -1546,11 +1548,12 @@ public class PostgresAgentStorage private constructor(
         message: String,
         timestamp: Instant,
         expectedRevertClock: RevertClock?,
+        todo: List<PlanItemArg>?,
     ): IndexedAgentCommit = writeTimeline { locked ->
         expectedRevertClock?.let { checkRevertClock(it, locked.revertClock) }
         val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
         val index = nextIndex(tailUnsafe(sqlAgentId))
-        val commit = StableMessageCommit(message)
+        val commit = StableMessageCommit(message, todo = todo?.toList())
         appendBatch(
             sqlAgentId,
             locked,
@@ -1900,7 +1903,7 @@ public class PostgresAgentStorage private constructor(
                     }
                 }
                 decision?.let(::add)
-                if (isEmpty() && commandId != null) add(StableMessageCommit("History reverted."))
+                if (isEmpty() && commandId != null) add(StableMessageCommit("History reverted.", systemNotice = true))
             }
             val rewound = locked.copy(revertClock = nextClock)
             val retainedHead = tailUnsafe(sqlAgentId)

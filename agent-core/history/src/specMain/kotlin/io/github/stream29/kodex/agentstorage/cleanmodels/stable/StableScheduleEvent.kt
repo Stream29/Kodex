@@ -19,7 +19,7 @@ public data class StableScheduleEvent(
     public val scheduleId: Long,
     public val description: String,
     public val message: String? = null,
-) : CompactionRetainedItem, AgentCommit.Steerable {
+) : IndexCommit, CompactionRetainedItem, AgentCommit.Steerable {
     public val promptText: String get() = message ?: description
 
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =

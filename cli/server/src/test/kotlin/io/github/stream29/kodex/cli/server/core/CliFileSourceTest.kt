@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.cli.server.core
 
+import io.github.stream29.kodex.cli.contract.CliContract
+import io.github.stream29.kodex.cli.contract.CliParseResult
+
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -66,6 +69,16 @@ class CliFileSourceTest {
         val failure = assertFailsWith<CliMediaFailure> { gateway.readText(null, null, "away:x", 64) }
         assertContains(failure.message.orEmpty(), "offline")
         assertEquals(0, reads.size)
+    }
+
+    @Test
+    fun commitReadsOnlyTheTodoFromTheDaemon() = runBlocking {
+        bytes = "[]".encodeToByteArray()
+        val parsed = CliContract.parse(listOf("agent", "commit", "-m", "done", "--file=linux:todo")) as CliParseResult.ParsedCommand
+        val args = CliArguments(parsed.arguments) { path, limit -> gateway.readText(null, null, path, limit) }
+        assertEquals("done", args.option("--message"))
+        assertEquals("[]", args.textInput("--todo", required = false, maxBytes = 64 * 1024))
+        assertEquals("todo", reads.single().second)
     }
 
     @Test

@@ -237,10 +237,15 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         requireSyntax(!responses || !acp) { "Responses and ACP options are mutually exclusive." }
         requireSyntax(flag("--cwd") || responses || acp) { "Provide at least one execution configuration change." }
     },
-    CliLeaf(AgentCommit, "Append a display-only progress note to the Agent's timeline.", listOf(
-        agentOrCaller, message.copy(aliases = listOf("-m")),
-        file.copy(description = "Read the UTF-8 progress note from a Daemon file ([<env>:]<path>, maximum 64 KiB)."),
-    )) { either("--message", "--file") },
+    CliLeaf(AgentCommit, "Record progress and optionally replace the todo list. Example: -m Done --todo '[]'", listOf(
+        agent.copy(description = "Operators must specify a target. Agents may target only themselves (default)."),
+        message.copy(aliases = listOf("-m"), description = "Required progress note (maximum 64 KiB UTF-8)."),
+        opt("todo", "JSON", "Full array of step/status objects; use [] to clear (maximum 64 KiB UTF-8)."),
+        file.copy(description = "Read the UTF-8 todo JSON array from a Daemon file ([<env>:]<path>, maximum 64 KiB)."),
+    )) {
+        required("--message")
+        exclusive("--todo", "--file")
+    },
     CliLeaf(AgentSubmit, "Submit one text message; return when the backend accepts it.", listOf(agent, message, file)) {
         required("--agent")
         either("--message", "--file")

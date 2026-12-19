@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
+import io.github.stream29.kodex.openai.PlanItemArg
+
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
@@ -82,15 +84,33 @@ public data class StableResume(
     @SerialName("command_id") public val commandId: String? = null,
 ) : AgentLifecycleCommit
 
-/** A progress note on the timeline, not replay input. */
+/** A timeline note. Only selected checkpoint notes enter model history. */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 @SerialName("message_commit")
 public data class StableMessageCommit(
     public val message: String,
-    @OptIn(ExperimentalSerializationApi::class)
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     public val compaction: ManualCompactionResult? = null,
-) : AgentCommit
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val todo: List<PlanItemArg>? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("system_notice")
+    public val systemNotice: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("acp_native")
+    public val acpNative: Boolean = false,
+) : CompactionRetainedItem
+
+public val StableMessageCommit.isSystemNotice: Boolean get() = compaction != null || systemNotice
+
+public expect fun StableMessageCommit.formatRetainedProgressNote(): String?
+
+/** Strict CLI input. An empty array explicitly clears the todo list. */
+public expect fun parseCommitTodo(source: String): List<PlanItemArg>
+
+/** Returns a diagnostic before persistence, or null for a valid note. */
+public expect fun progressNoteProblem(message: String, todo: List<PlanItemArg>?, acpNative: Boolean = false): String?
 
 /** A committed result shares the checkpoint's index and transaction. Other results are notes only. */
 @Serializable

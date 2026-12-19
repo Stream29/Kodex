@@ -16,7 +16,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.tool.contract.Tool
@@ -37,7 +36,6 @@ public data class KodexAgentDependencies(
     public val turnStore: TurnStore? = null,
     public val toolSetFactory: ((storage: KodexAgentStorage, dependencies: KodexAgentDependencies, invocationId: String) -> Pair<List<Tool>, SpawnTerminalClient>?)? = null,
     public val remoteContextProvider: (suspend (agentId: AgentId, cwd: AgentCwd, sources: AgentContextSourceSettings) -> RemoteContextScan?)? = null,
-    public val additionalToolSpecs: List<ToolSpec> = emptyList(),
     public val providerResolver: (suspend (providerId: String) -> ProviderExecutionTarget?)? = null,
     /** Resolve only the supplied fields against the current provider catalog at the control safe point. */
     public val resolveResponses: (suspend (

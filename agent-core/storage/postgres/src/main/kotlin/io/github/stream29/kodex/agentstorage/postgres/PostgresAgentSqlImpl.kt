@@ -451,7 +451,10 @@ private val SchemaGuide = PostgresAgentSqlSchemaResult(
         "continuation_invalid" to listOf("$.reason"),
         "retry" to listOf("$.attempt", "$.message"),
         "error" to listOf("$.message"),
-        "message_commit" to listOf("$.message"),
+        "message_commit" to listOf(
+            "$.message", "$.todo", "$.todo[*].step", "$.todo[*].status",
+            "$.system_notice", "$.acp_native", "$.compaction",
+        ),
         "event_terminal_exited" to listOf("$.session_id", "$.exit_code"),
         "event_subagent_ask" to listOf("$.child_agent_id", "$.ask_id", "$.expected_epoch"),
         "ask_user_snapshot" to listOf("$[*].ask_id", "$[*].answer", "$[*].cancelled"),

@@ -25,7 +25,7 @@ public data class StableAskUserEvent(
     public val askId: AskId,
     public val arguments: RequestUserInputArgs,
     public val response: RequestUserInputResponse,
-) : CompactionRetainedItem, AgentCommit.Steerable {
+) : IndexCommit, CompactionRetainedItem, AgentCommit.Steerable {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(
             ResponseItem.Message(

@@ -109,6 +109,14 @@ internal fun renderToolCliInstructions(): String =
 internal fun renderBuiltInSessionRuntimeInstructions(): String = buildString {
     appendLine("<built_in_session_runtime_instructions>")
     appendLine(
+        "- Use `kodex agent commit -m \"<note>\"` for meaningful milestones and add `--todo '<full JSON array>'` " +
+            "when the plan changes. Prefer `kodex agent commit -m \"<note>\" && <command>` so shell work appears under the note.",
+    )
+    appendLine(
+        "- Do not start a terminal solely to announce `apply_patch` or `read_media`. Use assistant commentary for brief " +
+            "updates, avoid repeating the note, and do not wrap a commit in another commit.",
+    )
+    appendLine(
         "Use the direct model tools advertised in this request. " +
             "Match the user's conversation language in all user-visible text, even after English notices or tool outputs.",
     )

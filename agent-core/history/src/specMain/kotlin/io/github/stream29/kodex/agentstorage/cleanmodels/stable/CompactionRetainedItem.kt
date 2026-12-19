@@ -3,8 +3,7 @@ package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 import kotlinx.serialization.Serializable
 
 /**
- * Stable clean events retained as the clear-text prefix after remote
- * compaction v2.
+ * Checkpoint prefix candidates include both index events and selected progress notes.
  */
 @Serializable
-public sealed interface CompactionRetainedItem : IndexCommit
+public sealed interface CompactionRetainedItem : AgentCommit

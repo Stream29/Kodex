@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.agentstorage.contract.ext
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ManualCompactionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -19,6 +21,16 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import kotlin.test.assertEquals
 
 val scheduleCompactionRetentionTest by testSuite {
+    test("progress is retained without revert notices or manual compaction receipts") {
+        val storage = InMemoryKodexAgentStorage.empty()
+        val note = StableMessageCommit("Review")
+        storage.appendFixture(note)
+        storage.appendFixture(StableMessageCommit("History reverted.", systemNotice = true))
+        val result = ManualCompactionResult("compact", ManualCompactionResult.Status.Rejected)
+        val end = storage.appendFixture(StableMessageCommit("Rejected", compaction = result))
+        assertEquals(listOf<CompactionRetainedItem>(note), storage.buildCompactionRetainedItems(end))
+    }
+
     test("creation and not completion survives across the first and successive checkpoints") {
         val storage = InMemoryKodexAgentStorage.empty()
         val first = StableSubagentCreatedEvent(AgentId(71), "Review", "First task")

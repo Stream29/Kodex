@@ -103,7 +103,6 @@ import io.github.stream29.kodex.shell.withDetectedShells
 import io.github.stream29.kodex.terminal.TerminalService
 import io.github.stream29.kodex.terminal.TerminalShellPort
 import io.github.stream29.kodex.tool.requestuserinput.AskWaits
-import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalTools
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.redis.RedisIpAttemptLimiter
@@ -255,7 +254,6 @@ internal class CloudBackendAssembly(
             loadAgentPath = loadAgentPath,
             readAgentState = { sessionStore.readAgentState(it) },
             availableShellsProvider = { readAvailableShellNames(shellCatalog, it) },
-            additionalToolSpecs = listOf(SpawnTerminalTools.spec),
             toolSetFactory = { storage, deps, invocation -> environmentBridge.createRemoteToolSet(storage, invocation, deps.clock) },
             acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(agentId = id, registry = acpBridges) },
             remoteContextProvider = environmentBridge::provideRemoteContext,

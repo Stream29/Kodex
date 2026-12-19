@@ -5,6 +5,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.formatRetainedProgressNote
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.isSystemNotice
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
@@ -51,8 +54,10 @@ public actual suspend fun KodexAgentStorage.buildCompactionRetainedItems(
     val retainedReversed = mutableListOf<CompactionRetainedItem>()
 
     fun tryRetain(item: CompactionRetainedItem): Boolean {
-        usedTokens += item.approximateTokenCount().coerceAtLeast(1)
-        if (usedTokens <= RemoteCompactionV2RetainedItemTokenBudget) {
+        if (item is StableMessageCommit && item.isSystemNotice) return true
+        val next = usedTokens + item.approximateTokenCount().coerceAtLeast(1)
+        if (next <= RemoteCompactionV2RetainedItemTokenBudget) {
+            usedTokens = next
             // The original history row owns the prompt; checkpoints retain the creation notice only.
             retainedReversed += if (item is StableSubagentCreatedEvent && item.prompt.isNotEmpty()) item.copy(prompt = "") else item
             return true
@@ -101,6 +106,7 @@ public actual suspend fun KodexAgentStorage.buildCompactionRetainedItems(
 private fun CompactionRetainedItem.approximateTokenCount(): Int =
     when (this) {
         is StableUserMessage -> content.textTokenCount()
+        is StableMessageCommit -> formatRetainedProgressNote().orEmpty().approximateTokenCount()
         is StableScheduleEvent -> promptText.approximateTokenCount()
         is StableSubagentCreatedEvent -> notice.approximateTokenCount()
         is StableAskUserEvent ->

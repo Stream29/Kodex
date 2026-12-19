@@ -136,7 +136,19 @@ class CliContractTest {
         usage("terminal", "write", "ref", "chars", "--file=x")
         usage("terminal", "spawn", "--file=x", "--timeout", "-1")
         usage("ask", "answer", "not-an-id", "--file=x")
-        usage("agent", "commit", "--agent", "not-an-id", "--file=x")
+        usage("agent", "commit", "--agent", "not-an-id", "-m", "note", "--file=x")
+    }
+
+    @Test
+    fun commitRequiresMessageAndUsesFileOnlyForTodo() {
+        val literal = parsed("agent", "commit", "-m", "--file").arguments
+        assertEquals("--file", literal.option("--message"))
+        assertEquals(null, literal.option("--file"))
+        assertEquals("[]", parsed("agent", "commit", "-m", "done", "--todo", "[]").arguments.option("--todo"))
+        assertEquals("todo", parsed("agent", "commit", "--message=note", "--file=todo").arguments.option("--file"))
+        usage("agent", "commit", "--file=x")
+        usage("agent", "commit", "--todo=[]")
+        usage("agent", "commit", "-m", "note", "--todo=[]", "--file=x")
     }
 
     @Test

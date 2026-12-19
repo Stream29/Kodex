@@ -8,3 +8,5 @@ import io.github.stream29.kodex.openai.ResponseItem
  * @throws IllegalArgumentException if the commit is not a conversation record.
  */
 public expect fun AgentCommit.toResponseHistoryItems(): List<ResponseItem.HistoryItem>
+
+public expect fun CompactionRetainedItem.toCompactionRetainedResponseHistoryItems(): List<ResponseItem.HistoryItem>

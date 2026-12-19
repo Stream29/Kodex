@@ -18,7 +18,7 @@ public data class StableSubagentCreatedEvent(
     @SerialName("child_agent_id") public val childAgentId: AgentId,
     @SerialName("child_name") public val childName: String = "",
     public val prompt: String = "",
-) : CompactionRetainedItem, AgentCommit.ConversationMessage {
+) : IndexCommit, CompactionRetainedItem, AgentCommit.ConversationMessage {
     public val notice: String get() = if (childName.isEmpty()) modelNotice else "Subagent $childName created"
     private val modelNotice: String get() = "Subagent #$childAgentId created"
 

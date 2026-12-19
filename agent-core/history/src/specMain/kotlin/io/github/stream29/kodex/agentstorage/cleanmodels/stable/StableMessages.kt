@@ -19,7 +19,7 @@ public data class StableUserMessage(
     public val authorAgentId: AgentId? = null,
     @SerialName("author_name")
     public val authorName: String? = null,
-) : CompactionRetainedItem, AgentCommit.Steerable {
+) : IndexCommit, CompactionRetainedItem, AgentCommit.Steerable {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(
             ResponseItem.Message(

@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentsession
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.progressNoteProblem
+import io.github.stream29.kodex.openai.PlanItemArg
+
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentsession.contract.AgentSnapshotReadScope
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
@@ -197,18 +200,13 @@ public class AgentControlOperations(
         )
     }
 
-    public suspend fun appendMessageCommit(agentId: AgentId, message: String): IndexedAgentCommit {
+    public suspend fun appendMessageCommit(agentId: AgentId, message: String, todo: List<PlanItemArg>? = null): IndexedAgentCommit {
         access.record(agentId)
-        val problem = when {
-            message.isBlank() -> "Commit message must not be blank."
-            '\u0000' in message -> "Commit message must not contain NUL."
-            message.encodeToByteArray().size > 65_536 -> "Commit message must not exceed 64 KiB in UTF-8."
-            else -> null
-        }
+        val problem = progressNoteProblem(message, todo)
         if (problem != null) throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, problem)
 
         val storage = access.mutableStorage(agentId)
-        val commit = storage.appendMessageCommit(message, timestamp = clock.now())
+        val commit = storage.appendMessageCommit(message, timestamp = clock.now(), todo = todo)
         headBus.publishDurableHead(agentId, storage)
         return commit
     }

@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.PlanItemArg
+
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.Validation
@@ -232,7 +234,8 @@ internal class CloudCliBackend(
     override suspend fun readAgentCwd(agentId: AgentId): AgentCwd? =
         repository.getAgentCwd(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
 
-    override suspend fun appendMessageCommit(agentId: AgentId, message: String) = agent.appendMessageCommit(agentId, message)
+    override suspend fun appendMessageCommit(agentId: AgentId, message: String, todo: List<PlanItemArg>?) =
+        agent.appendMessageCommit(agentId, message, todo)
 
     override suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange, resume: Boolean): io.github.stream29.kodex.rpc.models.TurnControlAccepted {
         val storage = storage(agentId)

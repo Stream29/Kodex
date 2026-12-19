@@ -57,6 +57,8 @@ class AcpStaticContextProjectionTest {
         assertFalse("--stdin" in instruction)
         assertTrue("c.agent_id = 42 AND a.revert_clock = 3" in instruction)
         assertTrue("c.commit_index <= 9" in instruction)
+        assertTrue("message_commit.payload_json.todo" in instruction)
+        assertTrue("`[]` clears it" in instruction)
     }
 
     @Test
@@ -64,6 +66,8 @@ class AcpStaticContextProjectionTest {
         val rendered = renderAcpSystemPromptAppend(listOf(1))
         assertFalse("--stdin" in rendered)
         assertTrue("--file [<env>:]<path>" in rendered)
+        assertTrue("[--todo JSON | --file PATH]" in rendered)
+        assertTrue("Do not use native planning or todo tools such as `update_steps`, `TodoWrite`, or `update_plan`" in rendered)
         assertTrue("kodex agent sql (--schema | --query <SQL> | --file [<env>:]<path>)" in rendered)
     }
 

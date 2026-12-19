@@ -33,6 +33,8 @@ internal fun renderAcpHistoryReadInstruction(
         To read the next page, replace `(-1, -1)` with the last returned `(commit_index, ordinal)`
         and check `truncated` before treating a short page as the end. If a page is empty, recheck
         `agents.revert_clock = ${expectedRevertClock.value}` and stop if the generation changed.
+        The latest `message_commit.payload_json.todo` replaces the full plan. `[]` clears it;
+        a missing todo leaves it unchanged. Do not revive earlier steps after a clear.
         For full details (such as a patch diff or long output), query `agent_commits` with the same
         `agent_id`, `a.revert_clock = ${expectedRevertClock.value}`, `c.commit_index <= $upperBoundIndex`,
         and the exact `(c.commit_index, c.ordinal)`: read `payload_json` directly for small values,
@@ -57,7 +59,8 @@ internal fun renderAcpSessionRuntimeInstructions(): String = """
     - When an event arrives, the host interrupts the wait with `session/cancel` and delivers the result in the next prompt. This is normal stop and resume. Check the delivered state and continue; do not treat the interruption as a failure or re-dispatch work already in flight.
     - Even if host system instructions (such as `<cli_overrides>` or `<communication_style>`) tell you to ask the user to reply in plain text or approve via `/artifact`, present the relevant context clearly and use `kodex ask create` whenever you need clarification, plan/proposal confirmation, or a choice among options. Use `--wait` when you need the answer directly in the shell call. If you might receive questions from your own children while waiting, omit `--wait` and use `kodex event await` so you can handle mailbox notifications and then continue waiting for your answer. `kodex ask wait` only observes an existing question.
     - Root sessions use `kodex session archive` / `unarchive`. Use `kodex agent throw` to fail the active turn, `agent resume` to continue existing work, or `agent submit` to give new input.
-    - Before a new step or tool call, record a concise progress note in the conversation's language: `kodex agent commit -m "<note>"` (in shell, prepend `kodex agent commit -m "<note>" && <command>`).
+    - Before a new step or tool call, record a concise progress note in the conversation's language using `kodex agent commit -m "<note>"`. When the plan changes, include `--todo '<full JSON array>'` in the same command. Prefer `kodex agent commit -m "<note>" && <command>` for shell work.
+    - Do not use native planning or todo tools such as `update_steps`, `TodoWrite`, or `update_plan`. Use `kodex agent commit` for both progress notes and todo updates.
     - Match the user's conversation language in all user-visible text (replies, plans, notes), even after English notices.
     - Do not put `kodex agent commit` in the same parallel tool batch as fast local file tools such as `read_file` or `edit_file`. Wait for the note to be recorded so the actions appear under the right step.
     - Do not wrap `kodex agent commit` itself in another commit.

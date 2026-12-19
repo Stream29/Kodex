@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.agentstorage.inmemory
 
+import io.github.stream29.kodex.openai.PlanItemArg
+import io.github.stream29.kodex.openai.UpdatePlanArgs
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
@@ -90,7 +93,12 @@ private fun commitGroup(
     sourceEventIdsByOrdinal: Map<Int, String> = emptyMap(),
 ): CommitGroup = CommitGroup(
     index,
-    commits.mapIndexed { ordinal, commit -> IndexedAgentCommit(index, commit, timestamp, ordinal) },
+    commits.mapIndexed { ordinal, commit ->
+        val stored = if (commit is KodexAgentSettings && (commit.plan.plan.isNotEmpty() || commit.plan.explanation != null)) {
+            commit.copy(plan = UpdatePlanArgs(plan = emptyList()))
+        } else commit
+        IndexedAgentCommit(index, stored, timestamp, ordinal)
+    },
     sourceEventIdsByOrdinal,
 )
 
@@ -314,7 +322,7 @@ private class InMemoryTimeline(
                 retainedPending.mapNotNullTo(this) { evidence.settle(it) }
             }
             decision?.let(::add)
-            if (isEmpty() && commandId != null) add(StableMessageCommit("History reverted."))
+            if (isEmpty() && commandId != null) add(StableMessageCommit("History reverted.", systemNotice = true))
         }
         if (commits.isNotEmpty()) {
             check((retained.firstOrNull()?.index ?: -1) < Int.MAX_VALUE) { "Agent storage index is exhausted." }
@@ -652,9 +660,10 @@ public actual class InMemoryKodexAgentStorage private constructor(
         message: String,
         timestamp: Instant,
         expectedRevertClock: RevertClock?,
+        todo: List<PlanItemArg>?,
     ): IndexedAgentCommit = access {
         requireRevertClock(expectedRevertClock)
-        append(listOf(StableMessageCommit(message)), timestamp).records.single()
+        append(listOf(StableMessageCommit(message, todo = todo?.toList())), timestamp).records.single()
     }
 
     public actual override suspend fun createAskUser(

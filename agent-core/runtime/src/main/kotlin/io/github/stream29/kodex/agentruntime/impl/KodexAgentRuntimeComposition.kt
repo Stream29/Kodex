@@ -226,7 +226,7 @@ private class ComposedRuntime(
     private fun responsesProvider(prefixSource: AgentContextPrefixSource): AgentLlmProvider =
         responsesOverride ?: ResponsesLlmProvider(
             client = dependencies.client,
-            toolSpecs = fixedTools.tools.map { it.spec } + dependencies.additionalToolSpecs,
+            toolSpecs = fixedTools.specs,
             providerResolver = dependencies.providerResolver,
             contextBudgetTokens = { config, sessionLimit ->
                 (dependencies.modelResolver?.invoke(config.providerId, config.model) ?: dependencies.modelCatalog.resolve(config.model))
@@ -247,7 +247,7 @@ private class ComposedRuntime(
             is AgentProviderConfig.Gemini -> dependencies.geminiProviderResolver?.let { resolver ->
                 GeminiLlmProvider(
                     resolveTarget = resolver,
-                    toolSpecs = fixedTools.tools.map { it.spec } + dependencies.additionalToolSpecs,
+                    toolSpecs = fixedTools.specs,
                     prefixSource = prefixSource,
                     localTools = responsesProvider(prefixSource),
                     clock = dependencies.clock,
@@ -887,7 +887,7 @@ private class ComposedRuntime(
                     commitFrontier = expected
                     val receipt = StableMessageCommit(
                         "Manual compaction committed.",
-                        ManualCompactionResult(command.commandId, ManualCompactionResult.Status.Committed),
+                        compaction = ManualCompactionResult(command.commandId, ManualCompactionResult.Status.Committed),
                     )
                     val next = when (command.resume) {
                         true -> StableResume(commandId = command.commandId)
@@ -965,7 +965,7 @@ private class ComposedRuntime(
 
         private suspend fun recordCompactionFailure(result: ManualCompactionResult, message: String) {
             try {
-                host.append(listOf(StableMessageCommit(message, result)))
+                host.append(listOf(StableMessageCommit(message, compaction = result)))
             } catch (failure: Exception) {
                 if (failure.isProviderWriteOwnershipLost() || failure is TurnInvalidException ||
                     failure is TurnCancellingException || failure is MainTrackFrontierMismatchException

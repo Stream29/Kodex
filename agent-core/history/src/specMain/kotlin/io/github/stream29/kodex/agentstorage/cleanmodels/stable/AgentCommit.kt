@@ -188,6 +188,7 @@ public enum class AgentCommitType(
         )
 
         public val CompactionRetainedTypes: Set<AgentCommitType> = setOf(
+            MessageCommit,
             UserMessage,
             EventAskUser,
             EventSchedule,
@@ -408,7 +409,7 @@ public fun AgentCommit.encodePayloadJson(json: Json = OpenAiJsonCodec): String =
         is KodexAgentSettings -> {
             val fields = json.encodeToJsonElement(KodexAgentSettings.serializer(), this)
                 as kotlinx.serialization.json.JsonObject
-            kotlinx.serialization.json.JsonObject(fields - "name").toString()
+            kotlinx.serialization.json.JsonObject(fields - "name" - "plan").toString()
         }
         is StableSwitchHandoff -> json.encodeToString(StableSwitchHandoff.serializer(), this)
         is LlmRequestMeta -> json.encodeToString(LlmRequestMeta.serializer(), this)

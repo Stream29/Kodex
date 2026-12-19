@@ -100,8 +100,8 @@ public data class StableContextCompaction(
 ) : CompactionCheckpoint {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         buildList {
-            for (item: AgentCommit in retainedItems) {
-                addAll(item.toResponseHistoryItems())
+            for (item in retainedItems) {
+                addAll(item.toCompactionRetainedResponseHistoryItems())
             }
             add(
                 ResponseItem.Compaction(

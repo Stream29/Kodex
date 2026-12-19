@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.history.testing
 
+import io.github.stream29.kodex.openai.PlanItemArg
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -56,9 +58,10 @@ internal class HistoryTestStorage(initial: KodexAgentSettings? = null) : KodexAg
         message: String,
         timestamp: Instant = Instant.fromEpochSeconds(0),
         expectedRevertClock: RevertClock? = null,
+        todo: List<PlanItemArg>? = null,
     ): IndexedAgentCommit = mutex.withLock {
         verify(expectedRevertClock)
-        groups[append(listOf(StableMessageCommit(message)), timestamp)].single()
+        groups[append(listOf(StableMessageCommit(message, todo = todo)), timestamp)].single()
     }
 
     suspend fun revert(untilExclusive: Int) {

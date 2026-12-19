@@ -12,6 +12,9 @@ import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.openai.PlanItemArg
+import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -86,6 +89,50 @@ private suspend fun CliEngine.runCommand(
     val envelope = Json.parseToJsonElement(body).jsonObject
     assertEquals(JsonPrimitive(exit == 0), envelope["ok"])
     return envelope.getValue(if (exit == 0) "result" else "error").jsonObject
+}
+
+val agentCliCommitTest by testSuite {
+    test("commit takes one atomic progress snapshot and rejects invalid input before calling the backend") {
+        val caller = AgentId(7)
+        val notes = mutableListOf<StableMessageCommit>()
+        val snapshot = """[{"step":"Review","status":"in_progress"}]"""
+        val large = "界".repeat(22_000)
+        val engine = object : CliCoreBackend by unusedPorts {
+            override suspend fun appendMessageCommit(agentId: AgentId, message: String, todo: List<PlanItemArg>?): IndexedAgentCommit {
+                assertEquals(caller, agentId)
+                val note = StableMessageCommit(message, todo = todo)
+                notes += note
+                return IndexedAgentCommit(notes.size, note, Instant.fromEpochSeconds(0))
+            }
+        }.engine(mapOf("todo" to snapshot, "empty" to "", "blank" to " ", "nul" to "[]\u0000", "large" to large))
+        suspend fun commit(vararg args: String, exit: Int = 0) =
+            engine.runCommand("agent", "commit", *args, caller = caller, exit = exit)
+        val result = commit("-m", "--file")
+        assertEquals(setOf("agent_id", "commit_index", "created_at"), result.keys)
+        assertEquals(JsonPrimitive(1), result["commit_index"])
+        commit("-a", "7", "-m", "inline", "--todo", snapshot)
+        commit("--message=file", "--file=todo")
+        engine.runCommand("agent", "commit", "--agent=7", "-m", "clear", "--todo=[]")
+        val todo = listOf(PlanItemArg("Review", StepStatus.InProgress))
+        val expected = listOf(
+            StableMessageCommit("--file"), StableMessageCommit("inline", todo = todo),
+            StableMessageCommit("file", todo = todo), StableMessageCommit("clear", todo = emptyList()),
+        )
+        assertEquals(expected, notes)
+        engine.runCommand("agent", "commit", "-m", "missing target", exit = 2)
+        commit("--agent=8", "-m", "other", "--file=never-read", exit = 2)
+        commit("--file=never-read", exit = 2)
+        commit("-m", "both", "--file=never-read", "--todo=[]", exit = 2)
+        for (file in listOf("empty", "blank", "nul", "large")) commit("-m", "bad", "--file=$file", exit = 2)
+        for (message in listOf(" ", "a\u0000b", large)) commit("-m", message, exit = 2)
+        for (source in listOf(
+            "null", "{}", "[", "[1]", "[{}]", large, """[{"step":1,"status":"pending"}]""",
+            """[{"step":" ","status":"pending"}]""", """[{"step":"\u0000","status":"pending"}]""",
+            """[{"step":"x","status":"pending","extra":true}]""", """[{"step":"x","status":"done"}]""",
+            snapshot.dropLast(1) + "," + snapshot.drop(1),
+        )) commit("-m", "bad", "--todo", source, exit = 2)
+        assertEquals(expected, notes)
+    }
 }
 
 val agentCliSpawnTest by testSuite {

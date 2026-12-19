@@ -4,11 +4,8 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
-import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
-import io.github.stream29.kodex.openai.StepStatus
-import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
@@ -93,8 +90,14 @@ val pendingToolEventProjectionTest by testSuite(compartment = { TestCompartment.
         }
     }
 
-    test("projects read_media, update_plan, apply_patch, and rejects retired or unknown namespaced calls") {
+    test("projects read_media and apply_patch, and rejects retired or unknown namespaced calls") {
+        val handlers = listOf(ReadMediaTools.spec, ApplyPatchTools.spec, ReadMediaTools.spec)
+        assertEquals(
+            listOf(SpawnTerminalTools.spec, ApplyPatchTools.spec, ReadMediaTools.spec, AwaitEventTools.spec),
+            visibleToolSpecs(handlers),
+        )
         for ((name, arguments) in listOf(
+            "update_plan" to """{"plan":[]}""",
             "exec_command" to """{"cmd":"pwd","name":"Inspect cwd","yield_time_ms":250}""",
             "set_cwd" to """{"cwd":"dev:/repo"}""",
             "write_stdin" to """{"session_id":9,"chars":"","yield_time_ms":250}""",
@@ -107,11 +110,8 @@ val pendingToolEventProjectionTest by testSuite(compartment = { TestCompartment.
         }
 
         val readMedia = ReadMediaToolArguments(path = "diagram.png", detail = MediaDetail.Original)
-        val plan = UpdatePlanArgs("Cut over model surface.", listOf(PlanItemArg("Verify tools.", StepStatus.InProgress)))
         val readCall = functionCall(ReadMediaTools.Name, OpenAiJsonCodec.encodeToString(ReadMediaToolArguments.serializer(), readMedia))
-        val planCall = functionCall("update_plan", OpenAiJsonCodec.encodeToString(UpdatePlanArgs.serializer(), plan))
         assertEquals(PendingToolDraft.Ready(PendingReadMedia(readCall.callId, ItemId, readMedia)), readCall.toPendingToolDraft())
-        assertEquals(PendingToolDraft.Ready(PendingPlanUpdate(planCall.callId, ItemId, plan)), planCall.toPendingToolDraft())
 
         val searchArguments = buildJsonObject { put("query", "connected drive tools"); put("limit", 3) }
         val searchCall = ResponseItem.ClientToolSearchCall(id = ItemId, callId = "call_search", arguments = searchArguments)

@@ -4,19 +4,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitIn
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventTools
 import io.github.stream29.kodex.tool.awaitevent.decodeAwaitEventArguments
-import io.github.stream29.kodex.tool.plan.PlanTools
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalTools
@@ -76,15 +73,6 @@ private fun ResponseItem.FunctionCall.toPendingToolDraft(): PendingToolDraft {
         namespace == null && name == ReadMediaTools.Name ->
             typed(ReadMediaToolArguments.serializer()) { arguments ->
                 PendingReadMedia(
-                    callId = callId,
-                    itemId = id,
-                    arguments = arguments,
-                )
-            }
-
-        namespace == null && name == PlanTools.Name ->
-            typed(UpdatePlanArgs.serializer()) { arguments ->
-                PendingPlanUpdate(
                     callId = callId,
                     itemId = id,
                     arguments = arguments,

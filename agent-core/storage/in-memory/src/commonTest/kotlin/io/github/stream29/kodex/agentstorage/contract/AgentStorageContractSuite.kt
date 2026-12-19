@@ -52,7 +52,6 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.StepStatus
-import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -1440,8 +1439,9 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             val storage = fixture.primary
             val handle = fixture.openHandle()
             val (head, turn) = storage.beginTurn()
-            val note = handle.appendMessageCommit("first step", contractTs(1), turn.revertClock)
-            assertEquals(IndexedAgentCommit(head.headIndex + 1, StableMessageCommit("first step"), contractTs(1)), note)
+            val todo = listOf(PlanItemArg("Review", StepStatus.InProgress))
+            val note = handle.appendMessageCommit("first step", contractTs(1), turn.revertClock, todo)
+            assertEquals(IndexedAgentCommit(head.headIndex + 1, StableMessageCommit("first step", todo = todo), contractTs(1)), note)
             assertEquals(contractTs(1), note.createdAt)
             assertEquals(listOf(note), storage.getCommitExact(note.index))
             assertEquals(head.copy(headIndex = note.index), storage.currentHead())
@@ -1450,7 +1450,7 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             val user = contractUser("concurrent")
             val (concurrentNote, userIndex) = coroutineScope {
                 val append = async(Dispatchers.Default) {
-                    handle.appendMessageCommit("second step", contractTs(2), turn.revertClock)
+                    handle.appendMessageCommit("second step", contractTs(2), turn.revertClock, todo = emptyList())
                 }
                 val write = async(Dispatchers.Default) {
                     storage.commitIfAt(turn.revertClock, turn.turnClock, turn.mainTrackIndex, listOf(user), contractTs(3))
@@ -1460,6 +1460,7 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             assertEquals(setOf(note.index + 1, note.index + 2), setOf(concurrentNote.index, userIndex))
             assertEquals(turn.copy(mainTrackIndex = userIndex), storage.currentMainTrackFrontier())
             assertEquals(listOf(note, concurrentNote), storage.getCommitsIn(0..Int.MAX_VALUE, AgentCommitType.MessageCommitTypes))
+            assertEquals(StableMessageCommit("second step", todo = emptyList()), concurrentNote.commit)
             assertEquals(listOf(user), storage.activeMessageWindowAt(storage.latestIndex(), turn.revertClock))
         } finally {
             fixture.close()
@@ -1627,6 +1628,19 @@ internal fun TestSuiteScope.registerAgentStorageContract(
         }
     }
 
+    test("a revert command records its automatic note as a system notice") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val (head, turn) = storage.beginTurn()
+            storage.appendMessageCommit("discard", contractTs(1))
+            val next = storage.revertTo(turn.revertClock, turn.turnClock, head.headIndex, commandId = "revert-note")
+            assertEquals(StableMessageCommit("History reverted.", systemNotice = true), storage.getCommitExact(next.headIndex).single().commit)
+        } finally {
+            fixture.close()
+        }
+    }
+
     test("settlement merges settings, pending records and trailing commits at one index") {
         val fixture = fixtureFactory().invoke()
         try {
@@ -1643,15 +1657,15 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             val renameIndex = assertNotNull(
                 other.patchSettingsIfAt(turn.revertClock, timestamp = contractTs(3)) { it.copy(name = renamed.name) },
             )
-            val plan = UpdatePlanArgs(plan = listOf(PlanItemArg("Check the result", StepStatus.InProgress)))
+            val instructions = "Check the result"
             val completed = contractWork("completed")
             val continuation = contractContinuation("settled", turn.revertClock.value)
             val trailing = listOf(continuation, StableMessageCommit("Tool finished"))
             val timestamp = contractTs(4)
             val index = storage.settlePendingIfAt(
-                turn.revertClock, turn.turnClock, target, completed, timestamp, trailing, patchSettings = { it.copy(plan = plan) },
+                turn.revertClock, turn.turnClock, target, completed, timestamp, trailing, patchSettings = { it.copy(instructions = instructions) },
             )
-            val expected = listOf(UnstableSnapshot(listOf(remaining)), completed, renamed.copy(plan = plan)) + trailing
+            val expected = listOf(UnstableSnapshot(listOf(remaining)), completed, renamed.copy(instructions = instructions)) + trailing
 
             assertEquals(renameIndex + 1, index)
             assertEquals(expected.mapIndexed { ordinal, commit -> IndexedAgentCommit(index, commit, timestamp, ordinal) }, storage.getCommitExact(index))
@@ -1684,25 +1698,25 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             val (head, turn) = storage.beginTurn()
             val initial = contractSettings()
             storage.commitInitial(head.revertClock, listOf(initial), contractTs(0))
-            val plan = UpdatePlanArgs(plan = listOf(PlanItemArg("Review", StepStatus.InProgress)))
-            val user = contractUser("with-plan")
-            val (renameIndex, planIndex) = coroutineScope {
+            val instructions = "Review"
+            val user = contractUser("with-instructions")
+            val (renameIndex, instructionsIndex) = coroutineScope {
                 val rename = async(Dispatchers.Default) {
                     storage.patchSettingsIfAt(turn.revertClock, timestamp = contractTs(1)) { it.copy(name = "Renamed") }
                 }
-                val planPatch = async(Dispatchers.Default) {
-                    other.patchSettingsIfAt(turn.revertClock, turn.turnClock, listOf(user), contractTs(2)) { it.copy(plan = plan) }
+                val instructionsPatch = async(Dispatchers.Default) {
+                    other.patchSettingsIfAt(turn.revertClock, turn.turnClock, listOf(user), contractTs(2)) { it.copy(instructions = instructions) }
                 }
-                assertNotNull(rename.await()) to assertNotNull(planPatch.await())
+                assertNotNull(rename.await()) to assertNotNull(instructionsPatch.await())
             }
             val after = storage.currentHead()
-            val patched = initial.copy(name = "Renamed", plan = plan)
-            assertEquals(listOf(1, 2), listOf(renameIndex, planIndex).sorted())
+            val patched = initial.copy(name = "Renamed", instructions = instructions)
+            assertEquals(listOf(1, 2), listOf(renameIndex, instructionsIndex).sorted())
             assertEquals(patched, storage.getSettingsAt(after.headIndex))
-            val planBatch = storage.getCommitExact(planIndex)
-            assertEquals(listOf(0, 1), planBatch.map { it.ordinal })
-            assertEquals(plan, (planBatch.first().commit as KodexAgentSettings).plan)
-            assertEquals(user, planBatch.last().commit)
+            val batch = storage.getCommitExact(instructionsIndex)
+            assertEquals(listOf(0, 1), batch.map { it.ordinal })
+            assertEquals(instructions, (batch.first().commit as KodexAgentSettings).instructions)
+            assertEquals(user, batch.last().commit)
             assertNull(storage.patchSettingsIfAt(turn.revertClock, timestamp = contractTs(3)) { null })
             assertNull(storage.patchSettingsIfAt(turn.revertClock, timestamp = contractTs(3)) { it.copy() })
 

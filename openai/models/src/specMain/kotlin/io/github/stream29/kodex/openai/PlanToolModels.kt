@@ -4,7 +4,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /**
- * Arguments for the Codex `update_plan` tool.
+ * Historical `update_plan` arguments used for replay and pending-call recovery.
  *
  * Mirrors Rust `UpdatePlanArgs` from
  * `shared-context/codex/codex-rs/protocol/src/plan_tool.rs`.
@@ -20,7 +20,7 @@ public data class UpdatePlanArgs(
 )
 
 /**
- * One item in [UpdatePlanArgs.plan].
+ * One step in a progress note's todo snapshot or a historical [UpdatePlanArgs.plan].
  *
  * @property step User-facing task step text.
  * @property status Current task-step status.
@@ -32,7 +32,7 @@ public data class PlanItemArg(
 )
 
 /**
- * Status values accepted by the Codex `update_plan` tool.
+ * Wire statuses shared by todo snapshots and historical plans.
  */
 @Serializable
 public enum class StepStatus {

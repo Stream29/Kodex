@@ -353,7 +353,6 @@ moduleTree("tool") {
     }
     module("core")
     module("intent-name")
-    module("plan")
     moduleTree("read-media") {
         module("contract")
     }

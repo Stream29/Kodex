@@ -31,8 +31,8 @@ public data class StableSummaryCompaction(
 ) : CompactionCheckpoint {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         buildList {
-            for (item: AgentCommit in retainedItems) {
-                addAll(item.toResponseHistoryItems())
+            for (item in retainedItems) {
+                addAll(item.toCompactionRetainedResponseHistoryItems())
             }
             if (summary.isNotBlank()) {
                 add(

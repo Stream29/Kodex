@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
@@ -45,6 +46,29 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val agentCommitSerializationTest by testSuite {
+    test("retained progress distinguishes absent, cleared and replaced todos without changing the observation track") {
+        val items = listOf(PlanItemArg("Review", StepStatus.InProgress))
+        val plain = StableMessageCommit("Note")
+        val clear = plain.copy(todo = emptyList())
+        val native = plain.copy(todo = items, acpNative = true)
+        val system = plain.copy(systemNotice = true)
+        val receipt = plain.copy(compaction = ManualCompactionResult("compact", ManualCompactionResult.Status.Committed))
+        assertEquals("""{"message":"Note"}""", plain.encodePayloadJson())
+        assertEquals("""{"message":"Note","todo":[]}""", clear.encodePayloadJson())
+        assertEquals("[Progress Note] Note", plain.formatRetainedProgressNote())
+        assertEquals("[Progress Note] Note\n[Todo] Cleared", clear.formatRetainedProgressNote())
+        assertEquals("[Progress Note] Note\n[Todo]\n- [in_progress] Review", native.formatRetainedProgressNote())
+        for (note in listOf(plain, clear, native, system, receipt)) {
+            assertEquals(note, note.commitType.decodePayloadJson(note.encodePayloadJson()))
+            val serialized = OpenAiJsonCodec.encodeToString(CompactionRetainedItem.serializer(), note)
+            assertEquals(note, OpenAiJsonCodec.decodeFromString(CompactionRetainedItem.serializer(), serialized))
+            assertEquals(note, OpenAiJsonCodec.decodeFromString(AgentCommit.serializer(), serialized))
+            assertEquals(if (note.isSystemNotice) 0 else 1, note.toCompactionRetainedResponseHistoryItems().size)
+        }
+        assertTrue(system.isSystemNotice && receipt.isSystemNotice)
+        assertFalse(native.isSystemNotice)
+    }
+
     test("legacy AskUser snapshots round-trip without a cancelled field") {
         val payload = """
             [
@@ -182,6 +206,9 @@ val agentCommitSerializationTest by testSuite {
         val note = StableMessageCommit("Check storage\nRun the tests")
         val type = note.commitType
         assertEquals(AgentCommitType.MessageCommit, type)
+        assertTrue(type in AgentCommitType.CompactionRetainedTypes)
+        assertFalse(type in AgentCommitType.IndexTypes)
+        assertFalse(type in AgentCommitType.StateHistoryTypes)
         assertFalse(type in AgentCommitType.DisplayStreamInvalidatingTypes)
         assertEquals(setOf(type), AgentCommitType.MessageCommitTypes)
         assertEquals(AgentCommitType.WorkTypes + type, AgentCommitType.WorkSpanTypes)
@@ -387,6 +414,10 @@ val agentCommitSerializationTest by testSuite {
             ) as KodexAgentSettings).name,
         )
         val named = legacy.copy(name = "canonical")
+        val old = named.copy(plan = UpdatePlanArgs(plan = listOf(PlanItemArg("Old", StepStatus.Pending))))
+        val oldJsonWithPlan = OpenAiJsonCodec.encodeToString(KodexAgentSettings.serializer(), old)
+        assertEquals(old, AgentCommitType.SettingsSnapshot.decodePayloadJson(oldJsonWithPlan))
+        assertFalse("plan" in OpenAiJsonCodec.parseToJsonElement(old.encodePayloadJson()).jsonObject)
         val encoded = OpenAiJsonCodec.parseToJsonElement(named.encodePayloadJson()).jsonObject
         assertTrue("name" !in encoded)
         assertTrue("threadName" !in encoded)
@@ -495,6 +526,7 @@ val agentCommitSerializationTest by testSuite {
             StableAskUserEvent(askId = AskId(1), arguments = sampleArgs, response = sampleResponse),
             StableScheduleEvent(scheduleId = 9L, description = "nightly check"),
             StableScheduleEvent(scheduleId = 10L, description = "daily", message = "read inbox"),
+            StableSubagentCreatedEvent(AgentId(17), "Reviewer", "Check history"),
             StableTerminalExitedEvent(sessionId = 4, name = "server", command = "./run.sh", exitCode = 0),
             StableAssistantMessage(listOf(ContentItem.OutputText("plan")), phase = MessagePhase.Commentary),
             StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer),
@@ -585,6 +617,32 @@ val agentCommitSerializationTest by testSuite {
             val indexed = IndexedAgentCommit(idx / 2, commit, ordinal = idx % 2)
             val wire = OpenAiJsonCodec.encodeToString(IndexedAgentCommit.serializer(), indexed)
             assertEquals(indexed, OpenAiJsonCodec.decodeFromString(IndexedAgentCommit.serializer(), wire))
+        }
+    }
+
+    test("parseCommitTodo strictly rejects non-arrays, type coercion, unknown keys, NUL and multiple in_progress") {
+        assertEquals(emptyList(), parseCommitTodo("[]"))
+        val valid = parseCommitTodo("""[{"step":"Check","status":"completed"},{"step":"Check","status":"in_progress"}]""")
+        assertEquals(
+            listOf(PlanItemArg("Check", StepStatus.Completed), PlanItemArg("Check", StepStatus.InProgress)),
+            valid,
+        )
+        for (bad in listOf(
+            "",
+            "   ",
+            "null",
+            """{"step":"a","status":"pending"}""",
+            """["a"]""",
+            """[{"step":123,"status":"pending"}]""",
+            """[{"step":true,"status":"pending"}]""",
+            """[{"step":"a","status":1}]""",
+            """[{"step":"a","status":"done"}]""",
+            """[{"step":"a","status":"pending","extra":"x"}]""",
+            """[{"step":" ","status":"pending"}]""",
+            """[{"step":"a\u0000b","status":"pending"}]""",
+            """[{"step":"a","status":"in_progress"},{"step":"b","status":"in_progress"}]""",
+        )) {
+            assertFailsWith<IllegalArgumentException>("Expected failure for: $bad") { parseCommitTodo(bad) }
         }
     }
 }

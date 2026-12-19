@@ -20,7 +20,6 @@ dependencies {
     implementation(project(":tool-apply-patch"))
     implementation(project(":tool-await-event"))
     implementation(project(":tool-read-media"))
-    implementation(project(":tool-plan"))
     implementation(project(":tool-spawn-terminal"))
     implementation(project(":openai-json-codec"))
     implementation(project(":utils-coroutines"))

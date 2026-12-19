@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.cli.server.core
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.parseCommitTodo
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.progressNoteProblem
+
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.toAgentStateValue
@@ -230,12 +233,19 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     command(CliCommandId.AgentCommit) { args ->
         args.operands(0)
         val target = agentOrDefaultTarget(args)
-        val message = args.textInput("--message", required = true, maxBytes = 64 * 1024)!!
-        if (message.isBlank()) cliUsage("Message must not be blank.")
-        if ('\u0000' in message) cliUsage("Message must not contain NUL bytes.")
-        if (message.encodeToByteArray().size > 64 * 1024) cliUsage("Message must not exceed 64 KiB in UTF-8.")
+        val callerAgentId = agentId
+        if (callerAgentId != null && callerAgentId != target.value) cliUsage("An Agent can record progress only for itself.")
+        val message = args.option("--message") ?: cliUsage("Missing required --message TEXT.")
+        progressNoteProblem(message, null)?.let { cliUsage(it) }
+        val todo = args.textInput("--todo", required = false, maxBytes = 64 * 1024)?.let { source ->
+            try {
+                parseCommitTodo(source)
+            } catch (failure: IllegalArgumentException) {
+                cliUsage(failure.message ?: "Invalid todo array.")
+            }
+        }
         executeSessionAgentEnvelope(agentId = target, initialPhase = "commit") {
-            val committed = backend.appendMessageCommit(target, message)
+            val committed = backend.appendMessageCommit(target, message, todo)
             buildJsonObject {
                 put("agent_id", target.value)
                 put("commit_index", committed.index)
