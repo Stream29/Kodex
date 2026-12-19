@@ -170,8 +170,7 @@ private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
             it.toLongOrNull()?.takeIf { seconds -> seconds >= 0 } ?: cliUsage("--max-age must be non-negative integer seconds.")
         }
         val state = try {
-            if (!cached) backend.refreshAcpClientAccountUsage(id, maxAge)
-            backend.getAcpClientAccountUsage(id)
+            if (cached) backend.getAcpClientAccountUsage(id) else backend.refreshAcpClientAccountUsage(id, maxAge)
         } catch (failure: BusinessRejected) {
             if (failure.code != BusinessErrorCode.ACP_CLIENT_NOT_FOUND) throw failure
             return@command cliBusinessFailure(failure, fallbackDiagnostic = "ACP client profile '$id' was not found.")

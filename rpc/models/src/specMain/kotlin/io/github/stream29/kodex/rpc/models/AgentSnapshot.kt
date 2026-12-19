@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.models
 
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -66,6 +67,8 @@ public data class AgentCoreView(
     public val lastCompactionIndex: Int?,
     public val activeTurnStart: Instant?,
     public val updatedAt: Instant?,
+    /** Current bridge projection for this runner, independent of the durable history index. */
+    public val acpConfigOptions: List<AcpConfigOption> = emptyList(),
 )
 
 @Serializable

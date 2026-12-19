@@ -62,7 +62,6 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     agentUnary(S.stop) { p, b -> agent.stop(p.agentId, b) }
 
     agentUnary(A.renameAgent) { p, b -> agent.renameAgent(p.agentId, b.name) }
-    agentStream(A.getAcpConfigOptionsFlow) { p, _ -> agent.observeAcpConfigOptions(p.agentId) }
 }
 
 private suspend fun <T> CloudBusinessCall.withVerifiedCaller(block: suspend () -> T): T {

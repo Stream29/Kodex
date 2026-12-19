@@ -70,10 +70,10 @@ public interface GlobalBusiness {
     public suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult
     public fun getProviderCatalogsFlow(): Flow<List<ProviderCatalogEntry>>
     public suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult
-    public fun getProviderAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState>
-    public suspend fun refreshProviderAccountUsage(providerId: String)
-    public fun getAcpClientAccountUsageFlow(clientId: String): Flow<AcpAccountUsageState>
-    public suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long?)
+    public suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState
+    public suspend fun refreshProviderAccountUsage(providerId: String): SettingsAccountUsageState
+    public suspend fun getAcpClientAccountUsage(clientId: String): AcpAccountUsageState
+    public suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long?): AcpAccountUsageState
     public suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome
 
     // --- ACP Client Profiles ---
@@ -121,8 +121,8 @@ public interface GlobalBusiness {
         throw UnsupportedOperationException("Subagent catalog is not available.")
     public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
     public suspend fun deleteSchedule(scheduleId: Long): Boolean
-    /** Emits the initial Operator catalog and subsequent distinct full snapshots. */
-    public fun getSchedulesFlow(): Flow<List<ManagedScheduleEntry>>
+    /** Read the full schedule catalog on open and on [unifiedSessionCatalogNonce]. */
+    public suspend fun listAllSchedules(): List<ManagedScheduleEntry>
     /** Updates the supplied fields without changing the target. */
     public suspend fun updateSchedule(
         scheduleId: Long,

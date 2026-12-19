@@ -16,6 +16,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
+import io.github.stream29.kodex.app.settings.contract.snapshotOrNull
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UsageResetState
@@ -37,6 +38,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -61,10 +63,8 @@ private class DefaultProvidersSettingsViewModel(
     private var acpRefreshJob: Job? = null
     private var acpCatalogEpoch: Long = 0L
     private var acpUsageObservationJob: Job? = null
-    private var acpUsageRefreshJob: Job? = null
     private var acpUsageObservationToken: Long? = null
     private var acpUsageObservedKey: Pair<String, AcpLaunchIdentity>? = null
-    private var consecutiveSameKeyEofs: Int = 0
 
     private val mutableState = MutableStateFlow(
         ProvidersSettingsState(
@@ -145,7 +145,6 @@ private class DefaultProvidersSettingsViewModel(
 
     override fun showPage() {
         if (!active) return
-        consecutiveSameKeyEofs = 0
         refreshAcpClients()
         val acpDetail = mutableState.value.route as? ProvidersRoute.AcpClientDetail
         if (acpDetail != null) {
@@ -209,7 +208,6 @@ private class DefaultProvidersSettingsViewModel(
         )
         if (provider.protocol == ProviderProtocol.ChatGptOAuth) {
             startUsageObservation(provider.id)
-            refreshProviderUsage(provider.id)
         }
     }
 
@@ -219,7 +217,6 @@ private class DefaultProvidersSettingsViewModel(
         stopUsageObservation()
         stopAcpUsageObservation()
         closeUsageResetChild()
-        consecutiveSameKeyEofs = 0
         mutableState.value = mutableState.value.copy(
             route = ProvidersRoute.AcpClientDetail(clientId),
             dialog = ProvidersDialog.Hidden,
@@ -247,41 +244,33 @@ private class DefaultProvidersSettingsViewModel(
             is AcpUsageEligibility.Unsupported -> AcpAccountUsageState.Unavailable(eligibility.reason)
             AcpUsageEligibility.SupportedAgyCli -> AcpAccountUsageState.Loading()
         })
-        acpUsageObservationJob = scope.launch {
-            try {
-                dataSource.observeAcpClientAccountUsage(clientId).collect { usage ->
-                    if (isCurrentAcpDetail(clientId, token)) {
-                        mutableState.value = mutableState.value.copy(acpClientUsage = usage)
-                    }
-                }
-                // A completed server stream indicates deletion or launch-key retirement.
-                if (isCurrentAcpDetail(clientId, token)) {
-                    acpUsageObservationJob = null
-                    stopAcpUsageObservation()
-                    refreshAcpClientsInternal(eofOrigin = clientId to launchKey)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                setAcpUsageError(clientId, token, failure)
-            }
-        }
-        if (eligibility == AcpUsageEligibility.SupportedAgyCli) refreshAcpUsage(clientId, token, 60L)
+        loadAcpUsage(clientId, token, refresh = false)
     }
 
     override fun refreshAcpClientUsage(clientId: String) {
         val token = acpUsageObservationToken ?: return
         if (isCurrentAcpDetail(clientId, token) && mutableState.value.acpClientUsage?.canRefresh() == true) {
-            consecutiveSameKeyEofs = 0
-            refreshAcpUsage(clientId, token, null)
+            loadAcpUsage(clientId, token, refresh = true)
         }
     }
 
-    private fun refreshAcpUsage(clientId: String, token: Long, maxAgeSeconds: Long?) {
-        if (acpUsageRefreshJob?.isActive == true) return
-        acpUsageRefreshJob = scope.launch {
+    private fun loadAcpUsage(clientId: String, token: Long, refresh: Boolean) {
+        acpUsageObservationJob?.cancel()
+        if (refresh) mutableState.value = mutableState.value.copy(
+            acpClientUsage = AcpAccountUsageState.Loading(mutableState.value.acpClientUsage?.snapshotOrNull()),
+        )
+        acpUsageObservationJob = scope.launch {
             try {
-                dataSource.refreshAcpClientAccountUsage(clientId, maxAgeSeconds)
+                val cached = if (refresh) null else dataSource.getAcpClientAccountUsage(clientId)
+                if (!isCurrentAcpDetail(clientId, token)) return@launch
+                // Join a probe already in progress; a cached Loading frame has no stream to finish it.
+                val usage = when (cached) {
+                    null -> dataSource.refreshAcpClientAccountUsage(clientId)
+                    is AcpAccountUsageState.Loading -> dataSource.refreshAcpClientAccountUsage(clientId, 60L)
+                    else -> cached
+                }
+                ensureActive()
+                if (isCurrentAcpDetail(clientId, token)) mutableState.value = mutableState.value.copy(acpClientUsage = usage)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
@@ -312,8 +301,6 @@ private class DefaultProvidersSettingsViewModel(
         acpUsageObservedKey = null
         acpUsageObservationJob?.cancel()
         acpUsageObservationJob = null
-        acpUsageRefreshJob?.cancel()
-        acpUsageRefreshJob = null
     }
 
     override fun navigateToOverview() {
@@ -1211,40 +1198,27 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun refreshProviderUsage(providerId: String) {
-        if (!active || providerId.isBlank()) return
-        scope.launch {
-            try {
-                dataSource.refreshProviderAccountUsage(providerId)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                dataSource.reportFailure(failure)
-            }
-        }
+        if (!active || providerId != usageObservationProviderId || usageObservationJob?.isActive == true) return
+        usageObservationJob = scope.launch { loadProviderUsage(providerId, refresh = true) }
     }
 
     override fun requestProviderUsageReset(providerId: String) {
-        if (!active || providerId.isBlank()) return
+        if (!active || providerId != usageObservationProviderId) return
         val provider = findProvider(providerId) ?: return
         if (provider.protocol != ProviderProtocol.ChatGptOAuth) return
         val existing = mutableUsageReset.value
-        if (existing != null && usageObservationProviderId == providerId) {
+        if (existing != null) {
             existing.show()
             return
         }
-        closeUsageResetChild()
-        val usageSource = if (usageObservationProviderId == providerId) {
-            observedProviderUsage
-        } else {
-            MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Unavailable)
-        }
         val child = createUsageResetViewModel(
             dependencies = object : UsageResetDependencies {
-                override val usage: StateFlow<SettingsAccountUsageState> = usageSource
-                override suspend fun consume(creditId: String) =
-                    dataSource.consumeProviderUsageReset(providerId, creditId)
-                override suspend fun refreshUsage() =
-                    dataSource.refreshProviderAccountUsage(providerId)
+                override val usage: StateFlow<SettingsAccountUsageState> = observedProviderUsage
+                override suspend fun consume(creditId: String) = dataSource.consumeProviderUsageReset(providerId, creditId)
+                    .also { loadProviderUsage(providerId, refresh = false) }
+                override suspend fun refreshUsage() {
+                    loadProviderUsage(providerId, refresh = true, propagate = true)
+                }
             },
             ownerScope = scope,
         )
@@ -1319,12 +1293,6 @@ private class DefaultProvidersSettingsViewModel(
 
     override fun refreshAcpClients() {
         if (!active) return
-        consecutiveSameKeyEofs = 0
-        refreshAcpClientsInternal(eofOrigin = null)
-    }
-
-    private fun refreshAcpClientsInternal(eofOrigin: Pair<String, AcpLaunchIdentity>?) {
-        if (!active) return
         acpRefreshJob?.cancel()
         val refreshEpoch = ++acpCatalogEpoch
         mutableState.value = mutableState.value.copy(acpClientsLoading = true, acpClientsError = null)
@@ -1338,7 +1306,7 @@ private class DefaultProvidersSettingsViewModel(
                     acpClientsLoading = false,
                     acpClientsError = null,
                 )
-                reconcileAcpDetail(eofOrigin)
+                reconcileAcpDetail()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
@@ -1474,7 +1442,7 @@ private class DefaultProvidersSettingsViewModel(
                     acpClientsLoading = false,
                     dialog = nextDialog,
                 )
-                reconcileAcpDetail(eofOrigin = null)
+                reconcileAcpDetail()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
@@ -1614,7 +1582,7 @@ private class DefaultProvidersSettingsViewModel(
                     acpClientsLoading = false,
                     dialog = nextDialog,
                 )
-                reconcileAcpDetail(eofOrigin = null)
+                reconcileAcpDetail()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
@@ -1667,7 +1635,7 @@ private class DefaultProvidersSettingsViewModel(
 
     // --- Internal Helpers ---
 
-    private fun reconcileAcpDetail(eofOrigin: Pair<String, AcpLaunchIdentity>?) {
+    private fun reconcileAcpDetail() {
         val current = mutableState.value
         val detail = current.route as? ProvidersRoute.AcpClientDetail ?: return
         val client = current.acpClients.firstOrNull { it.id == detail.clientId }
@@ -1676,34 +1644,13 @@ private class DefaultProvidersSettingsViewModel(
             return
         }
         val nextKey = client.id to client.acpLaunchIdentity()
-        if (acpUsageObservationToken != null) {
-            if (acpUsageObservedKey != nextKey) {
-                consecutiveSameKeyEofs = 0
-                stopAcpUsageObservation()
-                mutableState.value = mutableState.value.copy(
-                    acpClientUsage = null,
-                    acpClientProbing = false,
-                    acpClientProbeError = null,
-                )
-                startAcpUsageObservation(client)
-            }
-            return
-        }
-        if (eofOrigin != null && eofOrigin.first == client.id) {
-            val sameKey = eofOrigin.second == client.acpLaunchIdentity()
-            if (sameKey) {
-                if (consecutiveSameKeyEofs >= 1) return
-                consecutiveSameKeyEofs++
-            } else {
-                consecutiveSameKeyEofs = 0
-            }
+        if (acpUsageObservedKey != nextKey) {
+            stopAcpUsageObservation()
             mutableState.value = mutableState.value.copy(
                 acpClientUsage = null,
                 acpClientProbing = false,
                 acpClientProbeError = null,
             )
-            startAcpUsageObservation(client)
-        } else if (eofOrigin == null && consecutiveSameKeyEofs == 0) {
             startAcpUsageObservation(client)
         }
     }
@@ -1748,31 +1695,32 @@ private class DefaultProvidersSettingsViewModel(
     private fun startUsageObservation(providerId: String) {
         usageObservationJob?.cancel()
         usageObservationProviderId = providerId
-        observedProviderUsage.value = SettingsAccountUsageState.Loading()
-        usageObservationJob = scope.launch {
-            try {
-                dataSource.observeProviderAccountUsage(providerId).collect { usage ->
-                    if (!active) return@collect
-                    observedProviderUsage.value = usage
-                    val detail = mutableState.value.route as? ProvidersRoute.ProviderDetail
-                    if (detail != null && detail.providerId == providerId) {
-                        mutableState.value = mutableState.value.copy(detailUsage = usage)
-                    }
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                if (active) {
-                    val failed = SettingsAccountUsageState.Failed(
-                        failure.diagnosticMessage("Could not load account usage."),
-                    )
-                    observedProviderUsage.value = failed
-                    val detail = mutableState.value.route as? ProvidersRoute.ProviderDetail
-                    if (detail != null && detail.providerId == providerId) {
-                        mutableState.value = mutableState.value.copy(detailUsage = failed)
-                    }
-                }
+        usageObservationJob = scope.launch { loadProviderUsage(providerId, refresh = false) }
+    }
+
+    private suspend fun loadProviderUsage(providerId: String, refresh: Boolean, propagate: Boolean = false) {
+        val context = currentCoroutineContext()
+        fun publish(usage: SettingsAccountUsageState) {
+            context.ensureActive()
+            if (!active || usageObservationProviderId != providerId) return
+            observedProviderUsage.value = usage
+            mutableState.value = mutableState.value.copy(detailUsage = usage)
+        }
+        val previous = observedProviderUsage.value.snapshotOrNull()
+        if (refresh) publish(SettingsAccountUsageState.Loading(previous))
+        try {
+            val cached = if (refresh) null else dataSource.getProviderAccountUsage(providerId)
+            when (cached) {
+                null, is SettingsAccountUsageState.Loading, is SettingsAccountUsageState.Redeeming ->
+                    publish(dataSource.refreshProviderAccountUsage(providerId))
+                else -> publish(cached)
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            publish(SettingsAccountUsageState.Failed(failure.diagnosticMessage("Could not load account usage."), previous))
+            if (propagate) throw failure
+            if (refresh) dataSource.reportFailure(failure)
         }
     }
 

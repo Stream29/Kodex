@@ -23,7 +23,6 @@ import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flatMapLatest
@@ -105,11 +104,10 @@ internal class BackendAccountState(
     suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState =
         providerStore.getAccountUsage(providerId)
 
-    fun getProviderAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState> =
-        providerStore.getAccountUsageFlow(providerId)
-
-    suspend fun refreshProviderAccountUsage(providerId: String) =
+    suspend fun refreshProviderAccountUsage(providerId: String): SettingsAccountUsageState {
         providerStore.refreshAccountUsage(providerId)
+        return getProviderAccountUsage(providerId)
+    }
 
     suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome =
         providerStore.consumeUsageReset(providerId, creditId)

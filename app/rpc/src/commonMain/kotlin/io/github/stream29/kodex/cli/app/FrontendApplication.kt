@@ -123,7 +123,7 @@ public actual fun httpFrontendServices(
             sidebarSettings = domains.sidebarSettings,
             recentEnvironment = domains.recentEnvironment,
             reportFrontendError = global::reportFrontendError,
-            schedules = RpcSchedulesCatalog(global, context.rpcReconnectNotifications()),
+            schedules = RpcSchedulesCatalog(global, domains.catalogChanges),
             subagents = RpcSubagentsSidebar(
                 global::listSubagents, domains.catalogChanges, context.rpcReconnectNotifications(), catalog.environments,
             ),

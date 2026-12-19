@@ -1,14 +1,18 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
@@ -38,9 +42,17 @@ internal class RuntimeStreams(
     private val turns: TurnStore,
     private val streaming: StreamingContentReader,
 ) {
-    fun head(agentId: AgentId): Flow<TimelineHead> = flow {
+    fun head(agentId: AgentId, acp: AcpBridgeRegistry?): Flow<TimelineHead> = channelFlow {
         val storage = access.storage(agentId)
-        emitAll(turns.headInvalidations(agentId).durableHeads { storage.currentHead() })
+        val heads = turns.headInvalidations(agentId).durableHeads { storage.currentHead() }
+        if (acp == null) return@channelFlow heads.collect { send(it) }
+        heads.map { head ->
+            send(head)
+            storage.getSettingsAtOrNull(head.headIndex.coerceAtLeast(0))?.acpBridgeKey(agentId)
+        }.distinctUntilChanged().collectLatest { key ->
+            // Reassert the durable head on attachment and option changes, without creating a commit.
+            if (key != null) acp.observeConfigOptions(key).collect { send(storage.currentHead()) }
+        }
     }
 
     fun turnState(agentId: AgentId) = observe(agentId) { turns.subscribeTurnState(agentId) }

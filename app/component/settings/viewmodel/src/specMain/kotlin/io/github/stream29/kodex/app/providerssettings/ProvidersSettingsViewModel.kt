@@ -23,7 +23,6 @@ import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
@@ -72,19 +71,19 @@ public interface ProvidersSettingsDataSource {
     /** Explicitly refresh one provider's isolated model catalog. */
     public suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult
 
-    /** Observe per-provider ChatGPT OAuth account usage without leaking tokens. */
-    public fun observeProviderAccountUsage(providerId: String): Flow<SettingsAccountUsageState>
+    /** Read cached usage without starting a new provider request. */
+    public suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState
 
     /** Trigger a backend account-usage refresh for one ChatGPT OAuth provider. */
-    public suspend fun refreshProviderAccountUsage(providerId: String): Unit
+    public suspend fun refreshProviderAccountUsage(providerId: String): SettingsAccountUsageState
 
     /** Consume an explicitly selected and confirmed usage reset credit for one OAuth provider. */
     public suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome
 
     /** List registered ACP client profiles. */
     public suspend fun listAcpClientConfigs(): List<AcpClientConfig>
-    public fun observeAcpClientAccountUsage(clientId: String): Flow<AcpAccountUsageState>
-    public suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long? = null): Unit
+    public suspend fun getAcpClientAccountUsage(clientId: String): AcpAccountUsageState
+    public suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long? = null): AcpAccountUsageState
 
     /** Create or update an ACP client profile. */
     public suspend fun upsertAcpClientConfig(

@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.rpc.server
 
 
-import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
 import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
@@ -81,13 +80,8 @@ import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
 import kotlin.time.Clock
 import kotlin.time.Instant
 
@@ -142,7 +136,7 @@ public class BackendAgentService internal constructor(
 
     public suspend fun snapshot(agentId: AgentId, query: AgentSnapshotQuery): AgentSnapshotResult {
         access.checkAdmission()
-        return when (query) {
+        val result = when (query) {
             is AgentSnapshotQuery.Core -> {
                 val userAnswers = access.record(agentId).parentAgentId == null
                 readSnapshot(agentId) { current ->
@@ -176,6 +170,13 @@ public class BackendAgentService internal constructor(
                     )
                 }
             }
+        }
+        val key = result.core.settings.acpBridgeKey(agentId) ?: return result
+        val options = acp?.observeConfigOptions(key)?.first().orEmpty()
+        val core = result.core.copy(acpConfigOptions = options)
+        return when (result) {
+            is AgentSnapshotResult.Open -> result.copy(core = core)
+            is AgentSnapshotResult.Core -> result.copy(core = core)
         }
     }
 
@@ -264,7 +265,7 @@ public class BackendAgentService internal constructor(
         storage.getStateAndPendingAt(revertClock, commitIndex).toSnapshot(storage, revertClock, commitIndex)
     }
 
-    public fun observeHead(agentId: AgentId): Flow<TimelineHead> = streams.head(agentId)
+    public fun observeHead(agentId: AgentId): Flow<TimelineHead> = streams.head(agentId, acp)
     public fun observeTurnState(agentId: AgentId): Flow<TurnState> = streams.turnState(agentId)
     public fun observeControlsSnapshot(agentId: AgentId): Flow<ControlsSnapshot> = streams.controls(agentId)
     public fun observeStreamingContent(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> =
@@ -360,15 +361,6 @@ public class BackendAgentService internal constructor(
             ?: throw AgentProviderUnavailable("No Image Generation provider is configured.")
         return openAi.generateImageForCli(arguments, imageModel = model, target = target)
     }
-
-    @OptIn(ExperimentalCoroutinesApi::class)
-    public fun observeAcpConfigOptions(agentId: AgentId): Flow<List<AcpConfigOption>> = streams.head(agentId)
-        .map { access.storage(agentId).getSettingsAtOrNull(it.headIndex.coerceAtLeast(0))?.acpBridgeKey(agentId) }
-        .distinctUntilChanged()
-        .flatMapLatest { key -> if (key == null || acp == null) flowOf(emptyList()) else acp.observeConfigOptions(key) }
-        .distinctUntilChanged()
-
-    public suspend fun getAcpConfigOptions(agentId: AgentId): List<AcpConfigOption> = observeAcpConfigOptions(agentId).first()
 
 }
 

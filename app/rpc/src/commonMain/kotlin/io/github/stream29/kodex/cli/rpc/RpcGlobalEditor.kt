@@ -124,12 +124,11 @@ public actual class RpcGlobalEditor actual constructor(
             override suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult =
                 rpc.refreshProviderModelCatalog(providerId)
 
-            override fun observeProviderAccountUsage(providerId: String): Flow<SettingsAccountUsageState> =
-                rpc.getProviderAccountUsageFlow(providerId)
+            override suspend fun getProviderAccountUsage(providerId: String) =
+                rpc.getProviderAccountUsage(providerId)
 
-            override suspend fun refreshProviderAccountUsage(providerId: String) {
+            override suspend fun refreshProviderAccountUsage(providerId: String) =
                 rpc.refreshProviderAccountUsage(providerId)
-            }
 
             override suspend fun consumeProviderUsageReset(
                 providerId: String,
@@ -139,7 +138,7 @@ public actual class RpcGlobalEditor actual constructor(
             override suspend fun listAcpClientConfigs(): List<AcpClientConfig> =
                 global.listAcpClientConfigs(rpc)
 
-            override fun observeAcpClientAccountUsage(clientId: String) = rpc.getAcpClientAccountUsageFlow(clientId)
+            override suspend fun getAcpClientAccountUsage(clientId: String) = rpc.getAcpClientAccountUsage(clientId)
 
             override suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long?) =
                 rpc.refreshAcpClientAccountUsage(clientId, maxAgeSeconds)

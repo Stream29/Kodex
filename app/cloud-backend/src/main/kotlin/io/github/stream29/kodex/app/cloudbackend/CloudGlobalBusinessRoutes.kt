@@ -77,7 +77,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
         if (b.providerId.isBlank()) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
         globalOutcome { global.refreshProviderModelCatalog(b.providerId) }
     }
-    stream(G.getProviderAccountUsageFlow) { p, _ -> global.getProviderAccountUsageFlow(p.providerId) }
+    unary(G.getProviderAccountUsage) { p, _ -> globalOutcome { global.getProviderAccountUsage(p.providerId) } }
     unary(G.refreshProviderAccountUsage) { p, _ -> globalOutcome { global.refreshProviderAccountUsage(p.providerId) } }
     unary(G.consumeProviderUsageReset) { p, b ->
         if (b.creditId.isBlank()) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
@@ -95,7 +95,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.probeAcpClientConfigOptions) { _, b ->
         globalOutcome { global.probeAcpClientConfigOptions(b.id, b.cwd) }
     }
-    stream(G.getAcpClientAccountUsageFlow) { p, _ -> globalOutcome { global.getAcpClientAccountUsageFlow(p.clientId) } }
+    unary(G.getAcpClientAccountUsage) { p, _ -> globalOutcome { global.getAcpClientAccountUsage(p.clientId) } }
     unary(G.refreshAcpClientAccountUsage) { p, b ->
         globalOutcome { global.refreshAcpClientAccountUsage(p.clientId, b.maxAgeSeconds) }
     }
@@ -115,7 +115,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.spawnSession) { _, b -> globalOutcome { sessions.spawnSession(b) } }
 
     unary(G.deleteSchedule) { _, b -> global.deleteSchedule(b.scheduleId) }
-    stream(G.getSchedulesFlow) { _, _ -> global.getSchedulesFlow() }
+    unary(G.listAllSchedules) { _, _ -> global.listAllSchedules() }
     unary(G.updateSchedule) { _, b ->
         globalOutcome { global.updateSchedule(b.scheduleId, b.trigger, b.description, b.message, b.enabled) }
     }

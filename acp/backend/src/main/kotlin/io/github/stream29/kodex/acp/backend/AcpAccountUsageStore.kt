@@ -28,9 +28,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -77,15 +75,6 @@ public class AcpAccountUsageStore(
         slot.reconcileAvailability()
         slot.state.value ?: state
     }
-
-    public suspend fun getUsageFlow(clientId: String): Flow<AcpAccountUsageState> =
-        withSlot(clientId) { slot, _ ->
-            slot.reconcileAvailability()
-            slot.state.transformWhile { state ->
-                if (state != null) emit(state)
-                state != null
-            }
-        }
 
     public suspend fun refreshUsage(clientId: String, maxAge: Duration?): AcpAccountUsageState {
         require(maxAge == null || maxAge >= Duration.ZERO) { "maxAge must be non-negative." }

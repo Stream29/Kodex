@@ -13,8 +13,6 @@ import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
-import io.github.stream29.kodex.backend.http.BusinessCallException
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
@@ -25,8 +23,6 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.models.*
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.flow
 
 public actual fun httpGlobalBusiness(client: BusinessHttpClient): GlobalBusiness = HttpGlobalBusiness(client)
 
@@ -73,23 +69,12 @@ private class HttpGlobalBusiness(
     override fun getProviderCatalogsFlow(): Flow<List<ProviderCatalogEntry>> = watch(G.getProviderCatalogsFlow)
     override suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult =
         call(G.refreshProviderModelCatalog, B.ProviderId(providerId))
-    override fun getProviderAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState> =
-        http.snapshots(G.getProviderAccountUsageFlow, P.Provider(providerId), Unit)
+    override suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState =
+        http.unary(G.getProviderAccountUsage, P.Provider(providerId), Unit)
     override suspend fun refreshProviderAccountUsage(providerId: String) =
         http.unary(G.refreshProviderAccountUsage, P.Provider(providerId), Unit)
-    override fun getAcpClientAccountUsageFlow(clientId: String): Flow<AcpAccountUsageState> =
-        flow {
-            var hadSnapshot = false
-            http.snapshots(G.getAcpClientAccountUsageFlow, P.AcpClient(clientId), Unit).catch { failure ->
-                // Standalone SSE cannot distinguish a clean EOF from a truncated connection.
-                // Re-opening a deleted resource returns 404; only an already-open stream ends normally.
-                if (!hadSnapshot || (failure as? BusinessCallException)?.reportedError?.code !=
-                    BusinessErrorCode.ACP_CLIENT_NOT_FOUND) throw failure
-            }.collect {
-                hadSnapshot = true
-                emit(it)
-            }
-        }
+    override suspend fun getAcpClientAccountUsage(clientId: String): AcpAccountUsageState =
+        http.unary(G.getAcpClientAccountUsage, P.AcpClient(clientId), Unit)
     override suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long?) =
         http.unary(G.refreshAcpClientAccountUsage, P.AcpClient(clientId), B.RefreshAcpClientUsage(maxAgeSeconds))
     override suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome =
@@ -145,7 +130,7 @@ private class HttpGlobalBusiness(
     override suspend fun spawnSession(request: SessionSpawnRequest) = call(G.spawnSession, request)
 
     override suspend fun deleteSchedule(scheduleId: Long) = call(G.deleteSchedule, B.DeleteSchedule(scheduleId))
-    override fun getSchedulesFlow() = watch(G.getSchedulesFlow)
+    override suspend fun listAllSchedules() = call(G.listAllSchedules)
     override suspend fun updateSchedule(
         scheduleId: Long,
         trigger: ScheduleTriggerSpec?,

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
@@ -23,6 +24,16 @@ private fun CloudBusinessSubscriptions.hasNoReadersOrFrames(): Boolean =
     snapshot().let { it.pending == 0 && it.open == 0 && it.inFlightBytes == 0 }
 
 val cloudBusinessSubscriptionsTest by testSuite {
+    test("A50 forwards equal heads when live ACP options change without a commit") {
+        val head = TimelineHead(RevertClock(1), 4)
+        assertEquals(listOf(head, head), StatelessAgentRoutes.headChanges.validateStream(flowOf(head, head)).toList())
+        with(GlobalBusinessRoutes) {
+            assertFalse(listAllSchedules.awaitsFirstSnapshot())
+            assertFalse(getProviderAccountUsage.awaitsFirstSnapshot())
+            assertFalse(getAcpClientAccountUsage.awaitsFirstSnapshot())
+        }
+    }
+
     test("SSE waits for the four stateless snapshots but not the A54 live tap") {
         assertEquals(
             StatelessAgentRoutes.subscriptions,

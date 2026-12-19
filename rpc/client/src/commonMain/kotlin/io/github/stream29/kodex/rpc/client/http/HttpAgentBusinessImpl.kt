@@ -31,8 +31,6 @@ private class HttpAgentBusinessAdapter(
     override fun observeControlsSnapshot(agentId: AgentId) = client.snapshots(R.controlsSnapshot, P.Agent(agentId), Unit)
     override fun observeStreamingContent(agentId: AgentId, cursor: StreamingCursor) =
         client.snapshots(R.streamingContent, P.Agent(agentId), cursor)
-    override fun observeAcpConfigOptions(agentId: AgentId) =
-        client.snapshots(A.getAcpConfigOptionsFlow, P.Agent(agentId), Unit)
 
     override suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit) =
         accept(R.submit, agentId, request, request.commandId)

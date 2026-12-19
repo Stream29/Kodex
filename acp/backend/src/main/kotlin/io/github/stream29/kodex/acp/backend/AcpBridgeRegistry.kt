@@ -166,11 +166,7 @@ public class DefaultAcpBridgeRegistry(
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun observeConfigOptions(key: AcpBridgeKey): Flow<List<AcpConfigOption>> = flow {
         val storage = storageForAgent(key.agentId)
-        val initial = storage.readBindingForObservation(key)
-        val initialLaunchKey = configService.getClientConfig(key.clientConfigId)
-            ?.takeIf { it.environmentId == key.cwd.environmentId }
-            ?.launchKey()
-        emit(filterObservedOptions(initial?.runner?.lastKnownConfigOptions.orEmpty(), initialLaunchKey))
+        // The first frame is also the unary snapshot: resolve the live attachment before falling back to history.
         val entryUpdates = entries.map { it[key] }.distinctUntilChanged().flatMapLatest { entry ->
             if (entry == null) flowOf(null)
             else combine(entry.handle.sessionConfig, entry.settledOperations) { _, _ -> entry }

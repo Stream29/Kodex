@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.contract.http
 
-import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -9,10 +8,8 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessBudget.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessScope.*
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
-import kotlinx.serialization.builtins.ListSerializer
 import kotlin.reflect.KFunction
 
-private val active = arrayOf(AGENT_NOT_FOUND)
 private val projectionErrors = arrayOf(
     AGENT_NOT_FOUND, SESSION_NOT_FOUND, AGENT_NOT_INITIALIZED, REVERT_CLOCK_MISMATCH, INVALID_HISTORY_BOUNDARY, INVALID_REQUEST,
 )
@@ -28,17 +25,13 @@ public object AgentBusinessRoutes {
             .post(agentUrl, AgentHistoryQuery.serializer(), AgentHistoryResult.serializer(), QX,
                 recovery = BusinessRecovery.RetrySameQuery)
 
-    public val getAcpConfigOptionsFlow: BusinessHttpRoute<BusinessParameters.Agent, Unit, List<AcpConfigOption>> =
-        a("A41", AgentBusiness::observeAcpConfigOptions, "/agents/{agentId}/acp-config/changes", ActiveAgent,
-        errors = active)
-        .watch(agentUrl, ListSerializer(AcpConfigOption.serializer()))
     public val renameAgent: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.RenameAgent, Unit> =
         a("A43", AgentBusiness::renameAgent, "/agents/{agentId}/rename", PersistentAgent,
         errors = arrayOf(AGENT_NOT_FOUND, INVALID_REQUEST))
         .command(agentUrl, BusinessRequests.RenameAgent.serializer(), W)
 
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
-        snapshot, history, getAcpConfigOptionsFlow, renameAgent,
+        snapshot, history, renameAgent,
     ) + StatelessAgentRoutes.routes
 }
 

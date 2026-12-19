@@ -63,11 +63,6 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -174,14 +169,7 @@ internal class BuiltInSessionCore(
             return result
         }
     }
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val acpConfigOptions = publishedCore.map { observed ->
-        val settings = observed?.core?.settings ?: return@map null
-        (settings.runner as? AgentRunnerSettings.Acp)?.let { settings.cwd.environmentId to it.providerConfig.clientConfigId }
-    }.distinctUntilChanged().transformLatest { clientKey ->
-        emit(emptyList())
-        if (clientKey != null) emitAll(resilientRpcFlow("ACP options", { runtime.observeAcpConfigOptions(agentId) }, notifications))
-    }.stateIn(page, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), emptyList())
+    val acpConfigOptions = publishedCore.projectState { it?.core?.acpConfigOptions.orEmpty() }
     val state = publishedCore.projectState { checkNotNull(it).core.state }
     val settings = publishedCore.projectState { checkNotNull(it).core.settings }
     val askUserUpdates = publishedCore.projectState { checkNotNull(it).core.ask }
@@ -423,6 +411,11 @@ internal class BuiltInSessionCore(
                 )
             }
             if (it.revertClock == projections.value.observedHead?.revertClock) haveHead.complete(Unit)
+            // ACP can change without committing history, including while opening or disconnected.
+            val published = projections.value.published
+            if (published == null || (published.head == it && published.core.settings.runner is AgentRunnerSettings.Acp)) {
+                derivedScheduler.requestRefresh()
+            }
         }
         val failure = round.failure.await()
         derivedScheduler.close()
@@ -440,7 +433,8 @@ internal class BuiltInSessionCore(
             val target = current.head
             val query = when {
                 current.open == null -> AgentSnapshotQuery.Open(initialWindow)
-                target == null || target == current.publishedDerivedHead -> return
+                target == null -> return
+                target == current.publishedDerivedHead && current.published?.core?.settings?.runner !is AgentRunnerSettings.Acp -> return
                 current.observedHead?.revertClock != target.revertClock -> return
                 else -> AgentSnapshotQuery.Core(target)
             }

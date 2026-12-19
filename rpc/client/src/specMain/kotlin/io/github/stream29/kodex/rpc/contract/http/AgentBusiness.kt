@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.contract.http
 
-import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
@@ -32,7 +31,7 @@ public interface AgentBusiness {
 
     public suspend fun renameAgent(agentId: AgentId, name: String)
 
-    /** The first three streams send a current snapshot before live changes. */
+    /** The first three streams send a current snapshot before live changes. An equal head invalidates live ACP options. */
     public fun observeHead(agentId: AgentId): Flow<TimelineHead>
     public fun observeTurnState(agentId: AgentId): Flow<TurnState>
     public fun observeControlsSnapshot(agentId: AgentId): Flow<ControlsSnapshot>
@@ -60,9 +59,6 @@ public interface AgentBusiness {
 
     /** Bypasses the queue, signals only the observed lease and never clears queued commands. */
     public suspend fun stop(agentId: AgentId, request: AgentControlStopRequest): StopResult
-
-    /** Independent A41 configuration snapshots; not part of the session-kernel streams. */
-    public fun observeAcpConfigOptions(agentId: AgentId): Flow<List<AcpConfigOption>>
 }
 
 /** Session lifecycle and catalog operations remain independent of the session kernel. */

@@ -75,10 +75,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -230,9 +228,7 @@ public class BackendGlobalService internal constructor(
         inBackend { account.refreshProviderModelCatalog(providerId) }
     public suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState =
         inBackend { account.getProviderAccountUsage(providerId) }
-    public fun getProviderAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState> =
-        observation { account.getProviderAccountUsageFlow(providerId) }
-    public suspend fun refreshProviderAccountUsage(providerId: String): Unit =
+    public suspend fun refreshProviderAccountUsage(providerId: String): SettingsAccountUsageState =
         inBackend { account.refreshProviderAccountUsage(providerId) }
     public suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome =
         inBackend {
@@ -278,15 +274,12 @@ public class BackendGlobalService internal constructor(
     public suspend fun getAcpClientAccountUsage(clientId: String): AcpAccountUsageState =
         inBackend(cancelWithCaller = true) { withAcpUsage(clientId) { it.getUsage(clientId) } }
 
-    public suspend fun getAcpClientAccountUsageFlow(clientId: String): Flow<AcpAccountUsageState> =
-        inBackend(cancelWithCaller = true) { withAcpUsage(clientId) { it.getUsageFlow(clientId) } }
-
-    public suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long?): Unit =
+    public suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long?): AcpAccountUsageState =
         inBackend {
             if (maxAgeSeconds != null && maxAgeSeconds < 0) {
                 throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "maxAgeSeconds must be non-negative.")
             }
-            withAcpUsage<Unit>(clientId) { it.refreshUsage(clientId, maxAgeSeconds?.seconds) }
+            withAcpUsage(clientId) { it.refreshUsage(clientId, maxAgeSeconds?.seconds) }
         }
 
     private suspend inline fun <T> withAcpUsage(
@@ -562,9 +555,6 @@ public class BackendGlobalService internal constructor(
         ensureAdmission()
         return persistence.listManagedSchedules()
     }
-
-    public fun getSchedulesFlow(): Flow<List<ManagedScheduleEntry>> =
-        unifiedSessionCatalogNonce().map { listAllSchedules() }.distinctUntilChanged()
 
     public suspend fun updateSchedule(
         scheduleId: Long,

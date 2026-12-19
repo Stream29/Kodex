@@ -213,7 +213,7 @@ internal interface CliCoreBackend {
     suspend fun listAcpEnvironments(): List<AcpEnvironmentSummary>
     suspend fun listAcpClientConfigs(): List<AcpClientConfig>
     suspend fun getAcpClientAccountUsage(id: String): io.github.stream29.kodex.acp.contract.AcpAccountUsageState
-    suspend fun refreshAcpClientAccountUsage(id: String, maxAgeSeconds: Long?)
+    suspend fun refreshAcpClientAccountUsage(id: String, maxAgeSeconds: Long?): io.github.stream29.kodex.acp.contract.AcpAccountUsageState
     suspend fun upsertAcpClientConfig(
         id: String?,
         name: String,

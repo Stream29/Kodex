@@ -3,6 +3,7 @@ package io.github.stream29.kodex.rpc.contract.http
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageSnapshot
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageUnavailableReason
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpQuotaBucket
 import io.github.stream29.kodex.acp.contract.AcpQuotaGroup
 import io.github.stream29.kodex.acp.contract.AcpQuotaRemaining
@@ -11,18 +12,32 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.InitialWindow
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
+import io.github.stream29.kodex.rpc.models.AgentCoreView
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
+import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentDirectoryPage
@@ -40,6 +55,7 @@ import io.github.stream29.kodex.rpc.models.EnvironmentEntriesQuery
 import io.github.stream29.kodex.rpc.models.EnvironmentFileOpenLocalResult
 import io.github.stream29.kodex.rpc.models.EnvironmentFileQuery
 import io.github.stream29.kodex.utils.shellclient.ShellKind
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.SerializationException
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -58,12 +74,12 @@ class BusinessRoutesGoldenTest {
             listOf(56, 57, 61, 62, 67, 70, 71, 73, 74) + (86..87) + (89..93) + (95..96) + (98..100) +
             (102..107) + (109..112) + 114 + (116..121)).map {
             "G" + it.toString().padStart(2, '0')
-        } + (listOf(41, 43) + (50..54) + (57..63) + 65 + (67..68)).map {
+        } + (listOf(43) + (50..54) + (57..63) + 65 + (67..68)).map {
             "A" + it.toString().padStart(2, '0')
         } + listOf("OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
         assertEquals(expectedIds.size, routes.size)
-        assertEquals(19, routes.count { it.response.event != null })
+        assertEquals(15, routes.count { it.response.event != null })
         assertEquals(routes.size, routes.map { it.family to it.businessMethod }.toSet().size)
         assertEquals(routes.size * 2, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
         assertEquals(routes.size, routes.map { it.method to it.pathTemplate }.toSet().size)
@@ -183,15 +199,81 @@ class BusinessRoutesGoldenTest {
     }
 
     @Test
+    fun snapshotIncludesCurrentAcpOptions() {
+        val route = AgentBusinessRoutes.snapshot
+        val option = AcpConfigOption("model", "Model", currentValue = "live")
+        val core = AgentCoreView(
+            state = AgentStateSnapshot(AgentStateValue.Empty),
+            settings = KodexAgentSettings(
+                cwd = AgentCwd("local", "/tmp"), runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("client")),
+            ),
+            settingsCommitIndex = 0, previousSettingsCwd = null, ask = null, pending = emptyList(),
+            llmRequestMeta = null, latestResponseTpsSample = null, lastStreamInvalidatingIndex = null,
+            lastCompactionIndex = null, activeTurnStart = null, updatedAt = null,
+        )
+        assertEquals(emptyList(), core.acpConfigOptions)
+        val snapshot = AgentSnapshotResult.Core(TimelineHead(RevertClock(1), 0), core.copy(acpConfigOptions = listOf(option)))
+        assertEquals(listOf(option), route.decodeValue(route.encodeValue(snapshot).encodeToByteArray()).core.acpConfigOptions)
+    }
+
+    @Test
+    fun schedulesAndUsageReadOnceAndReturnRefreshResults() = runTest {
+        val calls = mutableListOf<String>()
+        val provider = SettingsAccountUsageState.Failed("provider probe failed")
+        val acp = AcpAccountUsageState.Failed("client probe failed")
+        val global = httpGlobalBusiness(object : BusinessHttpClient {
+            override fun oauthAttemptStates(ref: AttemptRef): Nothing = error("Unexpected OAuth attempt")
+            override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Nothing =
+                error("Unexpected subscription: ${route.id}")
+            override suspend fun <P, B, R> unary(
+                route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
+            ): R {
+                calls += route.id
+                val value = with(GlobalBusinessRoutes) {
+                    when (route.id) {
+                        "G73" -> "[]"
+                        "G98" -> getProviderAccountUsage.encodeValue(SettingsAccountUsageState.Unavailable)
+                        "G99" -> refreshProviderAccountUsage.encodeValue(provider)
+                        "G116" -> getAcpClientAccountUsage.encodeValue(AcpAccountUsageState.Idle)
+                        "G117" -> {
+                            assertEquals(BusinessRequests.RefreshAcpClientUsage(60L), body as Any?)
+                            refreshAcpClientAccountUsage.encodeValue(acp)
+                        }
+                        else -> error("Unexpected call: ${route.id}")
+                    }
+                }
+                return route.decodeValue(value.encodeToByteArray())
+            }
+        })
+        assertEquals(emptyList(), global.listAllSchedules())
+        assertEquals(SettingsAccountUsageState.Unavailable, global.getProviderAccountUsage("provider"))
+        assertEquals(provider, global.refreshProviderAccountUsage("provider"))
+        assertEquals(AcpAccountUsageState.Idle, global.getAcpClientAccountUsage("client"))
+        assertEquals(acp, global.refreshAcpClientAccountUsage("client", 60L))
+        assertEquals(listOf("G73", "G98", "G99", "G116", "G117"), calls)
+    }
+
+    @Test
+    fun providerUsageReadAndRefreshAreUnary() = with(GlobalBusinessRoutes) {
+        val routes = listOf(getProviderAccountUsage, refreshProviderAccountUsage)
+        val prefix = "/api/providers/{providerId}/usage"
+        assertEquals(listOf("G98", "G99"), routes.map { it.id })
+        assertEquals(listOf(prefix, "$prefix/refresh"), routes.map { it.pathTemplate })
+        assertEquals(listOf(BusinessHttpMethod.GET, BusinessHttpMethod.POST), routes.map { it.method })
+        assertEquals(listOf(BusinessRecovery.RetrySameQuery, BusinessRecovery.NeverReplay), routes.map { it.recovery })
+        assertTrue(routes.all { it.response == BusinessHttpResponse.Json && BusinessErrorCode.CREDENTIAL_NOT_FOUND in it.domainErrors })
+    }
+
+    @Test
     fun acpUsageRoutesAndStrictWireModel() = with(GlobalBusinessRoutes) {
-        val routes = listOf(getAcpClientAccountUsageFlow, refreshAcpClientAccountUsage)
+        val routes = listOf(getAcpClientAccountUsage, refreshAcpClientAccountUsage)
         val prefix = "/api/acp/clients/{clientId}/usage"
         assertEquals(listOf("G116", "G117"), routes.map { it.id })
-        assertEquals(listOf("$prefix/changes", "$prefix/refresh"), routes.map { it.pathTemplate })
+        assertEquals(listOf(prefix, "$prefix/refresh"), routes.map { it.pathTemplate })
         assertEquals(listOf(BusinessHttpMethod.GET, BusinessHttpMethod.POST), routes.map { it.method })
-        assertEquals(listOf(BusinessBudget.S, BusinessBudget.W), routes.map { it.budget })
-        assertEquals(listOf(BusinessRecovery.RefreshSnapshot, BusinessRecovery.NeverReplay), routes.map { it.recovery })
-        assertEquals(listOf(BusinessHttpResponse.Snapshot, BusinessHttpResponse.NoContent), routes.map { it.response })
+        assertEquals(listOf(BusinessBudget.Q, BusinessBudget.W), routes.map { it.budget })
+        assertEquals(listOf(BusinessRecovery.RetrySameQuery, BusinessRecovery.NeverReplay), routes.map { it.recovery })
+        assertEquals(listOf(BusinessHttpResponse.Json, BusinessHttpResponse.Json), routes.map { it.response })
         assertTrue(routes.all { it.scope == BusinessScope.AcpConfig && BusinessErrorCode.ACP_CLIENT_NOT_FOUND in it.domainErrors })
         assertEquals(setOf(BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.ACP_CLIENT_NOT_FOUND), routes.last().domainErrors)
         val balances = listOf(AcpQuotaRemaining.Fraction(0.0), AcpQuotaRemaining.Count(42, 0.6), AcpQuotaRemaining.Unavailable)
@@ -380,10 +462,10 @@ class BusinessRoutesGoldenTest {
             assertEquals(record, BusinessJson.decode(updateSchedule.responseSerializer, wire))
             val catalogWire = """[{"record":$wire}]"""
             val detailedWire = """[{"record":$wire,"sessionAwaitingEvent":true,"sessionHasError":true}]"""
-            assertEquals(listOf(ManagedScheduleEntry(record)), BusinessJson.decode(getSchedulesFlow.responseSerializer, catalogWire))
+            assertEquals(listOf(ManagedScheduleEntry(record)), BusinessJson.decode(listAllSchedules.responseSerializer, catalogWire))
             assertEquals(
                 listOf(ManagedScheduleEntry(record, sessionAwaitingEvent = true, sessionHasError = true)),
-                BusinessJson.decode(getSchedulesFlow.responseSerializer, detailedWire),
+                BusinessJson.decode(listAllSchedules.responseSerializer, detailedWire),
             )
         }
     }
@@ -403,13 +485,15 @@ class BusinessRoutesGoldenTest {
 
     @Test
     fun globalSchedulesHaveStablePathsAndPartialEditWireFormat() {
-        val changes = GlobalBusinessRoutes.getSchedulesFlow
+        val catalog = GlobalBusinessRoutes.listAllSchedules
         val update = GlobalBusinessRoutes.updateSchedule
-        assertEquals(listOf("G73", "G74"), listOf(changes.id, update.id))
-        assertEquals("/schedules/changes", changes.relativePath)
+        assertEquals(listOf("G73", "G74"), listOf(catalog.id, update.id))
+        assertEquals("/schedules", catalog.relativePath)
         assertEquals("/schedules/update", update.relativePath)
-        assertEquals(BusinessHttpMethod.GET, changes.method)
-        assertNotNull(changes.response.event)
+        assertEquals(BusinessHttpMethod.GET, catalog.method)
+        assertEquals(BusinessHttpResponse.Json, catalog.response)
+        assertEquals(BusinessRecovery.RetrySameQuery, catalog.recovery)
+        assertNull(catalog.response.event)
         assertEquals(setOf(BusinessErrorCode.INVALID_SCHEDULE, BusinessErrorCode.SCHEDULE_NOT_FOUND), update.domainErrors)
         val serializer = assertNotNull(update.requestSerializer)
         val create = BusinessRequests.CreateSchedule(ScheduleTriggerSpec.Cron("CRON_TZ=UTC 0 1 * * 1-5"), "wake", "Read mail")

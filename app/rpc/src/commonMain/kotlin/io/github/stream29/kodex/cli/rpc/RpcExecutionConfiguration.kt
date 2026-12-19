@@ -83,7 +83,7 @@ internal suspend fun BuiltInSessionCore.switchExecution(
         observeCommand(commandId, { before ->
             if (before.revertClock != expectedEpoch) throw RevertClockMismatchException(expectedEpoch, before.revertClock)
             runtime.switchLlm(agentId, TurnControlRequests.SwitchLlm(commandId, expectedEpoch, intent, resume))
-        }, extraObservation = acpConfigOptions.takeIf { liveOption != null }) { before, now, _ ->
+        }) { before, now, _ ->
             val view = publishedCore.value?.takeIf { it.head.revertClock == before.revertClock }?.core
                 ?: return@observeCommand false
             val observed = view.settings

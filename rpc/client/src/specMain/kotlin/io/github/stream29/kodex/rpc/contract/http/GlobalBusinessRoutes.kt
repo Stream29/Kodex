@@ -96,14 +96,14 @@ public object GlobalBusinessRoutes {
         g("G96", GlobalBusiness::refreshProviderModelCatalog, "/providers/models/refresh", Provider,
         errors = arrayOf(CREDENTIAL_NOT_FOUND))
         .post(BusinessRequests.ProviderId.serializer(), ModelCatalogRefreshResult.serializer(), W)
-    public val getProviderAccountUsageFlow: BusinessHttpRoute<BusinessParameters.Provider, Unit, SettingsAccountUsageState> =
-        g("G98", GlobalBusiness::getProviderAccountUsageFlow, "/providers/{providerId}/usage/changes", Provider,
+    public val getProviderAccountUsage: BusinessHttpRoute<BusinessParameters.Provider, Unit, SettingsAccountUsageState> =
+        g("G98", GlobalBusiness::getProviderAccountUsage, "/providers/{providerId}/usage", Provider,
         errors = arrayOf(CREDENTIAL_NOT_FOUND))
-        .watch(providerUrl, SettingsAccountUsageState.serializer())
-    public val refreshProviderAccountUsage: BusinessHttpRoute<BusinessParameters.Provider, Unit, Unit> =
+        .get(providerUrl, SettingsAccountUsageState.serializer(), Q)
+    public val refreshProviderAccountUsage: BusinessHttpRoute<BusinessParameters.Provider, Unit, SettingsAccountUsageState> =
         g("G99", GlobalBusiness::refreshProviderAccountUsage, "/providers/{providerId}/usage/refresh", Provider,
         errors = arrayOf(CREDENTIAL_NOT_FOUND))
-        .command(providerUrl, W)
+        .post(providerUrl, SettingsAccountUsageState.serializer(), W)
     public val consumeProviderUsageReset: BusinessHttpRoute<BusinessParameters.Provider, BusinessRequests.ConsumeReset, CodexRateLimitResetOutcome> =
         g("G100", GlobalBusiness::consumeProviderUsageReset, "/providers/{providerId}/usage/consume-reset", Provider,
         errors = arrayOf(CREDENTIAL_NOT_FOUND))
@@ -198,9 +198,9 @@ public object GlobalBusinessRoutes {
         .post(BusinessRequests.EnvironmentTerminalList.serializer(), ListSerializer(EnvironmentTerminalSummary.serializer()), S, response = BusinessHttpResponse.Snapshot)
 
     /** Full catalog snapshots, rather than a lookup by schedule ID. */
-    public val getSchedulesFlow: BusinessHttpRoute<Unit, Unit, List<ManagedScheduleEntry>> =
-        g("G73", GlobalBusiness::getSchedulesFlow, "/schedules/changes", Global)
-        .watch(noUrl, ListSerializer(ManagedScheduleEntry.serializer()))
+    public val listAllSchedules: BusinessHttpRoute<Unit, Unit, List<ManagedScheduleEntry>> =
+        g("G73", GlobalBusiness::listAllSchedules, "/schedules", Global)
+        .get(ListSerializer(ManagedScheduleEntry.serializer()), QX)
     public val updateSchedule: BusinessHttpRoute<Unit, BusinessRequests.UpdateSchedule, ScheduleRecord> =
         g("G74", GlobalBusiness::updateSchedule, "/schedules/update", BusinessScope.ScheduleRecord,
         errors = arrayOf(SCHEDULE_NOT_FOUND, INVALID_SCHEDULE))
@@ -269,14 +269,14 @@ public object GlobalBusinessRoutes {
         g("OA-REL", GlobalBusiness::releasePendingOAuthAttempt,
         "/oauth/attempts/{ref}/release-pending", OAuthAttempt).command(attemptUrl, W)
 
-    public val getAcpClientAccountUsageFlow: BusinessHttpRoute<BusinessParameters.AcpClient, Unit, AcpAccountUsageState> =
-        g("G116", GlobalBusiness::getAcpClientAccountUsageFlow, "/acp/clients/{clientId}/usage/changes", AcpConfig,
+    public val getAcpClientAccountUsage: BusinessHttpRoute<BusinessParameters.AcpClient, Unit, AcpAccountUsageState> =
+        g("G116", GlobalBusiness::getAcpClientAccountUsage, "/acp/clients/{clientId}/usage", AcpConfig,
         errors = arrayOf(ACP_CLIENT_NOT_FOUND))
-        .watch(acpClientUrl, AcpAccountUsageState.serializer())
-    public val refreshAcpClientAccountUsage: BusinessHttpRoute<BusinessParameters.AcpClient, BusinessRequests.RefreshAcpClientUsage, Unit> =
+        .get(acpClientUrl, AcpAccountUsageState.serializer(), Q)
+    public val refreshAcpClientAccountUsage: BusinessHttpRoute<BusinessParameters.AcpClient, BusinessRequests.RefreshAcpClientUsage, AcpAccountUsageState> =
         g("G117", GlobalBusiness::refreshAcpClientAccountUsage, "/acp/clients/{clientId}/usage/refresh", AcpConfig,
         errors = arrayOf(INVALID_REQUEST, ACP_CLIENT_NOT_FOUND))
-        .command(acpClientUrl, BusinessRequests.RefreshAcpClientUsage.serializer(), W)
+        .post(acpClientUrl, BusinessRequests.RefreshAcpClientUsage.serializer(), AcpAccountUsageState.serializer(), W)
 
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
         listDeviceTokens, createDeviceToken, revokeDeviceToken, listPasskeys, deletePasskey, changeAccessPassword,
@@ -284,16 +284,16 @@ public object GlobalBusinessRoutes {
         getFrontendSettingsFlow, compareAndSetFrontendSettings, getSettingsFlow, compareAndSetSettings,
         getProvidersFlow, upsertApiKeyProvider, updateProvider, deleteProvider, testProviderConnection,
         getProviderCatalogsFlow, refreshProviderModelCatalog,
-        getProviderAccountUsageFlow, refreshProviderAccountUsage, consumeProviderUsageReset,
+        getProviderAccountUsage, refreshProviderAccountUsage, consumeProviderUsageReset,
         listAcpClientConfigs, upsertAcpClientConfig, deleteAcpClientConfig, probeAcpClientConfigOptions,
-        getAcpClientAccountUsageFlow, refreshAcpClientAccountUsage,
+        getAcpClientAccountUsage, refreshAcpClientAccountUsage,
         startOAuthAttempt, reportFrontendError, cancelOAuthAttempt,
         getMcpServersFlow, reconnectMcpServer, logoutMcpServer,
         getEnvironmentsFlow, revokeEnvironment, renameEnvironment, createEnvironmentConnectCommand,
         spawnSession, deleteSchedule,
         forkAgentHistory, deleteSession, archiveSession, unarchiveSession,
         followEnvironmentTerminalOutput, killEnvironmentTerminal, listEnvironmentTerminalsFlow,
-        getSchedulesFlow, updateSchedule,
+        listAllSchedules, updateSchedule,
         turnErrors,
         readCatalog, readTabs, listTaskSessions, unifiedSessionCatalogNonce, listSubagents,
         listEnvironmentEntries, openEnvironmentFileLocally,

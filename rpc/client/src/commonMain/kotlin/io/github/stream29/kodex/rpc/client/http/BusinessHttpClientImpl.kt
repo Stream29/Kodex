@@ -78,25 +78,19 @@ private class HttpBusinessClient(
         require(route.response == BusinessHttpResponse.Snapshot && (finite || route.recovery == BusinessRecovery.RefreshSnapshot))
         return flow {
             val prepared = prepare(protocolVersion, route, parameters, body)
-            if (route.id == GlobalBusinessRoutes.getProviderAccountUsageFlow.id ||
-                route.id == GlobalBusinessRoutes.getAcpClientAccountUsageFlow.id
-            ) {
-                recoverStream(route.id) { healthy -> stream(route, prepared.request(), healthy) { deliver { emit(it) }; true } }
-            } else {
-                try {
-                    stream(route, prepared.request()) { deliver { emit(it) }; true }
-                } catch (failure: CallbackFailure) {
-                    throw failure.original
-                } catch (failure: BusinessTransportUnavailable) {
-                    currentCoroutineContext().ensureActive()
-                    throw BusinessCallException(BusinessCallFailure.Transient, route.id, cause = failure)
-                } catch (failure: RejectedReply) {
-                    currentCoroutineContext().ensureActive()
-                    if (failure.transient && failure.error == null) {
-                        throw failure.publicFailure(BusinessCallFailure.Transient)
-                    }
-                    throw failure.publicFailure()
+            try {
+                stream(route, prepared.request()) { deliver { emit(it) }; true }
+            } catch (failure: CallbackFailure) {
+                throw failure.original
+            } catch (failure: BusinessTransportUnavailable) {
+                currentCoroutineContext().ensureActive()
+                throw BusinessCallException(BusinessCallFailure.Transient, route.id, cause = failure)
+            } catch (failure: RejectedReply) {
+                currentCoroutineContext().ensureActive()
+                if (failure.transient && failure.error == null) {
+                    throw failure.publicFailure(BusinessCallFailure.Transient)
                 }
+                throw failure.publicFailure()
             }
         }
     }

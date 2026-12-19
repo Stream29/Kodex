@@ -21,8 +21,7 @@ public interface BusinessHttpClient {
 
     /**
      * One cold observation per collection. Snapshot EOF is a failure; finite streams can end
-     * cleanly and their caller checks completion against its cursor. Only account usage streams
-     * (G98 and G116) reconnect here, with a bounded consecutive-failure budget.
+     * cleanly and their caller checks completion against its cursor.
      */
     public fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R>
 
