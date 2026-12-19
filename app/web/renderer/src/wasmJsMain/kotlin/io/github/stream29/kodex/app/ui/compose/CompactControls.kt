@@ -87,7 +87,7 @@ internal fun CompactTextButton(
     val density = LocalBrowserDensity.current
     val admitted by rememberUpdatedState(enabled)
     val invoke by rememberUpdatedState(onClick)
-    val (focus, resolvedBorder) = kodexFocusBorder(enabled, focusTone, border)
+    val (focus, resolvedBorder) = kodexFocusBorder(enabled, focusTone, border, primaryShape = shape)
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides density.minHeight) {
         TextButton(
             { if (admitted) invoke() },

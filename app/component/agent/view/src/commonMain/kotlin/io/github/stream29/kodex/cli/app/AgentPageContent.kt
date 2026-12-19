@@ -5,6 +5,8 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.cli.history.LocalHistoryCwd
 import io.github.stream29.kodex.cli.agent.idleControls
+import io.github.stream29.kodex.cli.agent.AgentPageAskSession
+import io.github.stream29.kodex.cli.agent.LocalAgentPageAskSession
 import io.github.stream29.kodex.cli.settings.NewLineKey
 
 public actual fun canEditHistory(
@@ -63,15 +65,22 @@ public actual fun AgentPageContent(
             providerSelectionRequired = pendingWorkspace != null,
             timelineCommandInProgress = timelineCommandInProgress,
         )
+        val session = remember { AgentPageAskSession() }
+        val autoFocus = coreReady && pendingRequest == null && session.allowComposerAutoFocus
+        if (coreReady) SideEffect { session.allowComposerAutoFocus = false }
         renderer.Frame(inputs) { slots ->
             val editable = canEditHistory(coreSync, turnState)
             CompositionLocalProvider(LocalHistoryCwd provides settings.cwd.path) {
                 slots.History(viewModel.history, editable)
             }
-            if (coreReady) pendingRequest?.let { slots.UserInput(viewModel.requestUserInput, it) }
+            if (coreReady && pendingRequest != null) {
+                CompositionLocalProvider(LocalAgentPageAskSession provides session) {
+                    slots.UserInput(viewModel.requestUserInput, pendingRequest)
+                }
+            }
             if (pendingSteer.isNotEmpty()) slots.PendingSteer()
             AgentHistorySeparatorContent(duration.takeIf { coreReady }, !followsLatest, viewModel.history::requestScrollToLatest, renderer.separator)
-            slots.Composer(viewModel.composer, newLineKey, autoFocus = !coreReady || pendingRequest == null)
+            slots.Composer(viewModel.composer, newLineKey, autoFocus = autoFocus)
             renderer.status?.let { status ->
                 renderAgentRuntimeStatus(
                     viewModel, turnState, idleControls, timelineCommandInProgress, effectiveSettings, metrics, status,

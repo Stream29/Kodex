@@ -1,53 +1,72 @@
 package io.github.stream29.kodex.cli.agent
 
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
+
+internal data class AskIdentity(
+    val owner: RequestUserInputViewModel, val askId: AskId, val epoch: RevertClock, val instanceId: Long,
+)
+
+internal class AgentPageAskSession {
+    var lastMounted: AskIdentity? = null
+    var allowComposerAutoFocus = true
+}
+
+internal val LocalAgentPageAskSession = staticCompositionLocalOf<AgentPageAskSession?> { null }
+
+internal fun RequestUserInputState.Pending.nextFocus(index: Int): UserInputFocusTarget? {
+    if (!canEdit || !hasValidAnswer(index)) return null
+    if (canSubmit) return UserInputFocusTarget.Submit
+    val next = (index + 1..arguments.questions.lastIndex).firstOrNull { !hasValidAnswer(it) }
+        ?: (0 until index).firstOrNull { !hasValidAnswer(it) }
+    return next?.let { questionFocus(it) }
+}
 
 @Composable
 public actual fun RequestUserInputContent(
     viewModel: RequestUserInputViewModel, state: RequestUserInputState.Pending, renderer: UserInputRenderer,
 ) {
-    key(viewModel, state.askId) {
+    key(viewModel, state.askId, state.expectedEpoch, state.instanceId) {
         val scope = rememberCoroutineScope()
-        val submitting = state.submission is RequestUserInputSubmissionState.Submitting
         val questions = state.arguments.questions
-        val initialFocus = if (state.canEdit && questions.isNotEmpty()) state.questionFocus(0) else null
-        renderer.Frame(state.askId, questions.size, initialFocus) { controls ->
-            fun currentDraft(): RequestUserInputState.Pending? =
-                (viewModel.state.value as? RequestUserInputState.Pending)?.takeIf {
-                    it.askId == state.askId && it.canEdit
-                }
-
-            fun advanceFocus(index: Int, current: RequestUserInputState.Pending) {
-                when {
-                    index + 1 < questions.size -> controls.requestFocus(current.questionFocus(index + 1))
-                    current.canSubmit -> controls.requestFocus(UserInputFocusTarget.Submit)
-                }
+        val session = LocalAgentPageAskSession.current
+        val identity = remember { AskIdentity(viewModel, state.askId, state.expectedEpoch, state.instanceId) }
+        val initialFocus = remember(session) {
+            if (session?.lastMounted != identity && state.canEdit && questions.isNotEmpty()) state.questionFocus(0) else null
+        }
+        SideEffect { session?.lastMounted = identity }
+        fun currentDraft(): RequestUserInputState.Pending? =
+            (viewModel.state.value as? RequestUserInputState.Pending)?.takeIf {
+                it.askId == identity.askId && it.expectedEpoch == identity.epoch &&
+                    it.instanceId == identity.instanceId && it.canEdit
             }
-
+        renderer.Frame(state.askId, state.instanceId, questions.size, initialFocus, { currentDraft()?.revision }) { controls ->
             questions.forEachIndexed { index, question ->
                 RequestUserInputQuestionContent(
                     question, state.answers[question.id], controls.question(index, question.id), state.canEdit,
                     onSelectOption = { label ->
-                        viewModel.selectOption(state.askId, question.id, label).also {
-                            if (it && !question.isMultiSelect) currentDraft()?.let { current -> advanceFocus(index, current) }
+                        currentDraft() != null && viewModel.selectOption(state.askId, question.id, label).also {
+                            if (it && !question.isMultiSelect) currentDraft()?.nextFocus(index)?.let(controls::requestFocus)
                         }
                     },
                     onSelectOther = {
-                        viewModel.selectOther(state.askId, question.id).also {
+                        currentDraft() != null && viewModel.selectOther(state.askId, question.id).also {
                             if (it) {
                                 val updated = currentDraft()?.answers?.get(question.id)
                                 if (updated.isOtherSelected) controls.requestFocus(UserInputFocusTarget.FreeForm(index))
                             }
                         }
                     },
-                    onFreeFormChanged = { viewModel.updateFreeForm(state.askId, question.id, it) },
+                    onFreeFormChanged = { currentDraft() != null && viewModel.updateFreeForm(state.askId, question.id, it) },
                     onFreeFormSubmitted = {
                         val current = currentDraft()
-                        if (current != null && current.answers[question.id].freeFormText.isNotBlank()) {
-                            advanceFocus(index, current)
+                        if (current != null && (question.options.isNullOrEmpty() || current.answers[question.id].isOtherSelected)) {
+                            current.nextFocus(index)?.let(controls::requestFocus)
                         }
                     },
                 )
@@ -61,7 +80,9 @@ public actual fun RequestUserInputContent(
                 else -> "Submit"
             }
             controls.Submit(label, state.canSubmit) {
-                if (state.canSubmit) scope.launch { viewModel.submit(state.askId, state.revision) }
+                if (state.canSubmit && currentDraft()?.revision == state.revision) {
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) { viewModel.submit(state.askId, state.revision) }
+                }
             }
         }
     }

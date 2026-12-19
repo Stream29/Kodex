@@ -2,6 +2,8 @@ package io.github.stream29.kodex.cli.agent
 
 import androidx.compose.runtime.*
 import com.jakewharton.mosaic.focus.FocusRequester
+import com.jakewharton.mosaic.focus.onFocusChanged
+import io.github.stream29.kodex.cli.app.MosaicAskFocus
 import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
@@ -15,48 +17,71 @@ import io.github.stream29.kodex.cli.components.*
 @Composable
 internal fun RequestUserInputPanel(
     viewModel: RequestUserInputViewModel, state: RequestUserInputState.Pending, columns: Int, rows: Int,
+    ownership: MosaicAskFocus? = null,
 ) {
     if (rows <= 0) return
-    RequestUserInputContent(viewModel, state, remember(columns, rows) { MosaicUserInputRenderer(columns, rows) })
+    RequestUserInputContent(viewModel, state, remember(columns, rows, ownership) {
+        MosaicUserInputRenderer(columns, rows, ownership)
+    })
 }
 
-private class MosaicUserInputRenderer(private val columns: Int, private val rows: Int) : UserInputRenderer {
+private class MosaicUserInputRenderer(
+    private val columns: Int, private val rows: Int, private val ownership: MosaicAskFocus?,
+) : UserInputRenderer {
     @Composable
     override fun Frame(
-        askId: AskId, questionCount: Int, initialFocus: UserInputFocusTarget?,
+        askId: AskId, askInstanceId: Long, questionCount: Int, initialFocus: UserInputFocusTarget?,
+        currentEditableRevision: () -> Long?,
         content: @Composable (UserInputRenderScope) -> Unit,
     ) {
-        val scroll = remember(askId) { ScrollState() }
-        val focus = remember(askId, questionCount) { MosaicUserInputFocus(questionCount, initialFocus) }
-        val controls = remember(askId, columns, focus) { MosaicUserInputScope(askId.toString(), columns, focus) }
-        Column(Modifier.width(columns.coerceAtLeast(1)).height(rows).verticalScroll(scroll)) { content(controls) }
+        val host = currentTuiPopupHostInteractionState()
+        val revision by rememberUpdatedState(currentEditableRevision)
+        val scroll = remember(askId, askInstanceId) { ScrollState() }
+        val focus = remember(askId, askInstanceId, questionCount, host) {
+            MosaicUserInputFocus(questionCount, initialFocus, host) { revision() }
+        }
+        val controls = remember(askId, columns, focus, ownership) {
+            MosaicUserInputScope(askId.toString(), columns, focus, ownership)
+        }
+        Column(Modifier.width(columns.coerceAtLeast(1)).height(rows).verticalScroll(scroll)
+            .onFocusChanged { ownership?.focusChanged(it.hasFocus) }) { content(controls) }
         val pending = focus.pending
         if (pending != null) LaunchedEffect(focus, pending) {
             // The destination may attach or become enabled on the next layout (Other or Submit).
-            repeat(3) {
+            for (frame in 1..3) {
                 withFrameNanos { }
-                if (focus.pending != pending) return@LaunchedEffect
-                if (focus.tryFocus(pending)) {
-                    focus.pending = null
-                    return@LaunchedEffect
-                }
+                if (!focus.retry(pending)) break
             }
-            if (focus.pending == pending) {
-                focus.pending = null
-            }
+            if (focus.pending === pending) focus.pending = null
         }
     }
 }
 
-@Stable
-private class MosaicUserInputFocus(count: Int, initial: UserInputFocusTarget?) {
+internal class MosaicPendingFocus(val target: UserInputFocusTarget, val revision: Long, val generation: Long?)
+
+internal class MosaicUserInputFocus(
+    count: Int, initial: UserInputFocusTarget?, private val host: TuiPopupHostInteractionState?,
+    private val revision: () -> Long?,
+) {
     val options = List(count) { FocusRequester() }
     val freeForms = List(count) { FocusRequester() }
     val submit = FocusRequester()
-    var pending by mutableStateOf(initial)
+    var pending by mutableStateOf(initial?.let(::capture))
+
+    private fun capture(target: UserInputFocusTarget): MosaicPendingFocus? {
+        val current = revision() ?: return null
+        if (host != null && host.activeInteractiveOverlays > 0) return null
+        return MosaicPendingFocus(target, current, host?.interactionGeneration)
+    }
+
+    fun retry(req: MosaicPendingFocus): Boolean = pending === req && revision() == req.revision &&
+        host?.interactionGeneration == req.generation && (host == null || host.activeInteractiveOverlays == 0) &&
+        !tryFocus(req.target)
 
     fun request(target: UserInputFocusTarget) {
-        pending = if (tryFocus(target) || target is UserInputFocusTarget.Option) null else target
+        val req = capture(target)
+        pending = req
+        if (req != null && tryFocus(target) && pending === req) pending = null
     }
 
     fun tryFocus(target: UserInputFocusTarget): Boolean = try {
@@ -74,6 +99,7 @@ private class MosaicUserInputFocus(count: Int, initial: UserInputFocusTarget?) {
 
 private class MosaicUserInputScope(
     private val callId: String, private val columns: Int, private val focus: MosaicUserInputFocus,
+    private val ownership: MosaicAskFocus?,
 ) : UserInputRenderScope {
     override fun requestFocus(target: UserInputFocusTarget) = focus.request(target)
     override fun question(index: Int, questionId: String): UserInputQuestionRenderer = MosaicUserInputQuestionRenderer(
@@ -85,7 +111,9 @@ private class MosaicUserInputScope(
     }
     @Composable
     override fun Submit(label: String, enabled: Boolean, onClick: () -> Unit) {
-        TuiButton(label, enabled = enabled, focusRequester = focus.submit, onClick = onClick)
+        TuiButton(label, enabled = enabled, focusRequester = focus.submit, onClick = {
+            ownership?.submit(onClick) ?: onClick()
+        })
     }
 }
 

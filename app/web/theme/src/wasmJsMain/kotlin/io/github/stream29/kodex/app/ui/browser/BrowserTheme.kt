@@ -5,7 +5,6 @@
 
 package io.github.stream29.kodex.app.ui.browser
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -18,6 +17,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -39,6 +44,14 @@ import kotlin.js.js
 import kotlin.math.roundToLong
 
 private val LocalBrowserMonospaceFontFamily = staticCompositionLocalOf<FontFamily> { FontFamily.Monospace }
+
+@Composable
+public actual fun browserPrimaryFocusColors(): BrowserPrimaryFocusColors {
+    val colors = MaterialTheme.colorScheme
+    return if (colors.surface.luminance() > colors.primary.luminance()) {
+        BrowserPrimaryFocusColors(Color.Black, Color.White)
+    } else BrowserPrimaryFocusColors(Color.White, colors.onPrimary)
+}
 
 @Composable
 public actual fun browserMonospaceFontFamily(): FontFamily = LocalBrowserMonospaceFontFamily.current
@@ -263,11 +276,27 @@ private fun BrowserFontFailure(cause: Throwable, retry: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text("Could not load packaged fonts", style = MaterialTheme.typography.titleMedium)
-            Button(
-                onClick = retry,
-                modifier = Modifier.focusRequester(retryFocus).onFocusChanged { retryFocused = it.isFocused },
-                border = if (retryFocused) BorderStroke(1.5.dp, MaterialTheme.colorScheme.onPrimary) else null,
-            ) { Text("Retry font loading") }
+            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides ButtonDefaults.MinHeight) {
+                val ring = browserPrimaryFocusColors()
+                Button(
+                    onClick = retry,
+                    shape = androidx.compose.foundation.shape.CircleShape,
+                    modifier = Modifier.focusRequester(retryFocus).onFocusChanged { retryFocused = it.isFocused }
+                        .drawWithContent {
+                            drawContent()
+                            if (retryFocused) {
+                                fun stroke(color: Color, inset: Float, width: Float) {
+                                    drawRoundRect(
+                                        color, Offset(inset, inset), Size(size.width - 2 * inset, size.height - 2 * inset),
+                                        CornerRadius((size.minDimension / 2 - inset).coerceAtLeast(0f)), style = Stroke(width),
+                                    )
+                                }
+                                stroke(ring.outer, 0.75.dp.toPx(), 1.5.dp.toPx())
+                                stroke(ring.inner, 2.dp.toPx(), 1.dp.toPx())
+                            }
+                        },
+                ) { Text("Retry font loading") }
+            }
             SelectionContainer(
                 Modifier.pointerInput(Unit) {
                     try {

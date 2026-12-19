@@ -2,10 +2,30 @@ package io.github.stream29.kodex.cli.components
 
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import com.jakewharton.mosaic.ui.unit.IntSize
+import com.jakewharton.mosaic.terminal.MouseEvent
 import de.infix.testBalloon.framework.core.testSuite
 import kotlin.test.assertEquals
 
 val tuiPopupTest by testSuite {
+    test("only a press supersedes a pending return and nested interactive overlays count independently") {
+        val host = TuiPopupHostState()
+        host.pointer(MouseEvent.Type.Press)
+        val pressed = host.interactionGeneration
+        assertEquals(1L, pressed)
+        host.pointer(MouseEvent.Type.Motion)
+        host.pointer(MouseEvent.Type.Drag)
+        host.pointer(MouseEvent.Type.Release)
+        assertEquals(pressed, host.interactionGeneration)
+        host.enterOverlay()
+        host.enterOverlay()
+        assertEquals(2, host.activeInteractiveOverlays)
+        host.leaveOverlay()
+        assertEquals(1, host.activeInteractiveOverlays)
+        host.leaveOverlay()
+        assertEquals(0, host.activeInteractiveOverlays)
+        assertEquals(pressed + 2, host.interactionGeneration)
+    }
+
     test("above-start positioning prefers the space above its anchor") {
         val positionProvider = TuiPopupPositionProvider.AboveStart
 

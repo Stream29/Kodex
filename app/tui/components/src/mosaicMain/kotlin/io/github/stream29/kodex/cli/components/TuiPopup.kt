@@ -13,6 +13,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import com.jakewharton.mosaic.focus.focusTrap
+import com.jakewharton.mosaic.focus.onFocusChanged
+import com.jakewharton.mosaic.layout.onPreviewPointerEvent
 import com.jakewharton.mosaic.layout.KeyEvent
 import com.jakewharton.mosaic.layout.LayoutCoordinates
 import com.jakewharton.mosaic.layout.MeasurePolicy
@@ -77,7 +79,10 @@ public actual fun TuiPopupHost(
     val host = remember { TuiPopupHostState() }
     CompositionLocalProvider(LocalTuiPopupHost provides host) {
         Box(
-            modifier = modifier.onPlaced(host::update),
+            modifier = modifier.onPlaced(host::update)
+                .onPreviewKeyEvent { host.interactionGeneration++; false }
+                .onPreviewPointerEvent { host.pointer(it.type); false }
+                .onFocusChanged { if (it.hasFocus) host.interactionGeneration++ },
             content = content,
         )
     }
@@ -131,7 +136,7 @@ public actual fun BoxScope.TuiDialog(
     modifier: Modifier,
     content: @Composable () -> Unit,
 ) {
-    requireTuiPopupHost()
+    TrackInteractiveOverlay()
     val latestOnDismissRequest = rememberUpdatedState(onDismissRequest)
     val latestOnEscapeRequest = rememberUpdatedState(onEscapeRequest)
     val dismissOnEscapeModifier = Modifier.onPreviewKeyEvent { event ->
@@ -179,7 +184,24 @@ private val Escape: KeyEvent = KeyEvent("Escape")
 
 /** @property position `null` until the host has been placed in the terminal surface. */
 @Stable
-private class TuiPopupHostState {
+internal class TuiPopupHostState : TuiPopupHostInteractionState {
+    override var interactionGeneration = 0L
+    override var activeInteractiveOverlays = 0
+        private set
+
+    fun pointer(type: MouseEvent.Type) {
+        if (type == MouseEvent.Type.Press) interactionGeneration++
+    }
+
+    fun enterOverlay() {
+        interactionGeneration++
+        activeInteractiveOverlays++
+    }
+
+    fun leaveOverlay() {
+        activeInteractiveOverlays--
+    }
+
     var position: IntOffset? by mutableStateOf(null)
         private set
 
@@ -188,12 +210,23 @@ private class TuiPopupHostState {
     }
 }
 
-private val LocalTuiPopupHost = staticCompositionLocalOf<TuiPopupHostState> {
-    error("TUI overlays must be composed inside TuiPopupHost.")
-}
+private val LocalTuiPopupHost = staticCompositionLocalOf<TuiPopupHostState?> { null }
+
+@Composable
+public actual fun currentTuiPopupHostInteractionState(): TuiPopupHostInteractionState? = LocalTuiPopupHost.current
 
 @Composable
 private fun requireTuiPopupHost(): TuiPopupHostState = LocalTuiPopupHost.current
+    ?: error("TUI overlays must be composed inside TuiPopupHost.")
+
+@Composable
+internal fun TrackInteractiveOverlay() {
+    val host = requireTuiPopupHost()
+    DisposableEffect(host) {
+        host.enterOverlay()
+        onDispose { host.leaveOverlay() }
+    }
+}
 
 @Composable
 private fun TuiPopupLayout(

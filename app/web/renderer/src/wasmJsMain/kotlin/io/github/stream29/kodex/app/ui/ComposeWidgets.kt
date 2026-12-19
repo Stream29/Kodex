@@ -80,15 +80,15 @@ internal fun BrowserUiAction(
     val admitted by rememberUpdatedState(enabled)
     val invoke by rememberUpdatedState(onClick)
     val click = { if (admitted) invoke() }
+    val buttonShape = RoundedCornerShape(6.dp)
     val (focus, border) = kodexFocusBorder(enabled, when (role) {
         UiActionRole.Primary -> FocusRingTone.OnPrimary
         UiActionRole.Destructive -> FocusRingTone.Error
         else -> FocusRingTone.Primary
-    })
+    }, primaryShape = buttonShape)
     val modifier = rememberInitialFocusModifier(autoFocus, enabled)
         .sceneFocusAnchor(enabled && (autoFocus || LocalSceneFocusScope.current?.root == false), fallback = !autoFocus)
         .then(focus)
-    val buttonShape = RoundedCornerShape(6.dp)
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 32.dp) {
       when (role) {
         UiActionRole.Primary -> Button(

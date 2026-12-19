@@ -5,6 +5,7 @@ package io.github.stream29.kodex.app.ui
 import androidx.compose.runtime.*
 import androidx.compose.ui.window.LocalActiveClipEventsTarget
 import io.github.stream29.kodex.app.ui.compose.SceneFocusHost
+import io.github.stream29.kodex.app.ui.compose.SceneFocusScope
 import kotlinx.browser.document
 import kotlinx.browser.window
 import org.w3c.dom.HTMLElement
@@ -38,6 +39,14 @@ internal class BrowserFocusHost(
     private val clipTarget: () -> HTMLElement?,
 ) {
     val scenes = SceneFocusHost(this)
+    val revocationGeneration get() = scenes.revocationGeneration
+    val viewportReady get() = canvas?.isConnected == true && viewportAdmitted(container)
+
+    fun inApp(active: HTMLElement?): Boolean {
+        if (active == null || escapedToPage(active)) return true
+        val target = canvas ?: return false
+        return active === target || isBrowserEditor(container, target, active) || isPrivateInput(target, active, clipTarget())
+    }
     var hostAllowsProjection by mutableStateOf(false)
         private set
     var allowsRecovery by mutableStateOf(false)
@@ -45,9 +54,16 @@ internal class BrowserFocusHost(
     private var canvas: HTMLElement? = null
     private var shadow: EventTarget? = null
     private var backing: HTMLElement? = null
+    private var backingScene: SceneFocusScope? = null
+    private var backingRevocation = 0L
     private var observer: JsAny? = null
     private var frame: Int? = null
     private val refresh: (Event) -> Unit = { sync() }
+    private val blur: (Event) -> Unit = {
+        scenes.revoke()
+        allowsRecovery = false
+        hostAllowsProjection = false
+    }
     private val admit: (Event) -> Unit = { sync(returnToCanvas = true) }
     private val input: (Event) -> Unit = { scenes.advance() }
     private val onCanvasKey: (Event) -> Unit = { navigate(it as KeyboardEvent, escaped = false) }
@@ -75,7 +91,7 @@ internal class BrowserFocusHost(
         document.addEventListener("focusout", refresh)
         document.addEventListener("visibilitychange", refresh)
         window.addEventListener("focus", refresh)
-        window.addEventListener("blur", refresh)
+        window.addEventListener("blur", blur)
         window.addEventListener("pageshow", refresh)
         window.addEventListener("kodex-app-admitted", admit)
         window.addEventListener("pointerdown", input, true)
@@ -97,7 +113,7 @@ internal class BrowserFocusHost(
         document.removeEventListener("focusout", refresh)
         document.removeEventListener("visibilitychange", refresh)
         window.removeEventListener("focus", refresh)
-        window.removeEventListener("blur", refresh)
+        window.removeEventListener("blur", blur)
         window.removeEventListener("pageshow", refresh)
         window.removeEventListener("kodex-app-admitted", admit)
         window.removeEventListener("pointerdown", input, true)
@@ -105,15 +121,20 @@ internal class BrowserFocusHost(
         canvas?.removeEventListener("keydown", onCanvasKey, true)
         shadow = null
         backing = null
+        backingScene = null
+        scenes.revoke()
+        allowsRecovery = false
+        hostAllowsProjection = false
         canvas = null
     }
 
     private fun sync(returnToCanvas: Boolean = false) {
         val target = canvas ?: return
-        val admitted = target.isConnected && viewportAdmitted(container)
+        val admitted = viewportReady
         var active = deepActiveElement()
         val scene = scenes.top
-        val detached = backing?.isConnected == false && scene?.hasFocus == true && !scene.editorFocused
+        val detached = backing?.isConnected == false && scene === backingScene && scene?.isTop == true &&
+            scene.enabled && !scene.editorFocused && revocationGeneration == backingRevocation
         if (admitted && (returnToCanvas || detached) && escapedToPage(active)) {
             backing = null
             focusWithoutScroll(target)
@@ -123,8 +144,17 @@ internal class BrowserFocusHost(
         val privateInput = !editor && active != null && active !== target &&
             isPrivateInput(target, active, clipTarget())
         // focusout may arrive before remove(); retain the old input across that brief body gap.
-        if (privateInput) backing = active
-        else if (!escapedToPage(active)) backing = null
+        if (!admitted || active != null && active !== target && !editor && !privateInput && !escapedToPage(active)) {
+            scenes.revoke()
+        }
+        if (privateInput && backing !== active) {
+            backing = active
+            backingScene = scene
+            backingRevocation = revocationGeneration
+        } else if (!privateInput && !escapedToPage(active)) {
+            backing = null
+            backingScene = null
+        }
         allowsRecovery = admitted && active === target
         hostAllowsProjection = allowsRecovery || admitted && (editor || privateInput)
     }
@@ -184,7 +214,7 @@ private fun viewportCanvas(container: HTMLElement): HTMLElement? = js("""{
 private fun shadowRootOf(canvas: HTMLElement): EventTarget? =
     js("canvas.getRootNode() instanceof ShadowRoot ? canvas.getRootNode() : null")
 
-private fun escapedToPage(active: HTMLElement?): Boolean =
+internal fun escapedToPage(active: HTMLElement?): Boolean =
     js("active === document.body || active === document.documentElement")
 
 private fun eventOrigin(event: KeyboardEvent): HTMLElement? = js("event.composedPath()[0] || null")

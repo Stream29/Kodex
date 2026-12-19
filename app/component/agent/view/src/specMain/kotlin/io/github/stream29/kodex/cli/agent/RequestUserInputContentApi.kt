@@ -37,7 +37,8 @@ public interface UserInputRenderScope {
 
 public interface UserInputRenderer {
     @Composable public fun Frame(
-        askId: AskId, questionCount: Int, initialFocus: UserInputFocusTarget?,
+        askId: AskId, askInstanceId: Long, questionCount: Int, initialFocus: UserInputFocusTarget?,
+        currentEditableRevision: () -> Long?,
         content: @Composable (UserInputRenderScope) -> Unit,
     )
 }

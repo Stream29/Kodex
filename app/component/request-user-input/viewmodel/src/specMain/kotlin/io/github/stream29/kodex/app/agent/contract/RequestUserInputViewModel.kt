@@ -88,7 +88,8 @@ public sealed interface RequestUserInputState {
     /**
      * One exact unanswered `AskUserEntry` and all of its answer drafts; render options plus Other,
      * or direct text for option-less questions. A text draft must be nonblank to enable Submit.
-     * @throws IllegalArgumentException for a negative revision or unknown answer keys.
+     * @property instanceId Initial revision of this entry, stable across edits and submission.
+     * @throws IllegalArgumentException for a negative revision, negative instance ID or unknown answer keys.
      */
     public data class Pending(
         public val askId: AskId,
@@ -98,8 +99,10 @@ public sealed interface RequestUserInputState {
         public val revision: Long = 0,
         public val submission: RequestUserInputSubmissionState =
             RequestUserInputSubmissionState.Editing,
+        public val instanceId: Long = 0,
     ) : RequestUserInputState {
         init {
+            require(instanceId >= 0) { "A request-user-input instance ID must not be negative." }
             require(revision >= 0) { "A request-user-input revision must not be negative." }
             val questionIds = arguments.questions.mapTo(mutableSetOf(), RequestUserInputQuestion::id)
             require(answers.keys.all { questionId -> questionId in questionIds }) {
@@ -112,12 +115,13 @@ public sealed interface RequestUserInputState {
             get() = submission is RequestUserInputSubmissionState.Editing ||
                 submission is RequestUserInputSubmissionState.Failed
 
+        /** Whether the draft for question [index] is valid; false outside the question list. */
+        public fun hasValidAnswer(index: Int): Boolean =
+            arguments.questions.getOrNull(index)?.let { answers[it.id].isValidFor(it) } == true
+
         /** Whether every question has a valid answer and editing/submitting is available. */
         public val canSubmit: Boolean
-            get() = canEdit &&
-                arguments.questions.all { question ->
-                    answers[question.id].isValidFor(question)
-                }
+            get() = canEdit && arguments.questions.indices.all(::hasValidAnswer)
     }
 }
 

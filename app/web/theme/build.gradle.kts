@@ -21,12 +21,12 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(compose.runtime)
+            api(compose.ui)
         }
         commonMain.dependencies {
             implementation(libs.kotlinx.coroutines.core)
             implementation(compose.components.resources)
             implementation(compose.material3)
-            implementation(compose.ui)
         }
     }
 }

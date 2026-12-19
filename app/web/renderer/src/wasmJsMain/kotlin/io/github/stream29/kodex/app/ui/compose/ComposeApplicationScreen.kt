@@ -669,8 +669,13 @@ private fun GraphicalApplication(
                                                 Text(detail)
                                             }
                                             if (onRetry != null) {
-                                                val (focus, border) = kodexFocusBorder(tone = FocusRingTone.OnPrimary)
-                                                Button(onClick = onRetry, modifier = focus.sceneFocusAnchor(), border = border) { Text("Retry") }
+                                                CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides ButtonDefaults.MinHeight) {
+                                                    val shape = ButtonDefaults.shape
+                                                    Button(
+                                                        onClick = onRetry, shape = shape,
+                                                        modifier = Modifier.sceneFocusAnchor().kodexFocusRing(shape, tone = FocusRingTone.OnPrimary),
+                                                    ) { Text("Retry") }
+                                                }
                                             }
                                         }
                                     })

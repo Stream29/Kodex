@@ -20,14 +20,21 @@ internal class SceneFocusHost(val browser: BrowserFocusHost?) {
         private set
 
     fun advance() { generation++ }
+    var revocationGeneration = 0L
+        private set
 
-    fun enter(scope: SceneFocusScope) {
-        layers.add(scope)
+    fun revoke() {
+        revocationGeneration++
         advance()
     }
 
+    fun enter(scope: SceneFocusScope) {
+        layers.add(scope)
+        revoke()
+    }
+
     fun exit(scope: SceneFocusScope) {
-        layers.remove(scope)
+        if (layers.remove(scope)) revoke()
     }
 }
 
@@ -37,6 +44,10 @@ internal class SceneFocusScope(
     val deferEmptyArrowsToMenu: Boolean = false,
 ) {
     val generation get() = host.generation
+    var autoRecoveryFromGeneration: Long? = null
+        private set
+    var autoRecoveryToGeneration: Long? = null
+        private set
     val isTop get() = host.top === this
     var hasFocus by mutableStateOf(false)
         private set
@@ -104,7 +115,12 @@ internal class SceneFocusScope(
         if (expanded && mayRecover && (hasSafeAnchor || fallback) && !initialFocusManagedByContent) {
             LaunchedEffect(this, restoreKey, anchors.toList(), fallback) {
                 repeat(2) { withFrameNanos { } }
-                if (mayRecover && !focusSafeAnchor() && fallback && anchors.isEmpty() && editorCount == 0) {
+                if (!mayRecover) return@LaunchedEffect
+                val before = generation
+                if (focusSafeAnchor()) {
+                    autoRecoveryFromGeneration = before
+                    autoRecoveryToGeneration = generation
+                } else if (fallback && anchors.isEmpty() && editorCount == 0) {
                     if (root) manager.moveFocus(FocusDirection.Next)
                     else if (!deferEmptyArrowsToMenu) group.requestFocus(FocusDirection.Enter)
                 }

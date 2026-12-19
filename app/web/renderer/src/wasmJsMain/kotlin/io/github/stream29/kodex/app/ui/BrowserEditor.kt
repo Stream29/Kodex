@@ -199,10 +199,9 @@ internal fun BrowserUiEditor(
                                 !bridge.composing && !event.isComposing
                             ) {
                                 val direction = if (event.shiftKey) FocusDirection.Previous else FocusDirection.Next
-                                val moved = focusManager.moveFocus(direction)
+                                val moved = bridge.transferFocus(this) { focusManager.moveFocus(direction) }
                                 if (moved) {
                                     event.preventDefault()
-                                    if (nativeFocused()) focusCanvas()
                                 }
                             } else {
                                 bridge.routeEnter(event, this, current, change, submit)
@@ -457,6 +456,7 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
     private var awaitingNativeMount = false
     private var pendingMountFocus: (() -> Unit)? = null
     private var focusFrame: Int? = null
+    private var automaticFrame = false
     private var focusBinding: ((Boolean) -> Unit)? = null
     private var canvasFocusTask: Int? = null
     private var releaseCanvasFocus: (() -> Unit)? = null
@@ -471,6 +471,7 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         pendingMountFocus = null
         focusFrame?.let(window::cancelAnimationFrame)
         focusFrame = null
+        automaticFrame = false
         canvasFocusTask?.let(window::clearTimeout)
         canvasFocusTask = null
     }
@@ -478,15 +479,22 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
     private fun whileCurrent(action: () -> Unit): () -> Unit {
         val epoch = focusEpoch
         val generation = scene?.generation
+        val revocation = scene?.host?.revocationGeneration
         return {
-            if (alive && epoch == focusEpoch && generation == scene?.generation) action()
+            if (alive && epoch == focusEpoch && generation == scene?.generation &&
+                revocation == scene?.host?.revocationGeneration
+            ) action()
         }
     }
 
     fun rememberCanvasForRelease(input: HTMLTextAreaElement) {
         deactivate()
         val canvas = editorCanvas(input) ?: return
-        releaseCanvasFocus = { restoreReleasedEditorCanvas(canvas, input) }
+        val revocation = scene?.host?.revocationGeneration
+        releaseCanvasFocus = {
+            if (input.isConnected) editorMicrotask { restoreReleasedEditorCanvas(canvas, input, scene, revocation) }
+            else restoreReleasedEditorCanvas(canvas, input, scene, revocation)
+        }
     }
 
     fun nativeBlur(input: HTMLTextAreaElement, windowFocused: Boolean = document.hasFocus(), clearFocus: () -> Unit) {
@@ -494,6 +502,11 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         deactivate()
         // An inactive window can still own the editor and its IME selection.
         if (!windowFocused && input.nativeFocused()) return
+        if (escapedToPage(deepActiveElement())) {
+            editorMicrotask {
+                if (alive && input.isConnected && !input.nativeFocused()) releaseCanvasFocus = null
+            }
+        } else if (input.isConnected && !input.nativeFocused()) releaseCanvasFocus = null
         if (!composeFocused) return
         // A page-local focus transfer finishes after blur. Never clear its new owner.
         editorMicrotask(whileCurrent {
@@ -509,15 +522,26 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         focusBinding?.invoke(focused)
     }
 
+    private fun restoreConnectedCanvas(input: HTMLTextAreaElement, revocation: Long?) {
+        if (alive && !composeFocused && input.isConnected && deepActiveElement() === input &&
+            scene.canReleaseEditor(revocation)
+        ) editorCanvas(input)?.let(::focusWithoutScroll)
+    }
+
+    fun transferFocus(input: HTMLTextAreaElement, move: () -> Boolean): Boolean {
+        val revocation = scene?.host?.revocationGeneration
+        val wasFocused = composeFocused
+        return move().also { if (it && wasFocused) restoreConnectedCanvas(input, revocation) }
+    }
+
     fun restoreCanvasAfterFocusChange(input: HTMLTextAreaElement) {
         if (!alive || !input.nativeFocused() || !document.hasFocus()) return
         canvasFocusTask?.let(window::clearTimeout)
-        val restore = whileCurrent {
-            if (!composeFocused && input.nativeFocused() && document.hasFocus()) input.focusCanvas()
-        }
+        val epoch = focusEpoch
+        val revocation = scene?.host?.revocationGeneration
         canvasFocusTask = window.setTimeout({
             canvasFocusTask = null
-            restore()
+            if (epoch == focusEpoch) restoreConnectedCanvas(input, revocation)
             null
         }, 0)
     }
@@ -570,7 +594,10 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
                     }, 0)
                 }
                 publish(input, change, policy.multiline)
-                submit(input.value, input.activeCursor())
+                transferFocus(input) {
+                    submit(input.value, input.activeCursor())
+                    !composeFocused
+                }
             }
         }
     }
@@ -593,10 +620,11 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
                 input.scrollHeight, input.clientHeight,
             )
         ) return false
-        val moved = moveFocus(if (event.key == "ArrowUp") FocusDirection.Up else FocusDirection.Down)
+        val moved = transferFocus(input) {
+            moveFocus(if (event.key == "ArrowUp") FocusDirection.Up else FocusDirection.Down)
+        }
         if (moved) {
             event.preventDefault()
-            if (input.nativeFocused()) input.focusCanvas()
         }
         return moved
     }
@@ -630,6 +658,11 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
 
     fun focus(input: HTMLTextAreaElement, requested: Boolean) {
         if (!alive) return
+        if (!requested && automaticFrame) {
+            focusFrame?.let(window::cancelAnimationFrame)
+            focusFrame = null
+            automaticFrame = false
+        }
         if (awaitingNativeMount && !input.disabled) {
             // HtmlElementView may finish placement after the frame requested by the
             // Compose focus callback. Retry the same request, never mint a newer intent.
@@ -655,6 +688,7 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
 
     private fun scheduleNativeFocus(input: HTMLTextAreaElement) {
         val previous = deepActiveElement()
+        val previousInApp = previous == null || escapedToPage(previous) || scene?.host?.browser?.inApp(previous) == true
         val windowFocused = document.hasFocus()
         val explicit = composeFocused
         val request = whileCurrent {
@@ -662,9 +696,9 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
             // ComposeViewport can acquire its own canvas between the initial SideEffect
             // and attachment of the HTML leaf. A different input always wins.
             val sameOwner = active === previous || explicit && active != null &&
-                (previous === document.body || previous == null) && active === editorCanvas(input)
+                previousInApp && active === editorCanvas(input)
             if (input.isConnected && !input.disabled && (!windowFocused || document.hasFocus()) &&
-                scene?.isTop != false && scene?.host?.browser?.hostAllowsProjection != false &&
+                scene?.isTop != false && scene?.enabled != false && scene?.host?.browser?.hostAllowsProjection != false &&
                 sameOwner
             ) {
                 focusWithoutScroll(input)
@@ -674,8 +708,10 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
             }
         }
         if (explicit) pendingMountFocus = request
+        automaticFrame = !explicit
         focusFrame = window.requestAnimationFrame {
             focusFrame = null
+            automaticFrame = false
             request()
         }
     }
@@ -853,9 +889,14 @@ private fun editorCanvas(input: HTMLElement): HTMLElement? = js("""{
     return null;
 }""")
 
-private fun restoreReleasedEditorCanvas(canvas: HTMLElement, input: HTMLTextAreaElement) {
-    if (document.hasFocus() && canvas.isConnected &&
-        (input.nativeFocused() || deepActiveElement() === document.body)
+private fun SceneFocusScope?.canReleaseEditor(revocation: Long?): Boolean =
+    this != null && isTop && enabled && host.revocationGeneration == revocation && host.browser?.viewportReady == true
+
+private fun restoreReleasedEditorCanvas(
+    canvas: HTMLElement, input: HTMLTextAreaElement, scene: SceneFocusScope?, revocation: Long?,
+) {
+    if (scene.canReleaseEditor(revocation) && canvas.isConnected && !input.isConnected &&
+        escapedToPage(deepActiveElement())
     ) {
         focusWithoutScroll(canvas)
     }

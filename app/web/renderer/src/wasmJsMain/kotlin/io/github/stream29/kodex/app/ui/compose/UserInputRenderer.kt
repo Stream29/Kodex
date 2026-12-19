@@ -1,6 +1,9 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
@@ -21,6 +24,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
@@ -37,45 +45,80 @@ import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.agent.*
 
 @Composable
-internal fun rememberComposeUserInputRenderer(): UserInputRenderer = remember { ComposeUserInputRenderer() }
+internal fun rememberComposeUserInputRenderer(
+    ownership: WebAskFocus? = null,
+): UserInputRenderer = remember(ownership) { ComposeUserInputRenderer(ownership) }
 
-private class ComposeUserInputRenderer : UserInputRenderer {
+private class ComposeUserInputRenderer(private val ownership: WebAskFocus?) : UserInputRenderer {
     @Composable
     override fun Frame(
-        askId: AskId, questionCount: Int, initialFocus: UserInputFocusTarget?,
+        askId: AskId, askInstanceId: Long, questionCount: Int, initialFocus: UserInputFocusTarget?,
+        currentEditableRevision: () -> Long?,
         content: @Composable (UserInputRenderScope) -> Unit,
     ) {
-        key(askId) {
+        key(askId, askInstanceId) {
+            val scene = LocalSceneFocusScope.current
+            val obscured by rememberUpdatedState(isUiEditorObscured())
+            val revision by rememberUpdatedState(currentEditableRevision)
             val freeForms = List(questionCount) { rememberUiEditorFocusHandle() }
-            val focus = remember(questionCount) { ComposeUserInputFocus(freeForms, initialFocus) }
-            val controls = remember(focus) { ComposeUserInputScope(focus) }
+            val focus = remember(questionCount, scene) {
+                ComposeUserInputFocus(freeForms, initialFocus, scene, { revision() }, { obscured })
+            }
+            val controls = remember(focus, ownership) { ComposeUserInputScope(focus, ownership) }
             Column(
                 Modifier.fillMaxWidth().heightIn(max = 600.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) { content(controls) }
-            val pending = focus.pending
-            if (pending != null) LaunchedEffect(focus, pending) {
-                withFrameNanos { }
-                if (focus.pending == pending) {
-                    focus.pending = null
-                    focus.tryFocus(pending)
+            if (obscured) SideEffect { focus.pending = null }
+            val req = focus.pending
+            if (req != null) LaunchedEffect(focus, req) {
+                for (frame in 1..3) {
+                    withFrameNanos { }
+                    if (!focus.retry(req)) break
                 }
+                if (focus.pending === req) focus.pending = null
             }
         }
     }
 }
 
-@Stable
-private class ComposeUserInputFocus(
+internal class PendingFocusRequest(
+    val target: UserInputFocusTarget, val revision: Long, val generation: Long?, val revocation: Long?,
+)
+
+internal class ComposeUserInputFocus(
     val freeForms: List<UiEditorFocusHandle>,
     initial: UserInputFocusTarget?,
+    private val scene: SceneFocusScope?,
+    private val revision: () -> Long?,
+    private val obscured: () -> Boolean,
 ) {
     val options = List(freeForms.size) { FocusRequester() }
     val submit = FocusRequester()
-    var pending by mutableStateOf(initial)
+    var pending by mutableStateOf(initial?.let(::capture))
+
+    private fun capture(target: UserInputFocusTarget): PendingFocusRequest? {
+        val current = revision() ?: return null
+        if (obscured()) return null
+        // The root's Attach effect may commit just after this initial composition.
+        val enteringRoot = scene?.root == true && scene.host.top == null
+        val offset = if (enteringRoot) 1L else 0L
+        return PendingFocusRequest(target, current, scene?.let { it.generation + offset },
+            scene?.let { it.host.revocationGeneration + offset })
+    }
+
+    private fun active(req: PendingFocusRequest): Boolean =
+        !obscured() && (scene == null || scene.isTop && scene.enabled &&
+            scene.host.browser?.hostAllowsProjection != false &&
+            scene.generation == req.generation && scene.host.revocationGeneration == req.revocation)
+
+    fun retry(req: PendingFocusRequest): Boolean =
+        pending === req && revision() == req.revision && active(req) && !tryFocus(req.target)
 
     fun request(target: UserInputFocusTarget) {
-        pending = if (tryFocus(target) || target is UserInputFocusTarget.Option) null else target
+        val req = capture(target)
+        pending = req
+        if (req != null && active(req) && tryFocus(target) && pending === req) pending = null
     }
 
     fun tryFocus(target: UserInputFocusTarget): Boolean = when (target) {
@@ -91,7 +134,9 @@ private fun FocusRequester.tryRequest(): Boolean = try {
     false
 }
 
-private class ComposeUserInputScope(private val focus: ComposeUserInputFocus) : UserInputRenderScope {
+private class ComposeUserInputScope(
+    private val focus: ComposeUserInputFocus, private val ownership: WebAskFocus?,
+) : UserInputRenderScope {
     override fun requestFocus(target: UserInputFocusTarget) = focus.request(target)
     override fun question(index: Int, questionId: String): UserInputQuestionRenderer =
         ComposeUserInputQuestion(questionId, focus.options[index], focus.freeForms[index])
@@ -99,7 +144,9 @@ private class ComposeUserInputScope(private val focus: ComposeUserInputFocus) : 
     override fun Failure(message: String) { UiText(message, UiTextRole.Error) }
     @Composable
     override fun Submit(label: String, enabled: Boolean, onClick: () -> Unit) {
-        CompactSubmitAction(label, enabled, Modifier.focusRequester(focus.submit), onClick)
+        CompactSubmitAction(label, enabled, Modifier.focusRequester(focus.submit).revealWhenFocused()) {
+            ownership?.submit(onClick) ?: onClick()
+        }
     }
 }
 
@@ -107,13 +154,14 @@ private class ComposeUserInputScope(private val focus: ComposeUserInputFocus) : 
 internal fun CompactSubmitAction(label: String, enabled: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val admitted by rememberUpdatedState(enabled)
     val invoke by rememberUpdatedState(onClick)
-    val (focus, border) = kodexFocusBorder(enabled, FocusRingTone.OnPrimary)
+    val shape = RoundedCornerShape(4.dp)
+    val (focus, border) = kodexFocusBorder(enabled, FocusRingTone.OnPrimary, primaryShape = shape)
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 32.dp) {
         Button(
             onClick = { if (admitted) invoke() },
             modifier = modifier.then(focus).defaultMinSize(minWidth = 32.dp, minHeight = 32.dp),
             enabled = enabled,
-            shape = RoundedCornerShape(4.dp),
+            shape = shape,
             border = border,
             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
         ) { Text(label) }
@@ -142,7 +190,7 @@ private class ComposeUserInputQuestion(
     ) {
         val label = "Answer for $questionId"
         WithUiEditorFocus(freeFormFocus) {
-            Box(Modifier.fillMaxWidth().height(56.dp)) {
+            Box(Modifier.fillMaxWidth().height(56.dp).revealWhenFocused(group = true).focusGroup()) {
                 if (isSecret) {
                     val requester = remember { FocusRequester() }
                     val interactive = enabled && !isUiEditorObscured()
@@ -215,6 +263,21 @@ private fun UserInputPasswordField(
 }
 
 @Composable
+private fun Modifier.revealWhenFocused(group: Boolean = false, topHeight: Float? = null): Modifier {
+    val requester = remember { BringIntoViewRequester() }
+    var focused by remember { mutableStateOf(false) }
+    var bounds by remember { mutableStateOf(IntSize.Zero) }
+    if (focused) LaunchedEffect(requester, topHeight, bounds) {
+        withFrameNanos { }
+        if (focused) requester.bringIntoView(topHeight?.let {
+            Rect(0f, 0f, bounds.width.toFloat(), minOf(it, bounds.height.toFloat()))
+        })
+    }
+    return bringIntoViewRequester(requester).onSizeChanged { bounds = it }
+        .onFocusChanged { focused = if (group) it.hasFocus else it.isFocused }
+}
+
+@Composable
 internal fun UserInputChoiceRow(
     label: String, description: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -238,14 +301,18 @@ internal fun UserInputChoiceRow(
         } else {
             Modifier.selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = { if (admitted) invoke() })
         }
+        val lineHeight = MaterialTheme.typography.bodyMedium.lineHeight
+        val firstLine = with(LocalDensity.current) { lineHeight.toDp().coerceAtLeast(16.dp) }
+        val topHeight = with(LocalDensity.current) { (firstLine + 8.dp).coerceAtMost(280.dp).toPx() }
         Row(
-            modifier.fillMaxWidth().heightIn(min = 32.dp).kodexFocusRing(shape, enabled).then(selection)
+            modifier.fillMaxWidth().heightIn(min = 32.dp).revealWhenFocused(topHeight = topHeight)
+                .kodexFocusRing(shape, enabled).then(selection)
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Top,
         ) {
             val indicator = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = .38f)
-            Canvas(Modifier.size(16.dp)) {
+            Canvas(Modifier.padding(top = (firstLine - 16.dp) / 2).size(16.dp)) {
                 val margin = 1.dp.toPx()
                 if (multiSelect) {
                     drawRect(indicator, Offset(margin, margin), Size(size.width - 2 * margin, size.height - 2 * margin),

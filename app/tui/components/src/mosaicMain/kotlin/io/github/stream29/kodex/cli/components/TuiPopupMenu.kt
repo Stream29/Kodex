@@ -238,6 +238,7 @@ public actual fun BoxScope.TuiPopupMenu(
     val entries = TuiPopupMenuScopeImpl().apply(content).entries.toList()
     requireUniqueKeys(entries)
     if (entries.isEmpty()) return
+    TrackInteractiveOverlay()
 
     TuiPopupMenuLevel(
         anchor = anchor,

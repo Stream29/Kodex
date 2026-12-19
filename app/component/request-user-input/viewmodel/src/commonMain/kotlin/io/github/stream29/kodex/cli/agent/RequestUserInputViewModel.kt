@@ -212,6 +212,7 @@ internal class RequestUserInputViewModelImpl(
                 arguments = entry.questions,
                 expectedEpoch = update.revertClock,
                 revision = nextPendingRevision,
+                instanceId = nextPendingRevision,
             )
         } ?: RequestUserInputState.Idle
     }

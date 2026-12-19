@@ -1,8 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.*
 import com.jakewharton.mosaic.focus.FocusRequester
 import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.width
@@ -42,6 +40,7 @@ public actual fun AgentRuntimeScreen(
     AgentPageContent(
         viewModel, newLineKey,
         MosaicAgentPageRenderer(
+            agent = viewModel,
             columns = columns,
             rows = rows,
             dropdowns = dropdowns,
@@ -57,6 +56,7 @@ public actual fun AgentRuntimeScreen(
 }
 
 private class MosaicAgentPageRenderer(
+    private val agent: AgentViewModel,
     private val columns: Int,
     private val rows: Int,
     dropdowns: RuntimeConfigurationDropdowns,
@@ -76,15 +76,87 @@ private class MosaicAgentPageRenderer(
     @Composable
     override fun Frame(inputs: AgentPageMeasureInputs, content: @Composable (AgentPageRenderScope) -> Unit) {
         val layout = measureAgentPage(inputs, columns, rows, runtimeState, executionUnavailable)
+        val requester = composerFocusRequester ?: remember { FocusRequester() }
+        val hasInput by rememberUpdatedState(layout.composerInputRows > 0)
+        var mountedAsk by remember { mutableStateOf<MosaicAskFocus?>(null) }
+        var lastDepartedAsk by remember { mutableStateOf<MosaicAskFocus?>(null) }
+        LaunchedEffect(mountedAsk) {
+            if (mountedAsk != null) return@LaunchedEffect
+            val departed = lastDepartedAsk ?: return@LaunchedEffect
+            withFrameNanos { }
+            if (mountedAsk == null && lastDepartedAsk === departed) {
+                lastDepartedAsk = null
+                val composer = agent.composer.state.value
+                if (hasInput && agent.coreSync.value == AgentCoreSyncState.Ready &&
+                    composer.lifecycle == ComposerLifecycle.Open && composer.submission !is ComposerSubmissionState.Submitting &&
+                    departed.canReturn()
+                ) {
+                    requester.requestFocus()
+                }
+            }
+        }
         val slots = MosaicAgentPageScope(
-            columns, layout, onOpenHistoryEntryContextMenu, composerFocusRequester, historyViewState,
+            columns, layout, onOpenHistoryEntryContextMenu, requester, historyViewState,
             inputs.providerSelectionRequired,
+            mount = { ask ->
+                mountedAsk = ask
+                lastDepartedAsk = null
+            },
+            unmount = { ask ->
+                if (mountedAsk === ask) {
+                    lastDepartedAsk = ask.takeIf { it.depart() }
+                    mountedAsk = null
+                }
+            },
         )
         val actionWidths = agentStatusActionWidths(inputs.turnState, inputs.idleControls)
         CompositionLocalProvider(LocalStatusMetricsActionWidths provides actionWidths) {
             Column(Modifier.width(columns).height(rows)) { content(slots) }
         }
     }
+}
+
+internal class MosaicAskFocus(
+    private val host: TuiPopupHostInteractionState?,
+    private val live: () -> RequestUserInputState,
+) {
+    private val generation get() = host?.interactionGeneration ?: 0L
+    private val uncovered get() = host == null || host.activeInteractiveOverlays == 0
+    private var formHasFocus = false
+    private var editableFocus = false
+    private var frozen = false
+    private var armedGeneration: Long? = null
+
+    fun focusChanged(focused: Boolean) {
+        formHasFocus = focused
+        if ((live() as? RequestUserInputState.Pending)?.canEdit == true) editableFocus = focused && uncovered
+    }
+
+    fun update(editable: Boolean) {
+        if (editable == !frozen) return
+        if (editable) {
+            armedGeneration = null
+            editableFocus = formHasFocus && uncovered
+        } else if (editableFocus && uncovered) armedGeneration = generation
+        frozen = !editable
+    }
+
+    fun submit(click: () -> Unit) {
+        if (!uncovered || (live() as? RequestUserInputState.Pending)?.canSubmit != true) return
+        frozen = true
+        armedGeneration = generation
+        click()
+        if ((live() as? RequestUserInputState.Pending)?.canEdit == true) update(true)
+    }
+
+    fun depart(): Boolean {
+        if (!uncovered || live() !== RequestUserInputState.Idle) return false
+        if (!frozen && editableFocus) armedGeneration = generation
+        return armedGeneration != null
+    }
+
+    fun canReturn(): Boolean =
+        uncovered && armedGeneration == generation && live() === RequestUserInputState.Idle
 }
 
 private class MosaicAgentPageScope(
@@ -94,6 +166,8 @@ private class MosaicAgentPageScope(
     private val composerFocusRequester: FocusRequester?,
     private val historyViewState: AgentHistoryViewState,
     private val providerSelectionRequired: Boolean,
+    private val mount: (MosaicAskFocus) -> Unit,
+    private val unmount: (MosaicAskFocus) -> Unit,
 ) : AgentPageRenderScope {
     @Composable
     override fun History(viewModel: AgentHistoryViewModel, canEdit: Boolean) {
@@ -107,7 +181,18 @@ private class MosaicAgentPageScope(
 
     @Composable
     override fun UserInput(viewModel: RequestUserInputViewModel, state: RequestUserInputState.Pending) {
-        if (layout.toolRows > 0) RequestUserInputPanel(viewModel, state, columns, layout.toolRows)
+        if (layout.toolRows > 0) {
+            val host = currentTuiPopupHostInteractionState()
+            val ask = remember(viewModel, state.askId, state.expectedEpoch, state.instanceId, host) {
+                MosaicAskFocus(host) { viewModel.state.value }
+            }
+            DisposableEffect(ask) {
+                mount(ask)
+                onDispose { unmount(ask) }
+            }
+            SideEffect { ask.update(state.canEdit) }
+            RequestUserInputPanel(viewModel, state, columns, layout.toolRows, ask)
+        }
     }
 
     @Composable
@@ -134,6 +219,7 @@ private class MosaicAgentPageScope(
 
 internal data class AgentPageLayout(
     val historyRows: Int, val composerRows: Int, val toolRows: Int, val steerLines: List<String>,
+    val composerInputRows: Int,
 )
 
 internal fun measureAgentPage(
@@ -186,6 +272,7 @@ internal fun measureAgentPage(
     return AgentPageLayout(
         historyRows = (composerAndHistoryRows - composerInputRows).coerceAtLeast(0),
         composerRows = composerInputRows + composerFailureRows,
+        composerInputRows = composerInputRows,
         toolRows = toolRows,
         steerLines = steerLines,
     )

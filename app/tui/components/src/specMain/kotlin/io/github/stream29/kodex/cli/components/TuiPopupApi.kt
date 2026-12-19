@@ -224,3 +224,15 @@ public expect fun BoxScope.TuiContextMenu(
     modifier: Modifier = Modifier,
     content: TuiPopupMenuScope.() -> Unit,
 ): Unit
+
+/** Live interaction counters for deferred focus decisions inside one terminal host. */
+public interface TuiPopupHostInteractionState {
+    /** Advances on input, focus acquisition and interactive overlay entry. */
+    public val interactionGeneration: Long
+    /** Number of current dialog and menu groups, excluding hover popups. */
+    public val activeInteractiveOverlays: Int
+}
+
+/** Returns the closest popup host's interaction state, or null outside a host. */
+@Composable
+public expect fun currentTuiPopupHostInteractionState(): TuiPopupHostInteractionState?

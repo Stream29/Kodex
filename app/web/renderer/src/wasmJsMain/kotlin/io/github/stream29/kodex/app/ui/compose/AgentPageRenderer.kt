@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,6 +31,8 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationSta
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.ui.LocalBrowserEditorSendHint
 import io.github.stream29.kodex.app.ui.UiEditorFocusHandle
+import io.github.stream29.kodex.app.ui.isUiEditorObscured
+import io.github.stream29.kodex.app.ui.rememberUiEditorFocusHandle
 import io.github.stream29.kodex.cli.agent.*
 import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.history.AgentHistoryContent
@@ -91,6 +95,29 @@ private class ComposeAgentPageRenderer(
 ) : AgentPageRenderer {
     @Composable
     override fun Frame(inputs: AgentPageMeasureInputs, content: @Composable (AgentPageRenderScope) -> Unit) {
+        val handle = composerFocus ?: rememberUiEditorFocusHandle()
+        val scene = LocalSceneFocusScope.current
+        val obscured by rememberUpdatedState(isUiEditorObscured())
+        val ready by rememberUpdatedState(inputs.coreSync == AgentCoreSyncState.Ready)
+        var mountedAsk by remember { mutableStateOf<WebAskFocus?>(null) }
+        var lastDepartedAsk by remember { mutableStateOf<WebAskFocus?>(null) }
+        if (obscured || !ready) SideEffect {
+            mountedAsk?.revoke()
+            lastDepartedAsk = null
+        }
+        LaunchedEffect(mountedAsk) {
+            if (mountedAsk != null) return@LaunchedEffect
+            val departed = lastDepartedAsk ?: return@LaunchedEffect
+            withFrameNanos { }
+            if (mountedAsk == null && lastDepartedAsk === departed) {
+                lastDepartedAsk = null
+                val composer = agent?.composer?.state?.value ?: inputs.composer
+                if (ready && !obscured && (agent == null || agent.coreSync.value == AgentCoreSyncState.Ready) &&
+                    composer.lifecycle == ComposerLifecycle.Open && composer.submission !is ComposerSubmissionState.Submitting &&
+                    departed.canReturn() && scene?.host?.browser?.allowsRecovery != false
+                ) handle.requestFocus()
+            }
+        }
         ComposeSessionPageLayout(
             description = "Agent page",
             header = {
@@ -112,7 +139,17 @@ private class ComposeAgentPageRenderer(
                     onCancel = onCancel.value,
                     historyState = historyState,
                     onOpenHistoryContextMenu = onOpenHistoryContextMenu,
-                    composerFocus = composerFocus,
+                    composerFocus = handle,
+                    mount = { ask ->
+                        mountedAsk = ask
+                        lastDepartedAsk = null
+                    },
+                    unmount = { ask ->
+                        if (mountedAsk === ask) {
+                            lastDepartedAsk = ask.takeIf { it.depart() }
+                            mountedAsk = null
+                        }
+                    },
                     onOpenStreamingHistoryContextMenu = onOpenStreamingHistoryContextMenu,
                 ),
             )
@@ -166,6 +203,68 @@ internal fun ComposeSessionPageLayout(
     }
 }
 
+internal class WebAskFocus(
+    private val scene: SceneFocusScope?,
+    private val live: () -> RequestUserInputState,
+) {
+    private val generation get() = scene?.generation ?: 0L
+    private val revocation get() = scene?.host?.revocationGeneration ?: 0L
+    private var editableRevocation: Long? = null
+    private var armedGeneration: Long? = null
+    private var armedRevocation: Long? = null
+    private var formHasFocus = false
+    private var frozen = false
+
+    fun revoke() {
+        editableRevocation = null
+        armedGeneration = null
+        armedRevocation = null
+    }
+
+    fun focusChanged(focused: Boolean) {
+        formHasFocus = focused
+        val current = live() as? RequestUserInputState.Pending ?: return
+        if (!current.canEdit) return
+        editableRevocation = if (focused) revocation else null
+    }
+
+    fun update(editable: Boolean) {
+        if (editable == !frozen) return
+        if (editable) {
+            revoke()
+            if (formHasFocus) editableRevocation = revocation
+        } else if (editableRevocation == revocation) arm()
+        frozen = !editable
+    }
+
+    private fun arm() {
+        armedGeneration = generation
+        armedRevocation = revocation
+        frozen = true
+    }
+
+    fun submit(click: () -> Unit) {
+        if ((live() as? RequestUserInputState.Pending)?.canSubmit != true) return
+        if (scene == null || scene.isTop && scene.enabled && scene.host.browser?.hostAllowsProjection != false) arm()
+        click()
+        if ((live() as? RequestUserInputState.Pending)?.canEdit == true) update(true)
+    }
+
+    fun depart(): Boolean {
+        if (live() !== RequestUserInputState.Idle) return false
+        if (!frozen && editableRevocation == revocation) arm()
+        return armedGeneration != null
+    }
+
+    fun canReturn(): Boolean {
+        val armed = armedGeneration ?: return false
+        val unchanged = generation == armed || scene != null &&
+            scene.autoRecoveryFromGeneration == armed && scene.autoRecoveryToGeneration == generation
+        return unchanged && armedRevocation == revocation && live() === RequestUserInputState.Idle &&
+            (scene == null || scene.isTop && scene.enabled)
+    }
+}
+
 private class ComposeAgentPageScope(
     private val inputs: AgentPageMeasureInputs,
     private val agent: AgentViewModel?,
@@ -173,6 +272,8 @@ private class ComposeAgentPageScope(
     private val historyState: ComposeHistoryViewState,
     private val onOpenHistoryContextMenu: ((Long, Int, HistoryItemViewModel, ApplicationHistoryMenuPlacement) -> Unit)?,
     private val composerFocus: UiEditorFocusHandle?,
+    private val mount: (WebAskFocus) -> Unit,
+    private val unmount: (WebAskFocus) -> Unit,
     private val onOpenStreamingHistoryContextMenu: ((Long, HistoryStreamingItem.Output, ApplicationHistoryMenuPlacement) -> Unit)?,
 ) : AgentPageRenderScope {
     @Composable
@@ -186,8 +287,17 @@ private class ComposeAgentPageScope(
 
     @Composable
     override fun UserInput(viewModel: RequestUserInputViewModel, state: RequestUserInputState.Pending) {
-        Box(Modifier.fillMaxWidth().heightIn(max = 280.dp)) {
-            RequestUserInputContent(viewModel, state, rememberComposeUserInputRenderer())
+        val scene = LocalSceneFocusScope.current
+        val ask = remember(viewModel, state.askId, state.expectedEpoch, state.instanceId, scene) {
+            WebAskFocus(scene) { viewModel.state.value }
+        }
+        DisposableEffect(ask) {
+            mount(ask)
+            onDispose { unmount(ask) }
+        }
+        SideEffect { ask.update(state.canEdit) }
+        Box(Modifier.fillMaxWidth().heightIn(max = 280.dp).onFocusChanged { ask.focusChanged(it.hasFocus) }.focusGroup()) {
+            RequestUserInputContent(viewModel, state, rememberComposeUserInputRenderer(ask))
         }
     }
 

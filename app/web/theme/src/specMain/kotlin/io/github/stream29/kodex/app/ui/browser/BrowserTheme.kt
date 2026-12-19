@@ -1,7 +1,15 @@
 package io.github.stream29.kodex.app.ui.browser
 
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
+
+/** Adjacent focus strokes contrasting with the surrounding surface and primary fill, respectively. */
+public data class BrowserPrimaryFocusColors(public val outer: Color, public val inner: Color)
+
+/** Contrast pair for the current browser theme. */
+@Composable
+public expect fun browserPrimaryFocusColors(): BrowserPrimaryFocusColors
 
 /** Browser theme with packaged MiSans VF and glyph fallbacks; mounts content only after fonts are ready. */
 @Composable
