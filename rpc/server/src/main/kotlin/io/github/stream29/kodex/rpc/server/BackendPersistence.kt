@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.environment.host.EnvironmentChannel
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
@@ -18,8 +19,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
-import io.github.stream29.kodex.rpc.models.DirectoryQuery
-import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.awaitCancellation
@@ -77,13 +76,8 @@ public interface BackendPersistence {
 
     public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? = null
 
-    public suspend fun validateEnvironmentDirectory(
-        environmentId: String,
-        query: DirectoryQuery,
-    ): DirectoryValidationResult? = null
-
-    /** Live daemon operations supplied by the hosting backend; no local filesystem fallback. */
-    public val environmentFiles: BackendEnvironmentFiles? get() = null
+    /** Resolves the current runtime for each operation; no local filesystem fallback. */
+    public val environmentChannel: EnvironmentChannel? get() = null
 
     /** Per-environment shell catalog operations supplied by the hosting backend. */
     public val environmentShells: BackendEnvironmentShells? get() = null

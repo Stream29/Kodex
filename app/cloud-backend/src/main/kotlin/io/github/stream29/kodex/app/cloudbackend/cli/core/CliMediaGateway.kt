@@ -1,9 +1,9 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
+import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.cloudbackend.EnvironmentConnectionHub
-import io.github.stream29.kodex.app.cloudbackend.RemoteEnvironmentExecutionGateway
-import io.github.stream29.kodex.app.cloudbackend.RemoteExecutionResult
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileReadOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileWriteOutcome
@@ -82,8 +82,8 @@ internal class CliMediaGateway(
 
 internal class DaemonCliMediaFiles(private val hub: EnvironmentConnectionHub) : CliMediaFiles {
     override suspend fun read(target: CliMediaTarget, path: String, maxBytes: Long): ByteArray? {
-        val file = RemoteEnvironmentExecutionGateway(hub, target.environmentId)
-            .readFileBytes(path, maxBytes, target.workingDirectory).requireMediaValue()
+        val file = EnvironmentFileSystem(hub.channel, target.environmentId)
+            .readFile(path, maxBytes, target.workingDirectory).requireMediaValue()
         return when (file.outcome) {
             is FileReadOutcome.Completed -> checkNotNull(file.bytes)
             is FileReadOutcome.TooLarge -> null
@@ -92,12 +92,10 @@ internal class DaemonCliMediaFiles(private val hub: EnvironmentConnectionHub) : 
     }
 
     override suspend fun save(target: CliMediaTarget, homeRelativePath: String, bytes: ByteArray): String {
-        val kodexHome = synchronized(hub.stateLock) {
-            hub.liveSessions[target.environmentId]?.takeIf { !it.closed }?.kodexHome
-        } ?: throw CliMediaFailure("The selected execution environment went offline.", HttpStatusCode.ServiceUnavailable)
+        val kodexHome = hub.channel.localKodexHome(target.environmentId) ?: throw CliMediaFailure("The selected execution environment went offline.", HttpStatusCode.ServiceUnavailable)
         val path = "${kodexHome.trimEnd('/', '\\')}/$homeRelativePath"
-        return when (val result = RemoteEnvironmentExecutionGateway(hub, target.environmentId)
-            .writeFileBytes(path, bytes, FileWriteCondition.CreateNew, createParents = true).requireMediaValue()) {
+        return when (val result = EnvironmentFileSystem(hub.channel, target.environmentId)
+            .writeFile(path, bytes, FileWriteCondition.CreateNew, createParents = true).requireMediaValue()) {
             is FileWriteOutcome.Written -> result.stat.canonicalPath
             is FileWriteOutcome.Conflict -> throw CliMediaFailure("Could not create media file: ${result.reason}.", HttpStatusCode.Conflict)
         }

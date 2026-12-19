@@ -94,7 +94,7 @@ internal fun Routing.installCloudHttpRoutes(
                 HealthzResponse(
                     status = "ok",
                     businessProtocol = protocolVersion,
-                    backendInstanceId = activeHub.backendInstanceId.value,
+                    backendInstanceId = activeHub.channel.backendInstanceId.value,
                 ),
             )
         }
@@ -149,7 +149,7 @@ internal fun Routing.installCloudHttpRoutes(
                 authenticated = principal != null,
                 businessProtocol = protocolVersion,
                 tokenLabel = principal?.label,
-                backendInstanceId = activeHub.backendInstanceId.value.takeIf { principal != null },
+                backendInstanceId = activeHub.channel.backendInstanceId.value.takeIf { principal != null },
                 setupRequired = admin.username == null,
                 passkeyAvailable = admin.passkeyAvailable &&
                     PasskeyRelyingParty.from(resolveEffectiveOrigin(call, config, trustedProxies)) != null,
@@ -162,10 +162,10 @@ internal fun Routing.installCloudHttpRoutes(
         }
 
         installCloudPasswordRoutes(
-            protocolVersion, config, trustedProxies, database, tokenStore, agentCliRegistry, passwordAuth, activeHub.backendInstanceId,
+            protocolVersion, config, trustedProxies, database, tokenStore, agentCliRegistry, passwordAuth, activeHub.channel.backendInstanceId,
         )
         installCloudPasskeyRoutes(
-            protocolVersion, config, trustedProxies, database, tokenStore, agentCliRegistry, passkeyAuth, activeHub.backendInstanceId,
+            protocolVersion, config, trustedProxies, database, tokenStore, agentCliRegistry, passkeyAuth, activeHub.channel.backendInstanceId,
             sharedRedis,
         )
         installCloudDeviceAuthApi(config, trustedProxies, database, tokenStore, agentCliRegistry, deviceAuth)
@@ -208,7 +208,7 @@ internal fun Routing.installCloudHttpRoutes(
                     authenticated = true,
                     businessProtocol = protocolVersion,
                     tokenLabel = record.label,
-                    backendInstanceId = activeHub.backendInstanceId.value,
+                    backendInstanceId = activeHub.channel.backendInstanceId.value,
                 ),
             )
         }

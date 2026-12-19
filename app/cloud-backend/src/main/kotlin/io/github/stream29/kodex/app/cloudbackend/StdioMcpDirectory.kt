@@ -1,10 +1,11 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.StdioMcpDirectoryPort
+import io.github.stream29.kodex.environment.host.StdioMcpSnapshot
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.RemoteStdioMcpState
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -17,28 +18,18 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.Serializable
 import kotlin.time.Duration.Companion.seconds
-
-@Serializable
-internal data class PublishedStdioServer(val commandHash: String, val state: RemoteStdioMcpState?)
-
-@Serializable
-internal data class StdioMcpSnapshot(
-    val generation: ConnectionGeneration,
-    val servers: Map<String, PublishedStdioServer>,
-)
 
 private val logger = KotlinLogging.logger {}
 private const val SnapshotTtlSeconds = 120L
 
 /** The PG generation is never reused. A delayed write or cleanup cannot touch a successor's key. */
-internal class StdioMcpDirectory(private val hub: EnvironmentConnectionHub) {
+internal class StdioMcpDirectory(private val hub: EnvironmentConnectionHub) : StdioMcpDirectoryPort {
     private val prefix = "${hub.namespace.trimEnd(':')}:env:stdio"
     private val changes = "$prefix:changes"
     internal fun key(id: EnvironmentId, generation: ConnectionGeneration) = "$prefix:${id.value}:${generation.value}"
 
-    suspend fun run(
+    override suspend fun run(
         local: StateFlow<Map<EnvironmentId, StdioMcpSnapshot>>,
         wanted: StateFlow<List<EnvironmentId>>,
         publish: (List<EnvironmentId>, Map<EnvironmentId, StdioMcpSnapshot>) -> Unit,

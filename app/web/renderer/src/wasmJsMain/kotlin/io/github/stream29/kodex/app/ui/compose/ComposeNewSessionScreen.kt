@@ -27,7 +27,7 @@ import io.github.stream29.kodex.cli.app.NewSessionDraft
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
-import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
+import io.github.stream29.kodex.env.protocol.formatEnvironmentDirectory
 import kotlinx.browser.document
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
@@ -61,7 +61,7 @@ internal fun ComposeNewSessionScreen(
                     val cwd = viewModel.settings.collectAsState().value.cwd
                     if (cwd != null) {
                         val name = environments.firstOrNull { it.environmentId.value == cwd.environmentId }?.displayName
-                        Text("Selected workspace: ${formatWorkspaceDirectory(name ?: UnknownEnvironmentLabel, cwd.path)}")
+                        Text("Selected workspace: ${formatEnvironmentDirectory(name ?: UnknownEnvironmentLabel, cwd.path)}")
                     }
                     ComposeDaemonOnboarding(viewModel.daemonRegistrationCommand)
                 }

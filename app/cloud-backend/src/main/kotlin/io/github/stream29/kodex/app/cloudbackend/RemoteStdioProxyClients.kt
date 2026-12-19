@@ -1,5 +1,11 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.StdioEnvironmentOffline
+import io.github.stream29.kodex.environment.host.StdioMcpCatalog
+import io.github.stream29.kodex.environment.host.StdioMcpDispatchAdmission
+import io.github.stream29.kodex.environment.host.StdioMcpTarget
+import io.github.stream29.kodex.environment.host.enabledStdioTarget
+import io.github.stream29.kodex.environment.host.formatRemoteCallFailureForAgent
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
@@ -45,19 +51,19 @@ internal class RemoteStdioProxyClients(
         reconcile()
         scope.launch {
             bridge.hubs.collectLatest { hub ->
-                if (hub != null) hub.stdioMcp.runDirectory(StdioMcpDirectory(hub))
+                if (hub != null) hub.channel.stdioMcp.runDirectory(StdioMcpDirectory(hub))
             }
         }
         scope.launch { settings.collect { bridge.refreshStdioSettings(settings) } }
         scope.launch {
-            val runtimes = bridge.hubs.flatMapLatest { it?.stdioMcp?.runtimes ?: flowOf(emptyMap()) }
+            val runtimes = bridge.hubs.flatMapLatest { it?.channel?.stdioMcp?.runtimes ?: flowOf(emptyMap()) }
             combine(settings, runtimes) { _, _ -> Unit }.collect { reconcile() }
         }
     }
 
     private fun reconcile() = synchronized(lock) {
         if (closed) return@synchronized
-        val runtimes = bridge.currentHub()?.stdioMcp?.runtimes?.value.orEmpty()
+        val runtimes = bridge.currentHub()?.channel?.stdioMcp?.runtimes?.value.orEmpty()
         val previous = mutableClients.value
         val next = settings.value.enabledStdioTargets().mapValues { (name, target) ->
             val runtime = runtimes[name]?.takeIf { it.target == target }
@@ -82,23 +88,22 @@ internal class RemoteStdioProxyClients(
         val catalog = client.catalog
         if (hub == null || environmentId == null || catalog == null || client.state.value == McpClientState.Closed ||
             settings.value.mcpServers[client.serverName].enabledStdioTarget() != client.target ||
-            hub.stdioMcp.runtimes.value[client.serverName]?.catalog !== catalog
+            hub.channel.stdioMcp.runtimes.value[client.serverName]?.catalog !== catalog
         ) {
             return RemoteCallState.FailedNotDispatched(
                 NotDispatchedReason.EnvironmentOffline, "The remote MCP environment is unavailable.",
             )
         }
-        return hub.executeDispatchCall(
+        return hub.channel.dispatchCall(
             environmentId = environmentId,
             operation = operation,
             agentId = null,
             callId = null,
             invocationId = null,
-            exactSession = null,
             stdioAdmission = StdioMcpDispatchAdmission(
                 client.serverName, client.target.commandHash, catalog.generation, catalog.remoteGeneration,
             ),
-        ).state
+        )
     }
 
     fun close() {

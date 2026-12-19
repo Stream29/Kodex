@@ -4,7 +4,7 @@ import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstructions
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.env.workspace.QualifiedCwd
+import io.github.stream29.kodex.env.protocol.QualifiedCwd
 
 /** Stable identity metadata for the Agent that owns one context prefix. */
 public data class AgentSessionMeta(

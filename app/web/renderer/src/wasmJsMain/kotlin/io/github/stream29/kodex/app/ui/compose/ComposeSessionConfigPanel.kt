@@ -54,7 +54,7 @@ import io.github.stream29.kodex.cli.runtimeconfiguration.runtimeConfigurationLab
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
-import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
+import io.github.stream29.kodex.env.protocol.formatEnvironmentDirectory
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import kotlinx.coroutines.flow.StateFlow
@@ -93,7 +93,7 @@ internal fun ComposeBuiltInSessionConfigBody(
     val revertLabel = if (stagedWorkspace != null) {
         val committedEnvironment = environments?.collectAsState()?.value
             ?.firstOrNull { it.environmentId.value == settings.cwd.environmentId }
-        "Revert to ${formatWorkspaceDirectory(committedEnvironment.workspaceDisplayName(), settings.cwd.path)}"
+        "Revert to ${formatEnvironmentDirectory(committedEnvironment.workspaceDisplayName(), settings.cwd.path)}"
     } else null
     val metrics = remember(tokenCount, llmRequestMeta, settings.runner, models, providerCatalog, latestResponseTpsSample) {
         agentPageStatusMetrics(tokenCount, settings.runner, models, latestResponseTpsSample, llmRequestMeta, providerCatalog)
@@ -342,11 +342,11 @@ private fun SessionWorkspaceField(
         null -> "Unavailable"
     }
     val buttonColor = if (statusLabel != null) colors.errorContainer.copy(alpha = 0.45f) else colors.surfaceContainer
-    val label = formatWorkspaceDirectory(environmentName, path)
+    val label = formatEnvironmentDirectory(environmentName, path)
     val displayLabel = remember(environmentName, path) {
         val wrapPath = path.replace("/", "/\u200B").replace("\\", "\\\u200B")
         buildAnnotatedString {
-            append(formatWorkspaceDirectory(environmentName, wrapPath))
+            append(formatEnvironmentDirectory(environmentName, wrapPath))
             addStyle(SpanStyle(fontWeight = FontWeight.SemiBold), 0, environmentName.length)
         }
     }
@@ -442,7 +442,7 @@ internal fun ComposeBuiltInSessionHeader(
     val cwd = inputs.settings.cwd
     val envDescriptor = inputs.environment?.takeIf { it.environmentId.value == cwd.environmentId }
     val locationLabel = if (cwd.path.isNotBlank()) {
-        formatWorkspaceDirectory(envDescriptor.workspaceDisplayName(), sidebarDirectoryName(cwd.path))
+        formatEnvironmentDirectory(envDescriptor.workspaceDisplayName(), sidebarDirectoryName(cwd.path))
     } else sessionTitle?.takeIf(String::isNotBlank) ?: "Session"
     val runner = inputs.settings.runner
     val warningDetail = if (inputs.providerSelectionRequired) null else executionWarningDetail(unavailable, runtime)

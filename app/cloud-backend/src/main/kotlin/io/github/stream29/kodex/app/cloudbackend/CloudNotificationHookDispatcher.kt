@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -328,12 +330,12 @@ private suspend fun executeRemoteHook(
     hook: NotificationHook,
     payloadJson: String,
 ) {
-    val gateway = RemoteEnvironmentExecutionGateway(
-        hub = hub,
+    val gateway = EnvironmentFileSystem(
+        hub = hub.channel,
         environmentId = EnvironmentId(hook.environmentId),
         agentId = null, // Never issue or inject AgentCli credentials for hooks.
     )
-    val result = gateway.invokeEnvironmentHook(
+    val result = gateway.invokeHook(
         EnvironmentOperation.InvokeEnvironmentHook(
             hookName = hook.name,
             command = hook.command,

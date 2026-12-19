@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
@@ -80,14 +81,14 @@ internal class CloudExecutionTargetValidator(
         } catch (_: IllegalArgumentException) {
             return Validation.Rejected(SwitchLlmRejection.InvalidWorkspace, "Unknown target environment.")
         }
-        val lock = hub.admissionLockFor(id)
+        val lock = hub.channel.admissionLockFor(id)
         lock.lock()
         var handoff = false
         try {
             val generation = hub.activeGeneration(id)
             val crossEnvironment = cwd.environmentId != previous.cwd.environmentId
-            val validation = validateEnvironmentDirectory(
-                hub, id.value, DirectoryQuery(cwd.path, if (crossEnvironment) "" else previous.cwd.path),
+            val validation = EnvironmentFileSystem.validateDirectory(
+                hub.channel, id.value, DirectoryQuery(cwd.path, if (crossEnvironment) "" else previous.cwd.path),
                 requireAbsoluteOrHome = crossEnvironment,
             )
             if (validation is DirectoryValidationResult.Failure) {
@@ -99,7 +100,7 @@ internal class CloudExecutionTargetValidator(
                 return Validation.Rejected(reason, "Directory validation failed (${validation.reason}).")
             }
             if (bridge.currentHub() !== hub || generation == null || hub.activeGeneration(id) != generation ||
-                hub.listEnvironments().none { it.environmentId == id && it.status == EnvironmentStatus.Online }
+                hub.channel.inventory.list().none { it.environmentId == id && it.status == EnvironmentStatus.Online }
             ) {
                 return Validation.Rejected(SwitchLlmRejection.TargetUnavailable, "Target environment connection changed.")
             }

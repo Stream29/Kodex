@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.environment.host.RemoteExecutionResult
+import io.github.stream29.kodex.environment.host.protectEnvironmentDiagnostic
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentTransactions
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.backend.http.rejectBusiness
@@ -26,8 +29,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
-import io.github.stream29.kodex.env.workspace.CwdEnvironmentMatch
-import io.github.stream29.kodex.env.workspace.matchEnvironment
+import io.github.stream29.kodex.env.protocol.CwdEnvironmentMatch
+import io.github.stream29.kodex.env.protocol.matchEnvironment
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalDetails
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
@@ -95,7 +98,7 @@ internal class CloudTerminalOperations(
             rejectBusiness(INVALID_REQUEST)
         }
         if (body.timeoutSeconds > 0L && database == null) rejectBusiness(UNAVAILABLE, "Terminal wait requires PostgreSQL.")
-        val descriptor = hub.listEnvironments().resolveEnvironmentDescriptor(body.environmentName, host, requireOnline = true)
+        val descriptor = hub.channel.inventory.list().resolveEnvironmentDescriptor(body.environmentName, host, requireOnline = true)
         val launch = hub.resolveShellLaunch(descriptor.environmentId, body.shell, body.command)
         val resolvedName = body.name?.takeIf { it.isNotBlank() } ?: body.command
 
@@ -209,7 +212,7 @@ internal class CloudTerminalOperations(
             )
         }
 
-        val gateway = RemoteEnvironmentExecutionGateway(hub, descriptor.environmentId, host?.agentId, host?.invocationId)
+        val gateway = EnvironmentFileSystem(hub.channel, descriptor.environmentId, host?.agentId, host?.invocationId)
         val result = gateway.spawnTerminal(
             EnvironmentOperation.SpawnTerminal(
                 terminalId = ref,
@@ -250,13 +253,13 @@ internal class CloudTerminalOperations(
 
     suspend fun list(environmentName: String?, agentId: AgentId? = null) =
         terminalStore.list(
-            environmentName?.let { hub.environments.value.resolveEnvironmentDescriptor(it, null, requireOnline = false).environmentId },
+            environmentName?.let { hub.channel.inventory.environmentsFlow.value.resolveEnvironmentDescriptor(it, null, requireOnline = false).environmentId },
             agentId,
         )
 
     fun observeList(environmentName: String?, agentId: AgentId?) =
         terminalStore.observeList(
-            environmentName?.let { hub.environments.value.resolveEnvironmentDescriptor(it, null, requireOnline = false).environmentId },
+            environmentName?.let { hub.channel.inventory.environmentsFlow.value.resolveEnvironmentDescriptor(it, null, requireOnline = false).environmentId },
             agentId,
         )
 
@@ -288,7 +291,7 @@ internal class CloudTerminalOperations(
             )
         }
         val envId = EnvironmentId(summary.environmentId)
-        val gateway = RemoteEnvironmentExecutionGateway(hub, envId, summary.agentId ?: host?.agentId, host?.invocationId)
+        val gateway = EnvironmentFileSystem(hub.channel, envId, summary.agentId ?: host?.agentId, host?.invocationId)
         val result = gateway.writeTerminal(
             EnvironmentOperation.WriteTerminal(
                 terminalId = ref,
@@ -338,7 +341,7 @@ private suspend fun EnvironmentConnectionHub.dispatchTerminalKill(
     // The dispatcher owns generation selection and cross-replica routing. No local WS check here.
     val diagnostic = try {
         when (val result = withTimeoutOrNull(BestEffortKillTimeout) {
-            RemoteEnvironmentExecutionGateway(this@dispatchTerminalKill, environmentId, agentId, invocationId)
+            EnvironmentFileSystem(this@dispatchTerminalKill.channel, environmentId, agentId, invocationId)
                 .killTerminal(EnvironmentOperation.KillTerminal(ref))
         }) {
             is RemoteExecutionResult.Success -> return

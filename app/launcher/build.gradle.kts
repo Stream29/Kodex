@@ -28,7 +28,7 @@ kotlin {
         commonMain {
             kotlin.srcDir(generateLauncherVersion.map { it.outputFile.get().asFile.parentFile })
             dependencies {
-                implementation(project(":env-control-protocol"))
+                implementation(project(":environment-protocol"))
                 implementation(project(":utils-os-environment"))
                 implementation(project(":utils-ktor-client-ext"))
                 implementation(libs.kotlincrypto.sha2)

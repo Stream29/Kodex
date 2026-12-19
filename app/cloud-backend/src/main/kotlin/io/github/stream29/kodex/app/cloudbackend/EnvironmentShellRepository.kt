@@ -253,7 +253,7 @@ internal class CloudEnvironmentShells(
                 BusinessErrorCode.UNAVAILABLE,
                 "Environment hub is unavailable; cannot refresh shells for '${environmentId.value}'.",
             )
-        return when (val outcome = hub.dispatchCall(environmentId, EnvironmentOperation.ProbeShells)) {
+        return when (val outcome = hub.channel.dispatchCall(environmentId, EnvironmentOperation.ProbeShells)) {
             is RemoteCallState.Succeeded -> {
                 val probed = outcome.result as? EnvironmentOperationResult.ShellsProbed
                     ?: throw BusinessRejected(

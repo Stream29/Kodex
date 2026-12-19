@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.rpc.models.AccessDeviceRole
 import io.github.stream29.kodex.rpc.models.AccessDeviceToken
@@ -22,7 +23,7 @@ internal class CloudAccessOperationsImpl(
     private val passwordAuth: CloudPasswordAuth,
     private val rateLimitIp: String,
     private val onTokenRevoked: (String) -> Unit,
-    private val connectStore: CloudEnvironmentConnectStore,
+    private val connectStore: EnvironmentInventory,
     private val backendBaseUrl: String = "",
 ) : CloudAccessOperations {
     override suspend fun listDeviceTokens(): List<AccessDeviceToken> = withContext(tokenStore.ioDispatcher) {
@@ -53,7 +54,7 @@ internal class CloudAccessOperationsImpl(
     }
 
     override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand =
-        connectStore.issueConnectCommand(backendBaseUrl, request)
+        connectStore.createConnectCommand(backendBaseUrl, request)
 
     override suspend fun listPasskeys(): List<AccessPasskey> = withContext(tokenStore.ioDispatcher) {
         passkeyStore.list().map { AccessPasskey(it.id, it.label, it.createdAt, it.lastUsedAt) }

@@ -1,0 +1,401 @@
+package io.github.stream29.kodex.environment.host
+
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.env.protocol.DisconnectReason
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileWriteOutcome
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.ExecutionCallId
+import io.github.stream29.kodex.env.protocol.FileKind
+import io.github.stream29.kodex.env.protocol.FileWriteCondition
+import io.github.stream29.kodex.env.protocol.NotDispatchedReason
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.EnvironmentDirectoryPage
+import io.github.stream29.kodex.rpc.models.EnvironmentEntriesQuery
+import io.github.stream29.kodex.rpc.models.EnvironmentEntriesResult
+import io.github.stream29.kodex.rpc.models.EnvironmentEntry
+import io.github.stream29.kodex.rpc.models.EnvironmentEntryKind
+import io.github.stream29.kodex.rpc.models.EnvironmentFileOpenLocalResult
+import io.github.stream29.kodex.rpc.models.EnvironmentFileQuery
+import io.ktor.utils.io.ByteReadChannel
+
+/**
+ * Session-scoped remote execution gateway strictly bound to one [environmentId].
+ *
+ * Routes all side-effecting tool, filesystem, directory, context-discovery, and environment hook
+ * operations exclusively through [EnvironmentChannel] to the bound Environment Agent.
+ * Explicitly refuses to fall back to the Cloud host's local filesystem or shell.
+ */
+public class EnvironmentFileSystem(
+    public val hub: EnvironmentChannel,
+    public val environmentId: EnvironmentId,
+    public val agentId: AgentId? = null,
+    public val invocationId: String? = null,
+) {
+    public companion object {
+        public fun bind(hub: EnvironmentChannel?, rawId: String): EnvironmentFileSystem {
+            val id = try {
+                EnvironmentId(rawId)
+            } catch (failure: IllegalArgumentException) {
+                rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Invalid environment ID.", cause = failure)
+            }
+            if (hub == null) rejectBusiness(BusinessErrorCode.UNAVAILABLE, "Environment is offline.")
+            return EnvironmentFileSystem(hub, id)
+        }
+
+        public suspend fun validateDirectory(
+            hub: EnvironmentChannel?, environmentId: String, query: DirectoryQuery, requireAbsoluteOrHome: Boolean = false,
+        ): DirectoryValidationResult {
+            if (query.path.isBlank() || '\u0000' in query.path) {
+                return DirectoryValidationResult.Failure(
+                    DirectoryQueryFailure.InvalidPath,
+                    details = "Directory path must not be blank or contain a NUL character.",
+                )
+            }
+            if (hub == null) return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
+            val id = try {
+                EnvironmentId(environmentId)
+            } catch (failure: IllegalArgumentException) {
+                return DirectoryValidationResult.Failure(DirectoryQueryFailure.UnknownEnvironment, details = hub.diagnostics.describe(failure))
+            }
+            return EnvironmentFileSystem(hub, id).validateDirectory(query, requireAbsoluteOrHome)
+        }
+
+        public suspend fun listEntries(
+            hub: EnvironmentChannel?, environmentId: String, query: EnvironmentEntriesQuery, isCurrent: () -> Boolean,
+        ): EnvironmentEntriesResult {
+            val operation = if (query.directoriesOnly) {
+                val validated = validateDirectory(
+                    hub, environmentId, DirectoryQuery(query.directory, query.workingDirectory.orEmpty()), requireAbsoluteOrHome = false,
+                )
+                if (validated is DirectoryValidationResult.Failure) return validated
+                if (!isCurrent()) return DirectoryValidationResult.Failure(
+                    DirectoryQueryFailure.EnvironmentOffline,
+                    details = "Environment connection hub changed after validating the directory.",
+                )
+                EnvironmentOperation.ListDirectory(
+                    (validated as DirectoryValidationResult.Directory).path, directoriesOnly = true, maxEntries = query.maxEntries,
+                )
+            } else EnvironmentOperation.ListDirectory(query.directory, query.workingDirectory, maxEntries = query.maxEntries)
+            val result = bind(hub, environmentId).listDirectory(operation)
+            if (query.directoriesOnly && result is RemoteExecutionResult.Failure) {
+                return DirectoryValidationResult.Failure(result.directoryFailure(), details = result.agentFacingMessage)
+            }
+            val listing = result.requireValue()
+            return EnvironmentDirectoryPage(
+                directory = listing.canonicalPath,
+                parentPath = listing.parentPath,
+                entries = listing.entries.map {
+                    EnvironmentEntry(
+                        name = it.name,
+                        path = it.path,
+                        kind = when (it.kind) {
+                            FileKind.Directory -> EnvironmentEntryKind.Directory
+                            FileKind.File -> EnvironmentEntryKind.File
+                            FileKind.Other -> EnvironmentEntryKind.Other
+                        },
+                        sizeBytes = it.sizeBytes,
+                        isSymlink = it.isSymlink,
+                        readable = it.readable,
+                    )
+                },
+                truncated = listing.truncated,
+                totalCount = listing.totalCount,
+            )
+        }
+    }
+
+    public suspend fun openFileLocally(query: EnvironmentFileQuery): EnvironmentFileOpenLocalResult {
+        val opened = openFileLocally(
+            EnvironmentOperation.OpenFileLocally(query.path, query.workingDirectory),
+        ).requireValue(sideEffecting = true)
+        return EnvironmentFileOpenLocalResult(opened.started, opened.message)
+    }
+
+    private suspend fun validateDirectory(
+        query: DirectoryQuery,
+        requireAbsoluteOrHome: Boolean = false,
+    ): DirectoryValidationResult {
+        val descriptor = hub.inventory.get(environmentId)
+        descriptor.directoryAvailabilityFailure()?.let { return DirectoryValidationResult.Failure(it) }
+        val targetPath = resolveRemoteQueryPath(query, checkNotNull(descriptor).osPlatform, requireAbsoluteOrHome)
+            ?: return DirectoryValidationResult.Failure(
+                DirectoryQueryFailure.InvalidLaunchBase,
+                details = if (requireAbsoluteOrHome) "Changing environments requires an absolute or home-relative path."
+                else "The directory path could not be resolved against the daemon's launch base.",
+            )
+        return when (val result = stat(EnvironmentOperation.StatFile(targetPath))) {
+            is RemoteExecutionResult.Success -> {
+                val validated = result.value
+                val canonical = validated.canonicalPath
+                if (validated.exists && validated.kind == FileKind.Directory && validated.readable) {
+                    DirectoryValidationResult.Directory(canonical)
+                } else {
+                    DirectoryValidationResult.Failure(
+                        reason = DirectoryQueryFailure.NotDirectory,
+                        parentDirectory = validated.nearestExistingAncestor,
+                        details = when {
+                            !validated.exists -> "Path does not exist."
+                            validated.kind != FileKind.Directory -> "Path is not a directory."
+                            else -> "Directory is not readable."
+                        },
+                    )
+                }
+            }
+            is RemoteExecutionResult.Failure ->
+                DirectoryValidationResult.Failure(result.directoryFailure(), details = result.agentFacingMessage)
+        }
+    }
+
+    public suspend fun spawnTerminal(
+        operation: EnvironmentOperation.SpawnTerminal,
+    ): RemoteExecutionResult<EnvironmentOperationResult.SpawnTerminalStarted> = dispatchTyped(operation)
+
+    public suspend fun writeTerminal(
+        operation: EnvironmentOperation.WriteTerminal,
+    ): RemoteExecutionResult<EnvironmentOperationResult.WriteTerminalAccepted> = dispatchTyped(operation)
+
+    public suspend fun killTerminal(
+        operation: EnvironmentOperation.KillTerminal,
+    ): RemoteExecutionResult<EnvironmentOperationResult.KillTerminalAccepted> = dispatchTyped(operation)
+
+    public suspend fun runOneShot(
+        operation: EnvironmentOperation.RunOneShotCommand,
+    ): RemoteExecutionResult<EnvironmentOperationResult.OneShotCommandOutput> = dispatchTyped(operation)
+
+    public suspend fun applyPatch(
+        operation: EnvironmentOperation.ApplyPatch,
+    ): RemoteExecutionResult<EnvironmentOperationResult.PatchApplied> = dispatchTyped(operation)
+
+    public suspend fun stat(
+        operation: EnvironmentOperation.StatFile,
+    ): RemoteExecutionResult<EnvironmentOperationResult.FileStat> = dispatchTyped(operation)
+
+    public suspend fun listDirectory(
+        operation: EnvironmentOperation.ListDirectory,
+    ): RemoteExecutionResult<EnvironmentOperationResult.DirectoryEntries> = dispatchTyped(operation)
+
+    public suspend fun createDirectory(
+        operation: EnvironmentOperation.CreateDirectory,
+    ): RemoteExecutionResult<EnvironmentOperationResult.FileStat> = dispatchTyped(operation)
+
+    public suspend fun moveFile(
+        operation: EnvironmentOperation.MoveFile,
+    ): RemoteExecutionResult<EnvironmentOperationResult.FileStat> = dispatchTyped(operation)
+
+    public suspend fun deleteFile(
+        operation: EnvironmentOperation.DeleteFile,
+    ): RemoteExecutionResult<EnvironmentOperationResult.FileDeleted> = dispatchTyped(operation)
+
+    public suspend fun openFileLocally(
+        operation: EnvironmentOperation.OpenFileLocally,
+    ): RemoteExecutionResult<EnvironmentOperationResult.LocalFileOpened> = dispatchTyped(operation)
+
+    /**
+     * Streams provisional bytes into [sink], which may use its buffer only until it returns.
+     * Commit the result only after this function returns [EnvironmentOperationResult.FileReadOutcome.Completed].
+     */
+    public suspend fun readFileStream(
+        path: String,
+        workingDirectory: String? = null,
+        offset: Long = 0,
+        length: Long? = null,
+        maxBytes: Long? = null,
+        ifMatchSha256: String? = null,
+        sink: suspend (buffer: ByteArray, size: Int) -> Unit,
+    ): RemoteExecutionResult<EnvironmentOperationResult.FileReadOutcome> {
+        require(offset >= 0 && (length == null || length >= 0)) { "Invalid file read range." }
+        return hub.fileTransfers.openReadStream(
+            environmentId = environmentId,
+            maxBytes = listOfNotNull(length, maxBytes).minOrNull(),
+            dispatch = { slot ->
+                dispatchTyped<EnvironmentOperationResult.FileReadOutcome>(
+                    EnvironmentOperation.ReadFile(path, workingDirectory, slot.transferId, offset, length, maxBytes, ifMatchSha256),
+                    slot.callId,
+                )
+            },
+            sink = sink,
+        )
+    }
+
+    public suspend fun readFile(
+        path: String,
+        maxBytes: Long,
+        workingDirectory: String? = null,
+        offset: Long = 0,
+        length: Long? = null,
+        ifMatchSha256: String? = null,
+    ): RemoteExecutionResult<RemoteFileBytes> = hub.fileTransfers.readBytesBounded(maxBytes) { sink ->
+        readFileStream(path, workingDirectory, offset, length, maxBytes, ifMatchSha256, sink)
+    }
+
+    /**
+     * [source] is opened only once the authenticated daemon requests a body; this call owns it.
+     * Supply [contentLength] when known. [maxBytes] is a cap, not proof of a complete download.
+     */
+    public suspend fun writeFileStream(
+        path: String,
+        condition: FileWriteCondition,
+        workingDirectory: String? = null,
+        createParents: Boolean = false,
+        maxBytes: Long? = null,
+        contentLength: Long? = null,
+        source: suspend () -> ByteReadChannel,
+    ): RemoteExecutionResult<EnvironmentOperationResult.FileWriteOutcome> = hub.fileTransfers.openWriteStream(
+        environmentId = environmentId,
+        maxBytes = maxBytes,
+        contentLength = contentLength,
+        dispatch = { slot ->
+            dispatchTyped<EnvironmentOperationResult.FileWriteOutcome>(
+                EnvironmentOperation.WriteFile(path, workingDirectory, slot.transferId, condition, createParents, maxBytes),
+                slot.callId,
+            )
+        },
+        source = source,
+    )
+
+    public suspend fun writeFile(
+        path: String,
+        bytes: ByteArray,
+        condition: FileWriteCondition,
+        workingDirectory: String? = null,
+        createParents: Boolean = false,
+        maxBytes: Long = bytes.size.toLong(),
+    ): RemoteExecutionResult<EnvironmentOperationResult.FileWriteOutcome> = hub.fileTransfers.writeBytes(bytes, maxBytes) { source ->
+        writeFileStream(path, condition, workingDirectory, createParents, maxBytes, bytes.size.toLong(), source)
+    }
+
+    public suspend fun scanContext(
+        operation: EnvironmentOperation.ScanEnvironmentContext,
+    ): RemoteExecutionResult<EnvironmentOperationResult.EnvironmentContextScanned> = dispatchTyped(operation)
+
+    public suspend fun invokeHook(
+        operation: EnvironmentOperation.InvokeEnvironmentHook,
+    ): RemoteExecutionResult<EnvironmentOperationResult.HookInvoked> = dispatchTyped(operation)
+
+    private suspend inline fun <reified T : EnvironmentOperationResult> dispatchTyped(
+        operation: EnvironmentOperation,
+        callId: ExecutionCallId? = null,
+    ): RemoteExecutionResult<T> {
+        val outcome = hub.dispatchCallWithSession(
+            environmentId = environmentId,
+            operation = operation,
+            agentId = agentId,
+            invocationId = invocationId,
+            callId = callId,
+        )
+        val result: RemoteExecutionResult<T> = when (val state = outcome.state) {
+            is RemoteCallState.Succeeded -> {
+                val typed = state.result as? T
+                if (typed != null) {
+                    RemoteExecutionResult.Success(typed)
+                } else {
+                    val mismatch = RemoteCallState.FailedToolError(
+                        message = "Environment '${environmentId.value}' returned unexpected result type " +
+                            "${state.result::class.simpleName} for ${operation::class.simpleName}.",
+                        code = "RESULT_TYPE_MISMATCH",
+                    )
+                    RemoteExecutionResult.Failure(
+                        state = mismatch,
+                        environmentId = environmentId,
+                        agentFacingMessage = formatRemoteCallFailureForAgent(environmentId, mismatch),
+                    )
+                }
+            }
+            else -> RemoteExecutionResult.Failure(
+                state = state,
+                environmentId = environmentId,
+                agentFacingMessage = formatRemoteCallFailureForAgent(environmentId, state),
+            )
+        }
+        return result
+    }
+}
+
+private fun EnvironmentDescriptor?.directoryAvailabilityFailure(): DirectoryQueryFailure? = when (this?.status) {
+    null -> DirectoryQueryFailure.UnknownEnvironment
+    EnvironmentStatus.Online -> null
+    EnvironmentStatus.Offline -> DirectoryQueryFailure.EnvironmentOffline
+    EnvironmentStatus.Revoked -> DirectoryQueryFailure.EnvironmentRevoked
+}
+
+internal fun RemoteExecutionResult.Failure.directoryFailure(): DirectoryQueryFailure = when (val failure = state) {
+    is RemoteCallState.FailedNotDispatched ->
+        if (failure.reason == NotDispatchedReason.EnvironmentOffline) DirectoryQueryFailure.EnvironmentOffline
+        else DirectoryQueryFailure.FileSystem
+    is RemoteCallState.FailedDisconnectedUnknownOutcome ->
+        if (failure.reason == DisconnectReason.EnvironmentRevoked) DirectoryQueryFailure.EnvironmentRevoked
+        else DirectoryQueryFailure.EnvironmentOffline
+    else -> DirectoryQueryFailure.FileSystem
+}
+
+internal fun resolveRemoteQueryPath(
+    query: DirectoryQuery,
+    platform: OsPlatform,
+    requireAbsoluteOrHome: Boolean,
+): String? {
+    val raw = query.path
+    val base = query.launchBaseDirectory
+    val windows = platform == OsPlatform.Windows
+    if (raw == "~" || raw.startsWith("~/") || (windows && raw.startsWith("~\\")) || isAbsolutePathForPlatform(raw, platform)) return raw
+    if (requireAbsoluteOrHome) return null
+    if (base.isEmpty()) return raw
+    if (!isAbsolutePathForPlatform(base, platform) || '\u0000' in base) return null
+    if (!windows) return "${base.trimEnd('/')}/$raw"
+    // Avoid inheriting an unrelated drive's current working directory on the daemon.
+    if (raw.getOrNull(1) == ':' || raw.firstOrNull() in listOf('/', '\\')) return null
+    return "${base.trimEnd('/', '\\')}\\$raw"
+}
+
+public fun isAbsolutePathForPlatform(path: String, platform: OsPlatform): Boolean = when (platform) {
+    OsPlatform.Windows ->
+        path.startsWith("\\\\") || path.startsWith("//") ||
+            (path.length >= 3 && path[0].isLetter() && path[1] == ':' && path[2] in "/\\")
+    OsPlatform.Linux, OsPlatform.Macos -> path.startsWith("/")
+}
+
+public fun <T> RemoteExecutionResult<T>.requireValue(sideEffecting: Boolean = false): T =
+    when (this) {
+        is RemoteExecutionResult.Success -> value
+        is RemoteExecutionResult.Failure -> {
+            val code = when (val terminal = state) {
+                is RemoteCallState.FailedToolError -> when (terminal.code) {
+                    "RESULT_TYPE_MISMATCH", "FILE_TRANSFER_FAILED" -> BusinessErrorCode.INTERNAL
+                    "FILE_TRANSFER_TIMEOUT" -> BusinessErrorCode.DEADLINE_EXCEEDED
+                    else -> BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY
+                }
+                else -> BusinessErrorCode.UNAVAILABLE
+            }
+            val effect = if (sideEffecting && state.sideEffectsPossible) BusinessEffect.Unknown else BusinessEffect.NotApplied
+            throw BusinessRejected(code, effect, message = agentFacingMessage)
+        }
+    }
+
+public fun RemoteExecutionResult<FileWriteOutcome>.requireConditionalWrite(): FileWriteOutcome =
+    when (this) {
+        is RemoteExecutionResult.Success -> value
+        is RemoteExecutionResult.Failure -> {
+            val (code, effect) = when (val terminal = state) {
+                is RemoteCallState.FailedNotDispatched -> BusinessErrorCode.UNAVAILABLE to BusinessEffect.NotApplied
+                is RemoteCallState.FailedToolError -> when (terminal.code) {
+                    "FILE_WRITE_PATH_REJECTED" -> BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY to BusinessEffect.NotApplied
+                    "FILE_TRANSFER_LIMIT_EXCEEDED" -> BusinessErrorCode.REQUEST_TOO_LARGE to BusinessEffect.NotApplied
+                    "FILE_TRANSFER_TIMEOUT" -> BusinessErrorCode.DEADLINE_EXCEEDED to BusinessEffect.Unknown
+                    else -> BusinessErrorCode.UNAVAILABLE to BusinessEffect.Unknown
+                }
+                else -> BusinessErrorCode.UNAVAILABLE to BusinessEffect.Unknown
+            }
+            throw BusinessRejected(code, effect, message = agentFacingMessage)
+        }
+    }

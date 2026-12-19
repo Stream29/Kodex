@@ -18,7 +18,7 @@ kotlin {
             api(project(":agent-core-turn"))
             api(project(":app-component-history-viewmodel"))
             api(project(":app-rpc-protocol"))
-            api(project(":env-control-protocol"))
+            api(project(":environment-protocol"))
             api(project(":openai-models"))
             api(project(":rpc-models"))
             api(project(":tool-spawn-terminal-contract"))

@@ -6,6 +6,7 @@ plugins {
 
 dependencies {
     api(project(":rpc-client"))
+    api(project(":environment-host"))
     api(project(":openai-client"))
     api(project(":app-backend-settings"))
     api(project(":eventbus-contract"))

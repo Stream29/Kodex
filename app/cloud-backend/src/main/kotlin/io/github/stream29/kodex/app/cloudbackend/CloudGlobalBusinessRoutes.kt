@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.InvalidEnvironmentConnectRequest
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered

@@ -38,11 +38,11 @@ import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
-import io.github.stream29.kodex.env.workspace.CwdEnvironmentMatch
-import io.github.stream29.kodex.env.workspace.QualifiedCwd
-import io.github.stream29.kodex.env.workspace.isCwdEnvironmentName
-import io.github.stream29.kodex.env.workspace.matchCwdEnvironment
-import io.github.stream29.kodex.env.workspace.parseQualifiedCwd
+import io.github.stream29.kodex.env.protocol.CwdEnvironmentMatch
+import io.github.stream29.kodex.env.protocol.QualifiedCwd
+import io.github.stream29.kodex.env.protocol.isCwdEnvironmentName
+import io.github.stream29.kodex.env.protocol.matchCwdEnvironment
+import io.github.stream29.kodex.env.protocol.parseQualifiedCwd
 import io.github.stream29.kodex.cli.contract.CliContract
 import io.github.stream29.kodex.cli.contract.CliNamespace
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol

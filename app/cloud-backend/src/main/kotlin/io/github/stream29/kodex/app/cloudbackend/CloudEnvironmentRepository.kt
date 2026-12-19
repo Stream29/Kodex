@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.EnvironmentStore
+import io.github.stream29.kodex.environment.host.PersistedEnvironmentRecord
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -23,13 +25,14 @@ import kotlin.time.Instant
 internal class CloudEnvironmentRepository(
     private val database: PostgresDatabase,
     private val clock: Clock,
-) {
+) : EnvironmentStore {
+    override val ioDispatcher get() = database.ioDispatcher
     private val env = CloudEnvironmentsTable
     private val fields = with(env) {
         listOf(environmentId, displayName, customDisplayName, osPlatform, hostname, revokedAt, lastHeartbeatAt, createdAt)
     }
 
-    fun upsertEnvironment(
+    override fun upsertEnvironment(
         environmentId: EnvironmentId,
         displayName: String,
         osPlatform: OsPlatform,
@@ -61,7 +64,7 @@ internal class CloudEnvironmentRepository(
         }
     }
 
-    fun renameEnvironment(environmentId: EnvironmentId, displayName: String): PersistedEnvironmentRecord? {
+    override fun renameEnvironment(environmentId: EnvironmentId, displayName: String): PersistedEnvironmentRecord? {
         val name = displayName.trim()
         require(name.isNotEmpty()) { "Environment displayName must not be blank." }
         require(name.length <= 128) { "Environment displayName exceeds maximum length of 128: ${name.length}" }
@@ -74,7 +77,7 @@ internal class CloudEnvironmentRepository(
         }
     }
 
-    fun nextConnectionGeneration(environmentId: EnvironmentId): ConnectionGeneration? = database.transaction {
+    override fun nextConnectionGeneration(environmentId: EnvironmentId): ConnectionGeneration? = database.transaction {
         env.updateReturning(listOf(env.nextConnectionGeneration), where = {
             (env.environmentId eq environmentId.value) and env.revokedAt.isNull()
         }) {
@@ -86,29 +89,31 @@ internal class CloudEnvironmentRepository(
         (env.environmentId eq environmentId.value) and env.revokedAt.isNull() and
             (env.nextConnectionGeneration eq generation.value)
 
-    fun isCurrentGeneration(environmentId: EnvironmentId, generation: ConnectionGeneration): Boolean = database.transaction {
+    override fun isCurrentGeneration(environmentId: EnvironmentId, generation: ConnectionGeneration): Boolean = database.transaction {
         env.select(env.environmentId).where { current(environmentId, generation) }.singleOrNull() != null
     }
 
-    fun updateEnvironmentHeartbeat(
+    override fun updateEnvironmentHeartbeat(
         environmentId: EnvironmentId,
         heartbeatAt: Instant,
-        generation: ConnectionGeneration? = null,
+        generation: ConnectionGeneration,
     ): Boolean = database.transaction {
-        env.update({
-            if (generation == null) env.environmentId eq environmentId.value else current(environmentId, generation)
-        }) { it[lastHeartbeatAt] = heartbeatAt } > 0
+        env.update({ current(environmentId, generation) }) { it[lastHeartbeatAt] = heartbeatAt } > 0
     }
 
-    fun isEnvironmentRevoked(environmentId: EnvironmentId): Boolean = database.transaction {
+    fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant): Boolean = database.transaction {
+        env.update({ env.environmentId eq environmentId.value }) { it[lastHeartbeatAt] = heartbeatAt } > 0
+    }
+
+    override fun isEnvironmentRevoked(environmentId: EnvironmentId): Boolean = database.transaction {
         env.select(env.revokedAt).where { env.environmentId eq environmentId.value }.singleOrNull()?.get(env.revokedAt) != null
     }
 
-    fun listEnvironments(): List<PersistedEnvironmentRecord> = database.transaction {
+    override fun listEnvironments(): List<PersistedEnvironmentRecord> = database.transaction {
         env.select(fields).orderBy(env.createdAt to SortOrder.ASC, env.environmentId to SortOrder.ASC).map(::record)
     }
 
-    fun getEnvironment(environmentId: EnvironmentId): PersistedEnvironmentRecord? = database.transaction {
+    override fun getEnvironment(environmentId: EnvironmentId): PersistedEnvironmentRecord? = database.transaction {
         env.select(fields).where { env.environmentId eq environmentId.value }.singleOrNull()?.let(::record)
     }
 

@@ -30,7 +30,7 @@ import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMen
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMenuContent
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeMenuEntry
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
+import io.github.stream29.kodex.env.protocol.formatEnvironmentDirectory
 import kotlinx.coroutines.launch
 import androidx.compose.material3.Text as MaterialText
 
@@ -227,7 +227,7 @@ internal class ComposeDraftStatusRenderer(
     override fun Workspace(
         environmentName: String?, directory: String, status: EnvironmentStatus?, enabled: Boolean, onBrowse: () -> Unit,
     ) {
-        val label = formatWorkspaceDirectory(environmentName, directory).ifBlank { "Select directory" }
+        val label = formatEnvironmentDirectory(environmentName, directory).ifBlank { "Select directory" }
         val warning = status == EnvironmentStatus.Offline || status == EnvironmentStatus.Revoked
         val colors = MaterialTheme.colorScheme
         val flat = LocalFlatStatusControls.current

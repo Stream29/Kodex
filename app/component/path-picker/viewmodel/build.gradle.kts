@@ -9,7 +9,7 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
-            api(project(":env-control-protocol"))
+            api(project(":environment-protocol"))
             api(project(":rpc-models"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.io.core)

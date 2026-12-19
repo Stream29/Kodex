@@ -8,7 +8,7 @@ import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkil
 import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstructions
 import io.github.stream29.kodex.agentcontext.promptdsl.PromptXmlBuilder
 import io.github.stream29.kodex.agentcontext.promptdsl.promptXml
-import io.github.stream29.kodex.env.workspace.qualifiedCwdOrNull
+import io.github.stream29.kodex.env.protocol.qualifiedCwdOrNull
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ResponseItem

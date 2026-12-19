@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.runAgentWebSocketSession
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -163,11 +164,6 @@ internal suspend fun <R> withCloudBackendServerInternal(
     services.controlSubmission.observeEnqueue = CloudTelemetry.active()?.controlObserver
     val trustedProxies = validateTransportConfig(config)
     val commandAdmission = CloudCommandAdmission(sharedRedis, config.commandAdmissionNamespace)
-    val environmentConnectStore = CloudEnvironmentConnectStore(
-        redis = sharedRedis,
-        tokenStore = tokenStore,
-        namespace = config.commandAdmissionNamespace,
-    )
     val cliAssetService = CloudCliAssetService(
         cliAssetsDir = config.cliAssetsDir?.let(::File),
         releaseBaseUrl = config.cliReleaseBaseUrl,
@@ -196,14 +192,15 @@ internal suspend fun <R> withCloudBackendServerInternal(
         namespace = namespace,
         replicaId = effectiveRegistry.replicaId,
     )
+    val environmentConnectStore = activeHub.channel.inventory
     val environmentTerminalStore = EnvironmentTerminalStore(
         redis = sharedRedis,
         bus = bus,
         namespace = "${config.turnKeyPrefix.trimEnd(':')}:env-terminal",
-        environments = activeHub.environments,
+        environments = activeHub.channel.inventory.environmentsFlow,
         clock = activeHub.clock,
     )
-    val passkeyAuth = CloudPasskeyAuth(adminStore, CloudPasskeyStore(database), tokenStore, activeHub.backendInstanceId)
+    val passkeyAuth = CloudPasskeyAuth(adminStore, CloudPasskeyStore(database), tokenStore, activeHub.channel.backendInstanceId)
     val deviceAuth = CloudDeviceAuth(database, tokenStore)
     val previousBridgeDatabase = environmentBridge?.currentDatabase()
     environmentBridge?.attachHub(activeHub, resolvedBackendUrl::get)
@@ -223,7 +220,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
 
     val backgroundScope = supervisorChildScope()
     // Only a lost environment connection is generation-wide. One ACP process exit is handled by its transport.
-    activeHub.onAcpEnvironmentDisconnected = acpBridges?.let { it::onEnvironmentDisconnected }
+    activeHub.channel.onAcpEnvironmentDisconnected = acpBridges?.let { it::onEnvironmentDisconnected }
     val activeTurnStore = turnStore ?: services.sessionRepository.turnStore
     val attachmentPolicy = WaitAttachmentPolicy()
     val attachmentStore = EventAwaitAttachmentStore(database, attachmentPolicy)
@@ -267,7 +264,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
         if (revokedIds.isEmpty()) return@setRevocationListener
         businessSubscriptions.revokeAgentCli(revokedIds)
     }
-    val detachEnvTokenListener = activeHub.addEnvironmentTokenRevocationListener { revokedIds ->
+    val detachEnvTokenListener = activeHub.channel.inventory.addEnvironmentTokenRevocationListener { revokedIds ->
         for (tokenId in revokedIds) {
             businessSubscriptions.revokeDevice(tokenId)
         }
@@ -282,7 +279,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
             onTokenRevoked = { tokenId ->
                 businessSubscriptions.revokeDevice(tokenId)
                 backgroundScope.launch(CoroutineName("device-token-revocation-close")) {
-                    activeHub.disconnectRevokedToken(tokenId)
+                    activeHub.channel.disconnectRevokedToken(tokenId)
                 }
             },
         )
@@ -346,8 +343,8 @@ internal suspend fun <R> withCloudBackendServerInternal(
                 authenticate(AgentBearerAuth) {
                     webSocket {
                         val agentPrincipal = call.principal<AgentPrincipal>()!!
-                        activeHub.runAgentWebSocketSession(
-                            session = this,
+                        activeHub.channel.runAgentWebSocketSession(
+                            session = KtorEnvironmentFrameSession(this),
                             tokenContext = agentPrincipal.tokenContext,
                             expectedProtocolVersion = protocolVersion,
                         )
@@ -359,7 +356,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
             }
 
             installCloudAgentTerminalReportRoutes(environmentTerminalStore)
-            installCloudAgentFileTransferRoutes(activeHub.fileTransfers)
+            installCloudAgentFileTransferRoutes(activeHub.channel.fileTransfers)
 
             installCloudStaticWebRoutes(config, webAssets = webAssets)
         }
@@ -433,10 +430,10 @@ internal suspend fun <R> withCloudBackendServerInternal(
             resolvedBackendUrl.set("$scheme://${config.host}:$boundPort")
         }
         backgroundScope.launch(CoroutineName("cloud-environment-directory")) {
-            activeHub.observeEnvironmentDirectory()
+            activeHub.channel.inventory.observeEnvironmentDirectory()
         }
         backgroundScope.launch(CoroutineName("cloud-auth-reverify")) {
-            monitorCloudAuthRevocations(bus, namespace, config.authReverifyIntervalMs, activeHub::reverifyActiveConnections) {
+            monitorCloudAuthRevocations(bus, namespace, config.authReverifyIntervalMs, activeHub.channel::reverifyActiveConnections) {
                 businessSubscriptions.reverifyActive()
                 serverLogger.debug { "business SSE capacity ${businessSubscriptions.snapshot()}" }
             }
@@ -476,7 +473,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
             CloudBackendHandle(
                 boundPort = boundPort,
                 isTls = config.tls != null,
-                backendInstanceId = activeHub.backendInstanceId,
+                backendInstanceId = activeHub.channel.backendInstanceId,
                 environmentHub = activeHub,
                 turnWatchdog = activeTurnWatchdog,
                 agentCliRegistry = effectiveRegistry,
@@ -528,7 +525,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
                     try {
                         engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000)
                     } finally {
-                        activeHub.onAcpEnvironmentDisconnected = null
+                        activeHub.channel.onAcpEnvironmentDisconnected = null
                         detachEnvTokenListener()
                         runCatching { oauthAttemptStore.close() }
                         runCatching { environmentTerminalStore.close() }

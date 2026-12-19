@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigConflict
 import io.github.stream29.kodex.acp.backend.AcpClientNotFoundException
@@ -52,7 +53,6 @@ import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
-import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
@@ -144,20 +144,17 @@ public class BackendGlobalService internal constructor(
 
     public suspend fun validateEnvironmentDirectory(environmentId: String, query: DirectoryQuery): DirectoryValidationResult {
         ensureAdmission()
-        return persistence.validateEnvironmentDirectory(environmentId, query)
-            ?: DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
+        return EnvironmentFileSystem.validateDirectory(persistence.environmentChannel, environmentId, query)
     }
 
     public suspend fun listEnvironmentEntries(environmentId: String, query: EnvironmentEntriesQuery): EnvironmentEntriesResult {
         ensureAdmission()
-        return environmentFiles().listEnvironmentEntries(environmentId, query)
+        val channel = persistence.environmentChannel
+        return EnvironmentFileSystem.listEntries(channel, environmentId, query) { persistence.environmentChannel === channel }
     }
 
     public suspend fun openEnvironmentFileLocally(environmentId: String, query: EnvironmentFileQuery): EnvironmentFileOpenLocalResult =
-        inBackend { environmentFiles().openEnvironmentFileLocally(environmentId, query) }
-
-    private fun environmentFiles(): BackendEnvironmentFiles = persistence.environmentFiles
-        ?: throw globalRejection(BusinessErrorCode.UNAVAILABLE, "Environment files are unavailable.")
+        inBackend { EnvironmentFileSystem.bind(persistence.environmentChannel, environmentId).openFileLocally(query) }
 
     // --- Settings ---
 

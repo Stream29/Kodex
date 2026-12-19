@@ -5,6 +5,10 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.environment.host.RemoteExecutionResult
+import io.github.stream29.kodex.environment.host.formatRemoteCallFailureForAgent
+import io.github.stream29.kodex.environment.host.isAbsolutePathForPlatform
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.acp.backend.AcpLlmProvider
 import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
@@ -35,24 +39,19 @@ import io.github.stream29.kodex.eventbus.postgres.DynamicTerminalEventState
 import io.github.stream29.kodex.eventbus.postgres.readDynamicTerminalState
 import io.github.stream29.kodex.tool.spawnterminal.BoundTerminalRecoveryResult
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.ContextWorkingDirectoryStatus
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileReadOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.env.protocol.FileKind
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
-import io.github.stream29.kodex.env.workspace.QualifiedCwd
-import io.github.stream29.kodex.env.workspace.isCwdEnvironmentName
+import io.github.stream29.kodex.env.protocol.QualifiedCwd
+import io.github.stream29.kodex.env.protocol.isCwdEnvironmentName
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.rpc.models.BackendSettings
-import io.github.stream29.kodex.rpc.models.DirectoryQuery
-import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
-import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
@@ -83,7 +82,6 @@ import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
@@ -97,8 +95,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.random.Random
@@ -146,32 +142,32 @@ public class CloudEnvironmentRuntimeBridge(
     public fun attachHub(hub: EnvironmentConnectionHub): Unit = attachHub(hub) { "" }
 
     internal fun attachHub(hub: EnvironmentConnectionHub, fallbackBackendUrl: () -> String): Unit = synchronized(stdioSettingsLock) {
-        currentHub()?.takeIf { it !== hub }?.stdioMcp?.bindTargets(null)
-        hub.stdioMcp.bindTargets(stdioSettings?.let { settings -> { settings.value.enabledStdioTargets() } })
+        currentHub()?.takeIf { it !== hub }?.channel?.stdioMcp?.bindTargets(null)
+        hub.channel.stdioMcp.bindTargets(stdioSettings?.let { settings -> { settings.value.enabledStdioTargets() } })
         hubState.value = MountedEnvironmentHub(hub, fallbackBackendUrl)
     }
 
     public fun detachHub(hub: EnvironmentConnectionHub): Unit = synchronized(stdioSettingsLock) {
         if (currentHub() === hub) {
             hubState.value = null
-            hub.stdioMcp.bindTargets(null)
+            hub.channel.stdioMcp.bindTargets(null)
         }
     }
 
     internal fun bindStdioSettings(settings: StateFlow<BackendSettings>) = synchronized(stdioSettingsLock) {
         check(stdioSettings == null) { "An MCP service is already bound to this environment bridge." }
         stdioSettings = settings
-        currentHub()?.stdioMcp?.bindTargets { settings.value.enabledStdioTargets() }
+        currentHub()?.channel?.stdioMcp?.bindTargets { settings.value.enabledStdioTargets() }
     }
 
     internal fun refreshStdioSettings(settings: StateFlow<BackendSettings>) = synchronized(stdioSettingsLock) {
-        if (stdioSettings === settings) currentHub()?.stdioMcp?.refreshTargets()
+        if (stdioSettings === settings) currentHub()?.channel?.stdioMcp?.refreshTargets()
     }
 
     internal fun unbindStdioSettings(settings: StateFlow<BackendSettings>) = synchronized(stdioSettingsLock) {
         if (stdioSettings === settings) {
             stdioSettings = null
-            currentHub()?.stdioMcp?.bindTargets(null)
+            currentHub()?.channel?.stdioMcp?.bindTargets(null)
         }
     }
 
@@ -181,17 +177,17 @@ public class CloudEnvironmentRuntimeBridge(
 
     public suspend fun getEnvironments(): List<EnvironmentDescriptor> {
         val hub = currentHub() ?: return emptyList()
-        return withContext(dispatcher) { hub.listEnvironments() }
+        return withContext(dispatcher) { hub.channel.inventory.list() }
     }
 
     public fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> =
         hubs.flatMapLatest { hub ->
-            hub?.environments ?: flowOf(emptyList())
+            hub?.channel?.inventory?.environmentsFlow ?: flowOf(emptyList())
         }.distinctUntilChanged()
 
     public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
         val hub = currentHub() ?: return false
-        return hub.revokeEnvironment(environmentId)
+        return hub.channel.inventory.revoke(environmentId)
     }
 
     public suspend fun invokeEnvironmentHook(
@@ -199,12 +195,12 @@ public class CloudEnvironmentRuntimeBridge(
         payloadJson: String,
     ) {
         val hub = currentHub() ?: return
-        val gateway = RemoteEnvironmentExecutionGateway(
-            hub = hub,
+        val gateway = EnvironmentFileSystem(
+            hub = hub.channel,
             environmentId = EnvironmentId(hook.environmentId),
             agentId = null, // Never issue or inject AgentCli credentials for hooks.
         )
-        val result = gateway.invokeEnvironmentHook(
+        val result = gateway.invokeHook(
             EnvironmentOperation.InvokeEnvironmentHook(
                 hookName = hook.name,
                 command = hook.command,
@@ -220,7 +216,7 @@ public class CloudEnvironmentRuntimeBridge(
 
     public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? {
         val hub = currentHub() ?: return null
-        return hub.renameEnvironment(environmentId, displayName)
+        return hub.channel.inventory.rename(environmentId, displayName)
     }
 
     internal fun wrapDependencies(
@@ -264,15 +260,16 @@ public class CloudEnvironmentRuntimeBridge(
             val workspace = workspaceStorage?.getWorkspace()
                 ?: storage.getSettingsAt(storage.latestIndex()).cwd
             val environmentId = EnvironmentId(workspace.environmentId)
-            val gateway = currentHub()?.let { hub ->
-                RemoteEnvironmentExecutionGateway(
-                    hub = hub,
+            val mountedHub = currentHub()
+            val gateway = mountedHub?.let { hub ->
+                EnvironmentFileSystem(
+                    hub = hub.channel,
                     environmentId = environmentId,
                     agentId = agentId,
                     invocationId = invocationId,
                 )
             }
-            RemoteWorkspaceTarget(environmentId, workspace.path, gateway)
+            RemoteWorkspaceTarget(environmentId, workspace.path, gateway, mountedHub)
         }
         val spawnTerminalClient = RemoteSpawnTerminalClient(
             targetProvider = targetProvider,
@@ -295,13 +292,13 @@ public class CloudEnvironmentRuntimeBridge(
         val targetEnvId = EnvironmentId(workspace.environmentId)
         val cwd = workspace.path
         val hub = currentHub() ?: return RemoteContextScan.Offline(null, emptyList())
-        val gateway = RemoteEnvironmentExecutionGateway(
-            hub = hub,
+        val gateway = EnvironmentFileSystem(
+            hub = hub.channel,
             environmentId = targetEnvId,
             agentId = agentId,
         )
         return when (
-            val result = gateway.scanEnvironmentContext(
+            val result = gateway.scanContext(
                 EnvironmentOperation.ScanEnvironmentContext(
                     workingDirectory = cwd,
                     sources = sources,
@@ -310,7 +307,7 @@ public class CloudEnvironmentRuntimeBridge(
         ) {
             is RemoteExecutionResult.Success -> {
                 val scan = result.value
-                val qualifiedCwd = hub.listEnvironments().namedWorkspace(targetEnvId, cwd)
+                val qualifiedCwd = hub.channel.inventory.list().namedWorkspace(targetEnvId, cwd)
                 val documents = scan.files.map { file ->
                     RemoteContextDocument(
                         path = file.path,
@@ -341,7 +338,7 @@ public class CloudEnvironmentRuntimeBridge(
     }
 
     private suspend fun offlineContext(boundId: EnvironmentId, cwd: String): RemoteContextScan.Offline {
-        val environments = currentHub()?.listEnvironments().orEmpty()
+        val environments = currentHub()?.channel?.inventory?.list().orEmpty()
         val online = environments.groupBy(EnvironmentDescriptor::displayName).values
             .mapNotNull { it.singleOrNull() }
             .filter {
@@ -357,60 +354,6 @@ public class CloudEnvironmentRuntimeBridge(
         firstOrNull { it.environmentId == id }?.displayName
             ?.takeIf(::isCwdEnvironmentName)?.let { QualifiedCwd(it, cwd) }
 
-    public suspend fun validateEnvironmentDirectory(
-        environmentId: String,
-        query: DirectoryQuery,
-    ): DirectoryValidationResult = validateEnvironmentDirectory(currentHub(), environmentId, query, requireAbsoluteOrHome = false)
-}
-
-internal suspend fun validateEnvironmentDirectory(
-    hub: EnvironmentConnectionHub?,
-    environmentId: String,
-    query: DirectoryQuery,
-    requireAbsoluteOrHome: Boolean,
-): DirectoryValidationResult {
-    if (query.path.isBlank() || '\u0000' in query.path) {
-        return DirectoryValidationResult.Failure(
-            DirectoryQueryFailure.InvalidPath,
-            details = "Directory path must not be blank or contain a NUL character.",
-        )
-    }
-    if (hub == null) return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
-    val id = try {
-        EnvironmentId(environmentId)
-    } catch (failure: IllegalArgumentException) {
-        return DirectoryValidationResult.Failure(DirectoryQueryFailure.UnknownEnvironment, details = failure.businessDiagnostic())
-    }
-    val descriptor = hub.listEnvironments().firstOrNull { it.environmentId == id }
-    descriptor.directoryAvailabilityFailure()?.let { return DirectoryValidationResult.Failure(it) }
-    val gateway = RemoteEnvironmentExecutionGateway(hub, id)
-    val targetPath = resolveRemoteQueryPath(query, checkNotNull(descriptor).osPlatform, requireAbsoluteOrHome)
-        ?: return DirectoryValidationResult.Failure(
-            DirectoryQueryFailure.InvalidLaunchBase,
-            details = if (requireAbsoluteOrHome) "Changing environments requires an absolute or home-relative path."
-            else "The directory path could not be resolved against the daemon's launch base.",
-        )
-    return when (val result = gateway.statFile(EnvironmentOperation.StatFile(targetPath))) {
-        is RemoteExecutionResult.Success -> {
-            val validated = result.value
-            val canonical = validated.canonicalPath
-            if (validated.exists && validated.kind == FileKind.Directory && validated.readable) {
-                DirectoryValidationResult.Directory(canonical)
-            } else {
-                DirectoryValidationResult.Failure(
-                    reason = DirectoryQueryFailure.NotDirectory,
-                    parentDirectory = validated.nearestExistingAncestor,
-                    details = when {
-                        !validated.exists -> "Path does not exist."
-                        validated.kind != FileKind.Directory -> "Path is not a directory."
-                        else -> "Directory is not readable."
-                    },
-                )
-            }
-        }
-        is RemoteExecutionResult.Failure ->
-            DirectoryValidationResult.Failure(result.directoryFailure(), details = result.agentFacingMessage)
-    }
 }
 
 internal suspend fun readAvailableShellNames(
@@ -447,7 +390,8 @@ internal fun RemoteCallState.canDegradeContextScan(): Boolean = when (this) {
 internal data class RemoteWorkspaceTarget(
     val environmentId: EnvironmentId,
     val cwd: String,
-    val gateway: RemoteEnvironmentExecutionGateway?,
+    val gateway: EnvironmentFileSystem?,
+    val hub: EnvironmentConnectionHub?,
 )
 
 /** Retires only this Agent's running terminals on the previous environment. */
@@ -509,14 +453,14 @@ internal class RemoteSpawnTerminalClient(
                     }
                 }
             }
-            val (environmentId, baseWorkdir, targetGateway) = targetProvider()
+            val (environmentId, baseWorkdir, targetGateway, mountedHub) = targetProvider()
             val gateway = targetGateway ?: run {
                 freezeAndRetireIfUnclaimed("TERMINAL_ENVIRONMENT_OFFLINE")
                 throw SpawnTerminalToolException(offlineGatewayFailureMessage(environmentId))
             }
             val cwd = resolveRemoteSubpath(baseWorkdir, arguments.workdir)
             val launch = try {
-                gateway.hub.resolveShellLaunch(environmentId, arguments.shell, arguments.cmd)
+                checkNotNull(mountedHub).resolveShellLaunch(environmentId, arguments.shell, arguments.cmd)
             } catch (rejected: BusinessRejected) {
                 freezeAndRetireIfUnclaimed("TERMINAL_SHELL_INVALID")
                 throw SpawnTerminalToolException(
@@ -525,8 +469,9 @@ internal class RemoteSpawnTerminalClient(
                 )
             }
             val startedAt = clock.now()
-            val rootAgentId = if (db != null && gateway.agentId != null) {
-                runCatching { db.suspendTransaction { lookupRootAgentId(gateway.agentId) } }.getOrNull()
+            val ownerAgentId = gateway.agentId
+            val rootAgentId = if (db != null && ownerAgentId != null) {
+                runCatching { db.suspendTransaction { lookupRootAgentId(ownerAgentId) } }.getOrNull()
             } else {
                 null
             }
@@ -741,7 +686,7 @@ internal class RemoteApplyPatchTool(
             return failedPatch(pending, failureMessage)
         }
 
-        val effectiveGateway: RemoteEnvironmentExecutionGateway
+        val effectiveGateway: EnvironmentFileSystem
         val effectiveWorkdir: String
         if (requestedEnvironment == null) {
             effectiveGateway = boundGateway
@@ -750,7 +695,7 @@ internal class RemoteApplyPatchTool(
                 overrideWorkdir = pending.diff.workdir,
             )
         } else {
-            val matched = when (val resolved = boundGateway.hub.listEnvironments().resolveRequestedEnvironment(requestedEnvironment)) {
+            val matched = when (val resolved = boundGateway.hub.inventory.list().resolveRequestedEnvironment(requestedEnvironment)) {
                 is RequestedEnvironmentResolution.Failure -> return failedPatch(pending, resolved.message)
                 is RequestedEnvironmentResolution.Matched -> resolved.descriptor
             }
@@ -776,7 +721,7 @@ internal class RemoteApplyPatchTool(
                     }
                     "."
                 }
-                effectiveGateway = RemoteEnvironmentExecutionGateway(
+                effectiveGateway = EnvironmentFileSystem(
                     hub = boundGateway.hub,
                     environmentId = matched.environmentId,
                     agentId = boundGateway.agentId,
@@ -847,7 +792,7 @@ internal fun createRemoteReadMediaTool(
         arguments = pending.arguments,
         result = StableReadMediaResult.Failure(offlineGatewayFailureMessage(environmentId)),
     )
-    val result = gateway.readFileBytes(
+    val result = gateway.readFile(
         workingDirectory = workingDir,
         path = pending.arguments.path,
         maxBytes = ReadMediaMaxBytes,
@@ -932,48 +877,6 @@ private fun resolveRemoteSubpath(baseWorkdir: String, overrideWorkdir: String?):
     val separator = if ('\\' in baseWorkdir && '/' !in baseWorkdir) "\\" else "/"
     val trimmedBase = baseWorkdir.trimEnd('/', '\\')
     return if (trimmedBase.isEmpty()) "$separator$sub" else "$trimmedBase$separator$sub"
-}
-
-private fun EnvironmentDescriptor?.directoryAvailabilityFailure(): DirectoryQueryFailure? = when (this?.status) {
-    null -> DirectoryQueryFailure.UnknownEnvironment
-    EnvironmentStatus.Online -> null
-    EnvironmentStatus.Offline -> DirectoryQueryFailure.EnvironmentOffline
-    EnvironmentStatus.Revoked -> DirectoryQueryFailure.EnvironmentRevoked
-}
-
-internal fun RemoteExecutionResult.Failure.directoryFailure(): DirectoryQueryFailure = when (val failure = state) {
-    is RemoteCallState.FailedNotDispatched ->
-        if (failure.reason == NotDispatchedReason.EnvironmentOffline) DirectoryQueryFailure.EnvironmentOffline
-        else DirectoryQueryFailure.FileSystem
-    is RemoteCallState.FailedDisconnectedUnknownOutcome ->
-        if (failure.reason == DisconnectReason.EnvironmentRevoked) DirectoryQueryFailure.EnvironmentRevoked
-        else DirectoryQueryFailure.EnvironmentOffline
-    else -> DirectoryQueryFailure.FileSystem
-}
-
-internal fun resolveRemoteQueryPath(
-    query: DirectoryQuery,
-    platform: OsPlatform,
-    requireAbsoluteOrHome: Boolean,
-): String? {
-    val raw = query.path
-    val base = query.launchBaseDirectory
-    val windows = platform == OsPlatform.Windows
-    if (raw == "~" || raw.startsWith("~/") || (windows && raw.startsWith("~\\")) || isAbsolutePathForPlatform(raw, platform)) return raw
-    if (requireAbsoluteOrHome) return null
-    if (base.isEmpty()) return raw
-    if (!isAbsolutePathForPlatform(base, platform) || '\u0000' in base) return null
-    if (!windows) return "${base.trimEnd('/')}/$raw"
-    // Avoid inheriting an unrelated drive's current working directory on the daemon.
-    if (raw.getOrNull(1) == ':' || raw.firstOrNull() in listOf('/', '\\')) return null
-    return "${base.trimEnd('/', '\\')}\\$raw"
-}
-
-private fun isAbsolutePathForPlatform(path: String, platform: OsPlatform): Boolean = when (platform) {
-    OsPlatform.Windows ->
-        path.startsWith("\\\\") || path.startsWith("//") ||
-            (path.length >= 3 && path[0].isLetter() && path[1] == ':' && path[2] in "/\\")
-    OsPlatform.Linux, OsPlatform.Macos -> path.startsWith("/")
 }
 
 private fun isRemoteAbsoluteOrHome(path: String): Boolean =

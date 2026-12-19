@@ -1,5 +1,11 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.AcpBridgeCloseCause
+import io.github.stream29.kodex.environment.host.AcpOpenRequest
+import io.github.stream29.kodex.environment.host.EnvironmentAcpTransport
+import io.github.stream29.kodex.environment.host.EnvironmentOwner
+import io.github.stream29.kodex.environment.host.LiveAgentSession
+import io.github.stream29.kodex.environment.host.forwardAcpOpen
 import io.github.stream29.kodex.utils.redis.RedisBoundedByteStream
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.backend.AcpBridgeDirectory
@@ -39,18 +45,6 @@ private val BridgeLease = 30.seconds
 private val OpenTimeout = 10.seconds
 
 /** Only launch coordinates cross the command stream. The WS replica issues its own credential. */
-@Serializable
-internal data class AcpOpenRequest(
-    val environmentId: EnvironmentId,
-    val bridgeId: String,
-    val workerReplicaId: String,
-    val agentId: Int?,
-    val invocationId: String?,
-    val command: String,
-    val args: List<String>,
-    val backendUrl: String,
-)
-
 @Serializable
 private data class BridgeOwner(
     val bridgeId: String,
@@ -143,7 +137,7 @@ internal class RedisAcpBridges(
             try {
                 currentCoroutineContext().ensureActive()
                 route.acquire()
-                hub.forwardAcpOpen(environment, request)
+                hub.channel.forwardAcpOpen(environment, request)
                 bus.withSubscription(route.changes, capacity = 1) { signals ->
                     while (!transport.closed.isCompleted) {
                         when (val state = route.update("renew")) {
@@ -205,9 +199,7 @@ internal class RedisAcpBridges(
         if (live.environmentId != request.environmentId) return
         val route = Route(request, live.owner(replicaId))
         scope.launch {
-            val bridge = EnvironmentAcpTransport(route.id, live) { closed ->
-                synchronized(hub.stateLock) { live.acpBridges.remove(route.id, closed) }
-            }
+            var attached: EnvironmentAcpTransport? = null
             var credentialId: String? = null
             var claimed = false
             try {
@@ -215,10 +207,8 @@ internal class RedisAcpBridges(
                 val c2d = route.claim("c2d")
                 claimed = true
                 val d2c = route.claim("d2c")
-                synchronized(hub.stateLock) {
-                    check(!live.closed && hub.liveSessions[live.environmentId] === live)
-                    check(live.acpBridges.putIfAbsent(route.id, bridge) == null)
-                }
+                val bridge = hub.channel.attachAcpBridge(live, route.id, RedisBoundedByteStream.MaxChunks)
+                attached = bridge
                 val environment = request.agentId?.let { id ->
                     val credential = request.invocationId?.let { invocation ->
                         check(route.update("check") == "opening" && bridge.isOpen)
@@ -236,14 +226,14 @@ internal class RedisAcpBridges(
                 }.orEmpty()
                 check(route.update("check") == "opening" && bridge.isOpen)
                 withTimeout(OpenTimeout) {
-                    check(live.outgoing.sendControl(
+                    check(hub.channel.sendAcpOpen(live,
                         EnvironmentControlFrame.AcpBridgeOpen(live.generation, route.id, request.command, request.args, environment),
                     ))
                     bridge.awaitReady()
                 }
                 check(route.update("ready") == "ready" && (bridge.isOpen || bridge.cleanExit))
                 coroutineScope {
-                    val inbound = launch { bridge.relayFromDaemon(d2c) }
+                    val inbound = launch { bridge.relayFromDaemon(d2c::send) }
                     val outbound = launch {
                         val receipt = c2d.consume(bridge::relayToDaemon)
                         val cause = if (receipt == "consumer-stopped") {
@@ -282,7 +272,8 @@ internal class RedisAcpBridges(
                     }
                 }
             } catch (failure: Throwable) {
-                if (currentCoroutineContext().isActive && bridge.isOpen) {
+                val bridge = attached
+                if (currentCoroutineContext().isActive && bridge?.isOpen == true) {
                     // Stream cancellation can beat the directory wakeup. Read the fenced reason
                     // before reporting a generic disconnect, even in that ordering.
                     val state = runCatching { route.update("check") }.getOrNull()
@@ -290,9 +281,9 @@ internal class RedisAcpBridges(
                 }
             } finally {
                 if (claimed) {
-                    bridge.end(AcpBridgeCloseCause.LostOwner)
+                    attached?.end(AcpBridgeCloseCause.LostOwner)
                     withContext(NonCancellable) {
-                        cleanup(route.id) { route.retire(bridge.closed.await()) }
+                        cleanup(route.id) { route.retire(attached?.closed?.await() ?: AcpBridgeCloseCause.LostOwner) }
                         credentialId?.let { issued -> cleanup(route.id) { hub.agentCliRegistry.revokeByCredentialId(issued) } }
                     }
                 }

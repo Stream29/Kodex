@@ -21,7 +21,7 @@ kotlin {
             api(project(":app-component-session-catalog-viewmodel"))
             api(project(":app-component-session-contract"))
             api(project(":app-component-settings-viewmodel"))
-            api(project(":env-control-protocol"))
+            api(project(":environment-protocol"))
             api(project(":mcp-contract"))
             api(project(":openai-models"))
             api(project(":rpc-client"))

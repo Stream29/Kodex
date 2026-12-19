@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentUsagePort
 import io.github.stream29.kodex.acp.backend.AcpShellCommandResult
 import io.github.stream29.kodex.acp.backend.AcpShellExecutionResult
@@ -18,13 +20,13 @@ internal class HubAcpEnvironmentUsagePort(
 ) : AcpEnvironmentUsagePort {
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun observeEnvironments() = runtimeBridge.hubs.flatMapLatest { hub ->
-        hub?.environments?.map { environments ->
+        hub?.channel?.inventory?.environmentsFlow?.map { environments ->
             environments.map { it.acpDescriptor() }
         } ?: flowOf(emptyList())
     }
 
     override fun isOnline(environmentId: String): Boolean =
-        runtimeBridge.currentHub()?.environments?.value?.any {
+        runtimeBridge.currentHub()?.channel?.inventory?.environmentsFlow?.value?.any {
             it.environmentId.value == environmentId && it.connectionGeneration != null
         } == true
 
@@ -46,8 +48,8 @@ internal class HubAcpEnvironmentUsagePort(
                 "ACP usage executable must not be blank; arguments must not contain NUL, CR, or LF.",
             )
         }
-        val gateway = RemoteEnvironmentExecutionGateway(hub, id, agentId = null)
-        val result = gateway.runOneShotCommand(
+        val gateway = EnvironmentFileSystem(hub.channel, id, agentId = null)
+        val result = gateway.runOneShot(
             EnvironmentOperation.RunOneShotCommand(
                 executable = executable,
                 arguments = arguments,

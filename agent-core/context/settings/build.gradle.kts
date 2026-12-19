@@ -14,7 +14,7 @@ kotlin {
                 api(project(":agent-core-history"))
                 api(project(":openai-models"))
                 api(project(":utils-shell-client"))
-                api(project(":env-workspace"))
+                api(project(":environment-protocol"))
                 api(libs.kotlinx.io.core)
             }
         }

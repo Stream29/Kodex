@@ -2,13 +2,11 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.EnvironmentHubConfig
 import io.github.stream29.kodex.utils.redis.CommandAdmissionRedisRoot
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
-import io.github.stream29.kodex.env.protocol.DefaultEnvironmentDeadTimeoutMillis
-import io.github.stream29.kodex.env.protocol.DefaultEnvironmentHeartbeatIntervalMillis
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -28,25 +26,6 @@ public data class CloudTlsConfig(
     override fun toString(): String =
         "CloudTlsConfig(certificatePath=$certificatePath, privateKeyPath=$privateKeyPath, " +
             "privateKeyPassword=${if (privateKeyPassword != null) "<redacted>" else "null"})"
-}
-
-/** Heartbeat and liveness watchdog configuration for Environment Agent WebSocket connections. */
-public data class EnvironmentHubConfig(
-    public val heartbeatIntervalMillis: Long = DefaultEnvironmentHeartbeatIntervalMillis,
-    public val deadTimeoutMillis: Long = DefaultEnvironmentDeadTimeoutMillis,
-    public val agentCliTokenTtlSeconds: Long = DefaultAgentCliTokenTtlSeconds,
-) {
-    init {
-        require(heartbeatIntervalMillis > 0L) { "heartbeatIntervalMillis must be positive: $heartbeatIntervalMillis" }
-        require(deadTimeoutMillis > heartbeatIntervalMillis) {
-            "deadTimeoutMillis ($deadTimeoutMillis) must be greater than heartbeatIntervalMillis ($heartbeatIntervalMillis)"
-        }
-        require(agentCliTokenTtlSeconds > 0L) { "agentCliTokenTtlSeconds must be positive: $agentCliTokenTtlSeconds" }
-    }
-
-    public companion object {
-        public const val DefaultAgentCliTokenTtlSeconds: Long = 15L * 60L
-    }
 }
 
 /** Server transport, static hosting, and session configuration for [withCloudBackendServer]. */
@@ -127,18 +106,6 @@ public data class DeviceTokenRecord(
     @SerialName("expires_at") public val expiresAt: Instant? = null,
     @SerialName("revoked_at") public val revokedAt: Instant? = null,
     @SerialName("last_used_at") public val lastUsedAt: Instant? = null,
-)
-
-/** Persisted metadata for one registered execution environment in `cloud_environments`. */
-@Serializable
-public data class PersistedEnvironmentRecord(
-    @SerialName("environment_id") public val environmentId: EnvironmentId,
-    @SerialName("display_name") public val displayName: String,
-    @SerialName("os_platform") public val osPlatform: OsPlatform,
-    public val hostname: String,
-    @SerialName("revoked_at") public val revokedAt: Instant? = null,
-    @SerialName("last_heartbeat_at") public val lastHeartbeatAt: Instant? = null,
-    @SerialName("created_at") public val createdAt: Instant,
 )
 
 /** One-time issuance response carrying [plaintextToken] (redacted in [toString]). */

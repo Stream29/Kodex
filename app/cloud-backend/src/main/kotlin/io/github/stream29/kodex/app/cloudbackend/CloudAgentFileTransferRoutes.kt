@@ -1,7 +1,14 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.utils.redis.RedisBoundedByteStream.Claim
-import io.github.stream29.kodex.utils.redis.RedisBoundedByteStream.Endpoint
+import io.github.stream29.kodex.environment.host.FileTransferDirection
+import io.github.stream29.kodex.environment.host.FileTransferHub
+import io.github.stream29.kodex.environment.host.FileTransferLimitExceeded
+import io.github.stream29.kodex.environment.host.abortFileTransfer
+import io.github.stream29.kodex.environment.host.drainFile
+import io.github.stream29.kodex.environment.host.sendFile
+import io.github.stream29.kodex.environment.host.watchFileTransfer
+import io.github.stream29.kodex.environment.host.BoundedByteStream.Claim
+import io.github.stream29.kodex.environment.host.BoundedByteStream
 import io.github.stream29.kodex.env.protocol.AgentFileTransferPathPrefix
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -46,7 +53,7 @@ internal fun Route.installCloudAgentFileTransferRoutes(transfers: FileTransferHu
     }
 }
 
-private suspend fun RoutingCall.respondFile(endpoint: Endpoint, abort: (Throwable) -> Unit) = supervisorScope {
+private suspend fun RoutingCall.respondFile(endpoint: BoundedByteStream, abort: (Throwable) -> Unit) = supervisorScope {
     val length = endpoint.metadata.toLongOrNull()
     val ready = CompletableDeferred<Unit>()
     val writer = CompletableDeferred<ByteWriteChannel>()
@@ -86,7 +93,7 @@ private suspend fun RoutingCall.respondFile(endpoint: Endpoint, abort: (Throwabl
 private suspend fun RoutingCall.withTransfer(
     transfers: FileTransferHub,
     direction: FileTransferDirection,
-    block: suspend (Endpoint, (Throwable) -> Unit) -> Unit,
+    block: suspend (BoundedByteStream, (Throwable) -> Unit) -> Unit,
 ) {
     val aborted = AtomicBoolean()
     fun abort(cause: Throwable) {

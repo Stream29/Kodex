@@ -12,7 +12,7 @@ kotlin {
         api(libs.kotlinx.serialization.json)
         api(project(":agent-schedule-contract"))
         api(project(":agent-core-history"))
-        api(project(":env-control-protocol"))
+        api(project(":environment-protocol"))
         api(project(":openai-models"))
         api(project(":openai-account-usage"))
     }

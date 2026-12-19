@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.EnvironmentChannel
 import io.github.oshai.kotlinlogging.KotlinLogging
 
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
@@ -31,8 +32,6 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.rpc.models.DirectoryQuery
-import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
 import io.github.stream29.kodex.rpc.server.BackendEnvironmentShells
 import io.github.stream29.kodex.rpc.server.BackendPersistence
@@ -363,15 +362,7 @@ internal class PostgresBackendPersistence(
         return environmentBridge.renameEnvironment(environmentId, displayName)
     }
 
-    override suspend fun validateEnvironmentDirectory(
-        environmentId: String,
-        query: DirectoryQuery,
-    ): DirectoryValidationResult? {
-        ensureAdmission()
-        return environmentBridge.validateEnvironmentDirectory(environmentId, query)
-    }
-
-    override val environmentFiles = CloudEnvironmentFiles(environmentBridge::currentHub)
+    override val environmentChannel: EnvironmentChannel? get() = environmentBridge.currentHub()?.channel
     override val environmentShells: BackendEnvironmentShells = CloudEnvironmentShells(
         repository = shellRepository,
         currentHub = environmentBridge::currentHub,

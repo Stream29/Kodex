@@ -24,7 +24,7 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.app.settings.contract.resolveModel
 import io.github.stream29.kodex.app.settings.contract.builtInModels
-import io.github.stream29.kodex.env.workspace.isCwdEnvironmentName
+import io.github.stream29.kodex.env.protocol.isCwdEnvironmentName
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffortSerializer

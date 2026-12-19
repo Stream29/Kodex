@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.environment.host.requireConditionalWrite
+import io.github.stream29.kodex.environment.host.requireValue
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.BusinessDecimal
@@ -52,7 +55,6 @@ import kotlinx.serialization.json.put
 import java.security.MessageDigest
 
 internal fun CloudBusinessRoutes.registerEnvironmentFileContent(currentHub: () -> EnvironmentConnectionHub?) {
-    val files = CloudEnvironmentFiles(currentHub)
     binary("EnvironmentFileRead", EnvironmentFileContentPath, HttpMethod.Get) { observation ->
         val (id, target) = environmentTarget("maxBytes", EnvironmentFileIfVersionParameter, allowWorkingDirectory = true)
         val limit = request.queryParameters["maxBytes"]?.let {
@@ -64,9 +66,9 @@ internal fun CloudBusinessRoutes.registerEnvironmentFileContent(currentHub: () -
                 rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected a environment file version.")
             }
         }
-        val gateway = files.gateway(id)
+        val gateway = EnvironmentFileSystem.bind(currentHub()?.channel, id)
         // E3 only returns the canonical path after the body. Stat reads metadata, never file contents.
-        val stat = observation.measure(BusinessStage.Daemon) { gateway.statFile(target).requireValue() }
+        val stat = observation.measure(BusinessStage.Daemon) { gateway.stat(target).requireValue() }
         if (!stat.exists) rejectBusiness(BusinessErrorCode.NOT_FOUND)
         if (stat.kind != FileKind.File) {
             respondEnvironmentError(observation, BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, buildJsonObject {
@@ -108,7 +110,7 @@ internal fun CloudBusinessRoutes.registerEnvironmentFileContent(currentHub: () -
         if (length != null && length > EnvironmentTextMaxBytes) {
             rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "File exceeds the $EnvironmentTextMaxBytes-byte editing limit.")
         }
-        val gateway = files.gateway(id)
+        val gateway = EnvironmentFileSystem.bind(currentHub()?.channel, id)
         val result = observation.measure(BusinessStage.Daemon) {
             gateway.writeFileStream(
                 target.path, FileWriteCondition.IfMatch(expected), createParents = false,
@@ -199,7 +201,7 @@ private fun RoutingCall.tooLarge(stat: FileStat): Nothing {
 }
 
 private suspend fun RoutingCall.streamEnvironmentFile(
-    gateway: RemoteEnvironmentExecutionGateway,
+    gateway: EnvironmentFileSystem,
     target: EnvironmentOperation.StatFile,
     stat: FileStat,
     size: Long,

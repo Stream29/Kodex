@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.CliOAuthResumeTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
@@ -49,9 +50,9 @@ import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.workspace.CwdEnvironmentMatch
-import io.github.stream29.kodex.env.workspace.matchCwdEnvironment
-import io.github.stream29.kodex.env.workspace.parseQualifiedCwd
+import io.github.stream29.kodex.env.protocol.CwdEnvironmentMatch
+import io.github.stream29.kodex.env.protocol.matchCwdEnvironment
+import io.github.stream29.kodex.env.protocol.parseQualifiedCwd
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
@@ -81,7 +82,7 @@ internal class CloudCliBackend(
     private val services: BackendServices,
     private val turnStore: TurnStore,
     private val terminals: CloudTerminalOperations,
-    private val connectStore: CloudEnvironmentConnectStore,
+    private val connectStore: EnvironmentInventory,
     private val oauthStore: PostgresOAuthAttemptStore,
     private val backendUrl: () -> String,
     override val clock: Clock,
@@ -94,7 +95,7 @@ internal class CloudCliBackend(
     override suspend fun getEnvironments() = global.getEnvironments()
     override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest) =
         globalOutcome {
-            connectStore.issueConnectCommand(publicBackendUrl ?: rejectBusiness(BusinessErrorCode.UNAVAILABLE), request)
+            connectStore.createConnectCommand(publicBackendUrl ?: rejectBusiness(BusinessErrorCode.UNAVAILABLE), request)
         }
     override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String) =
         globalOutcome { global.renameEnvironment(environmentId, displayName) }

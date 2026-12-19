@@ -380,7 +380,7 @@ internal class PostgresUnifiedSessionCatalog(
         }
     }
 
-    private fun onlineEnvironments(): Set<String> = bridge.currentHub()?.environments?.value.orEmpty()
+    private fun onlineEnvironments(): Set<String> = bridge.currentHub()?.channel?.inventory?.environmentsFlow?.value.orEmpty()
         .filter { it.status == EnvironmentStatus.Online }
         .mapTo(hashSetOf()) { it.environmentId.value }
 }

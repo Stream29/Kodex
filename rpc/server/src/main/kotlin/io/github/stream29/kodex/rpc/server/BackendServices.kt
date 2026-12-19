@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
@@ -241,7 +242,10 @@ internal suspend fun <R> withBackendServicesCore(
                     resolveCatalog = providerStore::resolveCreationCatalog,
                     acpService = activePersistence.acpClientConfigService,
                     environments = activePersistence::getEnvironments,
-                    validateDirectory = activePersistence::validateEnvironmentDirectory,
+                    validateDirectory = { id, query ->
+                        activePersistence.ensureAdmission()
+                        EnvironmentFileSystem.validateDirectory(activePersistence.environmentChannel, id, query)
+                    },
                 )
                 val management = BackendSessionManagement(
                     repository = activePersistence.sessionRepository,

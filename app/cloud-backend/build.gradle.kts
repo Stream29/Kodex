@@ -55,7 +55,7 @@ dependencies {
 val cliPackaging = sourceSets.create("cliPackaging")
 dependencies {
     add(cliPackaging.implementationConfigurationName, project(":app-rpc-protocol"))
-    add(cliPackaging.implementationConfigurationName, project(":env-control-protocol"))
+    add(cliPackaging.implementationConfigurationName, project(":environment-protocol"))
     add(cliPackaging.implementationConfigurationName, libs.kotlinx.serialization.json)
 }
 
@@ -365,7 +365,8 @@ tasks.named<ProcessResources>("processResources") {
 }
 
 dependencies {
-    api(project(":env-control-protocol"))
+    api(project(":environment-protocol"))
+    api(project(":environment-host"))
     api(project(":rpc-server"))
     api(project(":agent-core-storage-postgres"))
     api(project(":agent-session-postgres"))

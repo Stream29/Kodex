@@ -304,9 +304,9 @@ moduleTree("app") {
     }
 }
 
-moduleTree("env") {
-    module("control-protocol")
-    module("workspace")
+moduleTree("environment") {
+    module("protocol")
+    module("host")
 }
 
 moduleTree("mcp") {

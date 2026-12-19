@@ -25,7 +25,7 @@ kotlin {
     }
     sourceSets {
         named("specMain").dependencies {
-            api(project(":env-control-protocol"))
+            api(project(":environment-protocol"))
             api(project(":agent-core-history"))
             api(project(":utils-kotlinx-io-coroutines"))
             api(libs.kotlinx.coroutines.core)

@@ -52,7 +52,7 @@ import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
-import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
+import io.github.stream29.kodex.env.protocol.formatEnvironmentDirectory
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -547,7 +547,7 @@ internal class RpcAgentViewModel(
             .firstOrNull { it.environmentId.value == targetEnvironmentId }
             ?.displayName
             ?.takeIf(String::isNotBlank)
-        val targetLabel = formatWorkspaceDirectory(displayName ?: UnknownEnvironmentLabel, targetCwd)
+        val targetLabel = formatEnvironmentDirectory(displayName ?: UnknownEnvironmentLabel, targetCwd)
         result.message?.takeIf(String::isNotBlank)?.let { return it }
         val headline = result.reason.configurationMessage()
         return when (result.reason) {

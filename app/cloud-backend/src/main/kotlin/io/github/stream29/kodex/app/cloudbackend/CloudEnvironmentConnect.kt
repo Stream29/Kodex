@@ -2,6 +2,12 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.environment.host.EnvironmentAuthPort
+import io.github.stream29.kodex.environment.host.EnvironmentInventory
+import io.github.stream29.kodex.environment.host.RedeemEnrollmentResult
+import io.github.stream29.kodex.environment.host.StoredEnvironmentEnrollment
+import io.github.stream29.kodex.environment.host.posixSingleQuote
+import io.github.stream29.kodex.environment.host.psSingleQuote
 import io.github.stream29.kodex.utils.redis.RedisIpAttemptLimiter
 import io.github.stream29.kodex.env.protocol.EnvironmentCliCore
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
@@ -14,11 +20,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentConnectUnixScriptPath
 import io.github.stream29.kodex.env.protocol.EnvironmentConnectWindowsScriptPath
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemPath
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemRequest
-import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemResponse
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
-import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
-import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.ktor.http.ContentType
@@ -43,7 +45,6 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.InputStream
@@ -60,10 +61,8 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.time.Duration as JavaDuration
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.GZIPInputStream
-import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 
@@ -84,128 +83,38 @@ internal object CloudBackendBuildInfo {
 internal fun defaultCliReleaseBaseUrl(): String =
     "https://github.com/Stream29/Kodex/releases/download/v${CloudBackendBuildInfo.version}"
 
-@Serializable
-private data class StoredEnvironmentEnrollment(
-    val displayName: String? = null,
-    val foreground: Boolean = false,
-    val backendUrl: String,
-    val expiresAtEpochMillis: Long,
-)
-
-internal sealed interface RedeemEnrollmentResult {
-    data class Redeemed(val response: EnvironmentEnrollmentRedeemResponse) : RedeemEnrollmentResult
-    data object InvalidOrExpired : RedeemEnrollmentResult
-    data object RateLimited : RedeemEnrollmentResult
-}
-
-internal class CloudEnvironmentConnectStore(
+internal class CloudEnvironmentAuth(
     private val redis: SharedRedisClient,
     private val tokenStore: PostgresDeviceTokenStore,
     namespace: String,
-    private val clock: Clock = Clock.System,
-    private val ttl: Duration = 15.minutes,
-) {
+) : EnvironmentAuthPort {
     private val keyPrefix = "kodex:env-connect:$namespace"
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = true }
-    private val rateLimiter = RedisIpAttemptLimiter(redis, namespace, "enrollment", 20, 1.minutes)
+    val rateLimiter = RedisIpAttemptLimiter(redis, namespace, "enrollment", 20, 1.minutes)
 
-    suspend fun issueConnectCommand(
-        backendBaseUrl: String,
-        request: EnvironmentConnectRequest,
-    ): EnvironmentConnectCommand {
-        val cleanName = try {
-            normalizeOptionalEnvironmentDisplayName(request.displayName)
-        } catch (invalid: IllegalArgumentException) {
-            throw IllegalArgumentException(invalid.message ?: "Invalid environment display name.", InvalidEnvironmentConnectRequest())
-        }
-        val cleanBaseUrl = backendBaseUrl.trim().trimEnd('/')
-        require(cleanBaseUrl.isNotBlank()) { "Public backend URL is required to issue an environment connect command." }
+    override val backendInstanceId = tokenStore.getBackendInstanceId()
+    override fun isTokenActive(tokenId: String) = tokenStore.isTokenActive(tokenId)
 
-        val token = "kdex_enr_${randomUrlSafeToken(24)}"
-        val expiresAt = clock.now() + ttl
-        val stored = StoredEnvironmentEnrollment(
-            displayName = cleanName,
-            foreground = request.foreground,
-            backendUrl = cleanBaseUrl,
-            expiresAtEpochMillis = expiresAt.toEpochMilliseconds(),
-        )
+    override suspend fun issueEnrollment(token: String, enrollment: StoredEnvironmentEnrollment, ttl: Duration) {
         val key = "$keyPrefix:${sha256Hex(token)}"
         val ttlSeconds = ttl.inWholeSeconds.coerceAtLeast(1L)
-        redis.connectStrings().async().setex(key, ttlSeconds, json.encodeToString(StoredEnvironmentEnrollment.serializer(), stored))
+        redis.connectStrings().async().setex(key, ttlSeconds, json.encodeToString(StoredEnvironmentEnrollment.serializer(), enrollment))
             .awaitRedisCancellable()
 
-        val unixArgs = buildList {
-            add("--token")
-            add(token)
-            if (cleanName != null) {
-                add("--name")
-                add(posixSingleQuote(cleanName))
-            }
-            if (request.foreground) add("--foreground")
-        }.joinToString(" ")
-        val unixCmd = "curl -fsSL ${posixSingleQuote("$cleanBaseUrl$EnvironmentConnectUnixScriptPath")} | sh -s -- $unixArgs"
-
-        val winParams = buildList {
-            add("-Token ${psSingleQuote(token)}")
-            if (cleanName != null) add("-Name ${psSingleQuote(cleanName)}")
-            if (request.foreground) add("-Foreground")
-        }.joinToString(" ")
-        val windowsCmd = "& ([scriptblock]::Create((irm ${psSingleQuote("$cleanBaseUrl$EnvironmentConnectWindowsScriptPath")}))) $winParams"
-
-        return EnvironmentConnectCommand(
-            unixCommand = unixCmd,
-            windowsCommand = windowsCmd,
-            expiresAt = expiresAt,
-            displayName = cleanName,
-            foreground = request.foreground,
-        )
     }
 
-    suspend fun redeem(
-        clientIp: String,
-        request: EnvironmentEnrollmentRedeemRequest,
-    ): RedeemEnrollmentResult {
-        if (!rateLimiter.tryAcquire(clientIp)) return RedeemEnrollmentResult.RateLimited
-
-        val token = request.enrollmentToken.trim()
-        if (token.isBlank() || token.any { it.isWhitespace() || it.isISOControl() }) {
-            return RedeemEnrollmentResult.InvalidOrExpired
-        }
+    override suspend fun consumeEnrollment(token: String): StoredEnvironmentEnrollment? {
         val key = "$keyPrefix:${sha256Hex(token)}"
-        val stored = redis.connectStrings().async().getdel(key).awaitRedisCancellable()?.let { raw ->
-            runCatching { json.decodeFromString(StoredEnvironmentEnrollment.serializer(), raw) }.getOrNull()
-        } ?: return RedeemEnrollmentResult.InvalidOrExpired
-
-        if (stored.expiresAtEpochMillis <= clock.now().toEpochMilliseconds()) return RedeemEnrollmentResult.InvalidOrExpired
-
-        val candidateTargetName = runCatching {
-            normalizeOptionalEnvironmentDisplayName(request.displayName)
-                ?: normalizeOptionalEnvironmentDisplayName(request.hostname)
-        }.getOrNull()
-        val envId = EnvironmentId(UUID.randomUUID().toString())
-        val displayName = stored.displayName
-            ?: candidateTargetName
-            ?: "env-${envId.value.take(8)}"
-
-        val (agentIssued, clientIssued) = withContext(tokenStore.ioDispatcher) {
-            tokenStore.createEnrolledEnvironmentTokens(
-                environmentId = envId,
-                displayName = displayName,
-            )
-        }
-        return RedeemEnrollmentResult.Redeemed(
-            EnvironmentEnrollmentRedeemResponse(
-                environmentId = envId,
-                displayName = displayName,
-                agentToken = agentIssued.plaintextToken,
-                clientToken = clientIssued.plaintextToken,
-                backendUrl = stored.backendUrl,
-            ),
-        )
+        val raw = redis.connectStrings().async().getdel(key).awaitRedisCancellable() ?: return null
+        return runCatching { json.decodeFromString(StoredEnvironmentEnrollment.serializer(), raw) }.getOrNull()
     }
-}
 
-internal class InvalidEnvironmentConnectRequest : Exception()
+    override suspend fun issueDeviceTokens(environmentId: EnvironmentId, displayName: String): Pair<String, String> =
+        withContext(tokenStore.ioDispatcher) {
+            val (agent, client) = tokenStore.createEnrolledEnvironmentTokens(environmentId, displayName)
+            agent.plaintextToken to client.plaintextToken
+        }
+}
 
 private val ReleaseDiagnosticUrl = Regex("""(?i)https?://[^\s<>"']+""")
 
@@ -523,7 +432,7 @@ internal class CloudCliAssetService(
 internal fun Routing.installCloudEnvironmentConnectRoutes(
     config: CloudBackendServerConfig,
     trustedProxies: TrustedProxyAllowlist,
-    connectStore: CloudEnvironmentConnectStore?,
+    connectStore: EnvironmentInventory?,
     cliAssets: CloudCliAssetService,
 ) {
     route(EnvironmentConnectUnixScriptPath) {
@@ -653,12 +562,6 @@ private fun sha256Stream(input: InputStream): Pair<String, Long> {
     }
     return digest.digest().toHexString() to size
 }
-
-private fun posixSingleQuote(value: String): String =
-    "'" + value.replace("'", "'\\''") + "'"
-
-private fun psSingleQuote(value: String): String =
-    "'" + value.replace("'", "''") + "'"
 
 internal fun renderUnixConnectScript(backendUrl: String, cliVersion: String): String {
     val safeUrl = backendUrl.trimEnd('/')
