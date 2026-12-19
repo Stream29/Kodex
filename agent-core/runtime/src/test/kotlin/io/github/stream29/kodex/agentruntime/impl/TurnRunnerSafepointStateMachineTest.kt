@@ -15,6 +15,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -25,6 +26,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
+import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
@@ -41,6 +45,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -57,16 +62,23 @@ import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlin.time.Clock
+import kotlin.time.Instant
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 
@@ -81,6 +93,52 @@ val turnRunnerSafepointStateMachineTest by testSuite {
     } closeWith {
         catalog.close()
         scope.cancel()
+    }
+
+    test("model commit rejects Cancelling before entry and finishes a write already in progress") {
+        coroutineScope {
+            val memory = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val frontier = memory.beginTurn().second
+            val lease = TurnLeaseId("commit")
+            var phase: TurnPhase = TurnPhase.Cancelling()
+            val store = object : TurnStore by InMemoryTurnStore(nowMs = { 0L }) {
+                override suspend fun getTurnState(agentId: AgentId) = TurnState.Active(lease, frontier.turnClock, phase)
+            }
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val storage = object : MutableKodexAgentStorage by memory {
+                override suspend fun commitIfAt(
+                    revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?,
+                    commits: List<AgentCommit>, timestamp: Instant, replayThrough: Int?, expectedLeaseId: String?,
+                    pendingDrafts: List<PendingToolDraft>?, sourceEventIds: Map<Int, String>,
+                ): Int {
+                    entered.complete(Unit)
+                    release.await()
+                    return memory.commitIfAt(
+                        revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough,
+                        expectedLeaseId, pendingDrafts, sourceEventIds,
+                    )
+                }
+            }
+            val batch = listOf(LlmRequestMeta.Response(1, 1, 1))
+            val worker = launch {
+                val host = RuntimeProviderHost(
+                    storage, store, testAgent, lease, frontier, currentCoroutineContext().job,
+                    ControlsMirror(store, testAgent, lease), Clock.System, streamPublisher = null,
+                )
+                assertFailsWith<TurnStopRequested> { host.commitModelResponse(frontier, batch) }
+                assertFalse(entered.isCompleted)
+                phase = TurnPhase.Running
+                host.commitModelResponse(frontier, batch)
+            }
+            entered.await()
+            worker.cancel()
+            release.complete(Unit)
+            worker.join()
+            assertEquals(batch.single(), memory.getCommitsIn(
+                0..Int.MAX_VALUE, setOf(AgentCommitType.LlmRequestMetaResponse),
+            ).single().commit)
+        }
     }
 
     test("throw during sampling settles the active lease as failed, not cancelled") {

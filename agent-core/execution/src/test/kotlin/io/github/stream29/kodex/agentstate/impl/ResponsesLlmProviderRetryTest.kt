@@ -16,10 +16,13 @@ import io.github.stream29.kodex.openai.client.OpenAiModerationBlockedException
 import io.github.stream29.kodex.openai.client.OpenAiRetryableStreamException
 import io.github.stream29.kodex.openai.client.OpenAiWebSocketUnknownOutcomeException
 import io.github.stream29.kodex.openai.client.contract.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlin.test.*
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 val responsesLlmProviderRetryTest by testSuite {
@@ -58,7 +61,13 @@ val responsesLlmProviderRetryTest by testSuite {
                 assertEquals(listOf(ContentItem.OutputText("final")), history.filterIsInstance<StableAssistantMessage>().single().content)
                 val calls = history.filterIsInstance<UnstableSnapshot>().flatMap { it.events }
                 assertEquals("accepted", assertIs<PendingReadMedia>(calls.single()).callId)
-                val observations = history.filterIsInstance<StableResponsesObservation>().map { checkNotNull(it.diagnostics.responses) }
+                val observations = history.mapNotNull { commit ->
+                    when (commit) {
+                        is StableResponsesObservation -> commit.diagnostics.responses
+                        is LlmRequestMeta.Response -> commit.diagnostics?.responses
+                        else -> null
+                    }
+                }
                 assertEquals(1, observations.map { it.logicalRequestId }.distinct().size)
                 assertEquals("Success", observations.last().outcome)
                 if (scenario != "429") assertFalse(observations.any { it.outcome == "Rejected" })
@@ -149,20 +158,81 @@ val responsesLlmProviderRetryTest by testSuite {
             assertEquals(6, assertIs<OpenAiFailureDiagnosticCarrier>(failure).retries)
             assertEquals(List(6) { "DispatchPending" }, duringBackoff)
             assertEquals("OutcomeUnconfirmed", lastOutcome())
-            verifyRecoveryFence(client)
+            verifyRecoveryFence(client, "budget exhausted")
             assertEquals(7, client.stores.size)
         }
     }
 
-    test("a lost local commit with no receipt interrupts and cannot replay after reopening storage") {
+    test("a rolled back pure request resumes with its retry count after reopening storage") {
         val client = SamplingClient { emit(completionWithTool()) }
         withRetryHost(client) {
             failCommit = true
             assertFailsWith<RecoverableTurnInterruptionException> { request() }
             assertEquals(1, modelCommits)
             assertEquals("DispatchPending", lastOutcome())
-            verifyRecoveryFence(client)
+            withRetryHost(client, memory = memory.reopen()) {
+                assertEquals(RequestFinish.Continue, recover())
+                assertEquals(1, commits().filterIsInstance<LlmRequestMeta.Response>().single().retries)
+                assertEquals(2, client.stores.size)
+            }
+        }
+    }
+
+    test("a stored request without a commit receipt is not resent") {
+        val client = SamplingClient { emit(completionWithTool()) }
+        withRetryHost(client, store = true) {
+            failCommit = true
+            assertFailsWith<RecoverableTurnInterruptionException> { request() }
+            verifyRecoveryFence(client, "was not resent")
+            assertEquals(listOf(true), client.stores)
+        }
+    }
+
+    test("a durable model receipt resolves a lost acknowledgement without resampling") {
+        val client = SamplingClient { emit(completionWithTool()) }
+        withRetryHost(client, store = true) {
+            loseAcknowledgement = true
+            assertEquals(RequestFinish.Continue, request())
+            assertEquals(1, commits().filterIsInstance<LlmRequestMeta.Response>().size)
+            assertEquals(SamplingRecoveryDecision.Proceed(0), memory.assessSamplingRecovery(
+                memory.currentMainTrackFrontier(), RemoteEffectMutability.Stateful, MAX_RETRIES,
+            ))
             assertEquals(1, client.stores.size)
+        }
+    }
+
+    test("cancellation during stored 429 backoff resumes the rejected attempt") {
+        val client = SamplingClient { attempt ->
+            if (attempt == 1) throw httpFailure(429)
+            emit(completionWithTool())
+        }
+        withRetryHost(client, store = true) {
+            cancelDuringBackoff = true
+            assertFailsWith<CancellationException> { request() }
+            assertEquals("Rejected", lastOutcome())
+            withRetryHost(client, store = true, memory = memory.reopen()) {
+                assertEquals(RequestFinish.Continue, recover())
+                assertEquals(1, commits().filterIsInstance<LlmRequestMeta.Response>().single().retries)
+                assertEquals(listOf(true, true), client.stores)
+            }
+        }
+    }
+
+    test("a cancelled stream and subsequent retries share one seven-attempt budget") {
+        val client = SamplingClient { attempt ->
+            if (attempt == 1) throw CancellationException("backend stopped")
+            throw transportFailure("disconnect")
+        }
+        withRetryHost(client) {
+            assertFailsWith<CancellationException> { request() }
+            assertEquals("OutcomeUnconfirmed", lastOutcome())
+            withRetryHost(client, memory = memory.reopen()) {
+                val failure = assertFailsWith<IllegalStateException> { recover() }
+                assertEquals(MAX_RETRIES, assertIs<OpenAiFailureDiagnosticCarrier>(failure).retries)
+                assertEquals((2..MAX_RETRIES).toList(), commits().filterIsInstance<StableRetry>().map { it.attempt })
+                verifyRecoveryFence(client, "budget exhausted")
+                assertEquals(MAX_RETRIES + 1, client.stores.size)
+            }
         }
     }
 }
@@ -215,12 +285,14 @@ private class RetryHost(
     private val delegate: TestProviderHost,
     val memory: InMemoryKodexAgentStorage,
     client: SamplingClient,
-    store: Boolean,
+    private val store: Boolean,
 ) : ProviderHost by delegate {
     val session = ResponsesTurnSession(client)
     val delays = mutableListOf<Long>()
     val duringBackoff = mutableListOf<String>()
     var failCommit = false
+    var loseAcknowledgement = false
+    var cancelDuringBackoff = false
     var previews = 0
     var modelCommits = 0
 
@@ -235,6 +307,7 @@ private class RetryHost(
         retryDelay = {
             delays += it
             duringBackoff += lastOutcome()
+            if (cancelDuringBackoff) throw CancellationException("backend stopped")
         },
     )
 
@@ -245,10 +318,15 @@ private class RetryHost(
 
     suspend fun lastOutcome() = checkNotNull(commits().filterIsInstance<StableResponsesObservation>().last().diagnostics.responses).outcome
 
-    suspend fun verifyRecoveryFence(client: SamplingClient) {
-        withRetryHost(client, memory = memory.reopen()) {
-            val failure = assertFailsWith<IllegalStateException> { request(ProviderTurn(ResumeReason.RecoveryAfterDisconnect)) }
-            assertTrue("was not resent" in failure.message.orEmpty())
+    suspend fun recover(): RequestFinish {
+        memory.appendTestCommits(StableResume(ResumeReason.RecoveryAfterDisconnect))
+        return request(ProviderTurn(ResumeReason.RecoveryAfterDisconnect))
+    }
+
+    suspend fun verifyRecoveryFence(client: SamplingClient, reason: String) {
+        withRetryHost(client, store = store, memory = memory.reopen()) {
+            val failure = assertFailsWith<IllegalStateException> { recover() }
+            assertContains(failure.message.orEmpty(), reason)
         }
     }
 
@@ -262,7 +340,9 @@ private class RetryHost(
     ): Int {
         modelCommits++
         if (failCommit) error("Storage did not acknowledge the write")
-        return delegate.commitModelResponse(expected, commits, pendingDrafts, replayThrough)
+        val index = delegate.commitModelResponse(expected, commits, pendingDrafts, replayThrough)
+        if (loseAcknowledgement) error("Commit acknowledgement lost")
+        return index
     }
 }
 
@@ -286,7 +366,14 @@ private class SamplingClient(
         stores += store
         onResponseHeaders(OpenAiResponseHeaders(null, "request", httpStatus = 200))
         sample(stores.size)
-    }
+    }.map { event ->
+        ObservedResponseEvent(
+            event = event,
+            completion = if (event is ResponsesStreamEvent.Completed) {
+                ObservedResponseCompletion(1.milliseconds, null, null)
+            } else null,
+        )
+    }.asObservedWireFlow()
 }
 
 private class SamplingSession(private val sample: Sample) : OpenAiResponsesTurnSession {

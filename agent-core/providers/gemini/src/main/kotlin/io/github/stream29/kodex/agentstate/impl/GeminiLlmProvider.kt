@@ -8,10 +8,8 @@ import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.historyReadInstruction
 import io.github.stream29.kodex.agentstorage.contract.ext.switchHandoffAt
 import io.github.stream29.kodex.agentstorage.contract.ext.unclippedWindowAt
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
-import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.*
 import java.nio.ByteBuffer
 import java.security.MessageDigest
@@ -91,12 +89,11 @@ public class GeminiLlmProvider(
             val historyThrough = storage.geminiContentHead(frontier)
             var replayThrough = historyThrough
             val binding = binding(settings)
+            val initialRetries = storage.assessSamplingRecovery(
+                frontier, if (binding.target.store) RemoteEffectMutability.Stateful else RemoteEffectMutability.Pure,
+                SAMPLING_MAX_RECOVERY_RETRIES,
+            ).requireRetries("Gemini")
             val context = requestContext(settings, prefix, binding)
-            if (turn.resumeReason == ResumeReason.RecoveryAfterDisconnect && turn.beforeInputsIndex == null &&
-                storage.unconfirmedGemini(frontier, settings.turnId)
-            ) {
-                error("A Gemini request may have been sent without a durable result; it was not resent. Send new input to continue.")
-            }
             val rows = storage.geminiWindow(historyThrough, frontier.revertClock)
             val scope = context.scope(storage, frontier, settings, binding.target)
             val requiresRead = rows.any { (it.commit as? StableSummaryCompaction)?.handoff?.readHistory == true }
@@ -232,25 +229,31 @@ public class GeminiLlmProvider(
                     )
                 },
                 diagnostics = receipt("Success"),
+                retries = initialRetries,
                 contextWindowTokens = binding.model?.contextWindow?.takeIf { it > 0 },
             )
             val batch = projected.commits + listOf(meta, cursor)
             try {
                 host.commitModelResponse(frontier, batch, drafts.takeIf { it.isNotEmpty() }, replayThrough = replayThrough)
             } catch (failure: Exception) {
-                if (failure is CancellationException || failure is RevertClockMismatchException ||
-                    failure is MainTrackFrontierMismatchException || failure.isProviderWriteOwnershipLost()
-                ) throw failure
+                if (failure.isProviderWriteOwnershipLost() || failure is MainTrackFrontierMismatchException) throw failure
                 val observed = try {
                     storage.getCommitsIn(
                         (replayThrough + 1)..Int.MAX_VALUE, setOf(AgentCommitType.LlmRequestMetaResponse), frontier.revertClock,
                     ).singleOrNull { (it.commit as? LlmRequestMeta.Response)?.diagnostics?.responses?.logicalRequestId == logicalId }
+                        ?: error("No matching durable Gemini response receipt is visible.")
                 } catch (readFailure: Exception) {
-                    if (readFailure is CancellationException) throw readFailure
+                    if (readFailure.isProviderWriteOwnershipLost()) throw readFailure
                     failure.addSuppressed(readFailure)
-                    throw failure
+                    throw RecoverableTurnInterruptionException(
+                        "Gemini request $logicalId completed remotely but its local commit could not be confirmed.",
+                        failure,
+                    )
                 }
-                if (observed == null || host.currentFrontier() != frontier.copy(mainTrackIndex = observed.index)) throw failure
+                val actual = host.currentFrontier()
+                if (actual != frontier.copy(mainTrackIndex = observed.index)) {
+                    throw MainTrackFrontierMismatchException(frontier.turnClock, observed.index, actual)
+                }
             }
             return if (requiresTools) RequestFinish.Continue else RequestFinish.Finish
         }
@@ -549,19 +552,6 @@ private fun geminiDigest(parts: Sequence<String>): String {
         digest.update(bytes)
     }
     return digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-}
-
-private suspend fun KodexAgentStorage.unconfirmedGemini(frontier: MainTrackFrontier, turnId: String): Boolean {
-    val latest = getLastCommitsIn(
-        0..Int.MAX_VALUE, setOf(AgentCommitType.ResponsesObservation, AgentCommitType.LlmRequestMetaResponse),
-        1, frontier.revertClock,
-    ).lastOrNull()?.commit
-    val diagnostics = when (latest) {
-        is StableResponsesObservation -> latest.diagnostics
-        is LlmRequestMeta.Response -> latest.diagnostics
-        else -> null
-    }
-    return diagnostics?.turnId == turnId && diagnostics.responses?.outcome == "Gemini:DispatchPending"
 }
 
 private suspend fun ProviderHost.installGeminiWindow(

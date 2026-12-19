@@ -715,7 +715,7 @@ internal class RuntimeProviderHost(
         commits: List<AgentCommit>,
         pendingDrafts: List<PendingToolDraft>?,
         replayThrough: Int?,
-    ): Int = commitStrict(expected, commits, replayThrough, cleanup = false, pendingDrafts = pendingDrafts)
+    ): Int = commitStrict(expected, commits, replayThrough, cleanup = false, pendingDrafts = pendingDrafts, protectCommit = true)
 
     private suspend fun commitStrict(
         expected: MainTrackFrontier,
@@ -723,6 +723,7 @@ internal class RuntimeProviderHost(
         replayThrough: Int?,
         cleanup: Boolean,
         pendingDrafts: List<PendingToolDraft>? = null,
+        protectCommit: Boolean = false,
     ): Int {
         require(replayThrough == null || !cleanup) {
             "Cleanup host does not permit replay-fenced commits."
@@ -738,7 +739,7 @@ internal class RuntimeProviderHost(
             val sourceEventIds = commitSource?.let { (id, matches) ->
                 commits.indexOfFirst(matches).takeIf { it >= 0 }?.let { mapOf(it to id) }
             }.orEmpty()
-            val commitIndex = mutableStorage.commitIfAt(
+            suspend fun persist() = mutableStorage.commitIfAt(
                 revertClock = expected.revertClock,
                 turnClock = expected.turnClock,
                 mainTrackIndex = expected.mainTrackIndex,
@@ -749,12 +750,13 @@ internal class RuntimeProviderHost(
                 pendingDrafts = pendingDrafts,
                 sourceEventIds = sourceEventIds,
             )
-            // PG commit is durable; isolate post-commit display/head/callback publication so cancellation
-            // or transient publication failures cannot disguise a committed write as uncommitted.
+            // Only a validated model result protects the write itself. Publication is always protected.
+            val committed = if (protectCommit) null else persist()
             withContext(NonCancellable) {
+                val commitIndex = committed ?: persist()
                 onCommit(expected.revertClock, commitIndex, commits)
+                commitIndex
             }
-            commitIndex
         }
     }
 

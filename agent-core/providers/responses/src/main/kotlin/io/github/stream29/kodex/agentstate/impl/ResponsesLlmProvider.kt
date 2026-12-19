@@ -35,7 +35,6 @@ import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuati
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getEffectivePendingCommitAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.OpenAiHttpStreamException
 import io.github.stream29.kodex.openai.client.OpenAiModerationBlockedException
@@ -143,7 +142,6 @@ public class ResponsesLlmProvider(
             observeTurnWork {
                 request(
                     host = host,
-                    turn = turn,
                     prefix = prefix,
                     isPreempted = { synchronized(gateLock) { winner == PreemptionWinner.Preempted } },
                     tryWinCommit = {
@@ -212,7 +210,6 @@ public class ResponsesLlmProvider(
 
     private suspend fun request(
         host: ProviderHost,
-        turn: ProviderTurn,
         prefix: AgentContextPrefixSource,
         isPreempted: () -> Boolean,
         tryWinCommit: () -> Boolean,
@@ -225,6 +222,7 @@ public class ResponsesLlmProvider(
         var settings = storage.responsesSettings(frontier)
         var runner = settings.responsesRunner()
         var retries = 0
+        var assessedRecovery = false
         var recoveredMissingWsContinuation = false
         var everAttempted = false
         val providerId = runner.providerConfig.providerId
@@ -256,12 +254,6 @@ public class ResponsesLlmProvider(
         }
 
         try {
-            if (turn.resumeReason == ResumeReason.RecoveryAfterDisconnect && turn.beforeInputsIndex == null) {
-                storage.unconfirmedResponsesRequest(frontier, settings.turnId)?.let { requestId ->
-                    error("Responses request $requestId may have been sent without a durable result; it was not resent. " +
-                        "Send new input to continue from committed history.")
-                }
-            }
             while (true) {
                 if (isPreempted()) return preemptedFinish()
                 trace.preparingRequest()
@@ -269,6 +261,13 @@ public class ResponsesLlmProvider(
                 val protocol = target.protocol
                 val canContinue = protocol.supportsContinuation
                 val store = storeResponses && canContinue
+                if (!assessedRecovery) {
+                    val initialRetries = storage.assessSamplingRecovery(
+                        frontier, if (store) RemoteEffectMutability.Stateful else RemoteEffectMutability.Pure, MAX_RETRIES,
+                    ).requireRetries("Responses")
+                    retries = maxOf(retries, initialRetries)
+                    assessedRecovery = true
+                }
                 val view = storage.switchHandoffAt(frontier.mainTrackIndex, frontier.revertClock)
                 val headIndex = storage.contentHeadAt(frontier)
                 // New input after a persisted refusal changes the request. A restart or a
@@ -390,7 +389,7 @@ public class ResponsesLlmProvider(
                     frontier = frontier.copy(mainTrackIndex = index)
                     settings = storage.responsesSettings(frontier)
                     runner = settings.responsesRunner()
-                    retries = MAX_RETRIES - marker.retriesRemaining
+                    retries = maxOf(retries, MAX_RETRIES - marker.retriesRemaining)
                 }
                 if (nativeCheckpoint != null && ((nativeCheckpoint.commit as StableContextCompaction).encryptedContent.isBlank() ||
                         !canContinue ||
@@ -542,7 +541,7 @@ public class ResponsesLlmProvider(
                         } catch (readFailure: Exception) {
                             if (readFailure.isProviderWriteOwnershipLost()) throw readFailure
                             failure.addSuppressed(readFailure)
-                            // Recovery must read the pre-dispatch marker, never reissue this attempt.
+                            // Recovery resolves the durable window before deciding whether to resample.
                             throw RecoverableTurnInterruptionException(
                                 "Responses request $logicalId completed remotely but its local commit could not be confirmed.",
                                 failure,
@@ -1060,7 +1059,7 @@ public class ResponsesLlmProvider(
         providerResolver?.invoke(providerId) ?: throw ProviderUnavailableException(providerId)
 }
 
-internal const val MAX_RETRIES = 6
+internal const val MAX_RETRIES = SAMPLING_MAX_RECOVERY_RETRIES
 
 internal fun KodexAgentSettings.nextContextWindow(): KodexAgentSettings = copy(
     windowNumber = windowNumber + 1,
@@ -1345,14 +1344,6 @@ private suspend fun KodexAgentStorage.responsesReceiptAfter(
         val receipt = it.commit.responsesReceipt()?.responses
         receipt?.logicalRequestId == logicalId && receipt.outcome == "Success"
     }?.index
-
-private suspend fun KodexAgentStorage.unconfirmedResponsesRequest(
-    frontier: MainTrackFrontier,
-    turnId: String,
-): String? = getLastCommitsIn(
-    0..Int.MAX_VALUE, ResponsesReceiptTypes, limit = 1, expectedRevertClock = frontier.revertClock,
-).lastOrNull()?.commit?.responsesReceipt()?.takeIf { it.turnId == turnId }?.responses
-    ?.takeIf { it.outcome == "DispatchPending" || it.outcome == "OutcomeUnconfirmed" }?.logicalRequestId
 
 private data class CompletedAttempt(
     val response: Response,
