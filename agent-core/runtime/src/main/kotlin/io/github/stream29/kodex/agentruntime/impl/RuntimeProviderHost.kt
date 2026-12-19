@@ -1,29 +1,27 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.agentstate.contract.AcpHistoryBounds
+
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
+
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublishResult
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
 import io.github.stream29.kodex.agentstate.contract.AgentLlmTurnSession
-import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
-import io.github.stream29.kodex.agentstate.contract.AskUserWaiterCleanup
-import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
@@ -43,13 +41,7 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchExcepti
 import io.github.stream29.kodex.agentstorage.contract.TerminalAwaitTransition
 import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationWithIndex
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
-import io.github.stream29.kodex.agentturn.contract.ControlClaim
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
-import io.github.stream29.kodex.agentstate.contract.AcpPreemptDecision
-import io.github.stream29.kodex.agentturn.contract.AcpPromptScope
-import io.github.stream29.kodex.agentturn.contract.AcpPreemptionInspection
-import io.github.stream29.kodex.agentturn.contract.AcpScopeStatus
-import io.github.stream29.kodex.agentturn.contract.AcpWinnerClaimResult
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.PeekedControlEntry
@@ -57,7 +49,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
-import io.github.stream29.kodex.agentstorage.contract.PendingClearDecision
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -75,7 +66,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -89,7 +79,6 @@ import java.util.concurrent.atomic.AtomicLong
 
 private val runtimeHostLogger = KotlinLogging.logger {}
 private val inMemoryTerminalRefClocks = ConcurrentHashMap<AgentId, AtomicLong>()
-private val inMemoryAwaitIdCounter = AtomicLong(0L)
 
 /** Source-compatible name for hosts using the original runtime assembly API. */
 public typealias TurnStreamPublisher = io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
@@ -125,17 +114,9 @@ internal class ControlsMirror(
 
     fun currentOrNull(): RawControlsSnapshot? = snapshots.value
 
-    suspend fun dequeueFailTurn(snapshot: RawControlsSnapshot, command: TurnControl.FailTurn): Boolean {
-        // Non-destructive verification only: LUA_DEQUEUE_FAIL_TURN does NOT LPOP and does NOT set phase=cancelling.
-        val verified = store.dequeueFailTurn(agentId, leaseId, ControlClaim(command, snapshot.version, ControlSelection.Head, snapshot.entries.first().rawToken))
-        if (!verified) refresh()
-        return verified
-    }
-
     suspend fun peekHead(
         selection: ControlSelection = ControlSelection.Head,
-        allowWhileCancelling: Boolean = false,
-    ): PeekedControlEntry? = store.peekHeadEntry(agentId, leaseId, selection, allowWhileCancelling)
+    ): PeekedControlEntry? = store.peekHeadEntry(agentId, leaseId, selection)
 
     suspend fun ackControl(rawToken: String, expectedVersion: Long? = null, expectedIndex: Int? = null): Boolean {
         val acked = store.ackControl(agentId, leaseId, rawToken, expectedVersion, expectedIndex)
@@ -151,7 +132,7 @@ internal class ControlsMirror(
             val latest = current() // ackControl refreshed Q even on a CAS miss.
             val match = latest.entries.firstOrNull {
                 it is QueuedControlEntry.Valid && it.rawToken == entry.rawToken &&
-                    it.control == entry.control && it.sealedScope == entry.sealedScope
+                    it.control == entry.control
             } ?: return
             verifyRetry()
             expectedVersion = latest.version
@@ -163,57 +144,31 @@ internal class ControlsMirror(
     }
 }
 
-internal fun isProvablyNoOpControl(
-    command: TurnControl,
-    revertClock: RevertClock,
-    activeAwaitCallIds: Set<String> = emptySet(),
-    absorbedTerminalRefs: Set<EnvironmentTerminalRef> = emptySet(),
-    committedSourceEventIds: Set<String> = emptySet(),
-    consumedBuiltinAwaitIds: Set<AwaitId> = emptySet(),
-): Boolean {
-    if (command.targetEpoch != null && command.targetEpoch != revertClock) return true
-    return when (command) {
-        is TurnControl.Steer -> command.events.isEmpty() ||
-            (command.sourceEventId != null && command.sourceEventId in committedSourceEventIds) ||
-            (absorbedTerminalRefs.isNotEmpty() && command.events.all {
-                it is StableTerminalExitedEvent && it.terminalId != null && it.terminalId in absorbedTerminalRefs
-            })
-        is TurnControl.AwaitTimeout -> command.callId !in activeAwaitCallIds
-        is TurnControl.BuiltinAwaitEvent -> command.callId !in activeAwaitCallIds && command.awaitId in consumedBuiltinAwaitIds
-        else -> false
-    }
-}
-
-internal fun effectivePreemptingHead(
-    commands: List<TurnControl>,
-    revertClock: RevertClock,
-    activeAwaitCallIds: Set<String> = emptySet(),
-    absorbedTerminalRefs: Set<EnvironmentTerminalRef> = emptySet(),
-    committedSourceEventIds: Set<String> = emptySet(),
-    consumedBuiltinAwaitIds: Set<AwaitId> = emptySet(),
-): TurnControl? = commands.firstOrNull {
-    !isProvablyNoOpControl(
-        command = it,
-        revertClock = revertClock,
-        activeAwaitCallIds = activeAwaitCallIds,
-        absorbedTerminalRefs = absorbedTerminalRefs,
-        committedSourceEventIds = committedSourceEventIds,
-        consumedBuiltinAwaitIds = consumedBuiltinAwaitIds,
-    )
-}
-
-internal fun isPreemptingControl(command: TurnControl?): Boolean = when (command) {
-    is TurnControl.Steer -> command.events.isNotEmpty()
-    is TurnControl.ReconfigureExecution -> true
-    is TurnControl.Revert -> true
-    else -> false
-}
+internal fun AwaitTimeoutAnchor.Acp.matches(frontier: MainTrackFrontier, currentPrompt: Long): Boolean =
+    revertClock == frontier.revertClock.value && turnClock == frontier.turnClock.value && promptSeq == currentPrompt
 
 internal suspend fun KodexAgentStorage.hasValidPreemptingHead(
-    commands: List<TurnControl>,
-    frontier: MainTrackFrontier,
-    knownPhase: AgentState? = null,
-): Boolean = isPreemptingControl(validHead(commands, frontier, knownPhase))
+    commands: List<TurnControl>, frontier: MainTrackFrontier, promptSeq: Long = 0L,
+): Boolean {
+    val ids = commands.filterIsInstance<TurnControl.Steer>().mapNotNullTo(mutableSetOf()) { it.sourceEventId }
+    val committed = if (ids.isEmpty()) emptySet() else findCommittedSourceEventIds(ids, frontier.revertClock)
+    for (command in commands) {
+        if (command.targetEpoch != null && command.targetEpoch != frontier.revertClock) continue
+        when (command) {
+            is TurnControl.AwaitTimeout -> if ((command.anchor as? AwaitTimeoutAnchor.Acp)?.matches(frontier, promptSeq) == true) return true
+            is TurnControl.Steer -> {
+                if (command.sourceEventId in committed) continue
+                val events = liveSubagentAskSteer(command).events
+                val refs = events.terminalExitCandidateRefs()
+                val absorbed = findAbsorbedTerminalRefs(frontier.revertClock, frontier.mainTrackIndex, refs)
+                if (events.any { it !is StableTerminalExitedEvent || it.terminalId !in absorbed }) return true
+            }
+            is TurnControl.ReconfigureExecution, is TurnControl.Revert -> return true
+            else -> return false
+        }
+    }
+    return false
+}
 
 internal suspend fun KodexAgentStorage.liveSubagentAskSteer(command: TurnControl.Steer): TurnControl.Steer {
     if (command.events.none { it is StableSubagentAskEvent }) return command
@@ -221,90 +176,6 @@ internal suspend fun KodexAgentStorage.liveSubagentAskSteer(command: TurnControl
     return command.copy(events = command.events.filter { event ->
         event !is StableSubagentAskEvent || dynamic?.isPendingSubagentAsk(event) == true
     })
-}
-
-private suspend fun KodexAgentStorage.validHead(
-    commands: List<TurnControl>,
-    frontier: MainTrackFrontier,
-    knownPhase: AgentState? = null,
-): TurnControl? {
-    if (commands.isEmpty()) return null
-    val phase = knownPhase ?: if (frontier.mainTrackIndex >= 0) {
-        getStateAt(frontier.revertClock, frontier.mainTrackIndex)
-    } else {
-        AgentState.Empty
-    }
-    val activeAwaitCallIds = (phase as? AgentState.AwaitPending)?.events?.mapTo(HashSet()) { it.callId } ?: emptySet()
-    val candidateTerminalRefs = HashSet<EnvironmentTerminalRef>()
-    val candidateSourceEventIds = HashSet<String>()
-    val candidateBuiltinAwaitIds = HashSet<AwaitId>()
-    val checkedPrefix = ArrayList<TurnControl>()
-    for (queued in commands) {
-        if (queued.targetEpoch != null && queued.targetEpoch != frontier.revertClock) continue
-        val command = if (queued is TurnControl.Steer) liveSubagentAskSteer(queued) else queued
-        checkedPrefix += command
-        if (command is TurnControl.AwaitTimeout && command.callId !in activeAwaitCallIds) continue
-        if (command is TurnControl.BuiltinAwaitEvent) {
-            if (command.callId !in activeAwaitCallIds) {
-                candidateBuiltinAwaitIds += command.awaitId
-                continue
-            }
-            break
-        }
-        if (command is TurnControl.Steer && command.events.isEmpty()) continue
-        if (command is TurnControl.Steer) {
-            var possiblyNoOp = false
-            command.sourceEventId?.let {
-                candidateSourceEventIds += it
-                possiblyNoOp = true
-            }
-            if (command.events.all { it is StableTerminalExitedEvent && it.terminalId != null }) {
-                for (event in command.events) {
-                    (event as? StableTerminalExitedEvent)?.terminalId?.let { candidateTerminalRefs += it }
-                }
-                possiblyNoOp = true
-            }
-            if (possiblyNoOp) continue
-        }
-        break
-    }
-    val absorbedTerminalRefs = if (candidateTerminalRefs.isEmpty()) {
-        emptySet()
-    } else {
-        val head = currentHead()
-        if (head.revertClock != frontier.revertClock) {
-            throw RevertClockMismatchException(frontier.revertClock, head.revertClock)
-        }
-        findAbsorbedTerminalRefs(frontier.revertClock, head.headIndex, candidateTerminalRefs)
-    }
-    val committedSourceEventIds = if (candidateSourceEventIds.isEmpty()) {
-        emptySet()
-    } else {
-        findCommittedSourceEventIds(candidateSourceEventIds)
-    }
-    val consumedBuiltinAwaitIds = if (candidateBuiltinAwaitIds.isEmpty()) {
-        emptySet()
-    } else {
-        val dynamicStorage = this as? DynamicEventAgentStorage
-        if (dynamicStorage == null) {
-            // Pure in-memory storage without event_awaits rows: non-pending BuiltinAwaitEvent is safe to treat as no-op.
-            candidateBuiltinAwaitIds
-        } else {
-            val waits = dynamicStorage.inspectManagedWaits(candidateBuiltinAwaitIds)
-            candidateBuiltinAwaitIds.filterTo(HashSet()) { awaitId ->
-                val snap = waits[awaitId]
-                snap == null || snap.consumed
-            }
-        }
-    }
-    return effectivePreemptingHead(
-            commands = checkedPrefix,
-            revertClock = frontier.revertClock,
-            activeAwaitCallIds = activeAwaitCallIds,
-            absorbedTerminalRefs = absorbedTerminalRefs,
-            committedSourceEventIds = committedSourceEventIds,
-            consumedBuiltinAwaitIds = consumedBuiltinAwaitIds,
-        )
 }
 
 internal class TurnOwnershipLost : CancellationException("Turn no longer owns its lease.")
@@ -323,7 +194,10 @@ internal class RuntimeProviderHost(
     private val streamPublisher: TurnStreamPublisher?,
     private val streamSink: TurnStreamSink? = streamPublisher as? TurnStreamSink,
     private val turnNotificationCallbacks: TurnNotificationCallbacks? = streamPublisher as? TurnNotificationCallbacks,
-) : ProviderHost, AskUserWaiterCleanup {
+    private val readBound: (suspend (AgentId, MainTrackFrontier) -> Long)? = null,
+) : ProviderHost, AcpHistoryBounds {
+    override suspend fun readAcpHistoryBound(frontier: MainTrackFrontier): Long? = readBound?.invoke(agentId, frontier)
+
     override val storage: KodexAgentStorage get() = mutableStorage
     private val writes = Mutex()
     @Volatile
@@ -422,14 +296,14 @@ internal class RuntimeProviderHost(
         override suspend fun commit(
             expected: MainTrackFrontier,
             commits: List<AgentCommit>,
-            replayThrough: Int?,
-        ): Int = commitStrict(expected, commits, replayThrough, cleanup = true)
+            replayThrough: Long?,
+        ): Long = commitStrict(expected, commits, replayThrough, cleanup = true)
 
         override suspend fun append(
             commits: List<AgentCommit>,
             patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
             pendingDrafts: List<PendingToolDraft>?,
-        ): Int = writes.withLock {
+        ): Long = writes.withLock {
             check(patchSettings == null)
             val current = ownedFrontier(cleanup = true)
             mutableStorage.commitIfAt(
@@ -448,103 +322,25 @@ internal class RuntimeProviderHost(
             completed: AgentCommit.CompletedTool?,
             trailingCommits: List<AgentCommit>,
             patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
-        ): Int = settleAt(pending, completed, trailingCommits, patchSettings, cleanup = true)
+        ): Long = settleAt(pending, completed, trailingCommits, patchSettings, cleanup = true)
     }
 
     override fun observePreemptingControl(): Flow<Unit> =
         controls.changes.filter { controls.currentOrNull()?.entries?.isNotEmpty() == true }
 
-    internal val acp = AcpWaitLifecycle(mutableStorage, store, agentId, leaseId, clock, controls)
-
-    override suspend fun openAcpPromptScope(
-        invocationId: String, attachmentGeneration: Long, expectedEpoch: RevertClock,
-    ): AcpPromptScope? = writes.withLock {
+    override suspend fun advancePromptSeq(): Long = writes.withLock {
         val active = ownState()
-        if (active.phase !is TurnPhase.RequestLlm || revertClock != expectedEpoch) return@withLock null
+        check(active.phase is TurnPhase.RequestLlm)
         val snapshot = controls.refresh()
-        if (snapshot.entries.any { it is QueuedControlEntry.Corrupted ||
-                (it is QueuedControlEntry.Valid && it.control is TurnControl.AcpAwaitEvent) } ||
-            mutableStorage.hasValidPreemptingHead(snapshot.commands, ownedFrontier())
-        ) return@withLock null
-        // phase() and OutputScope always read the current lease before copying it, including the new promptSeq.
-        store.openAcpPromptScope(agentId, active, snapshot.version, invocationId, attachmentGeneration, expectedEpoch)
+        store.advancePromptSeq(agentId, leaseId, turnClock, snapshot.version)
+            ?: throw RecoverableTurnInterruptionException("Controls changed before ACP dispatch.")
     }
 
-    override suspend fun evaluateAcpPreemption(
-        scope: AcpPromptScope, existingWinner: Pair<AwaitId, String>?,
-    ): AcpPreemptDecision {
-        requireActiveTurn()
-        if (existingWinner != null) {
-            return if (store.checkAcpWinnerStillValid(agentId, scope, existingWinner.first)) {
-                AcpPreemptDecision.AcpAwaitWon(existingWinner.first, existingWinner.second)
-            } else AcpPreemptDecision.None
-        }
-        suspend fun recoverWinner(inspection: AcpPreemptionInspection): AcpPreemptDecision.AcpAwaitWon {
-            val id = checkNotNull(inspection.winnerAwaitId)
-            val commandId = inspection.winnerCommandId ?: checkNotNull(inspection.controls.entries.firstNotNullOfOrNull {
-                val command = (it as? QueuedControlEntry.Valid)?.control as? TurnControl.AcpAwaitEvent
-                command?.takeIf { it.awaitId == id && it.matches(scope) }?.commandId
-            })
-            requireActiveTurn()
-            return AcpPreemptDecision.AcpAwaitWon(id, commandId)
-        }
-        while (true) {
-            val inspection = store.inspectControlsAndAcpScope(agentId, scope)
-            if (inspection.scopeStatus == AcpScopeStatus.Winner) return recoverWinner(inspection)
-            if (inspection.scopeStatus != AcpScopeStatus.Open) return AcpPreemptDecision.None
-            val raw = inspection.controls
-            val skippedBeforeHead = mutableSetOf<AwaitId>()
-            val candidates = buildList {
-                for (entry in raw.entries) {
-                    if (entry !is QueuedControlEntry.Valid || entry.sealedScope != null) break
-                    val command = entry.control
-                    if (command is TurnControl.AcpAwaitEvent) {
-                        if (!command.matches(scope)) continue
-                        if (command.awaitId !in inspection.liveAwaitIds) {
-                            skippedBeforeHead.add(command.awaitId)
-                            continue
-                        }
-                        add(command)
-                        break // A live wait for this scope cannot be a no-op.
-                    }
-                    add(command)
-                }
-            }
-            val head = mutableStorage.validHead(candidates, currentFrontier())
-            if (head !is TurnControl.AcpAwaitEvent) {
-                return if (isPreemptingControl(head)) AcpPreemptDecision.NormalPreempt else AcpPreemptDecision.None
-            }
-            val entry = raw.entries.first { it is QueuedControlEntry.Valid && it.control === head }
-            val claim = try {
-                store.tryClaimAcpAwaitWinner(
-                    agentId, scope, raw.version, entry.index, entry.rawToken, head.awaitId, head.commandId,
-                    skippedPrecedingAwaitIds = skippedBeforeHead,
-                )
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                val reread = store.inspectControlsAndAcpScope(agentId, scope)
-                if (reread.scopeStatus != AcpScopeStatus.Winner) throw failure
-                return recoverWinner(reread)
-            }
-            val won = when (claim) {
-                is AcpWinnerClaimResult.Won -> claim.awaitId
-                is AcpWinnerClaimResult.AlreadyWinner -> claim.awaitId
-                is AcpWinnerClaimResult.Rejected -> continue
-            }
-            if (won == head.awaitId) return AcpPreemptDecision.AcpAwaitWon(won, head.commandId)
-        }
-    }
-
-    override suspend fun sealAcpPromptScope(scope: AcpPromptScope, winner: Pair<AwaitId, String>?) {
-        acp.seal(scope, winner)
-    }
+    suspend fun promptSeq(): Long = ownState().promptSeq
 
     override suspend fun hasValidPreemptingControl(): Boolean {
-        ownState()
         val snapshot = controls.refresh()
-        val frontier = currentFrontier()
-        return mutableStorage.hasValidPreemptingHead(snapshot.commands.filterNot { it is TurnControl.AcpAwaitEvent }, frontier)
+        return mutableStorage.hasValidPreemptingHead(snapshot.commands, currentFrontier(), promptSeq())
     }
 
     suspend fun phase(phase: TurnPhase) {
@@ -687,7 +483,7 @@ internal class RuntimeProviderHost(
         return withCommitSource(sourceEventId, { it is AgentCommit.Steerable }, block)
     }
 
-    suspend fun <T> withControlSource(commandId: String, matches: (AgentCommit) -> Boolean = { it is StableResume }, block: suspend () -> T): T =
+    suspend fun <T> withControlSource(commandId: String, matches: (AgentCommit) -> Boolean = { it is Resume }, block: suspend () -> T): T =
         withCommitSource("control:$commandId", matches, block)
 
     private suspend fun <T> withCommitSource(
@@ -707,24 +503,24 @@ internal class RuntimeProviderHost(
     override suspend fun commit(
         expected: MainTrackFrontier,
         commits: List<AgentCommit>,
-        replayThrough: Int?,
-    ): Int = commitStrict(expected, commits, replayThrough, cleanup = false)
+        replayThrough: Long?,
+    ): Long = commitStrict(expected, commits, replayThrough, cleanup = false)
 
     override suspend fun commitModelResponse(
         expected: MainTrackFrontier,
         commits: List<AgentCommit>,
         pendingDrafts: List<PendingToolDraft>?,
-        replayThrough: Int?,
-    ): Int = commitStrict(expected, commits, replayThrough, cleanup = false, pendingDrafts = pendingDrafts, protectCommit = true)
+        replayThrough: Long?,
+    ): Long = commitStrict(expected, commits, replayThrough, cleanup = false, pendingDrafts = pendingDrafts, protectCommit = true)
 
     private suspend fun commitStrict(
         expected: MainTrackFrontier,
         commits: List<AgentCommit>,
-        replayThrough: Int?,
+        replayThrough: Long?,
         cleanup: Boolean,
         pendingDrafts: List<PendingToolDraft>? = null,
         protectCommit: Boolean = false,
-    ): Int {
+    ): Long {
         require(replayThrough == null || !cleanup) {
             "Cleanup host does not permit replay-fenced commits."
         }
@@ -764,7 +560,7 @@ internal class RuntimeProviderHost(
         commits: List<AgentCommit>,
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
         pendingDrafts: List<PendingToolDraft>?,
-    ): Int = writes.withLock {
+    ): Long = writes.withLock {
         val current = ownedFrontier()
         val timestamp = clock.now()
         val index = when {
@@ -799,7 +595,7 @@ internal class RuntimeProviderHost(
         commitStrict(current, listOf(observation), replayThrough = null, cleanup = true)
     }
 
-    override suspend fun addPending(pending: PendingRecord): Int = writes.withLock {
+    override suspend fun addPending(pending: PendingRecord): Long = writes.withLock {
         val current = ownedFrontier()
         mutableStorage.addPendingIfAt(
             revertClock = current.revertClock,
@@ -815,7 +611,7 @@ internal class RuntimeProviderHost(
         completed: AgentCommit.CompletedTool?,
         trailingCommits: List<AgentCommit>,
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
-    ): Int = settleAt(pending, completed, trailingCommits, patchSettings, cleanup = false)
+    ): Long = settleAt(pending, completed, trailingCommits, patchSettings, cleanup = false)
 
     private suspend fun settleAt(
         pending: PendingRecord,
@@ -823,8 +619,7 @@ internal class RuntimeProviderHost(
         trailingCommits: List<AgentCommit>,
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
         cleanup: Boolean,
-        clearDecision: PendingClearDecision? = null,
-    ): Int =
+    ): Long =
         writes.withLock {
             val current = ownedFrontier(cleanup)
             mutableStorage.settlePendingIfAt(
@@ -836,20 +631,10 @@ internal class RuntimeProviderHost(
                 trailingCommits = trailingCommits,
                 expectedLeaseId = leaseId.value,
                 patchSettings = patchSettings,
-                clearDecision = clearDecision,
             ).also { commitIndex ->
                 onCommit(current.revertClock, commitIndex, listOfNotNull(completed) + trailingCommits)
             }
         }
-
-    fun explicitClearHost(decision: PendingClearDecision): ProviderHost = object : ProviderHost by this {
-        override suspend fun settlePending(
-            pending: PendingRecord,
-            completed: AgentCommit.CompletedTool?,
-            trailingCommits: List<AgentCommit>,
-            patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
-        ): Int = settleAt(pending, completed, trailingCommits, patchSettings, cleanup = false, clearDecision = decision)
-    }
 
     suspend fun bindPendingSpawnTerminal(
         pending: PendingSpawnTerminal,
@@ -918,7 +703,6 @@ internal class RuntimeProviderHost(
             ).also { publishHead() }
         } else {
             val ref = checkNotNull(oldPending.terminalId)
-            val awaitId = AwaitId(inMemoryAwaitIdCounter.incrementAndGet())
             val newPending = PendingSpawnTerminalAwait(
                 callId = oldPending.callId,
                 itemId = oldPending.itemId,
@@ -926,7 +710,6 @@ internal class RuntimeProviderHost(
                 terminalId = ref,
                 startedAt = startedAt,
                 timeoutAt = startedAt + timeoutSeconds.seconds,
-                awaitId = awaitId,
             )
             val idx = mutableStorage.replacePendingIfAt(
                 revertClock = current.revertClock,
@@ -937,7 +720,7 @@ internal class RuntimeProviderHost(
                 expectedLeaseId = leaseId.value,
             )
             publishHead()
-            TerminalAwaitTransition(idx, awaitId, newPending, immediateOutcome = null)
+            TerminalAwaitTransition(idx, newPending, immediateOutcome = null)
         }
     }
 
@@ -967,8 +750,8 @@ internal class RuntimeProviderHost(
         result
     }
 
-    private suspend fun onCommit(revertClock: RevertClock, commitIndex: Int, commits: List<AgentCommit>) {
-        if (commits.any { it.commitType in AgentCommitType.DisplayStreamInvalidatingTypes }) {
+    private suspend fun onCommit(revertClock: RevertClock, commitIndex: Long, commits: List<AgentCommit>) {
+        if (commits.any { it.commitType in CommitType.DisplayStreamInvalidatingTypes }) {
             try {
                 activeOutput?.retire()
             } catch (cancelled: CancellationException) {
@@ -985,7 +768,7 @@ internal class RuntimeProviderHost(
         }
     }
 
-    override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int =
+    override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Long =
         writes.withLock {
             val frontier = ownedFrontier()
             mutableStorage.replacePendingIfAt(
@@ -1043,62 +826,14 @@ internal class RuntimeProviderHost(
         }
     }
 
-    override suspend fun cancelPendingAskUsers(reason: AskUserCancellationReason) = writes.withLock {
-        ownedFrontier(cleanup = true)
-        if (mutableStorage.cancelPendingAskUsers(reason, clock.now()).isNotEmpty()) publishHead()
-    }
-
-    override suspend fun stillOwnsLease(): Boolean = try {
-        ownedLease()
-        true
-    } catch (_: TurnOwnershipLost) {
-        false
-    } catch (_: Exception) {
-        false
-    }
-
-    override suspend fun rollbackAcpContinuationIfPresent(
-        externalSessionId: String,
-        created: Boolean,
-        expectedNextWatermark: Int,
-        previousWatermark: Int?,
-    ): Boolean = writes.withLock {
-        val frontier = ownedFrontier(cleanup = true)
-        if (frontier.mainTrackIndex < 0) return@withLock false
-        val settings = mutableStorage.getSettingsAtOrNull(frontier.mainTrackIndex) ?: return@withLock false
-        val active = mutableStorage.activeAcpContinuationWithIndex(settings, frontier) ?: return@withLock false
-        if (active.cursor.externalSessionId != externalSessionId) return@withLock false
-        val rollbackCommit: AgentCommit = if (created) {
-            StableContinuationInvalid("prompt_not_attempted")
-        } else {
-            if (active.cursor.lastDispatchedCommitIndex != expectedNextWatermark) return@withLock false
-            StableContinuation(
-                active.cursor.copy(lastDispatchedCommitIndex = previousWatermark),
-                frontier.revertClock.value,
-            )
-        }
-        mutableStorage.commitIfAt(
-            revertClock = frontier.revertClock,
-            turnClock = turnClock,
-            mainTrackIndex = frontier.mainTrackIndex,
-            commits = listOf(rollbackCommit),
-            timestamp = clock.now(),
-            expectedLeaseId = leaseId.value,
-        )
-        publishHead()
-        true
-    }
-
     override suspend fun invalidateAcpContinuationIfCurrent(
         externalSessionId: String,
         reason: String,
+        historyUpperBound: Long?,
     ): Boolean {
-        require(reason == "cancel_unfenced") {
-            "Unsupported ACP continuation invalidation reason: $reason"
-        }
         return writes.withLock {
             val frontier = ownedFrontier(cleanup = true)
-            if (frontier.mainTrackIndex < 0) return@withLock false
+            if (frontier.mainTrackIndex == 0L) return@withLock false
             val settings = mutableStorage.getSettingsAtOrNull(frontier.mainTrackIndex) ?: return@withLock false
             val active = mutableStorage.activeAcpContinuationWithIndex(settings, frontier) ?: return@withLock false
             if (active.cursor.externalSessionId != externalSessionId) return@withLock false
@@ -1106,7 +841,7 @@ internal class RuntimeProviderHost(
                 revertClock = frontier.revertClock,
                 turnClock = turnClock,
                 mainTrackIndex = frontier.mainTrackIndex,
-                commits = listOf(StableContinuationInvalid(reason)),
+                commits = listOf(Continuation.Invalid(reason, historyUpperBound)),
                 timestamp = clock.now(),
                 expectedLeaseId = leaseId.value,
             )

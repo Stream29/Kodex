@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
+
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentstate.contract.*
@@ -24,7 +25,7 @@ val samplingRecoveryTest by testSuite {
             observation("c", "Rejected"), observation("c", "OutcomeUnconfirmed"),
             observation("d", "Gemini:Success"), StableRetry(6, "backoff"),
         )
-        repeat(17) { memory.appendTestCommits(StableResume(ResumeReason.RecoveryAfterDisconnect)) }
+        repeat(17) { memory.appendTestCommits(Resume(ResumeReason.Recovery)) }
         assertEquals(SamplingRecoveryDecision.Proceed(2), memory.assess())
         assertEquals(SamplingRecoveryDecision.FenceRemoteUnconfirmed(listOf("c")), memory.assess(stateful = true))
     }
@@ -34,7 +35,7 @@ val samplingRecoveryTest by testSuite {
         repeat(MAX_RETRIES + 1) { index ->
             assertEquals(SamplingRecoveryDecision.Proceed(index), memory.assess())
             memory.appendTestCommits(observation("id$index", "Gemini:DispatchPending"))
-            memory.appendTestCommits(StableResume(ResumeReason.RecoveryAfterDisconnect))
+            memory.appendTestCommits(Resume(ResumeReason.Recovery))
         }
         assertEquals(SamplingRecoveryDecision.FenceBudgetExhausted(7, 6), memory.assess())
         assertEquals((0..6).map { "id$it" },
@@ -44,13 +45,13 @@ val samplingRecoveryTest by testSuite {
     test("new input, explicit resumes and durable response groups start a new window") {
         val memory = testStateStorage()
         for (boundary in listOf(
-            testUserMessage("steer"), StableResume(ResumeReason.UserRequested),
-            StableResume(ResumeReason.ExecutionReconfigured), StableResume(),
+            testUserMessage("steer"), Resume(ResumeReason.UserRequest),
+            Resume(ResumeReason.Handoff), Resume(),
             LlmRequestMeta.Response(1, 1, 1),
         )) {
             memory.appendTestCommits(StableRetry(1, "retry"), observation("id", "DispatchPending"))
             memory.appendTestCommits(boundary)
-            memory.appendTestCommits(StableResume(ResumeReason.RecoveryAfterDisconnect))
+            memory.appendTestCommits(Resume(ResumeReason.Recovery))
             assertEquals(SamplingRecoveryDecision.Proceed(0), memory.assess(stateful = true))
         }
     }
@@ -60,7 +61,7 @@ val samplingRecoveryTest by testSuite {
         val keep = memory.appendTestCommits(testUserMessage("keep"))
         memory.appendTestCommits(observation("lost", "DispatchPending"))
         val stale = memory.currentMainTrackFrontier()
-        memory.revertTo(stale.revertClock, stale.turnClock, keep)
+        memory.revertTo(stale.revertClock, stale.turnClock, keep, resume = false)
         assertFailsWith<RevertClockMismatchException> {
             memory.assessSamplingRecovery(stale, RemoteEffectMutability.Pure, MAX_RETRIES)
         }
@@ -83,7 +84,7 @@ val samplingRecoveryTest by testSuite {
             suspend fun sample(storage: InMemoryKodexAgentStorage, restart: Boolean): RequestFinish {
                 val delegate = TestProviderHost(storage)
                 delegate.acquire()
-                if (restart) storage.appendTestCommits(StableResume(ResumeReason.RecoveryAfterDisconnect))
+                if (restart) storage.appendTestCommits(Resume(ResumeReason.Recovery))
                 val host = object : ProviderHost by delegate {
                     // Replace only the network stream, after the provider persisted DispatchPending.
                     @Suppress("UNCHECKED_CAST")
@@ -97,13 +98,13 @@ val samplingRecoveryTest by testSuite {
 
                     override suspend fun commitModelResponse(
                         expected: MainTrackFrontier, commits: List<AgentCommit>,
-                        pendingDrafts: List<PendingToolDraft>?, replayThrough: Int?,
-                    ): Int {
+                        pendingDrafts: List<PendingToolDraft>?, replayThrough: Long?,
+                    ): Long {
                         if (!restart) error("transaction rolled back")
                         return delegate.commitModelResponse(expected, commits, pendingDrafts, replayThrough)
                     }
                 }
-                val turn = if (restart) ProviderTurn(ResumeReason.RecoveryAfterDisconnect) else ProviderTurn()
+                val turn = if (restart) ProviderTurn(ResumeReason.Recovery) else ProviderTurn()
                 return provider.requestLlm(host, turn, prefix)
             }
             assertFailsWith<RecoverableTurnInterruptionException> { sample(memory, false) }
@@ -114,7 +115,7 @@ val samplingRecoveryTest by testSuite {
                 assertEquals(1, dispatches)
             } else {
                 assertEquals(RequestFinish.Finish, sample(reopened, true))
-                val meta = reopened.getCommitsIn(0..Int.MAX_VALUE, setOf(AgentCommitType.LlmRequestMetaResponse))
+                val meta = reopened.getCommitsIn(1L..Long.MAX_VALUE, setOf(CommitType.LogProviderRequest))
                 assertEquals(1, assertIs<LlmRequestMeta.Response>(meta.single().commit).retries)
                 assertEquals(2, dispatches)
             }

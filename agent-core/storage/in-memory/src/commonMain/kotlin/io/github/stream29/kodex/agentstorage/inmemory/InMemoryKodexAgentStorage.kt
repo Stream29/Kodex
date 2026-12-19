@@ -44,7 +44,12 @@ private fun commitGroup(
 ): CommitGroup = CommitGroup(
     index,
     commits.mapIndexed { partIndex, commit ->
-        val stored = commit.commitType.decodePayloadJson(commit.encodePayloadJson())
+        val decoded = commit.commitType.decodePayloadJson(commit.encodePayloadJson())
+        val stored = if (commit is KodexAgentSettings && decoded is KodexAgentSettings) {
+            decoded.copy(name = commit.name.sanitizePostgresText())
+        } else {
+            decoded
+        }
         IndexedAgentCommit(index, stored, timestamp, partIndex)
     },
     sourceEventIdsByPart,

@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.agentstorage.contract.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
+
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
@@ -7,7 +10,6 @@ import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
-import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationWithIndex
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
@@ -23,7 +25,6 @@ import kotlinx.coroutines.flow.*
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.time.Clock
-import kotlin.time.Instant
 
 /** Offline provider factory forcing zero-delay [retryDelay] by default so Concurrent suites never sleep. */
 internal fun testResponsesProvider(
@@ -72,7 +73,7 @@ internal class TestProviderHost(
     override suspend fun <T> withStreamingOutput(block: suspend ProviderStreamSink.() -> T): T =
         error("Unexpected provider stream in a storage transition")
 
-    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>, replayThrough: Int?): Int {
+    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>, replayThrough: Long?): Long {
         requireActiveTurn()
         return storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits, clock.now(), replayThrough)
     }
@@ -81,8 +82,8 @@ internal class TestProviderHost(
         expected: MainTrackFrontier,
         commits: List<AgentCommit>,
         pendingDrafts: List<PendingToolDraft>?,
-        replayThrough: Int?,
-    ): Int {
+        replayThrough: Long?,
+    ): Long {
         requireActiveTurn()
         return storage.commitIfAt(
             expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits, clock.now(), replayThrough,
@@ -94,7 +95,7 @@ internal class TestProviderHost(
         commits: List<AgentCommit>,
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
         pendingDrafts: List<PendingToolDraft>?,
-    ): Int {
+    ): Long {
         requireActiveTurn()
         val bound = checkNotNull(owner)
         return if (patchSettings == null) storage.commitIfAt(
@@ -107,7 +108,7 @@ internal class TestProviderHost(
         }
     }
 
-    override suspend fun addPending(pending: PendingRecord): Int {
+    override suspend fun addPending(pending: PendingRecord): Long {
         requireActiveTurn()
         return storage.addPendingIfAt(checkNotNull(owner).revertClock, checkNotNull(owner).turnClock, pending, clock.now())
     }
@@ -115,13 +116,13 @@ internal class TestProviderHost(
     override suspend fun settlePending(
         pending: PendingRecord, completed: AgentCommit.CompletedTool?, trailingCommits: List<AgentCommit>,
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
-    ): Int {
+    ): Long {
         requireActiveTurn()
         val bound = checkNotNull(owner)
         return storage.settlePendingIfAt(bound.revertClock, bound.turnClock, pending, completed, clock.now(), trailingCommits, patchSettings = patchSettings)
     }
 
-    override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int {
+    override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Long {
         requireActiveTurn()
         val bound = checkNotNull(owner)
         return storage.replacePendingIfAt(bound.revertClock, bound.turnClock, oldPending, newPending, clock.now())
@@ -134,66 +135,22 @@ internal class TestProviderHost(
     suspend fun createAskUser(questions: RequestUserInputArgs): AskUserEntry =
         createAskUser(questions, AskUserDeliveryMode.SteerTurn)
 
-    override suspend fun rollbackAcpContinuationIfPresent(
-        externalSessionId: String, created: Boolean, expectedNextWatermark: Int, previousWatermark: Int?,
-    ): Boolean {
-        requireActiveTurn()
-        return storage.rollbackAcpContinuationAt(checkNotNull(owner), externalSessionId, created, expectedNextWatermark, previousWatermark, clock.now())
-    }
-
-    override suspend fun invalidateAcpContinuationIfCurrent(externalSessionId: String, reason: String): Boolean {
-        requireActiveTurn()
-        return storage.invalidateAcpContinuationAt(checkNotNull(owner), externalSessionId, reason, clock.now())
+    private var promptSeq = 0L
+    override suspend fun advancePromptSeq(): Long = ++promptSeq
+    override suspend fun invalidateAcpContinuationIfCurrent(externalSessionId: String, reason: String, historyUpperBound: Long?): Boolean {
+        val frontier = currentFrontier()
+        val active = storage.activeAcpContinuationWithIndex(storage.getSettingsAt(frontier.mainTrackIndex), frontier)
+        if (active?.cursor?.externalSessionId != externalSessionId) return false
+        commit(frontier, listOf(Continuation.Invalid(reason, historyUpperBound)))
+        return true
     }
 }
 
 internal fun acpSwitchCodec(allowReuse: Boolean = true): SwitchCodec = object : SwitchCodec {
-    override suspend fun canReuseContinuation(source: KodexAgentSettings, continuation: ContinuationCursor, target: SwitchLlmRequest): Boolean =
-        allowReuse && continuation is ContinuationCursor.Acp &&
-            continuation.clientConfigId == (target.providerConfig as? AgentProviderConfig.Acp)?.clientConfigId &&
-            continuation.cwd == target.cwd
-
-    override suspend fun validateReplay(
-        replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?,
-    ): SwitchReplayDecision = if (target.providerConfig is AgentProviderConfig.Acp) {
-        SwitchReplaySelection(replay.incremental != null)
-    } else {
-        SwitchReplayRejection(SwitchReplayFailure.IncompatibleHistory, "An ACP target binding is required.")
-    }
-}
-
-internal suspend fun MutableKodexAgentStorage.invalidateAcpContinuationAt(
-    owner: MainTrackFrontier, externalSessionId: String, reason: String, timestamp: Instant,
-): Boolean {
-    require(reason == "cancel_unfenced") { "Unexpected ACP invalidation reason: $reason" }
-    val frontier = currentMainTrackFrontier()
-    if (frontier.revertClock != owner.revertClock || frontier.turnClock != owner.turnClock) error("Turn ownership changed")
-    if (frontier.mainTrackIndex < 0) return false
-    val settings = getSettingsAtOrNull(frontier.mainTrackIndex) ?: return false
-    val active = activeAcpContinuationWithIndex(settings, frontier) ?: return false
-    if (active.cursor.externalSessionId != externalSessionId) return false
-    commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(StableContinuationInvalid(reason)), timestamp)
-    return true
-}
-
-internal suspend fun MutableKodexAgentStorage.rollbackAcpContinuationAt(
-    owner: MainTrackFrontier, externalSessionId: String, created: Boolean,
-    expectedNextWatermark: Int, previousWatermark: Int?, timestamp: Instant,
-): Boolean {
-    val frontier = currentMainTrackFrontier()
-    if (frontier.revertClock != owner.revertClock || frontier.turnClock != owner.turnClock) error("Turn ownership changed")
-    if (frontier.mainTrackIndex < 0) return false
-    val settings = getSettingsAtOrNull(frontier.mainTrackIndex) ?: return false
-    val active = activeAcpContinuationWithIndex(settings, frontier) ?: return false
-    if (active.cursor.externalSessionId != externalSessionId) return false
-    val rollbackCommit: AgentCommit = if (created) {
-        StableContinuationInvalid("prompt_not_attempted")
-    } else {
-        if (active.cursor.lastDispatchedCommitIndex != expectedNextWatermark) return false
-        StableContinuation(active.cursor.copy(lastDispatchedCommitIndex = previousWatermark), frontier.revertClock.value)
-    }
-    commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(rollbackCommit), timestamp)
-    return true
+    override fun canReuseContinuation(source: KodexAgentSettings, continuation: Continuation, target: KodexAgentSettings): Boolean =
+        allowReuse && continuation is Continuation.Acp && continuation.cwd == target.cwd &&
+            continuation.clientConfigId == (target.runner.providerConfig as? AgentProviderConfig.Acp)?.clientConfigId
+    override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean = false
 }
 
 internal fun Flow<ObservedResponseEvent>.asObservedWireFlow(): Flow<ResponsesStreamEvent> =
@@ -214,7 +171,7 @@ internal fun KodexAgentSettings.withResponses(transform: AgentRunnerSettings.Res
 
 internal val KodexAgentSettings.responsesRunner: AgentRunnerSettings.Responses get() = runner as AgentRunnerSettings.Responses
 
-internal suspend fun MutableKodexAgentStorage.appendTestCommits(vararg commits: AgentCommit): Int =
+internal suspend fun MutableKodexAgentStorage.appendTestCommits(vararg commits: AgentCommit): Long =
     currentMainTrackFrontier().let { commitIfAt(it.revertClock, it.turnClock, it.mainTrackIndex, commits.toList()) }
 
 internal suspend fun KodexAgentStorage.testState(): AgentState =
@@ -222,8 +179,8 @@ internal suspend fun KodexAgentStorage.testState(): AgentState =
 
 internal fun testStateStorage(): InMemoryKodexAgentStorage = InMemoryKodexAgentStorage(testResponsesSettings())
 internal fun testUserMessage(text: String): StableUserMessage = StableUserMessage(listOf(ContentItem.InputText(text)))
-internal fun testAssistantMessage(text: String): StableAssistantMessage =
-    StableAssistantMessage(listOf(ContentItem.OutputText(text)), phase = MessagePhase.FinalAnswer)
+internal fun testAssistantMessage(text: String): AssistantMessage =
+    AssistantMessage.Final(listOf(ContentItem.OutputText(text)), phase = MessagePhase.FinalAnswer)
 
 internal fun testFunctionCall(name: String, callId: String, arguments: String = """{"path":"$name.png"}""") =
     ResponseItem.FunctionCall(id = ResponseItemId("item_$callId"), name = ReadMediaTools.Name, arguments = arguments, callId = callId)
@@ -237,6 +194,6 @@ internal fun testToolResult(call: ResponseItem.FunctionCall, result: StableReadM
 
 internal fun testSearchCall() = ResponseItem.ServerToolSearchCall(arguments = buildJsonObject { put("query", "tools") })
 internal fun testSearchOutput() = ResponseItem.ServerToolSearchOutput(id = ResponseItemId("search_output"), status = "completed", tools = emptyList())
-internal suspend fun KodexAgentStorage.groupAt(index: Int): List<AgentCommit> = getCommitExact(index).map { it.commit }
+internal suspend fun KodexAgentStorage.groupAt(index: Long): List<AgentCommit> = getCommitExact(index).map { it.commit }
 internal suspend fun InMemoryKodexAgentStorage.reopen(): InMemoryKodexAgentStorage =
-    InMemoryKodexAgentStorage.importCommits(agentId, getCommitsIn(0..currentHead().headIndex))
+    InMemoryKodexAgentStorage.importCommits(agentId, getCommitsIn(1L..currentHead().headIndex))

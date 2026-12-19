@@ -20,12 +20,10 @@ import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.eventbus.postgres.AgentTxLockPort
 import io.github.stream29.kodex.eventbus.postgres.FireScheduleJob
 import io.github.stream29.kodex.eventbus.postgres.LockOrderDriftException
 import io.github.stream29.kodex.eventbus.postgres.PostgresEventLedger
 import io.github.stream29.kodex.eventbus.postgres.RowLockMode
-import io.github.stream29.kodex.eventbus.postgres.insertWakeupOutboxInTx
 import io.github.stream29.kodex.eventbus.postgres.pgClockTimestamp
 import io.github.stream29.kodex.eventbus.postgres.pgNotifyChannel
 import io.github.stream29.kodex.eventbus.postgres.scheduleFireJobRef
@@ -176,12 +174,8 @@ public class PostgresScheduleTargetGuard(
 /** PostgreSQL wakeup outbox writer forwarding fired schedules through `eventbus-postgres`. */
 public class PostgresScheduleWakeupPort(
     private val schema: String,
-    private val agentLocks: AgentTxLockPort? = null,
 ) : ScheduleWakeupPort {
-    public constructor(database: PostgresDatabase) : this(
-        schema = database.config.schema,
-        agentLocks = database.agentLocks,
-    )
+    public constructor(database: PostgresDatabase) : this(database.config.schema)
 
     public override fun enqueueScheduleWakeup(
         tx: ScheduleTxContext,
@@ -190,23 +184,7 @@ public class PostgresScheduleWakeupPort(
         createdAt: Instant,
     ) {
         val pgTx = tx.requirePostgresTransaction()
-        val locks = agentLocks
-        if (locks != null) {
-            PostgresEventLedger(pgTx, schema, locks).enqueueDirectWakeup(
-                agentId = agentId,
-                command = command,
-                eventId = null,
-                createdAt = createdAt,
-            )
-        } else {
-            pgTx.insertWakeupOutboxInTx(
-                schema = schema,
-                agentId = agentId,
-                command = command,
-                eventId = null,
-                createdAt = createdAt,
-            )
-        }
+        PostgresEventLedger(pgTx, schema).enqueueDirectWakeup(agentId, command, createdAt)
     }
 }
 

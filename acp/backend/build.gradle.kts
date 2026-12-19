@@ -26,5 +26,6 @@ dependencies {
     implementation(project(":openai-json-codec"))
     implementation(project(":openai-models"))
     implementation(project(":tool-request-user-input"))
+    testImplementation(project(":agent-core-storage-in-memory"))
     testImplementation(libs.kotlinx.coroutines.test)
 }

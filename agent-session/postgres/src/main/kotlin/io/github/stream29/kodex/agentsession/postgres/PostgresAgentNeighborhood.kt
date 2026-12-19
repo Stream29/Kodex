@@ -26,7 +26,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
     idleLimit: Int?,
     running: Set<AgentId>,
     includeChildren: Boolean,
-    selectedHead: Int = Int.MAX_VALUE,
+    selectedHead: Long = Long.MAX_VALUE,
 ): AgentNeighborhood? {
     require(idleLimit == null || idleLimit >= 0) { "idleLimit must not be negative: $idleLimit" }
     val jdbc = connection.connection as Connection
@@ -37,7 +37,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
             WITH selected AS (
                 SELECT a.agent_id,
                        a.parent_agent_id,
-                       ?::integer AS head_index,
+                       ?::bigint AS head_index,
                        (a.parent_agent_id IS NULL) AS is_root,
                        a.archived_at AS root_archived_at,
                        a.session_type
@@ -59,14 +59,14 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                        ) AS tail
                 FROM child_states a CROSS JOIN args
                 WHERE args.include_completed OR a.agent_id = ANY(args.running)
-                   OR a.phase NOT IN ('assistant_final', 'error')
+                   OR a.phase NOT IN ('completed_success', 'error')
             ), ordered_tail AS (
                 SELECT c.agent_id, activity.created_at AS updated_at
                 FROM children c
                 LEFT JOIN LATERAL (
                     SELECT created_at FROM agent_commits
                     WHERE agent_id = c.agent_id
-                    ORDER BY commit_index DESC, ordinal DESC LIMIT 1
+                    ORDER BY commit_index DESC, part_index DESC LIMIT 1
                 ) activity ON TRUE
                 WHERE c.tail AND (SELECT idle_limit IS DISTINCT FROM 0 FROM args)
                 ORDER BY updated_at DESC NULLS LAST, c.agent_id DESC
@@ -103,18 +103,18 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                 SELECT created_at FROM agent_commits
                 WHERE agent_id = a.agent_id
                   AND commit_index <= boundary.head_index
-                ORDER BY commit_index DESC, ordinal DESC LIMIT 1
+                ORDER BY commit_index DESC, part_index DESC LIMIT 1
             ) activity ON TRUE
             LEFT JOIN LATERAL (
                 SELECT created_at FROM agent_commits
                 WHERE agent_id = a.agent_id
                   AND commit_index <= boundary.head_index
-                ORDER BY commit_index ASC, ordinal ASC LIMIT 1
+                ORDER BY commit_index ASC, part_index ASC LIMIT 1
             ) origin ON TRUE
             ORDER BY activity.created_at DESC NULLS LAST, a.agent_id DESC
             """.trimIndent(),
         ).use { statement ->
-            statement.setInt(1, selectedHead)
+            statement.setLong(1, selectedHead)
             statement.setInt(2, agentId.value)
             statement.setArray(3, ids)
             statement.setBoolean(4, includeCompleted)

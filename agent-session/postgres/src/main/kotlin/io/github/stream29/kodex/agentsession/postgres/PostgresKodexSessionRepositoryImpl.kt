@@ -1,6 +1,11 @@
 package io.github.stream29.kodex.agentsession.postgres
 
-import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentTransactions
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+
+import io.github.stream29.kodex.agentstorage.postgres.*
+import io.github.stream29.kodex.eventbus.postgres.*
+
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.postgres.readAgentState
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -32,18 +37,10 @@ import io.github.stream29.kodex.agentstorage.postgres.unarchiveAgentIfArchived
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.setDefaultRootName
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.eventbus.contract.DynamicEventId
-import io.github.stream29.kodex.eventbus.contract.encode
-import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.eventbus.postgres.LockOrderDriftException
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.enqueueAgentTurnWakeup
-import io.github.stream29.kodex.eventbus.postgres.retireEventsInStrictOrder
 import io.github.stream29.kodex.eventbus.postgres.cancelScheduleJobsInOrder
-import io.github.stream29.kodex.agentstorage.postgres.latestAskUserEntries
 import io.github.stream29.kodex.eventbus.postgres.normalizeToPostgresMicros
-import io.github.stream29.kodex.agentstorage.postgres.pendingAskSql
-import io.github.stream29.kodex.eventbus.postgres.pgClockTimestamp
 import io.github.stream29.kodex.eventbus.postgres.suspendTransactionRetryingDrift
 import io.github.stream29.kodex.agentstorage.postgres.touchAgentTimestamps
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -51,10 +48,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
@@ -260,7 +256,7 @@ public class PostgresKodexSessionRepository internal constructor(
 
     /** Deletes only an uninitialized child with no commits or children, after failed creation. */
     internal suspend fun discardUninitializedChild(agentId: AgentId): Boolean {
-        val removed = dbTransaction { discardUninitializedChild(agentId, schema = database.config.schema) != null }
+        val removed = dbTransaction { discardUninitializedChild(agentId) != null }
         if (removed) publishCatalogChange()
         return removed
     }
@@ -351,21 +347,21 @@ public class PostgresKodexSessionRepository internal constructor(
         val parentHead = AgentCommitsTable.select(maxIndex)
             .where { AgentCommitsTable.agentId eq parentAgentId.value }.single()[maxIndex]
         checkNotNull(parentHead) { "Parent Agent $parentAgentId is not initialized." }
-        fun append(id: AgentId, index: Int, commit: AgentCommit) {
+        fun append(id: AgentId, index: Long, commit: AgentCommit) {
             AgentCommitsTable.insert { row ->
                 row[AgentCommitsTable.agentId] = id.value
                 row[AgentCommitsTable.commitIndex] = index
-                row[AgentCommitsTable.ordinal] = 0
-                row[AgentCommitsTable.type] = commit.commitType.wireName
-                row[AgentCommitsTable.payloadJson] = commit.encodePayloadJson()
+                row[AgentCommitsTable.partIndex] = 0
+                row[AgentCommitsTable.commitType] = commit.commitType.wireName
+                row[AgentCommitsTable.payload] = commit.encodePayloadJson()
                 row[AgentCommitsTable.createdAt] = timestamp
             }
             touchAgentTimestamps(id, index, timestamp)
         }
-        append(agent.agentId, 0, settings)
+        append(agent.agentId, 1L, settings)
         val index = Math.incrementExact(parentHead)
         append(parentAgentId, index,
-            StableSubagentCreatedEvent(agent.agentId, settings.name.orEmpty()),
+            IndexEvent.NoSteer.SubagentCreated(agent.agentId, settings.name.orEmpty(), initialMessage.content.filterIsInstance<io.github.stream29.kodex.openai.ContentItem.InputText>().joinToString("\n") { it.text }),
         )
         enqueueAgentTurnWakeup(agent.agentId, TurnControl.Steer(
             "agent:${agent.agentId.value}:initial",
@@ -434,7 +430,7 @@ public class PostgresKodexSessionRepository internal constructor(
 
     public override suspend fun createAgentFork(
         sourceAgentId: AgentId,
-        untilExclusive: Int?,
+        untilExclusive: Long?,
         expectedRevertClock: RevertClock?,
     ): AgentForkCopy? {
         val running = turnStore.getTurnState(sourceAgentId) is TurnState.Active
@@ -455,10 +451,46 @@ public class PostgresKodexSessionRepository internal constructor(
         }
     }
 
-    private val runtimeDependencies = dependencies.agent.let { base ->
-        if (base.readAgentState != null) base
-        else base.copy(readAgentState = ::readAgentState)
-    }
+    private val runtimeDependencies = dependencies.agent.copy(
+        readAgentState = dependencies.agent.readAgentState ?: ::readAgentState,
+        readAcpHistoryBound = { agentId, frontier ->
+            database.suspendTransaction(dispatcher) {
+                val jdbc = connection.connection as Connection
+                // The discriminator is finer than commit_type. Do not let another leaf mask a prior watermark.
+                jdbc.prepareStatement(
+                    """
+                    SELECT a.revert_clock, coalesce(max(latest.bound), 0)
+                    FROM agents a CROSS JOIN (VALUES
+                        ('Continuation', 'Continuation.Invalid', 'historyUpperBound'),
+                        ('Continuation', 'Continuation.Acp', 'lastDispatchedCommitIndex'),
+                        ('CompactionPoint', 'CompactionPoint.Handoff', 'through_commit_index'),
+                        ('AssistantMessage.Final', NULL, NULL), ('AssistantMessage.Commentary', NULL, NULL),
+                        ('Work.CompletedTool', NULL, NULL), ('Work.Reasoning', NULL, NULL), ('Work.Unknown', NULL, NULL)
+                    ) AS k(family, leaf, field)
+                    LEFT JOIN LATERAL (
+                        SELECT CASE WHEN k.field IS NULL THEN c.commit_index ELSE (c.payload->>k.field)::bigint END AS bound
+                        FROM agent_commits c WHERE c.agent_id = a.agent_id AND c.commit_type = k.family
+                            AND c.commit_index <= ? AND (k.leaf IS NULL OR c.payload->>'type' = k.leaf)
+                        ORDER BY c.commit_index DESC, c.part_index DESC LIMIT 1
+                    ) AS latest ON true
+                    WHERE a.agent_id = ? GROUP BY a.agent_id, a.revert_clock
+                    """.trimIndent(),
+                ).use { query ->
+                    query.setLong(1, frontier.mainTrackIndex)
+                    query.setInt(2, agentId.value)
+                    query.executeQuery().use { result ->
+                        check(result.next()) { "Agent $agentId disappeared before ACP dispatch." }
+                        val epoch = RevertClock(result.getLong(1))
+                        if (epoch != frontier.revertClock) throw RevertClockMismatchException(frontier.revertClock, epoch)
+                        result.getLong(2)
+                    }
+                }
+            }
+        },
+        withEventLedger = { action ->
+            database.suspendTransaction(dispatcher) { action(PostgresEventLedger(this, database.config.schema)) }
+        },
+    )
 
     private fun runtimeFor(storage: PostgresAgentStorage, record: StoredAgent): AgentRuntime = buildMasterAgentRuntime(
         storage = storage,
@@ -476,30 +508,16 @@ public class PostgresKodexSessionRepository internal constructor(
         // durable frontier. Check running descendants under the same membership lock.
         withContext(NonCancellable) {
             val (agentIds, notify) = dbTransaction {
+                acquireSessionTreeLocks(mapOf(rootAgentId to TreeLockMode.Exclusive))
                 requireRoot(rootAgentId)
                 val plan = collectTreeDeletionPlan(rootAgentId)
-                retireEventsInStrictOrder(
-                    agents = PostgresAgentTransactions,
-                    schema = database.config.schema,
-                    retiringEventIds = plan.retiringEventIds,
-                    reason = "AGENT_DELETED",
-                    now = pgClockTimestamp(),
-                    deletingRootAgentId = rootAgentId,
-                    deletingAgentIds = plan.agentIds,
-                    verifyAfterAgentLocks = {
-                        if (collectTreeDeletionPlan(rootAgentId) != plan) {
-                            throw LockOrderDriftException("Session $rootAgentId tree state drifted before exclusive lock.")
-                        }
-                        // Root admission and durable beginTurn take the shared tree lock.
-                        // Check the confirmed descendants before retiring events or deleting rows.
-                        val children = plan.agentIds - rootAgentId
-                        if (children.isNotEmpty() && runBlocking {
-                                withTimeout(admitDeleteCheckTimeout) { projections.runningAgents(children).isNotEmpty() }
-                            }
-                        ) throw RunningSubagentsPreventDeletion()
-                        true
-                    },
-                )
+                lockAgentsAscending(plan.agentIds.associateWith { RowLockMode.Update })
+                val children = plan.agentIds - rootAgentId
+                if (children.isNotEmpty() && runBlocking {
+                        withTimeout(admitDeleteCheckTimeout) { projections.runningAgents(children).isNotEmpty() }
+                    }
+                ) throw RunningSubagentsPreventDeletion()
+                removeEventListeners(plan.agentIds)
                 cancelScheduleJobsInOrder(plan.scheduleIds)
                 val notify = onDeleteInTransaction(this, rootAgentId)
                 check(AgentsTable.deleteWhere { AgentsTable.agentId eq rootAgentId.value } == 1)
@@ -530,14 +548,12 @@ private val admitDeleteCheckTimeout = 2.seconds
 internal data class TreeDeletionPlan(
     val agentIds: Set<AgentId>,
     val scheduleIds: Set<Long>,
-    val retiringEventIds: Set<String>,
 )
 
 internal fun JdbcTransaction.collectTreeDeletionPlan(rootAgentId: AgentId, subtree: AgentId? = null): TreeDeletionPlan {
     val jdbc = connection.connection as Connection
     var foundRoot = false
     val agentIds = LinkedHashSet<AgentId>()
-    val retiringEventIds = LinkedHashSet<String>()
 
     val source = """
         (WITH RECURSIVE descendants AS (
@@ -548,8 +564,7 @@ internal fun JdbcTransaction.collectTreeDeletionPlan(rootAgentId: AgentId, subtr
     """.trimIndent()
     jdbc.prepareStatement(
         """
-        SELECT agent_id, parent_agent_id,
-               revert_clock, turn_clock, ${pendingAskSql("a.agent_id")}
+        SELECT agent_id, parent_agent_id
         FROM $source AS a
         ORDER BY agent_id ASC
         """.trimIndent(),
@@ -559,34 +574,16 @@ internal fun JdbcTransaction.collectTreeDeletionPlan(rootAgentId: AgentId, subtr
             while (rs.next()) {
                 val id = AgentId(rs.getInt(1))
                 val parentId = rs.getInt(2).let { p -> if (rs.wasNull()) null else AgentId(p) }
-                val revertClock = RevertClock(rs.getLong(3))
-                val turnClock = TurnClock(rs.getLong(4))
-                val hasPendingAsk = rs.getBoolean(5)
-
                 if (id == rootAgentId) {
                     require(parentId == null) { "Agent $rootAgentId is a child agent, not a root Session." }
                     foundRoot = true
                 }
                 agentIds += id
 
-                retiringEventIds += DynamicEventId.Completed(id).encode()
-                if (turnClock.value > 0L) {
-                    retiringEventIds += DynamicEventId.Stopped(id, turnClock).encode()
-                }
-                if (turnClock.value < Long.MAX_VALUE) {
-                    retiringEventIds += DynamicEventId.Stopped(id, TurnClock(turnClock.value + 1L)).encode()
-                }
-                if (hasPendingAsk) {
-                    for (entry in latestAskUserEntries(id.value)) {
-                        if (entry.isPending) {
-                            retiringEventIds += DynamicEventId.Resolved(id, revertClock, entry.askId).encode()
-                        }
-                    }
-                }
             }
         }
     }
-    if (subtree != null) return TreeDeletionPlan(agentIds, emptySet(), retiringEventIds)
+    if (subtree != null) return TreeDeletionPlan(agentIds, emptySet())
     require(foundRoot) { "Session $rootAgentId does not exist." }
 
     val scheduleIds = LinkedHashSet<Long>()
@@ -604,6 +601,22 @@ internal fun JdbcTransaction.collectTreeDeletionPlan(rootAgentId: AgentId, subtr
     return TreeDeletionPlan(
         agentIds = agentIds,
         scheduleIds = scheduleIds,
-        retiringEventIds = retiringEventIds,
     )
+}
+
+internal fun JdbcTransaction.removeEventListeners(agents: Set<AgentId>) {
+    val jdbc = connection.connection as Connection
+    val ids = jdbc.createArrayOf("integer", agents.map { it.value }.toTypedArray())
+    try {
+        jdbc.prepareStatement(
+            """UPDATE pending_events SET listeners = ARRAY(SELECT x FROM unnest(listeners) x WHERE x <> ALL(?)),
+                updated_at = now() WHERE payload IS NULL AND listeners && ?""",
+        ).use {
+            it.setArray(1, ids)
+            it.setArray(2, ids)
+            it.executeUpdate()
+        }
+    } finally {
+        ids.free()
+    }
 }

@@ -19,7 +19,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCal
 import io.github.stream29.kodex.agentstorage.contract.BoundPendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.contract.TerminalAwaitTransition
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
-import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
+import io.github.stream29.kodex.agentstorage.contract.getPendingToolsAtOrNull
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.contract.ToolName
@@ -51,7 +51,7 @@ internal class KodexToolRuntime(
     private val spawnTerminalClient: SpawnTerminalClient,
     private val clock: Clock,
     private val logger: KLogger,
-    private val completeToolCall: suspend (AgentCommit.CompletedTool) -> Int,
+    private val completeToolCall: suspend (AgentCommit.CompletedTool) -> Long,
     private val bindPendingSpawnTerminal: suspend (PendingSpawnTerminal, String, String, Instant) -> BoundPendingSpawnTerminal,
     private val replacePendingWithTerminalAwait: suspend (PendingSpawnTerminal, Instant, Long) -> TerminalAwaitTransition,
     private val hasActionableControl: suspend () -> Boolean = { false },
@@ -104,7 +104,7 @@ internal class KodexToolRuntime(
     private suspend fun KLogger.spawnTerminal(pending: PendingSpawnTerminal) {
         val args = pending.arguments
         val frontier = host.currentFrontier()
-        val environmentId = if (frontier.mainTrackIndex >= 0) {
+        val environmentId = if (frontier.mainTrackIndex > 0L) {
             host.storage.getSettingsAtOrNull(frontier.mainTrackIndex)?.cwd?.environmentId.orEmpty()
         } else {
             ""
@@ -188,7 +188,7 @@ internal class KodexToolRuntime(
         }
         // State-bound tools may atomically persist their own specialized output.
         val storage = host.storage
-        val remainsPending = storage.getUnstableAtOrNull(storage.currentMainTrackFrontier().mainTrackIndex)
+        val remainsPending = storage.getPendingToolsAtOrNull(storage.currentMainTrackFrontier().mainTrackIndex)
             ?.contains(pending) == true
         if (remainsPending) {
             try {

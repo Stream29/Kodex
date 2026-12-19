@@ -16,23 +16,23 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
     test("conditional settings patch: equal distinct append, full-value mismatch, no-op, and binding rejection") {
         val storage = casStorage()
         val writtenAt = Instant.fromEpochSeconds(123)
-        val original = storage.getCommitExact(0, AgentCommitType.SettingsTypes).single()
-        val old = storage.getSettingsAt(0)
+        val original = storage.getCommitExact(1L, setOf(CommitType.SnapshotLlmSettings)).single()
+        val old = storage.getSettingsAt(1L)
         val expect = old.copy()
         assertNotSame(old, expect)
         val update = old.copy(name = "renamed")
-        assertEquals(1, storage.patchIfEqual(expect, update, writtenAt))
-        val written = storage.getCommitExact(1, AgentCommitType.SettingsTypes).single()
+        assertEquals(2L, storage.patchIfEqual(expect, update, writtenAt))
+        val written = storage.getCommitExact(2L, setOf(CommitType.SnapshotLlmSettings)).single()
         assertEquals(update, written.commit)
         assertEquals(writtenAt, written.createdAt)
-        assertEquals(original, storage.getCommitExact(0, AgentCommitType.SettingsTypes).single())
-        assertEquals(listOf(0, 1), storage.getCommitsIn(0..2, AgentCommitType.SettingsTypes).map { it.index })
+        assertEquals(original, storage.getCommitExact(1L, setOf(CommitType.SnapshotLlmSettings)).single())
+        assertEquals(listOf(1L, 2L), storage.getCommitsIn(1L..2L, setOf(CommitType.SnapshotLlmSettings)).map { it.commitIndex })
         assertEquals(AgentState.Empty, storage.testState())
 
-        val beforeNoOp = storage.getCommitExact(1, AgentCommitType.SettingsTypes).single()
+        val beforeNoOp = storage.getCommitExact(2L, setOf(CommitType.SnapshotLlmSettings)).single()
         assertNull(storage.patchIfEqual(update.copy(), update.copy()))
-        assertEquals(beforeNoOp, storage.getCommitExact(1, AgentCommitType.SettingsTypes).single())
-        assertEquals(1, storage.latestIndex())
+        assertEquals(beforeNoOp, storage.getCommitExact(2L, setOf(CommitType.SnapshotLlmSettings)).single())
+        assertEquals(2L, storage.latestIndex())
 
         val headBefore = storage.currentHead()
         for (stale in listOf(
@@ -52,7 +52,7 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
         withTimeout(5_000) {
             val backing = casStorage()
             val gates = (1..8).associate { "name-$it" to CompletableDeferred<Unit>() }
-            val current = backing.getSettingsAt(0)
+            val current = backing.getSettingsAt(1L)
             coroutineScope {
                 val calls = gates.keys.map { name ->
                     async(start = CoroutineStart.UNDISPATCHED) {
@@ -62,13 +62,13 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
                 }
                 try {
                     assertTrue(calls.none { it.isCompleted })
-                    assertEquals(0, backing.latestIndex())
+                    assertEquals(1L, backing.latestIndex())
                     gates.getValue("name-1").complete(Unit)
-                    assertEquals(1, calls.first().await())
+                    assertEquals(2L, calls.first().await())
                     gates.values.forEach { it.complete(Unit) }
-                    assertEquals(listOf<Int?>(1) + List(7) { null }, calls.awaitAll())
-                    assertEquals("name-1", backing.getSettingsAt(1).name)
-                    assertEquals(1, backing.latestIndex())
+                    assertEquals(listOf<Long?>(2L) + List(7) { null }, calls.awaitAll())
+                    assertEquals("name-1", backing.getSettingsAt(2L).name)
+                    assertEquals(2L, backing.latestIndex())
                 } finally {
                     gates.values.forEach { it.complete(Unit) }
                     calls.forEach { it.cancel() }
@@ -83,7 +83,7 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
                 val backing = casStorage()
                 val release = CompletableDeferred<Unit>()
                 val gated = GatedSettingsStorage(backing, beforeWrite = { release.await() })
-                val current = backing.getSettingsAt(0)
+                val current = backing.getSettingsAt(1L)
                 val frontier = backing.currentMainTrackFrontier()
                 val update = current.copy(name = "cas")
                 val direct = current.copy(name = "direct")
@@ -94,18 +94,18 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
                         suspend fun writeDirect() = backing.commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(direct))
                         if (casFirst) {
                             release.complete(Unit)
-                            assertEquals(1, cas.await())
+                            assertEquals(2L, cas.await())
                             assertFailsWith<MainTrackFrontierMismatchException> { writeDirect() }
-                            assertEquals(update, backing.getSettingsAt(1))
-                            assertEquals(2, backing.appendTestCommits(direct))
-                            assertEquals(listOf(update), backing.groupAt(1))
-                            assertEquals(direct, backing.getSettingsAt(2))
+                            assertEquals(update, backing.getSettingsAt(2L))
+                            assertEquals(3L, backing.appendTestCommits(direct))
+                            assertEquals(listOf(update), backing.groupAt(2L))
+                            assertEquals(direct, backing.getSettingsAt(3L))
                         } else {
-                            assertEquals(1, writeDirect())
+                            assertEquals(2L, writeDirect())
                             release.complete(Unit)
                             assertNull(cas.await())
-                            assertEquals(direct, backing.getSettingsAt(1))
-                            assertEquals(1, backing.latestIndex())
+                            assertEquals(direct, backing.getSettingsAt(2L))
+                            assertEquals(2L, backing.latestIndex())
                         }
                     } finally {
                         release.complete(Unit)
@@ -122,17 +122,17 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
                 val backing = casStorage()
                 val release = CompletableDeferred<Unit>()
                 val gated = GatedSettingsStorage(backing, beforeWrite = { release.await() })
-                val current = backing.getSettingsAt(0)
+                val current = backing.getSettingsAt(1L)
                 val frontier = backing.currentMainTrackFrontier()
                 supervisorScope {
                     val cas = async(start = CoroutineStart.UNDISPATCHED) { gated.patchIfEqual(current, current.copy(name = "stale")) }
                     try {
                         assertFalse(cas.isCompleted)
-                        if (revert) backing.revertTo(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex) else backing.beginTurn()
+                        if (revert) backing.revertTo(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, resume = false) else backing.beginTurn()
                         release.complete(Unit)
                         if (revert) assertFailsWith<RevertClockMismatchException> { cas.await() }
-                        else assertEquals(1, cas.await())
-                        assertEquals(if (revert) 0 else 1, backing.latestIndex())
+                        else assertEquals(2L, cas.await())
+                        assertEquals(if (revert) 1L else 2L, backing.latestIndex())
                         assertEquals(if (revert) current else current.copy(name = "stale"), backing.getSettingsAt(backing.latestIndex()))
                     } finally {
                         release.complete(Unit)
@@ -154,7 +154,7 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
                     beforeRead = { if (!cancelAtWrite && block) { entered.complete(Unit); awaitCancellation() } },
                     beforeWrite = { if (cancelAtWrite && block) { entered.complete(Unit); awaitCancellation() } },
                 )
-                val current = backing.getSettingsAt(0)
+                val current = backing.getSettingsAt(1L)
                 coroutineScope {
                     val call = async(start = CoroutineStart.UNDISPATCHED) { gated.patchIfEqual(current, current.copy(name = "cancelled")) }
                     try {
@@ -166,9 +166,9 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
                         call.cancelAndJoin()
                     }
                 }
-                assertEquals(0, backing.latestIndex())
+                assertEquals(1L, backing.latestIndex())
                 block = false
-                assertEquals(1, gated.patchIfEqual(current, current.copy(name = "next")))
+                assertEquals(2L, gated.patchIfEqual(current, current.copy(name = "next")))
             }
         }
     }
@@ -177,7 +177,7 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
 private fun casStorage() = InMemoryKodexAgentStorage(testResponsesSettings(model = OpenAiModelId("initial")))
 private suspend fun MutableKodexAgentStorage.patchIfEqual(
     expect: KodexAgentSettings, update: KodexAgentSettings, timestamp: Instant = Clock.System.now(),
-): Int? = patchSettingsIfAt(currentHead().revertClock, timestamp = timestamp) { if (it == expect) update else null }
+): Long? = patchSettingsIfAt(currentHead().revertClock, timestamp = timestamp) { if (it == expect) update else null }
 
 private class GatedSettingsStorage(
     private val backing: MutableKodexAgentStorage,
@@ -190,7 +190,7 @@ private class GatedSettingsStorage(
     override suspend fun patchSettingsIfAt(
         expectedRevertClock: RevertClock, expectedTurnClock: TurnClock?, trailingCommits: List<AgentCommit>,
         timestamp: Instant, expectedLeaseId: String?, transform: (KodexAgentSettings) -> KodexAgentSettings?,
-    ): Int? {
+    ): Long? {
         beforeWrite()
         return backing.patchSettingsIfAt(expectedRevertClock, expectedTurnClock, trailingCommits, timestamp, expectedLeaseId, transform)
     }

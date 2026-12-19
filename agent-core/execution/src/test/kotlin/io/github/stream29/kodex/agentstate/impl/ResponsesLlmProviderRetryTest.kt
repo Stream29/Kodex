@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
+
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentstate.contract.*
@@ -58,8 +60,8 @@ val responsesLlmProviderRetryTest by testSuite {
                 assertEquals(1, modelCommits)
                 val history = commits()
                 assertEquals(1, history.filterIsInstance<StableRetry>().single().attempt)
-                assertEquals(listOf(ContentItem.OutputText("final")), history.filterIsInstance<StableAssistantMessage>().single().content)
-                val calls = history.filterIsInstance<UnstableSnapshot>().flatMap { it.events }
+                assertEquals(listOf(ContentItem.OutputText("final")), history.filterIsInstance<AssistantMessage>().single().content)
+                val calls = history.filterIsInstance<Snapshot.PendingTools>().flatMap { it.items }
                 assertEquals("accepted", assertIs<PendingReadMedia>(calls.single()).callId)
                 val observations = history.mapNotNull { commit ->
                     when (commit) {
@@ -318,13 +320,13 @@ private class RetryHost(
     suspend fun request(turn: ProviderTurn = ProviderTurn()) =
         provider.requestLlm(this, turn, AgentContextPrefixSource { _, _ -> AgentContextPrefix(".") })
 
-    suspend fun commits() = memory.getCommitsIn(0..memory.currentHead().headIndex).map { it.commit }
+    suspend fun commits() = memory.getCommitsIn(1L..memory.currentHead().headIndex).map { it.commit }
 
     suspend fun lastOutcome() = checkNotNull(commits().filterIsInstance<StableResponsesObservation>().last().diagnostics.responses).outcome
 
     suspend fun recover(): RequestFinish {
-        memory.appendTestCommits(StableResume(ResumeReason.RecoveryAfterDisconnect))
-        return request(ProviderTurn(ResumeReason.RecoveryAfterDisconnect))
+        memory.appendTestCommits(Resume(ResumeReason.Recovery))
+        return request(ProviderTurn(ResumeReason.Recovery))
     }
 
     suspend fun verifyRecoveryFence(client: SamplingClient, reason: String) {
@@ -340,8 +342,8 @@ private class RetryHost(
         block(ProviderStreamSink { previews++ })
 
     override suspend fun commitModelResponse(
-        expected: MainTrackFrontier, commits: List<AgentCommit>, pendingDrafts: List<PendingToolDraft>?, replayThrough: Int?,
-    ): Int {
+        expected: MainTrackFrontier, commits: List<AgentCommit>, pendingDrafts: List<PendingToolDraft>?, replayThrough: Long?,
+    ): Long {
         modelCommits++
         if (failCommit) error("Storage did not acknowledge the write")
         val index = delegate.commitModelResponse(expected, commits, pendingDrafts, replayThrough)

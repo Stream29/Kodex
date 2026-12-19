@@ -48,6 +48,8 @@ val stablePatchToolEventSerializationTest by testSuite {
             ),
         )
 
+        assertEquals(CommitType.WorkCompletedTool, event.commitType)
+        assertEquals(event, event.commitType.decodePayloadJson(event.encodePayloadJson()))
         val encoded = json.encodeToString(event)
         val element = json.parseToJsonElement(encoded).jsonObject
 
@@ -147,6 +149,8 @@ val stablePatchToolEventSerializationTest by testSuite {
             result = StablePatchToolExecutionResult.Failure("File does not exist: missing.txt"),
         )
 
+        assertEquals(CommitType.WorkCompletedTool, event.commitType)
+        assertEquals(event, event.commitType.decodePayloadJson(event.encodePayloadJson()))
         val encoded = json.encodeToString(event)
         val element = json.parseToJsonElement(encoded).jsonObject
 

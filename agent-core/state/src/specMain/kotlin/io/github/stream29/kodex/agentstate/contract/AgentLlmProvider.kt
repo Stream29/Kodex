@@ -49,6 +49,11 @@ public suspend fun KodexAgentStorage.hasPendingAcpNativeAsk(
     return answers.isNotEmpty() && findCommittedSourceEventIds(answers, expectedRevertClock) != answers
 }
 
+/** PostgreSQL can fetch the last row of each ACP leaf in one snapshot without materializing the timeline. */
+public fun interface AcpHistoryBounds {
+    public suspend fun readAcpHistoryBound(frontier: MainTrackFrontier): Long?
+}
+
 public data class ProviderTurn(
     public val resumeReason: ResumeReason? = null,
     public val beforeInputsIndex: Long? = null,

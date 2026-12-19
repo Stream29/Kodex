@@ -1,5 +1,13 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.eventbus.contract.*
+
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.contract.getCommitExact
+
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
 import io.github.stream29.kodex.utils.testmodeldsl.stateMachineSuite
@@ -12,18 +20,16 @@ import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed.Failure
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
@@ -33,7 +39,7 @@ import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
-import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
+import io.github.stream29.kodex.agentstorage.contract.getPendingToolsAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
@@ -49,7 +55,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.agentturn.contract.stopSettlementId
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
@@ -80,7 +85,6 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
-import kotlin.test.assertNotNull
 
 private val defaultTurnRunnerSeeds: List<Long> = (1L..100L).toList()
 
@@ -109,9 +113,9 @@ val turnRunnerSafepointStateMachineTest by testSuite {
             val storage = object : MutableKodexAgentStorage by memory {
                 override suspend fun commitIfAt(
                     revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?,
-                    commits: List<AgentCommit>, timestamp: Instant, replayThrough: Int?, expectedLeaseId: String?,
+                    commits: List<AgentCommit>, timestamp: Instant, replayThrough: Long?, expectedLeaseId: String?,
                     pendingDrafts: List<PendingToolDraft>?, sourceEventIds: Map<Int, String>,
-                ): Int {
+                ): Long {
                     entered.complete(Unit)
                     release.await()
                     return memory.commitIfAt(
@@ -136,7 +140,7 @@ val turnRunnerSafepointStateMachineTest by testSuite {
             release.complete(Unit)
             worker.join()
             assertEquals(batch.single(), memory.getCommitsIn(
-                0..Int.MAX_VALUE, setOf(AgentCommitType.LlmRequestMetaResponse),
+                1L..Long.MAX_VALUE, setOf(CommitType.LogProviderRequest),
             ).single().commit)
         }
     }
@@ -154,18 +158,55 @@ val turnRunnerSafepointStateMachineTest by testSuite {
         }
     }
 
-    test("watchdog FailTurn persists the original throw and acknowledges its command") {
-        val sut = createTurnRunnerSut(infra())
+    test("ACP timeout observes occurrence before removing listeners and uses the outbox identity") {
+        val operations = mutableListOf<String>()
+        val payload = DynamicEventRecordPayload(authScope = DynamicEventAuthScope(),
+            body = DynamicEventBody.AgentStopped(AgentId(42), TurnClock(1L)))
+        var occurred = true
+        val ledger = object : EventLedger {
+            override fun read(eventId: String): PendingEvent? {
+                operations += "read:$eventId"
+                return if (occurred && eventId == "b") PendingEvent(eventId, payload = payload, deadline = Instant.DISTANT_FUTURE) else null
+            }
+            override fun unlisten(eventId: String, agentId: AgentId) { operations += "remove:$eventId" }
+            override fun listen(eventId: String, agentId: AgentId): DynamicEventRecordPayload? = error("Unexpected listen")
+            override fun emit(eventId: String, payload: DynamicEventRecordPayload, now: Instant): Boolean = error("Unexpected emit")
+            override fun resetCompletion(agentId: AgentId): Unit = error("Unexpected reset")
+            override fun gc(now: Instant): Int = error("Unexpected GC")
+            override fun enqueueDirectWakeup(agentId: AgentId, command: TurnControl, createdAt: Instant?): Unit = error("Unexpected wakeup")
+        }
+        val ids = listOf("b", "a", "b")
+        val delivered = ledger.resolveAcpEvents(testAgent, ids)
+        assertEquals(mapOf("event:b:$testAgent" to payload.toObservedSteerable("b")), delivered)
+        assertEquals(listOf("read:a", "read:b"), operations)
+        occurred = false
+        operations.clear()
+        assertEquals(emptyMap(), ledger.resolveAcpEvents(testAgent, ids))
+        assertEquals(listOf("read:a", "read:b", "remove:a", "remove:b", "read:a", "read:b"), operations)
+    }
+
+    test("watchdog hands Cancelling to a fresh lease and invalidates the unfenced ACP session") {
+        val now = AtomicLong(10L)
+        val store = InMemoryTurnStore(nowMs = now::get)
+        val settings = testSettings.copy(runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("native")))
+        val storage = InMemoryKodexAgentStorage(settings, testAgent)
+        val (_, frontier) = storage.beginTurn()
+        val index = storage.append(Continuation.Acp("native", settings.cwd, "external", 1L))
+        val id = TurnLeaseId("expired")
+        val lease = store.startTurn(testAgent, id)
+        val active = TurnState.Active(id)
+        check(store.transitionTurnState(testAgent, active, active.copy(turnClock = frontier.turnClock)))
+        store.signalCancel(testAgent, id)
+        now.set(lease.deadlineEpochMs + 1L)
+        check(store.wakeWatchdogWorkIfClaimed(store.claimExpiredWatchdog().single(), wakeEvenIfIdle = true))
         try {
-            val reason = TurnStopReason.Failed("failed before lease expiry")
-            val id = TurnLeaseId("expired").stopSettlementId()
-            val command = TurnControl.FailTurn(id, sut.storage.currentHead().revertClock, reason.message, reason = reason)
-            assertEquals(ControlAdmission.Accepted, sut.rawStore.enqueueControl(testAgent, command))
-            sut.runtime.drainControls()
-            assertEquals(id, sut.assertFailedStop(reason.message).stopCommandId)
-            assertEquals(listOf(id), sut.store.consumed)
+            runtimeForTest(storage, store, infra().catalog, infra().client, ScriptedProvider()).drainControls()
+            val group = storage.getCommitExact(storage.latestIndex()).map { it.commit }
+            assertEquals(Continuation.Invalid("cancel_unfenced", index), group.filterIsInstance<Continuation.Invalid>().single())
+            assertEquals(TurnAbortReason.Cancelled, group.filterIsInstance<Completed.Failure>().single().abortReason)
+            assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
         } finally {
-            sut.close()
+            store.close()
         }
     }
 
@@ -174,7 +215,7 @@ val turnRunnerSafepointStateMachineTest by testSuite {
         try {
             val storage = sut.storage
             storage.append(StableUserMessage(listOf(ContentItem.InputText("unfinished work"))))
-            storage.append(StableAgentCompleted(AgentCompletionOutcome.Failure, "interrupted"))
+            storage.append(Completed.Failure("interrupted"))
             val before = storage.currentHead()
             val resume = TurnControl.Resume("resume-failure", before.revertClock)
             assertEquals(ControlAdmission.Accepted, sut.rawStore.enqueueControl(testAgent, resume))
@@ -183,10 +224,10 @@ val turnRunnerSafepointStateMachineTest by testSuite {
             sut.runtime.drainControls()
             assertEquals(ControlAdmission.AlreadyAccepted, sut.rawStore.enqueueControl(testAgent, resume))
             val after = storage.currentHead()
-            val records = storage.getCommitsIn(0..after.headIndex, setOf(AgentCommitType.Resume), before.revertClock)
+            val records = storage.getCommitsIn(1L..after.headIndex, setOf(CommitType.Resume), before.revertClock)
             val recorded = records.single()
-            assertEquals(StableResume(ResumeReason.UserRequested, resume.commandId), recorded.commit)
-            assertEquals(AgentState.Resuming, storage.getStateAt(before.revertClock, recorded.index))
+            assertEquals(Resume(ResumeReason.UserRequest), recorded.commit)
+            assertEquals(AgentState.Resuming, storage.getStateAt(before.revertClock, recorded.commitIndex))
             assertEquals(AgentState.Completed.Success, storage.getStateAt(before.revertClock, after.headIndex))
             assertEquals(listOf(resume.commandId), sut.store.consumed)
             assertEquals(emptyList(), sut.store.recordedErrors)
@@ -200,15 +241,15 @@ val turnRunnerSafepointStateMachineTest by testSuite {
         val sut = createTurnRunnerSut(infra())
         try {
             val storage = sut.storage
-            storage.append(StableAgentCompleted(AgentCompletionOutcome.Success))
+            storage.append(Completed.Success)
             val resume = TurnControl.Resume("resume-after-commit", storage.currentHead().revertClock)
             assertEquals(ControlAdmission.Accepted, sut.rawStore.enqueueControl(testAgent, resume))
-            val persisted = StableResume(resume.reason, resume.commandId)
+            val persisted = Resume(resume.reason)
             val first = storage.append(persisted)
             sut.runtime.drainControls()
             val head = storage.currentHead()
-            val decisions = storage.getCommitsIn(0..head.headIndex, setOf(AgentCommitType.Resume), head.revertClock)
-            assertEquals(listOf(first to persisted), decisions.map { it.index to it.commit })
+            val decisions = storage.getCommitsIn(1L..head.headIndex, setOf(CommitType.Resume), head.revertClock)
+            assertEquals(listOf(first to persisted), decisions.map { it.commitIndex to it.commit })
             assertEquals(listOf(resume.commandId), sut.store.consumed)
             assertEquals(1, sut.observe().sampleInputs.size)
         } finally {
@@ -216,23 +257,16 @@ val turnRunnerSafepointStateMachineTest by testSuite {
         }
     }
 
-    test("stale and unreplayable explicit resumes acknowledge rejection without replacing the child failure") {
+    test("stale explicit resume cannot replace a child failure") {
         val sut = createTurnRunnerSut(infra())
         try {
-            val storage = sut.storage
-            storage.append(StableAgentCompleted(AgentCompletionOutcome.Failure, "no history"))
-            val before = storage.currentHead()
+            sut.storage.append(Completed.Failure("prior failure"))
+            val before = sut.storage.currentHead()
             val stale = TurnControl.Resume("stale", RevertClock(before.revertClock.value + 1))
-            val rejected = TurnControl.Resume("unreplayable", before.revertClock)
-            for (command in listOf(stale, rejected)) {
-                assertEquals(ControlAdmission.Accepted, sut.rawStore.enqueueControl(testAgent, command))
-            }
+            sut.rawStore.enqueueControl(testAgent, stale)
             sut.runtime.drainControls()
-            assertEquals(listOf("stale" to "STALE_EPOCH", "unreplayable" to "PRECONDITION_FAILED"), sut.store.recordedErrors)
-            assertEquals(listOf(stale.commandId, rejected.commandId), sut.store.consumed)
-            assertEquals(before, storage.currentHead())
-            assertEquals(AgentState.Completed.Failure("no history", false), storage.getStateAt(before.revertClock, before.headIndex))
-            assertEquals(emptyList(), sut.observe().sampleInputs)
+            assertEquals(listOf("stale" to "STALE_EPOCH"), sut.store.recordedErrors)
+            assertEquals(before, sut.storage.currentHead())
         } finally {
             sut.close()
         }
@@ -313,7 +347,6 @@ private enum class StepOutcome {
 private sealed interface TurnRunnerAction {
     data class EnqueueSteer(val id: String) : TurnRunnerAction
     data class EnqueueResume(val id: String) : TurnRunnerAction
-    data class EnqueueClearPending(val id: String) : TurnRunnerAction
     data class EnqueueReconfigure(val id: String, val model: String) : TurnRunnerAction
     data class InjectPendingTool(val callId: String) : TurnRunnerAction
     data class InjectPendingAwait(val callId: String) : TurnRunnerAction
@@ -342,14 +375,13 @@ private sealed interface QueuedCmd {
     data class Steer(override val id: String) : QueuedCmd
     data class AwaitTimeout(override val id: String, val callId: String) : QueuedCmd
     data class Resume(override val id: String) : QueuedCmd
-    data class ClearPending(override val id: String) : QueuedCmd
     data class Reconfigure(override val id: String, val model: String) : QueuedCmd
 }
 
 /**
  * Independent pure-Kotlin reference state machine for TurnRunner's safepoint priority:
  *   1. Cancelling preemption (leaves untouched queue in FIFO and releases the lease)
- *   2. ToolPending bypass (Resume or ClearPending may bypass a prefix of Steer and AwaitTimeout)
+ *   2. ToolPending bypass (Resume may bypass a prefix of Steer and AwaitTimeout)
  *   3. Strict FIFO otherwise
  * AwaitPending parks without a lease or watchdog entry and wakes via the mailbox.
  */
@@ -357,7 +389,6 @@ private class SafepointOracleModel {
     private enum class WatchdogState { None, QueuedWork, ExpiredTurnClaim }
 
     private var basePhase: ObservedPhase = ObservedPhase.Empty
-    private var lastNonErrorBasePhase: ObservedPhase = ObservedPhase.Empty
     private val pendingTools = mutableSetOf<String>()
     private var pendingAwait: String? = null
     private val queue = mutableListOf<QueuedCmd>()
@@ -386,7 +417,6 @@ private class SafepointOracleModel {
         if (pendingTools.isNotEmpty()) {
             pendingTools.clear()
             basePhase = ObservedPhase.ToolCompleted
-            lastNonErrorBasePhase = ObservedPhase.ToolCompleted
         }
     }
 
@@ -406,7 +436,6 @@ private class SafepointOracleModel {
         when (action) {
             is TurnRunnerAction.EnqueueSteer -> enqueue(QueuedCmd.Steer(action.id))
             is TurnRunnerAction.EnqueueResume -> enqueue(QueuedCmd.Resume(action.id))
-            is TurnRunnerAction.EnqueueClearPending -> enqueue(QueuedCmd.ClearPending(action.id))
             is TurnRunnerAction.EnqueueReconfigure -> enqueue(QueuedCmd.Reconfigure(action.id, action.model))
             is TurnRunnerAction.InjectPendingTool -> {
                 if (!leaseHeld && action.callId !in pendingTools) {
@@ -470,7 +499,6 @@ private class SafepointOracleModel {
                 val next = queue.getOrNull(prefixLength)
                 when {
                     next is QueuedCmd.Resume -> prefixLength
-                    next is QueuedCmd.ClearPending -> prefixLength
                     else -> -1
                 }
             } else {
@@ -491,7 +519,6 @@ private class SafepointOracleModel {
                             pendingAwait = null
                         }
                         basePhase = ObservedPhase.UserMessage
-                        lastNonErrorBasePhase = ObservedPhase.UserMessage
                         pendingSampleInputs += cmd.id
                         continue
                     }
@@ -499,47 +526,26 @@ private class SafepointOracleModel {
                         if (phase == ObservedPhase.AwaitPending && pendingAwait == cmd.callId) {
                             pendingAwait = null
                             basePhase = ObservedPhase.ToolCompleted
-                            lastNonErrorBasePhase = ObservedPhase.ToolCompleted
                         }
                         continue
                     }
                     is QueuedCmd.Resume -> {
-                        if (phase == ObservedPhase.Error && !canRequestLlm(lastNonErrorBasePhase)) {
-                            errorCodes += cmd.id to "PRECONDITION_FAILED"
-                            continue
-                        }
                         if (phase == ObservedPhase.ToolPending) {
                             pendingTools.clear()
                             basePhase = ObservedPhase.ToolCompleted
-                            lastNonErrorBasePhase = ObservedPhase.ToolCompleted
                         }
                         val postPhase = effectivePhase()
                         if (canRequestLlm(postPhase) || postPhase == ObservedPhase.AssistantFinal || postPhase == ObservedPhase.Error) {
                             basePhase = ObservedPhase.Resuming
-                            lastNonErrorBasePhase = ObservedPhase.Resuming
                         }
-                        continue
-                    }
-                    is QueuedCmd.ClearPending -> {
-                        if (phase == ObservedPhase.ToolPending || phase == ObservedPhase.AwaitPending) {
-                            pendingTools.clear()
-                            pendingAwait = null
-                            basePhase = ObservedPhase.ToolCompleted
-                            lastNonErrorBasePhase = ObservedPhase.ToolCompleted
-                        }
-                        pendingSampleInputs.clear()
                         continue
                     }
                     is QueuedCmd.Reconfigure -> {
-                        if (cmd.model != activeModel) {
-                            val hadPending = pendingTools.isNotEmpty() || pendingAwait != null
-                            if (hadPending) {
-                                pendingTools.clear()
-                                pendingAwait = null
-                                basePhase = ObservedPhase.ToolCompleted
-                                lastNonErrorBasePhase = ObservedPhase.ToolCompleted
-                            }
+                        if (pendingTools.isNotEmpty() || pendingAwait != null) {
+                            errorCodes += cmd.id to "InvalidState"
+                        } else {
                             activeModel = cmd.model
+                            basePhase = ObservedPhase.AssistantFinal
                         }
                         continue
                     }
@@ -564,7 +570,6 @@ private class SafepointOracleModel {
                 when (val outcome = nextSampleOutcome) {
                     SampleOutcome.Finish -> {
                         basePhase = ObservedPhase.AssistantFinal
-                        lastNonErrorBasePhase = ObservedPhase.AssistantFinal
                     }
                     is SampleOutcome.ParkAwait -> {
                         nextSampleOutcome = SampleOutcome.Finish
@@ -603,9 +608,9 @@ private class HookedTurnStore(
     val recordedErrors = mutableListOf<Pair<String, String>>()
 
     override suspend fun peekHeadEntry(
-        agentId: AgentId, leaseId: TurnLeaseId, selection: ControlSelection, allowCancellingForFailTurn: Boolean,
+        agentId: AgentId, leaseId: TurnLeaseId, selection: ControlSelection,
     ): PeekedControlEntry? {
-        val peek = delegate.peekHeadEntry(agentId, leaseId, selection, allowCancellingForFailTurn)
+        val peek = delegate.peekHeadEntry(agentId, leaseId, selection)
         if (cancelBeforeNextDequeue && peek != null) {
             cancelBeforeNextDequeue = false
             delegate.signalCancel(agentId, leaseId)
@@ -656,22 +661,18 @@ private class TurnRunnerSut(
                 rawStore.enqueueControl(testAgent, TurnControl.Resume(action.id))
                 lastOutcome = StepOutcome.Ok
             }
-            is TurnRunnerAction.EnqueueClearPending -> {
-                rawStore.enqueueControl(testAgent, TurnControl.ClearPending(action.id, null))
-                lastOutcome = StepOutcome.Ok
-            }
             is TurnRunnerAction.EnqueueReconfigure -> {
                 rawStore.enqueueControl(
                     testAgent,
-                    TurnControl.ReconfigureExecution(action.id, null, ResponsesPatch(model = OpenAiModelId(action.model))),
+                    TurnControl.ReconfigureExecution(action.id, null, ResponsesPatch(model = OpenAiModelId(action.model)), resume = false),
                 )
                 lastOutcome = StepOutcome.Ok
             }
             is TurnRunnerAction.InjectPendingTool -> {
                 if (rawStore.getTurnState(testAgent) == TurnState.NotActive) {
-                    val current = storage.getUnstableAtOrNull(storage.latestIndex()).orEmpty()
+                    val current = storage.getPendingToolsAtOrNull(storage.latestIndex()).orEmpty()
                     if (current.none { it is PendingPlanUpdate && it.callId == action.callId }) {
-                        val snapshot = UnstableSnapshot(current + pendingPlanForTest(action.callId))
+                        val snapshot = Snapshot.PendingTools(current + pendingPlanForTest(action.callId))
                         val frontier = storage.currentMainTrackFrontier()
                         if (frontier.turnClock.value == 0L) {
                             storage.append(snapshot)
@@ -686,9 +687,9 @@ private class TurnRunnerSut(
             }
             is TurnRunnerAction.InjectPendingAwait -> {
                 if (rawStore.getTurnState(testAgent) == TurnState.NotActive) {
-                    val current = storage.getUnstableAtOrNull(storage.latestIndex()).orEmpty()
+                    val current = storage.getPendingToolsAtOrNull(storage.latestIndex()).orEmpty()
                     if (current.none { it is PendingAwait }) {
-                        val snapshot = UnstableSnapshot(current + pendingAwait(action.callId))
+                        val snapshot = Snapshot.PendingTools(current + pendingAwait(action.callId))
                         val frontier = storage.currentMainTrackFrontier()
                         if (frontier.turnClock.value == 0L) {
                             storage.append(snapshot)
@@ -704,7 +705,7 @@ private class TurnRunnerSut(
             is TurnRunnerAction.EnqueueAwaitTimeout -> {
                 rawStore.enqueueControl(
                     testAgent,
-                    TurnControl.AwaitTimeout(action.id, storage.currentHead().revertClock, action.callId),
+                    TurnControl.AwaitTimeout(action.id, storage.currentHead().revertClock, AwaitTimeoutAnchor.Builtin(storage.currentHead().revertClock.value, action.callId)),
                 )
                 lastOutcome = StepOutcome.Ok
             }
@@ -779,16 +780,15 @@ private class SampleController {
     var nextOutcome: SampleOutcome = SampleOutcome.Finish
 }
 
-private suspend fun TurnRunnerSut.assertFailedStop(message: String): StableError {
+private suspend fun TurnRunnerSut.assertFailedStop(message: String): Completed.Failure {
     val head = storage.currentHead()
-    val errors = storage.getCommitsIn(0..head.headIndex, setOf(AgentCommitType.Error), head.revertClock)
-    val error = assertIs<StableError>(errors.single().commit)
+    val errors = storage.getCommitsIn(1L..head.headIndex, setOf(CommitType.CompletedFailure), head.revertClock)
+    val error = assertIs<Completed.Failure>(errors.single().commit)
     assertEquals(message, error.message)
     assertEquals(TurnAbortReason.Failed, error.abortReason)
     assertFalse(error.wasCancelled)
-    assertFalse(error.modelVisible)
     assertEquals(AgentState.Completed.Failure(message, false), storage.getStateAt(head.revertClock, head.headIndex))
-    assertEquals(listOf(assertNotNull(error.stopCommandId) to "EXECUTION_FAILED"), store.recordedErrors)
+    assertEquals("EXECUTION_FAILED", store.recordedErrors.single().second)
     assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent))
     return error
 }
@@ -819,7 +819,7 @@ private fun createTurnRunnerSut(
         val texts = if (b != null && b < frontier.mainTrackIndex) {
             storage.getCommitsIn(
                 (b + 1)..frontier.mainTrackIndex,
-                setOf(AgentCommitType.UserMessage),
+                setOf(CommitType.IndexEventSteer),
                 frontier.revertClock,
             ).mapNotNull { it.commit as? StableUserMessage }.map { msg ->
                 msg.content.filterIsInstance<ContentItem.InputText>().single().text
@@ -833,7 +833,7 @@ private fun createTurnRunnerSut(
                 commit(
                     currentFrontier(),
                     listOf(
-                        StableAssistantMessage(
+                        AssistantMessage.Final(
                             listOf(ContentItem.OutputText("ok-${sampleInputs.size}")),
                             phase = MessagePhase.FinalAnswer,
                         ),
@@ -843,20 +843,14 @@ private fun createTurnRunnerSut(
             }
             is SampleOutcome.ParkAwait -> {
                 controller.nextOutcome = SampleOutcome.Finish
-                commit(currentFrontier(), listOf(UnstableSnapshot(listOf(pendingAwait(outcome.callId)))))
+                commit(currentFrontier(), listOf(Snapshot.PendingTools(listOf(pendingAwait(outcome.callId)))))
                 RequestFinish.Continue
             }
         }
     }) {
-        override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Int =
+        override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Long =
             responses.completeToolCall(host, completed)
 
-        override suspend fun clearPending(
-            host: ProviderHost,
-            message: String,
-            includeAwaits: Boolean,
-            onCommitted: (Int) -> Unit,
-        ): Int = responses.clearPending(host, message, includeAwaits, onCommitted)
     }
 
     val runtime = runtimeForTest(
@@ -936,18 +930,9 @@ private fun safepointEdgeCases(): Map<String, List<TurnRunnerAction>> = linkedMa
         TurnRunnerAction.Drain(),
         TurnRunnerAction.WatchdogEvict,
     ),
-    "toolpending-clearpending-bypasses-steer" to listOf(
-        TurnRunnerAction.InjectPendingTool("t1"),
-        TurnRunnerAction.EnqueueSteer("s1"),
-        TurnRunnerAction.EnqueueClearPending("cp1"),
-        TurnRunnerAction.EnqueueResume("r1"),
-        TurnRunnerAction.Drain(),
-        TurnRunnerAction.WatchdogEvict,
-    ),
     "toolpending-head-reconfigure-settles-legacy-pending-and-runs-strict-fifo" to listOf(
         TurnRunnerAction.InjectPendingTool("t1"),
         TurnRunnerAction.EnqueueReconfigure("cfg1", "m-settled-legacy"),
-        TurnRunnerAction.EnqueueClearPending("cp1"),
         TurnRunnerAction.EnqueueSteer("s1"),
         TurnRunnerAction.EnqueueReconfigure("cfg2", "m-applied"),
         TurnRunnerAction.Drain(),
@@ -1016,7 +1001,7 @@ private fun generateSafepointTrace(random: Random): List<TurnRunnerAction> {
         when (random.nextInt(100)) {
             in 0..21 -> TurnRunnerAction.EnqueueSteer("s-$id")
             in 22..35 -> TurnRunnerAction.EnqueueResume("r-$id")
-            in 36..44 -> TurnRunnerAction.EnqueueClearPending("cp-$id")
+            in 36..44 -> TurnRunnerAction.EnqueueResume("retry-$id")
             in 45..54 -> TurnRunnerAction.EnqueueReconfigure("cfg-$id", models[random.nextInt(models.size)])
             in 55..63 -> TurnRunnerAction.InjectPendingTool("tool-$id")
             in 64..70 -> TurnRunnerAction.InjectPendingAwait("await-$id".also(waitCalls::add))

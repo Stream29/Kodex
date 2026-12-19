@@ -1,34 +1,23 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
+import io.github.stream29.kodex.openai.UpdatePlanArgs
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentcontext.prefix.render.render
-import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
-import io.github.stream29.kodex.agentstate.contract.GeminiExecutionTarget
-import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
-import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
-import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
-import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
-import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
-import io.github.stream29.kodex.agentstate.contract.SwitchReplaySelection
-import io.github.stream29.kodex.agentstate.contract.SwitchReplaySource
-import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
-import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.ext.commitRetainedView
 import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
-import io.github.stream29.kodex.agentstorage.contract.ext.withHandoffProgress
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
-import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalTools
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -53,7 +42,7 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
             if (!protocol.supportsContinuation) continue
             val tool = StableFallbackJsonTool("id", name = "example", arguments = JsonPrimitive("arg"),
                 result = JsonPrimitive("result"), success = true)
-            val cursor = ContinuationCursor.Responses("test-provider", model, settings.cwd, previousResponseId = "prior")
+            val cursor = Continuation.Responses("test-provider", model, settings.cwd, previousResponseId = "prior")
             val incremental = checkNotNull(resolveResponsesReplayCursor(cursor, listOf(tool), settings, true))
             val next = projectResponsesRequestInput(settings, { error("unexpected replay") }, incremental, true,
                 prefix, emptyList(), protocol)
@@ -71,91 +60,22 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         assertEquals(history + ResponseItem.CompactionTrigger, request.input)
     }
 
-    test("Gemini replay budgets both configured instructions and the complete rendered system prefix") {
-        val config = AgentProviderConfig.Gemini("gemini", OpenAiModelId("gemini-2.5-flash"))
-        val settings = KodexAgentSettings(cwd = testResponsesSettings().cwd, runner = AgentRunnerSettings.fresh(config),
-            instructions = "configured".repeat(50))
-        val storage = InMemoryKodexAgentStorage(settings)
-        val message = testUserMessage("history")
-        val through = storage.appendTestCommits(message)
-        val row = IndexedAgentCommit(through, message)
-        val replay = SwitchReplayInput(listOf(message), persisted = listOf(row),
-            source = SwitchReplaySource(storage, through, storage.currentHead().revertClock) {})
-        val prefix = AgentContextPrefix(".", availableShells = listOf("bash"))
-        val codec = GeminiLlmProvider(
-            resolveTarget = { GeminiExecutionTarget("gemini", "test-key", store = false) }, toolSpecs = emptyList(),
-            prefixSource = AgentContextPrefixSource { _, _ -> prefix }, localTools = testResponsesProvider(OfflineModelClient),
-        ).switchCodec
-        val chars = "${settings.instructions}\n\n${prefix.render()}".length +
-            projectGeminiHistory(listOf(row), null).sumOf { it.toString().length }
-        val limit = (chars + 2L) / 3
-        suspend fun select(budget: Long) = codec.validateReplay(replay, SwitchLlmRequest(settings.cwd, config),
-            settings.copy(autoCompactionTokenLimit = budget), null)
-        assertIs<SwitchReplaySelection>(select(limit))
-        assertIs<SwitchReplayRejection>(select(limit - 1))
-    }
-
-    test("all projections preserve frozen notes, supersede old todos and ignore ordinary observations") {
-        val old = StableMessageCommit("initial", todo = listOf(PlanItemArg("obsolete", StepStatus.Pending)))
-        val note = StableMessageCommit("frozen", todo = emptyList())
-        val marker = StableSwitchHandoff(SwitchMode.Clip, 2, through = HistoryPosition(3, 0),
-            clipped = listOf(HistoryPosition(2, 0)), progress = listOf(note))
-        val rows = listOf(
-            IndexedAgentCommit(1, StableSummaryCompaction("summary", listOf(old))),
-            IndexedAgentCommit(4, StableMessageCommit("hidden")),
-        ).withHandoffProgress(marker)
-        val window = rows.map { it.commit }
-        val deepSeek = projectDeepSeekHistory(window, OpenAiModelId("deepseek-pro"))
-        assertTrue(deepSeek.filterIsInstance<ResponseItem.Message>().all { it.role == MessageRole.User })
-        for (projection in listOf(ModelHistoryProjection().project(window), deepSeek, projectGeminiHistory(rows, null))) {
-            val text = projection.toString()
-            assertTrue("[Todo] Cleared" in text && "initial" in text)
-            assertFalse("obsolete" in text || "hidden" in text)
-            assertEquals(2, text.split("frozen").size)
+    test("all projections replay retained progress, plan pairs, and current handoff identity") {
+        val progress = IndexEvent.NoSteer.ProgressNote("latest", todo = emptyList())
+        val plan = StablePlanUpdate("plan", arguments = UpdatePlanArgs(plan = emptyList()))
+        val window = listOf(CompactionPoint.Repaired(listOf(progress, plan)))
+        val responses = ModelHistoryProjection().project(window)
+        assertTrue(responses.toString().contains("latest"))
+        assertEquals("plan", responses.filterIsInstance<ResponseItem.FunctionCall>().single().callId)
+        assertEquals("plan", responses.filterIsInstance<ResponseItem.FunctionCallOutput>().single().callId)
+        val rows = listOf(IndexedAgentCommit(2L, window.single()))
+        assertTrue(projectGeminiHistory(rows, null).toString().contains("latest"))
+        val handoff = CompactionPoint.Handoff(12L, 3)
+        for (id in listOf(AgentId(1), AgentId(2))) {
+            val prompt = ModelHistoryProjection(id, 7L).project(listOf(handoff)).toString()
+            assertTrue("kodex agent read --agent $id" in prompt && "--expected-epoch 7" in prompt)
+            assertTrue("kodex agent sql --query" in prompt && "(12,3)" in prompt)
         }
-        assertTrue(projectGeminiHistory(rows, null, after = HistoryPosition(3, 0)).isEmpty())
-        assertTrue("obsolete" in ModelHistoryProjection().project(listOf(
-            StableContextCompaction(encryptedContent = "opaque", retainedItems = listOf(old)),
-        )).toString())
-    }
-
-    test("Clip costs and replays the same frozen view on retry and restart") {
-        val settings = testResponsesSettings()
-        val storage = InMemoryKodexAgentStorage(settings, agentId = AgentId(42))
-        val (_, turn) = storage.beginTurn()
-        val stamp = Instant.parse("2026-12-19T00:00:00Z")
-        val tool = StableFallbackJsonTool("id", name = "example", arguments = JsonPrimitive("args"),
-            result = JsonPrimitive("x".repeat(40_000)), success = true)
-        val answer = StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer)
-        val main = storage.commitIfAt(turn.revertClock, turn.turnClock, turn.mainTrackIndex, listOf(tool, answer), stamp)
-        val note = storage.appendMessageCommit("frozen", stamp, turn.revertClock, listOf(PlanItemArg("task", StepStatus.Pending)))
-        val persisted = storage.getCommitsIn(0..note.index, AgentCommitType.CleanEventTypes, turn.revertClock)
-        val replay = SwitchReplayInput(persisted.map { it.commit }, persisted = persisted,
-            source = SwitchReplaySource(storage, note.index, turn.revertClock) {})
-        val tools = listOf(SpawnTerminalTools.spec)
-        val codec = ResponsesSwitchCodec(
-            providerResolver = { ProviderExecutionTarget(it, ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.Disabled) },
-            contextBudgetTokens = { _, _ -> 3000L }, client = OfflineModelClient, tools = tools,
-            prefix = { "turn instructions" },
-        )
-        val choice = assertIs<SwitchReplaySelection>(codec.validateReplay(replay,
-            SwitchLlmRequest(settings.cwd, settings.runner.providerConfig), settings, null))
-        val marker = checkNotNull(choice.handoff)
-        assertEquals(SwitchMode.Clip, marker.mode)
-        assertEquals(listOf(note.commit), marker.progress)
-        val first = storage.commitIfAt(turn.revertClock, turn.turnClock, main, listOf(marker), stamp, replayThrough = note.index)
-        suspend fun request(head: Int) = projectResponsesRequestInput(settings,
-            { storage.modelWindowAt(head, turn.revertClock).map { it.commit } }, null, false, "turn instructions", tools,
-            OpenAiResponsesProtocol.Unknown)
-        val initial = request(first)
-        assertEquals("turn instructions", initial.instructions)
-        assertTrue(initial.cost(OpenAiResponsesProtocol.Unknown) <= 3000L)
-        assertTrue("frozen" in initial.input.toString() && "Details omitted" in initial.input.toString())
-        val accepted = marker.copy(through = HistoryPosition(first, 0), retriesRemaining = 1, accepted = true)
-        val decoded = accepted.commitType.decodePayloadJson(accepted.encodePayloadJson())
-        storage.commitIfAt(turn.revertClock, turn.turnClock, first, listOf(decoded), stamp)
-        val after = storage.appendMessageCommit("later", stamp, turn.revertClock, emptyList())
-        assertEquals(initial, request(after.index))
     }
 
     test("checkpoint drift refreshes retention without replacing the encrypted result") {
@@ -164,48 +84,18 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         val stamp = Instant.parse("2026-12-19T00:00:00Z")
         val old = listOf(PlanItemArg("previous", StepStatus.Pending))
         val before = storage.appendMessageCommit("first", stamp, turn.revertClock, old)
-        val checkpoint = StableContextCompaction(encryptedContent = "opaque", retainedItems = listOf(before.commit as StableMessageCommit))
+        val checkpoint = CompactionPoint.Native(encryptedContent = "opaque", retainedItems = listOf(before.commit as IndexEvent.NoSteer.ProgressNote))
         storage.appendMessageCommit("clear", stamp, turn.revertClock, emptyList())
         var attempts = 0
-        val end = storage.commitRetainedView(listOf(checkpoint, StableResume()), before.index, turn.revertClock) { batch, head ->
+        val end = storage.commitRetainedView(listOf(checkpoint, Resume()), before.commitIndex, turn.revertClock) { batch, head ->
             attempts++
             storage.commitIfAt(turn.revertClock, turn.turnClock, turn.mainTrackIndex, batch, stamp, replayThrough = head)
         }
         assertEquals(2, attempts)
-        val result = assertIs<StableContextCompaction>(storage.modelWindowAt(end, turn.revertClock).first().commit)
+        val result = assertIs<CompactionPoint.Native>(storage.modelWindowAt(end, turn.revertClock).first().commit)
         assertEquals("opaque", result.encryptedContent)
-        assertEquals(listOf(StableMessageCommit("clear", todo = emptyList())),
-            result.retainedItems.filterIsInstance<StableMessageCommit>().filter { it.todo != null })
-    }
-
-    test("ACP native trailing progress is frozen once for direct Responses and Gemini replay") {
-        val responses = testResponsesSettings()
-        val storage = InMemoryKodexAgentStorage(responses.copy(runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("peer"))))
-        val (_, turn) = storage.beginTurn()
-        val stamp = Instant.parse("2026-12-19T00:00:00Z")
-        val native = StableMessageCommit("external", todo = listOf(PlanItemArg("active", StepStatus.InProgress)), acpNative = true)
-        val through = storage.commitIfAt(turn.revertClock, turn.turnClock, null, listOf(native), stamp)
-        val gemini = responses.copy(runner = AgentRunnerSettings.fresh(AgentProviderConfig.Gemini("gemini", OpenAiModelId("gemini-2.5-flash"))))
-        val geminiCodec = GeminiLlmProvider(
-            resolveTarget = { GeminiExecutionTarget("gemini", "test-key", store = false) }, toolSpecs = emptyList(),
-            prefixSource = AgentContextPrefixSource { _, _ -> error("unexpected prefix") }, localTools = testResponsesProvider(OfflineModelClient),
-        ).switchCodec
-        val codec = ResponsesSwitchCodec(
-            providerResolver = { ProviderExecutionTarget(it, ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.Disabled) },
-            contextBudgetTokens = { _, _ -> 3000L }, client = OfflineModelClient, tools = emptyList(),
-            prefix = { "" },
-        )
-        for ((head, expected) in listOf(through to listOf(native),
-            storage.appendMessageCommit("cli", stamp, turn.revertClock, native.todo).index to emptyList())) {
-            val replay = SwitchReplayInput(emptyList(), source = SwitchReplaySource(storage, head, turn.revertClock) {},
-                validateTurnPrefix = false, fromAcp = true)
-            for ((target, driver) in listOf(responses to codec, gemini to geminiCodec)) {
-                val choice = assertIs<SwitchReplaySelection>(driver.validateReplay(replay,
-                    SwitchLlmRequest(target.cwd, target.runner.providerConfig), target, null))
-                assertEquals(SwitchMode.Replay, choice.handoff?.mode)
-                assertEquals(expected, choice.handoff?.progress)
-            }
-        }
+        assertEquals(listOf(IndexEvent.NoSteer.ProgressNote("clear", todo = emptyList())),
+            result.retainedItems.filterIsInstance<IndexEvent.NoSteer.ProgressNote>().filter { it.todo != null })
     }
 
     test("request projection routes replay and continuation to the same thread/window and preserves promptCacheKey overrides") {
@@ -244,17 +134,14 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
     test("only state-track commits project into model input in order and persisted spawn_terminal replays cleanly") {
         val settings = testResponsesSettings()
         val user = StableUserMessage(listOf(ContentItem.InputText("real input")))
-        val checkpoint = StableContextCompaction(encryptedContent = "native checkpoint", retainedItems = listOf(user))
-        val cursor = StableContinuation(
-            ContinuationCursor.Responses("test-provider", OpenAiModelId("test-model"), settings.cwd, previousResponseId = "remote"),
-            revertClock = 1,
-        )
-        val note = StableMessageCommit("operator note, not a model message")
-        assertTrue(note.commitType !in AgentCommitType.DisplayStreamInvalidatingTypes)
+        val checkpoint = CompactionPoint.Native(encryptedContent = "native checkpoint", retainedItems = listOf(user))
+        val cursor = Continuation.Responses("test-provider", OpenAiModelId("test-model"), settings.cwd, previousResponseId = "remote")
+        val note = IndexEvent.NoSteer.ProgressNote("operator note, not a model message")
+        assertTrue(note.commitType !in CommitType.DisplayStreamInvalidatingTypes)
         val projected = ModelHistoryProjection().project(listOf(
-            settings, UnstableSnapshot(emptyList()), cursor, checkpoint, StableRetry(1, "retry"),
-            LlmRequestMeta.Usage(42), AskUserSnapshot(emptyList()), StableError("error"), note,
-            StableContinuationInvalid(), user,
+            settings, Snapshot.PendingTools(emptyList()), cursor, checkpoint, StableRetry(1, "retry"),
+            LlmRequestMeta.Usage(42), AskUserSnapshot(emptyList()), Completed.Failure("error"), note,
+            Continuation.Invalid(), user,
         ))
         assertEquals(checkpoint.toResponseHistoryItems() + user.toResponseHistoryItems(), projected)
 
@@ -269,82 +156,4 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         assertEquals("spawn_terminal", assertIs<ResponseItem.FunctionCall>(spawnProjected[0]).name)
         assertEquals(historical.callId, assertIs<ResponseItem.FunctionCallOutput>(spawnProjected[1]).callId)
     }
-
-    test("Responses and Gemini ReadHistory checkpoints reference kodex agent sql --query without --stdin") {
-        val stamp = Instant.parse("2026-12-19T00:00:00Z")
-        val responsesSettings = testResponsesSettings()
-        val storage = InMemoryKodexAgentStorage(responsesSettings, agentId = AgentId(42))
-        val (_, turn1) = storage.beginTurn()
-        storage.commitIfAt(
-            turn1.revertClock, turn1.turnClock, turn1.mainTrackIndex,
-            listOf(StableUserMessage(listOf(ContentItem.InputText("x".repeat(40_000))))), stamp,
-        )
-        storage.stopTurn(turn1.turnClock)
-        val (_, turn2) = storage.beginTurn()
-        val through = storage.commitIfAt(
-            turn2.revertClock, turn2.turnClock, turn2.mainTrackIndex,
-            listOf(StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer)), stamp,
-        )
-        storage.stopTurn(turn2.turnClock)
-
-        val head = storage.currentHead()
-        val persisted = storage.getCommitsIn(0..through, AgentCommitType.CleanEventTypes, head.revertClock)
-        val replay = SwitchReplayInput(
-            window = persisted.map { it.commit },
-            persisted = persisted,
-            source = SwitchReplaySource(storage, through, head.revertClock) {},
-            validateTurnPrefix = false,
-        )
-
-        val responsesTarget = ProviderExecutionTarget(
-            providerId = "test-provider",
-            target = ProviderTarget("https://example.invalid", "test-token"),
-            compactionMode = ResponsesCompactionMode.Disabled,
-        )
-        val responsesCodec = ResponsesSwitchCodec(
-            providerResolver = { responsesTarget },
-            contextBudgetTokens = { _, _ -> 3_000L },
-            client = OfflineModelClient,
-            tools = listOf(SpawnTerminalTools.spec),
-            prefix = { "" },
-        )
-        val responsesSelection = assertIs<SwitchReplaySelection>(
-            responsesCodec.validateReplay(
-                replay = replay,
-                target = SwitchLlmRequest(responsesSettings.cwd, responsesSettings.runner.providerConfig),
-                targetSettings = responsesSettings,
-                nativeCheckpointProviderId = null,
-            ),
-        )
-        assertEquals(SwitchMode.ReadHistory, responsesSelection.handoff?.mode)
-        val responsesSummary = assertIs<StableSummaryCompaction>(responsesSelection.checkpoint).summary
-        assertEquals("Read prior work with kodex agent sql --query.", responsesSummary)
-        assertFalse("--stdin" in responsesSummary)
-
-        val geminiConfig = AgentProviderConfig.Gemini(providerId = "gemini", model = OpenAiModelId("gemini-2.5-flash"))
-        val geminiSettings = KodexAgentSettings(
-            cwd = responsesSettings.cwd,
-            runner = AgentRunnerSettings.fresh(geminiConfig),
-            autoCompactionTokenLimit = 3_000L,
-        )
-        val geminiProvider = GeminiLlmProvider(
-            resolveTarget = { GeminiExecutionTarget("gemini", "test-key", store = false) },
-            toolSpecs = listOf(SpawnTerminalTools.spec),
-            prefixSource = AgentContextPrefixSource { _, _ -> error("unexpected prefix resolution") },
-            localTools = testResponsesProvider(OfflineModelClient),
-        )
-        val geminiSelection = assertIs<SwitchReplaySelection>(
-            geminiProvider.switchCodec.validateReplay(
-                replay = replay,
-                target = SwitchLlmRequest(geminiSettings.cwd, geminiConfig),
-                targetSettings = geminiSettings,
-                nativeCheckpointProviderId = null,
-            ),
-        )
-        assertEquals(SwitchMode.ReadHistory, geminiSelection.handoff?.mode)
-        val geminiSummary = assertIs<StableSummaryCompaction>(geminiSelection.checkpoint).summary
-        assertEquals("Read prior work with kodex agent sql --query.", geminiSummary)
-        assertFalse("--stdin" in geminiSummary)
-    }
-
 }

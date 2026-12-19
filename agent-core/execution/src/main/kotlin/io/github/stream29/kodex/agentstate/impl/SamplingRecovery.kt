@@ -1,9 +1,9 @@
 package io.github.stream29.kodex.agentstate.impl
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -32,8 +32,8 @@ internal fun SamplingRecoveryDecision.requireRetries(provider: String): Int = wh
     )
 }
 
-private val boundaryCandidates = AgentCommitType.CleanEventTypes + AgentCommitType.LlmRequestMetaResponse
-private val samplingEvidence = setOf(AgentCommitType.ResponsesObservation, AgentCommitType.Retry)
+private val boundaryCandidates = CommitType.StateHistoryCommitTypes + CommitType.LogProviderRequest
+private val samplingEvidence = setOf(CommitType.LogOther)
 
 internal suspend fun KodexAgentStorage.assessSamplingRecovery(
     frontier: MainTrackFrontier,
@@ -43,21 +43,21 @@ internal suspend fun KodexAgentStorage.assessSamplingRecovery(
     // Dispatch observations do not advance the main track.
     val (clock, head) = currentHead()
     if (clock != frontier.revertClock) throw RevertClockMismatchException(frontier.revertClock, clock)
-    if (head < 0) return SamplingRecoveryDecision.Proceed(0)
+    if (head == 0L) return SamplingRecoveryDecision.Proceed(0)
 
     var through = head
-    var boundary = -1
-    while (through >= 0) {
-        val page = getLastCommitsIn(0..through, boundaryCandidates, limit = 8, expectedRevertClock = clock)
+    var boundary = 0L
+    while (through > 0) {
+        val page = getLastCommitsIn(1L..through, boundaryCandidates, limit = 8, expectedRevertClock = clock)
         if (page.isEmpty()) break
         val last = page.lastOrNull {
-            (it.commit as? StableResume)?.reason != ResumeReason.RecoveryAfterDisconnect
+            (it.commit as? Resume)?.reason != ResumeReason.Recovery
         }
         if (last != null) {
-            boundary = last.index
+            boundary = last.commitIndex
             break
         }
-        through = page.first().index - 1
+        through = page.first().commitIndex - 1
     }
     if (boundary == head) return SamplingRecoveryDecision.Proceed(0)
 
@@ -69,7 +69,7 @@ internal suspend fun KodexAgentStorage.assessSamplingRecovery(
             is StableResponsesObservation -> commit.diagnostics.responses?.let {
                 latest[it.logicalRequestId] = it.outcome.removePrefix("Gemini:")
             }
-            else -> error("Unexpected sampling evidence: ${commit.commitType}")
+            else -> Unit
         }
     }
     val unconfirmed = latest.filterValues { it != "Success" && it != "Rejected" }.keys

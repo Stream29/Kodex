@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentsession
 
+import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.progressNoteProblem
 import io.github.stream29.kodex.openai.PlanItemArg
 
@@ -11,14 +13,11 @@ import io.github.stream29.kodex.agentsession.contract.TurnApplicationService
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.AgentStateAndPending
 import io.github.stream29.kodex.agentstate.contract.canCompact
-import io.github.stream29.kodex.agentstate.contract.canCompactFromErrorPredecessor
 import io.github.stream29.kodex.agentstate.contract.canResume
-import io.github.stream29.kodex.agentstate.contract.canResumeFromErrorPredecessor
-import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
 import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -87,7 +86,7 @@ public data class AgentStatusSnapshot(
 /** Page of grouped Agent timeline commits read under a consistent storage snapshot. */
 public data class AgentCommitPage(
     public val head: TimelineHead,
-    public val range: IntRange,
+    public val range: LongRange,
     public val groups: List<List<IndexedAgentCommit>>,
     public val hasMore: Boolean,
 )
@@ -125,8 +124,8 @@ public class AgentControlOperations(
                 readSnapshot(agentId) { current ->
                     val head = query.atHead
                     current.requireHistoryBoundary(head)
-                    if (head.headIndex == -1) notInitialized()
-                    val updatedAt = storage.getLastCommitsIn(0..head.headIndex, AgentCommitType.All, 1, head.revertClock)
+                    if (head.headIndex == 0L) notInitialized()
+                    val updatedAt = storage.getLastCommitsIn(1L..head.headIndex, CommitType.entries.toSet(), 1, head.revertClock)
                         .lastOrNull()?.createdAt
                     AgentSnapshotResult.Core(head, storage.readCore(head, updatedAt, userAnswers))
                 }
@@ -211,9 +210,9 @@ public class AgentControlOperations(
         return commit
     }
 
-    public suspend fun getStateAt(agentId: AgentId, revertClock: RevertClock, commitIndex: Int): AgentStateSnapshot =
+    public suspend fun getStateAt(agentId: AgentId, revertClock: RevertClock, commitIndex: Long): AgentStateSnapshot =
         mapRevertMismatch {
-            require(commitIndex >= -1)
+            require(commitIndex >= 0L)
             val storage = access.storage(agentId)
             val head = storage.currentHead()
             if (head.revertClock != revertClock) {
@@ -222,7 +221,7 @@ public class AgentControlOperations(
             if (commitIndex > head.headIndex) {
                 throw AgentOperationRejected(BusinessErrorCode.INVALID_HISTORY_BOUNDARY, "Position is beyond the current head.")
             }
-            storage.getStateAndPendingAt(revertClock, commitIndex).toSnapshot(storage, revertClock, commitIndex)
+            storage.getStateAndPendingAt(revertClock, commitIndex).toSnapshot()
         }
 
     public fun observeHead(agentId: AgentId): Flow<TimelineHead> = streams.head(agentId, acp)
@@ -288,17 +287,6 @@ public class AgentControlOperations(
             TurnControl.Revert(request.commandId, request.targetEpoch, request.untilExclusive, request.resume),
         )
 
-    public suspend fun clearPending(agentId: AgentId, request: TurnControlRequests.ClearPending): TurnControlAccepted =
-        acceptNonInteractive(
-            agentId,
-            TurnControl.ClearPending(
-                request.commandId,
-                request.targetEpoch,
-                includeAwaits = request.includeAwaits,
-                resume = request.resume,
-            ),
-        )
-
     private suspend fun submitWithAdmission(
         agentId: AgentId,
         request: TurnControlRequests.Submit,
@@ -348,7 +336,7 @@ public class AgentControlOperations(
     ): T = mapRevertMismatch {
         sessions.withAgentReadSnapshot(agentId) {
             val current = storage.currentHead()
-            if (current.headIndex == -1) notInitialized()
+            if (current.headIndex == 0L) notInitialized()
             try {
                 read(current)
             } catch (failure: AgentOperationRejected) {
@@ -366,7 +354,7 @@ private fun notInitialized(): Nothing =
     throw AgentOperationRejected(BusinessErrorCode.AGENT_NOT_INITIALIZED, "Agent timeline is missing settings.")
 
 private suspend fun KodexAgentStorage.readSettings(head: TimelineHead, limit: Int): List<IndexedAgentCommit> =
-    getLastCommitsIn(0..head.headIndex, AgentCommitType.SettingsTypes, limit, head.revertClock)
+    getLastCommitsIn(1L..head.headIndex, setOf(CommitType.SnapshotLlmSettings), limit, head.revertClock)
         .ifEmpty { notInitialized() }
 
 private suspend fun KodexAgentStorage.readCore(
@@ -377,26 +365,29 @@ private suspend fun KodexAgentStorage.readCore(
 ): AgentCoreView {
     val clock = head.revertClock
     val index = head.headIndex
-    suspend fun latest(types: Set<AgentCommitType>) = getLastCommitsIn(0..index, types, 1, clock).lastOrNull()
+    suspend fun latest(types: Set<CommitType>) = getLastCommitsIn(1L..index, types, 1, clock).lastOrNull()
 
     val settings = readSettings(head, limit = 2)
     val current = settings.last()
     val frontier = getStateAndPendingAt(clock, index)
-    val meta = latest(AgentCommitType.LlmRequestMetaTypes)?.commit as? LlmRequestMeta
-    val response = meta as? LlmRequestMeta.Response ?: if (meta == null) null
-        else latest(setOf(AgentCommitType.LlmRequestMetaResponse))?.commit as? LlmRequestMeta.Response
-    val state = frontier.toSnapshot(this, clock, index)
+    val checkpoint = latest(setOf(CommitType.CompactionPoint))
+    val meta = latest(setOf(CommitType.LogProviderRequest, CommitType.CompactionPoint))?.commit as? LlmRequestMeta
+    val response = meta as? LlmRequestMeta.Response ?: if (meta == null) null else
+        getCommitsIn((checkpoint?.commitIndex ?: 1L)..index, setOf(CommitType.LogProviderRequest), clock)
+            .lastOrNull { (checkpoint == null || it.position > checkpoint.position) && it.commit is LlmRequestMeta.Response }
+            ?.commit as? LlmRequestMeta.Response
+    val state = frontier.toSnapshot()
     return AgentCoreView(
         state = if (running) AgentStateSnapshot(AgentStateValue.Running(state.value), state.pending) else state,
         settings = current.commit as KodexAgentSettings,
-        settingsCommitIndex = current.index,
-        previousSettingsCwd = (settings.lastOrNull { it.index < current.index }?.commit as? KodexAgentSettings)?.cwd,
-        ask = if (userAnswers) latest(AgentCommitType.AskUserTypes)?.commit as? AskUserSnapshot else null,
+        settingsCommitIndex = current.commitIndex,
+        previousSettingsCwd = (settings.lastOrNull { it.commitIndex < current.commitIndex }?.commit as? KodexAgentSettings)?.cwd,
+        ask = if (userAnswers) latest(setOf(CommitType.SnapshotAskUser))?.commit as? Snapshot.AskUser else null,
         pending = frontier.pending,
         llmRequestMeta = meta,
         latestResponseTpsSample = response?.let { Tps(it.outputTokens, it.elapsedNanoseconds, it.timingScope) },
         lastStreamInvalidatingIndex = lastStreamInvalidatingIndex(head),
-        lastCompactionIndex = latest(AgentCommitType.CompactionCheckpointTypes)?.index,
+        lastCompactionIndex = checkpoint?.commitIndex,
         activeTurnStart = findTurnStartCommit(index, clock)?.createdAt,
         updatedAt = updatedAt,
     )
@@ -431,25 +422,14 @@ public fun AgentState.toAgentStateValue(): AgentStateValue = when (this) {
     AgentState.Resuming -> AgentStateValue.Resuming
 }
 
-private suspend fun AgentStateAndPending.toSnapshot(
-    storage: KodexAgentStorage,
-    revertClock: RevertClock,
-    commitIndex: Int,
-): AgentStateSnapshot {
-    val phase = state
-    val predecessor = if (phase is AgentState.Completed.Failure) storage.errorPredecessorAt(revertClock, commitIndex) else null
-    return AgentStateSnapshot(
-        phase.toAgentStateValue(), pending,
-        canResume = predecessor?.canResumeFromErrorPredecessor ?: phase.canResume,
-        canCompact = predecessor?.canCompactFromErrorPredecessor ?: phase.canCompact,
-    )
-}
+private fun AgentStateAndPending.toSnapshot(): AgentStateSnapshot =
+    AgentStateSnapshot(state.toAgentStateValue(), pending, state.canResume, state.canCompact)
 
 public suspend fun SessionApplicationService.readAgentCommits(
     agentId: AgentId,
-    types: Set<AgentCommitType> = AgentCommitType.All,
-    from: Int = 0,
-    to: Int? = null,
+    types: Set<CommitType> = CommitType.entries.toSet(),
+    from: Long = 1L,
+    to: Long? = null,
     first: Int? = null,
     last: Int? = null,
     expectedEpoch: RevertClock? = null,
@@ -462,13 +442,13 @@ public suspend fun SessionApplicationService.readAgentCommits(
         val range = from..minOf(to ?: head.headIndex, head.headIndex)
         if (range.isEmpty()) return@withAgentReadSnapshot AgentCommitPage(head, range, emptyList(), hasMore = false)
         val limit = first ?: last ?: 20
-        // Storage selects distinct indices after filtering and always returns ascending (index, ordinal).
+        // Storage selects distinct indices after filtering and always returns ascending (index, part_index).
         val commits = if (first != null) {
             storage.getFirstCommitsIn(range, types, limit + 1, expectedRevertClock = head.revertClock)
         } else {
             storage.getLastCommitsIn(range, types, limit + 1, expectedRevertClock = head.revertClock)
         }
-        val groups = commits.groupBy { it.index }.values.toList()
+        val groups = commits.groupBy { it.commitIndex }.values.toList()
         val visible = if (first != null) groups.take(limit) else groups.takeLast(limit)
         AgentCommitPage(head, range, visible, hasMore = groups.size > limit)
     } ?: throw AgentNotFound()

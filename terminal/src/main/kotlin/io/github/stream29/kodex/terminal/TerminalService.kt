@@ -27,7 +27,6 @@ import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.uuid.Uuid
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -42,27 +41,25 @@ public class TerminalService(
 ) {
     public companion object {
         public suspend fun freezeUnclaimed(
-            store: TerminalStore, events: TerminalEventPort?, ref: EnvironmentTerminalRef, ticket: String, reason: String,
+            store: TerminalStore, ref: EnvironmentTerminalRef, ticket: String,
         ): Unit = withContext(NonCancellable) {
-            if (runCatching { store.freezePreparingTicket(ref, ticket) }.getOrDefault(false)) {
-                runCatching { events?.retire(ref, ticket, reason) }
-            }
+            runCatching { store.freezePreparingTicket(ref, ticket) }
+                .onFailure { terminalLogger.warn(it) { "Failed to freeze terminal ${ref.value}." } }
         }
 
         /** A frozen ticket is never dispatched. Preserve the original exception if cleanup fails. */
         public suspend fun reserveAndClaim(
-            store: TerminalStore, events: TerminalEventPort?, ref: EnvironmentTerminalRef, ticket: String, deadlineMs: Long?,
+            store: TerminalStore, ref: EnvironmentTerminalRef, ticket: String, deadlineMs: Long?,
             reserve: suspend () -> EnvironmentTerminalSummary,
         ): EnvironmentTerminalSummary? {
             try {
                 val summary = reserve()
                 if (store.claimDispatchTicket(ref, ticket, deadlineMs)) return summary
             } catch (failure: Exception) {
-                val reason = if (failure is CancellationException) "TERMINAL_PREPARE_CANCELLED" else "TERMINAL_PREPARE_FAILED"
-                freezeUnclaimed(store, events, ref, ticket, reason)
+                freezeUnclaimed(store, ref, ticket)
                 throw failure
             }
-            freezeUnclaimed(store, events, ref, ticket, "TERMINAL_TICKET_FROZEN")
+            freezeUnclaimed(store, ref, ticket)
             return null
         }
     }
@@ -96,20 +93,19 @@ public class TerminalService(
         if (events != null) {
             val ticket = Uuid.generateV7().toString()
             dispatchTicket = ticket
-            val prepared = try {
-                events.prepare(environmentId, host?.agentId, body.notifyOnExit, ticket)
+            val allocated = try {
+                events.allocateRef(host?.agentId)
             } catch (exhausted: DynamicEventException) {
                 if (exhausted.code == DynamicEventErrorCode.GenerationExhausted) {
                     rejectBusiness(GENERATION_EXHAUSTED, exhausted.message, exhausted)
                 }
                 throw exhausted
             }
-            ref = prepared.ref
-            initialSummary = reserveAndClaim(terminalStore, events, ref, ticket, prepared.prepareDeadlineEpochMs) {
+            ref = allocated.ref
+            initialSummary = reserveAndClaim(terminalStore, ref, ticket, null) {
                 terminalStore.reserveTerminalTicket(
-                    ref, ticket, environmentId, host?.agentId, prepared.rootAgentId,
+                    ref, ticket, environmentId, host?.agentId, allocated.rootAgentId,
                     body.notifyOnExit, resolvedName, body.command, body.cwd, launch.displayShellName, body.ttlSeconds,
-                    prepareDeadlineEpochMs = prepared.prepareDeadlineEpochMs,
                 )
             } ?: rejectBusiness(UNAVAILABLE, "Terminal dispatch ticket for ${ref.value} was frozen before dispatch.")
         } else {
@@ -154,22 +150,9 @@ public class TerminalService(
             if (failureState !is RemoteCallState.FailedDisconnectedUnknownOutcome) {
                 withContext(NonCancellable) {
                     terminalStore.rollbackSpawn(ref, environmentId, host?.agentId, dispatchTicket)
-                    if (events != null && dispatchTicket != null) {
-                        runCatching { events.retire(ref, dispatchTicket, "TERMINAL_SPAWN_FAILED") }
-                    }
                 }
             }
             throw environments.failure(failureState)
-        }
-        if (events != null && dispatchTicket != null) {
-            withContext(NonCancellable) {
-                runCatching { events.confirm(ref, dispatchTicket) }
-                    .onFailure { failure ->
-                        terminalLogger.warn(failure) {
-                            "Failed to confirm terminal ${ref.value} started in the event ledger; exit bridge remains authoritative."
-                        }
-                    }
-            }
         }
         val decision = if (body.timeoutSeconds > 0L) {
             checkNotNull(events).awaitExit(ref, body.timeoutSeconds)

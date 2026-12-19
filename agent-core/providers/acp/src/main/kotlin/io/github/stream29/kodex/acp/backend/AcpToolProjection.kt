@@ -20,7 +20,7 @@ import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.StepStatus
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.progressNoteProblem
 import io.github.stream29.kodex.openai.WebSearchAction
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
@@ -281,7 +281,7 @@ internal fun JsonObject.isNativePlanTool(): Boolean = when (stringField("name"))
     else -> false
 }
 
-internal fun JsonObject.toNativeTodoCommitOrNull(): StableMessageCommit? {
+internal fun JsonObject.toNativeTodoCommitOrNull(): IndexEvent.NoSteer.ProgressNote? {
     val entries = (get("entries") ?: get("plan") ?: get("steps")) as? JsonArray ?: return null
     val lines = mutableListOf(stringField("explanation")?.withoutNul()?.takeIf(String::isNotBlank) ?: "Update todo")
     val items = entries.map { entry ->
@@ -306,18 +306,18 @@ internal fun JsonObject.toNativeTodoCommitOrNull(): StableMessageCommit? {
     }
     val message = lines.joinToString("\n")
     if (progressNoteProblem(message, items, acpNative = true) != null) return null
-    return StableMessageCommit(message, todo = items, acpNative = true)
+    return IndexEvent.NoSteer.ProgressNote(message, todo = items)
 }
 
 /** Match one adjacent pair only; a repeated update from the same source is a real occurrence. */
 internal class NativeTodoMirrors {
-    private var previous: StableMessageCommit? = null
+    private var previous: IndexEvent.NoSteer.ProgressNote? = null
     private var previousId: String? = null
     private var previousTool = false
 
     fun reset() { previous = null }
 
-    fun accept(note: StableMessageCommit, tool: Boolean, id: String?): Boolean {
+    fun accept(note: IndexEvent.NoSteer.ProgressNote, tool: Boolean, id: String?): Boolean {
         if (previous == note && previousTool != tool && (id == null || previousId == null || previousId == id)) {
             reset()
             return false
@@ -333,7 +333,7 @@ internal class NativeTodoMirrors {
 internal suspend fun JsonObject.handleNativePlanTool(
     status: String,
     cache: () -> Unit,
-    complete: suspend (StableMessageCommit) -> Unit,
+    complete: suspend (IndexEvent.NoSteer.ProgressNote) -> Unit,
 ): Boolean {
     if (!isNativePlanTool()) return false
     when (status) {

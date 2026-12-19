@@ -539,7 +539,7 @@ public class AcpV1Bridge(
 
     internal suspend fun compactNative(
         externalSessionId: String,
-        beforeWireSend: () -> Unit,
+        beforeWireSend: suspend () -> Unit,
     ): AcpV1PromptResult {
         val outcome = promptFenced(
             externalSessionId = externalSessionId,
@@ -568,7 +568,7 @@ public class AcpV1Bridge(
         externalSessionId: String,
         parts: List<AcpPromptPart>,
         gateLock: Any = Any(),
-        beforeWireSend: () -> Unit = {},
+        beforeWireSend: suspend () -> Unit = {},
         onSendEntered: () -> Unit = {},
         transmit: suspend (send: suspend () -> Unit, gate: PromptRpcGate) -> Boolean,
     ): AcpFencedPromptOutcome {
@@ -685,7 +685,7 @@ public class AcpV1Bridge(
     private suspend fun rpcCallPrompt(
         params: JsonObject,
         gate: PromptRpcGate,
-        beforeWireSend: () -> Unit,
+        beforeWireSend: suspend () -> Unit,
         onSendEntered: () -> Unit,
         transmit: suspend (send: suspend () -> Unit, gate: PromptRpcGate) -> Boolean,
     ): RpcResult? {

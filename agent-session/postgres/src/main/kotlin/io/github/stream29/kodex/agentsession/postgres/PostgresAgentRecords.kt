@@ -1,14 +1,12 @@
 package io.github.stream29.kodex.agentsession.postgres
 
-import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentTransactions
-import io.github.stream29.kodex.eventbus.contract.defaultAcpControlEncoder
+import io.github.stream29.kodex.agentstorage.postgres.*
+import io.github.stream29.kodex.eventbus.postgres.*
+
 import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
 import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.eventbus.contract.DynamicEventId
-import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
-import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -20,13 +18,9 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionType
 import io.github.stream29.kodex.agentstorage.postgres.unarchiveAgentIfArchived
 import io.github.stream29.kodex.eventbus.postgres.TreeLockMode
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
-import io.github.stream29.kodex.eventbus.contract.EventAwaitRecord
-import io.github.stream29.kodex.eventbus.postgres.retireEventsInStrictOrder
 import io.github.stream29.kodex.agentstorage.postgres.lockSingleAgentInTree
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
 import io.github.stream29.kodex.eventbus.postgres.normalizeToPostgresMicros
-import io.github.stream29.kodex.eventbus.postgres.pgClockTimestamp
-import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import org.jetbrains.exposed.v1.core.CustomFunction
@@ -35,14 +29,11 @@ import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.TextColumnType
 import org.jetbrains.exposed.v1.core.VarCharColumnType
-import org.jetbrains.exposed.v1.core.alias
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.intLiteral
 import org.jetbrains.exposed.v1.core.inList
-import org.jetbrains.exposed.v1.core.isNotNull
 import org.jetbrains.exposed.v1.core.isNull
-import org.jetbrains.exposed.v1.core.notExists
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.core.stringLiteral
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
@@ -280,49 +271,17 @@ internal object PostgresAgentRecords {
 
     fun JdbcTransaction.discardUninitializedChild(
         agentId: AgentId,
-        schema: String? = null,
-        acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = ::defaultAcpControlEncoder,
     ): AgentId? {
-        val jdbc = connection.connection as Connection
-        val effectiveSchema = schema ?: checkNotNull(jdbc.schema?.takeIf(String::isNotBlank)) {
-            "Active JDBC schema is required for discardUninitializedChild."
-        }
         val preRoot = lookupRootAgentId(agentId) ?: return null
         val plan = collectTreeDeletionPlan(preRoot, subtree = agentId)
         if (agentId !in plan.agentIds || agentId == preRoot) return null
-        val now = pgClockTimestamp()
-        val proceeded = retireEventsInStrictOrder(
-            agents = PostgresAgentTransactions,
-            schema = effectiveSchema,
-            retiringEventIds = plan.retiringEventIds,
-            reason = "AGENT_DELETED",
-            now = now,
-            deletingAgentIds = plan.agentIds,
-            extraTreeLocks = mapOf(preRoot to TreeLockMode.Exclusive),
-            verifyAfterAgentLocks = { lockedAgents ->
-                val locked = lockedAgents[agentId] ?: return@retireEventsInStrictOrder false
-                if (locked.rootAgentId != preRoot) {
-                    throw LockOrderDriftException("Uninitialized child $agentId root drifted during discard.")
-                }
-                if (collectTreeDeletionPlan(preRoot, subtree = agentId) != plan) {
-                    throw LockOrderDriftException("Discard subtree changed for $agentId.")
-                }
-                if (plan.agentIds.any { id ->
-                        val child = lockedAgents[id]
-                        child == null || child.parentAgentId == null || child.turnClock.value != 0L
-                    }
-                ) {
-                    return@retireEventsInStrictOrder false
-                }
-                val hasCommits = AgentCommitsTable.select(intLiteral(1))
-                    .where { AgentCommitsTable.agentId inList plan.agentIds.map { it.value } }
-                    .limit(1)
-                    .firstOrNull() != null
-                !hasCommits
-            },
-            acpControlEncoder = acpControlEncoder,
-        )
-        if (!proceeded) return null
+        acquireSessionTreeLocks(mapOf(preRoot to TreeLockMode.Exclusive))
+        val locked = lockAgentsAscending(plan.agentIds.associateWith { RowLockMode.Update })
+        if (collectTreeDeletionPlan(preRoot, subtree = agentId) != plan) throw LockOrderDriftException("Subtree changed.")
+        if (plan.agentIds.any { id -> locked[id]?.let { it.parentAgentId != null && it.turnClock.value == 0L } != true }) return null
+        if (AgentCommitsTable.select(intLiteral(1)).where { AgentCommitsTable.agentId inList plan.agentIds.map { it.value } }
+                .limit(1).firstOrNull() != null) return null
+        removeEventListeners(plan.agentIds)
         val deleted = AgentsTable.deleteWhere { AgentsTable.agentId eq agentId.value }
         return if (deleted != 0) preRoot else null
     }

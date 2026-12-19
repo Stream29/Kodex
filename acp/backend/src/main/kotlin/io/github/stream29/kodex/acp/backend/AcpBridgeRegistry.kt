@@ -7,9 +7,9 @@ import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
@@ -72,7 +72,7 @@ public class DefaultAcpBridgeRegistry(
 
     private data class ObservedBinding(
         val runner: AgentRunnerSettings.Acp,
-        val cursor: ContinuationCursor.Acp?,
+        val cursor: Continuation.Acp?,
     )
 
     init { require(idleTtl >= Duration.ZERO) { "ACP bridge idle TTL must not be negative." } }
@@ -254,9 +254,9 @@ public class DefaultAcpBridgeRegistry(
 
     private suspend fun KodexAgentStorage.readBinding(key: AcpBridgeKey): ObservedBinding? {
         val frontier = currentMainTrackFrontier()
-        if (frontier.mainTrackIndex < 0) return null
+        if (frontier.mainTrackIndex == 0L) return null
         val settings = getLastCommitsIn(
-            0..frontier.mainTrackIndex, AgentCommitType.SettingsTypes, limit = 1, expectedRevertClock = frontier.revertClock,
+            1L..frontier.mainTrackIndex, setOf(CommitType.SnapshotLlmSettings), limit = 1, expectedRevertClock = frontier.revertClock,
         ).lastOrNull()?.commit as? KodexAgentSettings ?: return null
         val runner = settings.runner as? AgentRunnerSettings.Acp ?: return null
         if (settings.cwd != key.cwd || runner.providerConfig.clientConfigId != key.clientConfigId) return null
