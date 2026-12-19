@@ -12,7 +12,6 @@ kotlin {
             dependencies {
                 api(project(":agent-core-context-settings"))
                 api(project(":agent-core-history"))
-                api(project(":openai-models"))
                 api(project(":utils-shell-client"))
                 api(libs.kotlinx.coroutines.core)
                 api(libs.kotlinx.io.core)
@@ -22,6 +21,7 @@ kotlin {
             implementation(libs.kotlinx.datetime)
         }
         commonTest.dependencies {
+            implementation(project(":openai-models"))
             implementation(project(":utils-test-model-dsl"))
         }
     }

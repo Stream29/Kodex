@@ -87,48 +87,38 @@ internal fun resolveResponsesReplayCursor(
 /**
  * Projects the exact input items for the next Responses request: incremental suffix (dropping
  * already-seen tool calls) only when [usePreviousResponseId] is true and `previousResponseId` is
- * present; otherwise the full replay prefix plus projected active window.
+ * present; otherwise the projected active window. Instructions are always sent in full.
  */
 internal suspend fun projectResponsesRequestInput(
     settings: KodexAgentSettings,
     window: suspend () -> List<AgentCommit>,
     incremental: ResponsesReplayCursor?,
     usePreviousResponseId: Boolean,
-    prefix: List<ResponseItem.HistoryItem>,
+    prefix: String,
     tools: List<ToolSpec>,
     protocol: OpenAiResponsesProtocol,
 ): ResponsesRequestInput {
-    if (protocol != OpenAiResponsesProtocol.DeepSeekResponses) {
-        val projection = ModelHistoryProjection()
-        val input = if (usePreviousResponseId && !incremental?.cursor?.previousResponseId.isNullOrBlank()) {
-            projection.project(incremental.suffix).dropSeenToolCalls()
-        } else prefix + projection.project(window())
-        return ResponsesRequestInput(settings.instructions, input, tools)
-    }
-    val runner = settings.runner as AgentRunnerSettings.Responses
-    if (runner.include.isNotEmpty() || runner.text.verbosity != OpenAiVerbosity.Medium ||
-        runner.toolChoice != ToolChoice.Auto && runner.toolChoice != ToolChoice.None ||
-        tools.any { tool ->
-            when (tool) {
-                is ResponsesApiTool -> tool.deferLoading == true
-                is FreeformTool -> tool.name != ApplyPatchTools.Name
-                else -> true
-            }
-        }
-    ) throw ReplayProjectionFailure(-1, "Unsupported DeepSeek request options or tools.")
-    val instructions = mutableListOf(settings.instructions)
-    val input = buildList {
-        for (item in prefix) {
-            if (item is ResponseItem.Message && item.role == MessageRole.Developer) {
-                for (part in item.content) {
-                    instructions += (part as? ContentItem.InputText)?.text
-                        ?: throw ReplayProjectionFailure(-1, "Developer prefix must contain text only.")
+    val instructions = listOf(settings.instructions, prefix).filter { it.isNotBlank() }.joinToString("\n\n")
+    val input = if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
+        val runner = settings.runner as AgentRunnerSettings.Responses
+        if (runner.include.isNotEmpty() || runner.text.verbosity != OpenAiVerbosity.Medium ||
+            runner.toolChoice != ToolChoice.Auto && runner.toolChoice != ToolChoice.None ||
+            tools.any { tool ->
+                when (tool) {
+                    is ResponsesApiTool -> tool.deferLoading == true
+                    is FreeformTool -> tool.name != ApplyPatchTools.Name
+                    else -> true
                 }
-            } else add(item)
-        }
-        addAll(projectDeepSeekHistory(window(), runner.providerConfig.model))
+            }
+        ) throw ReplayProjectionFailure(-1, "Unsupported DeepSeek request options or tools.")
+        projectDeepSeekHistory(window(), runner.providerConfig.model)
+    } else {
+        val projection = ModelHistoryProjection()
+        if (usePreviousResponseId && !incremental?.cursor?.previousResponseId.isNullOrBlank()) {
+            projection.project(incremental.suffix).dropSeenToolCalls()
+        } else projection.project(window())
     }
-    return ResponsesRequestInput(instructions.filter { it.isNotBlank() }.joinToString("\n\n"), input, tools)
+    return ResponsesRequestInput(instructions, input, tools)
 }
 
 /** The response ID already carries the tool calls; only their newly committed results are input. */
@@ -140,7 +130,7 @@ internal data class SwitchRecovery(
     val handoff: StableSwitchHandoff,
     val newInput: List<AgentCommit>,
     val resume: List<ResponseItem.HistoryItem>,
-    val prefix: List<ResponseItem.HistoryItem>,
+    val prefix: String,
     val rejectedTokens: Long,
     val upstream: Boolean,
     val reason: String,
@@ -154,8 +144,7 @@ internal class ResponsesSwitchCodec(
     private val tools: List<ToolSpec>,
     private val storeResponses: Boolean = false,
     private val defaultProtocol: OpenAiResponsesProtocol = OpenAiResponsesProtocol.Unknown,
-    private val prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
-    private val deliveredPrefix: (String) -> List<ResponseItem.HistoryItem>?,
+    private val prefix: suspend (KodexAgentSettings) -> String,
 ) : SwitchCodec {
     override suspend fun canReuseContinuation(
         source: KodexAgentSettings,
@@ -203,7 +192,7 @@ internal class ResponsesSwitchCodec(
         val through = prior?.through
         val newInput = recovery?.newInput.orEmpty()
         val resume = recovery?.resume.orEmpty()
-        val renderedPrefix = recovery?.prefix ?: if (replay.validateTurnPrefix) prefix(targetSettings) else emptyList()
+        val renderedPrefix = recovery?.prefix ?: if (replay.validateTurnPrefix) prefix(targetSettings) else ""
         val reasons = mutableListOf<String>()
         val forced = recovery?.upstream == true
         val retries = (prior?.retriesRemaining ?: MAX_RETRIES) - if (forced) 1 else 0
@@ -285,9 +274,6 @@ internal class ResponsesSwitchCodec(
                 settings = targetSettings,
                 usePreviousResponseId = storeResponses,
             )
-        }?.takeIf { candidate ->
-            replay.validateTurnPrefix &&
-                candidate.cursor.previousResponseId?.let(deliveredPrefix) == renderedPrefix
         }
         val canReadHistory = source?.storage?.agentId != null &&
             (targetSettings.runner as AgentRunnerSettings.Responses).toolChoice != ToolChoice.None &&

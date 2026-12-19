@@ -9,16 +9,13 @@ import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstruction
 import io.github.stream29.kodex.agentcontext.promptdsl.PromptXmlBuilder
 import io.github.stream29.kodex.agentcontext.promptdsl.promptXml
 import io.github.stream29.kodex.env.protocol.qualifiedCwdOrNull
-import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.ResponseItem
 import kotlin.time.Clock
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 
-public actual fun AgentContextPrefix.render(): List<ResponseItem.HistoryItem> {
+public actual fun AgentContextPrefix.render(): String {
     val namedCwd = qualifiedCwd?.let { qualifiedCwdOrNull(it.environmentName, it.path) }
-    val developerSections = listOfNotNull(
+    return listOfNotNull(
         offlineContext?.render(),
         if (workingDirectoryMissing) renderMissingWorkingDirectory() else null,
         if (contextScanTruncated) promptXml {
@@ -30,32 +27,9 @@ public actual fun AgentContextPrefix.render(): List<ResponseItem.HistoryItem> {
         renderSharedPersistentInstructions(),
         if (agentPath.size >= 2) subagentHierarchyInstructions(agentPath) else null,
         availableSkills.takeIf { it.isNotEmpty() }?.render(),
-    )
-    val contextualUserSections = buildList {
-        if (agentMd.isNotEmpty()) {
-            add(agentMd.render(namedCwd))
-        }
-        add(renderEnvironmentContext(namedCwd))
-    }
-
-    return buildList {
-        if (developerSections.isNotEmpty()) {
-            add(
-                ResponseItem.Message(
-                    role = MessageRole.Developer,
-                    content = developerSections.map(ContentItem::InputText),
-                ),
-            )
-        }
-        if (contextualUserSections.isNotEmpty()) {
-            add(
-                ResponseItem.Message(
-                    role = MessageRole.User,
-                    content = contextualUserSections.map(ContentItem::InputText),
-                ),
-            )
-        }
-    }
+        if (agentMd.isNotEmpty()) agentMd.render(namedCwd) else null,
+        renderEnvironmentContext(namedCwd),
+    ).filter { it.isNotBlank() }.joinToString("\n\n")
 }
 
 private fun RemoteContextScan.Offline.render(): String = promptXml {

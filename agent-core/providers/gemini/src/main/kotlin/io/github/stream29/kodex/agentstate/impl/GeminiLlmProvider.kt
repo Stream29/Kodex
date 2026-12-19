@@ -330,13 +330,8 @@ public class GeminiLlmProvider(
         prefix: AgentContextPrefixSource?,
         binding: Binding,
     ): RequestContext {
-        val system = buildList {
-            if (settings.instructions.isNotBlank()) add(settings.instructions)
-            for (item in prefix?.resolve(settings)?.render().orEmpty()) {
-                check(item is ResponseItem.Message && (item.role == MessageRole.Developer || item.role == MessageRole.User))
-                for (part in item.content) add((part as ContentItem.InputText).text)
-            }
-        }.joinToString("\n\n")
+        val system = listOfNotNull(settings.instructions, prefix?.resolve(settings)?.render())
+            .filter { it.isNotBlank() }.joinToString("\n\n")
         val generation = buildJsonObject {
             binding.model?.maxOutputTokens?.takeIf { it > 0 }?.let { put("max_output_tokens", it) }
         }

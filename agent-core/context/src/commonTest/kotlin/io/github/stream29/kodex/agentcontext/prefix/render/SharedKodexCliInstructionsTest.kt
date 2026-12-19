@@ -1,10 +1,46 @@
 package io.github.stream29.kodex.agentcontext.prefix.render
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstruction
+import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstructions
+import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
+import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
+import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillScope
+import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillSource
+import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstructions
+import kotlinx.io.files.Path
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val sharedKodexCliInstructionsTest by testSuite {
+    test("turn instructions render as one ordered text with workspace context last") {
+        val prefix = AgentContextPrefix(
+            cwd = ".",
+            contextScanTruncated = true,
+            agentPath = listOf(1, 2),
+            availableSkills = listOf(AvailableSkill("build", "Build locally", Path("SKILL.md"),
+                SkillSource("local", SkillScope.Repo, Path(".")))),
+            agentMd = AgentsMdInstructions(projectInstructions = listOf(AgentsMdInstruction(Path("AGENTS.md"), "Use <local>"))),
+            availableShells = listOf("bash"),
+        )
+        val text: String = prefix.render()
+        assertEquals(
+            listOf(
+                "<degraded_context>The daemon reached a context scan limit. Some instructions or skills may be missing.</degraded_context>",
+                renderSharedKodexCliInstructions(),
+                renderBuiltInSessionRuntimeInstructions(),
+                renderSharedPersistentInstructions(),
+                subagentHierarchyInstructions(prefix.agentPath),
+                prefix.availableSkills.render(),
+                "# AGENTS.md instructions\n\n<INSTRUCTIONS>\nUse <local>\n</INSTRUCTIONS>",
+            ).joinToString("\n\n"),
+            text.substringBefore("\n\n<environment_context>"),
+        )
+        assertTrue("<shell>bash</shell>" in text)
+        assertTrue(text.endsWith("</environment_context>"))
+    }
+
     test("shared CLI instructions advertise --file and agent sql --query without --stdin") {
         val text = renderSharedKodexCliInstructions()
         assertFalse("--stdin" in text)

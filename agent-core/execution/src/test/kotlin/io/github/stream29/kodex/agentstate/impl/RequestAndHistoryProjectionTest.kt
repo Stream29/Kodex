@@ -2,12 +2,15 @@ package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
+import io.github.stream29.kodex.agentcontext.prefix.render.render
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.GeminiExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
 import io.github.stream29.kodex.agentstate.contract.SwitchReplaySelection
 import io.github.stream29.kodex.agentstate.contract.SwitchReplaySource
 import io.github.stream29.kodex.agentstate.test.OfflineModelClient
@@ -32,6 +35,66 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment.Concurrent }) {
+    test("Responses sends full turn instructions separately from history and stored suffixes") {
+        val model = OpenAiModelId("deepseek-pro")
+        val settings = testResponsesSettings(model).copy(instructions = "configured")
+        val prefix = AgentContextPrefix(".", availableShells = listOf("bash")).render()
+        val instructions = "configured\n\n$prefix"
+        val history = listOf(testUserMessage("question"))
+        for (protocol in listOf(OpenAiResponsesProtocol.ChatGptOAuth, OpenAiResponsesProtocol.CodexApi,
+            OpenAiResponsesProtocol.DeepSeekResponses)) {
+            val request = projectResponsesRequestInput(settings, { history }, null, false, prefix, emptyList(), protocol)
+            val expected = if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) projectDeepSeekHistory(history, model)
+                else ModelHistoryProjection().project(history)
+            assertEquals(expected, request.input)
+            assertEquals(instructions, request.instructions)
+            assertEquals(estimateResponsesInputTokens(expected, instructions, emptyList(), protocol), request.cost(protocol))
+            assertTrue(request.cost(protocol) > request.copy(instructions = settings.instructions).cost(protocol))
+            if (!protocol.supportsContinuation) continue
+            val tool = StableFallbackJsonTool("id", name = "example", arguments = JsonPrimitive("arg"),
+                result = JsonPrimitive("result"), success = true)
+            val cursor = ContinuationCursor.Responses("test-provider", model, settings.cwd, previousResponseId = "prior")
+            val incremental = checkNotNull(resolveResponsesReplayCursor(cursor, listOf(tool), settings, true))
+            val next = projectResponsesRequestInput(settings, { error("unexpected replay") }, incremental, true,
+                prefix, emptyList(), protocol)
+            assertEquals(instructions, next.instructions)
+            assertIs<ResponseItem.FunctionCallOutput>(next.input.single())
+        }
+    }
+
+    test("RemoteV2 projects only settings instructions and compactable history") {
+        val settings = testResponsesSettings().copy(instructions = "configured")
+        val metadata = settings.toResponsesMetadata(CodexResponsesRequestKind.Turn, "thread").toCodexClientMetadata()
+        val history = testUserMessage("history").toResponseHistoryItems()
+        val request = settings.toResponsesApiRequest(history + ResponseItem.CompactionTrigger, metadata, emptyList(), null)
+        assertEquals("configured", request.instructions)
+        assertEquals(history + ResponseItem.CompactionTrigger, request.input)
+    }
+
+    test("Gemini replay budgets both configured instructions and the complete rendered system prefix") {
+        val config = AgentProviderConfig.Gemini("gemini", OpenAiModelId("gemini-2.5-flash"))
+        val settings = KodexAgentSettings(cwd = testResponsesSettings().cwd, runner = AgentRunnerSettings.fresh(config),
+            instructions = "configured".repeat(50))
+        val storage = InMemoryKodexAgentStorage(settings)
+        val message = testUserMessage("history")
+        val through = storage.appendTestCommits(message)
+        val row = IndexedAgentCommit(through, message)
+        val replay = SwitchReplayInput(listOf(message), persisted = listOf(row),
+            source = SwitchReplaySource(storage, through, storage.currentHead().revertClock) {})
+        val prefix = AgentContextPrefix(".", availableShells = listOf("bash"))
+        val codec = GeminiLlmProvider(
+            resolveTarget = { GeminiExecutionTarget("gemini", "test-key", store = false) }, toolSpecs = emptyList(),
+            prefixSource = AgentContextPrefixSource { _, _ -> prefix }, localTools = testResponsesProvider(OfflineModelClient),
+        ).switchCodec
+        val chars = "${settings.instructions}\n\n${prefix.render()}".length +
+            projectGeminiHistory(listOf(row), null).sumOf { it.toString().length }
+        val limit = (chars + 2L) / 3
+        suspend fun select(budget: Long) = codec.validateReplay(replay, SwitchLlmRequest(settings.cwd, config),
+            settings.copy(autoCompactionTokenLimit = budget), null)
+        assertIs<SwitchReplaySelection>(select(limit))
+        assertIs<SwitchReplayRejection>(select(limit - 1))
+    }
+
     test("all projections preserve frozen notes, supersede old todos and ignore ordinary observations") {
         val old = StableMessageCommit("initial", todo = listOf(PlanItemArg("obsolete", StepStatus.Pending)))
         val note = StableMessageCommit("frozen", todo = emptyList())
@@ -68,12 +131,12 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         val note = storage.appendMessageCommit("frozen", stamp, turn.revertClock, listOf(PlanItemArg("task", StepStatus.Pending)))
         val persisted = storage.getCommitsIn(0..note.index, AgentCommitType.CleanEventTypes, turn.revertClock)
         val replay = SwitchReplayInput(persisted.map { it.commit }, persisted = persisted,
-            source = SwitchReplaySource(storage, note.index, turn.revertClock) {}, validateTurnPrefix = false)
+            source = SwitchReplaySource(storage, note.index, turn.revertClock) {})
         val tools = listOf(SpawnTerminalTools.spec)
         val codec = ResponsesSwitchCodec(
             providerResolver = { ProviderExecutionTarget(it, ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.Disabled) },
             contextBudgetTokens = { _, _ -> 3000L }, client = OfflineModelClient, tools = tools,
-            prefix = { emptyList() }, deliveredPrefix = { null },
+            prefix = { "turn instructions" },
         )
         val choice = assertIs<SwitchReplaySelection>(codec.validateReplay(replay,
             SwitchLlmRequest(settings.cwd, settings.runner.providerConfig), settings, null))
@@ -82,9 +145,10 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         assertEquals(listOf(note.commit), marker.progress)
         val first = storage.commitIfAt(turn.revertClock, turn.turnClock, main, listOf(marker), stamp, replayThrough = note.index)
         suspend fun request(head: Int) = projectResponsesRequestInput(settings,
-            { storage.modelWindowAt(head, turn.revertClock).map { it.commit } }, null, false, emptyList(), tools,
+            { storage.modelWindowAt(head, turn.revertClock).map { it.commit } }, null, false, "turn instructions", tools,
             OpenAiResponsesProtocol.Unknown)
         val initial = request(first)
+        assertEquals("turn instructions", initial.instructions)
         assertTrue(initial.cost(OpenAiResponsesProtocol.Unknown) <= 3000L)
         assertTrue("frozen" in initial.input.toString() && "Details omitted" in initial.input.toString())
         val accepted = marker.copy(through = HistoryPosition(first, 0), retriesRemaining = 1, accepted = true)
@@ -129,7 +193,7 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         val codec = ResponsesSwitchCodec(
             providerResolver = { ProviderExecutionTarget(it, ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.Disabled) },
             contextBudgetTokens = { _, _ -> 3000L }, client = OfflineModelClient, tools = emptyList(),
-            prefix = { emptyList() }, deliveredPrefix = { null },
+            prefix = { "" },
         )
         for ((head, expected) in listOf(through to listOf(native),
             storage.appendMessageCommit("cli", stamp, turn.revertClock, native.todo).index to emptyList())) {
@@ -242,8 +306,7 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
             contextBudgetTokens = { _, _ -> 3_000L },
             client = OfflineModelClient,
             tools = listOf(SpawnTerminalTools.spec),
-            prefix = { emptyList() },
-            deliveredPrefix = { null },
+            prefix = { "" },
         )
         val responsesSelection = assertIs<SwitchReplaySelection>(
             responsesCodec.validateReplay(

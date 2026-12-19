@@ -87,9 +87,6 @@ public class ResponsesLlmProvider(
     private val retryDelay: suspend (Long) -> Unit = { delay(it) },
     private val defaultProtocol: OpenAiResponsesProtocol = OpenAiResponsesProtocol.Unknown,
 ) : AgentLlmProvider {
-    private val deliveredPrefixLock = Any()
-    private val deliveredPrefixByResponseId = LinkedHashMap<String, List<ResponseItem.HistoryItem>>()
-
     override fun openTurnSession(): AgentLlmTurnSession = ResponsesTurnSession(client)
 
     private val switchSelector = ResponsesSwitchCodec(
@@ -100,28 +97,13 @@ public class ResponsesLlmProvider(
         storeResponses = storeResponses,
         defaultProtocol = defaultProtocol,
         prefix = { settings -> prefixSource?.let { projectPrefix(it, settings) }.orEmpty() },
-        deliveredPrefix = ::deliveredPrefixFor,
     )
     override val switchCodec: SwitchCodec get() = switchSelector
-
-    private fun deliveredPrefixFor(responseId: String): List<ResponseItem.HistoryItem>? =
-        synchronized(deliveredPrefixLock) { deliveredPrefixByResponseId[responseId] }
-
-    private fun recordDeliveredPrefix(responseId: String, renderedPrefix: List<ResponseItem.HistoryItem>) {
-        synchronized(deliveredPrefixLock) {
-            deliveredPrefixByResponseId.remove(responseId)
-            deliveredPrefixByResponseId[responseId] = renderedPrefix
-            if (deliveredPrefixByResponseId.size > MAX_TRACKED_RESPONSE_PREFIXES) {
-                val oldest = deliveredPrefixByResponseId.keys.firstOrNull()
-                if (oldest != null) deliveredPrefixByResponseId.remove(oldest)
-            }
-        }
-    }
 
     private suspend fun projectPrefix(
         source: AgentContextPrefixSource,
         settings: KodexAgentSettings,
-    ): List<ResponseItem.HistoryItem> = source.resolve(settings, includeWorkspaceDocs = true).render()
+    ): String = source.resolve(settings, includeWorkspaceDocs = true).render()
 
     private enum class PreemptionWinner {
         Preempted,
@@ -418,13 +400,10 @@ public class ResponsesLlmProvider(
                 val result = try {
                     val rawCursor = if (canContinue) storage.replayCursor(frontier, headIndex, settings, store) else null
                     val previousResponseId = rawCursor?.cursor?.previousResponseId?.takeIf { it.isNotBlank() }
-                    // A stored cursor only proves the binding, not the prefix it retained.
-                    // An unknown or different prefix needs a full replay, never a guessed suffix.
                     val cursor = rawCursor?.takeIf {
                         // With no new history, replay the existing context rather than submit
                         // an empty previous_response_id request for a reasonless Resume.
-                        it.suffix.isNotEmpty() && previousResponseId != null &&
-                            deliveredPrefixFor(previousResponseId) == renderedPrefix
+                        it.suffix.isNotEmpty() && previousResponseId != null
                     }
                     val request = if (store && !cursor?.cursor?.previousResponseId.isNullOrBlank()) {
                         projectResponsesRequestInput(
@@ -567,9 +546,6 @@ public class ResponsesLlmProvider(
                 }
                 result.requestToken?.let {
                     turnSession?.confirmRequest(it, frontier, result.stagedCandidate, result.confirmedTurnState)
-                }
-                if (store && result.response.id.isNotBlank()) {
-                    recordDeliveredPrefix(result.response.id, renderedPrefix)
                 }
                 return if (result.response.endTurn == false || hasPendingTools) {
                     RequestFinish.Continue
@@ -1072,7 +1048,6 @@ internal fun KodexAgentSettings.nextContextWindow(): KodexAgentSettings = copy(
     windowId = @OptIn(kotlin.uuid.ExperimentalUuidApi::class) Uuid.generateV7().toString(),
 )
 private const val MAX_RETRY_DELAY_MS = 30_000L
-private const val MAX_TRACKED_RESPONSE_PREFIXES = 64
 
 internal fun responsesRetryDelayMillis(
     retry: Int,

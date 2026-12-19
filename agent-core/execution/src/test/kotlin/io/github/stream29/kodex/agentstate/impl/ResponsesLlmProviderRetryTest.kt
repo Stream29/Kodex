@@ -98,7 +98,11 @@ val responsesLlmProviderRetryTest by testSuite {
                 assertEquals(RequestFinish.Continue, request())
                 assertEquals(1, socket.resets)
                 assertEquals(3, socket.selections.size)
-                assertIs<OpenAiResponsesWireSelection.Incremental>(socket.selections[1])
+                val incremental = assertIs<OpenAiResponsesWireSelection.Incremental>(socket.selections[1])
+                assertEquals(testUserMessage("next input").toResponseHistoryItems(), incremental.deltaInput)
+                val instructions = socket.sentInstructions.distinct().single()
+                assertTrue("<environment_context>" in instructions)
+                assertTrue(socket.inputs.none { "<environment_context>" in it.toString() })
                 assertEquals(OpenAiResponsesWireSelection.Full, socket.selections.last())
                 assertEquals(socket.inputs[1], socket.inputs.last())
                 assertEquals(listOf(null, "routing", null), socket.turnStates)
@@ -380,6 +384,7 @@ private class SamplingSession(private val sample: Sample) : OpenAiResponsesTurnS
     var resets = 0
     val selections = mutableListOf<OpenAiResponsesWireSelection>()
     val inputs = mutableListOf<List<ResponseItem>>()
+    val sentInstructions = mutableListOf<String>()
     val turnStates = mutableListOf<String?>()
     override val currentConnectionGeneration get() = resets + 1L
     override var isConnectionOpen = false
@@ -406,6 +411,7 @@ private class SamplingSession(private val sample: Sample) : OpenAiResponsesTurnS
         val selected = checkNotNull(selectWireRequest)(context)
         isConnectionOpen = true
         inputs += input
+        sentInstructions += instructions
         selections += selected
         turnStates += turnState
         val incremental = selected is OpenAiResponsesWireSelection.Incremental
