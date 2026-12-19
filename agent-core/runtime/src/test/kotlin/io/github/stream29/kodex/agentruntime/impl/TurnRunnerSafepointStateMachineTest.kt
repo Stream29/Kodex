@@ -13,6 +13,8 @@ import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
 import io.github.stream29.kodex.utils.testmodeldsl.stateMachineSuite
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
+import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
+import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
@@ -35,6 +37,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpd
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
@@ -74,6 +77,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -185,6 +189,68 @@ val turnRunnerSafepointStateMachineTest by testSuite {
         assertEquals(listOf("read:a", "read:b", "remove:a", "remove:b", "read:a", "read:b"), operations)
     }
 
+    test("Revert and recovered Revert each publish once after bridge retirement") {
+        for (recovered in listOf(false, true)) {
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val order = mutableListOf<String>()
+            val command = TurnControl.Revert("rewind", storage.currentHead().revertClock, 2, resume = false)
+            val bridges = object : AcpBridgeRegistry {
+                override suspend fun hasLiveBridge(
+                    agentId: AgentId, invocationId: String, envId: String, generation: Long,
+                ) = false
+                override fun observeConfigOptions(key: AcpBridgeKey) = emptyFlow<Nothing>()
+                override suspend fun onEnvironmentDisconnected(envId: String, generation: Long) = Unit
+                override suspend fun closeAgent(agentId: AgentId) { order += "close" }
+                override suspend fun close() = Unit
+            }
+            InMemoryTurnStore().use { raw ->
+                val store = object : TurnStore by raw {
+                    override suspend fun publishHead(agentId: AgentId, head: TimelineHead) {
+                        order += "publish:$head"
+                        raw.publishHead(agentId, head)
+                    }
+                }
+                raw.enqueueControl(testAgent, command)
+                if (recovered) {
+                    storage.revertTo(command.targetEpoch, storage.currentMainTrackFrontier().turnClock, 1,
+                        resume = false, commandId = command.commandId)
+                }
+                runtimeForTest(storage, store, infra().catalog, infra().client, ScriptedProvider(), bridges).drainControls()
+                val head = storage.currentHead()
+                assertEquals(command.targetEpoch.value + 1, head.revertClock.value)
+                assertEquals(listOf("close", "publish:$head"), order)
+            }
+        }
+    }
+
+    test("watchdog republishes a committed Stop without appending a second failure") {
+        val now = AtomicLong(10L)
+        val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+        val (_, frontier) = storage.beginTurn()
+        InMemoryTurnStore(nowMs = now::get).use { raw ->
+            val id = TurnLeaseId("expired")
+            val lease = raw.startTurn(testAgent, id)
+            val active = TurnState.Active(id)
+            check(raw.transitionTurnState(testAgent, active, active.copy(turnClock = frontier.turnClock)))
+            raw.signalCancel(testAgent, id)
+            storage.commitIfAt(
+                frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
+                listOf(Completed.Failure("cancelled", TurnAbortReason.Cancelled)),
+                sourceEventIds = mapOf(0 to frontier.failureReceipt),
+            )
+            val committed = storage.currentHead()
+            now.set(lease.deadlineEpochMs + 1L)
+            check(raw.wakeWatchdogWorkIfClaimed(raw.claimExpiredWatchdog().single(), wakeEvenIfIdle = true))
+            val published = mutableListOf<TimelineHead>()
+            val store = object : TurnStore by raw {
+                override suspend fun publishHead(agentId: AgentId, head: TimelineHead) { published += head }
+            }
+            runtimeForTest(storage, store, infra().catalog, infra().client, ScriptedProvider()).drainControls()
+            assertEquals(committed, storage.currentHead())
+            assertEquals(listOf(committed), published)
+        }
+    }
+
     test("watchdog hands Cancelling to a fresh lease and invalidates the unfenced ACP session") {
         val now = AtomicLong(10L)
         val store = InMemoryTurnStore(nowMs = now::get)
@@ -204,6 +270,8 @@ val turnRunnerSafepointStateMachineTest by testSuite {
             val group = storage.getCommitExact(storage.latestIndex()).map { it.commit }
             assertEquals(Continuation.Invalid("cancel_unfenced", index), group.filterIsInstance<Continuation.Invalid>().single())
             assertEquals(TurnAbortReason.Cancelled, group.filterIsInstance<Completed.Failure>().single().abortReason)
+            val ids = setOf(frontier.failureReceipt)
+            assertEquals(ids, storage.findCommittedSourceEventIds(ids, frontier.revertClock))
             assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
         } finally {
             store.close()

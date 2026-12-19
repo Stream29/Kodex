@@ -4,16 +4,68 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import java.lang.reflect.Proxy
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.time.Instant
 
 private inline fun <reified T> unusedPort(): T = Proxy.newProxyInstance(
     T::class.java.classLoader, arrayOf(T::class.java),
 ) { _, method, _ -> error("Unexpected backend call: ${method.name}") } as T
+
+val backendAskCreationTest by testSuite {
+    test("local Ask creation wakes head readers once even if external notification fails") {
+        val root = AgentId(1)
+        val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Name", "Project name?")))
+        val published = mutableListOf<Pair<AgentId, TimelineHead>>()
+        val local = object : MutableKodexAgentStorage by unusedPort<MutableKodexAgentStorage>() {
+            var head = TimelineHead(RevertClock(3), 12)
+            override suspend fun currentHead(): TimelineHead = head
+            override suspend fun createAskUser(
+                questions: RequestUserInputArgs,
+                timestamp: Instant,
+                deliveryMode: AskUserDeliveryMode,
+                expectedRevertClock: RevertClock?,
+            ): AskUserEntry {
+                assertEquals(head.revertClock, expectedRevertClock)
+                head = head.copy(headIndex = head.headIndex + 1)
+                return AskUserEntry(AskId(1), questions, createdAt = timestamp, deliveryMode = deliveryMode)
+            }
+        }
+        val sessions = object : SessionApplicationService by unusedPort<SessionApplicationService>() {
+            override suspend fun getAgentRecord(agentId: AgentId) = StoredAgent(root, root, null)
+            override suspend fun getAgentStorage(agentId: AgentId) = local
+        }
+        val bus = object : TimelineHeadBus by unusedPort<TimelineHeadBus>() {
+            override suspend fun publishHead(agentId: AgentId, head: TimelineHead) {
+                published += agentId to head
+            }
+        }
+        var notified = false
+        val asks = AskOperations(sessions, bus, InvocationVerifierPort { _, _ -> false }) {
+            notified = true
+            error("offline")
+        }
+        val (entry, epoch) = asks.createAskUserWithRevertClock(root, args)
+        assertEquals(true, notified)
+        assertEquals(local.head.revertClock, epoch)
+        assertEquals(args, entry.questions)
+        asks.createAskUserAndNotify(root) { _, _ -> entry to Unit }
+        assertEquals(listOf(root to TimelineHead(epoch, 13)), published)
+    }
+}
 
 val backendAgentRenameTest by testSuite {
     test("A43 renames roots and subagents without changing the session-only command") {

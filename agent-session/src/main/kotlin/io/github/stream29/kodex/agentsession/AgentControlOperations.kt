@@ -206,7 +206,7 @@ public class AgentControlOperations(
 
         val storage = access.mutableStorage(agentId)
         val commit = storage.appendMessageCommit(message, timestamp = clock.now(), todo = todo)
-        headBus.publishDurableHead(agentId, storage)
+        headBus.notifyLocalWrite(agentId, storage)
         return commit
     }
 

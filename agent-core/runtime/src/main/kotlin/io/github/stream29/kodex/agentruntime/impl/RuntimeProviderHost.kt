@@ -535,7 +535,9 @@ internal class RuntimeProviderHost(
             if (expected != actual) {
                 throw MainTrackFrontierMismatchException(expected.turnClock, expected.mainTrackIndex, actual)
             }
-            val sourceEventIds = commitSource?.let { (id, matches) ->
+            val sourceEventIds = if (cleanup && commits.lastOrNull()?.commitType == CommitType.CompletedFailure) {
+                mapOf(commits.lastIndex to expected.failureReceipt)
+            } else commitSource?.let { (id, matches) ->
                 commits.indexOfFirst(matches).takeIf { it >= 0 }?.let { mapOf(it to id) }
             }.orEmpty()
             suspend fun persist() = mutableStorage.commitIfAt(
@@ -606,7 +608,7 @@ internal class RuntimeProviderHost(
             pending = pending,
             timestamp = clock.now(),
             expectedLeaseId = leaseId.value,
-        ).also { publishHead() }
+        ).also { notifyLocalWrite() }
     }
 
     override suspend fun settlePending(
@@ -659,7 +661,7 @@ internal class RuntimeProviderHost(
                 environmentId = environmentId,
                 prepareDeadline = prepareDeadline,
                 timestamp = now,
-            ).also { if (it.commitIndex != null) publishHead() }
+            )
         } else {
             if (pending.terminalId != null && pending.dispatchTicket != null) {
                 BoundPendingSpawnTerminal(
@@ -681,7 +683,7 @@ internal class RuntimeProviderHost(
                     timestamp = now,
                     expectedLeaseId = leaseId.value,
                 )
-                publishHead()
+                notifyLocalWrite()
                 BoundPendingSpawnTerminal(bound, ref, dispatchTicket, idx)
             }
         }
@@ -704,7 +706,7 @@ internal class RuntimeProviderHost(
                 startedAt = startedAt,
                 timeoutSeconds = timeoutSeconds,
                 timestamp = now,
-            ).also { publishHead() }
+            )
         } else {
             val ref = checkNotNull(oldPending.terminalId)
             val newPending = PendingSpawnTerminalAwait(
@@ -723,7 +725,7 @@ internal class RuntimeProviderHost(
                 timestamp = now,
                 expectedLeaseId = leaseId.value,
             )
-            publishHead()
+            notifyLocalWrite()
             TerminalAwaitTransition(idx, newPending, immediateOutcome = null)
         }
     }
@@ -766,7 +768,7 @@ internal class RuntimeProviderHost(
                 }
             }
         }
-        publishHead()
+        notifyLocalWrite()
         notifyCallbacks("commit notification") {
             onCommitsCommitted(agentId, leaseId, revertClock, commitIndex, commits)
         }
@@ -782,7 +784,7 @@ internal class RuntimeProviderHost(
                 newPending = newPending,
                 timestamp = clock.now(),
                 expectedLeaseId = leaseId.value,
-            ).also { publishHead() }
+            ).also { notifyLocalWrite() }
         }
 
     suspend fun revert(command: TurnControl.Revert) = writes.withLock {
@@ -812,7 +814,7 @@ internal class RuntimeProviderHost(
             if (!creation.created) return@withLock creation.entry
             creation.entry
         }
-        publishHead()
+        notifyLocalWrite()
         notifyCallbacks("ask user notification") {
             onAskUserCreated(agentId, leaseId, current.revertClock, entry)
         }
@@ -849,12 +851,14 @@ internal class RuntimeProviderHost(
                 timestamp = clock.now(),
                 expectedLeaseId = leaseId.value,
             )
-            publishHead()
+            notifyLocalWrite()
             true
         }
     }
 
-    private suspend fun publishHead() {
+    private suspend fun notifyLocalWrite() {
+        // PostgreSQL already enqueued the exact committed head before returning.
+        if (mutableStorage is DynamicEventAgentStorage) return
         try {
             store.publishHead(agentId, mutableStorage.currentHead())
         } catch (cancelled: CancellationException) {

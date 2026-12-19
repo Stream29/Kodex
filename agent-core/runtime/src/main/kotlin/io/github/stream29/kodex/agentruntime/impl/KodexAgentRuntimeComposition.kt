@@ -137,6 +137,11 @@ import kotlin.uuid.Uuid
 
 private val logger = KotlinLogging.logger {}
 
+// v18 Completed.Failure no longer carries a lease or turn clock. Fence cleanup by durable turn,
+// not lease: the watchdog can finish the same Stop under a replacement lease.
+internal val MainTrackFrontier.failureReceipt: String
+    get() = "turn-failure:${revertClock.value}:${turnClock.value}"
+
 private fun TurnStopReason.abortReason(): TurnAbortReason = when (this) {
     TurnStopReason.Cancelled -> TurnAbortReason.Cancelled
     is TurnStopReason.Failed -> TurnAbortReason.Failed
@@ -616,6 +621,16 @@ private class ComposedRuntime(
         is AgentProviderConfig.Gemini -> "Gemini provider '$providerId' is unavailable."
     }
 
+    private suspend fun republishRecoveredHead() {
+        try {
+            store.publishHead(agentId, storage.currentHead())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            logger.warn(failure) { "Could not republish recovered head for Agent $agentId." }
+        }
+    }
+
     private suspend fun failActiveTurn(
         host: ProviderHost,
         leaseId: TurnLeaseId,
@@ -627,6 +642,14 @@ private class ComposedRuntime(
         abortReason: TurnAbortReason? = null,
     ) {
         val frontier = host.currentFrontier()
+        // Stop and terminal-failure cleanup can both restart after PG commit but before release.
+        if (frontier.failureReceipt in storage.findCommittedSourceEventIds(
+                setOf(frontier.failureReceipt), frontier.revertClock,
+            )
+        ) {
+            republishRecoveredHead()
+            return
+        }
         val pending = storage.getStateAndPendingAt(frontier.revertClock, frontier.mainTrackIndex).pending
         val failedToolCommits = pending.mapNotNull {
             it.toFailedCommitOrNull("tool execution interrupted before completion")
@@ -1014,6 +1037,7 @@ private class ComposedRuntime(
                             release.parked = true
                             return
                         }
+                        republishRecoveredHead()
                         controls.ackExact(entry, snapshot.version) {
                             check(receiptId in storage.findCommittedSourceEventIds(setOf(receiptId), receiptEpoch))
                         }
@@ -1027,6 +1051,7 @@ private class ComposedRuntime(
                     if (validEpoch && steerSourceId != null &&
                         steerSourceId in storage.findCommittedSourceEventIds(setOf(steerSourceId))
                     ) {
+                        republishRecoveredHead()
                         controls.ackExact(entry, snapshot.version) {
                             check(steerSourceId in storage.findCommittedSourceEventIds(setOf(steerSourceId)))
                         }
@@ -1234,6 +1259,7 @@ private class ComposedRuntime(
                                         throw e
                                     } finally {
                                         try {
+                                            // Redis deduplicates equal heads: only publish after bridge retirement.
                                             store.publishHead(agentId, updated)
                                         } catch (e: Exception) {
                                             if (retirementFailure == null) throw e
