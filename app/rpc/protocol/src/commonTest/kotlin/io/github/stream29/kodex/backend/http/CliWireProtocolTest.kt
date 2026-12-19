@@ -1,30 +1,18 @@
 package io.github.stream29.kodex.backend.http
 
 import kotlinx.serialization.SerializationException
-import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
 class CliWireProtocolTest {
     @Test
-    fun commandRoundTripsUtf8AndDistinguishesAbsentFromEmptyStdin() {
-        val utf8 = CliInvocation.Command(listOf("search", "--stdin"), tty = true, stdin = "中文\n🙂")
-        assertRequest("""{"type":"command","args":["search","--stdin"],"tty":true,"stdin":"中文\n🙂"}""", utf8)
+    fun commandRoundTripsUtf8AndOptionalProcessDirectory() {
         assertRequest(
-            """{"type":"command","args":["terminal","write","--stdin"],"tty":false,"stdin":""}""",
-            CliInvocation.Command(listOf("terminal", "write", "--stdin"), tty = false, stdin = ""),
+            """{"type":"command","args":["search","--file","中文🙂"],"cwd":"/work dir"}""",
+            CliInvocation.Command(listOf("search", "--file", "中文🙂"), cwd = "/work dir"),
         )
-        assertRequest("""{"type":"command","args":[],"tty":false}""", CliInvocation.Command(emptyList(), tty = false))
-    }
-
-    @Test
-    fun discoveryRoundTripsWithoutCommandOrCredentialFields() {
-        assertRequest("""{"type":"discover_dynamic_commands"}""", CliInvocation.DiscoverDynamicCommands)
-        val commands = listOf(CliDynamicCommand("docs", "Search documentation"))
-        val wire = """[{"name":"docs","summary":"Search documentation"}]"""
-        assertEquals(wire, CliWireProtocol.encodeDynamicCommands(commands))
-        assertEquals(commands, CliWireProtocol.decodeDynamicCommands(wire))
+        assertRequest("""{"type":"command","args":[]}""", CliInvocation.Command(emptyList()))
     }
 
     @Test
@@ -55,11 +43,12 @@ class CliWireProtocolTest {
     @Test
     fun rejectsLegacyMediaPayloadsAndNonControlFields() {
         val bodies = listOf(
-            """{"args":[],"tty":false}""",
-            """{"type":"command","args":[],"tty":false,"input_files":[]}""",
-            """{"type":"command","args":[],"tty":false,"token":"token"}""",
-            """{"type":"command","args":[],"tty":false,"agent_id":1}""",
-            """{"type":"discover_dynamic_commands","stdin":""}""",
+            """{"type":"command","args":[],"tty":false}""",
+            """{"type":"command","args":[],"stdin":""}""",
+            """{"type":"command","args":[],"input_files":[]}""",
+            """{"type":"command","args":[],"token":"token"}""",
+            """{"type":"command","args":[],"agent_id":1}""",
+            """{"type":"discover_dynamic_commands"}""",
             """{"type":"resume","resume_args":["agent","spawn"]}""",
             """{"type":"resume","cursor":{"type":"event_await","request":{}}}""",
         )
@@ -82,17 +71,10 @@ class CliWireProtocolTest {
     }
 
     @Test
-    fun stdinAtUtf8LimitRoundTrips() {
-        val exact = CliInvocation.Command(listOf("search", "--stdin"), tty = false, stdin = "é".repeat(CliWireProtocol.MaxStdinBytes / 2))
-        assertEquals(exact, CliWireProtocol.decodeRequest(CliWireProtocol.encodeRequest(exact)))
-    }
-
-    @Test
-    fun oversizedUtf8StdinFailsOnBothIngressAndEgress() {
-        val oversized = CliInvocation.Command(listOf("search", "--stdin"), tty = false, stdin = "é".repeat(CliWireProtocol.MaxStdinBytes / 2) + "a")
-        assertFailsWith<IllegalArgumentException> { CliWireProtocol.encodeRequest(oversized) }
-        val inbound = Json.encodeToString(CliInvocation.serializer(), oversized).encodeToByteArray()
-        assertFailsWith<IllegalArgumentException> { CliWireProtocol.decodeRequest(inbound) }
+    fun largeEscapedInlineArgumentFitsAndSseHasIndependentCapacity() {
+        val command = CliInvocation.Command(listOf("search", "--json", "\u0001".repeat(1024 * 1024)))
+        assertEquals(command, CliWireProtocol.decodeRequest(CliWireProtocol.encodeRequest(command)))
+        kotlin.test.assertTrue(CliWireProtocol.MaxSseFrameBytes >= 4 * 1024 * 1024)
     }
 
     @Test
@@ -105,7 +87,7 @@ class CliWireProtocolTest {
         // Three UTF-8 bytes per character. The argument fits in characters but not on the wire.
         val argument = "界".repeat(CliWireProtocol.MaxRequestBytes / 3 + 1)
         assertFailsWith<IllegalArgumentException> {
-            CliWireProtocol.encodeRequest(CliInvocation.Command(listOf(argument), tty = false))
+            CliWireProtocol.encodeRequest(CliInvocation.Command(listOf(argument)))
         }
     }
 

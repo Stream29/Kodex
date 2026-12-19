@@ -4,6 +4,7 @@ package io.github.stream29.kodex.mcp.contract
 
 public actual fun McpServerDraft.validatedName(): String = serverName.trim().also {
     require(it.isNotEmpty()) { "An MCP server name must not be blank." }
+    require(!it.startsWith('-')) { "An MCP server name must not start with a dash." }
     require(it !in ReservedMcpServerNames) {
         "MCP server name '$it' is reserved by a built-in kodex CLI command."
     }

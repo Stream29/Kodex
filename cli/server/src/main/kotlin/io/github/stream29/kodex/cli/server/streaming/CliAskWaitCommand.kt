@@ -40,8 +40,16 @@ public fun CliHandlers.registerCliAskWaitCommands(
     createAskAndWait = { args ->
         args.operands(0)
         val target = agentOrDefaultTarget(args)
-        val parsed = decodeStrictJson(RequestUserInputArgs.serializer(), requireJsonObject(args), "Invalid AskUser question JSON.")
+        if (args.option("--json") != null && args.hasFile) cliUsage("--json and --file are mutually exclusive.")
+        if (args.option("--json") == null && !args.hasFile) cliUsage("Specify --json or --file.")
+        if (host != null && target != host.agentId) {
+            rejectBusiness(
+                BusinessErrorCode.FORBIDDEN,
+                "An Agent may only create questions for itself; users may only target a root Agent.",
+            )
+        }
         if (waits.draining.isCompleted) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
+        val parsed = decodeStrictJson(RequestUserInputArgs.serializer(), requireJsonObject(args), "Invalid AskUser question JSON.")
         waitRequest {
             withContext(NonCancellable) {
                 val created = asks.create(target, parsed, waitPrincipal, invocationId)

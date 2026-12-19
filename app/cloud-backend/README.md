@@ -213,7 +213,8 @@ On each machine hosting local workspace execution (outbound-only WSS; no inbound
 
 ```bash
 # Approve registration in a browser and save the `daemon` section to ~/.kodex/auth.yml (0600).
-# Use --password for a hidden terminal prompt, or --token for a preissued environment token.
+# Use --password for a hidden terminal prompt, --file <path> with --username for a regular password file,
+# or --token for a preissued environment token.
 kodex daemon register \
   --backend-url https://kodex.example.com:8443 \
   --env-id env-workstation-linux \
@@ -224,11 +225,11 @@ kodex daemon register \
 kodex daemon run
 ```
 
-Or run directly without a config file:
+Or run directly without a config file using environment variables for connection credentials:
 ```bash
+export KODEX_AGENT_BACKEND_URL="https://kodex.example.com:8443"
+export KODEX_AGENT_TOKEN="$ENV_AGENT_TOKEN"
 kodex daemon run \
-  --backend-url https://kodex.example.com:8443 \
-  --token "$ENV_AGENT_TOKEN" \
   --env-id env-workstation-linux \
   --name "Linux Workstation" \
   --backend-id "<backend_instance_id>"
@@ -236,7 +237,7 @@ kodex daemon run \
 
 ### B. Native CLI & TUI (`kodex`)
 
-Sign in from a terminal or desktop device to obtain a `FrontendClient` token. An existing credential can still be supplied with `--token` (effective precedence: CLI flag, environment, saved config, with tokens scoped to their backend URL).
+Sign in from a terminal or desktop device to obtain a `FrontendClient` token. `config login` accepts browser approval, a hidden password prompt (`--password`), a regular password file (`--file <path>` with `--username`), or a preissued `--token`. Runtime `kodex tui` and CLI commands resolve credentials from environment variables (`KODEX_BACKEND_URL` / `KODEX_BACKEND_TOKEN`) or saved `~/.kodex/auth.yml` (`--config` / `KODEX_AUTH_CONFIG`), with tokens scoped to their backend URL.
 
 ```bash
 # Sign in via browser approval, or use a hidden password prompt on a headless terminal.
@@ -254,10 +255,10 @@ kodex session list
 # Clear saved client credentials (retains any daemon registration in auth.yml)
 kodex config logout
 
-# Or override per invocation / via environment variables without writing auth.yml:
+# Or configure via environment variables without writing auth.yml:
 export KODEX_BACKEND_URL="https://kodex.example.com:8443"
 export KODEX_BACKEND_TOKEN="$FRONTEND_TOKEN"
-kodex tui --backend-url https://kodex.example.com:8443 --token "$FRONTEND_TOKEN"
+kodex tui
 ```
 
 Missing or rejected credentials open a terminal sign-in prompt for the TUI. Password and device authorization require HTTPS except for an explicitly local loopback backend.

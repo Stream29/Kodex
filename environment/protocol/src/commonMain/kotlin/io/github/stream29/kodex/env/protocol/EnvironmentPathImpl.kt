@@ -50,7 +50,13 @@ public actual fun validateBackendEndpoint(
 
 private fun normalizePosixPath(path: String): String {
     val isAbsolute = path.startsWith("/")
-    val segments = path.split('/').filter { segment -> segment.isNotEmpty() && segment != "." }
+    val segments = mutableListOf<String>()
+    for (segment in path.split('/')) when (segment) {
+        "", "." -> Unit
+        ".." -> if (segments.isNotEmpty() && segments.last() != "..") segments.removeAt(segments.lastIndex)
+                else if (!isAbsolute) segments.add(segment)
+        else -> segments.add(segment)
+    }
     return when {
         isAbsolute -> if (segments.isEmpty()) "/" else "/${segments.joinToString("/")}"
         segments.isEmpty() -> "."

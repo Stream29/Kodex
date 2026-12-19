@@ -342,7 +342,7 @@ public class GeminiLlmProvider(
         ) else null
         fun fits(checkpoint: StableSummaryCompaction): Boolean = safeProjection(indexed(listOf(checkpoint)), null)
             ?.let(request::fits) == true
-        if (read != null && fits(read)) return read.copy(summary = "Read prior work with kodex agent sql --stdin.")
+        if (read != null && fits(read)) return read.copy(summary = "Read prior work with kodex agent sql --query.")
         val actions = persisted.mapNotNull { row ->
             row.commit.geminiRecoveredAction("${row.index}:${row.ordinal}")
         } + settlement.mapNotNull { it.geminiRecoveredAction("switch settlement") }

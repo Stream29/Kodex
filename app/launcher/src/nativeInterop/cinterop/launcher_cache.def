@@ -1,9 +1,14 @@
 package = io.github.stream29.kodex.launcher.cacheinterop
 ---
+#include "kodex_regular.h"
+
+#include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <io.h>
 #include <stdlib.h>
 
 static inline intptr_t kodex_launcher_cache_lock(const char *path) {
@@ -70,3 +75,89 @@ static inline int kodex_launcher_process_exists(int pid) {
     return kill(pid, 0) == 0 || errno != ESRCH;
 }
 #endif
+
+/*
+ * Opens a regular file via shared kodex_open_regular() and reads at most max_bytes into buffer.
+ * Returns:
+ *   0  success (*out_size bytes read, <= max_bytes)
+ *  -1  path does not exist
+ *  -2  process file descriptor path unsupported
+ *  -3  non-regular file unsupported
+ *  -4  other open/read error
+ *  -5  file exceeds max_bytes
+ */
+static inline int kodex_launcher_read_regular_file(
+    const char *path,
+    void *buffer,
+    int max_bytes,
+    int *out_size
+) {
+    if (!path || !out_size || max_bytes < 0 || (max_bytes > 0 && !buffer)) return -4;
+    int fd = kodex_open_regular(path);
+    if (fd < 0) return fd;
+#ifdef _WIN32
+    FILE *file = _fdopen(fd, "rb");
+    if (!file) {
+        _close(fd);
+        return -4;
+    }
+#else
+    FILE *file = fdopen(fd, "rb");
+    if (!file) {
+        close(fd);
+        return -4;
+    }
+#endif
+    unsigned char *out = (unsigned char *)buffer;
+    size_t limit = (size_t)max_bytes;
+    size_t total = 0;
+    while (total < limit) {
+#ifndef _WIN32
+        errno = 0;
+#endif
+        size_t got = fread(out + total, 1, limit - total, file);
+        total += got;
+        if (got == 0) {
+            if (feof(file)) break;
+            if (ferror(file)) {
+#ifndef _WIN32
+                if (errno == EINTR) {
+                    clearerr(file);
+                    continue;
+                }
+#endif
+                fclose(file);
+                return -4;
+            }
+            break;
+        }
+    }
+    if (total == limit) {
+        unsigned char extra = 0;
+        while (1) {
+#ifndef _WIN32
+            errno = 0;
+#endif
+            size_t probe = fread(&extra, 1, 1, file);
+            if (probe > 0) {
+                fclose(file);
+                return -5;
+            }
+            if (feof(file)) break;
+            if (ferror(file)) {
+#ifndef _WIN32
+                if (errno == EINTR) {
+                    clearerr(file);
+                    continue;
+                }
+#endif
+                fclose(file);
+                return -4;
+            }
+            break;
+        }
+    }
+    fclose(file);
+    *out_size = (int)total;
+    return 0;
+}

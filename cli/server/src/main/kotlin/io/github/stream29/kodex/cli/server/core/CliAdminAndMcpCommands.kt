@@ -53,7 +53,7 @@ public fun createCliCoreEngine(
     registerCliCoreCommands(registry, backend)
     registry.configureStreaming()
     val dynamic = CliDynamicMcpCommands(backend, media)
-    return CliEngine(registry, dynamic)
+    return CliEngine(registry, dynamic, media)
 }
 
 // --- ACP ---
@@ -108,6 +108,10 @@ private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
                     exitCode = 1,
                     status = HttpStatusCode.fromValue(failure.code.status),
                 )
+            } catch (file: CliMediaFailure) {
+                throw file
+            } catch (usage: CliUsageException) {
+                throw usage
             } catch (failure: Exception) {
                 acpCliCommandLogger.error(forLog(failure)) {
                     "Unexpected ACP client probe failure after saving client '${created.id}'."
@@ -362,8 +366,6 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
         val label = args.option("--label")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Missing or blank --label.")
         val baseUrl = args.option("--base-url")?.trim()
         if ((baseUrl ?: protocol.defaultBaseUrl).isNullOrBlank()) cliUsage("Missing or blank --base-url.")
-        val secret = checkNotNull(args.textInput("--api-key")).trim()
-        if (secret.isEmpty()) cliUsage("API key must not be blank.")
         val capabilities = args.values("--capability").map(::parseProviderCapability).toSet().ifEmpty { setOf(ProviderCapability.Llm) }
         val summaryModel = args.option("--summary-model")?.trim()?.also {
             if (it.isEmpty()) cliUsage("Summary model must not be blank.")
@@ -381,6 +383,22 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
             overrideValues.isNotEmpty() -> parseModelOverridesOption(overrideValues)
             else -> emptyList()
         }
+        val imageModel = args.option("--image-model")?.trim()?.takeIf { it.isNotEmpty() }
+        try {
+            protocol.validateConfiguration(capabilities, strategy, imageModel, extraModelIds, modelOverrides)
+        } catch (invalid: IllegalArgumentException) {
+            cliUsage(invalid.message ?: "Invalid provider configuration.")
+        }
+        val secret = when (protocol) {
+            ProviderProtocol.CodexApi -> checkNotNull(args.textInput("--api-key")).trim()
+            else -> {
+                if (args.option("--api-key") != null) {
+                    cliUsage("--api-key is not supported for this provider; use --file.")
+                }
+                (args.readFile() ?: cliUsage("Specify --file.")).trim()
+            }
+        }
+        if (secret.isEmpty()) cliUsage("API key must not be blank.")
         val request = try {
             UpsertApiKeyProviderRequest(
                 protocol = protocol,
@@ -391,7 +409,7 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
                 apiKey = secret,
                 capabilities = capabilities,
                 compactionStrategy = strategy,
-                imageModel = args.option("--image-model")?.trim()?.takeIf { it.isNotEmpty() },
+                imageModel = imageModel,
                 extraModelIds = extraModelIds,
                 modelOverrides = modelOverrides,
             )
@@ -405,8 +423,9 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
     command(CliCommandId.ProviderAddGeminiInteractions) { args ->
         args.operands(0)
         val label = args.option("--label")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Missing or blank --label.")
-        val secret = args.stdin?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("API key must not be blank.")
         val store = args.option("--store")?.let { it.toBooleanStrictOrNull() ?: cliUsage("--store must be true or false.") }
+        val secret = (args.readFile() ?: cliUsage("Specify --file.")).trim().takeIf { it.isNotEmpty() }
+            ?: cliUsage("API key must not be blank.")
         cliJson(ProviderSummary.serializer(), backend.upsertApiKeyProvider(
             UpsertApiKeyProviderRequest(
                 label = label, protocol = ProviderProtocol.GeminiInteractions, apiKey = secret, geminiStore = store,
@@ -427,8 +446,8 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
         }
         val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         val inlineKey = args.option("--api-key")
-        val stdinKey = args.flag("--stdin")
-        if (inlineKey != null && stdinKey) cliUsage("Cannot combine --api-key with --stdin.")
+        if (inlineKey != null && args.hasFile) cliUsage("--api-key and --file are mutually exclusive.")
+        if (inlineKey != null && inlineKey.isBlank()) cliUsage("API key must not be blank.")
         val imageModel = args.option("--image-model")
         val clearImageModel = args.flag("--clear-image-model")
         if (imageModel != null && clearImageModel) cliUsage("Cannot combine --image-model with --clear-image-model.")
@@ -452,13 +471,6 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
             cliUsage("--summary-model requires --compaction local_summary.")
         }
         val strategy = parseCompactionStrategy(compactionRaw, summaryModel)
-        val secret = when {
-            stdinKey -> (args.stdin ?: cliUsage("--stdin requires standard input.")).trim().also {
-                if (it.isEmpty()) cliUsage("API key must not be blank.")
-            }
-            inlineKey != null -> inlineKey.trim().also { if (it.isEmpty()) cliUsage("API key must not be blank.") }
-            else -> null
-        }
         val label = args.option("--label")?.trim()?.also { if (it.isEmpty()) cliUsage("Provider label must not be blank.") }
         val baseUrl = args.option("--base-url")?.trim()?.also { if (it.isEmpty()) cliUsage("Base URL must not be blank.") }
         val capabilities = args.values("--capability").takeIf { it.isNotEmpty() }?.map(::parseProviderCapability)?.toSet()
@@ -480,11 +492,19 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
             overrideValues.isNotEmpty() -> parseModelOverridesOption(overrideValues)
             else -> null
         }
-        val expectedGeneration = args.option("--expected-generation")?.let { raw ->
+        val geminiStore = args.option("--store")?.let {
+            it.toBooleanStrictOrNull() ?: cliUsage("--store must be true or false.")
+        }
+        val explicitGeneration = args.option("--expected-generation")?.let { raw ->
             raw.trim().toLongOrNull()?.takeIf { it >= 0L }
                 ?: cliUsage("Invalid --expected-generation '$raw': expected a non-negative integer.")
-        } ?: backend.listProviders().firstOrNull { it.id == providerId }?.generation
+        }
+        val expectedGeneration = explicitGeneration
+            ?: backend.listProviders().firstOrNull { it.id == providerId }?.generation
             ?: rejectBusiness(BusinessErrorCode.CREDENTIAL_NOT_FOUND)
+        val secret = args.textInput("--api-key", required = false)?.trim()?.also {
+            if (it.isEmpty()) cliUsage("API key must not be blank.")
+        }
         val updated = backend.updateProvider(
             UpdateProviderRequest(
                 id = providerId,
@@ -497,9 +517,7 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
                 imageModel = imageModelPatch,
                 extraModelIds = extraModelIds,
                 modelOverrides = modelOverrides,
-                geminiStore = args.option("--store")?.let {
-                    it.toBooleanStrictOrNull() ?: cliUsage("--store must be true or false.")
-                },
+                geminiStore = geminiStore,
             ),
         )
         cliJson(ProviderSummary.serializer(), updated)

@@ -18,8 +18,7 @@ internal fun renderAcpHistoryReadInstruction(
         timeline through commit_index <= $upperBoundIndex (generation ${expectedRevertClock.value}) to recover prior decisions, completed work, and unresolved tasks:
 
         ```sh
-        kodex agent sql --stdin <<'SQL'
-        SELECT c.commit_index, c.ordinal, c.type,
+        kodex agent sql --query "SELECT c.commit_index, c.ordinal, c.type,
                octet_length(c.payload_json) AS payload_bytes, left(c.payload_json, 240) AS preview
         FROM agent_commits c JOIN agents a USING (agent_id)
         WHERE c.agent_id = ${agentId.value} AND a.revert_clock = ${expectedRevertClock.value}
@@ -28,8 +27,7 @@ internal fun renderAcpHistoryReadInstruction(
           AND c.type NOT IN ('reasoning', 'settings_snapshot', 'unstable_snapshot', 'ask_user_snapshot',
                              'continuation', 'continuation_invalid', 'llm_request_meta_usage',
                              'llm_request_meta_initialization', 'llm_request_meta_compaction', 'llm_request_meta_response')
-        ORDER BY c.commit_index, c.ordinal LIMIT 30;
-        SQL
+        ORDER BY c.commit_index, c.ordinal LIMIT 30;"
         ```
 
         To read the next page, replace `(-1, -1)` with the last returned `(commit_index, ordinal)`

@@ -89,7 +89,7 @@ public expect object ClientAgentConfigStore {
     /**
      * Reads the full [KodexAuthSnapshot] from [path], or `null` when [path] does not exist.
      */
-    public suspend fun loadAuth(path: Path): KodexAuthSnapshot?
+    public suspend fun loadAuth(path: Path, fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem): KodexAuthSnapshot?
 
     /**
      * Decodes a [KodexAuthSnapshot] from raw YAML [yamlText].

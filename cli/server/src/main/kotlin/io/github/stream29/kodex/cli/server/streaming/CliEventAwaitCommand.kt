@@ -42,6 +42,8 @@ public fun CliHandlers.registerCliEventAwaitCommand(waits: CliEventWaits): Unit 
 
 internal suspend fun waitRequest(open: suspend () -> CliResult): CliResult = try {
     open()
+} catch (failure: CliMediaFailure) {
+    throw failure
 } catch (failure: CliUsageException) {
     throw failure
 } catch (failure: Exception) {

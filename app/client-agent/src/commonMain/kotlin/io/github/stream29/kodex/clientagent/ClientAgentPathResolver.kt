@@ -57,7 +57,9 @@ internal class ClientAgentPathResolver(
 
     suspend fun resolvePath(rawPath: String): ResolvedEnvironmentPath {
         val requested = resolveEntry(rawPath)
-        if (contextMetadataOrNull(requested.physical) == null) return requested
+        if (fileSystem.isDescriptor(requested.physical)) descriptorRejected()
+        val metadata = contextMetadataOrNull(requested.physical) ?: return requested
+        if (!metadata.isRegularFile && !metadata.isDirectory) return requested
         val canonical = fileSystem.resolve(requested.physical)
         return ResolvedEnvironmentPath(canonical, physicalAsLogical(canonical))
     }

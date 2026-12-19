@@ -29,6 +29,7 @@ internal fun CliHandlers.registerShellCommands(backend: CliCoreBackend) {
         handleShellUpsert(backend, args, UpsertEnvironmentShellMode.UpdateOnly, "update_shell")
     }
     command(CliCommandId.ShellRemove) { args ->
+        args.operands(1)
         val name = parseShellNameArg(args.operand(0, "name"))
         runShellCommand("remove_shell") {
             val envId = resolveTargetEnvironmentId(backend, args.option("--env"))
@@ -43,15 +44,28 @@ private suspend fun CliContext.handleShellUpsert(
     mode: UpsertEnvironmentShellMode,
     phase: String,
 ): CliResult {
+    args.operands(1)
     val name = parseShellNameArg(args.operand(0, "name"))
     val base = args.option("--base")?.let(::parseShellNameArg)
-    val script = args.textInput("--script", required = mode == UpsertEnvironmentShellMode.CreateOnly)
+    if (mode == UpsertEnvironmentShellMode.CreateOnly && base == null) {
+        cliUsage("Specify --base <DIRECT_SHELL>.")
+    }
+    val rawEnv = args.option("--env")?.also { if (it.isBlank()) cliUsage("--env must not be blank.") }
     val description = args.option("--description")
+    if (mode == UpsertEnvironmentShellMode.UpdateOnly &&
+        base == null &&
+        args.option("--script") == null &&
+        !args.hasFile &&
+        description == null
+    ) {
+        cliUsage("Specify --base, --script, --file or --description.")
+    }
+    val script = args.textInput("--script", required = mode == UpsertEnvironmentShellMode.CreateOnly)
     if (script != null && (script.isBlank() || '\u0000' in script)) {
         cliUsage("Derived shell script must not be blank or contain NUL bytes.")
     }
     return runShellCommand(phase) {
-        val envId = resolveTargetEnvironmentId(backend, args.option("--env"))
+        val envId = resolveTargetEnvironmentId(backend, rawEnv)
         val current = if (mode == UpsertEnvironmentShellMode.UpdateOnly && (base == null || script == null || description == null)) {
             backend.listEnvironmentShells(envId).shells.firstOrNull { it.name == name }
                 ?: throw CliOperationRejected("shell_not_registered", "Registered shell '$name' was not found.")
@@ -65,7 +79,7 @@ private suspend fun CliContext.handleShellUpsert(
                 environmentId = envId,
                 name = name,
                 base = base ?: previous?.base ?: cliUsage("Specify --base <DIRECT_SHELL>."),
-                script = script ?: previous?.script ?: cliUsage("Specify --script <SCRIPT> or --stdin."),
+                script = script ?: previous?.script ?: cliUsage("Specify --script <SCRIPT> or --file."),
                 description = description ?: current?.description.orEmpty(),
                 mode = mode,
             ),

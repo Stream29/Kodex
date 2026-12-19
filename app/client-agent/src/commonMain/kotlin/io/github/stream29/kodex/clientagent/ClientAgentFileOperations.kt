@@ -46,7 +46,7 @@ internal class ClientAgentFileOperations(
         val entries = fs.list(directory).mapNotNull { child ->
             currentCoroutineContext().ensureActive()
             val isSymlink = isSymlink(child)
-            val childMetadata = resolver.contextMetadataOrNull(child)
+            val childMetadata = if (fs.isDescriptor(child)) null else resolver.contextMetadataOrNull(child)
             val kind = kindOf(childMetadata)
             if (operation.directoriesOnly && kind != FileKind.Directory) return@mapNotNull null
             DirectoryEntry(
@@ -74,10 +74,11 @@ internal class ClientAgentFileOperations(
         require(requestedLength == null || requestedLength >= 0) { "length must not be negative." }
         require(maxBytes == null || maxBytes >= 0) { "maxBytes must not be negative." }
         val requested = resolver.resolveEntry(operation.path, operation.workingDirectory)
+        if (fs.isDescriptor(requested.physical)) descriptorRejected()
         val before = stat(requested)
         val size = before.requireReadableFile()
         if (maxBytes != null && size > maxBytes) return FileReadOutcome.TooLarge(before)
-        val file = fs.resolve(requested.physical)
+        val file = requested.physical
         val verified = if (operation.ifMatchSha256 != null) {
             val hash = fs.fileSha256(file)
             val actual = before.copy(sha256 = hash)
@@ -89,7 +90,9 @@ internal class ClientAgentFileOperations(
         }
         val available = (size - operation.offset).coerceAtLeast(0)
         val length = minOf(requestedLength ?: available, available)
-        val result = transferClient().put(operation.transferId, fs, file, operation.offset, length)
+        val result = fs.useRegular(file) { source ->
+            transferClient().put(operation.transferId, source, operation.offset, length)
+        }
         val after = stat(requested)
         check(before == after) { "File changed during transfer: ${requested.logical}" }
         val wholeFile = operation.offset == 0L && length == size
@@ -249,11 +252,14 @@ internal class ClientAgentFileOperations(
 
     private suspend fun stat(path: ResolvedEnvironmentPath, includeSha256: Boolean = false): FileStat {
         val isSymlink = isSymlink(path.physical)
-        val metadata = metadata(path)
-        val canonical = if (metadata != null) fs.resolve(path.physical) else path.physical
+        val descriptor = fs.isDescriptor(path.physical)
+        if (descriptor && includeSha256) descriptorRejected()
+        val metadata = if (descriptor) FileMetadata(false, false, 0L) else metadata(path)
         val kind = kindOf(metadata)
+        if (includeSha256 && metadata != null && kind != FileKind.File) specialFileRejected()
+        val canonical = if (kind != FileKind.Other) fs.resolve(path.physical) else path.physical
         val readable = kind != FileKind.Other && isReadable(canonical, kind == FileKind.Directory)
-        val fingerprint = metadata?.let { fs.fingerprintOrNull(canonical) }
+        val fingerprint = if (kind == FileKind.Other) null else fs.fingerprintOrNull(canonical)
         return FileStat(
             exists = metadata != null || isSymlink,
             canonicalPath = if (metadata == null) path.logical else resolver.physicalAsLogical(canonical),
@@ -263,7 +269,7 @@ internal class ClientAgentFileOperations(
             fileKey = fingerprint?.fileKey,
             isSymlink = isSymlink,
             readable = readable,
-            sha256 = if (includeSha256 && kind == FileKind.File) fs.fileSha256(canonical) else null,
+            sha256 = if (includeSha256 && kind == FileKind.File) fs.fileSha256(path.physical) else null,
             nearestExistingAncestor = if (metadata == null && !isSymlink) resolver.nearestExistingDirectory(path) else null,
         )
     }
@@ -342,6 +348,7 @@ internal class ClientAgentFileOperations(
 }
 
 private fun FileStat.requireReadableFile(): Long {
+    if (exists && kind != FileKind.File) specialFileRejected()
     require(kind == FileKind.File && readable) { "Path is not a readable regular file: $canonicalPath" }
     return checkNotNull(sizeBytes)
 }

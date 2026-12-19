@@ -6,6 +6,10 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileRead
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileWriteOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.FileWriteCondition
+import io.github.stream29.kodex.env.protocol.NotDispatchedReason
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.environment.host.isAbsolutePathForPlatform
 import io.github.stream29.kodex.environment.host.EnvironmentChannel
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
@@ -21,8 +25,8 @@ public interface CliMediaFiles {
     public suspend fun save(target: CliMediaTarget, homeRelativePath: String, bytes: ByteArray): String
 }
 
-internal class CliMediaFailure(message: String, val status: HttpStatusCode) : RuntimeException(message) {
-    fun toResult(): CliResult.Text = CliResult.Text("${message}\n", exitCode = 1, status = status)
+internal class CliMediaFailure(message: String, val status: HttpStatusCode, val exitCode: Int = 1) : RuntimeException(message) {
+    fun toResult(): CliResult.Text = CliResult.Text("${message}\n", exitCode = exitCode, status = status)
 }
 
 public class CliMediaGateway(
@@ -48,15 +52,53 @@ public class CliMediaGateway(
         }
     }
 
-    public suspend fun readReference(target: CliMediaTarget, rawPath: String, maxBytes: Long): ByteArray {
+    internal suspend fun readText(host: EnvironmentId?, cwd: String?, rawPath: String, maxBytes: Int): String {
+        val (source, path) = resolveSource(rawPath) { path ->
+            if (host != null) {
+                val base = if (isAbsoluteOrHome(path)) "~" else cwd?.takeIf { it.isNotBlank() && '\u0000' !in it }
+                    ?: cliUsage("The CLI process cwd is unavailable; specify an absolute path or <env>:<path>.")
+                CliMediaTarget(host, base)
+            } else {
+                if (!isAbsoluteOrHome(path)) cliUsage("Use an absolute path, ~/path or <env>:<path> for --file outside an Agent.")
+                val environment = onlineEnvironments().singleOrNull()
+                    ?: cliUsage("--file needs exactly one online environment or an explicit <env>:<path>.")
+                if (!isAbsoluteOrHome(path, environment.osPlatform)) {
+                    cliUsage("The path is not absolute on the selected environment; use ~/path or <env>:<path>.")
+                }
+                CliMediaTarget(environment.environmentId)
+            }
+        }
+        val bytes = requireFiles().read(source, path, maxBytes.toLong())
+            ?: cliUsage("--file exceeds $maxBytes bytes.")
+        return try {
+            bytes.decodeToString(throwOnInvalidSequence = true)
+        } catch (_: java.nio.charset.CharacterCodingException) {
+            cliUsage("--file must contain valid UTF-8 text.")
+        }
+    }
+
+    private fun isAbsoluteOrHome(path: String, platform: OsPlatform? = null): Boolean =
+        path == "~" || path.startsWith("~/") ||
+            ((platform == null || platform == OsPlatform.Windows) && path.startsWith("~\\")) ||
+            if (platform != null) isAbsolutePathForPlatform(path, platform)
+            else path.startsWith('/') || isAbsolutePathForPlatform(path, OsPlatform.Windows)
+
+    private suspend fun resolveSource(
+        rawPath: String,
+        defaultTarget: suspend (String) -> CliMediaTarget,
+    ): Pair<CliMediaTarget, String> {
         val separator = rawPath.indexOf(':')
         val windowsDrive = separator == 1 && (rawPath[0] in 'A'..'Z' || rawPath[0] in 'a'..'z') &&
             (rawPath.getOrNull(2) == '/' || rawPath.getOrNull(2) == '\\')
         val qualified = separator >= 0 && !windowsDrive && rawPath.take(separator).none { it == '/' || it == '\\' }
-        val (source, path) = if (qualified) {
-            explicitTarget(rawPath.substring(0, separator)) to rawPath.substring(separator + 1)
-        } else target to rawPath
-        if (path.isBlank()) cliUsage("A reference image path must not be blank.")
+        val path = if (qualified) rawPath.substring(separator + 1) else rawPath
+        if (path.isBlank() || '\u0000' in rawPath) cliUsage("A file path must not be blank or contain NUL.")
+        val target = if (qualified) explicitTarget(rawPath.substring(0, separator)) else defaultTarget(path)
+        return target to path
+    }
+
+    public suspend fun readReference(target: CliMediaTarget, rawPath: String, maxBytes: Long): ByteArray {
+        val (source, path) = resolveSource(rawPath) { target }
         return requireFiles().read(source, path, maxBytes)
             ?: cliUsage("Reference images exceed the combined $MaxMediaPayloadBytes-byte limit.")
     }
@@ -67,17 +109,22 @@ public class CliMediaGateway(
     private suspend fun explicitTarget(selector: String): CliMediaTarget {
         val name = selector.trim()
         if (name.isEmpty()) cliUsage("An environment selector must not be blank.")
-        return try {
-            CliMediaTarget(matchEnvironmentSelector(onlineEnvironments(), name).environmentId)
+        val active = backend.getEnvironments().filterNot { it.status == EnvironmentStatus.Revoked }
+        val environment = try {
+            matchEnvironmentSelector(active, name)
         } catch (failure: CliOperationRejected) {
-            throw CliMediaFailure(failure.diagnostic, HttpStatusCode.ServiceUnavailable)
+            cliUsage(failure.diagnostic)
         }
+        if (environment.status != EnvironmentStatus.Online) {
+            throw CliMediaFailure("Execution environment '$name' is offline. Reconnect its daemon or select an online environment.", HttpStatusCode.ServiceUnavailable)
+        }
+        return CliMediaTarget(environment.environmentId)
     }
 
     private suspend fun onlineEnvironments() = backend.getEnvironments().filter { it.status == EnvironmentStatus.Online }
 
     private fun requireFiles(): CliMediaFiles =
-        files ?: throw CliMediaFailure("Daemon media file access is unavailable.", HttpStatusCode.ServiceUnavailable)
+        files ?: throw CliMediaFailure("Daemon file access is unavailable.", HttpStatusCode.ServiceUnavailable)
 }
 
 public class DaemonCliMediaFiles(private val hub: EnvironmentChannel) : CliMediaFiles {
@@ -103,7 +150,21 @@ public class DaemonCliMediaFiles(private val hub: EnvironmentChannel) : CliMedia
 
     private fun <T> RemoteExecutionResult<T>.requireMediaValue(): T = when (this) {
         is RemoteExecutionResult.Success -> value
-        is RemoteExecutionResult.Failure -> throw CliMediaFailure(agentFacingMessage, HttpStatusCode.BadGateway)
+        is RemoteExecutionResult.Failure -> {
+            when ((state as? RemoteCallState.FailedToolError)?.code) {
+                "PROCESS_FD_PATH_UNSUPPORTED" -> throw CliMediaFailure(
+                    "Process file descriptors and process substitution are unsupported. Save the input to a regular file first.",
+                    HttpStatusCode.BadRequest, exitCode = 2,
+                )
+                "NON_REGULAR_FILE_UNSUPPORTED" -> throw CliMediaFailure(
+                    "Input must be a regular file, not a pipe, device or directory.", HttpStatusCode.BadRequest, exitCode = 2,
+                )
+            }
+            if ((state as? RemoteCallState.FailedNotDispatched)?.reason == NotDispatchedReason.EnvironmentOffline) {
+                throw CliMediaFailure("Execution environment '${environmentId.value}' is offline.", HttpStatusCode.ServiceUnavailable)
+            }
+            throw CliMediaFailure(agentFacingMessage, HttpStatusCode.BadGateway)
+        }
     }
 }
 

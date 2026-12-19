@@ -21,6 +21,9 @@ import io.github.stream29.kodex.cli.server.core.CliAgentSnapshot
 import io.github.stream29.kodex.cli.server.core.CliContext
 import io.github.stream29.kodex.cli.server.core.CliCoreBackend
 import io.github.stream29.kodex.cli.server.core.CliEngine
+import io.github.stream29.kodex.cli.server.core.CliMediaGateway
+import io.github.stream29.kodex.cli.server.core.CliMediaFiles
+import io.github.stream29.kodex.cli.server.core.CliMediaTarget
 import io.github.stream29.kodex.cli.server.core.CliHandlers
 import io.github.stream29.kodex.cli.server.core.CliResult
 import io.github.stream29.kodex.cli.server.core.registerCoreSessionAndAgentCommands
@@ -53,24 +56,32 @@ internal val unusedPorts = Proxy.newProxyInstance(
     CliCoreBackend::class.java.classLoader, arrayOf(CliCoreBackend::class.java),
 ) { _, method, _ -> error("Unexpected backend call: ${method.name}") } as CliCoreBackend
 
-internal fun CliCoreBackend.engine() = CliEngine(CliHandlers().apply { registerCoreSessionAndAgentCommands(this@engine) })
+internal fun CliCoreBackend.testMedia(files: Map<String, String>) = CliMediaGateway(this, object : CliMediaFiles {
+    override suspend fun read(target: CliMediaTarget, path: String, maxBytes: Long): ByteArray? =
+        files.getValue(path).encodeToByteArray().takeIf { it.size <= maxBytes }
+    override suspend fun save(target: CliMediaTarget, homeRelativePath: String, bytes: ByteArray): String = error("Unexpected write")
+})
+
+internal fun CliCoreBackend.engine(files: Map<String, String> = emptyMap()) = CliEngine(
+    CliHandlers().apply { registerCoreSessionAndAgentCommands(this@engine) }, testMedia(files),
+)
 
 internal suspend fun CliEngine.runCliText(
-    vararg args: String, caller: AgentId? = null, stdin: String? = null, exit: Int = 0,
+    vararg args: String, caller: AgentId? = null, exit: Int = 0,
 ): String {
     val credential = BusinessCredential(BusinessCredentialKey.Device("test"), null, null) { true }
     val identity = if (caller == null) CallerIdentity.OperatorBearer(credential)
     else CallerIdentity.AgentCli(AgentCliHostKey(caller, "invocation", EnvironmentId("test")), credential)
-    val request = CliInvocation.Command(args.toList(), tty = false, stdin = stdin)
+    val request = CliInvocation.Command(args.toList(), cwd = "/work")
     val result = assertIs<CliResult.Text>(execute(CliContext(identity, request)))
     assertEquals(exit, result.exitCode, result.body)
     return result.body
 }
 
 private suspend fun CliEngine.runCommand(
-    vararg args: String, caller: AgentId? = null, stdin: String? = null, exit: Int = 0,
+    vararg args: String, caller: AgentId? = null, exit: Int = 0,
 ): JsonObject {
-    val body = runCliText(*args, caller = caller, stdin = stdin, exit = exit)
+    val body = runCliText(*args, caller = caller, exit = exit)
     if (exit == 2) return JsonObject(emptyMap())
     val envelope = Json.parseToJsonElement(body).jsonObject
     assertEquals(JsonPrimitive(exit == 0), envelope["ok"])
@@ -99,12 +110,12 @@ val agentCliSpawnTest by testSuite {
                 submitted += agentId to content
                 return TurnControlAccepted(commandId)
             }
-        }.engine()
+        }.engine(mapOf("blank" to " ", "task" to "task"))
         val parent = AgentId(2)
         engine.runCommand("agent", "spawn", "--message=task", caller = parent, exit = 2)
         engine.runCommand("agent", "spawn", "--name=worker", caller = parent, exit = 2)
-        engine.runCommand("agent", "spawn", "--name=worker", "--stdin", caller = parent, stdin = " ", exit = 2)
-        val child = engine.runCommand("agent", "spawn", "--name=worker", "--stdin", caller = parent, stdin = "task")
+        engine.runCommand("agent", "spawn", "--name=worker", "--file=blank", caller = parent, exit = 2)
+        val child = engine.runCommand("agent", "spawn", "--name=worker", "--file=task", caller = parent)
         assertEquals("task", children.single().message)
         assertEquals("worker", children.single().name)
         assertEquals(JsonPrimitive("Subagent"), child["session_type"])

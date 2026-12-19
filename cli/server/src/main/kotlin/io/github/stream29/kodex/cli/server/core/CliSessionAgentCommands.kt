@@ -130,14 +130,8 @@ private fun CliHandlers.registerTerminalCommands(backend: CliCoreBackend) {
     command(CliCommandId.TerminalSpawn) { args ->
         args.operands(0, 1)
         val positional = args.positionals.getOrNull(0)
-        val useStdin = args.flag("--stdin")
-        if (positional != null && useStdin) cliUsage("Cannot combine positional command with --stdin.")
-        val command = when {
-            useStdin -> args.stdin ?: cliUsage("--stdin requires standard input.")
-            positional != null -> positional
-            else -> cliUsage("Provide a command argument or --stdin.")
-        }
-        if (command.isBlank()) cliUsage("Command must not be blank.")
+        if (positional != null && args.hasFile) cliUsage("Cannot combine positional command with --file.")
+        if (positional == null && !args.hasFile) cliUsage("Provide a command argument or --file.")
         val timeoutSeconds = args.option("--timeout")?.let {
             it.toLongOrNull()?.takeIf { v -> v >= 0L } ?: cliUsage("timeout must be non-negative.")
         } ?: 10L
@@ -147,6 +141,8 @@ private fun CliHandlers.registerTerminalCommands(backend: CliCoreBackend) {
         val ttl = args.option("--ttl")?.let {
             it.toLongOrNull()?.takeIf { v -> v > 0L } ?: cliUsage("ttl must be positive.")
         }
+        val command = positional ?: args.readFile()!!
+        if (command.isBlank()) cliUsage("Command must not be blank.")
         val result = backend.spawnEnvironmentTerminal(
             host,
             EnvironmentTerminalSpawnRequest(
@@ -193,15 +189,10 @@ private fun CliHandlers.registerTerminalCommands(backend: CliCoreBackend) {
         args.operands(1, 2)
         val ref = parseTerminalRef(args.operand(0, "terminal-id"))
         val chars = args.positionals.getOrNull(1)
-        val useStdin = args.flag("--stdin")
         val closeInput = args.flag("--eof")
-        if (chars != null && useStdin) cliUsage("Cannot combine positional chars with --stdin.")
-        if (chars == null && !useStdin && !closeInput) cliUsage("Provide positional chars, --stdin, or --eof.")
-        val text = when {
-            useStdin -> args.stdin ?: cliUsage("--stdin requires standard input.")
-            chars != null -> chars
-            else -> ""
-        }
+        if (chars != null && args.hasFile) cliUsage("Cannot combine positional chars with --file.")
+        if (chars == null && !args.hasFile && !closeInput) cliUsage("Provide positional chars, --file, or --eof.")
+        val text = chars ?: args.readFile() ?: ""
         val result = backend.writeEnvironmentTerminal(
             host,
             ref,
@@ -226,6 +217,14 @@ private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
     command(CliCommandId.AskCreate) { args ->
         args.operands(0)
         val target = agentOrDefaultTarget(args)
+        if (args.option("--json") != null && args.hasFile) cliUsage("--json and --file are mutually exclusive.")
+        if (args.option("--json") == null && !args.hasFile) cliUsage("Specify --json or --file.")
+        if (host != null && target != host.agentId) {
+            rejectBusiness(
+                BusinessErrorCode.FORBIDDEN,
+                "An Agent may only create questions for itself; users may only target a root Agent.",
+            )
+        }
         val payload = requireJsonObject(args)
         val parsed = decodeStrictJson(RequestUserInputArgs.serializer(), payload, "Invalid AskUser question JSON.")
         val (created, epoch) = backend.createAskUserWithEpoch(target, parsed, AskUserDeliveryMode.SteerTurn)
@@ -253,6 +252,11 @@ private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
         val expectedEpochValue = rawEpoch.toLongOrNull()?.takeIf { it >= 0L }
             ?: cliUsage("--expected-epoch must be a non-negative integer.")
         val expectedEpoch = RevertClock(expectedEpochValue)
+        if (args.option("--json") != null && args.hasFile) cliUsage("--json and --file are mutually exclusive.")
+        if (args.option("--json") == null && !args.hasFile) cliUsage("Specify --json or --file.")
+        if (host != null && target == host.agentId) {
+            rejectBusiness(BusinessErrorCode.FORBIDDEN, "An Agent cannot answer its own question.")
+        }
         val payload = requireJsonObject(args)
         val response = decodeStrictJson(RequestUserInputResponse.serializer(), payload, "Invalid AskUser answer JSON.")
         executeSessionAgentEnvelope(agentId = target, initialPhase = "answer") {
@@ -300,9 +304,9 @@ private fun CliHandlers.registerScheduleCommands(backend: CliCoreBackend) {
     command(CliCommandId.ScheduleCreate) { args ->
         args.operands(0)
         val description = args.scheduleDescription() ?: cliUsage("Missing required --description.")
-        val message = args.scheduleMessage() ?: cliUsage("Specify --message or --stdin.")
         val trigger = parseScheduleTrigger(args) ?: cliUsage("Specify --delay-seconds, --at or --cron.")
         val target = agentOrDefaultTarget(args)
+        val message = args.scheduleMessage() ?: cliUsage("Specify --message or --file.")
         val created = withRootScheduleTarget(target) {
             backend.createSchedule(target, trigger, description, message)
         }
@@ -329,13 +333,13 @@ private fun CliHandlers.registerScheduleCommands(backend: CliCoreBackend) {
         args.operands(1)
         val scheduleId = args.operand(0, "schedule-id").toLongOrNull() ?: cliUsage("Invalid schedule-id.")
         val description = args.scheduleDescription()
-        val message = args.scheduleMessage()
         val enabled = args.option("--enabled")?.let {
             it.toBooleanStrictOrNull() ?: cliUsage("--enabled must be true or false.")
         }
         val trigger = parseScheduleTrigger(args)
+        val message = args.scheduleMessage()
         if (description == null && message == null && enabled == null && trigger == null) {
-            cliUsage("Specify --description, --message, --stdin, --enabled or a trigger.")
+            cliUsage("Specify --description, --message, --file, --enabled or a trigger.")
         }
         cliJson(ScheduleRecord.serializer(), backend.updateSchedule(scheduleId, trigger, description, message, enabled))
     }
@@ -357,19 +361,24 @@ private fun CliHandlers.registerSearchCommands(backend: CliCoreBackend) {
         val recency = args.option("--recency")?.let {
             it.toLongOrNull()?.takeIf { v -> v >= 0L } ?: cliUsage("Recency days must be non-negative.")
         }
-        val rawPayload = args.textInput("--json", required = false)
         if ((domains.isNotEmpty() || recency != null) && queries.isEmpty()) {
             cliUsage("--domain and --recency require at least one -q/--query.")
         }
-        if (queries.isNotEmpty() == (rawPayload != null)) {
-            cliUsage("Provide either -q/--query or (--json / --stdin).")
+        val hasInlineJson = args.option("--json") != null
+        if (hasInlineJson && args.hasFile) {
+            cliUsage("--json and --file are mutually exclusive.")
         }
+        val hasJsonSource = hasInlineJson || args.hasFile
+        if (queries.isNotEmpty() == hasJsonSource) {
+            cliUsage("Provide either -q/--query or (--json / --file).")
+        }
+        val target = optionalAgentTarget(args)
+        val rawPayload = args.textInput("--json", required = false)
         val commands = if (rawPayload != null) {
             decodeStrictJson(SearchCommands.serializer(), rawPayload, "Invalid SearchCommands JSON.")
         } else {
             SearchCommands(searchQuery = queries.map { SearchQuery(q = it, recency = recency, domains = domains.ifEmpty { null }) })
         }
-        val target = optionalAgentTarget(args)
         val response = backend.runWebSearch(target, commands)
         CliResult.Text(if (response.output.endsWith('\n')) response.output else response.output + "\n")
     }
@@ -548,7 +557,7 @@ private fun CliArguments.scheduleDescription(): String? = option("--description"
     if (it.isBlank()) cliUsage("--description must not be blank.")
 }
 
-private fun CliArguments.scheduleMessage(): String? = textInput(required = false)?.also {
+private suspend fun CliArguments.scheduleMessage(): String? = textInput(required = false)?.also {
     if (it.isBlank()) cliUsage("Schedule message must not be blank.")
 }
 
@@ -556,6 +565,9 @@ private fun parseScheduleTrigger(args: CliArguments): ScheduleTriggerSpec? {
     val delayRaw = args.option("--delay-seconds")
     val atRaw = args.option("--at")
     val cronRaw = args.option("--cron")
+    if (listOf(delayRaw, atRaw, cronRaw).count { it != null } > 1) {
+        cliUsage("--delay-seconds, --at, and --cron are mutually exclusive.")
+    }
     return when {
         delayRaw != null -> {
             val seconds = delayRaw.toLongOrNull()?.takeIf { it > 0L }
@@ -590,7 +602,7 @@ internal fun parseKeyValueOption(raw: String): Pair<String, String> {
     return raw.substring(0, separator) to raw.substring(separator + 1)
 }
 
-internal fun requireJsonObject(args: CliArguments): JsonObject {
+internal suspend fun requireJsonObject(args: CliArguments): JsonObject {
     val element = args.jsonInput(required = true)!!
     return element as? JsonObject ?: cliUsage("Expected a JSON object.")
 }
@@ -642,6 +654,8 @@ internal suspend fun CliContext.executeSessionAgentEnvelope(
         cliJson(CliOperationEnvelope.serializer(), CliOperationEnvelope(ok = true, result = result), status = successStatus)
     } catch (cancelled: CancellationException) {
         throw cancelled
+    } catch (file: CliMediaFailure) {
+        throw file
     } catch (usage: CliUsageException) {
         throw usage
     } catch (rejected: CliOperationRejected) {

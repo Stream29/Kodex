@@ -89,16 +89,14 @@ public actual fun KodexAgentStorage.historyReadInstruction(
     Recover the current task, requirements and last results from Kodex history before continuing.
     Previous tool results are facts; never rerun a tool just to reconstruct its output.
     Use spawn_terminal to run:
-    kodex agent sql --stdin <<'SQL'
-    SELECT c.commit_index,c.ordinal,c.type,left(c.payload_json,240) AS preview
+    kodex agent sql --query "SELECT c.commit_index,c.ordinal,c.type,left(c.payload_json,240) AS preview
     FROM agent_commits c JOIN agents a USING(agent_id)
     WHERE c.agent_id=${checkNotNull(agentId).value} AND a.revert_clock=${expectedRevertClock.value}
       AND (c.commit_index,c.ordinal)<(${through.index},${through.ordinal})
       AND (c.commit_index,c.ordinal)>(-1,-1)
       AND c.type NOT IN ('settings_snapshot','unstable_snapshot','continuation','continuation_invalid',
                          'switch_boundary','switch_handoff','reasoning','ask_user_snapshot')
-    ORDER BY c.commit_index,c.ordinal LIMIT 30;
-    SQL
+    ORDER BY c.commit_index,c.ordinal LIMIT 30;"
     Page from the last returned pair instead of (-1,-1); check truncated. For exact bodies use
     substr(c.payload_json,1,8192) at a single pair, advancing the offset with the same agent and
     generation filters. If history is missing, check revert_clock; report changed or inaccessible

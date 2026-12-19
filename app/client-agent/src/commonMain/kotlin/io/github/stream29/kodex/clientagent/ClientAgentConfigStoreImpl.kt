@@ -52,7 +52,7 @@ public actual fun defaultKodexAuthFile(
 
 public actual object ClientAgentConfigStore {
     public actual suspend fun resolveAuthPath(path: Path, fileSystem: CoroutineFileSystem): Path =
-        fileSystem.resolve(path)
+        fileSystem.run { checkAuthEntry(path); resolve(path) }
 
     public actual suspend fun load(path: Path): ClientAgentConfig =
         loadFromFileSystem(path, SystemCoroutineFileSystem)
@@ -65,8 +65,8 @@ public actual object ClientAgentConfigStore {
         saveEnrolledToFileSystem(path, config, clientToken, SystemCoroutineFileSystem)
     }
 
-    public actual suspend fun loadAuth(path: Path): KodexAuthSnapshot? =
-        loadAuthFromFileSystem(path, SystemCoroutineFileSystem)
+    public actual suspend fun loadAuth(path: Path, fileSystem: CoroutineFileSystem): KodexAuthSnapshot? =
+        loadAuthFromFileSystem(path, fileSystem)
 
     public actual fun decodeAuth(yamlText: String, sourcePath: Path?): KodexAuthSnapshot {
         if (yamlText.isBlank()) return KodexAuthSnapshot()
@@ -218,8 +218,8 @@ public actual object ClientAgentConfigStore {
         path: Path,
         fileSystem: CoroutineFileSystem,
     ): KodexAuthSnapshot? {
-        if (fileSystem.fingerprintOrNull(path) == null) return null
-        return decodeAuth(fileSystem.readString(path), path).also { snapshot ->
+        val text = fileSystem.readAuthOrNull(path) ?: return null
+        return decodeAuth(text, path).also { snapshot ->
             val url = snapshot.backendUrl
             if (url != null) normalizeAuthEndpoint(url, path)
             require(snapshot.clientToken == null || url != null) { "Missing 'backend_url' in $path." }
@@ -230,8 +230,8 @@ public actual object ClientAgentConfigStore {
         path: Path,
         fileSystem: CoroutineFileSystem,
     ): ClientAgentConfig {
-        val snapshot = decodeAuth(fileSystem.readString(path), path)
-        return snapshot.daemon ?: throw IllegalStateException(
+        val snapshot = loadAuthFromFileSystem(path, fileSystem)
+        return snapshot?.daemon ?: throw IllegalStateException(
             "Daemon configuration is missing in $path. Use the environment's /connect.sh command or `kodex daemon enroll`.",
         )
     }
@@ -294,6 +294,7 @@ private suspend fun <T> withAuthTransaction(
     createParent: Boolean,
     block: suspend (Path) -> T,
 ): T? {
+    fileSystem.checkAuthEntry(path)
     val parent = path.parent ?: Path(".")
     if (createParent) fileSystem.createDirectories(parent)
     else if (fileSystem.fingerprintOrNull(parent) == null) return null

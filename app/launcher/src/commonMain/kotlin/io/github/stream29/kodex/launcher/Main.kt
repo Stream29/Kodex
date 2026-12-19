@@ -11,6 +11,7 @@ import io.github.stream29.kodex.utils.osenvironment.handoffProcess
 import io.github.stream29.kodex.utils.osenvironment.requireUserHomeDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.io.files.Path
 import kotlin.system.exitProcess
 import kotlin.time.Clock
 
@@ -19,9 +20,9 @@ internal data class LauncherPlatform(val target: String, val windows: Boolean) {
 }
 
 private val ReleaseVersion = Regex("[0-9A-Za-z][0-9A-Za-z._-]{0,63}")
-private const val FirstRunHelp =
+internal const val FirstRunHelp: String =
     "No Kodex core is cached. Set KODEX_BACKEND_URL, run 'kodex config login --backend-url <url>' " +
-        "or 'kodex tui --backend-url <url>', or use the backend's connect script."
+        "or 'kodex launcher update --backend-url <url>', or use the backend's connect script."
 
 public actual fun main(args: Array<String>) {
     val result = try {
@@ -35,54 +36,91 @@ public actual fun main(args: Array<String>) {
     exitProcess(result)
 }
 
-private fun runLauncher(args: List<String>): Int {
-    val platform = launcherPlatform()
-    val options = LauncherOptions(args, ::environmentVariable, ::requireUserHomeDirectory)
+internal fun runLauncher(
+    args: List<String>,
+    platform: LauncherPlatform = launcherPlatform(),
+    env: (String) -> String? = ::environmentVariable,
+    home: () -> Path = ::requireUserHomeDirectory,
+    readText: (Path) -> String? = ::launcherReadText,
+    stdout: (String) -> Unit = ::println,
+    stderr: (String) -> Unit = ::launcherStderr,
+    ownExecutablePath: () -> String? = ::currentNativeExecutablePath,
+    handoff: (String, List<String>, Map<String, String?>) -> Int = ::handoffProcess,
+    refresh: suspend (
+        cache: LauncherCache,
+        platform: LauncherPlatform,
+        backend: String,
+        cached: BackendCore?,
+        force: Boolean,
+    ) -> BackendCore = { cache, targetPlatform, backend, cached, force ->
+        LauncherHttp().use { refreshCore(it, cache, targetPlatform, backend, cached, force) }
+    },
+): Int {
+    rootOptionRejectionMessage(args)?.let { message ->
+        stderr(message)
+        return 2
+    }
+    val options = LauncherOptions(args, env, home, readText)
+    when (val subcommand = options.subcommand) {
+        is LauncherSubcommand.Help -> {
+            stdout(subcommand.text)
+            return 0
+        }
+        is LauncherSubcommand.UsageError -> {
+            stderr(subcommand.message)
+            return 2
+        }
+        LauncherSubcommand.Clean -> {
+            LauncherCache(options.cacheRoot(platform.windows), platform.coreName).clean()
+            return 0
+        }
+        LauncherSubcommand.Status -> {
+            val cache = LauncherCache(options.cacheRoot(platform.windows), platform.coreName)
+            val backend = options.backendUrl()
+            val previous = cache.cached(backend)
+            stdout("Kodex launcher $GeneratedKodexApplicationVersion (${platform.target})")
+            stdout("cache: ${cache.root}")
+            stdout("backend_url: ${backend ?: "(not configured)"}")
+            stdout("core_sha256: ${previous?.takeIf { backend != null }?.sha256 ?: "(none)"}")
+            stdout("cached: ${cache.versions().joinToString(", ").ifEmpty { "(none)" }}")
+            return 0
+        }
+        is LauncherSubcommand.Update, null -> Unit
+    }
+
     val cache = LauncherCache(options.cacheRoot(platform.windows), platform.coreName)
-    if (options.action == "clean") {
-        cache.clean()
-        return 0
-    }
-    if (options.action != null && options.action !in listOf("status", "update")) {
-        println("Usage: kodex launcher status | update [--backend-url <url>] | clean")
-        return if (options.action == "--help") 0 else 1
-    }
     val backend = options.backendUrl()
     val previous = cache.cached(backend)
-    if (options.action == "status") {
-        println("Kodex launcher $GeneratedKodexApplicationVersion (${platform.target})")
-        println("cache: ${cache.root}")
-        println("backend_url: ${backend ?: "(not configured)"}")
-        println("core_sha256: ${previous?.takeIf { backend != null }?.sha256 ?: "(none)"}")
-        println("cached: ${cache.versions().joinToString(", ").ifEmpty { "(none)" }}")
+    if (!options.force && previous == null && isRootHelpInvocation(args)) {
+        stdout(FirstRunHelp)
         return 0
     }
     if (backend == null && (previous == null || options.force)) {
-        if (args == listOf("--help")) println(FirstRunHelp) else launcherStderr(FirstRunHelp)
-        return if (args == listOf("--help")) 0 else 1
+        stderr(FirstRunHelp)
+        return 1
     }
     val selected = if (backend != null && (options.force || options.autoUpdate && (options.interactive || previous == null))) {
         try {
-            runBlocking { LauncherHttp().use { refreshCore(it, cache, platform, backend, previous, options.force) } }
+            runBlocking { refresh(cache, platform, backend, previous, options.force) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             if (previous == null || options.force) throw failure
             if (failure !is ManifestUnavailable || !failure.silentWithCache) {
-                launcherStderr("Kodex launcher: ${failure.message ?: "update failed"} Using cached core.")
+                stderr("Kodex launcher: ${failure.message ?: "update failed"} Using cached core.")
             }
             previous
         }
     } else {
         previous ?: error("No core is cached for this backend. Run 'kodex launcher update' to download it.")
     }
-    if (options.action == "update") {
-        println("${selected.version} ${selected.sha256}")
+    if (options.subcommand is LauncherSubcommand.Update) {
+        stdout("${selected.version} ${selected.sha256}")
         return 0
     }
 
-    val ownPath = currentNativeExecutablePath() ?: error("Could not resolve the launcher executable path.")
-    fun handoff(entry: BackendCore): Int = handoffProcess(
+    val ownPath = ownExecutablePath() ?: error("Could not resolve the launcher executable path.")
+    fun launch(entry: BackendCore): Int = handoff(
         cache.binary(entry.sha256).toString(),
         args,
         mapOf(
@@ -95,16 +133,16 @@ private fun runLauncher(args: List<String>): Int {
     )
 
     return try {
-        handoff(selected)
+        launch(selected)
     } catch (failure: ProcessHandoffException) {
         val diagnostic = "Could not launch ${cache.binary(selected.sha256)} (SHA-256 ${selected.sha256}, " +
             "OS error ${failure.platformError}). Check file permissions or quarantine."
         if (!platform.windows || previous == null || previous.sha256 == selected.sha256 ||
             previous.businessProtocol != selected.businessProtocol || !cache.hasBinary(previous)
         ) error(diagnostic)
-        launcherStderr("Kodex launcher: $diagnostic Trying the previous cached core.")
+        stderr("Kodex launcher: $diagnostic Trying the previous cached core.")
         runCatching { cache.rollback(selected, previous) }
-        handoff(previous)
+        launch(previous)
     }
 }
 

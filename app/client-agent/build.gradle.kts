@@ -1,6 +1,8 @@
 @file:OptIn(org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi::class)
 
 import org.jetbrains.kotlin.gradle.plugin.KotlinHierarchyTemplate
+import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
+import org.jetbrains.kotlin.konan.target.Family
 
 plugins {
     id("kodex.spec-api-module")
@@ -21,6 +23,16 @@ kotlin {
                     withMacosArm64()
                 }
             }
+        }
+    }
+    targets.withType<KotlinNativeTarget>().configureEach {
+        compilations.getByName("main").cinterops.create("regular") {
+            definitionFile.set(project.file("src/nativeInterop/cinterop/regular.def"))
+            val include = project.layout.settingsDirectory.dir("app/native/include").asFile
+            includeDirs(include)
+            compilerOpts("-I${include.absolutePath}")
+            if (konanTarget.family == Family.LINUX) compilerOpts("-D_GNU_SOURCE")
+            if (konanTarget.family == Family.MINGW) compilerOpts("-D_WIN32_WINNT=0x0600")
         }
     }
     sourceSets {

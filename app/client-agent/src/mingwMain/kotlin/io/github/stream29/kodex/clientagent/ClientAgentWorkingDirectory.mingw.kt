@@ -9,6 +9,8 @@ import kotlinx.io.IOException
 import kotlinx.io.files.FileMetadata
 import kotlinx.io.files.Path
 import platform.windows.BY_HANDLE_FILE_INFORMATION
+import platform.windows.GetFileType
+import platform.windows.FILE_TYPE_DISK
 import platform.windows.CloseHandle
 import platform.windows.CreateFileW
 import platform.windows.ERROR_DIRECTORY
@@ -41,6 +43,7 @@ internal actual fun hostContextMetadataOrNull(path: Path): FileMetadata? = memSc
         throw IOException("Could not inspect '$path' (Windows error $code)")
     }
     try {
+        if (GetFileType(handle) != FILE_TYPE_DISK.toUInt()) return@memScoped FileMetadata(false, false, 0L)
         val info = alloc<BY_HANDLE_FILE_INFORMATION>()
         if (GetFileInformationByHandle(handle, info.ptr) == 0) {
             throw IOException("Could not inspect '$path' (Windows error ${GetLastError()})")

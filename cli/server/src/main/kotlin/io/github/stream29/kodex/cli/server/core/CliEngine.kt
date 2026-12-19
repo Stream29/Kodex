@@ -86,7 +86,7 @@ internal fun cliUsage(message: String): Nothing = throw CliUsageException(messag
 
 internal class CliArguments internal constructor(
     private val parsed: ContractArguments,
-    val stdin: String?,
+    private val read: suspend (path: String, maxBytes: Int) -> String,
 ) {
     val positionals: List<String> get() = parsed.positionals
     fun option(name: String): String? = parsed.option(name)
@@ -101,16 +101,19 @@ internal class CliArguments internal constructor(
         }
     }
 
-    fun textInput(option: String = "--message", required: Boolean = true): String? {
+    val hasFile: Boolean get() = option("--file") != null
+
+    suspend fun readFile(maxBytes: Int = 1024 * 1024): String? = option("--file")?.let { read(it, maxBytes) }
+
+    suspend fun textInput(option: String = "--message", required: Boolean = true, maxBytes: Int = 1024 * 1024): String? {
         val inline = option(option)
-        val useStdin = flag("--stdin")
-        if (inline != null && useStdin) cliUsage("$option and --stdin are mutually exclusive.")
-        val value = if (useStdin) stdin ?: cliUsage("--stdin requires standard input.") else inline
-        if (value == null && required) cliUsage("Specify $option or --stdin.")
+        if (inline != null && hasFile) cliUsage("$option and --file are mutually exclusive.")
+        val value = inline ?: readFile(maxBytes)
+        if (value == null && required) cliUsage("Specify $option or --file.")
         return value
     }
 
-    fun jsonInput(required: Boolean = true): JsonElement? = textInput("--json", required)?.let {
+    suspend fun jsonInput(required: Boolean = true): JsonElement? = textInput("--json", required)?.let {
         try {
             Json.parseToJsonElement(it)
         } catch (_: IllegalArgumentException) {
@@ -121,7 +124,7 @@ internal class CliArguments internal constructor(
 
 internal typealias CliHandler = suspend CliContext.(CliArguments) -> CliResult
 
-/** Execution bindings only. Command paths, options, help and stdin policy belong to CliContract. */
+/** Execution bindings only. Command paths, options, and help belong to CliContract. */
 public class CliHandlers {
     private val commands = mutableMapOf<CliCommandId, CliHandler>()
     internal var followTerminal: CliHandler? = null
@@ -158,18 +161,15 @@ public class CliHandlers {
 public class CliEngine internal constructor(
     private val handlers: CliHandlers,
     private val dynamic: CliDynamicMcpCommands?,
+    private val media: CliMediaGateway?,
 ) {
-    public constructor(handlers: CliHandlers) : this(handlers, null)
+    public constructor(handlers: CliHandlers, media: CliMediaGateway? = null) : this(handlers, null, media)
 
     public suspend fun execute(context: CliContext): CliResult = try {
         context.withVerifiedCaller {
             when (val invocation = context.request) {
                 is CliInvocation.Command -> executeCommand(context, invocation)
                 is CliInvocation.Resume -> handlers.resume(context, invocation.cursor)
-                CliInvocation.DiscoverDynamicCommands -> {
-                    val commands = dynamic?.discover().orEmpty().map { CliDynamicCommand(it.name, it.summary) }
-                    CliResult.Text(CliWireProtocol.encodeDynamicCommands(commands) + "\n")
-                }
             }
         }
     } catch (failure: CliUsageException) {
@@ -193,17 +193,10 @@ public class CliEngine internal constructor(
                 ?: CliResult.Text(parsed.text.withFinalNewline())
             is CliParseResult.UsageError -> CliResult.Text(parsed.text.withFinalNewline(), exitCode = parsed.exitCode)
             is CliParseResult.ParsedCommand -> {
-                if (parsed.backend != null) cliUsage("Connection options are not accepted in /cli argv.")
-                val stdin = parsed.stdinSpec?.let { spec ->
-                    val value = invocation.stdin ?: cliUsage("--stdin requires standard input.")
-                    val isStructuredSql = (parsed.command as? CliCommand.Static)?.id == CliCommandId.AgentSql
-                    val limit = if (isStructuredSql) CliWireProtocol.MaxStdinBytes else spec.maxBytes
-                    if (value.encodeToByteArray().size > limit) {
-                        cliUsage("--stdin exceeds $limit UTF-8 bytes.")
-                    }
-                    value
+                val args = CliArguments(parsed.arguments) { path, maxBytes ->
+                    val gateway = media ?: throw CliMediaFailure("Daemon file access is unavailable.", HttpStatusCode.ServiceUnavailable)
+                    gateway.readText(context.host?.environmentId, invocation.cwd, path, maxBytes)
                 }
-                val args = CliArguments(parsed.arguments, stdin)
                 when (val command = parsed.command) {
                     is CliCommand.Static -> {
                         if (command.namespace != CliNamespace.RemoteStatic) cliUsage("This command runs locally.")

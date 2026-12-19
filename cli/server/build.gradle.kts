@@ -1,10 +1,11 @@
 plugins {
     id("kodex.jvm")
+    id("kodex.jvm-tests")
     alias(libs.plugins.kotlin.serialization)
 }
 
 dependencies {
-    api(project(":cli-contract"))
+    implementation(libs.clikt.core)
     api(project(":app-rpc-protocol"))
     api(project(":rpc-models"))
     api(project(":eventbus-contract"))

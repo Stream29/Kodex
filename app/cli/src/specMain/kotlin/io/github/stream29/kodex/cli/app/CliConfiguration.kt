@@ -8,21 +8,6 @@ public const val KodexBackendTokenEnvironmentVariable: String = "KODEX_BACKEND_T
 public const val KodexAuthConfigEnvironmentVariable: String = "KODEX_AUTH_CONFIG"
 public const val DefaultAuthConfigFileName: String = "auth.yml"
 
-/** Explicit Cloud Backend connection overrides (`--backend-url` / `--token`). */
-public data class CliBackendTarget(
-    public val backendUrl: String? = null,
-    public val token: String? = null,
-) {
-    init {
-        require(backendUrl != null || token != null)
-        if (backendUrl != null) parseCloudBackendUrl(backendUrl)
-        if (token != null) validateBackendTokenValue(token)
-    }
-
-    override fun toString(): String =
-        "CliBackendTarget(backendUrl=$backendUrl, token=${if (token != null) "<redacted>" else "null"})"
-}
-
 /** Validates and normalizes a Cloud Backend HTTP(S) base URL. */
 public expect fun parseCloudBackendUrl(value: String): String
 

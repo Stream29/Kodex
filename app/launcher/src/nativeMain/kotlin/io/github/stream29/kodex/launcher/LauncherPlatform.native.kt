@@ -6,6 +6,14 @@ import io.github.stream29.kodex.launcher.cacheinterop.kodex_launcher_cache_lock
 import io.github.stream29.kodex.launcher.cacheinterop.kodex_launcher_cache_unlock
 import io.github.stream29.kodex.launcher.cacheinterop.kodex_launcher_make_executable
 import io.github.stream29.kodex.launcher.cacheinterop.kodex_launcher_process_exists
+import io.github.stream29.kodex.launcher.cacheinterop.kodex_launcher_read_regular_file
+import kotlinx.cinterop.IntVar
+import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.alloc
+import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.ptr
+import kotlinx.cinterop.usePinned
+import kotlinx.cinterop.value
 import kotlinx.io.files.Path
 import platform.posix.fputs
 import platform.posix.stderr
@@ -25,6 +33,31 @@ internal actual fun launcherPlatform(): LauncherPlatform {
 
 internal actual fun launcherStderr(message: String) {
     fputs("$message\n", stderr)
+}
+
+internal actual fun launcherReadText(path: Path): String? = memScoped {
+    val buffer = ByteArray(MaxLauncherTextBytes)
+    val size = alloc<IntVar>()
+    val status = buffer.usePinned { pinned ->
+        kodex_launcher_read_regular_file(
+            path.toString(),
+            pinned.addressOf(0),
+            MaxLauncherTextBytes,
+            size.ptr,
+        )
+    }
+    when (status) {
+        0 -> try {
+            buffer.decodeToString(startIndex = 0, endIndex = size.value, throwOnInvalidSequence = true)
+        } catch (_: CharacterCodingException) {
+            error("Launcher configuration $path is not valid UTF-8.")
+        }
+        -1 -> null
+        -2 -> error("Process file descriptor paths are not supported for launcher configuration: $path.")
+        -3 -> error("Launcher configuration must be a regular file: $path.")
+        -5 -> error("Launcher configuration is too large.")
+        else -> error("Could not read launcher configuration: $path.")
+    }
 }
 
 internal actual fun makeLauncherCoreExecutable(path: Path) {

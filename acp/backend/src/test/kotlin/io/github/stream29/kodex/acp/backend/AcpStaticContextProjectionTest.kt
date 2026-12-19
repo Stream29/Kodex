@@ -6,10 +6,13 @@ import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillScope
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillSource
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import kotlinx.io.files.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class AcpStaticContextProjectionTest {
     @Test
@@ -41,5 +44,26 @@ class AcpStaticContextProjectionTest {
         assertFalse("demo-skill" in rendered)
         assertFalse("<current_date>" in rendered)
         assertFalse("<shells>" in rendered)
+    }
+
+    @Test
+    fun historyReadInstructionUsesAgentSqlQueryWithoutStdin() {
+        val instruction = renderAcpHistoryReadInstruction(
+            agentId = AgentId(42),
+            upperBoundIndex = 9,
+            expectedRevertClock = RevertClock(3L),
+        )
+        assertTrue("kodex agent sql --query \"" in instruction)
+        assertFalse("--stdin" in instruction)
+        assertTrue("c.agent_id = 42 AND a.revert_clock = 3" in instruction)
+        assertTrue("c.commit_index <= 9" in instruction)
+    }
+
+    @Test
+    fun systemPromptAppendUsesCliFileAndSqlQueryWithoutStdin() {
+        val rendered = renderAcpSystemPromptAppend(listOf(1))
+        assertFalse("--stdin" in rendered)
+        assertTrue("--file [<env>:]<path>" in rendered)
+        assertTrue("kodex agent sql (--schema | --query <SQL> | --file [<env>:]<path>)" in rendered)
     }
 }

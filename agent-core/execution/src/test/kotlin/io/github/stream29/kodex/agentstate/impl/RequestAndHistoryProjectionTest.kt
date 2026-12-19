@@ -2,16 +2,31 @@ package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
+import io.github.stream29.kodex.agentstate.contract.GeminiExecutionTarget
+import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
+import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
+import io.github.stream29.kodex.agentstate.contract.SwitchReplaySelection
+import io.github.stream29.kodex.agentstate.contract.SwitchReplaySource
+import io.github.stream29.kodex.agentstate.test.OfflineModelClient
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalTools
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Instant
 
 val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     test("request projection routes replay and continuation to the same thread/window and preserves promptCacheKey overrides") {
@@ -74,6 +89,84 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         val spawnProjected = ModelHistoryProjection().project(listOf(decoded))
         assertEquals("spawn_terminal", assertIs<ResponseItem.FunctionCall>(spawnProjected[0]).name)
         assertEquals(historical.callId, assertIs<ResponseItem.FunctionCallOutput>(spawnProjected[1]).callId)
+    }
+
+    test("Responses and Gemini ReadHistory checkpoints reference kodex agent sql --query without --stdin") {
+        val stamp = Instant.parse("2026-12-19T00:00:00Z")
+        val responsesSettings = testResponsesSettings()
+        val storage = InMemoryKodexAgentStorage(responsesSettings, agentId = AgentId(42))
+        val (_, turn1) = storage.beginTurn()
+        storage.commitIfAt(
+            turn1.revertClock, turn1.turnClock, turn1.mainTrackIndex,
+            listOf(StableUserMessage(listOf(ContentItem.InputText("x".repeat(40_000))))), stamp,
+        )
+        storage.stopTurn(turn1.turnClock)
+        val (_, turn2) = storage.beginTurn()
+        val through = storage.commitIfAt(
+            turn2.revertClock, turn2.turnClock, turn2.mainTrackIndex,
+            listOf(StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer)), stamp,
+        )
+        storage.stopTurn(turn2.turnClock)
+
+        val head = storage.currentHead()
+        val persisted = storage.getCommitsIn(0..through, AgentCommitType.CleanEventTypes, head.revertClock)
+        val replay = SwitchReplayInput(
+            window = persisted.map { it.commit },
+            persisted = persisted,
+            source = SwitchReplaySource(storage, through, head.revertClock) {},
+            validateTurnPrefix = false,
+        )
+
+        val responsesTarget = ProviderExecutionTarget(
+            providerId = "test-provider",
+            target = ProviderTarget("https://example.invalid", "test-token"),
+            compactionMode = ResponsesCompactionMode.Disabled,
+        )
+        val responsesCodec = ResponsesSwitchCodec(
+            providerResolver = { responsesTarget },
+            contextBudgetTokens = { _, _ -> 3_000L },
+            client = OfflineModelClient,
+            tools = listOf(SpawnTerminalTools.spec),
+            prefix = { emptyList() },
+            deliveredPrefix = { null },
+        )
+        val responsesSelection = assertIs<SwitchReplaySelection>(
+            responsesCodec.validateReplay(
+                replay = replay,
+                target = SwitchLlmRequest(responsesSettings.cwd, responsesSettings.runner.providerConfig),
+                targetSettings = responsesSettings,
+                nativeCheckpointProviderId = null,
+            ),
+        )
+        assertEquals(SwitchMode.ReadHistory, responsesSelection.handoff?.mode)
+        val responsesSummary = assertIs<StableSummaryCompaction>(responsesSelection.checkpoint).summary
+        assertEquals("Read prior work with kodex agent sql --query.", responsesSummary)
+        assertFalse("--stdin" in responsesSummary)
+
+        val geminiConfig = AgentProviderConfig.Gemini(providerId = "gemini", model = OpenAiModelId("gemini-2.5-flash"))
+        val geminiSettings = KodexAgentSettings(
+            cwd = responsesSettings.cwd,
+            runner = AgentRunnerSettings.fresh(geminiConfig),
+            autoCompactionTokenLimit = 3_000L,
+        )
+        val geminiProvider = GeminiLlmProvider(
+            resolveTarget = { GeminiExecutionTarget("gemini", "test-key", store = false) },
+            toolSpecs = listOf(SpawnTerminalTools.spec),
+            prefixSource = AgentContextPrefixSource { _, _ -> error("unexpected prefix resolution") },
+            localTools = testResponsesProvider(OfflineModelClient),
+        )
+        val geminiSelection = assertIs<SwitchReplaySelection>(
+            geminiProvider.switchCodec.validateReplay(
+                replay = replay,
+                target = SwitchLlmRequest(geminiSettings.cwd, geminiConfig),
+                targetSettings = geminiSettings,
+                nativeCheckpointProviderId = null,
+            ),
+        )
+        assertEquals(SwitchMode.ReadHistory, geminiSelection.handoff?.mode)
+        val geminiSummary = assertIs<StableSummaryCompaction>(geminiSelection.checkpoint).summary
+        assertEquals("Read prior work with kodex agent sql --query.", geminiSummary)
+        assertFalse("--stdin" in geminiSummary)
     }
 
 }

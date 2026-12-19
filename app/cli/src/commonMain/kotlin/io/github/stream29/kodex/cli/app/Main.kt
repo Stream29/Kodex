@@ -6,8 +6,6 @@ import io.github.oshai.kotlinlogging.Level
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.cli.contract.CliCommandId
-import io.github.stream29.kodex.cli.contract.CliParseResult
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.ClientAuthClearResult
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
@@ -33,8 +31,8 @@ public actual fun main(args: Array<String>) {
                     env = ::environmentVariable,
                     withInterrupt = ::withCliInterrupt,
                 ),
-            ) { command, stdin ->
-                runLocalCommand(command, stdin, home)
+            ) { command ->
+                runLocalCommand(command, home)
             }
         }
     }
@@ -49,19 +47,18 @@ internal fun initializeCliLogging() {
 }
 
 private suspend fun runLocalCommand(
-    command: CliParseResult.ParsedCommand,
-    stdin: String?,
+    command: LocalCliCommand,
     home: Path,
-): Int = when (command.staticId) {
-    CliCommandId.Tui -> runLocalTui(command.backend.asHttpTarget(), home)
-    CliCommandId.ConfigLogin, CliCommandId.ConfigStatus, CliCommandId.ConfigLogout ->
-        executeCliConfigCommand(command, stdin, defaultHome = { home })
-    CliCommandId.DaemonRegister, CliCommandId.DaemonRun -> executeCliDaemonCommand(command, stdin)
-    CliCommandId.DaemonEnroll -> executeCliDaemonEnrollCommand(command)
-    else -> error("Not a local CLI command: ${command.staticId}")
+): Int = when (command.id) {
+    LocalCliCommandId.Tui -> runLocalTui(home)
+    LocalCliCommandId.ConfigLogin, LocalCliCommandId.ConfigStatus, LocalCliCommandId.ConfigLogout ->
+        executeCliConfigCommand(command, defaultHome = { home })
+    LocalCliCommandId.DaemonRegister, LocalCliCommandId.DaemonRun -> executeCliDaemonCommand(command)
+    LocalCliCommandId.DaemonEnroll -> executeCliDaemonEnrollCommand(command)
+    else -> error("Not a local CLI command: ${command.id}")
 }
 
-private suspend fun runLocalTui(target: CliBackendTarget?, home: Path): Int {
+private suspend fun runLocalTui(home: Path): Int {
     val login = CliCloudLogin()
     val preflight: suspend (String, String) -> Unit = { url, token ->
         retryTuiStartup { preflightCloudBackendSession(url, token) }
@@ -73,7 +70,7 @@ private suspend fun runLocalTui(target: CliBackendTarget?, home: Path): Int {
         var signingInAgain = previous != null
         suspend fun launchTui(): Pair<String, Path>? = withStartupInterrupt { releaseInterrupt ->
             val config = if (previous == null) {
-                resolveTuiCloudBackendConfig(target, home, preflight = preflight, login = login)
+                resolveTuiCloudBackendConfig(home, preflight = preflight, login = login)
             } else {
                 val renewed = signInAfterTuiSignOut(previous.first, previous.second, preflight, login)
                     ?: return@withStartupInterrupt null
@@ -97,7 +94,6 @@ private suspend fun runLocalTui(target: CliBackendTarget?, home: Path): Int {
                             application,
                             localSignInNotice = when (source) {
                                 is CloudCredentialSource.File -> "This TUI uses the saved login shared with the CLI."
-                                CloudCredentialSource.Argument -> "This TUI uses --token. Remove it and restart to stop using this login."
                                 CloudCredentialSource.Environment ->
                                     "This TUI uses $KodexBackendTokenEnvironmentVariable. Unset it and restart to stop using this login."
                                 CloudCredentialSource.Unsaved -> "This login was not saved. Close the TUI to stop using it."

@@ -13,7 +13,7 @@ Give your coding agent this prompt:
 ## Command-line entry points
 
 - `kodex tui` opens the terminal interface and offers sign-in if credentials are missing or rejected. For the graphical interface, open your `kodex-cloud-backend` URL directly in a browser.
-- `kodex config login --backend-url <url>` uses browser approval or a hidden password prompt (`--password`) and saves the client token to unified `~/.kodex/auth.yml` (`0600`, shared across CLI and TUI). `--token` still accepts a preissued credential. `kodex config status` reports the effective configuration without printing tokens; `kodex config logout` clears the client token (deleting `auth.yml` when no daemon section is present).
+- `kodex config login --backend-url <url>` uses browser approval, a hidden password prompt (`--password`), or a regular password file (`--file <path>` with `--username`) and saves the client token to unified `~/.kodex/auth.yml` (`0600`, shared across CLI and TUI). `--token` still accepts a preissued credential. `kodex config status` reports the effective configuration without printing tokens; `kodex config logout` clears the client token (deleting `auth.yml` when no daemon section is present).
 - `kodex daemon register --backend-url <url> --env-id <id> --name <name>` (or `kodex daemon enroll` via `/connect.sh`) saves the `daemon` section (and for `enroll`, its paired 1:1 `client_token`) into `~/.kodex/auth.yml` (`0600`). `kodex daemon run` connects the outbound local execution daemon to `kodex-cloud-backend`.
 - `kodex --help` shows the command tree.
 
@@ -34,7 +34,7 @@ kodex agent list --limit 20
 kodex agent list --parent 12
 kodex agent spawn --root --name 'Build review' --cwd 'workstation:~/project'
 kodex session spawn --cwd 'workstation:~/project'
-printf '%s\n' 'Run the test suite' | kodex agent submit --agent 12 --stdin
+kodex agent submit --agent 12 --file 'workstation:~/prompt.txt'
 kodex agent status --agent 12
 kodex agent read --agent 12 --last 20
 kodex agent rename --agent 12 --name 'Build review'
@@ -42,11 +42,15 @@ kodex agent fork --agent 12
 ```
 
 `agent spawn [--root]` creates a direct child when called inside an Agent invocation
-(`--name` and `--message`/`--stdin` required), or an independent root Session when
-`--root` is passed or outside an Agent invocation (`--name` and `--message`/`--stdin`
+(`--name` and `--message`/`--file` required), or an independent root Session when
+`--root` is passed or outside an Agent invocation (`--name` and `--message`/`--file`
 optional). `session spawn` remains the root-only compatibility entry point. Its receipt
 includes `agent_id`, `root_agent_id`, `parent_agent_id`, and `session_type`. Use the
 Agent ID with `--agent` to manage the Session or Agent.
+Commands that accept `--file [<env>:]<path>` read a regular UTF-8 file from the Daemon
+(inside an Agent invocation, relative paths resolve against the CLI working directory on
+the calling Agent's environment; outside an Agent, pass an absolute path, `~/path`, or
+`<env>:<path>`). Pipes, `/dev/fd`, and process substitution are unsupported.
 `submit` and `resume` return when the backend accepts the work, not when it
 finishes. Inside an Agent shell, `spawn` inherits the calling Session's model
 configuration and, if the execution environment is unchanged, its working directory.
@@ -143,10 +147,10 @@ kodex schedule delete 42
 schedules (enabled schedules sorted by trigger time, followed by paused schedules)
 with session metadata. It cannot be combined with `--agent`.
 For `create` and `list`, pass `--agent` (a non-archived root Session) or use the current Agent.
-`create` requires `--description`, `--message` (or `--stdin`), and one trigger.
+`create` requires `--description`, `--message` (or `--file`), and one trigger.
 An Operator may edit or delete any schedule; a scoped CLI credential may only
 edit or delete schedules for its bound Agent. `schedule update`
-needs at least one field (`--description`, `--message`/`--stdin`, `--enabled true|false`,
+needs at least one field (`--description`, `--message`/`--file`, `--enabled true|false`,
 or a trigger) and leaves omitted fields unchanged. Use exactly one of `--at`
 (an ISO-8601 instant), `--delay-seconds` (a positive number of seconds), and
 `--cron` to replace the trigger. Cron triggers require an explicit timezone prefix
@@ -188,12 +192,14 @@ turn while waiting.
 
 ```sh
 kodex agent sql --schema
-printf '%s\n' 'SELECT root_agent_id, name, cwd_environment, cwd_path FROM session_catalog_view LIMIT 20' | kodex agent sql --stdin
+kodex agent sql --query 'SELECT root_agent_id, name, cwd_environment, cwd_path FROM session_catalog_view LIMIT 20'
+kodex agent sql --file 'workstation:~/query.sql'
 ```
 
-SQL uses the selected local backend and does not take an Agent ID. `--schema`
-lists the public relations, indexes, and example queries. Each call accepts one
-read-only statement, with a one-second execution budget and bounded output.
+SQL uses the selected backend and does not take an Agent ID. `--schema`
+lists the public relations, indexes, and example queries. Pass one read-only
+statement via `--query` or `--file [<env>:]<path>` (up to 64 KiB, regular file only),
+with a one-second execution budget and bounded output.
 Check `truncated` before treating a successful result as complete. Browser
 frontend credentials do not grant SQL access.
 

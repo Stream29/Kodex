@@ -451,7 +451,7 @@ internal class ResponsesSwitchCodec(
             val tokens = cost(listOf(read))
             if (fits(tokens) && smaller(tokens)) {
                 // The preview is a size bound. Only projection knows the branch, generation and actual batch index.
-                return selected(SwitchMode.ReadHistory, read.copy(summary = "Read prior work with kodex agent sql --stdin."))
+                return selected(SwitchMode.ReadHistory, read.copy(summary = "Read prior work with kodex agent sql --query."))
             }
             reasons += "Host history instruction and required input need $tokens tokens; budget is $budget"
         } else if (!canReadHistory) {

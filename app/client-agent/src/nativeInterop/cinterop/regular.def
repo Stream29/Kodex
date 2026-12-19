@@ -1,0 +1,7 @@
+package = io.github.stream29.kodex.clientagent.regular
+---
+#include "kodex_regular.h"
+static inline int agent_process_path(const char *path) { return kodex_process_path(path); }
+static inline int agent_open(const char *path) { return kodex_open_regular(path); }
+static inline int agent_read(int fd, void *buf, int size) { return kodex_regular_read(fd, buf, size); }
+static inline void agent_close(int fd) { kodex_close_regular(fd); }

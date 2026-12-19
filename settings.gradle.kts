@@ -233,7 +233,6 @@ moduleTree("agent-session") {
 }
 
 moduleTree("cli") {
-    module("contract")
     module("server")
 }
 

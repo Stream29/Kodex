@@ -6,14 +6,10 @@ import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliResumeCursor
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
-import io.github.stream29.kodex.cli.contract.CliBackendOptions
-import io.github.stream29.kodex.cli.contract.DynamicMcpCommand
-import io.github.stream29.kodex.cli.contract.StdinSpec
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.expectSuccess
-import io.ktor.client.plugins.timeout
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.accept
 import io.ktor.client.request.header
@@ -28,7 +24,6 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.charsets.MalformedInputException
-import io.ktor.utils.io.readBuffer
 import io.ktor.utils.io.readLineStrict
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -38,9 +33,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.IOException
-import kotlinx.io.readByteArray
 import kotlin.native.OsFamily
 import kotlin.native.Platform
 import kotlin.time.Duration.Companion.milliseconds
@@ -68,25 +61,13 @@ private suspend fun <T> withCliHttpClient(client: HttpClient, block: suspend (Ht
 internal class CliRemote(
     private val protocolVersion: String,
     private val env: (String) -> String?,
-    private val resolveBackend: suspend (CliBackendTarget?) -> CloudBackendConfig = { resolveCloudBackendConfig(it, env) },
+    private val resolveBackend: suspend () -> CloudBackendConfig = { resolveCloudBackendConfig(env) },
     private val newHttpClient: () -> HttpClient = ::newCliHttpClient,
-    private val isTerminal: (hasStdin: Boolean) -> Boolean = ::cliInvocationIsTerminal,
     private val withInterrupt: suspend (suspend () -> Int) -> Int = { it() },
 ) {
-    suspend fun execute(
-        args: List<String>,
-        backend: CliBackendOptions?,
-        stdinSpec: StdinSpec?,
-        readStdin: suspend (StdinSpec) -> String,
-        output: (text: String, error: Boolean) -> Unit,
-    ): Int {
-        val config = resolveBackend(backend.asHttpTarget())
-        val tty = isTerminal(stdinSpec != null)
-        val request = CliInvocation.Command(
-            args = args,
-            tty = tty,
-            stdin = stdinSpec?.let { readStdin(it) },
-        )
+    suspend fun execute(args: List<String>, output: (text: String, error: Boolean) -> Unit): Int {
+        val config = resolveBackend()
+        val request = CliInvocation.Command(args, cliCurrentWorkingDirectory())
         return try {
             withInterrupt {
                 withCliHttpClient(newHttpClient()) { http ->
@@ -94,52 +75,8 @@ internal class CliRemote(
                 }
             }
         } catch (upgrade: CliUpgradeRequired) {
-            currentCoroutineContext()[CliLauncherRecovery]?.retry(config.backendUrl, request.stdin, tty) ?: throw upgrade
+            currentCoroutineContext()[CliLauncherRecovery]?.retry(config.backendUrl) ?: throw upgrade
         }
-    }
-
-    suspend fun discover(backend: CliBackendOptions?): List<DynamicMcpCommand>? =
-        probe(backend) { _, response ->
-            if (response.status != HttpStatusCode.OK || response.headers[CliWireProtocol.ExitCodeHeader] != "0") {
-                return@probe null
-            }
-            val limit = CliWireProtocol.MaxRequestBytes
-            val bytes = response.bodyAsChannel().readBuffer(limit + 1L).readByteArray()
-            if (bytes.size > limit) return@probe null
-            CliWireProtocol.decodeDynamicCommands(bytes.decodeToString(throwOnInvalidSequence = true)).map {
-                DynamicMcpCommand(it.name, it.summary)
-            }
-        }
-
-    suspend fun retryIfOutdated(backend: CliBackendOptions?): Int? {
-        val outdated = probe(backend) { config, response ->
-            config.backendUrl.takeIf { response.status == HttpStatusCode.UpgradeRequired }
-        } ?: return null
-        return currentCoroutineContext()[CliLauncherRecovery]?.retry(outdated)
-    }
-
-    private suspend fun <T> probe(
-        backend: CliBackendOptions?,
-        result: suspend (CloudBackendConfig, HttpResponse) -> T?,
-    ): T? = try {
-        withTimeoutOrNull(DiscoveryTimeoutMillis) {
-            val config = resolveBackend(backend.asHttpTarget())
-            withCliHttpClient(newHttpClient()) { http ->
-                http.preparePost(config.backendUrl + CliEndpointPath) {
-                    cliRequest(config, CliContextHeaders(env), protocolVersion, DiscoverDynamicCommandsPayload)
-                    timeout {
-                        connectTimeoutMillis = DiscoveryTimeoutMillis
-                        requestTimeoutMillis = DiscoveryTimeoutMillis
-                        socketTimeoutMillis = DiscoveryTimeoutMillis
-                    }
-                }.execute { result(config, it) }
-            }
-        }
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (_: Exception) {
-        // Discovery is optional. Unavailable config/transport must not hide offline help/usage.
-        null
     }
 }
 
@@ -149,8 +86,6 @@ internal class CliContextHeaders(env: (String) -> String?) {
 }
 
 private const val CliEndpointPath = BusinessHttpPrefix + CliWireProtocol.Path
-private const val DiscoveryTimeoutMillis = 1_750L
-private val DiscoverDynamicCommandsPayload = CliWireProtocol.encodeRequest(CliInvocation.DiscoverDynamicCommands)
 
 private fun HttpRequestBuilder.cliRequest(
     config: CloudBackendConfig,
@@ -377,7 +312,7 @@ private suspend fun ByteReadChannel.readCliFrame(): CliStreamFrame {
     var hasData = false
     while (true) {
         val line = try {
-            readLineStrict(CliWireProtocol.MaxRequestBytes.toLong())
+            readLineStrict(CliWireProtocol.MaxSseFrameBytes.toLong())
         } catch (failure: IllegalStateException) {
             if (failure is CancellationException || closedCause == null) throw failure
             throw IOException("CLI stream connection closed.", failure)
@@ -391,7 +326,7 @@ private suspend fun ByteReadChannel.readCliFrame(): CliStreamFrame {
             when (field) {
                 "event" -> event = value
                 "data" -> {
-                    require(data.length.toLong() + value.length + 1 <= CliWireProtocol.MaxRequestBytes) {
+                    require(data.length.toLong() + value.length + 1 <= CliWireProtocol.MaxSseFrameBytes) {
                         "CLI stream frame too large"
                     }
                     if (hasData) data.append('\n')

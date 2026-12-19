@@ -7,7 +7,6 @@ import io.github.stream29.kodex.utils.osenvironment.processId
 import kotlinx.io.buffered
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
-import kotlinx.io.readString
 import kotlinx.io.writeString
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -188,14 +187,9 @@ internal class LauncherCache(val root: Path, private val executableName: String)
 private fun temporary(directory: Path, kind: String): Path =
     Path(directory, ".$kind.tmp.${processId()}.${Uuid.random().toHexString()}")
 
-internal fun launcherReadText(path: Path): String? {
-    val fs = SystemFileSystem
-    if (!fs.exists(path)) return null
-    return fs.source(path).buffered().use {
-        check(!it.request(128 * 1024L + 1L)) { "Launcher configuration is too large." }
-        it.readString()
-    }
-}
+internal const val MaxLauncherTextBytes: Int = 128 * 1024
+
+internal expect fun launcherReadText(path: Path): String?
 
 internal expect fun makeLauncherCoreExecutable(path: Path)
 internal expect fun launcherProcessExists(pid: Int): Boolean

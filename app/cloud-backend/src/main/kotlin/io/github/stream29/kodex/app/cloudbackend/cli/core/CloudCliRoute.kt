@@ -21,7 +21,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
 import io.github.stream29.kodex.backend.http.BusinessSseKeepaliveInterval
 import io.github.stream29.kodex.backend.http.BusinessSseWriteTimeout
-import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.ktor.http.ContentType
@@ -136,9 +135,6 @@ internal fun Route.installCloudCliRoute(
                         headers.getAll(CliWireProtocol.InvocationIdHeader)?.singleOrNull(),
                         Throwable::businessDiagnostic, Throwable::forDiagnosticLog,
                     )
-                }
-                if (request is CliInvocation.DiscoverDynamicCommands) {
-                    return@post call.executeCli(context, engine, drain.draining)
                 }
                 return@post drain.serve(call) { call.executeCli(context, engine, drain.draining) }
             }

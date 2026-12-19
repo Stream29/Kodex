@@ -1,7 +1,5 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.cli.contract.CliCommandId
-import io.github.stream29.kodex.cli.contract.CliParseResult
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.ClientAuthClearResult
 import io.github.stream29.kodex.clientagent.ClientAgentDaemonOptions
@@ -57,11 +55,8 @@ internal object ClientConfigStore {
     suspend fun load(
         path: Path,
         fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
-    ): PartialClientConfig {
-        val yamlText = fileSystem.readString(path)
-        if (yamlText.isBlank()) return PartialClientConfig()
-        // The auth store already retains parser kind, field, line and column without the raw YAML.
-        val parsed = ClientAgentConfigStore.decodeAuth(yamlText, path)
+    ): PartialClientConfig? {
+        val parsed = ClientAgentConfigStore.loadAuth(path, fileSystem) ?: return null
         val validatedUrl = parsed.backendUrl?.trim()?.takeIf(String::isNotEmpty)?.let { rawUrl ->
             try {
                 parseCloudBackendUrl(rawUrl)
@@ -92,8 +87,7 @@ internal object ClientConfigStore {
 }
 
 internal suspend fun executeCliConfigCommand(
-    command: CliParseResult.ParsedCommand,
-    stdin: String? = null,
+    command: LocalCliCommand,
     env: (String) -> String? = ::environmentVariable,
     defaultHome: () -> Path = { KodexHome },
     fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
@@ -107,12 +101,12 @@ internal suspend fun executeCliConfigCommand(
     login: CliCloudLogin = CliCloudLogin(),
 ): Int {
     val configPath = resolveClientConfigPath(command.arguments.option("--config"), env, defaultHome)
-    when (command.staticId) {
-        CliCommandId.ConfigLogin -> {
-            val options = command.loginOptions(stdin)
-            val token = command.backend?.token
+    when (command.id) {
+        LocalCliCommandId.ConfigLogin -> {
+            val options = command.loginOptions()
+            val token = command.arguments.option("--token")
             val noVerify = command.arguments.flag("--no-verify")
-            val normalizedUrl = resolveClientLoginBackendUrl(command.backend?.backendUrl, configPath, env, fileSystem)
+            val normalizedUrl = resolveClientLoginBackendUrl(command.arguments.option("--backend-url"), configPath, env, fileSystem)
                 ?: login.promptForBackendUrl(options)
             val allowLoopback = allowCliLoopback(env)
             val validatedToken = token?.also { validateBackendEndpoint(normalizedUrl, allowLoopback) } ?: login.login(
@@ -125,7 +119,7 @@ internal suspend fun executeCliConfigCommand(
                 if (token != null) {
                     withLauncherPreflight(normalizedUrl) { verifyConnection(normalizedUrl, validatedToken) }
                 } else {
-                    // Do not replay device/password sign-in or re-read password stdin.
+                    // Do not replay device/password sign-in or re-read a password file.
                     verifyConnection(normalizedUrl, validatedToken)
                 }
             }
@@ -142,13 +136,13 @@ internal suspend fun executeCliConfigCommand(
                 ),
             )
         }
-        CliCommandId.ConfigStatus -> {
+        LocalCliCommandId.ConfigStatus -> {
             val envUrl = env(KodexBackendUrlEnvironmentVariable)?.trim()?.takeIf(String::isNotEmpty)
                 ?.let(::parseCloudBackendUrl)
             val envToken = env(KodexBackendTokenEnvironmentVariable)?.trim()?.takeIf(String::isNotEmpty)
                 ?.let(::validateBackendTokenValue)
-            val filePresent = fileSystem.exists(configPath)
-            val fileConfig = if (filePresent) ClientConfigStore.load(configPath, fileSystem) else null
+            val fileConfig = ClientConfigStore.load(configPath, fileSystem)
+            val filePresent = fileConfig != null
             val fileUrl = fileConfig?.backendUrl
             val fileToken = fileConfig?.token
 
@@ -184,7 +178,7 @@ internal suspend fun executeCliConfigCommand(
                 ),
             )
         }
-        CliCommandId.ConfigLogout -> {
+        LocalCliCommandId.ConfigLogout -> {
             val removed = ClientAgentConfigStore.clearSavedClientAuth(configPath, fileSystem = fileSystem) ==
                 ClientAuthClearResult.Cleared
             writeStdout(
@@ -198,22 +192,21 @@ internal suspend fun executeCliConfigCommand(
                 ),
             )
         }
-        else -> error("Not a config command: ${command.staticId}")
+        else -> error("Not a config command: ${command.id}")
     }
     return 0
 }
 
 internal suspend fun executeCliDaemonCommand(
-    command: CliParseResult.ParsedCommand,
-    stdin: String? = null,
+    command: LocalCliCommand,
     output: (message: String, error: Boolean) -> Unit = ::printCliMessage,
     env: ((String) -> String?)? = null,
     login: CliCloudLogin = CliCloudLogin(terminal = CliLoginTerminal(write = { output(it, true) })),
 ): Int {
     val args = command.arguments
     val options = ClientAgentDaemonOptions(
-        backendUrl = command.backend?.backendUrl,
-        token = command.backend?.token,
+        backendUrl = command.arguments.option("--backend-url"),
+        token = command.arguments.option("--token"),
         envId = args.option("--env-id"),
         displayName = args.option("--name"),
         expectedBackendInstanceId = args.option("--backend-id"),
@@ -222,9 +215,9 @@ internal suspend fun executeCliDaemonCommand(
         allowInsecureLocal = args.flag("--allow-insecure-local"),
         reconnectDelayMillis = args.option("--reconnect-delay-ms")?.toLong(),
     )
-    return when (command.staticId) {
-        CliCommandId.DaemonRegister -> {
-            val loginOptions = command.loginOptions(stdin)
+    return when (command.id) {
+        LocalCliCommandId.DaemonRegister -> {
+            val loginOptions = command.loginOptions()
             val effectiveEnv = env ?: ::environmentVariable
             val envHasToken = !effectiveEnv("KODEX_AGENT_TOKEN").isNullOrBlank()
             val registration = if (options.token != null || (envHasToken && !loginOptions.requestsPassword)) {
@@ -234,24 +227,24 @@ internal suspend fun executeCliDaemonCommand(
             }
             executeClientAgentRegister(registration, output = output, env = env)
         }
-        CliCommandId.DaemonRun -> executeClientAgentRun(
+        LocalCliCommandId.DaemonRun -> executeClientAgentRun(
             options,
             GeneratedKodexApplicationVersion,
             output = output,
             env = env,
         )
-        else -> error("Not a daemon command: ${command.staticId}")
+        else -> error("Not a daemon command: ${command.id}")
     }
 }
 
 internal suspend fun executeCliDaemonEnrollCommand(
-    command: CliParseResult.ParsedCommand,
+    command: LocalCliCommand,
     output: (message: String, error: Boolean) -> Unit = ::printCliMessage,
     env: ((String) -> String?)? = null,
 ): Int = executeClientAgentEnroll(
     ClientAgentEnrollOptions(
-        backendUrl = checkNotNull(command.backend?.backendUrl).trim(),
-        enrollmentToken = checkNotNull(command.backend?.token),
+        backendUrl = checkNotNull(command.arguments.option("--backend-url")).trim(),
+        enrollmentToken = checkNotNull(command.arguments.option("--token")),
         displayName = command.arguments.option("--name")?.trim(),
         hostname = command.arguments.option("--hostname")?.trim(),
         configPath = command.arguments.option("--config")?.trim(),
@@ -264,11 +257,11 @@ internal suspend fun executeCliDaemonEnrollCommand(
     env = env,
 )
 
-private fun CliParseResult.ParsedCommand.loginOptions(stdin: String?): CliDeviceLoginOptions =
+private suspend fun LocalCliCommand.loginOptions(): CliDeviceLoginOptions =
     CliDeviceLoginOptions(
         password = arguments.flag("--password"),
         username = arguments.option("--username")?.trim(),
-        stdinPassword = stdin?.let { if (it.endsWith("\r\n")) it.dropLast(2) else it.removeSuffix("\n") },
+        filePassword = arguments.option("--file")?.let { readPasswordFile(it) },
     )
 
 private suspend fun authorizeDaemonRegistration(

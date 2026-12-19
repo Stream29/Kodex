@@ -56,6 +56,7 @@ internal class CliDynamicMcpCommands(
     }
 
     suspend fun execute(context: CliContext, command: CliCommand.DynamicMcp, args: CliArguments): CliResult {
+        if (args.option("--json") != null && args.hasFile) cliUsage("--json and --file are mutually exclusive.")
         val resolved = resolveHealthyServer(command.server)
         if (resolved is ResolvedMcpServer.Unavailable) return CliResult.Text("${resolved.diagnostic}\n", exitCode = 1)
         val tools = (resolved as ResolvedMcpServer.Ready).tools

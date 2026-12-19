@@ -1,11 +1,13 @@
 package = io.github.stream29.kodex.cli.app.logininterop
 ---
+#include "kodex_regular.h"
+static inline int kodex_password_file(const char *path, void *buf, int limit) {
+    return kodex_regular_bytes(path, buf, limit);
+}
 #include <stdlib.h>
 #include <stdio.h>
 
 #ifdef _WIN32
-#include <fcntl.h>
-#include <io.h>
 #include <windows.h>
 
 static HANDLE kodex_password_input;
@@ -17,55 +19,51 @@ static inline int kodex_login_is_terminal(void) {
     return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) != 0;
 }
 
-static inline int kodex_cli_output_is_terminal(void) {
-    DWORD mode;
-    return GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode) != 0;
-}
-
-static inline int kodex_stdin_binary_begin(void) {
-    return _setmode(_fileno(stdin), _O_BINARY);
-}
-
-static inline void kodex_stdin_binary_end(int mode) {
-    _setmode(_fileno(stdin), mode);
-}
-
-static HANDLE kodex_retry_original_stdin;
-
-static inline int kodex_retry_stdin_begin(const void *bytes, size_t size) {
-    WCHAR directory[MAX_PATH], path[MAX_PATH];
-    DWORD directory_size = GetTempPathW(MAX_PATH, directory);
-    if (!directory_size || directory_size >= MAX_PATH) return -1;
-    if (!GetTempFileNameW(directory, L"kdx", 0, path)) return -1;
-    SECURITY_ATTRIBUTES security = { sizeof(security), NULL, TRUE };
-    HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE | DELETE, 0, &security, OPEN_EXISTING,
-        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (file == INVALID_HANDLE_VALUE) {
-        DeleteFileW(path);
-        return -1;
+static inline char *kodex_cli_getcwd(void) {
+    DWORD needed = GetCurrentDirectoryW(0, NULL);
+    if (needed == 0 || needed > 1024 * 1024) return NULL;
+    for (;;) {
+        WCHAR *wide = (WCHAR *)malloc((size_t)needed * sizeof(WCHAR));
+        if (!wide) return NULL;
+        DWORD written = GetCurrentDirectoryW(needed, wide);
+        if (written == 0) {
+            free(wide);
+            return NULL;
+        }
+        if (written >= needed) {
+            free(wide);
+            if (written >= 1024 * 1024) return NULL;
+            needed = written + 1;
+            continue;
+        }
+#ifdef WC_ERR_INVALID_CHARS
+        DWORD flags = WC_ERR_INVALID_CHARS;
+#else
+        DWORD flags = 0;
+#endif
+        int utf8_size = WideCharToMultiByte(CP_UTF8, flags, wide, (int)written, NULL, 0, NULL, NULL);
+        if (utf8_size <= 0) {
+            free(wide);
+            return NULL;
+        }
+        char *utf8 = (char *)malloc((size_t)utf8_size + 1);
+        if (!utf8) {
+            free(wide);
+            return NULL;
+        }
+        int converted = WideCharToMultiByte(CP_UTF8, flags, wide, (int)written, utf8, utf8_size, NULL, NULL);
+        free(wide);
+        if (converted <= 0) {
+            free(utf8);
+            return NULL;
+        }
+        utf8[converted] = '\0';
+        return utf8;
     }
-    DWORD written = 0;
-    LARGE_INTEGER start;
-    start.QuadPart = 0;
-    if ((size && (!WriteFile(file, bytes, (DWORD)size, &written, NULL) || written != size)) ||
-        !SetFilePointerEx(file, start, NULL, FILE_BEGIN)) {
-        CloseHandle(file);
-        return -1;
-    }
-    kodex_retry_original_stdin = GetStdHandle(STD_INPUT_HANDLE);
-    if (!SetStdHandle(STD_INPUT_HANDLE, file)) {
-        CloseHandle(file);
-        return -1;
-    }
-    return 0;
 }
 
-static inline int kodex_retry_stdin_end(int saved) {
-    (void)saved;
-    HANDLE file = GetStdHandle(STD_INPUT_HANDLE);
-    int restored = SetStdHandle(STD_INPUT_HANDLE, kodex_retry_original_stdin) != 0;
-    CloseHandle(file);
-    return restored;
+static inline void kodex_cli_free(char *ptr) {
+    free(ptr);
 }
 
 static volatile LONG kodex_cli_interrupted;
@@ -135,9 +133,7 @@ static inline int kodex_password_begin(void) {
 
 #else
 #include <errno.h>
-#include <fcntl.h>
 #include <signal.h>
-#include <stdio.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -153,39 +149,22 @@ static inline int kodex_login_is_terminal(void) {
     return isatty(fileno(stdin));
 }
 
-static inline int kodex_cli_output_is_terminal(void) {
-    return isatty(fileno(stdout));
+static inline char *kodex_cli_getcwd(void) {
+    size_t capacity = 1024;
+    while (capacity <= 1024 * 1024) {
+        char *buffer = (char *)malloc(capacity);
+        if (!buffer) return NULL;
+        if (getcwd(buffer, capacity) != NULL) return buffer;
+        int err = errno;
+        free(buffer);
+        if (err != ERANGE) return NULL;
+        capacity *= 2;
+    }
+    return NULL;
 }
 
-static inline int kodex_stdin_binary_begin(void) { return 0; }
-static inline void kodex_stdin_binary_end(int mode) { (void)mode; }
-
-static inline int kodex_retry_stdin_begin(const void *bytes, size_t size) {
-    int saved = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
-    if (saved < 0) return -1;
-    // tmpfile is private and unlinked; only the inherited fd 0 reaches the launcher.
-    FILE *file = tmpfile();
-    if (!file) {
-        close(saved);
-        return -1;
-    }
-    int ready = (!size || fwrite(bytes, 1, size, file) == size)
-        && fseek(file, 0, SEEK_SET) == 0
-        && dup2(fileno(file), STDIN_FILENO) >= 0;
-    fclose(file);
-    if (ready) {
-        clearerr(stdin);
-        return saved;
-    }
-    close(saved);
-    return -1;
-}
-
-static inline int kodex_retry_stdin_end(int saved) {
-    int restored = dup2(saved, STDIN_FILENO) >= 0;
-    close(saved);
-    clearerr(stdin);
-    return restored;
+static inline void kodex_cli_free(char *ptr) {
+    free(ptr);
 }
 
 static volatile sig_atomic_t kodex_cli_interrupted;

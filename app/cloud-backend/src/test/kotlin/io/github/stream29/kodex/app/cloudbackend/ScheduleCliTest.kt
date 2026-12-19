@@ -20,7 +20,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-private fun ScheduleService.cli() = object : CliCoreBackend by unusedPorts {
+private fun ScheduleService.cli(files: Map<String, String> = emptyMap()) = object : CliCoreBackend by unusedPorts {
     override suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String, message: String) =
         create(agentId, trigger, description, message)
 
@@ -35,7 +35,7 @@ private fun ScheduleService.cli() = object : CliCoreBackend by unusedPorts {
     ) = update(scheduleId, trigger, description, message, enabled)
 
     override suspend fun deleteSchedule(scheduleId: Long) = delete(scheduleId)
-}.engine()
+}.engine(files)
 
 val postgresScheduleCliTest by testSuite(
     testConfig = if (System.getenv("KODEX_TEST_PG_DATABASE") == null) TestConfig.disable() else TestConfig,
@@ -45,9 +45,10 @@ val postgresScheduleCliTest by testSuite(
             coroutineScope {
                 PostgresScheduleStore(db, scope = this).use { store ->
                     val schedules = ScheduleService(store, PostgresScheduleTargetGuard(db), PostgresScheduleWakeupPort(db))
-                    val cli = schedules.cli()
-                    suspend fun command(vararg args: String, stdin: String? = null, exit: Int = 0) =
-                        cli.runCliText("schedule", *args, caller = root, stdin = stdin, exit = exit)
+                    val message = "  Read mail\nand summarize.\n"
+                    val cli = schedules.cli(mapOf("blank" to " \n", "message" to message, "tab" to "\t"))
+                    suspend fun command(vararg args: String, exit: Int = 0) =
+                        cli.runCliText("schedule", *args, caller = root, exit = exit)
                     suspend fun edit(id: Long, vararg args: String) =
                         Json.decodeFromString<ScheduleRecord>(command("update", "$id", *args))
                     suspend fun timer(year: Int) = Json.decodeFromString<ScheduleRecord>(
@@ -55,11 +56,10 @@ val postgresScheduleCliTest by testSuite(
                     )
                     suspend fun ids() = Json.decodeFromString<List<ScheduleRecord>>(command("list")).map { it.scheduleId }
 
-                    val message = "  Read mail\nand summarize.\n"
                     val cron = "--cron=CRON_TZ=Asia/Shanghai   0 9 * * 1-5"
-                    command("create", "--description=inbox", "--stdin", cron, stdin = " \n", exit = 2)
+                    command("create", "--description=inbox", "--file=blank", cron, exit = 2)
                     val created = Json.decodeFromString<ScheduleRecord>(
-                        command("create", "--description=inbox", "--stdin", cron, stdin = message),
+                        command("create", "--description=inbox", "--file=message", cron),
                     )
                     val id = created.scheduleId
                     assertEquals(root, created.agentId)
@@ -72,7 +72,7 @@ val postgresScheduleCliTest by testSuite(
 
                     val paused = edit(id, "--enabled=false")
                     assertEquals(created.copy(enabled = false, triggerAt = null), paused)
-                    command("update", "$id", "--stdin", stdin = "\t", exit = 2)
+                    command("update", "$id", "--file=tab", exit = 2)
                     val edited = edit(id, "--message=Read reports")
                     assertEquals(paused.copy(message = "Read reports"), edited)
                     val late = timer(2090).scheduleId

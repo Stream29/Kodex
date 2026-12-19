@@ -42,7 +42,6 @@ internal data class CloudBackendConfig(
 
 internal sealed interface CloudCredentialSource {
     data class File(val path: Path) : CloudCredentialSource
-    data object Argument : CloudCredentialSource
     data object Environment : CloudCredentialSource
     data object Unsaved : CloudCredentialSource
 }
@@ -61,56 +60,37 @@ internal fun allowCliLoopback(env: (String) -> String? = ::environmentVariable):
     env(AllowInsecureLoopbackEnvironmentVariable) == "1"
 
 internal suspend fun resolveCloudBackendConfig(
-    target: CliBackendTarget?,
     env: (String) -> String? = ::environmentVariable,
     defaultHome: () -> Path = { KodexHome },
     fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
 ): CloudBackendConfig {
-    val explicitUrl = target?.backendUrl?.trim()?.takeIf { it.isNotEmpty() }
-    val envUrl = env(KodexBackendUrlEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }
-    val explicitToken = target?.token?.trim()?.takeIf { it.isNotEmpty() }
-    val envToken = env(KodexBackendTokenEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }
-
-    val envEndpoint = envUrl?.let { runCatching { parseNormalizedBackendEndpoint(it) }.getOrNull() }
-    val selectedUrl = explicitUrl ?: envUrl
-    val selectedEndpoint = selectedUrl?.let { parseNormalizedBackendEndpoint(parseCloudBackendUrl(it)) }
-    val envCredentialMatches = envToken != null && envEndpoint != null && envEndpoint == selectedEndpoint
+    val envUrl = env(KodexBackendUrlEnvironmentVariable)?.trim()?.takeIf(String::isNotEmpty)
+    val envToken = env(KodexBackendTokenEnvironmentVariable)?.trim()?.takeIf(String::isNotEmpty)
+    val selectedEndpoint = envUrl?.let { parseNormalizedBackendEndpoint(parseCloudBackendUrl(it)) }
     val configPath = resolveClientConfigPath(env = env, defaultHome = defaultHome)
-    val savedPath = if (selectedEndpoint == null || (explicitToken == null && !envCredentialMatches)) {
-        if (fileSystem.exists(configPath)) {
-            ClientAgentConfigStore.resolveAuthPath(configPath, fileSystem)
-        } else {
-            null
-        }
-    } else {
-        null
-    }
-    val savedConfig = savedPath?.let { ClientConfigStore.load(it, fileSystem) }
-
+    val savedConfig = if (selectedEndpoint == null || envToken == null) ClientConfigStore.load(configPath, fileSystem) else null
     val resolvedEndpoint = selectedEndpoint
         ?: savedConfig?.backendUrl?.let { parseNormalizedBackendEndpoint(it) }
         ?: throw MissingCloudBackendConfigurationException(
             "Missing cloud backend URL: run 'kodex config login --backend-url <url>', " +
-                "pass --backend-url <url>, or set $KodexBackendUrlEnvironmentVariable.",
+                "or set $KodexBackendUrlEnvironmentVariable.",
         )
     val url = validateBackendEndpoint(resolvedEndpoint.httpBaseUrl, allowCliLoopback(env)).httpBaseUrl
     val savedEndpoint = savedConfig?.backendUrl?.let { parseNormalizedBackendEndpoint(it) }
     // With no env URL, the saved URL is the only configured scope for an implicit env token.
-    val matchedEnvToken = envToken.takeIf { (if (envUrl != null) envEndpoint else savedEndpoint) == resolvedEndpoint }
+    val matchedEnvToken = envToken.takeIf { (if (envUrl != null) selectedEndpoint else savedEndpoint) == resolvedEndpoint }
     val matchedSavedToken = savedConfig?.token.takeIf { savedEndpoint == resolvedEndpoint }
 
-    val rawToken = explicitToken
-        ?: matchedEnvToken
+    val rawToken = matchedEnvToken
         ?: matchedSavedToken
         ?: throw MissingCloudBackendConfigurationException(
             "Missing cloud backend token for $url: run 'kodex config login --backend-url <url>', " +
-                "pass --token <token>, or set $KodexBackendTokenEnvironmentVariable.",
+                "or set $KodexBackendTokenEnvironmentVariable.",
         )
     val token = validateBackendTokenValue(rawToken)
     val source = when {
-        explicitToken != null -> CloudCredentialSource.Argument
         matchedEnvToken != null -> CloudCredentialSource.Environment
-        else -> CloudCredentialSource.File(checkNotNull(savedPath))
+        else -> CloudCredentialSource.File(ClientAgentConfigStore.resolveAuthPath(configPath, fileSystem))
     }
     return CloudBackendConfig(backendUrl = url, token = token, credentialSource = source)
 }

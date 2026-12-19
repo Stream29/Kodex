@@ -41,8 +41,7 @@ internal class ClientAgentFileTransferClient(
 
     suspend fun put(
         transferId: String,
-        fs: CoroutineFileSystem,
-        path: Path,
+        source: CoroutineRawSource,
         offset: Long,
         length: Long,
     ): FileTransferDigest {
@@ -54,16 +53,14 @@ internal class ClientAgentFileTransferClient(
             override suspend fun writeTo(channel: ByteWriteChannel) {
                 val digest = SHA256()
                 if (length != 0L) {
-                    fs.useSource(path) { source ->
-                        source.skipFileBytes(offset)
-                        var sent = 0L
-                        source.consumeFileBytes(length) { bytes, count ->
-                            digest.update(bytes, 0, count)
-                            sent += count
-                            // The server may answer as soon as the final byte is visible.
-                            if (sent == length) result.complete(FileTransferDigest(length, digest.digest().toHexString()))
-                            channel.writeFully(bytes, 0, count)
-                        }
+                    source.skipFileBytes(offset)
+                    var sent = 0L
+                    source.consumeFileBytes(length) { bytes, count ->
+                        digest.update(bytes, 0, count)
+                        sent += count
+                        // The server may answer as soon as the final byte is visible.
+                        if (sent == length) result.complete(FileTransferDigest(length, digest.digest().toHexString()))
+                        channel.writeFully(bytes, 0, count)
                     }
                 }
             }
@@ -130,7 +127,7 @@ private suspend fun CoroutineRawSource.skipFileBytes(count: Long) {
 
 internal suspend fun CoroutineFileSystem.fileSha256(path: Path): String {
     val digest = SHA256()
-    useSource(path) { source -> source.consumeFileBytes { bytes, count -> digest.update(bytes, 0, count) } }
+    useRegular(path) { source -> source.consumeFileBytes { bytes, count -> digest.update(bytes, 0, count) } }
     return digest.digest().toHexString()
 }
 

@@ -3,7 +3,6 @@ package io.github.stream29.kodex.backend.http
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
-import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 
 /** Standalone UTF-8 JSON request and text/SSE response contract for the thin CLI. */
@@ -21,9 +20,9 @@ public object CliWireProtocol {
     public const val AgentIdHeader: String = "KODEX_AGENT_ID"
     public const val InvocationIdHeader: String = "KODEX_INVOCATION_ID"
 
-    // The body cap allows JSON escaping of every byte in a maximal stdin payload.
+    // The body cap allows JSON escaping of every byte in large inline --message and --json arguments.
     public const val MaxRequestBytes: Int = 8 * 1024 * 1024
-    public const val MaxStdinBytes: Int = 1024 * 1024
+    public const val MaxSseFrameBytes: Int = 8 * 1024 * 1024
 
     public const val StdoutEvent: String = "stdout"
     public const val StderrEvent: String = "stderr"
@@ -32,18 +31,7 @@ public object CliWireProtocol {
     public const val TerminalOutputEvent: String = "terminal_output"
     public const val ExitEvent: String = "exit"
 
-    /** Validates a constructed request without serializing it. Command-specific checks follow at dispatch. */
-    public fun validateRequest(request: CliInvocation) {
-        (request as? CliInvocation.Command)?.stdin?.let {
-            require(it.length <= MaxStdinBytes && utf8ByteCount(it) <= MaxStdinBytes) {
-                "CLI stdin exceeds $MaxStdinBytes UTF-8 bytes."
-            }
-        }
-    }
-
-    /** Encodes a validated request as UTF-8 for HTTP. */
     public fun encodeRequest(request: CliInvocation): ByteArray {
-        validateRequest(request)
         val bytes = Json.encodeToString(CliInvocation.serializer(), request).encodeToByteArray(throwOnInvalidSequence = true)
         require(bytes.size <= MaxRequestBytes) { "CLI request exceeds $MaxRequestBytes wire bytes." }
         return bytes
@@ -53,14 +41,8 @@ public object CliWireProtocol {
     public fun decodeRequest(bytes: ByteArray): CliInvocation {
         require(bytes.size <= MaxRequestBytes) { "CLI request exceeds $MaxRequestBytes wire bytes." }
         val text = bytes.decodeToString(throwOnInvalidSequence = true)
-        return Json.decodeFromString(CliInvocation.serializer(), text).also(::validateRequest)
+        return Json.decodeFromString(CliInvocation.serializer(), text)
     }
-
-    public fun encodeDynamicCommands(commands: List<CliDynamicCommand>): String =
-        Json.encodeToString(ListSerializer(CliDynamicCommand.serializer()), commands)
-
-    public fun decodeDynamicCommands(text: String): List<CliDynamicCommand> =
-        Json.decodeFromString(ListSerializer(CliDynamicCommand.serializer()), text)
 
     /** Writes one complete SSE event. Each `data:` value is a compact JSON variant payload. */
     public fun encodeSseFrame(frame: CliStreamFrame): String {
@@ -85,31 +67,24 @@ public object CliWireProtocol {
         ExitEvent -> Json.decodeFromString(CliStreamFrame.Exit.serializer(), data)
         else -> throw SerializationException("Unknown CLI SSE event.")
     }
-
-    private fun utf8ByteCount(text: String): Int = text.encodeToByteArray(throwOnInvalidSequence = true).size
 }
 
 @Serializable
 public sealed interface CliInvocation {
-    /** [args] excludes the executable name and transport credentials. [tty] does not request a PTY. */
+    /** [args] excludes the executable name and transport credentials. [cwd] is the invoking process directory, never an identity. */
     @Serializable
     @SerialName("command")
     public data class Command(
         public val args: List<String>,
-        public val tty: Boolean,
-        public val stdin: String? = null,
+        public val cwd: String? = null,
     ) : CliInvocation {
-        override fun toString(): String = "CliInvocation.Command(tty=$tty, argc=${args.size}, hasStdin=${stdin != null})"
+        override fun toString(): String = "CliInvocation.Command(argc=${args.size})"
     }
 
     /** Resume an existing operation; authenticate and authorize this request independently. */
     @Serializable
     @SerialName("resume")
     public data class Resume(public val cursor: CliResumeCursor) : CliInvocation
-
-    @Serializable
-    @SerialName("discover_dynamic_commands")
-    public data object DiscoverDynamicCommands : CliInvocation
 }
 
 /** Server-issued continuation data, not argv and not an authorization credential. */
@@ -161,19 +136,12 @@ public sealed interface CliOAuthResumeTarget {
     public data class McpAdd(@SerialName("server_name") public val serverName: String) : CliOAuthResumeTarget
 }
 
-/** Entry in the text response to [CliInvocation.DiscoverDynamicCommands]. */
-@Serializable
-public data class CliDynamicCommand(
-    public val name: String,
-    public val summary: String,
-)
-
 /**
  * Stream frames for `event await`, `terminal read --follow`, `ask create --wait`, `ask wait`, and OAuth
  * `provider login` / `mcp add` / `mcp login`.
  *
  * Only [TerminalResult] or [Exit] ends a stream. On interruption resume from the last complete
- * [Cursor] or [TerminalOutput], never from the original argv or stdin.
+ * [Cursor] or [TerminalOutput], never from the original argv.
  */
 @Serializable
 public sealed interface CliStreamFrame {

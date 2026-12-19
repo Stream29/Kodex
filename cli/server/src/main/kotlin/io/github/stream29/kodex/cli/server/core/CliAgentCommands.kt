@@ -230,7 +230,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     command(CliCommandId.AgentCommit) { args ->
         args.operands(0)
         val target = agentOrDefaultTarget(args)
-        val message = args.textInput("--message", required = true)!!
+        val message = args.textInput("--message", required = true, maxBytes = 64 * 1024)!!
         if (message.isBlank()) cliUsage("Message must not be blank.")
         if ('\u0000' in message) cliUsage("Message must not contain NUL bytes.")
         if (message.encodeToByteArray().size > 64 * 1024) cliUsage("Message must not exceed 64 KiB in UTF-8.")
@@ -292,21 +292,28 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.AgentThrow) { args ->
         args.operands(0)
+        val inlineMessage = args.option("--message")
+        if (inlineMessage != null && args.hasFile) cliUsage("--message and --file are mutually exclusive.")
+        if (inlineMessage == null && !args.hasFile) cliUsage("Specify --message or --file.")
+        if (inlineMessage != null && (inlineMessage.isBlank() || '\u0000' in inlineMessage)) {
+            cliUsage("Failure message must not be blank or contain NUL.")
+        }
         val target = callerSourceOrNull()?.agentId
-            ?: throw CliOperationRejected("invalid_source", "Throw requires the calling Agent's own invocation.")
-        val message = args.textInput("--message", required = true)!!
-        if (message.isBlank() || '\u0000' in message) cliUsage("Failure message must not be blank or contain NUL.")
         executeSessionAgentEnvelope(agentId = target, initialPhase = "throw") {
-            val lease = backend.getActiveTurnLeaseId(target)
+            val caller = target
+                ?: throw CliOperationRejected("invalid_source", "Throw requires the calling Agent's own invocation.")
+            val lease = backend.getActiveTurnLeaseId(caller)
                 ?: throw CliOperationRejected("no_active_turn", "The calling Agent has no active turn.")
-            val result = backend.throwAgentTurn(target, lease, message)
+            val message = inlineMessage ?: args.readFile()!!
+            if (message.isBlank() || '\u0000' in message) cliUsage("Failure message must not be blank or contain NUL.")
+            val result = backend.throwAgentTurn(caller, lease, message)
             when (result) {
                 StopResult.Requested, StopResult.AlreadyRequested -> Unit
                 StopResult.NoActiveLease, StopResult.LeaseChanged ->
                     throw CliOperationRejected("stop_target_changed", "The running turn changed before Throw was applied.")
             }
             buildJsonObject {
-                put("agent_id", target.value)
+                put("agent_id", caller.value)
                 put("status", result.name)
             }
         }

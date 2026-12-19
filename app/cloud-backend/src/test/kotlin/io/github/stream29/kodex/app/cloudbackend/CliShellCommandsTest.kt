@@ -38,7 +38,9 @@ val cliShellCommandsTest by testSuite {
         }
         val shells = ShellCatalogService(store) { EnvironmentOperationResult.ShellsProbed(direct) }
         var refreshes = 0
-        val cli = createCliCoreEngine(object : CliCoreBackend by unusedPorts {
+        val script = "  printf '%s' \"\$KODEX_CMD\" | sqlite3\n"
+        val replacement = "#!/bin/sh\n$script"
+        val backend = object : CliCoreBackend by unusedPorts {
             override suspend fun getEnvironments() = listOf(env)
             override suspend fun listEnvironmentShells(environmentId: EnvironmentId) = shells.list(environmentId)
             override suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest) = when (request.mode) {
@@ -50,21 +52,20 @@ val cliShellCommandsTest by testSuite {
                 refreshes++
                 return shells.refresh(environmentId)
             }
-        })
-        suspend fun command(vararg args: String, stdin: String? = null) =
-            Json.decodeFromString<EnvironmentShellCatalog>(cli.runCliText("shell", *args, stdin = stdin))
+        }
+        val cli = createCliCoreEngine(backend, backend.testMedia(mapOf("script" to script, "replacement" to replacement)))
+        suspend fun command(vararg args: String) =
+            Json.decodeFromString<EnvironmentShellCatalog>(cli.runCliText("shell", *args))
         fun EnvironmentShellCatalog.entry() = this.shells.single { it.name == "sql" }
         val before = command("list", "--env=local")
         assertTrue(before.shells.all { it.spec is EnvironmentShellSpec.Direct })
-        val script = "  printf '%s' \"\$KODEX_CMD\" | sqlite3\n"
-        val added = command("add", "sql", "--base=bash", "--stdin", "--description=db", stdin = script)
+        val added = command("add", "sql", "--base=bash", "--file=local:script", "--description=db")
         assertEquals(EnvironmentShellDescriptor("sql", EnvironmentShellSpec.Derived("bash", script), "db"), added.entry())
         val renamed = command("update", "sql", "--description=query")
         assertEquals(added.entry().copy(description = "query"), renamed.entry())
         val rebased = command("update", "sql", "--base=sh")
         assertEquals(renamed.entry().copy(spec = EnvironmentShellSpec.Derived("sh", script)), rebased.entry())
-        val replacement = "#!/bin/sh\n$script"
-        val edited = command("update", "sql", "--stdin", stdin = replacement)
+        val edited = command("update", "sql", "--file=local:replacement")
         assertEquals(rebased.entry().copy(spec = EnvironmentShellSpec.Derived("sh", replacement)), edited.entry())
         assertEquals(rebased, command("update", "sql", "--script", script))
         assertEquals(rebased, command("list"))
@@ -78,6 +79,6 @@ val cliShellCommandsTest by testSuite {
         cli.runCliText("shell", "set-default", "bash", exit = 2)
         cli.runCliText("shell", "add", "x", "--executable=/bin/bash", "--kind=bash", exit = 2)
         cli.runCliText("shell", "update", "x", "--kind=python", exit = 2)
-        cli.runCliText("shell", "update", "x", "--stdin", stdin = " \n", exit = 2)
+        cli.runCliText("shell", "update", "x", "--file= ", exit = 2)
     }
 }

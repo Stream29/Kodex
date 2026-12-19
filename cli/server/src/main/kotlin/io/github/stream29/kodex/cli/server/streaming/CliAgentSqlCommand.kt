@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.server.streaming
 
+import io.github.stream29.kodex.cli.server.core.CliMediaFailure
+import io.github.stream29.kodex.cli.server.core.CliUsageException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.cli.contract.CliCommandId
@@ -10,22 +12,30 @@ import io.github.stream29.kodex.rpc.models.*
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
 
+private const val MaxAgentSqlBytes: Int = 64 * 1024
+
 public fun CliHandlers.registerCliAgentSqlCommand(
     query: suspend (String) -> AgentSqlQueryResult,
     schema: suspend () -> AgentSqlSchemaResult,
 ): Unit {
     command(CliCommandId.AgentSql) { args ->
         args.operands(0)
-        val useStdin = args.flag("--stdin")
+        val inlineQuery = args.option("--query")
+        val useFile = args.hasFile
         val useSchema = args.flag("--schema")
-        if (useStdin && useSchema) cliUsage("--stdin and --schema are mutually exclusive.")
-        if (!useStdin && !useSchema) cliUsage("Specify either --stdin or --schema.")
+        val modes = listOf(inlineQuery != null, useFile, useSchema).count { it }
+        if (modes == 0) cliUsage("Specify one of --query, --file, or --schema.")
+        if (modes > 1) cliUsage("--query, --file, and --schema are mutually exclusive.")
+        if (inlineQuery != null && inlineQuery.encodeToByteArray().size > MaxAgentSqlBytes) {
+            cliUsage("--query exceeds $MaxAgentSqlBytes UTF-8 bytes.")
+        }
+        val sql = if (useSchema) null else inlineQuery ?: args.readFile(MaxAgentSqlBytes)!!
 
         try {
             if (useSchema) {
                 CliResult.Text(AgentSqlResultJson.encodeToString(AgentSqlSchemaResult.serializer(), schema()) + "\n")
             } else {
-                query(args.stdin.orEmpty()).toCliResult()
+                query(sql!!).toCliResult()
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -38,6 +48,10 @@ public fun CliHandlers.registerCliAgentSqlCommand(
                     HttpStatusCode.fromValue(rejected.code.status),
                 )
             }
+        } catch (file: CliMediaFailure) {
+            throw file
+        } catch (usage: CliUsageException) {
+            throw usage
         } catch (_: Exception) {
             sqlFailure(AgentSqlError.UNAVAILABLE, "Agent SQL is unavailable.", HttpStatusCode.ServiceUnavailable)
         }
