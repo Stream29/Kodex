@@ -1,12 +1,10 @@
 package io.github.stream29.kodex.agentstate.contract
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
@@ -51,28 +49,20 @@ public val AgentState.canPark: Boolean
 public val AgentState.canCompact: Boolean
     get() = this != AgentState.Empty && this !is AgentState.ToolPending && this !is AgentState.AwaitPending
 
-/** Whether `Resume` is eligible from the history immediately before a failed execution. */
-public val AgentState.canResumeFromErrorPredecessor: Boolean
-    get() = this !is AgentState.Completed.Failure && canRequestLlm
-
-/** Whether `Compact` can replay the history immediately before a failed execution. */
-public val AgentState.canCompactFromErrorPredecessor: Boolean
-    get() = this !is AgentState.Completed.Failure && canCompact
-
 public val AgentState.canResume: Boolean
-    get() = canRequestLlm || this is AgentState.ToolPending || this == AgentState.Completed.Success
+    get() = canRequestLlm || this is AgentState.ToolPending || this is AgentState.Completed
 
 /** Reads the selected state-bearing record at or before a fixed history boundary. */
-public suspend fun KodexAgentStorage.getLatestStateCommitAt(revertClock: RevertClock, commitIndex: Int): IndexedAgentCommit? =
-    getLastCommitsIn(0..commitIndex, AgentCommitType.StateHistoryTypes, limit = 1, expectedRevertClock = revertClock)
+public suspend fun KodexAgentStorage.getLatestStateCommitAt(revertClock: RevertClock, commitIndex: Long): IndexedAgentCommit? =
+    getLastCommitsIn(1L..commitIndex, CommitType.StateHistoryCommitTypes, limit = 1, expectedRevertClock = revertClock)
         .executionPositionInGroup { it.commit.commitType }
 
 /**
  * Projects the latest state-bearing group and effective pending snapshot at or before [commitIndex].
- * `-1` is the empty position. A destructive rewind invalidates the read via [revertClock]; later
+ * `0L` is the empty position. A destructive rewind invalidates the read via [revertClock]; later
  * appends are bounded out.
  */
-public suspend fun KodexAgentStorage.getStateAt(revertClock: RevertClock, commitIndex: Int): AgentState =
+public suspend fun KodexAgentStorage.getStateAt(revertClock: RevertClock, commitIndex: Long): AgentState =
     getStateAndPendingAt(revertClock, commitIndex).state
 
 /** The chosen durable position and the independently effective pending snapshot. */
@@ -82,9 +72,9 @@ public class AgentStateAndPending(
     public val stateCommit: IndexedAgentCommit?,
 )
 
-public suspend fun KodexAgentStorage.getStateAndPendingAt(revertClock: RevertClock, commitIndex: Int): AgentStateAndPending {
-    require(commitIndex >= -1) { "Invalid history position: $commitIndex." }
-    val pending = (getEffectivePendingCommitAt(commitIndex, revertClock)?.commit as? UnstableSnapshot)?.events.orEmpty()
+public suspend fun KodexAgentStorage.getStateAndPendingAt(revertClock: RevertClock, commitIndex: Long): AgentStateAndPending {
+    require(commitIndex >= 0L) { "Invalid history position: $commitIndex." }
+    val pending = (getEffectivePendingCommitAt(commitIndex, revertClock)?.commit as? Snapshot.PendingTools)?.items.orEmpty()
     val selected = getLatestStateCommitAt(revertClock, commitIndex)
     val state = projectAgentState(selected?.commit?.commitType, pending) { checkNotNull(selected).commit }
     return AgentStateAndPending(state, pending, selected)
@@ -92,7 +82,7 @@ public suspend fun KodexAgentStorage.getStateAndPendingAt(revertClock: RevertClo
 
 /** Batch readers need no assistant text, media or tool output to identify those phases. */
 public fun projectAgentState(
-    stateType: AgentCommitType?,
+    stateType: CommitType?,
     pending: List<PendingRecord>,
     statePayload: () -> AgentCommit,
 ): AgentState = when {
@@ -101,37 +91,18 @@ public fun projectAgentState(
     else -> AgentState.AwaitPending(pending.filterIsInstance<PendingAwaitRecord>())
 }
 
-private fun stateFromCommit(type: AgentCommitType?, payload: () -> AgentCommit): AgentState = when (type) {
+/** Call after selecting the lifecycle decision of the latest group. */
+public expect fun CommitType.atSafePoint(): CommitType
+
+private fun stateFromCommit(type: CommitType?, payload: () -> AgentCommit): AgentState = when (type?.atSafePoint()) {
     null -> AgentState.Empty
-    AgentCommitType.AgentCompleted -> (payload() as StableAgentCompleted).let {
-        when (it.outcome) {
-            AgentCompletionOutcome.Success -> AgentState.Completed.Success
-            AgentCompletionOutcome.Failure -> AgentState.Completed.Failure(it.reason, false)
-        }
-    }
-    AgentCommitType.Error -> (payload() as StableError).let {
+    CommitType.CompletedFailure -> (payload() as Completed.Failure).let {
         AgentState.Completed.Failure(it.detail, it.wasCancelled)
     }
-    AgentCommitType.AssistantMessageFinal -> AgentState.Completed.Success
-    AgentCommitType.AssistantMessageCommentary, AgentCommitType.DeveloperMessage, AgentCommitType.Reasoning ->
-        AgentState.AssistantCommentary
-    AgentCommitType.Resume -> AgentState.Resuming
-    in AgentCommitType.InboundSteerTypes -> AgentState.UserMessage
-    else -> AgentState.ToolCompleted
-}
-
-/**
- * Projects the latest non-failed execution position at or before [commitIndex].
- * A failed group is skipped as a whole: its tool failure results are not a previous position.
- * Pending is deliberately not projected here; the caller is recovering after it was sealed.
- */
-public suspend fun KodexAgentStorage.errorPredecessorAt(revertClock: RevertClock, commitIndex: Int): AgentState {
-    require(commitIndex >= -1) { "Invalid history position: $commitIndex." }
-    var through = commitIndex
-    while (true) {
-        val selected = getLatestStateCommitAt(revertClock, through) ?: return AgentState.Empty
-        val state = stateFromCommit(selected.commit.commitType) { selected.commit }
-        if (state !is AgentState.Completed.Failure) return state
-        through = selected.index - 1
-    }
+    CommitType.CompletedSuccess -> AgentState.Completed.Success
+    CommitType.AssistantMessageCommentary, CommitType.WorkReasoning, CommitType.WorkUnknown -> AgentState.AssistantCommentary
+    CommitType.Resume -> AgentState.Resuming
+    CommitType.IndexEventSteer, CommitType.WorkEvent -> AgentState.UserMessage
+    CommitType.WorkCompletedTool -> AgentState.ToolCompleted
+    else -> throw IllegalArgumentException("Not a state-bearing commit type: $type")
 }

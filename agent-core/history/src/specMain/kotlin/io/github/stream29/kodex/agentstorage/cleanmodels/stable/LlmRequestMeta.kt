@@ -16,7 +16,7 @@ public sealed interface LlmRequestMeta : AgentCommit {
 
     /** Usage-only snapshot (e.g., ACP `usage_update` or legacy usage-only records). */
     @Serializable
-    @SerialName("llm_request_meta_usage")
+    @SerialName("Log.ProviderRequest.Usage")
     public data class Usage(
         @SerialName("total_tokens")
         override val totalTokens: Long,
@@ -31,20 +31,6 @@ public sealed interface LlmRequestMeta : AgentCommit {
     }
 
     @Serializable
-    @SerialName("llm_request_meta_initialization")
-    public data class Initialization(
-        @SerialName("total_tokens")
-        override val totalTokens: Long = 0L,
-    ) : LlmRequestMeta
-
-    @Serializable
-    @SerialName("llm_request_meta_compaction")
-    public data class Compaction(
-        @SerialName("total_tokens")
-        override val totalTokens: Long = 0L,
-    ) : LlmRequestMeta
-
-    @Serializable
     public enum class ResponseTimingScope {
         @SerialName("model_response")
         ModelResponse,
@@ -54,7 +40,7 @@ public sealed interface LlmRequestMeta : AgentCommit {
     }
 
     @Serializable
-    @SerialName("llm_request_meta_response")
+    @SerialName("Log.ProviderRequest.Response")
     public data class Response(
         @SerialName("total_tokens")
         override val totalTokens: Long,

@@ -2,7 +2,6 @@ package io.github.stream29.kodex.eventbus.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
@@ -20,15 +19,15 @@ public val DynamicEventJson: Json = Json {
     encodeDefaults = true
 }
 
-/** Stable domain error codes for dynamic event registration, cursor lookup, and generation exhaustion. */
+/** Stable domain error codes for dynamic event registration, and generation exhaustion. */
 public enum class DynamicEventErrorCode(public val wireCode: String) {
     InvalidEventId("INVALID_EVENT_ID"),
     Forbidden("FORBIDDEN"),
+    AskUnavailable("ASK_UNAVAILABLE"),
     NotFound("NOT_FOUND"),
     UnissuedGeneration("UNISSUED_GENERATION"),
     StaleGeneration("STALE_GENERATION"),
     EventExpired("EVENT_EXPIRED"),
-    CursorExpired("CURSOR_EXPIRED"),
     GenerationExhausted("GENERATION_EXHAUSTED"),
 }
 
@@ -37,7 +36,7 @@ public class DynamicEventException(
     message: String,
 ) : IllegalStateException("${code.wireCode}: $message")
 
-/** Minimal frozen authorization scope carried inside an occurred `dynamic_events.payload_json`. */
+/** Minimal frozen authorization scope carried inside an occurred `pending_events.payload`. */
 @Serializable
 public data class DynamicEventAuthScope(
     @SerialName("root_agent_id") public val rootAgentId: AgentId? = null,
@@ -47,13 +46,31 @@ public data class DynamicEventAuthScope(
     @SerialName("environment_id") public val environmentId: String? = null,
 )
 
-/** Freeze the owner before clearing interests; only events with an owner body carry its ID. */
+/** Freeze the owner before clearing listeners; only events with an owner body carry its ID. */
 @Serializable
 public data class DynamicEventRecordPayload(
     @SerialName("owner_agent_id") public val ownerAgentId: AgentId? = null,
     @SerialName("auth_scope") public val authScope: DynamicEventAuthScope,
     public val body: DynamicEventBody,
 ) {
+    /** Non-owner and stopped-turn delivery. Keep authorization metadata out of listener history. */
+    public fun toObservedSteerable(eventId: String): Work.Event.DynamicEventObserved {
+        val detail = when (val event = body) {
+            is DynamicEventBody.TerminalExited -> "Terminal ${event.name} ${event.status.name.lowercase()}" +
+                (event.exitCode?.let { " with code $it" } ?: "")
+            is DynamicEventBody.AskAnswered -> "Ask ${event.agentId}:${event.askId} answered: " +
+                DynamicEventJson.encodeToString(RequestUserInputResponse.serializer(), event.response)
+            is DynamicEventBody.SubagentCompleted -> "Agent #${event.childAgentId} completed (${event.outcome.wireName})" +
+                (event.reason?.let { ": $it" } ?: "")
+            is DynamicEventBody.AgentStopped -> "Agent #${event.agentId} stopped turn ${event.turnClock.value}"
+        }
+        return Work.Event.DynamicEventObserved(
+            eventId = eventId,
+            notice = "[$eventId] $detail",
+            payload = DynamicEventJson.encodeToJsonElement(DynamicEventBody.serializer(), body),
+        )
+    }
+
     /**
      * Converts this occurred event's body into the Owner's main-track steerable commit when
      * [ownerAgentId] is non-null, or `null` for events that never produce an Owner body.
@@ -79,9 +96,7 @@ public data class DynamicEventRecordPayload(
                 errorMessage = b.reason,
                 completionEventId = DynamicEventId.Completed(b.childAgentId).encode(),
             )
-            is DynamicEventBody.AskCancelled,
             is DynamicEventBody.AgentStopped,
-            is DynamicEventBody.AwaitTimeout,
             -> null
         }
     }
@@ -111,16 +126,6 @@ public sealed interface DynamicEventBody {
     ) : DynamicEventBody
 
     @Serializable
-    @SerialName("ask_cancelled")
-    public data class AskCancelled(
-        @SerialName("agent_id") public val agentId: AgentId,
-        public val epoch: RevertClock,
-        @SerialName("ask_id") public val askId: AskId,
-        public val reason: AskUserCancellationReason,
-        @SerialName("cancelled_at") public val cancelledAt: Instant,
-    ) : DynamicEventBody
-
-    @Serializable
     @SerialName("subagent_completed")
     public data class SubagentCompleted(
         @SerialName("child_agent_id") public val childAgentId: AgentId,
@@ -137,26 +142,9 @@ public sealed interface DynamicEventBody {
         @SerialName("turn_clock") public val turnClock: TurnClock,
     ) : DynamicEventBody
 
-    @Serializable
-    @SerialName("await_timeout")
-    public data class AwaitTimeout(
-        @SerialName("await_id") public val awaitId: AwaitId,
-    ) : DynamicEventBody
 }
 
 public fun io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome.Occurred.ownerSourceEventId(): String {
     val payload = DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), payloadJson)
     return (payload.body as? DynamicEventBody.SubagentCompleted)?.sourceEventId ?: eventId
 }
-
-/** Preparing ticket for a terminal event with a deadline and no occurrence. */
-@Serializable
-public data class TerminalPreparingPayload(
-    @SerialName("dispatch_ticket") public val dispatchTicket: String,
-    @SerialName("environment_id") public val environmentId: String,
-    @SerialName("owner_agent_id") public val ownerAgentId: AgentId? = null,
-    @SerialName("root_agent_id") public val rootAgentId: AgentId? = null,
-    @SerialName("creator_principal") public val creatorPrincipal: String? = null,
-    @SerialName("notify_on_exit") public val notifyOnExit: Boolean = false,
-    @SerialName("call_id") public val callId: String? = null,
-)

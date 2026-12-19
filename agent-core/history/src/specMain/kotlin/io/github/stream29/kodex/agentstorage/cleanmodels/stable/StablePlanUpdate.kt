@@ -8,19 +8,18 @@ import kotlinx.serialization.Serializable
 
 /**
  * Stable completed built-in `update_plan` interaction.
- *
- * The settings timeline remains the source of truth for the active plan.
+ * Retained only for replay of historical pairs.
  */
 @Serializable
-@SerialName("plan_update")
+@SerialName("Work.CompletedTool.LegacyPlanUpdate")
 public data class StablePlanUpdate(
     @SerialName("call_id")
     public val callId: String,
     @SerialName("item_id")
     public val itemId: ResponseItemId? = null,
-    override val arguments: UpdatePlanArgs,
+    public val arguments: UpdatePlanArgs,
     public val result: StablePlanUpdateResult = StablePlanUpdateResult.Success,
-) : PlanCommit, CompactionRetainedItem, AgentCommit.CompletedTool {
+) : CompactionRetainedItem, AgentCommit.CompletedTool {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(
             stableFunctionCall(

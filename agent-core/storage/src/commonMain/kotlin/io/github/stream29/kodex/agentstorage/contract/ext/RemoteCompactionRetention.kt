@@ -1,25 +1,17 @@
 package io.github.stream29.kodex.agentstorage.contract.ext
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SwitchMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.formatRetainedProgressNote
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.isSystemNotice
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.position
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.openai.ContentItem
@@ -41,43 +33,35 @@ private const val ApproximateCharactersPerToken: Int = 4
  * ACP session stops are work history, not retained checkpoint items.
  */
 public actual suspend fun KodexAgentStorage.buildCompactionRetainedItems(
-    upToIndex: Int,
+    upToIndex: Long,
     expectedRevertClock: RevertClock?,
     requiredInbound: List<CompactionRetainedItem>,
 ): List<CompactionRetainedItem> = selectRetention(
     upToIndex, expectedRevertClock ?: currentHead().revertClock, requiredInbound,
 )
 
-public actual suspend fun KodexAgentStorage.handoffProgressAt(
-    index: Int,
-    expectedRevertClock: RevertClock,
-    nativeOnly: Boolean,
-): List<StableMessageCommit> = selectRetention(
-    index, expectedRevertClock, emptyList(), progressOnly = true, nativeOnly = nativeOnly,
-).filterIsInstance<StableMessageCommit>()
-
 internal val CompactionRetainedItem.hasTodo: Boolean get() = when (this) {
-    is StableMessageCommit -> todo != null && !isSystemNotice
+    is IndexEvent.NoSteer.ProgressNote -> todo != null && !systemNotice
     is StablePlanUpdate -> result == StablePlanUpdateResult.Success
-    is StableAcpPlanUpdate -> true
+    is IndexEvent.NoSteer.PlanUpdate -> true
     else -> false
 }
 
-private val todoTypes = AgentCommitType.MessageCommitTypes + AgentCommitType.PlanUpdate + AgentCommitType.AcpPlanUpdate
-
 private suspend fun KodexAgentStorage.selectRetention(
-    upper: Int,
+    upper: Long,
     epoch: RevertClock,
     required: List<CompactionRetainedItem>,
-    progressOnly: Boolean = false,
-    nativeOnly: Boolean = false,
 ): List<CompactionRetainedItem> {
     require(upper >= 0)
-    val point = getLastCommitsIn(0..upper, AgentCommitType.CompactionCheckpointTypes, 1, epoch).lastOrNull()
-    val checkpoint = point?.commit as? CompactionCheckpoint
-    val through = checkpoint?.handoff?.through ?: point?.position
-    val lower = through?.index ?: 0
-    val previous = checkpoint?.retainedItems.orEmpty()
+    val point = getLastCommitsIn(1L..upper, setOf(CommitType.CompactionPoint), 1, epoch).lastOrNull()
+    val checkpoint = point?.commit as? CompactionPoint
+    val through = point?.position
+    val lower = through?.commitIndex ?: 1L
+    val previous = when (checkpoint) {
+        is CompactionPoint.Pruned -> checkpoint.items.filterIsInstance<CompactionRetainedItem>()
+        is CompactionPoint.Repaired -> checkpoint.items.filterIsInstance<CompactionRetainedItem>()
+        else -> checkpoint?.retainedItems.orEmpty()
+    }
     val budget = RemoteCompactionV2RetainedItemTokenBudget.toLong()
     val requiredCost = required.sumOf { it.approximateTokenCount().coerceAtLeast(1L) }
     var requiredSlot = required.lastIndex
@@ -85,28 +69,28 @@ private suspend fun KodexAgentStorage.selectRetention(
     val reserved = mutableSetOf<Int>()
     var optionalCost = 0L
     var latest = -1
-    var full = nativeOnly || requiredCost >= budget
+    var full = requiredCost >= budget
 
     // Slots, not values, identify occurrences. Required inputs are the inbound suffix of unfinished work.
     fun consider(item: CompactionRetainedItem) {
-        if (item is StableMessageCommit && (item.isSystemNotice ||
-                item.todo == null && !item.acpNative && item.message == "History reverted.")) return
+        if (item is IndexEvent.NoSteer.ProgressNote && (item.systemNotice ||
+                item.todo == null && item.message == "History reverted.")) return
         if (latest < 0 && item.hasTodo) {
             latest = recent.size
             recent += item
             return
         }
-        if (requiredSlot >= 0 && item.commitType in AgentCommitType.InboundSteerTypes && item == required[requiredSlot]) {
+        if (requiredSlot >= 0 && item.commitType == CommitType.IndexEventSteer && item == required[requiredSlot]) {
             requiredSlot--
             reserved += recent.size
             recent += item
             return
         }
-        if (full || progressOnly && item !is StableMessageCommit) return
+        if (full) return
         val candidate = when {
-            item is StableMessageCommit && item.todo != null -> item.copy(todo = null)
+            item is IndexEvent.NoSteer.ProgressNote && item.todo != null -> item.copy(todo = null)
             item.hasTodo -> return
-            item is StableSubagentCreatedEvent -> item.copy(prompt = "")
+            item is IndexEvent.NoSteer.SubagentCreated -> item.copy(prompt = "")
             else -> item
         }
         val cost = candidate.approximateTokenCount().coerceAtLeast(1L)
@@ -122,41 +106,29 @@ private suspend fun KodexAgentStorage.selectRetention(
     var limit = 32
     fun complete() = full && latest >= 0 && requiredSlot < 0
     while (end >= lower && !complete()) {
-        val types = when {
-            !full && !progressOnly -> AgentCommitType.CompactionRetainedTypes
-            requiredSlot >= 0 -> todoTypes + (AgentCommitType.CompactionRetainedTypes intersect AgentCommitType.InboundSteerTypes)
-            else -> todoTypes
-        }
+        val types = if (full && requiredSlot < 0) setOf(CommitType.IndexEventNoSteer) else
+            setOf(CommitType.IndexEventNoSteer, CommitType.IndexEventSteer)
         val page = getLastCommitsIn(lower..end, types, limit, epoch)
         if (page.isEmpty()) break
         for (row in page.asReversed()) {
             if (through != null && row.position <= through || complete()) break
-            consider(row.commit as CompactionRetainedItem)
+            (row.commit as? CompactionRetainedItem)?.let(::consider)
         }
-        end = page.first().index - 1
+        end = page.first().commitIndex - 1
         limit = (limit * 2).coerceAtMost(512)
     }
-    if (!progressOnly) for (item in previous.asReversed()) {
+    for (item in previous.asReversed()) {
         if (complete()) break
         consider(item)
     }
     val snapshot = recent.getOrNull(latest)
-    if (nativeOnly) {
-        val note = snapshot as? StableMessageCommit ?: return emptyList()
-        val prior = previous.lastOrNull { it.hasTodo }
-        return when {
-            note.todo.isNullOrEmpty() -> if (prior != null) listOf(note) else emptyList()
-            note.acpNative -> listOf(note)
-            else -> emptyList()
-        }
-    }
     val snapshotCost = snapshot?.approximateTokenCount()?.coerceAtLeast(1L) ?: 0L
     require(snapshotCost <= budget) { "The latest todo exceeds the retention budget; read the original history." }
     var remaining = budget - requiredCost - snapshotCost
     val selected = mutableListOf<CompactionRetainedItem>()
     for ((slot, item) in recent.withIndex()) {
         if (slot == latest) {
-            if (!progressOnly || item is StableMessageCommit) selected += item
+            selected += item
         } else if (slot in reserved) {
             selected += item
         } else {
@@ -173,9 +145,9 @@ private suspend fun KodexAgentStorage.selectRetention(
 private fun CompactionRetainedItem.approximateTokenCount(): Long =
     when (this) {
         is StableUserMessage -> content.textTokenCount()
-        is StableMessageCommit -> formatRetainedProgressNote().orEmpty().approximateTokenCount()
+        is IndexEvent.NoSteer.ProgressNote -> formatRetainedProgressNote().orEmpty().approximateTokenCount()
         is StableScheduleEvent -> promptText.approximateTokenCount()
-        is StableSubagentCreatedEvent -> notice.approximateTokenCount()
+        is IndexEvent.NoSteer.SubagentCreated -> notice.approximateTokenCount()
         is StableAskUserEvent ->
             (
                 24L +
@@ -185,7 +157,7 @@ private fun CompactionRetainedItem.approximateTokenCount(): Long =
                 )
         is StablePlanUpdate -> arguments.approximateTokenCount() +
             ((result as? StablePlanUpdateResult.Failure)?.message ?: PlanUpdatedOutput).approximateTokenCount()
-        is StableAcpPlanUpdate ->
+        is IndexEvent.NoSteer.PlanUpdate ->
             arguments.approximateTokenCount() +
                 PlanUpdatedOutput.approximateTokenCount()
     }
@@ -272,11 +244,11 @@ private const val PlanUpdatedOutput: String = "Plan updated"
 
 public actual suspend fun KodexAgentStorage.commitRetainedView(
     commits: List<AgentCommit>,
-    through: Int,
+    through: Long,
     epoch: RevertClock,
     validate: suspend (List<AgentCommit>) -> Unit,
-    write: suspend (List<AgentCommit>, Int) -> Int,
-): Int {
+    write: suspend (List<AgentCommit>, Long) -> Long,
+): Long {
     var head = through
     var batch = commits
     while (true) {
@@ -284,20 +256,20 @@ public actual suspend fun KodexAgentStorage.commitRetainedView(
             return write(batch, head)
         } catch (failure: MainTrackFrontierMismatchException) {
             if (!failure.progressDrift || failure.expectedReplayThrough != head || failure.actual.revertClock != epoch) throw failure
+            if (commits.any { it is CompactionPoint && it !is CompactionPoint.Native && it !is CompactionPoint.Summary }) throw failure
             head = failure.actualHeadIndex?.takeIf { it > head } ?: throw failure
         }
         batch = commits.map { item ->
             when {
-                item is CompactionCheckpoint -> {
-                    val required = item.retainedItems.filter { it.commitType in AgentCommitType.InboundSteerTypes }
+                item is CompactionPoint -> {
+                    val required = item.retainedItems.filter { it.commitType == CommitType.IndexEventSteer }
                     val retained = buildCompactionRetainedItems(head, epoch, required)
                     when (item) {
-                        is StableSummaryCompaction -> item.copy(retainedItems = retained)
-                        is StableContextCompaction -> item.copy(retainedItems = retained)
+                        is CompactionPoint.Summary -> item.copy(retainedItems = retained)
+                        is CompactionPoint.Native -> item.copy(retainedItems = retained)
+                        else -> item
                     }
                 }
-                item is StableSwitchHandoff && (item.progress.isNotEmpty() || item.clipped.isNotEmpty()) ->
-                    item.copy(progress = handoffProgressAt(head, epoch, nativeOnly = item.mode != SwitchMode.Clip))
                 else -> item
             }
         }

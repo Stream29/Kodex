@@ -13,13 +13,13 @@ import kotlinx.serialization.Serializable
  * The trigger persists independently of the schedule definition and is retained across compaction.
  */
 @Serializable
-@SerialName("event_schedule")
+@SerialName("IndexEvent.Steer.Schedule")
 public data class StableScheduleEvent(
     @SerialName("schedule_id")
     public val scheduleId: Long,
     public val description: String,
     public val message: String? = null,
-) : IndexCommit, CompactionRetainedItem, AgentCommit.Steerable {
+) : IndexEvent.Steer, CompactionRetainedItem {
     public val promptText: String get() = message ?: description
 
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =

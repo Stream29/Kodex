@@ -2,34 +2,34 @@ package io.github.stream29.kodex.agentstorage.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent.NoSteer.SubagentCreated
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.callId
 import kotlin.time.Duration
 import kotlin.time.Instant
 
-internal fun TimelineHead.checkIndex(index: Int, minimum: Int = 0) {
+internal fun TimelineHead.checkIndex(index: Long, minimum: Long = 1) {
     require(index >= minimum) { "Invalid history index: $index." }
     if (index > headIndex) throw InvalidHistoryBoundaryException(index, this)
 }
 
 public actual fun TimelineHead.requireHistoryBoundary(atHead: TimelineHead) {
     if (atHead.revertClock != revertClock) throw RevertClockMismatchException(atHead.revertClock, revertClock)
-    checkIndex(atHead.headIndex, -1)
+    checkIndex(atHead.headIndex, 0)
 }
 
-public actual suspend fun KodexAgentStorage.lastStreamInvalidatingIndex(head: TimelineHead): Int? =
+public actual suspend fun KodexAgentStorage.lastStreamInvalidatingIndex(head: TimelineHead): Long? =
     getLastCommitsIn(
-        0..head.headIndex, AgentCommitType.DisplayStreamInvalidatingTypes, 1, head.revertClock,
-    ).lastOrNull()?.index
+        1L..head.headIndex, CommitType.DisplayStreamInvalidatingTypes, 1, head.revertClock,
+    ).lastOrNull()?.commitIndex
 
 public actual suspend fun KodexAgentStorage.readHistory(
     query: AgentHistoryQuery, currentHead: TimelineHead,
@@ -45,27 +45,21 @@ public actual suspend fun KodexAgentStorage.readHistory(
             head.checkIndex(query.groupRange.lastInclusive)
             readGroup(head, query.groupRange)
         }
-        is AgentHistoryQuery.MessageWork -> {
-            head.checkIndex(query.range.lastInclusive)
-            AgentHistoryResult.MessageWork(
-                head, getFirstCommitsIn(query.range.toIntRange(), AgentCommitType.WorkTypes, expectedRevertClock = clock),
-            )
-        }
         is AgentHistoryQuery.TurnPatches -> {
             head.checkIndex(query.patchIndex)
-            val patches = setOf(AgentCommitType.ToolPatch)
+            val patches = setOf(CommitType.WorkCompletedTool)
             val index = query.patchIndex
-            require(getFirstCommitsIn(index..index, patches, 1, clock).isNotEmpty()) { "No patch at index $index." }
-            val terminals = AgentCommitType.TurnTerminalTypes
-            val first = getLastCommitsIn(0 until index, terminals, 1, clock).lastOrNull()?.index?.plus(1) ?: 0
-            val last = getFirstCommitsIn(index..head.headIndex, terminals, 1, clock).firstOrNull()?.index ?: head.headIndex
+            require(getFirstCommitsIn(index..index, patches, 1, clock).any { it.commit is StablePatch }) { "No patch at index $index." }
+            val terminals = turnTerminals
+            val first = getLastCommitsIn(1L until index, terminals, 1, clock).lastOrNull()?.commitIndex?.plus(1) ?: 1L
+            val last = getFirstCommitsIn(index..head.headIndex, terminals, 1, clock).firstOrNull()?.commitIndex ?: head.headIndex
             val successful = getFirstCommitsIn(first..last, patches, expectedRevertClock = clock).mapNotNull {
-                (it.commit as StablePatch).takeIf { patch -> patch.result is StablePatchToolExecutionResult.Success }
+                (it.commit as? StablePatch)?.takeIf { patch -> patch.result is StablePatchToolExecutionResult.Success }
             }
             AgentHistoryResult.TurnPatches(head, successful)
         }
         is AgentHistoryQuery.ChildEvent -> {
-            head.checkIndex(query.afterExclusive, -1)
+            head.checkIndex(query.afterExclusive, 0)
             val before = query.beforeRowExclusive
             if (before != null) {
                 head.checkIndex(before.commitIndex)
@@ -73,7 +67,7 @@ public actual suspend fun KodexAgentStorage.readHistory(
             }
             val page = childPage(head, query.event, query.afterExclusive, before)
             // A backwards suffix proves nothing about the unscanned prefix. A partial last
-            // index (before.ordinal > 0) is never counted as a completely checked index.
+            // index (before.partIndex > 0) is never counted as a completely checked index.
             val checked = if (page.resume != null) query.afterExclusive else before?.commitIndex?.minus(1) ?: head.headIndex
             AgentHistoryResult.ChildEvent(head, page.match(query.childId, before), checked)
         }
@@ -82,21 +76,21 @@ public actual suspend fun KodexAgentStorage.readHistory(
             val limit = query.limit
             require(limit == null || limit in 1..HistoryPaging.MaxSize) { "Invalid index limit: $limit." }
             AgentHistoryResult.IndexPage(
-                head, getLastCommitsIn(query.range.toIntRange(), AgentCommitType.IndexTypes, limit ?: Int.MAX_VALUE, clock),
+                head, getLastCommitsIn(query.range.toLongRange(), CommitType.IndexCommitTypes, limit ?: Int.MAX_VALUE, clock),
             )
         }
     }
 }
 
-internal val IndexedAgentCommit.key: Row get() = Row(index, ordinal)
+internal val IndexedAgentCommit.key: Row get() = Row(commitIndex, partIndex)
 
-internal class ChildPage(private val rows: List<IndexedAgentCommit>, val resume: Int?) {
+internal class ChildPage(private val rows: List<IndexedAgentCommit>, val resume: Long?) {
     fun match(id: AgentId, before: Row?): ChildMatch {
         val row = rows.lastOrNull {
-            (before == null || it.index < before.commitIndex ||
-                it.index == before.commitIndex && it.ordinal < before.ordinal) &&
+            (before == null || it.commitIndex < before.commitIndex ||
+                it.commitIndex == before.commitIndex && it.partIndex < before.partIndex) &&
                 when (val commit = it.commit) {
-                    is StableSubagentCreatedEvent -> commit.childAgentId == id
+                    is SubagentCreated -> commit.childAgentId == id
                     is StableSubagentCompletedEvent -> commit.childAgentId == id
                     else -> false
                 }
@@ -110,22 +104,22 @@ internal class ChildPage(private val rows: List<IndexedAgentCommit>, val resume:
 }
 
 internal suspend fun KodexAgentStorage.childPage(
-    head: TimelineHead, event: ChildKind, after: Int, before: Row?,
+    head: TimelineHead, event: ChildKind, after: Long, before: Row?,
 ): ChildPage {
     val type = when (event) {
-        ChildKind.Creation -> AgentCommitType.EventSubagentCreated
-        ChildKind.Completion -> AgentCommitType.EventSubagentCompleted
+        ChildKind.Creation -> CommitType.IndexEventNoSteer
+        ChildKind.Completion -> CommitType.IndexEventSteer
     }
     val last = when {
         before == null -> head.headIndex
-        before.ordinal == 0 -> before.commitIndex - 1
+        before.partIndex == 0 -> before.commitIndex - 1
         else -> before.commitIndex
     }
     if (after >= last) return ChildPage(emptyList(), null)
     val rows = getLastCommitsIn((after + 1)..last, setOf(type), HistoryPaging.MaxSize + 1, head.revertClock)
-    val indexes = rows.distinctBy { it.index }
+    val indexes = rows.distinctBy { it.commitIndex }
     if (indexes.size <= HistoryPaging.MaxSize) return ChildPage(rows, null)
-    return ChildPage(rows.dropWhile { it.index == indexes.first().index }, indexes[1].index)
+    return ChildPage(rows.dropWhile { it.commitIndex == indexes.first().commitIndex }, indexes[1].commitIndex)
 }
 
 internal suspend fun KodexAgentStorage.creationLinks(head: TimelineHead, items: List<UnitRow>): List<CreationLink> {
@@ -134,7 +128,7 @@ internal suspend fun KodexAgentStorage.creationLinks(head: TimelineHead, items: 
         it.row.key to event.childAgentId
     }
     if (completions.isEmpty()) return emptyList()
-    val page = childPage(head, ChildKind.Creation, -1, completions.first().first)
+    val page = childPage(head, ChildKind.Creation, 0, completions.first().first)
     return completions.map { (before, id) ->
         val lookup = when (val match = page.match(id, before)) {
             is ChildMatch.Matched -> CreationLookup.Found(match.row)
@@ -145,47 +139,15 @@ internal suspend fun KodexAgentStorage.creationLinks(head: TimelineHead, items: 
     }
 }
 
-internal data class MessageSpan(val row: IndexedAgentCommit, val interval: WorkIntervalRange?)
-
-internal fun messageSpans(messages: List<IndexedAgentCommit>, endIndex: Int): List<MessageSpan> =
-    messages.mapIndexed { position, row ->
-        val end = messages.getOrNull(position + 1)?.index?.minus(1) ?: endIndex
-        MessageSpan(row, if (end > row.index) WorkIntervalRange(row.index + 1, end) else null)
-    }
-
-internal fun List<MessageSpan>.groups(summaries: List<WorkIntervalSummary>): List<UnitRow.MessageGroup> {
-    val remaining = summaries.iterator()
-    return map { (row, interval) ->
-        val summary = interval?.let { remaining.next() }
-        val commit = row.commit as StableMessageCommit
-        UnitRow.MessageGroup(
-            row.key, commit.message, row.createdAt,
-            interval?.let { Span(it.startIndex, it.endIndex) }, summary?.itemCount ?: 0,
-            elapsedBetween(row.createdAt, summary?.lastCreatedAt),
-            todo = commit.todo,
-        )
-    }.also { check(!remaining.hasNext()) }
-}
-
 private suspend fun KodexAgentStorage.readGroup(
     head: TimelineHead, span: Span, loadedWork: List<IndexedAgentCommit>? = null,
 ): AgentHistoryResult.Group {
-    val range = span.toIntRange()
-    val clock = head.revertClock
-    val messages = getFirstCommitsIn(range, AgentCommitType.MessageCommitTypes, expectedRevertClock = clock)
-    val leadingRange = messages.firstOrNull()?.let { range.first until it.index } ?: range
-    val leading = when {
-        leadingRange.isEmpty() -> emptyList()
-        loadedWork != null -> loadedWork.takeWhile { it.index in leadingRange }
-        else -> getFirstCommitsIn(leadingRange, AgentCommitType.WorkTypes, expectedRevertClock = clock)
-    }
-    val previous = if (leading.isNotEmpty() && range.first > 0) {
-        getLastCommitsIn(0 until range.first, AgentCommitType.IndexTypes, 1, clock).lastOrNull()?.createdAt
-    } else null
-    val spans = messageSpans(messages, range.last)
-    val intervals = spans.mapNotNull { it.interval }
-    val summaries = if (intervals.isEmpty()) emptyList() else summarizeWorkIntervals(intervals)
-    return AgentHistoryResult.Group(head, leading, previous, spans.groups(summaries))
+    val range = span.toLongRange()
+    val rows = loadedWork ?: getFirstCommitsIn(range, CommitType.WorkCommitTypes, expectedRevertClock = head.revertClock)
+    val previous = getLastCommitsIn(1L until range.first, CommitType.IndexCommitTypes, 1, head.revertClock).lastOrNull()?.createdAt
+    var time = previous
+    val items = rows.map { row -> WorkItem(row, elapsedBetween(time, row.createdAt)).also { time = row.createdAt } }
+    return AgentHistoryResult.Group(head, items, previous)
 }
 
 public actual fun ExpandableToolCommit.acpHistoryCallId(): String? = when (this) {
@@ -202,12 +164,12 @@ internal suspend fun KodexAgentStorage.expandedGroups(
     if (groups.isEmpty()) return emptyList()
     val wanted = ids.toSet()
     val range = groups.last().indexRange.firstInclusive..groups.first().indexRange.lastInclusive
-    val work = getFirstCommitsIn(range, AgentCommitType.WorkTypes, expectedRevertClock = head.revertClock)
+    val work = getFirstCommitsIn(range, CommitType.WorkCommitTypes, expectedRevertClock = head.revertClock)
     var end = work.size
     return groups.mapNotNull { group ->
         val span = group.indexRange
         var first = end
-        while (first > 0 && work[first - 1].index >= span.firstInclusive) first--
+        while (first > 0 && work[first - 1].commitIndex >= span.firstInclusive) first--
         val rows = work.subList(first, end)
         end = first
         if (rows.none { (it.commit as? ExpandableToolCommit)?.acpHistoryCallId() in wanted }) return@mapNotNull null
@@ -222,12 +184,19 @@ public actual fun elapsedBetween(previousTimestamp: Instant?, currentTimestamp: 
 }
 
 public actual suspend fun KodexAgentStorage.findTurnStartCommit(
-    upperInclusive: Int, clock: RevertClock,
+    upperInclusive: Long, clock: RevertClock,
 ): IndexedAgentCommit? {
-    if (upperInclusive < 0) return null
-    val terminal = getLastCommitsIn(0..upperInclusive, AgentCommitType.TurnTerminalTypes, 1, clock).lastOrNull()
-    val range = (terminal?.index ?: 0)..upperInclusive
-    // The terminal index may contain user records on either side of the terminal ordinal.
-    return getFirstCommitsIn(range, setOf(AgentCommitType.UserMessage), 2, clock)
-        .firstOrNull { terminal == null || it.index > terminal.index || it.ordinal > terminal.ordinal }
+    if (upperInclusive <= 0L) return null
+    val terminal = getLastCommitsIn(1L..upperInclusive, turnTerminals, 1, clock).lastOrNull()
+    var start = terminal?.commitIndex ?: 1L
+    while (start <= upperInclusive) {
+        val page = getFirstCommitsIn(start..upperInclusive, setOf(CommitType.IndexEventSteer), HistoryPaging.PageSize, clock)
+        page.firstOrNull { it.commit is StableUserMessage && (terminal == null || it.position > terminal.position) }?.let { return it }
+        val end = page.lastOrNull()?.commitIndex ?: break
+        if (end == upperInclusive) break
+        start = end + 1
+    }
+    return null
 }
+
+private val turnTerminals = setOf(CommitType.AssistantMessageFinal, CommitType.CompletedSuccess, CommitType.CompletedFailure)

@@ -6,10 +6,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
 
-/**
- * Frozen durable outcome of one resolved wait (`event_awaits.result_json`) and
- * managed await control delivery (`BuiltinAwaitEvent`, `AcpAwaitEvent`).
- */
+/** Result observed by a caller waiting for any dynamic event. */
 @Serializable
 public sealed interface EventOutcome {
     @Serializable

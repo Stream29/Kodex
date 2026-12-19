@@ -7,14 +7,8 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 
-/**
- * Completed external ACP tool call recorded on the unified work timeline.
- *
- * Not a [AgentCommit.CompletedTool]; model history projection emits only the readable
- * title, status, and optional summary without raw protocol IDs or payloads.
- */
 @Serializable
-@SerialName("acp_tool_call")
+@SerialName("Work.CompletedTool.AcpToolCall")
 public data class StableAcpToolCall(
     @SerialName("tool_call_id")
     public val toolCallId: String,
@@ -28,7 +22,7 @@ public data class StableAcpToolCall(
     public val rawOutput: JsonElement? = null,
     public val content: List<JsonElement>? = null,
     public val locations: List<JsonElement>? = null,
-) : WorkCommit, ExpandableToolCommit {
+) : AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> {
         val text = buildString {
             append("[External Tool] ")

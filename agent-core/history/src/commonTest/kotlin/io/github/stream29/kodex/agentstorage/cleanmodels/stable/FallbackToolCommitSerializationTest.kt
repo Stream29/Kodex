@@ -71,7 +71,7 @@ val stableToolEventSerializationTest by testSuite {
             val element = toolEventJson.parseToJsonElement(
                 toolEventJson.encodeToString<WorkCommit>(event),
             ).jsonObject
-            assertEquals(JsonPrimitive("invalid_tool_call"), element["type"])
+            assertEquals(JsonPrimitive("Work.CompletedTool.InvalidToolCall"), element["type"])
         }
         assertEquals(
             listOf(

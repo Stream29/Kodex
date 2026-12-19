@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
@@ -33,30 +34,6 @@ public data class AskUserAnswer(
     public val response: RequestUserInputResponse,
     @SerialName("answered_at")
     public val answeredAt: Instant,
-    @OptIn(ExperimentalSerializationApi::class)
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
-    @SerialName("resolved_epoch")
-    public val resolvedEpoch: RevertClock? = null,
-)
-
-@Serializable
-public enum class AskUserCancellationReason {
-    /** Retained only for read-only decoding of historical snapshots; completion no longer cancels pending asks. */
-    @SerialName("agent_completed")
-    AgentCompleted,
-
-    @SerialName("waiter_disconnected")
-    WaiterDisconnected,
-
-    @SerialName("reverted")
-    Reverted,
-}
-
-@Serializable
-public data class AskUserCancellation(
-    public val reason: AskUserCancellationReason,
-    @SerialName("cancelled_at")
-    public val cancelledAt: Instant,
     @OptIn(ExperimentalSerializationApi::class)
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("resolved_epoch")
@@ -95,23 +72,20 @@ public data class AskUserEntry(
     public val deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
     @OptIn(ExperimentalSerializationApi::class)
     @EncodeDefault(EncodeDefault.Mode.NEVER)
-    public val cancelled: AskUserCancellation? = null,
-    @OptIn(ExperimentalSerializationApi::class)
-    @EncodeDefault(EncodeDefault.Mode.NEVER)
     public val source: AskUserSource? = null,
 ) {
-    init {
-        require(answer == null || cancelled == null) { "ask_user #$askId cannot be both answered and cancelled." }
-    }
-
-    public val isPending: Boolean get() = answer == null && cancelled == null
+    public val isPending: Boolean get() = answer == null
 }
 
-/**
- * Persisted snapshot of `ask_user` interactions at a logical storage index (`ask_user` commit type).
- */
 @Serializable
-@SerialName("ask_user")
-public data class AskUserSnapshot(
-    public val entries: List<AskUserEntry>,
-) : AgentCommit
+public sealed interface Snapshot : AgentCommit {
+    @Serializable
+    @SerialName("Snapshot.PendingTools")
+    public data class PendingTools(public val items: List<PendingRecord>) : Snapshot
+
+    @Serializable
+    @SerialName("Snapshot.AskUser")
+    public data class AskUser(public val entries: List<AskUserEntry>) : Snapshot
+}
+
+public typealias AskUserSnapshot = Snapshot.AskUser

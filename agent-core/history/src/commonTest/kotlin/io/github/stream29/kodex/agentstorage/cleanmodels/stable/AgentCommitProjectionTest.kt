@@ -12,17 +12,14 @@ import kotlin.test.assertTrue
 
 val agentCommitProjectionTest by testSuite {
     test("stop visibility controls replay and cursor invalidation independently of cancellation and deduplication") {
-        val failure = StableError("lost connection", stopCommandId = "failed-command")
+        val failure = Completed.Failure("lost connection")
         val cancelled = failure.copy(abortReason = TurnAbortReason.Cancelled)
         assertFalse(failure.wasCancelled)
         assertTrue(cancelled.wasCancelled)
-        for (hidden in listOf(failure, cancelled)) {
-            assertFalse(hidden.invalidatesContinuation)
+        for (hidden in listOf(failure, cancelled, Completed.Success, Resume(), IndexEvent.NoSteer.FailureNotice("failed"))) {
             assertEquals(emptyList(), hidden.toResponseHistoryItems())
         }
-        val visible = failure.copy(abortReason = TurnAbortReason.Interrupted, modelVisible = true)
-        assertFalse(visible.wasCancelled)
-        assertTrue(visible.invalidatesContinuation)
+        val visible = IndexEvent.Steer.TurnAborted(TurnAbortReason.Interrupted, "lost connection")
         assertEquals(
             listOf(ResponseItem.Message(
                 role = MessageRole.Assistant,
@@ -30,7 +27,6 @@ val agentCommitProjectionTest by testSuite {
             )),
             visible.toResponseHistoryItems(),
         )
-        assertFailsWith<IllegalArgumentException> { failure.copy(modelVisible = true) }
     }
 
     test("root projection rejects metadata and runtime snapshots") {
@@ -40,7 +36,7 @@ val agentCommitProjectionTest by testSuite {
                 runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture"))),
             ),
             LlmRequestMeta.Response(totalTokens = 5L, elapsedNanoseconds = 1_000_000L, outputTokens = 0),
-            UnstableSnapshot(emptyList()),
+            Snapshot.PendingTools(emptyList()),
             AskUserSnapshot(emptyList()),
         )
         for (record in records) {
@@ -52,7 +48,7 @@ val agentCommitProjectionTest by testSuite {
     test("root projection keeps a checkpoint's ordered retained prefix") {
         val first = ContentItem.InputText("one")
         val second = ContentItem.InputText("two")
-        val commit: AgentCommit = StableContextCompaction(
+        val commit: AgentCommit = CompactionPoint.Native(
             encryptedContent = "fixture",
             retainedItems = listOf(StableUserMessage(listOf(first)), StableUserMessage(listOf(second))),
         )

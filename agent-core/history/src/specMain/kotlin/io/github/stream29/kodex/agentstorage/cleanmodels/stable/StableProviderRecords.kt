@@ -8,7 +8,7 @@ import kotlinx.serialization.json.JsonObject
 
 /** Private wire steps, followed at the same index by [readableMessageCount] ordinary assistant commits. */
 @Serializable
-@SerialName("gemini_model_steps")
+@SerialName("Log.Other.GeminiModelSteps")
 public data class StableGeminiModelSteps(
     public val scope: String,
     public val steps: List<JsonObject>,
@@ -20,7 +20,7 @@ public data class StableGeminiModelSteps(
 
 /** Stable reasoning backed by the provider-facing OpenAI item. */
 @Serializable
-@SerialName("reasoning")
+@SerialName("Work.Reasoning")
 public data class StableReasoning(
     public val item: ResponseItem.Reasoning,
 ) : WorkCommit {
@@ -32,7 +32,7 @@ public data class StableReasoning(
  * Tool call rejected before execution because its input could not be parsed.
  */
 @Serializable
-@SerialName("invalid_tool_call")
+@SerialName("Work.CompletedTool.InvalidToolCall")
 public data class StableInvalidToolCall(
     @SerialName("call_id")
     public val callId: String,
@@ -40,7 +40,7 @@ public data class StableInvalidToolCall(
     public val itemId: ResponseItemId? = null,
     public val invocation: InvalidToolInvocation,
     public val message: String,
-) : WorkCommit, AgentCommit.CompletedTool, ExpandableToolCommit {
+) : AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         invocation.toResponseHistoryItems(
             callId = callId,
@@ -51,63 +51,35 @@ public data class StableInvalidToolCall(
 
 /** Completed hosted tool search emitted as one call/output pair. */
 @Serializable
-@SerialName("server_tool_search")
+@SerialName("Work.CompletedTool.ServerToolSearch")
 public data class StableServerToolSearch(
     public val call: ResponseItem.ServerToolSearchCall,
     public val output: ResponseItem.ServerToolSearchOutput,
-) : WorkCommit, AgentCommit.CompletedTool, ExpandableToolCommit {
+) : AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(call, output)
 }
 
 /** Completed hosted web search emitted as one self-contained history item. */
 @Serializable
-@SerialName("hosted_web_search")
+@SerialName("Work.CompletedTool.WebSearch")
 public data class StableWebSearchCall(
     public val item: ResponseItem.WebSearchCall,
-) : WorkCommit, AgentCommit.CompletedTool, ExpandableToolCommit {
+) : AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(item)
 }
 
 /** Completed hosted image generation emitted as one history item. */
 @Serializable
-@SerialName("hosted_image_generation")
+@SerialName("Work.CompletedTool.ImageGeneration")
 public data class StableImageGenerationCall(
     public val item: ResponseItem.ImageGenerationCall,
-) : WorkCommit, AgentCommit.CompletedTool, ExpandableToolCommit {
+) : AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(item)
 }
 
-/**
- * Self-contained remote-compaction checkpoint at a context-window boundary.
- *
- * Bundles the ordered [retainedItems] prefix (within the 64,000-token retention
- * budget, including answered [StableAskUserEvent] items) together with the encrypted
- * compaction summary. Replaying model input starts directly from this commit
- * without scanning earlier indices.
- */
 @Serializable
-@SerialName("context_compaction")
-public data class StableContextCompaction(
-    public val id: ResponseItemId? = null,
-    @SerialName("encrypted_content")
-    public val encryptedContent: String,
-    @SerialName("retained_items")
-    override val retainedItems: List<CompactionRetainedItem> = emptyList(),
-    override val handoff: SwitchBoundary? = null,
-) : CompactionCheckpoint {
-    public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
-        buildList {
-            for (item in retainedItems) {
-                addAll(item.toCompactionRetainedResponseHistoryItems())
-            }
-            add(
-                ResponseItem.Compaction(
-                    id = id,
-                    encryptedContent = encryptedContent,
-                ),
-            )
-        }
-}
+@SerialName("Work.Unknown")
+public data class UnknownWork(public val data: JsonObject) : WorkCommit

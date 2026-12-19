@@ -10,6 +10,12 @@ public value class JobKind(public val value: String) {
     init {
         require(value.isNotBlank() && '\u0000' !in value) { "Invalid job kind." }
     }
+
+    public companion object {
+        public val AwaitTimeout: JobKind = JobKind("await.timeout")
+        public val EventsGc: JobKind = JobKind("events.gc")
+        public val ScheduleFire: JobKind = JobKind("schedule.fire")
+    }
 }
 
 @JvmInline

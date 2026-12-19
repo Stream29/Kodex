@@ -1,6 +1,9 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
+import kotlinx.serialization.json.JsonObject
+import kotlin.test.assertTrue
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ResponseItem
@@ -14,9 +17,52 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 
 private val terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
-private val terminalType = AgentCommitType.EventTerminalExited
+private val terminalType = CommitType.WorkEvent
 
 val stableTerminalExitedEventTest by testSuite {
+    test("observed events and timeouts round-trip as steerable work and project only their notice") {
+        val id = "agent:7:stopped:1"
+        val events = listOf(
+            Work.Event.DynamicEventObserved(id, "Agent stopped", JsonObject(mapOf("turn" to JsonPrimitive(1)))),
+            Work.Event.DynamicEventObserved(id, "Agent stopped"),
+            Work.Event.AwaitTimedOut("Wait for agent", listOf(id)),
+            Work.Event.AwaitTimedOut(),
+        )
+        for (event in events) {
+            val wire = event.encodePayloadJson()
+            val fields = OpenAiJsonCodec.parseToJsonElement(wire).jsonObject
+            val type = assertIs<JsonPrimitive>(fields["type"]).content
+            assertTrue(type.startsWith("Work.Event."))
+            assertEquals(CommitType.WorkEvent, event.commitType)
+            assertEquals(event, CommitType.WorkEvent.decodePayloadJson(wire))
+            assertEquals(event, OpenAiJsonCodec.decodeFromString(AgentCommit.Steerable.serializer(), wire))
+            assertEquals(event, OpenAiJsonCodec.decodeFromString(WorkCommit.serializer(), wire))
+            val expected = when (event) {
+                is Work.Event.DynamicEventObserved -> {
+                    assertEquals(JsonPrimitive(id), fields["event_id"])
+                    assertEquals(event.payload, fields["payload"])
+                    "Agent stopped"
+                }
+                is Work.Event.AwaitTimedOut -> {
+                    assertTrue("event_ids" in fields)
+                    if (event.eventIds.isEmpty()) "Event wait timed out" else "Event wait timed out for $id: Wait for agent"
+                }
+            }
+            assertEquals(listOf(ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText(expected)))),
+                event.toResponseHistoryItems())
+        }
+    }
+
+    test("ACP timeout preserves ordered targets and defaults to a mailbox-only wait") {
+        val serializer = AwaitTimeoutAnchor.serializer()
+        val anchor = AwaitTimeoutAnchor.Acp(0, 4, 1, listOf("agent:7:stopped:1", "agent:8:completed"))
+        val encoded = OpenAiJsonCodec.encodeToString(serializer, anchor)
+        assertEquals(anchor, OpenAiJsonCodec.decodeFromString(serializer, encoded))
+        val mailbox = OpenAiJsonCodec.decodeFromString(serializer,
+            """{"type":"acp","revertClock":0,"turnClock":4,"promptSeq":1}""")
+        assertEquals(emptyList(), assertIs<AwaitTimeoutAnchor.Acp>(mailbox).eventIds)
+    }
+
     test("terminal exit and disconnect preserve status and share their notice with Responses replay") {
         val exited = StableTerminalExitedEvent(
             terminalId = terminalId, sessionId = 37, name = "Run fixture", command = "fixture", exitCode = 7,
@@ -43,7 +89,7 @@ val stableTerminalExitedEventTest by testSuite {
 
     test("legacy payloads without terminal_id or status decode as exited with their integer session ID") {
         val source =
-            """{"type":"event_terminal_exited","session_id":37,"name":"Run fixture","command":"fixture","exit_code":7}"""
+            """{"type":"Work.Event.TerminalExited","session_id":37,"name":"Run fixture","command":"fixture","exit_code":7}"""
         val event = assertIs<StableTerminalExitedEvent>(terminalType.decodePayloadJson(source))
         assertEquals(StableTerminalExitedEvent(37, "Run fixture", "fixture", 7), event)
         assertEquals(StableTerminalExitedEvent.Status.Exited, event.status)
@@ -55,7 +101,7 @@ val stableTerminalExitedEventTest by testSuite {
     test("rejects payloads with neither identifier and requires a valid intent name for opaque IDs") {
         assertFailsWith<IllegalArgumentException> {
             terminalType.decodePayloadJson(
-                """{"type":"event_terminal_exited","name":"Run fixture","command":"fixture","status":"disconnected"}""",
+                """{"type":"Work.Event.TerminalExited","name":"Run fixture","command":"fixture","status":"disconnected"}""",
             )
         }
         assertFailsWith<IllegalArgumentException> {

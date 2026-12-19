@@ -4,24 +4,27 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-/**
- * Provider-specific continuation cursor persisted in a [StableContinuation] commit.
- *
- * Unlike [AgentRunnerSettings], a continuation cursor lives on the `H_meta` timeline track
- * and carries positional validity semantics relative to compaction checkpoints, revert clock,
- * and subsequent model output.
- */
+/** Only the last continuation strictly after the last compaction can be reused. */
 @Serializable
-public sealed interface ContinuationCursor {
+public sealed interface Continuation : AgentCommit {
     @Serializable
-    @SerialName("responses")
+    @SerialName("Continuation.Invalid")
+    public data class Invalid(
+        public val reason: String? = null,
+        public val historyUpperBound: Long? = null,
+    ) : Continuation {
+        init { require(historyUpperBound == null || historyUpperBound >= 0L) }
+    }
+
+    @Serializable
+    @SerialName("Continuation.Responses")
     public data class Responses(
         public val providerId: String,
         public val model: OpenAiModelId,
         public val cwd: AgentCwd,
         public val turnState: String? = null,
         public val previousResponseId: String? = null,
-    ) : ContinuationCursor {
+    ) : Continuation {
         init {
             require(providerId.isNotBlank()) { "Responses continuation providerId must not be blank." }
             require(turnState != null || previousResponseId != null) {
@@ -31,26 +34,26 @@ public sealed interface ContinuationCursor {
     }
 
     @Serializable
-    @SerialName("gemini_interactions")
+    @SerialName("Continuation.Gemini")
     public data class Gemini(
         public val interactionId: String,
         public val scope: String,
         /** Digest of the exact durable input and output projected through the cursor row. */
         public val historyDigest: String,
-    ) : ContinuationCursor
+    ) : Continuation
 
     @Serializable
-    @SerialName("acp")
+    @SerialName("Continuation.Acp")
     public data class Acp(
         public val clientConfigId: String,
         public val cwd: AgentCwd,
         public val externalSessionId: String,
         /**
          * Highest commit index known to have been dispatched on this external ACP session, or `null`
-         * for legacy v8 cursors whose dispatch watermark is unknown.
+         * when no prompt has been dispatched.
          */
-        public val lastDispatchedCommitIndex: Int? = null,
-    ) : ContinuationCursor {
+        public val lastDispatchedCommitIndex: Long? = null,
+    ) : Continuation {
         init {
             require(clientConfigId.isNotBlank()) { "ACP continuation clientConfigId must not be blank." }
             require(externalSessionId.isNotBlank()) { "ACP continuation externalSessionId must not be blank." }
@@ -61,31 +64,8 @@ public sealed interface ContinuationCursor {
     }
 }
 
-/**
- * Persisted continuation-track commit (`H_meta`), never replayed as an ordinary message.
- */
-@Serializable
-public sealed interface ContinuationCommit : AgentCommit
-
-/**
- * Records a provider continuation cursor bound to the [revertClock] active when it was written.
- */
-@Serializable
-@SerialName("continuation")
-public data class StableContinuation(
-    public val cursor: ContinuationCursor,
-    public val revertClock: Long,
-) : ContinuationCommit {
-    init {
-        require(revertClock >= 1L) { "revertClock must be >= 1: $revertClock" }
-    }
+/** The caller selects the latest continuation and checkpoint independently. */
+public fun IndexedAgentCommit.activeContinuationAfter(checkpoint: HistoryPosition?): Continuation? {
+    val candidate = commit as Continuation
+    return candidate.takeIf { it !is Continuation.Invalid && (checkpoint == null || position > checkpoint) }
 }
-
-/**
- * Explicit sentinel invalidating any preceding [StableContinuation] in the active window.
- */
-@Serializable
-@SerialName("continuation_invalid")
-public data class StableContinuationInvalid(
-    public val reason: String? = null,
-) : ContinuationCommit

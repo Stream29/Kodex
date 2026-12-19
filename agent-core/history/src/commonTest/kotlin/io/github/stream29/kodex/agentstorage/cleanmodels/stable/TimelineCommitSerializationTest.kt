@@ -24,7 +24,7 @@ val stableCleanEventSerializationTest by testSuite {
             content = listOf(ContentItem.OutputText("done")),
             phase = MessagePhase.FinalAnswer,
         )
-        val event: IndexCommit = StableAssistantMessage(
+        val event: IndexCommit = AssistantMessage.Final(
             content = item.content,
             id = item.id,
             phase = item.phase,
@@ -33,7 +33,7 @@ val stableCleanEventSerializationTest by testSuite {
         val encoded = stableEventJson.encodeToString(event)
         val element = stableEventJson.parseToJsonElement(encoded).jsonObject
 
-        assertEquals(JsonPrimitive("assistant_message"), element["type"])
+        assertEquals(JsonPrimitive("AssistantMessage.Final"), element["type"])
         assertEquals(setOf("type", "content", "id", "phase"), element.keys)
         assertEquals(event, stableEventJson.decodeFromString<IndexCommit>(encoded))
         assertEquals(listOf(item), event.toResponseHistoryItems())
@@ -44,7 +44,7 @@ val stableCleanEventSerializationTest by testSuite {
             StableUserMessage(
                 listOf(ContentItem.InputText("user content")),
             ),
-            StableDeveloperMessage(
+            IndexEvent.NoSteer.LegacyDeveloperMessage(
                 listOf(ContentItem.InputText("host context")),
             ),
         )
@@ -58,15 +58,6 @@ val stableCleanEventSerializationTest by testSuite {
             )
             assertEquals(event, stableEventJson.decodeFromString<IndexCommit>(encoded))
         }
-    }
-
-    test("round trips a silent final without projecting a Responses message") {
-        val event: IndexCommit = StableAssistantMessage(emptyList(), phase = MessagePhase.FinalAnswer)
-        val encoded = stableEventJson.encodeToString(event)
-        val decoded = assertIs<StableAssistantMessage>(stableEventJson.decodeFromString<IndexCommit>(encoded))
-        assertEquals(event, decoded)
-        assertEquals(AgentCommitType.AssistantMessageFinal, decoded.commitType)
-        assertEquals(emptyList(), decoded.toResponseHistoryItems())
     }
 
     test("round trips flattened inter-agent fields") {
@@ -141,10 +132,10 @@ val stableCleanEventSerializationTest by testSuite {
             StableUserMessage(
                 listOf(ContentItem.InputText("retained")),
             ),
-            StableAssistantMessage(
+            AssistantMessage.Final(
                 listOf(ContentItem.OutputText("answer")),
             ),
-            StableContextCompaction(
+            CompactionPoint.Native(
                 id = compaction.id,
                 encryptedContent = compaction.encryptedContent,
             ),
@@ -159,10 +150,10 @@ val stableCleanEventSerializationTest by testSuite {
             )
         }
         assertIs<StableUserMessage>(entries[0])
-        assertIs<StableAssistantMessage>(entries[1])
-        assertIs<StableContextCompaction>(entries[2])
+        assertIs<AssistantMessage>(entries[1])
+        assertIs<CompactionPoint.Native>(entries[2])
         assertEquals(
-            JsonPrimitive("context_compaction"),
+            JsonPrimitive("CompactionPoint.Native"),
             stableEventJson
                 .parseToJsonElement(
                     stableEventJson.encodeToString<IndexCommit>(entries[2]),

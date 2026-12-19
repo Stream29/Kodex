@@ -97,19 +97,6 @@ public sealed interface CliResumeCursor {
         public val offset: ULong,
     ) : CliResumeCursor
 
-    /** Identifies an existing event or Ask wait. Reattaching does not change its version. */
-    @Serializable
-    @SerialName("event_await")
-    public data class EventAwait(
-        @SerialName("await_id") public val awaitId: Long,
-        @SerialName("attach_version") public val attachVersion: Long,
-    ) : CliResumeCursor {
-        init {
-            require(awaitId > 0L) { "EventAwait cursor await_id must be positive." }
-            require(attachVersion >= 0L) { "EventAwait cursor attach_version must be non-negative." }
-        }
-    }
-
     @Serializable
     @SerialName("oauth_attempt")
     public data class OAuthAttempt(

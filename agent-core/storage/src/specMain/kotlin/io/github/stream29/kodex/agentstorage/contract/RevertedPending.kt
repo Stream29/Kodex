@@ -1,11 +1,11 @@
 package io.github.stream29.kodex.agentstorage.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
@@ -15,17 +15,15 @@ import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 
-/** Never replace a completed tool's inferred terminal-event identity with the control identity. */
 public fun revertedControlSourceIds(
     commits: List<AgentCommit>,
     commandId: String?,
     decision: AgentCommit?,
 ): Map<Int, String> = if (commandId == null) emptyMap() else {
-    val ordinal = if (decision == null) 0 else commits.lastIndex
-    mapOf(ordinal to "control:$commandId")
+    val partIndex = if (decision == null) 0 else commits.lastIndex
+    mapOf(partIndex to "control:$commandId")
 }
 
-/** Evidence retained from the suffix before its rows are deleted. */
 public class RevertedPendingEvidence(suffix: Sequence<AgentCommit>) {
     private val bindingByCall = mutableMapOf<Pair<String, ResponseItemId?>, EnvironmentTerminalRef>()
     private val completedByCall = mutableMapOf<Pair<String, ResponseItemId?>, StableSpawnTerminal>()
@@ -34,7 +32,7 @@ public class RevertedPendingEvidence(suffix: Sequence<AgentCommit>) {
     init {
         for (commit in suffix) {
             when (commit) {
-                is UnstableSnapshot -> for (record in commit.events) {
+                is Snapshot.PendingTools -> for (record in commit.items) {
                     when (record) {
                         is PendingSpawnTerminal -> record.terminalId?.let { bindingByCall[record.callId to record.itemId] = it }
                         is PendingSpawnTerminalAwait -> bindingByCall[record.callId to record.itemId] = record.terminalId
@@ -60,7 +58,6 @@ public class RevertedPendingEvidence(suffix: Sequence<AgentCommit>) {
         else -> null
     }
 
-    /** Close old work without issuing it. Hosted search has no client-created output and is only retired. */
     public fun settle(
         record: PendingRecord,
         durableTerminalStatus: (EnvironmentTerminalRef) -> String? = { null },
@@ -91,7 +88,7 @@ public class RevertedPendingEvidence(suffix: Sequence<AgentCommit>) {
     }
 
     public companion object {
-        public val types: Set<AgentCommitType> =
-            setOf(AgentCommitType.UnstableSnapshot, AgentCommitType.ToolSpawnTerminal, AgentCommitType.EventTerminalExited)
+        public val types: Set<CommitType> =
+            setOf(CommitType.SnapshotPendingTools, CommitType.WorkCompletedTool, CommitType.WorkEvent)
     }
 }

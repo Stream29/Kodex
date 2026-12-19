@@ -57,14 +57,14 @@ public sealed interface AgentSnapshotResult {
 public data class AgentCoreView(
     public val state: AgentStateSnapshot,
     public val settings: KodexAgentSettings,
-    public val settingsCommitIndex: Int,
+    public val settingsCommitIndex: Long,
     public val previousSettingsCwd: AgentCwd?,
     public val ask: AskUserSnapshot?,
     public val pending: List<PendingRecord>,
     public val llmRequestMeta: LlmRequestMeta?,
     public val latestResponseTpsSample: Tps?,
-    public val lastStreamInvalidatingIndex: Int?,
-    public val lastCompactionIndex: Int?,
+    public val lastStreamInvalidatingIndex: Long?,
+    public val lastCompactionIndex: Long?,
     public val activeTurnStart: Instant?,
     public val updatedAt: Instant?,
     /** Current bridge projection for this runner, independent of the durable history index. */

@@ -21,7 +21,7 @@ public sealed interface ReconfigureAgentExecutionResult {
     @Serializable
     @SerialName("updated")
     public data class Updated(
-        public val commitIndex: Int,
+        public val commitIndex: Long,
         public val workspace: AgentCwd,
         public val runner: AgentRunnerSettings,
         public val compacted: Boolean = false,

@@ -16,7 +16,7 @@ import kotlinx.serialization.Serializable
  * the completion is covered by the compaction summary.
  */
 @Serializable
-@SerialName("event_terminal_exited")
+@SerialName("Work.Event.TerminalExited")
 public data class StableTerminalExitedEvent(
     @SerialName("terminal_id")
     public val terminalId: EnvironmentTerminalRef? = null,

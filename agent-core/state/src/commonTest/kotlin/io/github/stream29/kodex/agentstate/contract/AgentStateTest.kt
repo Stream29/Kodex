@@ -1,0 +1,51 @@
+package io.github.stream29.kodex.agentstate.contract
+
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitIntent
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import kotlin.time.Instant
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.executionPositionInGroup
+import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+
+val agentStateTest by testSuite {
+    test("zero head, terminal projections and lazy decoding") {
+        assertEquals(0L, TimelineHead(RevertClock(0), 0).headIndex)
+        assertEquals(AgentState.Empty, projectAgentState(null, emptyList()) { error("empty") })
+        for (type in listOf(CommitType.AssistantMessageFinal, CommitType.CompactionPoint, CommitType.CompletedSuccess)) {
+            assertEquals(CommitType.CompletedSuccess, type.atSafePoint())
+            assertEquals(AgentState.Completed.Success, projectAgentState(type, emptyList()) { error("unneeded") })
+        }
+        assertEquals(AgentState.Completed.Failure("failed", false),
+            projectAgentState(CommitType.CompletedFailure, emptyList()) { Completed.Failure("failed") })
+    }
+
+    test("pending overrides the group and completion appends an explicit reset") {
+        val await = PendingAwaitIntent("a", arguments = AwaitEventArguments(message = "Wait", timeoutSeconds = 1))
+            .anchor(Instant.fromEpochMilliseconds(0))
+        assertEquals(AgentState.AwaitPending(listOf(await)), projectAgentState(null, listOf(await)) { error("unneeded") })
+        val pending = listOf(PendingAcpToolCall("call", "read"), await)
+        assertEquals(AgentState.ToolPending(pending), projectAgentState(CommitType.CompletedFailure, pending) { error("unneeded") })
+        val group = validateCommitBatch(listOf(Completed.Success)) { pending }
+        assertEquals(Snapshot.PendingTools(emptyList()), group.last())
+        assertFailsWith<IllegalArgumentException> { validateCommitBatch(listOf(Resume(), Completed.Success)) { emptyList() } }
+    }
+
+    test("same-group Resume wins on either side of a checkpoint") {
+        val group = listOf<AgentCommit>(Resume(), CompactionPoint.Summary("summary"))
+        for (records in listOf(group, group.reversed())) {
+            val decision = records.executionPositionInGroup { it.commitType }
+            assertEquals(AgentState.Resuming, projectAgentState(decision?.commitType, emptyList()) { error("unused") })
+        }
+    }
+}

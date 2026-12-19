@@ -92,7 +92,7 @@ val stableSpecializedToolEventSerializationTest by testSuite {
         )
 
         assertStableToolEventRoundTrip(event)
-        assertIs<IndexCommit>(event)
+        assertIs<WorkCommit>(event)
         assertEquals("update_plan", event.projectedFunctionName())
     }
 
@@ -115,11 +115,11 @@ val stableSpecializedToolEventSerializationTest by testSuite {
             result = StableSpawnTerminalResult.Output(outcome),
         )
         assertStableToolEventRoundTrip(event)
-        val type = AgentCommitType.ToolSpawnTerminal
+        val type = CommitType.WorkCompletedTool
         assertEquals(type, event.commitType)
         val payload = event.encodePayloadJson()
         val payloadObject = specializedToolJson.parseToJsonElement(payload).jsonObject
-        assertEquals(JsonPrimitive("spawn_terminal_tool_event"), payloadObject["type"])
+        assertEquals(JsonPrimitive("Work.CompletedTool.SpawnTerminal"), payloadObject["type"])
         assertTrue("action" !in payloadObject)
         assertTrue("arguments" in payloadObject)
         assertEquals(event, type.decodePayloadJson(payload))
@@ -137,32 +137,20 @@ val stableSpecializedToolEventSerializationTest by testSuite {
 
         assertFailsWith<SerializationException> {
             specializedToolJson.decodeFromString<WorkCommit>(
-                """{"type":"spawn_terminal_tool_event","call_id":"call_spawn","arguments":{"cmd":"./gradlew check","name":"Verify project checks"},"result":{"type":"failure","message":"failed"}}""",
+                """{"type":"Work.CompletedTool.SpawnTerminal","call_id":"call_spawn","arguments":{"cmd":"./gradlew check","name":"Verify project checks"},"result":{"type":"failure","message":"failed"}}""",
             )
         }
     }
 }
 
 private fun assertStableToolEventRoundTrip(event: AgentCommit.CompletedTool) {
-    val encoded = when (event) {
-        is IndexCommit ->
-            specializedToolJson.encodeToString<IndexCommit>(event)
-
-        is WorkCommit ->
-            specializedToolJson.encodeToString<WorkCommit>(event)
-    }
+    val encoded = specializedToolJson.encodeToString<WorkCommit>(event)
     val element = specializedToolJson.parseToJsonElement(encoded).jsonObject
     val items = event.toResponseHistoryItems()
     val call = assertIs<ResponseItem.ToolCall>(items.first())
     val output = assertIs<ResponseItem.ToolCallOutput>(items.last())
 
-    val decoded = when (event) {
-        is IndexCommit ->
-            specializedToolJson.decodeFromString<IndexCommit>(encoded)
-
-        is WorkCommit ->
-            specializedToolJson.decodeFromString<WorkCommit>(encoded)
-    }
+    val decoded = specializedToolJson.decodeFromString<WorkCommit>(encoded)
     assertEquals(event, decoded)
     assertEquals(2, items.size)
     assertEquals(call.callId, output.callId)

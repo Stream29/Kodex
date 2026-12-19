@@ -9,7 +9,7 @@ import kotlinx.serialization.Serializable
 
 /** Stable clean projection of a completed `await_event` tool call. */
 @Serializable
-@SerialName("await_event_tool_event")
+@SerialName("Work.CompletedTool.AwaitEvent")
 public data class StableAwait(
     @SerialName("call_id")
     public val callId: String,
@@ -17,7 +17,7 @@ public data class StableAwait(
     public val itemId: ResponseItemId? = null,
     public val arguments: AwaitEventArguments,
     public val result: StableAwaitEventResult,
-) : WorkCommit, AgentCommit.CompletedTool, ExpandableToolCommit {
+) : AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(
             stableFunctionCall(

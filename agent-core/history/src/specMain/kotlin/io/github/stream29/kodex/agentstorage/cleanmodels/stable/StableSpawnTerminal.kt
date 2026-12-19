@@ -9,7 +9,7 @@ import kotlinx.serialization.Serializable
 
 /** Stable clean projection of a completed `spawn_terminal` call. */
 @Serializable
-@SerialName("spawn_terminal_tool_event")
+@SerialName("Work.CompletedTool.SpawnTerminal")
 public data class StableSpawnTerminal(
     @SerialName("call_id")
     public val callId: String,
@@ -17,7 +17,7 @@ public data class StableSpawnTerminal(
     public val itemId: ResponseItemId? = null,
     public val arguments: SpawnTerminalArguments,
     public val result: StableSpawnTerminalResult,
-) : WorkCommit, AgentCommit.CompletedTool, ExpandableToolCommit {
+) : AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(
             stableFunctionCall(

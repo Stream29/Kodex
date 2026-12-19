@@ -19,8 +19,6 @@ class CliWireProtocolTest {
     fun resumesRoundTripWithOnlyTypedCursorData() {
         val cases = listOf(
             CliResumeCursor.TerminalFollow("ref", 25uL) to """{"type":"terminal_follow","terminal_id":"ref","offset":25}""",
-            CliResumeCursor.EventAwait(9_007_199_254_740_993L, Long.MAX_VALUE) to
-                """{"type":"event_await","await_id":9007199254740993,"attach_version":9223372036854775807}""",
             CliResumeCursor.OAuthAttempt("ref", CliOAuthResumeTarget.ProviderLogin("provider")) to
                 """{"type":"oauth_attempt","attempt_ref":"ref","target":{"type":"provider_login","relogin_provider_id":"provider"}}""",
             CliResumeCursor.OAuthAttempt("ref", CliOAuthResumeTarget.McpLogin("docs")) to
@@ -32,11 +30,6 @@ class CliWireProtocolTest {
             assertRequest("""{"type":"resume","cursor":$wire}""", CliInvocation.Resume(cursor))
             assertSse("cursor", """{"cursor":$wire}""", CliStreamFrame.Cursor(cursor))
         }
-        val cursor = CliResumeCursor.EventAwait(1, 0)
-        assertSse("cursor", """{"cursor":{"type":"event_await","await_id":1,"attach_version":0}}""",
-            CliStreamFrame.Cursor(cursor))
-        assertFailsWith<IllegalArgumentException> { CliResumeCursor.EventAwait(0, 0) }
-        assertFailsWith<IllegalArgumentException> { CliResumeCursor.EventAwait(1, -1) }
         assertFailsWith<SerializationException> { CliWireProtocol.decodeSseEvent("terminal_output", """{"text":"","next_offset":-1}""") }
     }
 

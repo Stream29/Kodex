@@ -166,7 +166,7 @@ public interface SessionApplicationService : AgentReadService {
      */
     public suspend fun createAgentFork(
         sourceAgentId: AgentId,
-        untilExclusive: Int?,
+        untilExclusive: Long?,
         expectedRevertClock: RevertClock? = null,
     ): AgentForkCopy?
 }

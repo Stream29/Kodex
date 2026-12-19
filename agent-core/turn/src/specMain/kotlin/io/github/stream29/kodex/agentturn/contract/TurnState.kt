@@ -58,7 +58,6 @@ public sealed interface TurnPhase {
 }
 
 /** The live owner and its replacement use the same durable settlement identity. */
-public fun TurnLeaseId.stopSettlementId(): String = "stop-recovery:$value"
 
 /** Failure text recorded on the timeline for an accepted Stop or explicit failure. */
 public fun TurnStopReason.settlementMessage(): String = when (this) {
@@ -91,6 +90,6 @@ public data class TurnStream(
     public val mainTrackIndex: MainTrackCommitIndex,
 ) {
     init {
-        require(flowId.isNotBlank())
+        require(flowId.isNotBlank() && mainTrackIndex >= 0L)
     }
 }

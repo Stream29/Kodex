@@ -9,10 +9,9 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.PendingClearPartiallyCommittedCode
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -37,44 +36,40 @@ class BusinessV015GoldenTest {
     fun orthogonalStreamsAndAcceptedReceiptHaveSeparatePayloads() {
         val clock = RevertClock(9_007_199_254_740_993L)
         val stream = TurnStream(clock, TurnClock(6), "flow-1", 8)
-        golden(TimelineHead.serializer(), TimelineHead(clock, 9), """{"revertClock":"9007199254740993","headIndex":9}""")
+        golden(TimelineHead.serializer(), TimelineHead(clock, 9), """{"revertClock":"9007199254740993","headIndex":"9"}""")
         golden(
             TurnState.serializer(),
             TurnState.Active(TurnLeaseId("lease-1"), stream.turnClock, TurnPhase.RequestLlm(stream)),
-            """{"type":"active","leaseId":"lease-1","turnClock":"6","phase":{"type":"request_llm","stream":{"revertClock":"9007199254740993","turnClock":"6","flowId":"flow-1","mainTrackIndex":8}},"promptSeq":"0"}""",
+            """{"type":"active","leaseId":"lease-1","turnClock":"6","phase":{"type":"request_llm","stream":{"revertClock":"9007199254740993","turnClock":"6","flowId":"flow-1","mainTrackIndex":"8"}},"promptSeq":"0"}""",
         )
         golden(
             ControlsSnapshot.serializer(),
-            ControlsSnapshot(4, listOf(TurnControl.Compact("cmd-1", clock), TurnControl.ClearPending("cmd-2", null))),
-            """{"version":"4","commands":[{"type":"compact","commandId":"cmd-1","targetEpoch":"9007199254740993","resume":null,"traceparent":null,"enqueuedAtEpochMs":null},{"type":"clear_pending","commandId":"cmd-2","targetEpoch":null,"traceparent":null,"enqueuedAtEpochMs":null,"resume":null}]}""",
+            ControlsSnapshot(4, listOf(TurnControl.Compact("cmd-1", clock, resume = false))),
+            """{"version":"4","commands":[{"type":"compact","commandId":"cmd-1","targetEpoch":"9007199254740993","resume":false,"traceparent":null,"enqueuedAtEpochMs":null}]}""",
         )
-        assertEquals(PendingClearPartiallyCommittedCode, BusinessErrorCode.PENDING_CLEAR_PARTIALLY_COMMITTED.name)
-        golden(
-            TurnError.serializer(), TurnError("cmd-2", "clear_pending", PendingClearPartiallyCommittedCode, "One item remained"),
-            """{"commandId":"cmd-2","kind":"clear_pending","code":"PENDING_CLEAR_PARTIALLY_COMMITTED","message":"One item remained"}""",
-        )
+        assertEquals(404, BusinessErrorCode.ASK_UNAVAILABLE.status)
         golden(TurnControlAccepted.serializer(), TurnControlAccepted("cmd-2"), """{"commandId":"cmd-2"}""")
         golden(
             TurnControlRequests.RevertTo.serializer(), TurnControlRequests.RevertTo("cmd-3", clock, 2, resume = false),
-            """{"commandId":"cmd-3","targetEpoch":"9007199254740993","untilExclusive":2,"resume":false}""",
+            """{"commandId":"cmd-3","targetEpoch":"9007199254740993","untilExclusive":"2","resume":false}""",
         )
     }
 
     @Test
-    fun queueSnapshotCarriesAwaitTimeoutAndExecutionReconfiguredResume() {
+    fun queueSnapshotCarriesAwaitTimeoutAndHandoffResume() {
         val clock = RevertClock(7)
         golden(
             ControlsSnapshot.serializer(),
             ControlsSnapshot(
                 4,
                 listOf(
-                    TurnControl.AwaitTimeout("timeout-1", clock, callId = "await-1", enqueuedAtEpochMs = 123),
-                    TurnControl.Resume("resume-1", clock, reason = ResumeReason.ExecutionReconfigured),
+                    TurnControl.AwaitTimeout("timeout-1", clock, anchor = AwaitTimeoutAnchor.Builtin(7, "await-1"), enqueuedAtEpochMs = 123),
+                    TurnControl.Resume("resume-1", clock, reason = ResumeReason.Handoff),
                 ),
             ),
             """{"version":"4","commands":[""" +
-                """{"type":"await_timeout","commandId":"timeout-1","targetEpoch":"7","call_id":"await-1","traceparent":null,"enqueuedAtEpochMs":"123"},""" +
-                """{"type":"resume","commandId":"resume-1","targetEpoch":"7","interruptedAtIndex":null,"reason":"execution_reconfigured","traceparent":null,"enqueuedAtEpochMs":null}]}""",
+                """{"type":"await_timeout","commandId":"timeout-1","targetEpoch":"7","anchor":{"type":"builtin","revertClock":"7","callId":"await-1"},"traceparent":null,"enqueuedAtEpochMs":"123"},""" +
+                """{"type":"resume","commandId":"resume-1","targetEpoch":"7","interruptedAtIndex":null,"reason":"Handoff","traceparent":null,"enqueuedAtEpochMs":null}]}""",
         )
     }
 

@@ -66,7 +66,7 @@ public interface TurnNotificationCallbacks {
         agentId: AgentId,
         leaseId: TurnLeaseId,
         revertClock: RevertClock,
-        commitIndex: Int,
+        commitIndex: Long,
         commits: List<AgentCommit>,
     ) {}
 

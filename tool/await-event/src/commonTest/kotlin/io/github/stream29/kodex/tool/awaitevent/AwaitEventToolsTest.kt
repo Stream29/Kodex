@@ -19,6 +19,12 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val awaitEventToolsTest by testSuite {
+    test("an initial epoch resolved event is passed through unchanged") {
+        val id = "agent:4:ask:0:7:resolved"
+        val args = decodeAwaitEventArguments("""{"message":"Wait for answer","timeout":5,"event_ids":["$id"]}""")
+        assertEquals(id, args.eventIds?.single())
+    }
+
     test("serialized await_event schema requires message and exposes optional timeout and event_ids") {
         val spec = AwaitEventTools.spec
         assertEquals("await_event", AwaitEventTools.Name)
