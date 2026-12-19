@@ -110,11 +110,13 @@ internal fun renderBuiltInSessionRuntimeInstructions(): String = buildString {
     appendLine(
         "- When work is pending, use `await_event(message, timeout, event_ids?)` with a short, single-line `message` " +
             "and a positive integer `timeout` in seconds. Omit `event_ids` for your own mailbox notifications " +
-            "(background terminal exit, subagent question or completion, asynchronous answer, or schedule trigger). " +
+            "(background terminal exit, subagent question or completion, asynchronous answer) or for a pure timed " +
+            "wait/recheck (such as an external process, CI, remote job, or retry backoff). " +
             "For other events, including cross-session events, add the returned event IDs in `event_ids`. " +
             "Any listed event, a mailbox notification, or the timeout can wake you. " +
-            "Never run `kodex event await` in `spawn_terminal` or another shell to suspend your own turn. " +
-            "End your response instead only when work is complete and you are waiting for the user's next turn.",
+            "Never run `kodex event await` in `spawn_terminal` to suspend your own turn, and do not use " +
+            "`kodex schedule` or `sleep` for waiting or delayed follow-up checks. " +
+            "End your response only when work is complete and you are waiting for the user's next turn.",
     )
     appendLine(
         "- Use `kodex ask create` asynchronously and pass its `resolved_event_id` to `await_event` " +

@@ -84,6 +84,18 @@ class AcpStaticContextProjectionTest {
     }
 
     @Test
+    fun systemPromptRoutesWaitsBeforeUserRequestedSchedules() {
+        val rendered = renderAcpSystemPromptAppend(listOf(1))
+        assertTrue("Do not use the ACP host's native timer or schedule tools (such as `schedule`)" in rendered)
+        assertTrue("`kodex schedule` only for user-requested scheduled tasks" in rendered)
+        assertTrue("Omit `--event` to wait for your own notifications or a pure timeout" in rendered)
+        val example = rendered.indexOf("`kodex event await --timeout 60 --message \"Wait before rechecking status\"`")
+        assertTrue(example >= 0)
+        assertTrue(example < rendered.indexOf("`kodex schedule create`/`list`"))
+        assertTrue("or create a schedule to wait or delay a follow-up check" in rendered)
+    }
+
+    @Test
     fun runtimeStateDeltaOnlyRendersShellsWithoutAskGuidance() {
         val delta = renderAcpRuntimeStateDelta(
             AgentContextPrefix(
@@ -92,9 +104,12 @@ class AcpStaticContextProjectionTest {
                 availableShells = listOf("bash", "python"),
             ),
         )
-        assertTrue("<acp_runtime_state>" in delta)
-        assertTrue("<shells>" in delta)
-        assertTrue("<shell>bash</shell>" in delta)
+        assertEquals(
+            listOf("<acp_runtime_state>", "<shells>", "<shell>bash</shell>", "<shell>python</shell>",
+                "</shells>", "</acp_runtime_state>"),
+            delta.trim().lines().map { it.trim() },
+        )
+        assertFalse("--stdin" in delta)
         assertFalse("kodex ask" in delta)
     }
 }
