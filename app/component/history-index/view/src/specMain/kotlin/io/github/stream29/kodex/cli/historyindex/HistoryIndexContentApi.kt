@@ -11,13 +11,13 @@ import io.github.stream29.kodex.cli.history.RequestUserInputHistoryRowModel
 /** Placement only, not Agent identity. */
 public enum class HistoryIndexSide { Left, Right }
 
-public data class HistoryIndexRowKey(public val generation: Long, public val revision: Long, public val index: Int)
+public data class HistoryIndexRowKey(public val generation: Long, public val revision: Long, public val index: Long)
 
 /** Captured UI admission target; revision is local read invalidation, not a backend credential. */
 public class HistoryIndexTarget(
     public val viewModel: HistoryIndexViewModel, public val generation: Long,
-    public val index: Int, public val revision: Long,
-    public val ordinal: Int? = null,
+    public val index: Long, public val revision: Long,
+    public val partIndex: Int? = null,
 )
 
 public expect fun HistoryIndexTarget.isCurrent(): Boolean
@@ -85,7 +85,7 @@ public expect fun historyIndexDetailPresentation(
 
 public interface HistoryIndexListScope {
     /** Render each distinct index from [HistoryIndexWindow.indexes] once, oldest first. */
-    public fun Rows(window: HistoryIndexWindow, content: @Composable (index: Int) -> Unit)
+    public fun Rows(window: HistoryIndexWindow, content: @Composable (index: Long) -> Unit)
     public fun ParentRow(anchor: HistoryIndexParentAnchor, content: @Composable () -> Unit)
     public fun FailureRow(content: @Composable () -> Unit) {}
 }

@@ -9,8 +9,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.app.history.contract.item.*
-import io.github.stream29.kodex.openai.StepStatus
-import kotlin.time.Duration
 
 @Composable
 public actual fun HistoryItemContent(
@@ -18,7 +16,6 @@ public actual fun HistoryItemContent(
 ) {
     when (item) {
         is WorkGroupHistoryItemViewModel -> WorkGroupContent(item, renderer)
-        is MessageCommitHistoryItemViewModel -> MessageCommitContent(item, renderer)
         else -> renderer.Entry(item, item.storageIndex()) { StoredContent(item, renderer) }
     }
 }
@@ -37,7 +34,7 @@ private fun WorkGroupContent(
     }
     renderer.Frame {
         renderer.GroupHeading(
-            group, workGroupTitle(group.itemCount, group.messageCommitCount),
+            group, workGroupTitle(group.itemCount),
             elapsed,
             when (current) {
                 is WorkGroupHistoryItemState.Collapsed -> HistoryDisclosureState.Collapsed
@@ -65,66 +62,8 @@ private fun WorkGroupContent(
     }
 }
 
-internal fun workGroupTitle(itemCount: Int, messageCommitCount: Int): String =
-    if (itemCount > 0) "Take $itemCount ${if (itemCount == 1) "action" else "actions"}"
-    else "$messageCommitCount ${if (messageCommitCount == 1) "commit" else "commits"}"
-
-@Composable
-private fun MessageCommitContent(
-    item: MessageCommitHistoryItemViewModel, renderer: HistoryItemRenderer,
-) {
-    val state by item.state.collectAsState()
-    val current = state
-    renderer.Frame {
-        // Only the heading owns this menu anchor; action rows have their own anchors.
-        renderer.Entry(item, item.storageIndex()) {
-            renderer.MessageCommitHeading(
-                item,
-                when (current) {
-                    MessageCommitHistoryItemState.Leaf -> null
-                    MessageCommitHistoryItemState.Collapsed, is MessageCommitHistoryItemState.Failed -> HistoryDisclosureState.Collapsed
-                    is MessageCommitHistoryItemState.Expanding -> HistoryDisclosureState.Loading
-                    is MessageCommitHistoryItemState.Expanded -> HistoryDisclosureState.Expanded
-                    is MessageCommitHistoryItemState.Open ->
-                        if (current.expanded) HistoryDisclosureState.Expanded else HistoryDisclosureState.Collapsed
-                },
-                item::toggle,
-            )
-            if (current is MessageCommitHistoryItemState.Failed) {
-                renderer.Error("Could not load commit actions: ${current.failure.message}", onRetry = item::toggle)
-            }
-        }
-        if (current.showsTodoBody) item.todo?.let { renderer.InlineTodo(it) }
-        if (current is MessageCommitHistoryItemState.Expanded) renderer.NestedItems {
-            for (index in current.children.indices.reversed()) key(current.childKeys[index]) {
-                HistoryItemContent(current.children[index], renderer)
-            }
-        }
-    }
-}
-
-private val MessageCommitHistoryItemState.showsTodoBody: Boolean
-    get() = this == MessageCommitHistoryItemState.Leaf || this is MessageCommitHistoryItemState.Expanded ||
-        (this is MessageCommitHistoryItemState.Open && expanded)
-
-@Composable
-public actual fun messageCommitMetadata(
-    item: MessageCommitHistoryItemViewModel,
-    formatElapsed: (Duration) -> String,
-): String {
-    val state by item.state.collectAsState()
-    if (state == MessageCommitHistoryItemState.Leaf) return ""
-    val open = state as? MessageCommitHistoryItemState.Open
-    val committed = open?.committedWorkCount ?: item.workItemCount
-    val count = committed.toLong() + (open?.pendingWorkCount ?: 0)
-    val progress = if (state.showsTodoBody) null else item.todo?.let { steps ->
-        if (steps.isEmpty()) TodoCleared else "${steps.count { it.status == StepStatus.Completed }}/${steps.size}"
-    }
-    if (count == 0L) return progress.orEmpty()
-    val elapsed = if (committed > 0) formatElapsed(open?.elapsed ?: item.elapsed) else ""
-    val actions = "$count ${if (count == 1L) "action" else "actions"}$elapsed"
-    return if (progress == null) actions else "$progress $actions"
-}
+internal fun workGroupTitle(itemCount: Int): String =
+    "Take $itemCount ${if (itemCount == 1) "action" else "actions"}"
 
 @Composable
 private fun StoredContent(
@@ -162,7 +101,7 @@ private fun StoredContent(
                 }
             }
         }
-        is AgentLifecycleHistoryItemViewModel -> renderer.Event(item.event, item.elapsed, null)
+        is NoticeHistoryItemViewModel -> renderer.Event(item.event, item.elapsed, null)
         is TurnStatusHistoryItemViewModel -> {
             val title = item.event.historyTitle()
             val detail = item.event.historyDetail()
@@ -181,14 +120,7 @@ private fun StoredContent(
                 }
             }
         }
-        is ObservationHistoryItemViewModel -> {
-            val attempt = item.retryAttempt
-            if (attempt == null) {
-                renderer.Alert("Execution error", isError = true) { renderer.Text(item.message, HistoryTextStyle.Normal) }
-            } else {
-                renderer.RetryObservation("Retry $attempt", item.message)
-            }
-        }
+        is WorkEventHistoryItemViewModel -> renderer.Event(item.event, item.elapsed, null)
         is MessageHistoryItemViewModel -> HistoryMessageRow(
             item,
             heading = { text, elapsed, role -> renderer.ItemHeading(text, elapsed, HistoryTextStyle.Bold, role) },
@@ -196,7 +128,6 @@ private fun StoredContent(
             turnMarker = { renderer.TurnMarker(it) },
             assistantBody = { renderer.AssistantText(it) },
             renderer = renderer,
-            renderEvent = { event, elapsed -> renderer.Event(event, elapsed, null) },
         )
         is RequestUserInputHistoryItemViewModel -> {
             val state by item.state.collectAsState()
@@ -235,7 +166,6 @@ private fun StoredContent(
             }
         }
         is WorkGroupHistoryItemViewModel -> error("WorkGroup content must use its owning branch")
-        is MessageCommitHistoryItemViewModel -> error("MessageCommit content must use its owning branch")
     }
 }
 
@@ -276,7 +206,7 @@ private fun PatchHistoryItemStatus.historyStatus(): String = when (this) {
     PatchHistoryItemStatus.Failed -> "failed"
 }
 
-private fun HistoryItemViewModel.storageIndex(): Int = when (this) {
+private fun HistoryItemViewModel.storageIndex(): Long = when (this) {
     is MessageHistoryItemViewModel -> index
     is ReasoningHistoryItemViewModel -> index
     is ToolHistoryItemViewModel -> index
@@ -285,8 +215,7 @@ private fun HistoryItemViewModel.storageIndex(): Int = when (this) {
     is PlanUpdateHistoryItemViewModel -> index
     is ContextCompactionHistoryItemViewModel -> index
     is TurnStatusHistoryItemViewModel -> index
-    is AgentLifecycleHistoryItemViewModel -> index
-    is ObservationHistoryItemViewModel -> index
-    is MessageCommitHistoryItemViewModel -> commitIndex
+    is NoticeHistoryItemViewModel -> index
+    is WorkEventHistoryItemViewModel -> index
     is WorkGroupHistoryItemViewModel -> error("A virtual history item has no context-menu storage index")
 }

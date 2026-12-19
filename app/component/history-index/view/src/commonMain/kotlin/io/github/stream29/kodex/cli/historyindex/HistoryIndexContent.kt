@@ -14,13 +14,13 @@ import kotlin.time.Instant
 
 public actual fun HistoryIndexTarget.isCurrent(): Boolean =
     viewModel.window.value.revision == revision && viewModel.contains(generation, index) &&
-        viewModel.window.value.entryAtOrNull(index, ordinal) != null
+        viewModel.window.value.entryAtOrNull(index, partIndex) != null
 
 public actual fun HistoryIndexTarget.checkOut(): Boolean {
     if (!isCurrent()) return false
-    val rowOrdinal = ordinal
-    return if (rowOrdinal == null) viewModel.checkOut(generation, index)
-    else viewModel.checkOut(generation, index, rowOrdinal)
+    val rowPart = partIndex
+    return if (rowPart == null) viewModel.checkOut(generation, index)
+    else viewModel.checkOut(generation, index, rowPart)
 }
 
 @Composable
@@ -61,18 +61,16 @@ public actual fun HistoryIndexContent(
         }
         // Existing hosts allocate one lazy slot per entry. Give them a single slot per group;
         // interactions still resolve against the full snapshot below.
-        val groupWindow = if (window.entries.size == window.indexes.size) window else
-            window.copy(entries = window.indexes.map { checkNotNull(window.entryAtOrNull(it)) })
-        list.Rows(groupWindow) { index ->
+        list.Rows(window) { index ->
             UiColumn {
-                for (entry in window.entriesAt(index)) key(index, entry.ordinal) {
-                    val target = remember(viewModel, window.generation, window.revision, index, entry.ordinal) {
-                        HistoryIndexTarget(viewModel, window.generation, index, window.revision, entry.ordinal)
+                for (entry in window.entriesAt(index)) key(index, entry.partIndex) {
+                    val target = remember(viewModel, window.generation, window.revision, index, entry.partIndex) {
+                        HistoryIndexTarget(viewModel, window.generation, index, window.revision, entry.partIndex)
                     }
                     val interaction = renderer.rememberInteraction(target, side)
                     LaunchedEffect(target) { viewModel.onRowVisible(target.generation, target.index) }
                     DisposableEffect(interaction) { onDispose { interaction.emitHover(false) } }
-                    val position = checkNotNull(window.positionOf(index, entry.ordinal))
+                    val position = checkNotNull(window.positionOf(index, entry.partIndex))
                     val row = historyIndexRowPresentation(entry, historyIndexRowPosition(position, window.entries.size))
                     val childId = entry.createdChildAgentId
                     renderer.Row(
@@ -83,7 +81,7 @@ public actual fun HistoryIndexContent(
                             {
                                 if (mounted && currentNavigation.value === owned && interaction.isPlaced &&
                                     target.isCurrent() &&
-                                    viewModel.window.value.entryAtOrNull(index, entry.ordinal)?.createdChildAgentId == childId
+                                    viewModel.window.value.entryAtOrNull(index, entry.partIndex)?.createdChildAgentId == childId
                                 ) {
                                     owned.enterChild(target, childId)
                                 }
@@ -110,7 +108,7 @@ public actual fun HistoryIndexHoverContent(
     val current = interaction ?: return
     val target = current.target
     val window = target.viewModel.window.collectAsState().value
-    val entry = window.entryAtOrNull(target.index, target.ordinal)
+    val entry = window.entryAtOrNull(target.index, target.partIndex)
     val valid = window.revision == target.revision && target.isCurrent() && current.isPlaced && entry != null
     LaunchedEffect(current, valid) { if (!valid) onDismiss() }
     if (!valid || !renderer.canShowHover) return
@@ -133,7 +131,7 @@ public actual fun HistoryIndexMenuContent(
     val origin = current.interaction
     val target = origin.target
     val window = target.viewModel.window.collectAsState().value
-    val entry = window.entryAtOrNull(target.index, target.ordinal)
+    val entry = window.entryAtOrNull(target.index, target.partIndex)
     val valid = window.revision == target.revision && target.isCurrent() && origin.isPlaced && entry != null
     LaunchedEffect(current, valid) { if (!valid) onDismiss() }
     if (!valid) return
@@ -152,7 +150,7 @@ public actual fun HistoryIndexMenuContent(
             if (!mounted || !origin.isPlaced || !target.isCurrent() || !currentAdmission()) return@callback
             if (command != HistoryIndexCommand.GoTo && (!editable || !target.viewModel.canRevertAndFork.value)) return@callback
             if (command == HistoryIndexCommand.RevertAndEdit &&
-                target.viewModel.window.value.entryAtOrNull(target.index, target.ordinal)?.editableUserText != text
+                target.viewModel.window.value.entryAtOrNull(target.index, target.partIndex)?.editableUserText != text
             ) return@callback
             if (command == HistoryIndexCommand.GoTo) {
                 onDismiss()
@@ -161,7 +159,7 @@ public actual fun HistoryIndexMenuContent(
         }
     val actions = buildList {
         add(action(HistoryIndexCommand.GoTo, "Go to"))
-        if (effectiveCanEdit && target.index < Int.MAX_VALUE) {
+        if (effectiveCanEdit && target.index < Long.MAX_VALUE) {
             add(action(HistoryIndexCommand.Revert, "Revert to here"))
             add(action(HistoryIndexCommand.Fork, "Fork from here"))
             entry.editableUserText?.takeIf { target.index > 0 }?.let {
@@ -217,6 +215,9 @@ private val HistoryIndexEntryKind.displayName: String
         HistoryIndexEntryKind.RequestUserInput -> "Request user input"
         HistoryIndexEntryKind.PlanUpdate -> "Plan update"
         HistoryIndexEntryKind.TurnAborted -> "Turn aborted"
+        HistoryIndexEntryKind.ProgressNote -> "Progress"
+        HistoryIndexEntryKind.FailureNotice -> "Execution error"
+        HistoryIndexEntryKind.CompactionRejected -> "Compaction rejected"
         HistoryIndexEntryKind.ScheduleEvent -> "Schedule"
     }
 

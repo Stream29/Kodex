@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.history.contract.item
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
@@ -9,8 +9,8 @@ import kotlin.time.Duration
 import kotlin.time.Instant
 
 /** A stored user, assistant, developer, or inter-Agent message. */
-public interface MessageHistoryItemViewModel : WorkGroupChildHistoryItemViewModel {
-    public override val index: Int
+public interface MessageHistoryItemViewModel : HistoryItemViewModel {
+    public val index: Long
     /** Stable committed row identity within the owning history generation. */
     public val rowKey: HistoryRowKey get() = HistoryRowKey(index, 0)
     public val state: StateFlow<MessageHistoryItemState>
@@ -35,7 +35,7 @@ public sealed interface MessageHistoryItemState {
      * @throws IllegalArgumentException if [elapsed] or non-null [turnDuration] is negative or infinite.
      */
     public data class Ready(
-        public val event: AgentCommit.ConversationMessage,
+        public val event: IndexCommit,
         public val elapsed: Duration,
         /** Complete turn duration rendered below a final assistant message. */
         public val turnDuration: Duration? = null,

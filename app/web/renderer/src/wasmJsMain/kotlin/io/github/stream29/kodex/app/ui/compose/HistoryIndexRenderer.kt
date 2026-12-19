@@ -243,7 +243,7 @@ private class ComposeHistoryIndexRenderer(
 }
 
 @Composable
-internal fun HistoryIndexMetadata(index: Int, timestamp: String?) {
+internal fun HistoryIndexMetadata(index: Long, timestamp: String?) {
     val style = MaterialTheme.typography.bodySmall
     val color = MaterialTheme.colorScheme.onSurfaceVariant
     Column {
@@ -269,7 +269,7 @@ private fun HistoryIndexDetailBody(detail: HistoryIndexDetailPresentation) {
 private class IndexPrependTracker {
     var generation: Long = Long.MIN_VALUE
     var revision: Long = Long.MIN_VALUE
-    var indexes: List<Int> = emptyList()
+    var indexes: List<Long> = emptyList()
 }
 
 private class ComposeHistoryIndexListScope(private val original: androidx.compose.foundation.lazy.LazyListScope) : HistoryIndexListScope {
@@ -281,12 +281,12 @@ private class ComposeHistoryIndexListScope(private val original: androidx.compos
         original.item(key = "history-index-failure") { content() }
     }
 
-    override fun Rows(window: HistoryIndexWindow, content: @Composable (Int) -> Unit) {
+    override fun Rows(window: HistoryIndexWindow, content: @Composable (Long) -> Unit) {
         original.items(
-            window.entries.size,
-            { HistoryIndexRowKey(window.generation, window.revision, window.entries[it].index) },
+            window.indexes.size,
+            { HistoryIndexRowKey(window.generation, window.revision, window.indexes[it]) },
         ) {
-            content(window.entries[it].index)
+            content(window.indexes[it])
         }
     }
 }

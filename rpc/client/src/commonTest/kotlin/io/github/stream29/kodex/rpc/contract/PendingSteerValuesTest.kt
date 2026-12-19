@@ -1,9 +1,9 @@
 package io.github.stream29.kodex.rpc.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.openai.AgentMessageInputContent
@@ -21,8 +21,9 @@ val pendingSteerValuesTest by testSuite {
     test("all existing steer variants preserve fields order and duplicates") {
         val queue = listOf(
             user,
-            StableAssistantMessage(listOf(ContentItem.OutputText("Assistant"))),
-            StableDeveloperMessage(listOf(ContentItem.InputText("Instruction"))),
+            Work.Event.AwaitTimedOut(eventIds = listOf("example")),
+            Work.Event.DynamicEventObserved("example", "Observed"),
+            StableTerminalExitedEvent(1, "Build", "build", 0),
             StableAgentMessage("sender", "receiver", listOf(AgentMessageInputContent.InputText("Hello"))),
             user,
         )

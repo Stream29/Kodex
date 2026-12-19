@@ -22,7 +22,7 @@ internal class HistoryStreamingIdentity(private val token: Any?) {
 
 /** Frontend-only display choices, owned by one retained History widget. */
 internal class AssistantMarkdownModes {
-    private data class StoredKey(val generation: Long, val index: Int)
+    private data class StoredKey(val generation: Long, val index: Long)
 
     private val stored = mutableStateMapOf<StoredKey, Boolean>()
     private var streamIdentity by mutableStateOf<HistoryStreamingIdentity?>(null)
@@ -30,10 +30,10 @@ internal class AssistantMarkdownModes {
     private var streamRaw by mutableStateOf(false)
     private var streamEligible by mutableStateOf(false)
 
-    fun storedIsRaw(generation: Long, index: Int): Boolean =
+    fun storedIsRaw(generation: Long, index: Long): Boolean =
         stored[StoredKey(generation, index)] == true
 
-    fun toggleStored(generation: Long, index: Int) {
+    fun toggleStored(generation: Long, index: Long) {
         val key = StoredKey(generation, index)
         if (stored[key] == true) stored.remove(key) else stored[key] = true
     }

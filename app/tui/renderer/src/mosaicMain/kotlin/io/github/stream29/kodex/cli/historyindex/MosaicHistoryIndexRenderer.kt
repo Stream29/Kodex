@@ -97,7 +97,7 @@ internal class MosaicHistoryIndexRenderer(
         LaunchedEffect(viewModel, list) {
             snapshotFlow { list.canScrollForward }.collect { forward -> if (!forward) followsLatest.value = true }
         }
-        LaunchedEffect(viewModel, window.generation, window.revision, window.entries.lastOrNull()?.index, parentRowCount, followsLatest.value) {
+        LaunchedEffect(viewModel, window.generation, window.revision, window.indexes.lastOrNull(), parentRowCount, followsLatest.value) {
             if (followsLatest.value) list.requestScrollToEnd()
         }
         LazyColumn(
@@ -125,7 +125,7 @@ internal class MosaicHistoryIndexRenderer(
         val anchor = rememberTuiPopupAnchor()
         val request = remember(target, side, anchor) {
             HistoryIndexInteractionRequest(
-                side, target.viewModel, target.generation, target.index, anchor, target.revision, target.ordinal,
+                side, target.viewModel, target.generation, target.index, anchor, target.revision, target.partIndex,
             )
         }
         val hover = rememberUpdatedState(onHoverChanged)
@@ -206,7 +206,7 @@ internal class MosaicHistoryIndexRenderer(
 private class MosaicIndexPrependTracker {
     var generation: Long = Long.MIN_VALUE
     var revision: Long = Long.MIN_VALUE
-    var indexes: List<Int> = emptyList()
+    var indexes: List<Long> = emptyList()
 }
 
 private class MosaicHistoryIndexListScope(private val original: LazyListScope) : HistoryIndexListScope {
@@ -218,7 +218,7 @@ private class MosaicHistoryIndexListScope(private val original: LazyListScope) :
         original.item(key = "history-index-failure", content = content)
     }
 
-    override fun Rows(window: HistoryIndexWindow, content: @Composable (Int) -> Unit) {
+    override fun Rows(window: HistoryIndexWindow, content: @Composable (Long) -> Unit) {
         original.items(
             window.indexes,
             key = { HistoryIndexRowKey(window.generation, window.revision, it) },

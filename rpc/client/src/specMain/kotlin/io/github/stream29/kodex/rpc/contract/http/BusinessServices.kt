@@ -131,7 +131,7 @@ public interface GlobalBusiness {
         message: String? = null,
         enabled: Boolean? = null,
     ): ScheduleRecord
-    public suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long): AgentId
+    public suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Long, expectedCacheNonce: Long): AgentId
     public suspend fun deleteSession(rootAgentId: AgentId): Boolean
     public suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt
     public suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveReceipt

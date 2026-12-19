@@ -1,52 +1,38 @@
 package io.github.stream29.kodex.cli.history
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnknownWork
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.app.history.contract.item.historyDetail
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentLifecycleCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableGeminiModelSteps
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
@@ -87,11 +73,11 @@ public actual fun HistoryEventContent(
     ) {
         with(event) { when (this) {
             is StableUserMessage,
-            is StableAssistantMessage,
-            is StableDeveloperMessage,
+            is AssistantMessage,
+            is IndexEvent.NoSteer.LegacyDeveloperMessage,
             is StableAgentMessage,
             is StableScheduleEvent,
-            is StableSubagentCreatedEvent,
+            is IndexEvent.NoSteer.SubagentCreated,
             is StableSubagentCompletedEvent,
             is StableSubagentAskEvent,
                 ->
@@ -121,21 +107,20 @@ public actual fun HistoryEventContent(
             is StableServerToolSearch -> renderServerToolSearch()
             is StableWebSearchCall -> renderHostedWebSearch()
             is StableImageGenerationCall -> renderHostedImageGeneration()
-            is StableContextCompaction -> ContextCompactionEvent(summary = null)
-            is StableSummaryCompaction -> ContextCompactionEvent(summary = summary)
-            is StableError -> renderTurnStatus()
-            is AgentLifecycleCommit -> {
-                if (this is StableAgentCompleted && outcome == AgentCompletionOutcome.Failure) {
-                    renderer.Alert(historyTitle, isError = true) {
-                        reason?.let { renderer.Text(it, TextStyle.Normal) }
-                    }
-                } else renderer.Frame {
-                    renderer.Heading(historyTitle, TextStyle.Dim)
-                    (this as? StableAgentCompleted)?.reason?.let { renderer.Text(it, TextStyle.Normal) }
-                }
+            is CompactionPoint.Native, is CompactionPoint.Handoff, is CompactionPoint.Pruned, is CompactionPoint.Repaired -> ContextCompactionEvent(summary = null)
+            is CompactionPoint.Summary -> ContextCompactionEvent(summary = summary)
+            is IndexEvent.Steer.TurnAborted -> renderTurnStatus()
+            is IndexEvent.NoSteer.FailureNotice -> renderer.Alert("Execution error", isError = true) {
+                renderer.RecordedError(message, TextStyle.Normal)
             }
-            is StableRetry -> renderer.RetryObservation("Retry $attempt", message)
-            is StableMessageCommit -> {
+            is IndexEvent.NoSteer.CompactionRejected -> renderer.Alert("Compaction rejected", isError = true) {
+                renderer.Text(message, TextStyle.Normal)
+                compaction.reason?.takeIf { it.isNotBlank() && it != message }?.let { renderer.Text(it, TextStyle.Dim) }
+            }
+            is Work.Event -> renderer.Text(notice, TextStyle.Dim)
+            is UnknownWork -> renderer.Text(data.toString(), TextStyle.Dim)
+            is StablePlanUpdate -> LegacyToolPlanContent(this, renderer)
+            is IndexEvent.NoSteer.ProgressNote -> {
                 val steps = todo
                 if (steps == null) renderer.Text(message, TextStyle.Normal)
                 else renderer.Frame {
@@ -149,9 +134,8 @@ public actual fun HistoryEventContent(
             is StableFallbackJsonTool -> renderFallbackJsonTool()
             is StableAcpToolCall -> renderAcpToolCall()
             is StableReadMedia -> renderReadMedia()
-            is PlanCommit -> HistoryPlanContent(this, renderer)
-            is KodexAgentSettings, is LlmRequestMeta, is UnstableSnapshot, is AskUserSnapshot,
-            is ContinuationCommit, is StableSwitchHandoff, is StableResponsesObservation, is StableGeminiModelSteps ->
+            is IndexEvent.NoSteer.PlanUpdate -> HistoryPlanContent(this, renderer)
+            else ->
                 throw IllegalArgumentException("Commit ${commitType.wireName} is not a history row.")
         } }
     }
@@ -331,18 +315,17 @@ private fun ContextCompactionEvent(summary: String?) {
 }
 
 @Composable
-private fun StableError.renderTurnStatus() {
+private fun IndexEvent.Steer.TurnAborted.renderTurnStatus() {
     val renderer = LocalHistoryRenderer.current
     val detail = historyDetail()
-    if (abortReason == null) renderer.Alert("Execution error", isError = true) { renderer.Text(detail.orEmpty(), TextStyle.Normal) }
-    else if (isHistoryAlert()) renderer.Alert(historyTitle(), isError = false) { detail?.let { renderer.Text(it, TextStyle.Normal) } }
+    if (isHistoryAlert()) renderer.Alert(historyTitle(), isError = false) { detail?.let { renderer.Text(it, TextStyle.Normal) } }
     else renderer.Frame {
         Header(historyTitle(), TextStyle.Dim)
         detail?.let { if (abortReason == TurnAbortReason.Failed) renderer.RecordedError(it, TextStyle.Dim) else DetailText(it, TextStyle.Dim) }
     }
 }
 
-internal fun StableError.isHistoryAlert(): Boolean = rawStopReason in setOf("max_tokens", "max_turn_requests", "refusal")
+internal fun IndexEvent.Steer.TurnAborted.isHistoryAlert(): Boolean = rawStopReason in setOf("max_tokens", "max_turn_requests", "refusal")
 
 
 @Composable

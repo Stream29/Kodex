@@ -21,7 +21,7 @@ public class ApplicationHistoryMenuOpening(
     public val tab: AgentTabViewModel,
     public val agent: AgentViewModel,
     public val generation: Long,
-    public val storageIndex: Int,
+    public val storageIndex: Long,
     public val item: HistoryItemViewModel,
     public val placement: ApplicationHistoryMenuPlacement,
     public val displayOption: ApplicationHistoryDisplayOption? = null,
@@ -93,7 +93,7 @@ public expect fun applicationTabMenuEntries(
 ): List<ApplicationMenuEntry>
 
 public expect fun applicationHistoryMenuEntries(
-    messageIndex: Int?, timestamp: String?, onRevert: () -> Unit, onFork: (() -> Unit)?,
+    messageIndex: Long?, timestamp: String?, onRevert: () -> Unit, onFork: (() -> Unit)?,
     onRevertAndEdit: (() -> Unit)?,
 ): List<ApplicationMenuEntry>
 
@@ -140,4 +140,4 @@ public expect fun MessageHistoryItemState?.revertAndEditText(): String?
  * Waits for the captured owner's revert to take effect before refilling its draft.
  * Never replaces a newer draft, automatically submits, or retries.
  */
-public expect suspend fun revertAndEdit(agent: AgentViewModel, storageIndex: Int, generation: Long, text: String): Unit
+public expect suspend fun revertAndEdit(agent: AgentViewModel, storageIndex: Long, generation: Long, text: String): Unit

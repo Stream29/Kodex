@@ -300,10 +300,10 @@ internal class ApplicationViewModelImpl(
                 is ChildNavigationOrigin.HistoryIndex -> {
                     val history = source.agent.historyIndex
                     val window = history.window.value
-                    val ordinal = origin.ordinal
+                    val partIndex = origin.partIndex
                     window.revision == origin.revision && history.contains(origin.generation, origin.index) &&
-                        if (ordinal == null) window.entriesAt(origin.index).any { it.createdChildAgentId == childAgentId }
-                        else window.entryAtOrNull(origin.index, ordinal)?.createdChildAgentId == childAgentId
+                        if (partIndex == null) window.entriesAt(origin.index).any { it.createdChildAgentId == childAgentId }
+                        else window.entryAtOrNull(origin.index, partIndex)?.createdChildAgentId == childAgentId
                 }
                 is ChildNavigationOrigin.MainHistory ->
                     source.agent.history.containsSubagent(origin.generation, origin.rowKey, childAgentId)

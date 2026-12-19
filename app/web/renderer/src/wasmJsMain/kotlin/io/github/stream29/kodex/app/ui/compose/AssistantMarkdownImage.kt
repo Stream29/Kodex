@@ -45,7 +45,7 @@ import kotlin.js.Promise
 internal data class MarkdownImage(val id: String, val label: String, val source: Source?) {
     sealed interface Source {
         data class EnvironmentFile(val owner: Any, val target: EnvironmentFileTarget) : Source
-        data class Recorded(val index: Int, val attachmentIndex: Int?) : Source
+        data class Recorded(val index: Long, val attachmentIndex: Int?) : Source
         data class Https(val url: String) : Source
         data class Embedded(val dataUrl: String) : Source
     }
@@ -85,7 +85,8 @@ internal fun ASTNode.assistantMarkdownImage(
 private fun String.recordedImageReference(): MarkdownImage.Source.Recorded? {
     val record = removePrefix("kodex-media:")
     // Full commit index plus optional zero-based content index: never a file name.
-    val index = record.substringBefore('/').nonNegativeIndex() ?: return null
+    val index = record.substringBefore('/').takeIf { it.all { ch -> ch in '0'..'9' } }
+        ?.toLongOrNull()?.takeIf { it > 0L } ?: return null
     val attachment = if ('/' in record) record.substringAfter('/').nonNegativeIndex() ?: return null else null
     return MarkdownImage.Source.Recorded(index, attachment)
 }

@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.history.contract.item
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
@@ -16,7 +16,7 @@ import kotlin.time.Duration.Companion.milliseconds
 
 val expandableHistoryItemContractTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     test("reasoningDisclosesReadableSummaryOnly") {
-        val readable = ReasoningHistoryItemViewModel(0, Duration.ZERO, "Summary\n\nMore detail")
+        val readable = ReasoningHistoryItemViewModel(1, Duration.ZERO, "Summary\n\nMore detail")
         assertFalse(readable.expanded.value)
         readable.toggleExpanded()
         assertTrue(readable.expanded.value)
@@ -86,7 +86,7 @@ val expandableHistoryItemContractTest by testSuite(compartment = { TestCompartme
         assertFailsWith<IllegalArgumentException> {
             TurnStatusHistoryItemViewModel(
                 index = 1,
-                event = StableError(abortReason = TurnAbortReason.Cancelled),
+                event = IndexEvent.Steer.TurnAborted(abortReason = TurnAbortReason.Cancelled),
                 elapsed = Duration.INFINITE,
             )
         }

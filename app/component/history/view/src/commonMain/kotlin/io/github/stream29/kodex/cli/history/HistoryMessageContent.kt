@@ -10,16 +10,14 @@ import androidx.compose.runtime.remember
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
@@ -41,7 +39,6 @@ internal fun HistoryMessageRow(
     turnMarker: @Composable (Duration) -> Unit,
     assistantBody: @Composable (String) -> Unit,
     renderer: HistoryItemRenderer,
-    renderEvent: @Composable (AgentCommit.ConversationMessage, Duration) -> Unit,
 ) {
     val state by model.state.collectAsState()
     when (val current = state) {
@@ -49,31 +46,27 @@ internal fun HistoryMessageRow(
             renderer.Error("Could not load message: ${current.failure.message}")
         is MessageHistoryItemState.Ready -> UiColumn {
             val event = current.event
-            if (event is StableTerminalExitedEvent) {
-                key(model) { renderEvent(event, current.elapsed) }
-            } else {
-                val creation = if (event is StableSubagentCompletedEvent) {
-                    produceState<Result<IndexedAgentCommit?>?>(null, model, event) {
-                        value = try {
-                            Result.success(model.readSubagentCreation())
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (failure: Exception) {
-                            Result.failure(failure)
-                        }
-                    }.value
-                } else null
-                val child = creation?.getOrNull()
-                HistoryMessageContentInternal(
-                    event, { text, role -> heading(text, current.elapsed, role) }, body, assistantBody, renderer,
-                    model.index.takeIf { event is StableSubagentCreatedEvent } ?: child?.index,
-                    (child?.commit as? StableSubagentCreatedEvent)?.childName,
-                    current.elapsed,
-                    model.rowKey,
-                )
-                creation?.exceptionOrNull()?.let {
-                    renderer.Error("Could not load subagent creation: ${HistoryReadFailure(it).message}")
-                }
+            val creation = if (event is StableSubagentCompletedEvent) {
+                produceState<Result<IndexedAgentCommit?>?>(null, model, event) {
+                    value = try {
+                        Result.success(model.readSubagentCreation())
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        Result.failure(failure)
+                    }
+                }.value
+            } else null
+            val child = creation?.getOrNull()
+            HistoryMessageContentInternal(
+                event, { text, role -> heading(text, current.elapsed, role) }, body, assistantBody, renderer,
+                model.index.takeIf { event is IndexEvent.NoSteer.SubagentCreated } ?: child?.commitIndex,
+                (child?.commit as? IndexEvent.NoSteer.SubagentCreated)?.childName,
+                current.elapsed,
+                model.rowKey,
+            )
+            creation?.exceptionOrNull()?.let {
+                renderer.Error("Could not load subagent creation: ${HistoryReadFailure(it).message}")
             }
             current.turnDuration?.let { turnMarker(it) }
         }
@@ -82,12 +75,12 @@ internal fun HistoryMessageRow(
 
 @Composable
 public actual fun HistoryMessageContent(
-    event: AgentCommit.ConversationMessage,
+    event: IndexCommit,
     heading: @Composable (String) -> Unit,
     body: @Composable (String, supporting: Boolean) -> Unit,
     assistantBody: @Composable (String) -> Unit,
     renderer: HistoryContentRenderer?,
-    creationIndex: Int?,
+    creationIndex: Long?,
     childName: String?,
     elapsed: Duration?,
 ) {
@@ -105,12 +98,12 @@ public actual fun HistoryMessageContent(
 
 @Composable
 internal fun HistoryMessageContentInternal(
-    event: AgentCommit.ConversationMessage,
+    event: IndexCommit,
     heading: @Composable (String, HistoryHeadingRole) -> Unit,
     body: @Composable (String, supporting: Boolean) -> Unit,
     assistantBody: @Composable (String) -> Unit,
     renderer: HistoryContentRenderer?,
-    creationIndex: Int?,
+    creationIndex: Long?,
     childName: String?,
     elapsed: Duration?,
     rowKey: HistoryRowKey? = null,
@@ -138,7 +131,7 @@ internal fun HistoryMessageContentInternal(
                     body,
                 )
             }
-            is StableAssistantMessage -> if (event.alertKind != null && renderer != null) {
+            is AssistantMessage -> if (event.alertKind != null && renderer != null) {
                 renderer.Alert("Assistant warning", isError = false) {
                     Message("Assistant", event.content, false, {}, body, assistantBody)
                 }
@@ -147,7 +140,7 @@ internal fun HistoryMessageContentInternal(
                 { heading(it, HistoryHeadingRole.Assistant) },
                 body, assistantBody,
             )
-            is StableDeveloperMessage -> Message("Developer", event.content, true, { heading(it, HistoryHeadingRole.Default) }, body)
+            is IndexEvent.NoSteer.LegacyDeveloperMessage -> Message("Developer", event.content, true, { heading(it, HistoryHeadingRole.Default) }, body)
             is StableAgentMessage -> {
                 heading("Agent ${event.author} → ${event.recipient}", HistoryHeadingRole.Default)
                 event.content.forEach {
@@ -164,7 +157,7 @@ internal fun HistoryMessageContentInternal(
                 if (event.description.isNotBlank() && event.description != event.promptText) body(event.description, true)
                 if (event.promptText.isNotBlank()) body(event.promptText, false)
             }
-            is StableSubagentCreatedEvent -> {
+            is IndexEvent.NoSteer.SubagentCreated -> {
                 val title = subagentCardTitle(event.childAgentId, event.childName, completed = false)
                 if (renderer == null) heading(title, HistoryHeadingRole.Default)
                 else renderer.SubagentCard(
@@ -191,10 +184,7 @@ internal fun HistoryMessageContentInternal(
                 heading("Question from subagent #${event.childAgentId.value}", HistoryHeadingRole.Default)
                 body(event.notice, false)
             }
-            is StableTerminalExitedEvent -> {
-                heading(event.terminalExitSummary(), HistoryHeadingRole.Default)
-                if (event.command.isNotBlank()) body(event.command, false)
-            }
+            else -> error("Not a message: ${event.commitType}")
         }
     }
 }
@@ -226,16 +216,16 @@ public actual fun rememberMainHistorySubagentNavigation(
 
 @Composable
 public actual fun rememberSubagentHistoryNavigation(
-    owner: HistoryIndexViewModel, child: AgentId, creationIndex: Int?,
-    enter: (index: Int, generation: Long, revision: Long) -> Unit,
+    owner: HistoryIndexViewModel, child: AgentId, creationIndex: Long?,
+    enter: (index: Long, generation: Long, revision: Long) -> Unit,
 ): (() -> Unit)? = rememberSubagentHistoryRowNavigation(owner, child, creationIndex) { index, _, generation, revision ->
     enter(index, generation, revision)
 }
 
 @Composable
 public actual fun rememberSubagentHistoryRowNavigation(
-    owner: HistoryIndexViewModel, child: AgentId, creationIndex: Int?,
-    enter: (index: Int, ordinal: Int, generation: Long, revision: Long) -> Unit,
+    owner: HistoryIndexViewModel, child: AgentId, creationIndex: Long?,
+    enter: (index: Long, partIndex: Int, generation: Long, revision: Long) -> Unit,
 ): (() -> Unit)? {
     val displayed by owner.window.collectAsState()
     val index = creationIndex ?: displayed.entries.lastOrNull { it.createdChildAgentId == child }?.index ?: return null
@@ -245,7 +235,7 @@ public actual fun rememberSubagentHistoryRowNavigation(
             val window = owner.window.value
             val row = window.entriesAt(index).firstOrNull { it.createdChildAgentId == child }
             if (owner.isActive && row != null && owner.contains(window.generation, index)) {
-                latestEnter.value(index, row.ordinal, window.generation, window.revision)
+                latestEnter.value(index, row.partIndex, window.generation, window.revision)
             }
         }
     }

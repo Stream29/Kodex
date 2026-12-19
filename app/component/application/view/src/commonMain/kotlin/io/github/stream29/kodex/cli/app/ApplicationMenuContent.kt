@@ -6,7 +6,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
@@ -106,7 +106,7 @@ public actual fun applicationTabMenuEntries(
 }
 
 public actual fun applicationHistoryMenuEntries(
-    messageIndex: Int?, timestamp: String?, onRevert: () -> Unit, onFork: (() -> Unit)?,
+    messageIndex: Long?, timestamp: String?, onRevert: () -> Unit, onFork: (() -> Unit)?,
     onRevertAndEdit: (() -> Unit)?,
 ): List<ApplicationMenuEntry> = buildList {
     if (messageIndex != null) add(ApplicationMenuEntry.Information("history-index-information", buildList {
@@ -233,7 +233,7 @@ public actual fun ApplicationHistoryMenuContent(
     val message = current.item as? MessageHistoryItemViewModel
     val messageState = message?.state?.collectAsState()?.value
     val display = current.displayOption.takeIf {
-        (messageState as? MessageHistoryItemState.Ready)?.event is StableAssistantMessage
+        (messageState as? MessageHistoryItemState.Ready)?.event is AssistantMessage
     }
     val canEdit = current.agent.collectCanEditBoundHistory()
     val targetMatches = current.tab === selectedTab && current.agent === selectedAgent &&
@@ -325,11 +325,11 @@ public actual fun MessageHistoryItemState?.revertAndEditText(): String? {
     return message.editableHistoryText()
 }
 
-public actual suspend fun revertAndEdit(agent: AgentViewModel, storageIndex: Int, generation: Long, text: String) {
+public actual suspend fun revertAndEdit(agent: AgentViewModel, storageIndex: Long, generation: Long, text: String) {
     agent.restoreDraftAfterRevert(storageIndex, generation, text)
 }
 
-internal suspend fun AgentViewModel.restoreDraftAfterRevert(storageIndex: Int, generation: Long, text: String): Boolean {
+internal suspend fun AgentViewModel.restoreDraftAfterRevert(storageIndex: Long, generation: Long, text: String): Boolean {
     val editor = composer
     val draft = editor.state.value
     val expectedRevision = draft.revision

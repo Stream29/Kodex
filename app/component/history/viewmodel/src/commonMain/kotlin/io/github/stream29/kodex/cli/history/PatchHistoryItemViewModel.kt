@@ -9,7 +9,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 internal class PatchHistoryItemViewModelImpl(
-    override val index: Int,
+    override val index: Long,
     private val descriptor: HistoryItemDescriptor,
     private val context: HistoryItemLoadContext,
 ) : PatchHistoryItemViewModel, ReleasableHistoryItem {

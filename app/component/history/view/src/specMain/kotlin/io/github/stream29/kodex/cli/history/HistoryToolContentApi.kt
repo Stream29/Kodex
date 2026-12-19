@@ -3,7 +3,7 @@ package io.github.stream29.kodex.cli.history
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.staticCompositionLocalOf
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
@@ -87,7 +87,7 @@ public interface HistoryContentRenderer : HistoryFormRenderer {
         Heading(title, HistoryTextStyle.Dim)
         content()
     }
-    @Composable public fun subagentNavigation(child: AgentId, creationIndex: Int?): (() -> Unit)? = null
+    @Composable public fun subagentNavigation(child: AgentId, creationIndex: Long?): (() -> Unit)? = null
     @Composable public fun subagentNavigation(child: AgentId, rowKey: HistoryRowKey): (() -> Unit)? =
         subagentNavigation(child, rowKey.commitIndex)
     /** Reports the observed role of the current transient message to its frontend owner. */
@@ -140,7 +140,7 @@ public expect fun HistoryStreamingContent(
 )
 
 @Composable
-public expect fun HistoryPlanContent(event: PlanCommit, renderer: HistoryContentRenderer)
+public expect fun HistoryPlanContent(event: IndexEvent.NoSteer.PlanUpdate, renderer: HistoryContentRenderer)
 @Composable
 public expect fun HistoryPlanContent(event: PendingPlanUpdate, renderer: HistoryContentRenderer)
 

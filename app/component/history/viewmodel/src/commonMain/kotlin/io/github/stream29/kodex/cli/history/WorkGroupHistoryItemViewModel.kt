@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
-import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupChildHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
@@ -23,18 +22,17 @@ import io.github.stream29.kodex.utils.coroutines.observeReadRecovery
  * nested VMs are created only on explicit expansion, then released when the group closes.
  */
 internal class WorkGroupHistoryItemViewModelImpl(
-    override val indexRange: IntRange,
+    override val indexRange: LongRange,
     override val itemCount: Int,
     groupElapsed: kotlin.time.Duration,
     private val context: HistoryItemLoadContext,
     private val childFactory: suspend () -> List<Pair<HistoryRowKey, WorkGroupChildHistoryItemViewModel>>,
-    override val messageCommitCount: Int = 0,
     private val recoverySource: AgentHistorySource? = null,
     private val recoveryScope: CoroutineScope? = null,
 ) : WorkGroupHistoryItemViewModel {
     init {
         require(!indexRange.isEmpty())
-        require(itemCount >= 0 && messageCommitCount >= 0 && (itemCount > 0 || messageCommitCount > 0))
+        require(itemCount > 0 && indexRange.first > 0)
     }
 
     private val mutableState: MutableStateFlow<WorkGroupHistoryItemState> =
@@ -65,11 +63,8 @@ internal class WorkGroupHistoryItemViewModelImpl(
             try {
                 val keyed = load()
                 children = keyed.map { it.second }
-                val messages = children.filterIsInstance<MessageCommitHistoryItemViewModel>()
-                val workCount = messages.sumOf { it.workItemCount } + (children.size - messages.size)
-                check(workCount == itemCount && messages.size == messageCommitCount) {
-                    "History work group $indexRange expected $itemCount work items and $messageCommitCount messages, " +
-                        "but loaded $workCount work items and ${messages.size} messages."
+                check(children.size == itemCount) {
+                    "History work group $indexRange expected $itemCount work items, but loaded ${children.size}."
                 }
                 if (context.isCurrent()) {
                     val expanded = WorkGroupHistoryItemState.Expanded(

@@ -42,7 +42,7 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun rememberComposeAgentPageRenderer(
     historyState: ComposeHistoryViewState,
-    onOpenHistoryContextMenu: ((generation: Long, storageIndex: Int, item: HistoryItemViewModel, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
+    onOpenHistoryContextMenu: ((generation: Long, storageIndex: Long, item: HistoryItemViewModel, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
     composerFocus: UiEditorFocusHandle? = null,
     onOpenStreamingHistoryContextMenu: ((generation: Long, item: HistoryStreamingItem.Output, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
     sessionTitle: String? = null,
@@ -77,7 +77,7 @@ internal fun rememberComposeAgentPageRenderer(
 
 private class ComposeAgentPageRenderer(
     private val historyState: ComposeHistoryViewState,
-    private val onOpenHistoryContextMenu: ((Long, Int, HistoryItemViewModel, ApplicationHistoryMenuPlacement) -> Unit)?,
+    private val onOpenHistoryContextMenu: ((Long, Long, HistoryItemViewModel, ApplicationHistoryMenuPlacement) -> Unit)?,
     override val separator: AgentHistorySeparatorRenderer,
     private val composerFocus: UiEditorFocusHandle?,
     private val onOpenStreamingHistoryContextMenu: ((Long, HistoryStreamingItem.Output, ApplicationHistoryMenuPlacement) -> Unit)?,
@@ -264,7 +264,7 @@ private class ComposeAgentPageScope(
     private val agent: AgentViewModel?,
     private val onCancel: (() -> Unit)?,
     private val historyState: ComposeHistoryViewState,
-    private val onOpenHistoryContextMenu: ((Long, Int, HistoryItemViewModel, ApplicationHistoryMenuPlacement) -> Unit)?,
+    private val onOpenHistoryContextMenu: ((Long, Long, HistoryItemViewModel, ApplicationHistoryMenuPlacement) -> Unit)?,
     private val composerFocus: UiEditorFocusHandle?,
     private val mount: (WebAskFocus) -> Unit,
     private val unmount: (WebAskFocus) -> Unit,

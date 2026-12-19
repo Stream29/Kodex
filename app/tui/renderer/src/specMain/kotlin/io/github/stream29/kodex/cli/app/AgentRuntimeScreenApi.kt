@@ -25,7 +25,7 @@ public expect fun AgentRuntimeScreen(
     dropdowns: RuntimeConfigurationDropdowns,
     onOpenHistoryEntryContextMenu: (
         generation: Long,
-        storageIndex: Int,
+        storageIndex: Long,
         item: io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel,
         anchor: TuiPopupAnchor,
         clickPosition: IntOffset?,

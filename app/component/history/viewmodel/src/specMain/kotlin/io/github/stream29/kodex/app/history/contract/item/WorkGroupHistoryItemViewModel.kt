@@ -8,18 +8,17 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
 
 /**
- * One sealed span of work items and progress notes.
+ * One sealed span of work items.
  *
  * The collapsed form retains only its sparse storage range, count, and collapsed state. Concrete
  * nested child ViewModels exist only in [WorkGroupHistoryItemState.Expanded].
  */
 public interface WorkGroupHistoryItemViewModel : HistoryItemViewModel {
-    /** Non-empty sparse storage span covered by this group, with a non-negative first index. */
-    public val indexRange: IntRange
+    /** Non-empty sparse storage span covered by this group, with a positive first index. */
+    public val indexRange: LongRange
 
-    /** Number of work items, including those nested under progress notes. */
+    /** Number of work items. */
     public val itemCount: Int
-    public val messageCommitCount: Int get() = 0
 
     public val state: StateFlow<WorkGroupHistoryItemState>
 
@@ -61,7 +60,7 @@ public sealed interface WorkGroupHistoryItemState {
     }
 
     /**
-     * Bare work items and [MessageCommitHistoryItemViewModel]s, newest first, retained until collapse.
+     * Work items, newest first, retained until collapse.
      * @throws IllegalArgumentException if [children] is empty or not strictly newest-first, or
      * [elapsed] is negative or infinite.
      */
@@ -100,6 +99,6 @@ internal fun requireNewestFirstChildren(
     require(childKeys.size == children.size && childKeys.indices.all { childKeys[it].commitIndex == children[it].index })
     require(childKeys.zipWithNext().all { (newer, older) ->
         newer.commitIndex > older.commitIndex ||
-            (newer.commitIndex == older.commitIndex && newer.ordinal > older.ordinal)
+            (newer.commitIndex == older.commitIndex && newer.partIndex > older.partIndex)
     }) { "History children must be strictly newest-first." }
 }

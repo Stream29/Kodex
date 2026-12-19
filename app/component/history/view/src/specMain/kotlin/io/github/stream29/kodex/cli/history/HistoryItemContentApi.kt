@@ -3,7 +3,6 @@ package io.github.stream29.kodex.cli.history
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
-import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import kotlin.time.Duration
 
@@ -20,29 +19,11 @@ public interface HistoryItemRenderer : HistoryContentRenderer {
         ItemHeading(value, elapsed, style)
     }
     @Composable public fun TurnMarker(duration: Duration)
-    @Composable public fun Entry(item: HistoryItemViewModel, storageIndex: Int, content: @Composable () -> Unit)
+    @Composable public fun Entry(item: HistoryItemViewModel, storageIndex: Long, content: @Composable () -> Unit)
     @Composable public fun GroupHeading(
         group: WorkGroupHistoryItemViewModel, value: String, elapsed: Duration,
         disclosure: HistoryDisclosureState, onClick: () -> Unit,
     )
-    /**
-     * Show the complete multiline note for a leaf or expanded commit, and an ellipsized single
-     * line when collapsed or loading. A null [disclosure] marks a non-interactive leaf: align its
-     * bold note with the disclosure rows and omit action metadata. Open commits show the current
-     * committed and pending action count; elapsed time is shown only after work is committed.
-     */
-    @Composable public fun MessageCommitHeading(
-        item: MessageCommitHistoryItemViewModel,
-        disclosure: HistoryDisclosureState?,
-        onToggle: () -> Unit,
-    ) {
-        if (disclosure == null) {
-            Text("• ${item.message}", HistoryTextStyle.Bold)
-            return
-        }
-        Collapsed(item.message, messageCommitMetadata(item), Duration.ZERO, onToggle)
-    }
-
     /** Called once per nesting level to mount a group's children. */
     @Composable public fun NestedItems(content: @Composable () -> Unit) { content() }
 
@@ -72,13 +53,6 @@ public interface HistoryItemRenderer : HistoryContentRenderer {
         event: AgentCommit, elapsed: Duration, onCollapse: (() -> Unit)?,
     )
 }
-
-/** Compact todo progress when steps are hidden, followed by action count and committed elapsed time. */
-@Composable
-public expect fun messageCommitMetadata(
-    item: MessageCommitHistoryItemViewModel,
-    formatElapsed: (Duration) -> String = Duration::historyElapsedSuffix,
-): String
 
 /** Reads the exact committed child, including WorkGroup children; no cache, I/O or owner disposal. */
 @Composable

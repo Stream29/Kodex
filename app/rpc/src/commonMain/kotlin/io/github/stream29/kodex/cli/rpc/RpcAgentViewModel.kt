@@ -247,13 +247,13 @@ internal class RpcAgentViewModel(
             override val coreReady = this@RpcAgentViewModel.coreReady
             override val isRetryableFailure = Throwable::isRetryableRpcRead
             override val canRevertAndFork: StateFlow<Boolean> = this@RpcAgentViewModel.canRevertAndFork
-            override fun requestScrollToStorageIndex(index: Int) {
+            override fun requestScrollToStorageIndex(index: Long) {
                 binding.ensureActive()
                 history.requestScrollToStorageIndex(index)
             }
-            override fun requestScrollToStorageRow(index: Int, ordinal: Int) {
+            override fun requestScrollToStorageRow(index: Long, partIndex: Int) {
                 binding.ensureActive()
-                history.requestScrollToRow(HistoryRowKey(index, ordinal))
+                history.requestScrollToRow(HistoryRowKey(index, partIndex))
             }
         },
         ownerScope = local,
@@ -308,12 +308,7 @@ internal class RpcAgentViewModel(
         command(start = CoroutineStart.UNDISPATCHED) { binding.timelineControls.compact(resume) }
     }
 
-    override fun clearPending(includeAwaits: Boolean, resume: Boolean) {
-        if (timelineCommandInProgress.value) return
-        command(start = CoroutineStart.UNDISPATCHED) { binding.timelineControls.clearPending(includeAwaits, resume) }
-    }
-
-    override fun requestHistoryRevert(untilExclusive: Int, expectedGeneration: Long): Long {
+    override fun requestHistoryRevert(untilExclusive: Long, expectedGeneration: Long): Long {
         validateHistory(untilExclusive, expectedGeneration)
         check(nextHistoryRequest < Long.MAX_VALUE)
         val request = nextHistoryRequest++
@@ -321,7 +316,7 @@ internal class RpcAgentViewModel(
         return request
     }
 
-    override suspend fun forkHistory(untilExclusive: Int, expectedGeneration: Long): AgentId {
+    override suspend fun forkHistory(untilExclusive: Long, expectedGeneration: Long): AgentId {
         validateHistory(untilExclusive, expectedGeneration)
         return binding.forkHistory(untilExclusive, expectedGeneration)
     }
@@ -344,7 +339,7 @@ internal class RpcAgentViewModel(
         revertHistory(captured.untilExclusive, captured.expectedGeneration, resume)
     }
 
-    private fun validateHistory(untilExclusive: Int, generation: Long) {
+    private fun validateHistory(untilExclusive: Long, generation: Long) {
         owner.ensureActive()
         binding.ensureActive()
         binding.commandEpoch()
@@ -352,7 +347,7 @@ internal class RpcAgentViewModel(
         val current = head.value
         val expected = RevertClock(generation)
         if (current.revertClock != expected) throw RevertClockMismatchException(expected, current.revertClock)
-        require(untilExclusive > 0 && untilExclusive.toLong() <= current.headIndex.toLong() + 1)
+        require(untilExclusive > 0 && untilExclusive - 1 <= current.headIndex)
     }
 
     private fun operate(requiresCore: Boolean = true, action: suspend () -> Unit) {
@@ -625,7 +620,7 @@ internal class RpcAgentViewModel(
         AgentProviderConfig.Responses(id, model, reasoningEffort, serviceTier)
     }
 
-    override suspend fun revertHistory(untilExclusive: Int, expectedGeneration: Long, resume: Boolean) {
+    override suspend fun revertHistory(untilExclusive: Long, expectedGeneration: Long, resume: Boolean) {
         validateHistory(untilExclusive, expectedGeneration)
         binding.timelineControls.revert(untilExclusive, RevertClock(expectedGeneration), resume)
     }

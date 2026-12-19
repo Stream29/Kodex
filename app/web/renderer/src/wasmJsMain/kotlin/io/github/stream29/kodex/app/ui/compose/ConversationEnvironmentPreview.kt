@@ -57,14 +57,14 @@ internal fun markdownImageEnvironment(
 internal data class MarkdownRecordedImages(
     val owner: Any,
     val generation: Long,
-    val read: suspend (Long, Int, Int?) -> String?,
+    val read: suspend (Long, Long, Int?) -> String?,
 )
 
 internal class ConversationEnvironmentPreview(
     val openReference: (String) -> Boolean,
     val review: (Long, PatchHistoryItemViewModel) -> Unit,
-    val loadingPatchIndex: Int?,
-    val failure: Pair<Int, String>?,
+    val loadingPatchIndex: Long?,
+    val failure: Pair<Long, String>?,
     val saving: Boolean = false,
 )
 
@@ -85,8 +85,8 @@ internal fun WithEnvironmentConversationPreview(
     val settings by agent.settings.collectAsState()
     val scope = rememberCoroutineScope()
     var request by remember(agent) { mutableStateOf<Job?>(null) }
-    var pending by remember(agent) { mutableStateOf<Pair<Int, Any>?>(null) }
-    var failure by remember(agent) { mutableStateOf<Pair<Int, String>?>(null) }
+    var pending by remember(agent) { mutableStateOf<Pair<Long, Any>?>(null) }
+    var failure by remember(agent) { mutableStateOf<Pair<Long, String>?>(null) }
     val previewState by preview.state.collectAsState()
     fun EnvironmentPreviewState.isSaving() =
         this is EnvironmentPreviewState.File && editSession?.saveState is EnvironmentSaveState.Saving

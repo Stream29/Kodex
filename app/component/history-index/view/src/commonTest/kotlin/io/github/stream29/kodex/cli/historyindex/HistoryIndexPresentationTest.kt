@@ -11,7 +11,7 @@ import kotlin.test.*
 
 val historyIndexPresentationTest by testSuite {
     test("plan details retain typed steps alongside the safe terminal fallback") {
-        val event = StablePlanUpdate("plan", arguments = UpdatePlanArgs("  Note  ", listOf(
+        val event = IndexEvent.NoSteer.PlanUpdate(arguments = UpdatePlanArgs("  Note  ", listOf(
             PlanItemArg("first", StepStatus.Completed),
             PlanItemArg("   ", StepStatus.Pending),
             PlanItemArg("last  ", StepStatus.InProgress),

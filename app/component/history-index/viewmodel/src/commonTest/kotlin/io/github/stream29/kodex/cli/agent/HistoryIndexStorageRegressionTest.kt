@@ -6,8 +6,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ManualCompactionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.openai.PlanItemArg
+import io.github.stream29.kodex.openai.StepStatus
+import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -38,14 +45,14 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val historyIndexProjectionTest by testSuite {
-    test("message commits advance the head but are not index entries or checkout targets") {
+    test("progress is a checkout target without advancing the main track, unlike work events") {
         val storage = HistoryTestStorage(testIndexSettings("commit-notes"))
         val prompt = storage.commit(StableUserMessage(listOf(ContentItem.InputText("prompt"))))
         val main = storage.currentMainTrackFrontier()
         val note = storage.appendMessageCommit("progress\nnote", expectedRevertClock = RevertClock(0))
-        assertEquals(prompt + 1, note.index)
-        assertEquals(0, note.ordinal)
-        assertEquals(note.index, storage.currentHead().headIndex)
+        assertEquals(prompt + 1, note.commitIndex)
+        assertEquals(0, note.partIndex)
+        assertEquals(note.commitIndex, storage.currentHead().headIndex)
         assertEquals(main, storage.currentMainTrackFrontier())
         assertFailsWith<RevertClockMismatchException> {
             storage.appendMessageCommit("stale", expectedRevertClock = RevertClock(1))
@@ -55,34 +62,66 @@ val historyIndexProjectionTest by testSuite {
             status = StableTerminalExitedEvent.Status.Disconnected,
         ))
         val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
-        val model = storageIndex(storage, scope, requestScroll = { error("Unexpected checkout") })
+        storage.commit(Work.Event.DynamicEventObserved("build", "Build finished"))
+        storage.commit(Work.Event.AwaitTimedOut(eventIds = listOf("timer")))
+        val model = storageIndex(storage, scope, requestScroll = { assertEquals(note.commitIndex, it) })
         try {
-            val window = model.awaitIndexes(listOf(prompt))
-            assertNull(window.entryAtOrNull(note.index))
+            val window = model.awaitIndexes(listOf(prompt, note.commitIndex))
+            assertEquals(HistoryIndexEntryKind.ProgressNote, window.entryAtOrNull(note.commitIndex)?.kind)
             assertNull(window.entryAtOrNull(terminal))
-            assertFalse(model.checkOut(window.generation, note.index))
+            assertTrue(model.checkOut(window.generation, note.commitIndex))
         } finally {
             model.close()
             scope.cancelAndJoin()
         }
     }
 
-    test("index pages retain every ordinal and Go to forwards the selected storage row") {
+    test("all six NoSteer parts remain independent and read-only in the index") {
+        val storage = HistoryTestStorage()
+        val todo = listOf(PlanItemArg("Review", StepStatus.Completed))
+        val group = storage.commit(listOf(
+            IndexEvent.NoSteer.SubagentCreated(AgentId(2), "Child"),
+            IndexEvent.NoSteer.ProgressNote("Progress", todo),
+            IndexEvent.NoSteer.PlanUpdate(UpdatePlanArgs("Plan", todo)),
+            IndexEvent.NoSteer.FailureNotice("Failed"),
+            IndexEvent.NoSteer.CompactionRejected("Rejected", ManualCompactionResult("compact", ManualCompactionResult.Status.Rejected)),
+            IndexEvent.NoSteer.LegacyDeveloperMessage(listOf(ContentItem.InputText("Instruction"))),
+        ))
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val model = storageIndex(storage, scope)
+        try {
+            val entries = model.awaitIndexes(listOf(group)).entriesAt(group)
+            assertEquals((0..5).toList(), entries.map { it.partIndex })
+            assertEquals(listOf(
+                HistoryIndexEntryKind.AgentMessage, HistoryIndexEntryKind.ProgressNote, HistoryIndexEntryKind.PlanUpdate,
+                HistoryIndexEntryKind.FailureNotice, HistoryIndexEntryKind.CompactionRejected, HistoryIndexEntryKind.DeveloperMessage,
+            ), entries.map { it.kind })
+            assertEquals(AgentId(2), entries.first().createdChildAgentId)
+            assertTrue("Review" in entries[1].detail.content)
+            assertEquals(todo, entries[2].detail.plan?.arguments?.plan)
+            assertTrue(entries.all { it.editableUserText == null })
+        } finally {
+            model.close()
+            scope.cancelAndJoin()
+        }
+    }
+
+    test("index pages retain every partIndex and Go to forwards the selected storage row") {
         val storage = HistoryTestStorage(testIndexSettings("grouped"))
         repeat(70) { storage.commit(StableUserMessage(listOf(ContentItem.InputText("row $it")))) }
         val group = storage.commit(List(70) { StableUserMessage(listOf(ContentItem.InputText("part $it"))) })
-        val requests = mutableListOf<Pair<Int, Int>>()
+        val requests = mutableListOf<Pair<Long, Int>>()
         val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
         val model = createHistoryIndexViewModel(object : HistoryIndexDependencies {
             override val projection = storage.projection
-            override fun requestScrollToStorageIndex(index: Int) = error("Expected an exact row request")
-            override fun requestScrollToStorageRow(index: Int, ordinal: Int) { requests += index to ordinal }
+            override fun requestScrollToStorageIndex(index: Long) = error("Expected an exact row request")
+            override fun requestScrollToStorageRow(index: Long, partIndex: Int) { requests += index to partIndex }
         }, scope)
         try {
             val first = withContext(Dispatchers.Default) {
                 withTimeout(5_000) { model.window.first { it.indexes.size == HistoryIndexPageSize } }
             }
-            assertEquals((0..69).toList(), first.entriesAt(group).map { it.ordinal })
+            assertEquals((0..69).toList(), first.entriesAt(group).map { it.partIndex })
             assertTrue(model.checkOut(first.generation, group, 69))
             assertFalse(model.checkOut(first.generation, group, 70))
             assertEquals(listOf(group to 69), requests)
@@ -116,38 +155,38 @@ val historyIndexProjectionTest by testSuite {
                     ),
                 )
                 storage.commit(StableTerminalExitedEvent(37, name = "Run pagination fixture", command = "./fixture", exitCode = 0))
-                val firstWindow = viewModel.awaitIndexes(listOf(2))
-                assertNull(firstWindow.entryAtOrNull(3))
+                val firstWindow = viewModel.awaitIndexes(listOf(3L))
+                assertNull(firstWindow.entryAtOrNull(4L))
                 assertEquals(
                     "question with spaces",
-                    assertNotNull(firstWindow.entryAtOrNull(2)).summary,
+                    assertNotNull(firstWindow.entryAtOrNull(3L)).summary,
                 )
-                assertEquals("question\nwith   spaces", firstWindow.entryAtOrNull(2)?.editableUserText)
+                assertEquals("question\nwith   spaces", firstWindow.entryAtOrNull(3L)?.editableUserText)
 
                 storage.commit(LlmRequestMeta.Response(0L, elapsedNanoseconds = 1_000_000L, outputTokens = 0), kotlin.time.Instant.DISTANT_PAST)
                 storage.commit(
-                    StableAssistantMessage(
+                    AssistantMessage.Final(
                         content = listOf(ContentItem.OutputText("answer")),
                         phase = MessagePhase.FinalAnswer,
                     ),
                 )
-                val appended = viewModel.awaitIndexes(listOf(2, 5))
+                val appended = viewModel.awaitIndexes(listOf(3L, 6L))
                 assertEquals(
                     HistoryIndexEntryKind.UserMessage,
-                    assertNotNull(appended.entryAtOrNull(2)).kind,
+                    assertNotNull(appended.entryAtOrNull(3L)).kind,
                 )
                 assertEquals(
                     HistoryIndexEntryKind.AssistantFinal,
-                    assertNotNull(appended.entryAtOrNull(5)).kind,
+                    assertNotNull(appended.entryAtOrNull(6L)).kind,
                 )
-                assertNull(appended.entryAtOrNull(5)?.editableUserText)
+                assertNull(appended.entryAtOrNull(6L)?.editableUserText)
 
-                storage.revert(4)
+                storage.revert(5L)
                 val reverted = viewModel.awaitGenerationAtLeast(1)
                 assertEquals(1L, reverted.generation)
-                assertEquals(listOf(2), reverted.indexes)
+                assertEquals(listOf(3L), reverted.indexes)
 
-                storage.revert(2)
+                storage.revert(3L)
                 storage.commit(
                     StableUserMessage(
                         content = listOf(ContentItem.InputText("rewritten")),
@@ -157,7 +196,7 @@ val historyIndexProjectionTest by testSuite {
                 val refreshed = viewModel.awaitGenerationAtLeast(2)
                 assertEquals(
                     "rewritten",
-                    assertNotNull(refreshed.entryAtOrNull(2)).summary,
+                    assertNotNull(refreshed.entryAtOrNull(3L)).summary,
                 )
             } finally {
                 childScope.cancelAndJoin()
@@ -167,8 +206,8 @@ val historyIndexProjectionTest by testSuite {
 }
 
 private suspend fun HistoryIndexViewModel.awaitIndexes(
-    expected: List<Int>,
-) = withContext(Dispatchers.Default.limitedParallelism(1)) {
+    expected: List<Long>,
+) = withContext(Dispatchers.Default) {
     withTimeout(5.seconds) {
         window.first { state -> state.indexes == expected }
     }
@@ -176,7 +215,7 @@ private suspend fun HistoryIndexViewModel.awaitIndexes(
 
 private suspend fun HistoryIndexViewModel.awaitGenerationAtLeast(
     expected: Long,
-) = withContext(Dispatchers.Default.limitedParallelism(1)) {
+) = withContext(Dispatchers.Default) {
     withTimeout(5.seconds) {
         window.first { state -> state.generation >= expected && state.indexes.isNotEmpty() }
     }
@@ -185,10 +224,10 @@ private suspend fun HistoryIndexViewModel.awaitGenerationAtLeast(
 private fun storageIndex(
     storage: HistoryTestStorage,
     scope: CoroutineScope,
-    requestScroll: (Int) -> Unit = {},
+    requestScroll: (Long) -> Unit = {},
 ): HistoryIndexViewModel = createHistoryIndexViewModel(object : HistoryIndexDependencies {
     override val projection = storage.projection
-    override fun requestScrollToStorageIndex(index: Int) = requestScroll(index)
+    override fun requestScrollToStorageIndex(index: Long) = requestScroll(index)
 }, scope)
 
 private fun testIndexSettings(model: String): KodexAgentSettings = KodexAgentSettings(

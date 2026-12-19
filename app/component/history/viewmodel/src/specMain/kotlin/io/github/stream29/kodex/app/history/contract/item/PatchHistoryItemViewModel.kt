@@ -8,7 +8,7 @@ import kotlin.time.Duration
 
 /** One completed apply-patch interaction. */
 public interface PatchHistoryItemViewModel : WorkGroupChildHistoryItemViewModel {
-    public override val index: Int
+    public override val index: Long
     public val state: StateFlow<PatchHistoryItemState>
 
     /** Requests `Collapsed -> Expanded`; all other states are unchanged. */

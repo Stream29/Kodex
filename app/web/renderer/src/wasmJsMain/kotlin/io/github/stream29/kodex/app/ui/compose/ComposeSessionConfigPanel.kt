@@ -126,8 +126,6 @@ internal fun ComposeBuiltInSessionConfigBody(
                         control in agent.state.value.idleControls()
                     ) {
                         when (control) {
-                            AgentIdleControl.ClearPending -> agent.clearPending(includeAwaits = true, resume = false)
-                            AgentIdleControl.ClearPendingAndResume -> agent.clearPending(includeAwaits = true, resume = true)
                             AgentIdleControl.Resume -> agent.resume()
                             AgentIdleControl.Compact -> agent.forceCompact(resume = false)
                             AgentIdleControl.CompactAndResume -> agent.forceCompact(resume = true)

@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.app.agent.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.cli.history.HistoryProjectionPort
@@ -28,7 +28,7 @@ public data class HistoryIndexLoadFailure(
 
 /**
  * Oldest-first snapshot of one captured Agent's sparse index timeline. Indexes are actual stored
- * positions, not offsets or a contiguous range. Initial index-zero compaction is omitted.
+ * positions, not offsets or a contiguous range.
  * [generation] equals the captured head's revert clock.
  * Append retains generation. A renderer may follow the newest row until the user scrolls away,
  * and resume following on reaching the end; this viewport preference is not business state.
@@ -44,20 +44,20 @@ public data class HistoryIndexWindow(
     public val revision: Long = 0,
 ) {
     /** Distinct group indexes used by the existing lazy renderers. */
-    public val indexes: List<Int> = entries.map(HistoryIndexEntry::index).distinct()
+    public val indexes: List<Long> = entries.map(HistoryIndexEntry::index).distinct()
 
-    public fun entryAtOrNull(index: Int, ordinal: Int? = null): HistoryIndexEntry? =
-        entriesAt(index).firstOrNull { ordinal == null || it.ordinal == ordinal }
+    public fun entryAtOrNull(index: Long, partIndex: Int? = null): HistoryIndexEntry? =
+        entriesAt(index).firstOrNull { partIndex == null || it.partIndex == partIndex }
 
-    public fun entriesAt(index: Int): List<HistoryIndexEntry> =
+    public fun entriesAt(index: Long): List<HistoryIndexEntry> =
         positions[index]?.let { entries.subList(it.first, it.last + 1) }.orEmpty()
 
-    public fun positionOf(index: Int, ordinal: Int): Int? = positions[index]?.let { range ->
-        val offset = entriesAt(index).binarySearchBy(ordinal) { it.ordinal }
+    public fun positionOf(index: Long, partIndex: Int): Int? = positions[index]?.let { range ->
+        val offset = entriesAt(index).binarySearchBy(partIndex) { it.partIndex }
         if (offset < 0) null else range.first + offset
     }
 
-    private val positions: Map<Int, IntRange> = buildMap {
+    private val positions: Map<Long, IntRange> = buildMap {
         val rows = this@HistoryIndexWindow.entries
         var start = 0
         while (start < rows.size) {
@@ -73,7 +73,7 @@ public data class HistoryIndexWindow(
 /** Exact entry classification; renderer uses the corresponding message/tool title in hover. */
 public enum class HistoryIndexEntryKind {
     CompactionPoint, UserMessage, AssistantCommentary, AssistantFinal,
-    DeveloperMessage, AgentMessage, RequestUserInput, PlanUpdate, TurnAborted, ScheduleEvent,
+    DeveloperMessage, AgentMessage, ProgressNote, FailureNotice, CompactionRejected, RequestUserInput, PlanUpdate, TurnAborted, ScheduleEvent,
 }
 
 /**
@@ -87,7 +87,7 @@ public data class HistoryIndexEntryDetail(
     public val kind: HistoryIndexEntryKind,
     public val content: String,
     public val requestUserInput: StableAskUserEvent? = null,
-    public val plan: PlanCommit? = null,
+    public val plan: IndexEvent.NoSteer.PlanUpdate? = null,
     public val titleOverride: String? = null,
 )
 
@@ -99,7 +99,7 @@ public data class HistoryIndexEntryDetail(
  * trim/collapse whitespace and use `[empty]` if blank.
  */
 public data class HistoryIndexEntry(
-    public val index: Int,
+    public val index: Long,
     public val kind: HistoryIndexEntryKind,
     public val summary: String,
     public val detail: HistoryIndexEntryDetail = HistoryIndexEntryDetail(kind, summary),
@@ -107,7 +107,7 @@ public data class HistoryIndexEntry(
     /** Present only on a committed subagent creation row; not derived from the summary. */
     public val createdChildAgentId: AgentId? = null,
     public val editableUserText: String? = null,
-    public val ordinal: Int = 0,
+    public val partIndex: Int = 0,
 )
 
 /** Text content only, preserving whitespace and segment boundaries without separators. */
@@ -137,9 +137,9 @@ public interface HistoryIndexDependencies {
      * @throws CancellationException if delivery is cancelled.
      * @throws Exception if the host's scroll request fails.
      */
-    public fun requestScrollToStorageIndex(index: Int): Unit
-    /** v0.15 hosts forward both coordinates to History. */
-    public fun requestScrollToStorageRow(index: Int, ordinal: Int): Unit = requestScrollToStorageIndex(index)
+    public fun requestScrollToStorageIndex(index: Long): Unit
+    /** Forward the selected commit and part to History. */
+    public fun requestScrollToStorageRow(index: Long, partIndex: Int): Unit = requestScrollToStorageIndex(index)
 }
 
 /**
@@ -159,13 +159,13 @@ public interface HistoryIndexViewModel : AutoCloseable {
     /** False after close or owner cancellation; retained window is no longer actionable. */
     public val isActive: Boolean
     /** False for closed, removed index or a different generation. */
-    public fun contains(generation: Long, index: Int): Boolean
+    public fun contains(generation: Long, index: Long): Boolean
 
     /**
      * Notifies the view model that the row at [index] under [generation] is visible, triggering
      * older-page prefetch when near the top of the currently loaded window.
      */
-    public fun onRowVisible(generation: Long, index: Int): Unit {}
+    public fun onRowVisible(generation: Long, index: Long): Unit {}
 
     /**
      * Check out means scroll only. Returns false without delivery if closed/stale/removed; true
@@ -174,9 +174,9 @@ public interface HistoryIndexViewModel : AutoCloseable {
      * @throws CancellationException if synchronous port delivery is cancelled.
      * @throws Exception if synchronous port delivery fails.
      */
-    public fun checkOut(generation: Long, index: Int): Boolean
-    public fun checkOut(generation: Long, index: Int, ordinal: Int): Boolean =
-        window.value.entryAtOrNull(index, ordinal) != null && checkOut(generation, index)
+    public fun checkOut(generation: Long, index: Long): Boolean
+    public fun checkOut(generation: Long, index: Long, partIndex: Int): Boolean =
+        window.value.entryAtOrNull(index, partIndex) != null && checkOut(generation, index)
     /** Retries the failed index scan or older-page load without tearing down live subscriptions. */
     public fun retry(): Unit {}
     /** Idempotently cancel child jobs only; never closes borrowed sources. */

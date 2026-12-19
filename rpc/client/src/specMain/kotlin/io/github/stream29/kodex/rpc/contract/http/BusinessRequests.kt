@@ -52,7 +52,7 @@ public object BusinessRequests {
         public val message: String? = null,
         public val enabled: Boolean? = null,
     )
-    @Serializable public data class HistoryBoundary(public val untilExclusive: Int, public val expectedCacheNonce: Long)
+    @Serializable public data class HistoryBoundary(public val untilExclusive: Long, public val expectedCacheNonce: Long)
     @Serializable public data class SubmitAnswer(
         public val expectedEpoch: RevertClock,
         public val response: RequestUserInputResponse,

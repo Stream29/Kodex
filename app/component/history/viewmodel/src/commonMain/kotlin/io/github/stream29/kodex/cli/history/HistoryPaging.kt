@@ -1,10 +1,9 @@
 package io.github.stream29.kodex.cli.history
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
-import io.github.stream29.kodex.agentstorage.contract.Continuation
+import io.github.stream29.kodex.agentstorage.contract.PageContinuation
 import io.github.stream29.kodex.agentstorage.contract.Row
 import io.github.stream29.kodex.agentstorage.contract.UnitRow
 import io.github.stream29.kodex.agentstorage.contract.requireHistoryBoundary
@@ -19,29 +18,25 @@ internal suspend fun HistoryProjectionPort.readAt(query: AgentHistoryQuery): Age
     return result
 }
 
-internal val Continuation.cursorOrNull: Int?
+internal val PageContinuation.cursorOrNull: Long?
     get() = when (this) {
-        Continuation.Exhausted -> null
-        is Continuation.MoreVisible -> cursor
-        is Continuation.ScanBudgetReached -> cursor
+        PageContinuation.Exhausted -> null
+        is PageContinuation.MoreVisible -> cursor
+        is PageContinuation.ScanBudgetReached -> cursor
     }
 
-internal fun Row.toHistoryRowKey(): HistoryRowKey = HistoryRowKey(commitIndex, ordinal)
+internal fun Row.toHistoryRowKey(): HistoryRowKey = HistoryRowKey(commitIndex, partIndex)
 
 internal val UnitRow.rowKey: HistoryRowKey
     get() = when (this) {
-        is UnitRow.Stable -> HistoryRowKey(row.index, row.ordinal)
+        is UnitRow.Stable -> HistoryRowKey(row.commitIndex, row.partIndex)
         is UnitRow.WorkGroup -> HistoryRowKey(anchorIndex, -1)
-        is UnitRow.MessageGroup -> key.toHistoryRowKey()
     }
 
 internal val UnitRow.isWork: Boolean
-    get() = this is UnitRow.Stable && row.commit.commitType in AgentCommitType.WorkTypes
-
-internal val UnitRow.isOpenWorkSpanRow: Boolean
-    get() = isWork || this is UnitRow.MessageGroup || this is UnitRow.Stable && row.commit is StableMessageCommit
+    get() = this is UnitRow.Stable && row.commit.commitType in CommitType.WorkCommitTypes
 
 internal fun UnitRow.Stable.descriptor(): HistoryItemDescriptor = row.commit.toHistoryItemDescriptor(
-    row.index, if (isWork) HistoryItemSource.Work else HistoryItemSource.Index,
-    elapsed, row.createdAt, turnDuration, row.ordinal,
+    row.commitIndex, if (isWork) HistoryItemSource.Work else HistoryItemSource.Index,
+    elapsed, row.createdAt, turnDuration, row.partIndex,
 )

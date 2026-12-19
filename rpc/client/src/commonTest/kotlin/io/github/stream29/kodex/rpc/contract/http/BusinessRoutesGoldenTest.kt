@@ -91,7 +91,7 @@ class BusinessRoutesGoldenTest {
             listOf(56, 57, 61, 62, 67, 70, 71, 73, 74) + (86..87) + (89..93) + (95..96) + (98..100) +
             (102..107) + (109..112) + 114 + (116..121)).map {
             "G" + it.toString().padStart(2, '0')
-        } + (listOf(43) + (50..54) + (57..63) + 65 + (67..68)).map {
+        } + (listOf(43) + (50..54) + (57..62) + 65 + (67..68)).map {
             "A" + it.toString().padStart(2, '0')
         } + listOf("OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
@@ -224,12 +224,12 @@ class BusinessRoutesGoldenTest {
             settings = KodexAgentSettings(
                 cwd = AgentCwd("local", "/tmp"), runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("client")),
             ),
-            settingsCommitIndex = 0, previousSettingsCwd = null, ask = null, pending = emptyList(),
+            settingsCommitIndex = 1L, previousSettingsCwd = null, ask = null, pending = emptyList(),
             llmRequestMeta = null, latestResponseTpsSample = null, lastStreamInvalidatingIndex = null,
             lastCompactionIndex = null, activeTurnStart = null, updatedAt = null,
         )
         assertEquals(emptyList(), core.acpConfigOptions)
-        val snapshot = AgentSnapshotResult.Core(TimelineHead(RevertClock(1), 0), core.copy(acpConfigOptions = listOf(option)))
+        val snapshot = AgentSnapshotResult.Core(TimelineHead(RevertClock(0), 1L), core.copy(acpConfigOptions = listOf(option)))
         assertEquals(listOf(option), route.decodeValue(route.encodeValue(snapshot).encodeToByteArray()).core.acpConfigOptions)
     }
 
@@ -435,7 +435,7 @@ class BusinessRoutesGoldenTest {
         assertEquals("/api/agents/{agentId}/asks/{askId}/answer", answer.pathTemplate)
         assertEquals(200, answer.successStatus)
         assertTrue(StatelessAgentRoutes.controls.none { it.id == answer.id })
-        assertTrue(BusinessErrorCode.ASK_ALREADY_CANCELLED in answer.domainErrors)
+        assertTrue(BusinessErrorCode.ASK_UNAVAILABLE in answer.domainErrors)
         assertTrue(BusinessErrorCode.REVERT_CLOCK_MISMATCH in answer.domainErrors)
         assertTrue(BusinessErrorCode.GENERATION_EXHAUSTED in answer.domainErrors)
         for (value in listOf(0L, 3L, 2_147_483_648L, Long.MAX_VALUE)) {

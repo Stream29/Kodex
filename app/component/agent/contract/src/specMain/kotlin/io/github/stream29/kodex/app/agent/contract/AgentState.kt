@@ -66,7 +66,7 @@ public sealed interface AgentHistoryActionState {
      */
     public data class ConfirmRevert(
         public val requestId: Long,
-        public val untilExclusive: Int,
+        public val untilExclusive: Long,
         public val expectedGeneration: Long,
     ) : AgentHistoryActionState {
         init {
