@@ -173,18 +173,7 @@ public actual fun ApplicationTabMenuContent(
     val sessionLifecycle = if (isRoot) summary?.lifecycle?.value else null
     val completion = summary?.durablePosition?.completion
     val turnState = binding?.turnState?.collectAsState()?.value
-    val statusLabels = buildList {
-        when {
-            turnState?.isCancelling() == true -> add("Cancelling")
-            running -> add("Running")
-        }
-        if (summary?.hasPendingAsk == true) add("Awaiting reply")
-        when (summary?.durablePosition) {
-            is AgentStateValue.AwaitPending -> add("Awaiting event")
-            is AgentStateValue.ToolPending -> add("Pending tools")
-            else -> if (summary?.hasError == true && completion == null) add("Error")
-        }
-    }
+    val statusLabels = tabMenuStatusLabels(summary, turnState, running, completion)
     val canRead = openReady && role != AgentTabRole.Resolving
     val created = if (canRead) rememberApplicationMenuTimestamp(current) { current.target.readCreatedAt() } else null
     val updated = if (canRead) rememberApplicationMenuTimestamp(current) { current.target.readUpdatedAt() } else null
@@ -271,6 +260,24 @@ public actual fun ApplicationHistoryMenuContent(
         display?.let { add(ApplicationMenuEntry.Action("history-display-mode", it.label, onClick = it.onToggle)) }
     }
     key(current) { renderer.History(current.placement, entries) { onDismiss(current) } }
+}
+
+internal fun tabMenuStatusLabels(
+    summary: io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummary?,
+    turnState: io.github.stream29.kodex.agentturn.contract.TurnState?,
+    running: Boolean,
+    completion: AgentStateValue.Completed?,
+): List<String> = buildList {
+    when {
+        turnState?.isCancelling() == true -> add("Cancelling")
+        running -> add("Running")
+    }
+    if (summary?.hasPendingAsk == true) add("Awaiting reply")
+    when (summary?.durablePosition) {
+        is AgentStateValue.AwaitPending -> add("Awaiting event")
+        is AgentStateValue.ToolPending -> if (!running) add("Pending tools")
+        else -> if (summary?.hasError == true && completion == null) add("Error")
+    }
 }
 
 @Composable

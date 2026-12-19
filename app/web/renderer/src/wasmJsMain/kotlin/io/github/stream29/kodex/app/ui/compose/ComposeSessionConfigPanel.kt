@@ -237,12 +237,12 @@ private fun SessionExecutionRuntimeField(
                 if (awaitingReply) {
                     SessionStatusBadge("Awaiting reply", colors.primaryContainer, colors.onPrimaryContainer)
                 }
-                when (agentState.value) {
-                    is AgentStateValue.Completed.Failure ->
+                when (sessionExecutionPositionBadge(agentState.value, active)) {
+                    "Error" ->
                         SessionStatusBadge("Error", colors.errorContainer, colors.onErrorContainer)
-                    is AgentStateValue.AwaitPending ->
+                    "Awaiting event" ->
                         SessionStatusBadge("Awaiting event", colors.primaryContainer, colors.onPrimaryContainer)
-                    is AgentStateValue.ToolPending ->
+                    "Pending tools" ->
                         SessionStatusBadge("Pending tools", colors.secondaryContainer, colors.onSecondaryContainer)
                     else -> Unit
                 }
@@ -423,6 +423,14 @@ internal fun ComposeSessionConfigPlaceholder(isNewSession: Boolean) {
         )
     }
 }
+
+internal fun sessionExecutionPositionBadge(state: AgentStateValue, active: Boolean): String? =
+    when (state.durablePosition) {
+        is AgentStateValue.Completed.Failure -> if (!active) "Error" else null
+        is AgentStateValue.AwaitPending -> "Awaiting event"
+        is AgentStateValue.ToolPending -> if (!active) "Pending tools" else null
+        else -> null
+    }
 
 @Composable
 internal fun ComposeBuiltInSessionHeader(

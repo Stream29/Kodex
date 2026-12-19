@@ -6,12 +6,34 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummary
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import kotlin.test.*
 import kotlin.time.Duration
+import kotlin.time.Instant
 
 val applicationMenuContentTest by testSuite {
+    test("tab menu hides Pending tools while running and shows it when idle") {
+        val pendingTool = AgentStateValue.ToolPending(
+            listOf(PendingReadMedia("call-1", arguments = ReadMediaToolArguments(path = "/tmp/a.png"))),
+        )
+        val pendingAwait = AgentStateValue.AwaitPending(
+            listOf(PendingAwait("call-2", arguments = AwaitEventArguments(message = "wait", timeoutSeconds = 5), timeoutAt = Instant.fromEpochSeconds(5))),
+        )
+        val toolSummary = AgentSummary(AgentId(10), durablePosition = pendingTool)
+        assertEquals(listOf("Running"), tabMenuStatusLabels(toolSummary, null, running = true, completion = null))
+        assertEquals(listOf("Pending tools"), tabMenuStatusLabels(toolSummary, null, running = false, completion = null))
+
+        val awaitSummary = AgentSummary(AgentId(11), durablePosition = pendingAwait)
+        assertEquals(listOf("Running", "Awaiting event"), tabMenuStatusLabels(awaitSummary, null, running = true, completion = null))
+        assertEquals(listOf("Awaiting event"), tabMenuStatusLabels(awaitSummary, null, running = false, completion = null))
+    }
+
     test("unresolved roles never acquire root management actions even with a ready binding") {
         val entries = applicationTabMenuEntries(
             AgentId(7), "Loading", AgentTabRole.Resolving, true, null, null, null, true,
