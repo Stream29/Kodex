@@ -85,7 +85,7 @@ public class FrontendApplicationBinding(
     public val recentEnvironment: String,
     public val reportFrontendError: suspend (String?) -> Unit,
     public val schedules: SchedulesCatalogPort? = null,
-    public val subagents: io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort? = null,
+    public val subagents: io.github.stream29.kodex.app.application.contract.SubagentReads? = null,
     public val turnErrors: Flow<AgentTurnError> = emptyFlow(),
     public val environmentFilesPort: EnvironmentFilesPort? = null,
 )

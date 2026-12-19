@@ -3,6 +3,8 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
+import io.github.stream29.kodex.app.application.contract.SubagentReads
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -113,10 +115,19 @@ public actual fun httpFrontendServices(
             sidebarSettings = domains.sidebarSettings,
             recentEnvironment = domains.recentEnvironment,
             reportFrontendError = global::reportFrontendError,
-            schedules = RpcSchedulesCatalog(global, domains.catalogChanges),
-            subagents = RpcSubagentsSidebar(
-                global::listSubagents, domains.catalogChanges, context.rpcReconnectNotifications(), domains.sessionGroups.environments,
+            schedules = SchedulesCatalogPort(
+                domains.catalogChanges, global::listAllSchedules,
+                update = { id, edit -> global.updateSchedule(id, edit.trigger, edit.description, edit.message, edit.enabled) },
+                delete = { global.deleteSchedule(it) },
             ),
+            subagents = SubagentReads(domains.catalogChanges, domains.sessionGroups.environments) { id, query ->
+                try {
+                    global.listSubagents(id, query)
+                } catch (failure: Exception) {
+                    if (failure.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) context.rpcReconnectNotifications().onAuthExpired(failure)
+                    throw failure
+                }
+            },
             turnErrors = liveErrors,
             environmentFilesPort = environmentFiles?.invoke(global, observer),
         )

@@ -1,24 +1,13 @@
 package io.github.stream29.kodex.app.schedules
 
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
+import io.github.stream29.kodex.app.application.contract.describeFrontendFailure
+import io.github.stream29.kodex.app.sessioncatalog.contract.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -36,66 +25,58 @@ private class SchedulesCatalogViewModelImpl(
     private val owner = Job(scope.coroutineContext[Job])
     private val commands = CoroutineScope(scope.coroutineContext + owner)
     private val actionMutex = Mutex()
-    private val refreshRequests = MutableStateFlow(0L)
     private val mutableState = MutableStateFlow(SchedulesCatalogState())
     override val state = mutableState.asStateFlow()
-    private var catalog: Map<AgentId, List<ManagedScheduleEntry>> = emptyMap()
-    private val collapsed = mutableSetOf<AgentId>()
-
-    init {
-        commands.launch {
-            // Both renderers collect state only while the sidebar is mounted.
-            mutableState.subscriptionCount.map { it > 0 }.distinctUntilChanged().collectLatest { visible ->
-                if (visible) refreshRequests.collectLatest { observeSchedules() }
+    private val slot = observeQuery(
+        commands, mutableState.subscriptionCount.map { if (it > 0) Unit else null }, port.changes,
+        onFailure = { _, failure ->
+            val message = "Could not subscribe to schedule updates: ${describeFrontendFailure(failure)}"
+            mutableState.update { it.copy(loading = false, loadError = message) }
+        },
+    ) { _, _, _: Unit? ->
+        actions.store.beginRead().use { read ->
+            val sessions = port.list().groupBy { it.rootAgentId }
+            currentCoroutineContext().ensureActive()
+            read.commit(sessions.values.map { it.first().summary() }, this)
+            val collapsed = this.sessions().filterNot { it.expanded }.map { it.rootAgentId }.toSet()
+            val groups = sessions.values.groupBy { it.first().environmentId }.map { (environment, roots) ->
+                ScheduleEnvironmentGroup(environment, roots.groupBy { it.first().cwd }.map { (cwd, directory) ->
+                    ScheduleDirectoryGroup(cwd, directory.map { entries ->
+                        val id = entries.first().rootAgentId
+                        ScheduleSessionGroup(id, id !in collapsed, entries.map { (record) ->
+                            ScheduleItem(record.scheduleId, record.description, record.message, record.cron, record.triggerAt, record.enabled)
+                        })
+                    })
+                })
             }
+            mutableState.update { it.copy(groups = groups, loading = false, loadError = null) }
         }
     }
 
-    private suspend fun observeSchedules() {
-        mutableState.update { it.copy(loading = true, loadError = null) }
-        try {
-            port.getSchedulesFlow(::loadFailed).collect(::publish)
-            loadFailed(IllegalStateException("Schedules subscription ended unexpectedly (EOF)."))
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            loadFailed(failure)
-        }
-    }
+    init { owner.invokeOnCompletion { actions.store.releaseCatalog(this) } }
 
-    override fun refresh() {
-        refreshRequests.update { it + 1 }
-    }
-
-    override fun toggleSession(rootAgentId: AgentId) {
-        if (row(rootAgentId) == null) return
-        if (!collapsed.add(rootAgentId)) collapsed.remove(rootAgentId)
-        mutableState.update { it.copy(groups = visibleGroups()) }
-    }
-
-    private fun row(rootAgentId: AgentId): SessionCatalogRow? {
+    private fun sessions() = state.value.groups.asSequence().flatMap { it.directories }.flatMap { it.sessions }
+    private fun member(id: AgentId): ScheduleSessionGroup? {
         owner.ensureActive()
-        val entry = catalog[rootAgentId]?.first() ?: return null
-        return SessionCatalogRow(
-            rootAgentId = rootAgentId,
-            name = entry.sessionName,
-            cwd = entry.cwd,
-            environmentId = entry.environmentId,
-            lifecycle = SessionLifecycle.Scheduled,
-            running = entry.sessionRunning,
-            hasPendingAsk = entry.sessionHasPendingAsk,
-            awaitingEvent = entry.sessionAwaitingEvent,
-            hasError = entry.sessionHasError,
-            offline = !entry.environmentOnline,
-            updatedAt = entry.updatedAt,
-            createdAt = entry.createdAt,
-        )
+        return sessions().find { it.rootAgentId == id }
     }
 
-    override suspend fun open(rootAgentId: AgentId) { row(rootAgentId)?.let { actions.open(it) } }
-    override suspend fun rename(rootAgentId: AgentId) { row(rootAgentId)?.let { actions.rename(it) } }
+    override fun refresh() = slot.refresh()
+    override fun toggleSession(rootAgentId: AgentId) {
+        val target = member(rootAgentId) ?: return
+        mutableState.update { state ->
+            state.copy(groups = state.groups.map { env ->
+                env.copy(directories = env.directories.map { dir ->
+                    dir.copy(sessions = dir.sessions.map { if (it === target) it.copy(expanded = !it.expanded) else it })
+                })
+            })
+        }
+    }
+
+    override suspend fun open(rootAgentId: AgentId) { if (member(rootAgentId) != null) actions.open(rootAgentId) }
+    override suspend fun rename(rootAgentId: AgentId) { if (member(rootAgentId) != null) actions.rename(rootAgentId) }
     override suspend fun requestDelete(rootAgentId: AgentId) {
-        row(rootAgentId)?.takeUnless { it.running }?.let { actions.requestDelete(it) }
+        if (member(rootAgentId) != null && actions.store.summaries.value[rootAgentId]?.running == false) actions.requestDelete(rootAgentId)
     }
 
     override fun clearActionError() {
@@ -110,83 +91,29 @@ private class SchedulesCatalogViewModelImpl(
                 clearActionError()
                 val verb = if (mutation is ScheduleMutation.Edit) "update" else "delete"
                 val diagnostic = try {
-                    if (catalog[rootAgentId].orEmpty().none { it.record.scheduleId == scheduleId }) {
+                    if (member(rootAgentId)?.items.orEmpty().none { it.scheduleId == scheduleId }) {
                         error("Schedule #$scheduleId no longer exists under session #${rootAgentId.value}.")
                     }
                     when (mutation) {
-                        is ScheduleMutation.Edit -> port.updateSchedule(
-                            scheduleId, mutation.trigger, mutation.description, mutation.message, mutation.enabled,
-                        )
-                        ScheduleMutation.Delete -> port.deleteSchedule(scheduleId)
+                        is ScheduleMutation.Edit -> port.update(scheduleId, mutation)
+                        ScheduleMutation.Delete -> port.delete(scheduleId)
                     }
                     null
                 } catch (failure: CancellationException) {
                     throw failure
                 } catch (failure: Exception) {
-                    "Could not $verb schedule #$scheduleId: ${failure.scheduleDiagnostic()}"
+                    "Could not $verb schedule #$scheduleId: ${describeFrontendFailure(failure)}"
                 }
                 mutableState.update { it.copy(actionError = diagnostic) }
                 diagnostic
             }
         }
-
-    private fun publish(entries: List<ManagedScheduleEntry>) {
-        // Preserve the subscription's order: upcoming triggers first, paused schedules by ID last.
-        catalog = entries.groupBy { it.rootAgentId }
-        collapsed.retainAll(catalog.keys)
-        mutableState.update {
-            it.copy(groups = visibleGroups(), loading = false, loadError = null)
-        }
-    }
-
-    private fun loadFailed(failure: Throwable) {
-        val message = "Could not subscribe to schedule updates: ${failure.scheduleDiagnostic()}"
-        mutableState.update { it.copy(loading = false, loadError = message) }
-    }
-
-    private fun visibleGroups(): List<ScheduleEnvironmentGroup> =
-        catalog.values
-            .groupBy { it.first().environmentId }.map { (environment, sessions) ->
-                ScheduleEnvironmentGroup(environment, sessions.groupBy { it.first().cwd }.map { (cwd, directorySessions) ->
-                    ScheduleDirectoryGroup(cwd, directorySessions.map { entries ->
-                        val session = entries.first()
-                        val rootAgentId = session.rootAgentId
-                        ScheduleSessionGroup(
-                            rootAgentId = rootAgentId,
-                            title = session.sessionName?.takeIf { it.isNotBlank() } ?: "Session #${rootAgentId.value}",
-                            expanded = rootAgentId !in collapsed,
-                            running = session.sessionRunning,
-                            hasPendingAsk = session.sessionHasPendingAsk,
-                            environmentOnline = session.environmentOnline,
-                            items = entries.map { entry ->
-                                val record = entry.record
-                                ScheduleItem(
-                                    scheduleId = record.scheduleId,
-                                    description = record.description,
-                                    message = record.message,
-                                    cron = record.cron,
-                                    nextTriggerAt = record.triggerAt,
-                                    enabled = record.enabled,
-                                )
-                            },
-                            createdAt = session.createdAt,
-                            updatedAt = session.updatedAt,
-                            awaitingEvent = session.sessionAwaitingEvent,
-                            hasError = session.sessionHasError,
-                        )
-                    })
-                })
-            }
 }
 
-private fun Throwable.scheduleDiagnostic(): String = buildString {
-    val seen = mutableListOf<Throwable>()
-    fun appendFailure(failure: Throwable, prefix: String) {
-        if (seen.any { it === failure }) return
-        seen += failure
-        append(prefix).append(failure.message?.takeIf(String::isNotBlank) ?: failure.toString())
-        failure.cause?.let { appendFailure(it, "; caused by ") }
-        failure.suppressedExceptions.forEach { appendFailure(it, "; suppressed: ") }
-    }
-    appendFailure(this@scheduleDiagnostic, "")
-}
+private fun ManagedScheduleEntry.summary() = AgentSummary(
+    rootAgentId, rootAgentId, Known(null), Known(sessionName),
+    Known(cwd?.takeIf { it.isNotBlank() && environmentId.isNotBlank() }?.let { AgentCwd(environmentId, it) }),
+    environmentId, Known(SessionLifecycle.Scheduled), sessionRunning, hasPendingAsk = sessionHasPendingAsk,
+    awaitingEvent = sessionAwaitingEvent, hasError = sessionHasError, online = environmentOnline,
+    createdAt = Known(createdAt), updatedAt = Known(updatedAt),
+)

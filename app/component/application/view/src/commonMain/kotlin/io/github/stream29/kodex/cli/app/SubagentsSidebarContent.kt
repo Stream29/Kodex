@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.app.sessioncatalog.contract.*
+import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -31,26 +33,37 @@ public actual fun SubagentsSidebarContent(
     val environments by viewModel.environments.collectAsState(initial = emptyList())
     val includeCompleted by viewModel.includeCompleted.collectAsState(initial = true)
     val ready = state as? SubagentsSidebarState.Ready
-    val rows = remember(state, environments) {
-        when (val shown = state) {
-            SubagentsSidebarState.Closed, SubagentsSidebarState.Loading ->
-                listOf(SessionGroupRow.Notice("Loading subagents…"))
-            SubagentsSidebarState.Draft -> listOf(SessionGroupRow.Notice("Open a session to see its subagents."))
-            is SubagentsSidebarState.Failed -> shown.rows()
-            is SubagentsSidebarState.Ready -> {
-                val entries = tasksCatalogRows(
-                    TasksCatalogState(
-                        groups = shown.groups,
-                        manualEnvironmentExpansion = shown.collapsedEnvironments.associateWith { false },
-                        idleLimit = shown.idleLimit,
-                        hiddenIdleCount = shown.hiddenIdleCount,
-                    ),
-                    selected = null,
-                    environments = environments,
-                )
-                shown.failure?.let { failure ->
-                    failure.rows() + entries.filterNot { it == SessionGroupRow.Empty }
-                } ?: entries.map { if (it == SessionGroupRow.Empty) SessionGroupRow.Notice("No subagents") else it }
+    val reader = LocalAgentSummaryReader.current
+    val rows by remember(state, environments, reader) {
+        androidx.compose.runtime.derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy<List<SessionGroupRow>>()) {
+            when (val shown = state) {
+                SubagentsSidebarState.Closed, SubagentsSidebarState.Loading ->
+                    listOf(SessionGroupRow.Notice("Loading subagents…"))
+                SubagentsSidebarState.Draft -> listOf(SessionGroupRow.Notice("Open a session to see its subagents."))
+                is SubagentsSidebarState.Failed -> shown.rows()
+                is SubagentsSidebarState.Ready -> {
+                    val entries = tasksCatalogRows(
+                        TasksCatalogState(
+                            groups = TaskSessionStatus.entries.map { status ->
+                                TaskSessionGroup(status, shown.groups[status].orEmpty().mapNotNull { id ->
+                                    val summary = reader.readSummary(id) ?: return@mapNotNull null
+                                    SessionCatalogRow(id, summary.cwd?.value?.path, summary.environmentId.orEmpty(), null)
+                                })
+                            },
+                            manualEnvironmentExpansion = shown.collapsedEnvironments.associateWith { false },
+                            idleLimit = shown.idleLimit,
+                            hiddenIdleCount = shown.hiddenIdleCount,
+                        ),
+                        selected = null,
+                        environments = environments,
+                    )
+                    val display = entries.map { row ->
+                        if (row is SessionGroupRow.Entry) row.copy(disambiguationSuffix = shown.suffixes[row.agentId].orEmpty()) else row
+                    }
+                    shown.failure?.let { failure ->
+                        failure.rows() + display.filterNot { it == SessionGroupRow.Empty }
+                    } ?: display.map { if (it == SessionGroupRow.Empty) SessionGroupRow.Notice("No subagents") else it }
+                }
             }
         }
     }
@@ -79,11 +92,8 @@ public actual fun SubagentsSidebarContent(
             onCollapse = onCollapse,
             current = { row ->
                 viewModel.currentReady(source)?.let { shown ->
-                    shown.groups.any { group ->
-                        group.status == row.taskStatus &&
-                            group.rows.any { it.rootAgentId == row.entry.rootAgentId } &&
-                            shown.collapsedEnvironments.none { it.status == group.status && it.environmentId == row.environmentId }
-                    }
+                    row.agentId in shown.groups[row.taskStatus].orEmpty() &&
+                        shown.collapsedEnvironments.none { it.status == row.taskStatus && it.environmentId == row.environmentId }
                 } == true
             },
         )

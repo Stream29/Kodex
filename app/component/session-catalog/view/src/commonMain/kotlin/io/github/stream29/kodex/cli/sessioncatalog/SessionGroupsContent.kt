@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.sessioncatalog
 
+import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
+import io.github.stream29.kodex.app.ui.canDelete
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
@@ -38,7 +40,7 @@ public actual fun SessionGroupsContent(
         onRetry = viewModel::refresh, onCollapse = onCollapse,
         current = { row -> viewModel.state.value.let {
             it.isEnvironmentExpanded(row.environmentId, focused.value) && it.isDirectoryExpanded(row.key, focused.value) &&
-                it.visibleEntries(row.key).any { entry -> entry.rootAgentId == row.entry.rootAgentId }
+                it.visibleEntries(row.key).any { entry -> entry.agentId == row.agentId }
         } },
     )
 }
@@ -87,33 +89,34 @@ public actual fun SessionCatalogPanel(
         newSession?.let { action -> { runCommand { action(null, null) } } },
         onToggleGroup, { key -> runCommand { newSession?.invoke(key.environmentId, key.cwd) } },
         onLimit,
-        { row -> runCommand { if (isCurrent(row)) { menu = null; onOpen(row.entry.rootAgentId) } } },
-        { row, origin -> if (origin.isPlaced && isCurrent(row)) menu = SessionGroupMenu(row.entry.rootAgentId, origin) },
+        { row -> runCommand { if (isCurrent(row)) { menu = null; onOpen(row.agentId) } } },
+        { row, origin -> if (origin.isPlaced && isCurrent(row)) menu = SessionGroupMenu(row.agentId, origin) },
         onToggleEnvironment, { id -> runCommand { newSession?.invoke(id, null) } },
         onToggleTaskEnvironment, onIdleLimit, onRetry, onCollapse,
     )
     menu?.let { captured ->
-        val row = rows.firstNotNullOfOrNull { (it as? SessionGroupRow.Entry)?.takeIf { row -> row.entry.rootAgentId == captured.id } }
+        val row = rows.firstNotNullOfOrNull { (it as? SessionGroupRow.Entry)?.takeIf { row -> row.agentId == captured.id } }
         val valid = row != null && captured.origin.isPlaced
         fun dismiss() { if (menu === captured) menu = null }
         LaunchedEffect(captured, valid) { if (!valid) dismiss() }
         if (row != null && valid) {
+            val reader = LocalAgentSummaryReader.current
             fun consume(command: suspend (AgentId) -> Unit) {
                 if (menu !== captured || !captured.origin.isPlaced || !isCurrent(row)) return
                 dismiss()
-                runCommand { if (isCurrent(row)) command(row.entry.rootAgentId) }
+                runCommand { if (isCurrent(row)) command(row.agentId) }
             }
             renderer.ContextMenu(row, captured.origin, ::dismiss,
                 onRename = onRename?.let { action -> { consume(action) } },
-                onDelete = onDelete?.let { action -> { if (canDeleteSession(row.entry.running)) consume(action) } },
-                deleteEnabled = canDeleteSession(row.entry.running),
-                onCopyId = onCopyId?.let { copy -> { id -> if (id == row.entry.rootAgentId) consume { copy(it) } } },
+                onDelete = onDelete?.let { action -> { if (reader.canDelete(row.agentId)) consume(action) } },
+                deleteEnabled = reader.canDelete(row.agentId),
+                onCopyId = onCopyId?.let { copy -> { id -> if (id == row.agentId) consume { copy(it) } } },
                 copyIdLabel = copyIdLabel,
                 onSetArchived = onSetArchived?.let { action ->
-                    { id, archived -> if (id == row.entry.rootAgentId) consume { action(it, archived) } }
+                    { id, archived -> if (id == row.agentId) consume { action(it, archived) } }
                 },
                 onResume = onResume?.let { action ->
-                    { id -> if (id == row.entry.rootAgentId) consume(action) }
+                    { id -> if (id == row.agentId) consume(action) }
                 },
             )
         }

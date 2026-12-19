@@ -195,7 +195,7 @@ val sessionCatalogContractTest by testSuite {
         assertEquals(emptyList(), json.decodeFromString(listSerializer, "[]"))
     }
 
-    test("sessionCatalogRowVisibleUpdatedAtHidesTimeOnlyWhileRunningAndPreservesRawTimestamp") {
+    test("agentSummaryVisibleUpdatedAtHidesTimeOnlyWhileRunningAndPreservesRawTimestamp") {
         val updatedAt = Instant.parse("2026-12-09T10:00:00Z")
         val createdAt = Instant.parse("2026-12-09T09:00:00Z")
         val lifecycles = listOf(
@@ -207,62 +207,37 @@ val sessionCatalogContractTest by testSuite {
             for (hasPendingAsk in listOf(false, true)) {
                 for (lifecycle in lifecycles) {
                     for (offline in listOf(false, true)) {
-                        val idleWithTime = SessionCatalogRow(
-                            rootAgentId = AgentId(10),
-                            name = "Work",
-                            cwd = "/repo",
-                            environmentId = "macbook",
-                            lifecycle = lifecycle,
-                            running = false,
-                            hasPendingAsk = hasPendingAsk,
-                            hasError = false,
-                            offline = offline,
-                            updatedAt = updatedAt,
-                            createdAt = createdAt,
-                            runnerKind = runner,
+                        val idleWithTime = AgentSummary(
+                            AgentId(10), AgentId(10), Known(null), Known("Work"), Known(cwd),
+                            lifecycle = Known(lifecycle), running = false, hasPendingAsk = hasPendingAsk,
+                            online = !offline, updatedAt = Known(updatedAt), createdAt = Known(createdAt), runnerKind = runner,
                         )
-                        assertEquals(updatedAt, idleWithTime.visibleUpdatedAt)
-                        assertEquals(updatedAt, idleWithTime.updatedAt)
+                        assertEquals(updatedAt, idleWithTime.visibleUpdatedAt())
+                        assertEquals(updatedAt, idleWithTime.updatedAt?.value)
                         assertEquals(lifecycle.isArchived, idleWithTime.archived)
                         assertEquals(lifecycle.isScheduled, idleWithTime.hasSchedule)
-                        assertNull(idleWithTime.completion)
+                        assertNull(idleWithTime.durablePosition?.completion)
 
                         val runningWithTime = idleWithTime.copy(running = true)
-                        assertNull(runningWithTime.visibleUpdatedAt)
-                        assertEquals(updatedAt, runningWithTime.updatedAt)
+                        assertNull(runningWithTime.visibleUpdatedAt())
+                        assertEquals(updatedAt, runningWithTime.updatedAt?.value)
 
                         val idleWithoutTime = idleWithTime.copy(updatedAt = null)
-                        assertNull(idleWithoutTime.visibleUpdatedAt)
+                        assertNull(idleWithoutTime.visibleUpdatedAt())
 
                         val runningWithoutTime = idleWithTime.copy(running = true, updatedAt = null)
-                        assertNull(runningWithoutTime.visibleUpdatedAt)
+                        assertNull(runningWithoutTime.visibleUpdatedAt())
                     }
                 }
             }
         }
-        val child = SessionCatalogRow(
-            rootAgentId = AgentId(11),
-            name = "Worker",
-            cwd = "/repo",
-            environmentId = "macbook",
-            lifecycle = null,
-            running = false,
-            hasPendingAsk = false,
-            offline = false,
-            updatedAt = updatedAt,
-            createdAt = createdAt,
-            completion = AgentStateValue.Completed.Success,
-            isChild = true,
-        )
+        val child = AgentSummary(AgentId(11), AgentId(10), Known(AgentId(10)), Known("Worker"), Known(cwd),
+            durablePosition = AgentStateValue.Completed.Success)
         assertNull(child.lifecycle)
         assertFalse(child.archived)
         assertFalse(child.hasSchedule)
-        assertFalse(child.awaitingEvent)
-        assertFalse(child.hasError)
-        assertEquals(AgentStateValue.Completed.Success, child.completion)
-        assertFailsWith<IllegalArgumentException> {
-            child.copy(lifecycle = SessionLifecycle.Active)
-        }
-        assertEquals("Completed", child.copy(isChild = false, lifecycle = SessionLifecycle.Active).completionLabel)
+        assertEquals(false, child.awaitingEvent)
+        assertEquals(false, child.hasError)
+        assertEquals(AgentStateValue.Completed.Success, child.durablePosition?.completion)
     }
 }

@@ -44,7 +44,7 @@ public actual fun TasksCatalogContent(
             status != null &&
                 currentState.isEnvironmentExpanded(TaskEnvironmentKey(status, row.environmentId)) &&
                 currentState.groups.orEmpty().any { group ->
-                    group.status == status && group.rows.any { it.rootAgentId == row.entry.rootAgentId }
+                    group.status == status && group.rows.any { it.agentId == row.agentId }
                 }
         },
     )

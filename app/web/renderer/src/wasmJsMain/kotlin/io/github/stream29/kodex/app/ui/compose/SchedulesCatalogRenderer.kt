@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.app.ui.compose
 
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -39,11 +42,11 @@ internal fun ComposeSchedulesCatalog(
     endInset: Dp,
     onFailure: (Throwable) -> Unit,
     selected: AgentId? = null,
-    environmentLabels: Map<String, String> = emptyMap(),
+    environments: List<EnvironmentDescriptor> = emptyList(),
     onCopyId: ((String, String) -> Unit)? = null,
-    deleteEnabled: (AgentId) -> Boolean = { true },
     onCollapse: (() -> Unit)? = null,
 ) = key(viewModel) {
+    val inventory = remember(environments) { environments.associateBy { it.environmentId.value } }
     val collapsedEnvironments = remember { mutableStateMapOf<String, Unit>() }
     val collapsedDirectories = remember { mutableStateMapOf<SessionGroupKey, Unit>() }
     val fallback = remember { FocusRequester() }
@@ -52,7 +55,7 @@ internal fun ComposeSchedulesCatalog(
     var dialog by remember { mutableStateOf<ScheduleDialog?>(null) }
     val mayRestore = LocalSidebarFocusRestoreAllowed.current
 
-    SchedulesCatalogContent(viewModel, onFailure, onCopyId, deleteEnabled) { state, actions ->
+    SchedulesCatalogContent(viewModel, onFailure, onCopyId) { state, actions ->
         val colors = MaterialTheme.colorScheme
         CompositionLocalProvider(LocalSidebarFocusRestoreAllowed provides { dialog == null && mayRestore() }) {
         Column(Modifier.fillMaxSize().background(colors.surfaceContainerLow)) {
@@ -80,7 +83,7 @@ internal fun ComposeSchedulesCatalog(
                 if (!state.loading && state.groups.isEmpty() && state.loadError == null) item { CatalogListNotice("No schedules") }
                 for (environment in state.groups) {
                     val envId = environment.environmentId
-                    val environmentName = environmentLabels[envId]?.takeUnless(String::isBlank) ?: "Unknown"
+                    val environmentName = inventory[envId]?.displayName?.takeUnless(String::isBlank) ?: "Unknown"
                     val envExpanded = envId !in collapsedEnvironments
                     item(key = "env:$envId") {
                         ScheduleGroupHeading(environmentName, envExpanded) {
@@ -104,7 +107,7 @@ internal fun ComposeSchedulesCatalog(
                             item(key = "session:${session.rootAgentId}") {
                                 Box(Modifier.sidebarTreeGuides(2, colors.outline).padding(start = SidebarLevel3Indent)) {
                                     ScheduleSessionRow(session, session.rootAgentId == selected, actions, fallback, restoration,
-                                        environmentName)
+                                        environmentName, inventory[envId]?.status)
                                 }
                             }
                             if (!session.expanded) continue
@@ -113,13 +116,13 @@ internal fun ComposeSchedulesCatalog(
                                     Box(Modifier.sidebarTreeGuides(3, colors.outline).padding(start = SidebarLevel4Indent)) {
                                         ScheduleChildRow(
                                             schedule, { actions.openSession(session.rootAgentId) }, fallback, restoration,
-                                            edit = { dialog = ScheduleDialog(session.rootAgentId, session.title, schedule, false) },
+                                            edit = { dialog = ScheduleDialog(session.rootAgentId, schedule, false) },
                                             toggle = {
                                                 viewModel.submitScheduleMutation(
                                                     session.rootAgentId, schedule.scheduleId, schedule.toggleMutation(),
                                                 )
                                             },
-                                            delete = { dialog = ScheduleDialog(session.rootAgentId, session.title, schedule, true) },
+                                            delete = { dialog = ScheduleDialog(session.rootAgentId, schedule, true) },
                                         )
                                     }
                                 }
@@ -186,42 +189,45 @@ private fun ScheduleGroupHeading(
 @Composable
 private fun ScheduleSessionRow(
     session: ScheduleSessionGroup, selected: Boolean, actions: SchedulesCatalogActions,
-    fallback: FocusRequester, restoration: RowMenuFocusRestoration, environmentName: String,
+    fallback: FocusRequester, restoration: RowMenuFocusRestoration, environmentName: String, status: EnvironmentStatus?,
 ) {
+    val reader = LocalAgentSummaryReader.current
+    val summary = reader.readSummary(session.rootAgentId) ?: return
+    val offline = status?.let { it != EnvironmentStatus.Online } ?: (summary.online == false)
     var menu by remember(session.rootAgentId) { mutableStateOf<ComposeCatalogOrigin?>(null) }
     val toggle = { actions.toggleSession(session.rootAgentId) }
     val toggleLabel = if (session.expanded) "Collapse schedules" else "Expand schedules"
     SidebarMenuRow(
-        title = session.title, identity = session.rootAgentId, fallback = fallback, selected = selected,
+        title = summary.displayTitle(), identity = session.rootAgentId, fallback = fallback, selected = selected,
         onOpen = { actions.openSession(session.rootAgentId) }, onMenu = { menu = it },
         semantics = {
             stateDescription = listOfNotNull(
-                "Running".takeIf { session.running },
-                "Awaiting reply".takeIf { session.hasPendingAsk },
-                "Awaiting event".takeIf { session.awaitingEvent },
-                "Error".takeIf { session.hasError },
-                "Offline".takeUnless { session.environmentOnline },
+                "Running".takeIf { summary.running == true },
+                "Awaiting reply".takeIf { summary.hasPendingAsk == true },
+                "Awaiting event".takeIf { summary.awaitingEvent == true },
+                "Error".takeIf { summary.hasError == true },
+                "Offline".takeIf { offline },
             ).joinToString("; ")
         },
         leading = {
-            ToolWindowIconButton("$toggleLabel for ${session.title}", disclosureIcon(session.expanded), toggle, size = 22.dp)
+            ToolWindowIconButton("$toggleLabel for ${summary.displayTitle()}", disclosureIcon(session.expanded), toggle, size = 22.dp)
         },
     ) {
-        val time = session.updatedAt?.takeUnless { session.running }?.let { sidebarRelativeTime(it, Clock.System.now()) }
+        val time = summary.visibleUpdatedAt()?.let { sidebarRelativeTime(it, Clock.System.now()) }
         val count = session.scheduleCount.takeUnless { session.expanded }?.toString()
-        SidebarSessionTitle(session.title, session.running, listOfNotNull(count, time).joinToString("  ").takeIf { it.isNotEmpty() })
+        SidebarSessionTitle(summary.displayTitle(), summary.running == true, listOfNotNull(count, time).joinToString("  ").takeIf { it.isNotEmpty() })
         SidebarSessionStatus(
-            awaitingReply = session.hasPendingAsk,
+            awaitingReply = summary.hasPendingAsk == true,
             archived = false,
-            error = session.hasError,
-            offline = !session.environmentOnline,
-            awaitingEvent = session.awaitingEvent,
+            error = summary.hasError == true,
+            offline = offline,
+            awaitingEvent = summary.awaitingEvent == true,
             modifier = Modifier.fillMaxWidth(),
             alignment = Alignment.End,
         )
     }
     menu?.let { opening ->
-        val projection = actions.sessionMenu(session, environmentName)
+        val projection = actions.sessionMenu(session, summary, environmentName, offline)
         ScheduleRowMenu(opening, restoration, { if (menu === opening) menu = null },
             projection.actions.filter { it.enabled }.map { it.key }) { focus, run ->
             projection.lines.forEachIndexed { index, line ->
@@ -229,7 +235,11 @@ private fun ScheduleSessionRow(
             }
             projection.actions.forEach { action ->
                 key(action.key) {
-                    SidebarMenuAction(action.label, { if (action.enabled) run(action.onClick) },
+                    SidebarMenuAction(action.label, {
+                        val live = reader.readSummary(session.rootAgentId)
+                        if (live != null) actions.sessionMenu(session, live, environmentName, offline).actions
+                            .firstOrNull { it.key == action.key && it.enabled }?.let { run(it.onClick) }
+                    },
                         focus(action.key), action.destructive, action.enabled)
                 }
             }
@@ -295,7 +305,7 @@ private fun ScheduleRowMenu(
 
 private fun disclosureIcon(expanded: Boolean) = if (expanded) ToolWindowIcon.ChevronDown else ToolWindowIcon.ChevronRight
 
-private class ScheduleDialog(val rootAgentId: AgentId, val sessionTitle: String, val item: ScheduleItem, val deleting: Boolean)
+private class ScheduleDialog(val rootAgentId: AgentId, val item: ScheduleItem, val deleting: Boolean)
 
 @Composable
 private fun ScheduleMutationDialog(
@@ -318,7 +328,7 @@ private fun ScheduleMutationDialog(
     }
     ApplicationDialog(if (opening.deleting) "Delete schedule" else "Edit schedule", onDismiss) {
         if (opening.deleting) {
-            UiText("Delete “${opening.item.scheduleDisplayTitle()}” from ${opening.sessionTitle}?")
+            UiText("Delete “${opening.item.scheduleDisplayTitle()}” from ${readSummary(opening.rootAgentId)?.displayTitle() ?: "Session ${opening.rootAgentId}"}?")
         } else {
             UiTextInput(draft.description, { draft = draft.copy(description = it) }, "Description", autoFocus = true, enabled = !pending)
             ScheduleMessageInput(draft.message, !pending) { draft = draft.copy(message = it) }

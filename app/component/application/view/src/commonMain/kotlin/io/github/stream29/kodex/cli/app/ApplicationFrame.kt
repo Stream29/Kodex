@@ -24,8 +24,16 @@ import kotlinx.coroutines.launch
 @Composable
 public actual fun rememberApplicationSummaries(viewModel: ApplicationViewModel): AgentSummaryReader {
     val bridge = remember(viewModel) { createAgentSummarySnapshotBridge().apply { publish(viewModel.summaries.value) } }
-    LaunchedEffect(bridge) { viewModel.summaries.collect(bridge::publish) }
-    return bridge
+    DisposableEffect(bridge) {
+        val subscription = viewModel.subscribeSummaries(bridge::publish)
+        onDispose { subscription.close() }
+    }
+    val navigation = viewModel.navigation.collectAsState()
+    return remember(bridge) {
+        object : AgentSummaryReader by bridge {
+            override val openTabs get() = navigation.value.tabs.map { it.agentId }
+        }
+    }
 }
 
 @Composable

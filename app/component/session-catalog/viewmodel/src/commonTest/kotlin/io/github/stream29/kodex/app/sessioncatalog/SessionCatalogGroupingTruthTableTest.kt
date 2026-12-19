@@ -118,8 +118,8 @@ val sessionCatalogStateTruthTableTest by testSuite(compartment = { TestCompartme
                 SessionLifecycleKind.Archived to UnifiedSessionGroupPartition(false, false, null),
             ),
         )
-        val erroredActiveRow = row(AgentId(1), "/visible", "env").copy(hasError = true, awaitingEvent = true)
-        val rows7 = listOf(erroredActiveRow) + (2..7).map { row(AgentId(it), "/visible", "env") }
+        val activeRow = row(AgentId(1), "/visible", "env")
+        val rows7 = listOf(activeRow) + (2..7).map { row(AgentId(it), "/visible", "env") }
         val archivedRows = listOf(row(AgentId(99), "/archived", "env", lifecycle = SessionLifecycle.Archived(Instant.DISTANT_PAST)))
         val state = SessionGroupsState(
             groups = listOf(visibleGroup, archivedOnlyGroup),
@@ -129,7 +129,6 @@ val sessionCatalogStateTruthTableTest by testSuite(compartment = { TestCompartme
             ),
             showArchived = false,
         )
-        // An Active session with error/awaitingEvent stays visible even when showArchived=false.
         assertEquals(rows7.take(5), state.visibleEntries(visibleGroup.key))
         assertEquals(emptyList(), state.visibleEntries(archivedOnlyGroup.key))
 
@@ -159,20 +158,5 @@ private fun row(
     id: AgentId,
     cwd: String?,
     env: String,
-    name: String? = "Row ${id.value}",
     lifecycle: SessionLifecycle = SessionLifecycle.Active,
-    envDisplayName: String? = null,
-) = SessionCatalogRow(
-    rootAgentId = id,
-    name = name,
-    cwd = cwd,
-    environmentId = env,
-    lifecycle = lifecycle,
-    running = false,
-    hasPendingAsk = false,
-    hasError = false,
-    offline = false,
-    updatedAt = null,
-    createdAt = null,
-    environmentDisplayName = envDisplayName,
-)
+) = SessionCatalogRow(id, cwd, env, lifecycle.kind)

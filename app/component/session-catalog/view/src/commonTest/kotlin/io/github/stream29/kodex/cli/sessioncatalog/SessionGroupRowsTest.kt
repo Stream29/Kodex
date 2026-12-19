@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.sessioncatalog
 
+import io.github.stream29.kodex.app.ui.createAgentSummarySnapshotBridge
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -15,17 +16,43 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val sessionGroupRowsTest by testSuite {
+    test("one snapshot shares tab and catalog fields but a root never displays completion") {
+        val id = AgentId(42)
+        val bridge = createAgentSummarySnapshotBridge()
+        val summary = AgentSummary(id, id, Known(null), Known("same"), running = false,
+            durablePosition = AgentStateValue.Completed.Success, lifecycle = Known(SessionLifecycle.Scheduled))
+        bridge.publish(mapOf(id to summary))
+        val snapshot = androidx.compose.runtime.snapshots.Snapshot.takeSnapshot()
+        try {
+            bridge.publish(mapOf(id to summary.copy(name = Known("next"))))
+            snapshot.enter {
+                val tab = bridge.readSummary(id)
+                for (status in listOf(null, TaskSessionStatus.Idle)) {
+                    val entry = SessionGroupRow.Entry(null, id, false, taskStatus = status)
+                    val leaf = CatalogPresentation(entry, checkNotNull(bridge.readSummary(entry.agentId)))
+                    assertEquals(tab, leaf.summary)
+                    assertEquals("same", leaf.title)
+                    assertEquals(null, leaf.completion)
+                    assertFalse(sessionCatalogMenuInformationLines(leaf).any { "Completed" in it })
+                }
+            }
+        } finally {
+            snapshot.dispose()
+        }
+    }
+
     test("only completed children offer Resume and a running child cannot resume again") {
         val resumed = mutableListOf<AgentId>()
-        fun actions(entry: SessionCatalogRow) = sessionCatalogMenuActions(
-            entry, onRename = null, onDelete = null, deleteEnabled = false, onCopyId = null,
+        fun presentation(summary: AgentSummary) = CatalogPresentation(SessionGroupRow.Entry(null, summary.agentId, false), summary)
+        fun actions(entry: AgentSummary) = sessionCatalogMenuActions(
+            presentation(entry), onRename = null, onDelete = null, deleteEnabled = false, onCopyId = null,
             copyIdLabel = "Copy agent ID", onResume = { resumed += it },
         )
-        val child = row(7).copy(isChild = true, lifecycle = null)
+        val child = AgentSummary(AgentId(7), AgentId(1), Known(AgentId(1)), running = false)
         assertTrue(actions(child).isEmpty())
-        assertTrue(actions(row(1).copy(completion = AgentStateValue.Completed.Success)).isEmpty())
-        val failed = child.copy(completion = AgentStateValue.Completed.Failure("interrupted", cancelled = false))
-        assertEquals("Failed", failed.completionLabel)
+        assertTrue(actions(AgentSummary(AgentId(1), AgentId(1), Known(null), durablePosition = AgentStateValue.Completed.Success)).isEmpty())
+        val failed = child.copy(durablePosition = AgentStateValue.Completed.Failure("interrupted", cancelled = false))
+        assertEquals("Failed", presentation(failed).completionLabel)
         val resume = actions(failed).single()
         assertEquals("Resume", resume.label)
         assertTrue(resume.enabled)
@@ -33,7 +60,7 @@ val sessionGroupRowsTest by testSuite {
         val busy = actions(failed.copy(running = true)).single()
         assertFalse(busy.enabled)
         busy.invoke()
-        assertEquals(listOf(child.rootAgentId), resumed)
+        assertEquals(listOf(child.agentId), resumed)
     }
 
     test("directory labels preserve exact keys and distinguish duplicate basenames by shortest parents") {
@@ -54,8 +81,8 @@ val sessionGroupRowsTest by testSuite {
         val keyA1 = SessionGroupKey(environmentId = "env-a", cwd = "/tmp/push/shared")
         val keyA2 = SessionGroupKey(environmentId = "env-a", cwd = "/tmp/work/shared")
         val keyB = SessionGroupKey(environmentId = "env-b", cwd = "/tmp/push/shared")
-        val entryA1 = row(11, "env-a").copy(name = "Alpha push", cwd = keyA1.cwd)
-        val entryB = row(22, "env-b").copy(name = "Bravo task", cwd = keyB.cwd)
+        val entryA1 = row(11, "env-a").copy(cwd = keyA1.cwd)
+        val entryB = row(22, "env-b").copy(cwd = keyB.cwd)
         val environments = listOf(
             EnvironmentDescriptor(
                 environmentId = EnvironmentId("env-a"),
@@ -83,7 +110,7 @@ val sessionGroupRowsTest by testSuite {
                 keyB to SessionGroupRows(listOf(entryB), 0),
             ),
         )
-        val focus = SessionGroupFocus(keyB, entryB.rootAgentId)
+        val focus = SessionGroupFocus(keyB, entryB.agentId)
         val rows = sessionGroupRows(state, focus, environments)
         val envHeaders = rows.filterIsInstance<SessionGroupRow.EnvironmentHeader>()
         assertEquals(listOf("env-a", "env-b"), envHeaders.map { it.environmentId })
@@ -125,12 +152,12 @@ val sessionGroupRowsTest by testSuite {
     }
 
     test("tasksCatalogRows groups by status then environment, isolates collapse keys, and keeps duplicate folders distinct") {
-        val macRunning = row(1, "env-mac").copy(name = "Build Mac", cwd = "/Users/dev/BuildKodex", running = true)
-        val macRunning2 = row(2, "env-mac").copy(name = "Test Mac", cwd = "/Users/dev/Kodex", running = true)
-        val linuxRunning = row(3, "env-linux").copy(name = "Build Linux", cwd = "/home/dev/BuildKodex", running = true, offline = true)
-        val macIdle = row(4, "env-mac").copy(name = "Notes Mac", cwd = "/Users/dev/BuildKodex")
-        val revokedIdle = row(5, "env-old").copy(name = "Legacy", cwd = "/old/BuildKodex", offline = true)
-        val unboundIdle = row(6, "").copy(name = "Orphan", cwd = null)
+        val macRunning = row(1, "env-mac").copy(cwd = "/Users/dev/BuildKodex")
+        val macRunning2 = row(2, "env-mac").copy(cwd = "/Users/dev/Kodex")
+        val linuxRunning = row(3, "env-linux").copy(cwd = "/home/dev/BuildKodex")
+        val macIdle = row(4, "env-mac").copy(cwd = "/Users/dev/BuildKodex")
+        val revokedIdle = row(5, "env-old").copy(cwd = "/old/BuildKodex")
+        val unboundIdle = row(6, "").copy(cwd = null)
         val environments = listOf(
             EnvironmentDescriptor(
                 environmentId = EnvironmentId("env-mac"),
@@ -163,7 +190,7 @@ val sessionGroupRowsTest by testSuite {
             ),
         )
 
-        val rows = tasksCatalogRows(state, selected = linuxRunning.rootAgentId, environments = environments)
+        val rows = tasksCatalogRows(state, selected = linuxRunning.agentId, environments = environments)
         assertTrue(rows.filterIsInstance<SessionGroupRow.Header>().isEmpty(), "Tasks must not add cwd sub-group headers")
         val taskHeaders = rows.filterIsInstance<SessionGroupRow.TaskHeader>()
         assertEquals(listOf(3, 3), taskHeaders.map { it.count })
@@ -182,7 +209,7 @@ val sessionGroupRowsTest by testSuite {
         assertEquals("MacBook Pro", envHeaders[0].title)
         assertEquals(EnvironmentStatus.Online, envHeaders[0].environmentStatus)
         assertEquals(2, envHeaders[0].taskCount)
-        assertTrue(envHeaders[0].hasRunning)
+        assertEquals(listOf(macRunning.agentId, macRunning2.agentId), envHeaders[0].memberIds)
         assertEquals("ThinkPad Ubuntu", envHeaders[1].title)
         assertEquals(EnvironmentStatus.Offline, envHeaders[1].environmentStatus)
         assertEquals("Old Host", envHeaders[3].title)
@@ -191,38 +218,28 @@ val sessionGroupRowsTest by testSuite {
         assertEquals(null, envHeaders[4].environmentStatus)
 
         val entries = rows.filterIsInstance<SessionGroupRow.Entry>()
-        assertEquals(listOf(macRunning.rootAgentId, macRunning2.rootAgentId, linuxRunning.rootAgentId, macIdle.rootAgentId, revokedIdle.rootAgentId, unboundIdle.rootAgentId),
-            entries.map { it.entry.rootAgentId })
-        assertEquals(linuxRunning.rootAgentId, entries.single { it.selected }.entry.rootAgentId)
+        assertEquals(listOf(macRunning.agentId, macRunning2.agentId, linuxRunning.agentId, macIdle.agentId, revokedIdle.agentId, unboundIdle.agentId),
+            entries.map { it.agentId })
+        assertEquals(linuxRunning.agentId, entries.single { it.selected }.agentId)
 
         // Collapsing (Running, env-mac) hides only Mac's Running rows, leaving Mac's Idle row and Linux's Running row intact.
         val collapsed = tasksCatalogRows(
             state.copy(manualEnvironmentExpansion = mapOf(TaskEnvironmentKey(TaskSessionStatus.Running, "env-mac") to false)),
-            selected = linuxRunning.rootAgentId,
+            selected = linuxRunning.agentId,
             environments = environments,
         )
         val collapsedEnvHeaders = collapsed.filterIsInstance<SessionGroupRow.TaskEnvironmentHeader>()
         assertFalse(collapsedEnvHeaders.first { it.key == TaskEnvironmentKey(TaskSessionStatus.Running, "env-mac") }.expanded)
         assertTrue(collapsedEnvHeaders.first { it.key == TaskEnvironmentKey(TaskSessionStatus.Idle, "env-mac") }.expanded)
         assertEquals(
-            listOf(linuxRunning.rootAgentId, macIdle.rootAgentId, revokedIdle.rootAgentId, unboundIdle.rootAgentId),
-            collapsed.filterIsInstance<SessionGroupRow.Entry>().map { it.entry.rootAgentId },
+            listOf(linuxRunning.agentId, macIdle.agentId, revokedIdle.agentId, unboundIdle.agentId),
+            collapsed.filterIsInstance<SessionGroupRow.Entry>().map { it.agentId },
         )
     }
 }
 
 private fun row(id: Int, environmentId: String = "") = SessionCatalogRow(
-    rootAgentId = AgentId(id),
-    name = null,
-    cwd = null,
-    environmentId = environmentId,
-    lifecycle = SessionLifecycle.Active,
-    running = false,
-    hasPendingAsk = false,
-    hasError = false,
-    offline = false,
-    updatedAt = null,
-    createdAt = null,
+    AgentId(id), null, environmentId, SessionLifecycleKind.Active,
 )
 
 private fun group(

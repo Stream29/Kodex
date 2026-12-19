@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.sessioncatalog
 
+import io.github.stream29.kodex.app.ui.readSummary
+import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -71,16 +73,14 @@ import kotlinx.datetime.TimeZone
 public actual fun BoxScope.rememberMosaicSessionGroupsRenderer(
     columns: Int,
     modifier: Modifier,
-    deleteEnabled: (AgentId) -> Boolean,
     collapseOnEscape: Boolean,
     onOpenInteractiveOverlay: () -> Unit,
 ): MosaicSessionGroupsRenderer {
     val width = rememberUpdatedState(columns.coerceAtLeast(0))
     val panelModifier = rememberUpdatedState(modifier)
-    val canDelete = rememberUpdatedState(deleteEnabled)
     val openOverlay = rememberUpdatedState(onOpenInteractiveOverlay)
     return remember(this, collapseOnEscape) {
-        MosaicSessionGroupsRendererImpl(this, width, panelModifier, canDelete, collapseOnEscape) { openOverlay.value() }
+        MosaicSessionGroupsRendererImpl(this, width, panelModifier, collapseOnEscape) { openOverlay.value() }
     }
 }
 
@@ -88,7 +88,6 @@ private class MosaicSessionGroupsRendererImpl(
     private val host: BoxScope,
     private val columns: State<Int>,
     private val panelModifier: State<Modifier>,
-    private val canDelete: State<(AgentId) -> Boolean>,
     private val collapseOnEscape: Boolean,
     private val onOpenInteractiveOverlay: () -> Unit,
 ) : MosaicSessionGroupsRenderer {
@@ -127,14 +126,15 @@ private class MosaicSessionGroupsRendererImpl(
         val scheduled = rememberUpdatedState(showScheduled)
         val toggleArchived = rememberUpdatedState(onShowArchived)
         val toggleScheduled = rememberUpdatedState(onShowScheduled)
-        val hasVisibleRunning by remember(listState, rows) {
+        val reader = LocalAgentSummaryReader.current
+        val hasVisibleRunning by remember(listState, rows, reader) {
             derivedStateOf {
                 listState.layoutInfo.visibleItemsInfo.any { visible ->
                     when (val row = rows.getOrNull(visible.index)) {
                         is SessionGroupRow.EnvironmentHeader -> row.hasRunning && !row.expanded
-                        is SessionGroupRow.TaskEnvironmentHeader -> row.hasRunning && !row.expanded
+                        is SessionGroupRow.TaskEnvironmentHeader -> !row.expanded && row.memberIds.any { reader.readSummary(it)?.running == true }
                         is SessionGroupRow.Header -> row.hasRunning && !row.expanded
-                        is SessionGroupRow.Entry -> row.entry.running
+                        is SessionGroupRow.Entry -> reader.readSummary(row.agentId)?.running == true
                         else -> false
                     }
                 }
@@ -194,13 +194,14 @@ private class MosaicSessionGroupsRendererImpl(
                             SessionCatalogLoadingIndicator()
                         }
                         is SessionGroupRow.Entry -> {
-                            val frame = if (row.entry.running) runningFrame.value else RunningIndicatorFrames.first()
+                            val summary = readSummary(row.agentId)
+                            val frame = if (summary?.running == true) runningFrame.value else RunningIndicatorFrames.first()
                             val indent = if (row.taskStatus == null) SessionGroupIndent else SessionDirectoryIndent
-                            if (width <= indent + 2) {
+                            if (summary == null || width <= indent + 2) {
                                 Text("", modifier = Modifier.height(1))
                             } else {
                                 SessionCatalogRow(
-                                    entry = row.entry,
+                                    entry = CatalogPresentation(row, summary),
                                     maximumLabelColumns = width - indent - 2,
                                     runningIndicatorFrame = frame,
                                     indentColumns = indent,
@@ -284,6 +285,7 @@ private class MosaicSessionGroupsRendererImpl(
         onToggleTaskEnvironment: (TaskEnvironmentKey) -> Unit,
     ) {
         val colors = TuiTheme.colorScheme
+        val reader = LocalAgentSummaryReader.current
         val isWarning = row.environmentStatus == EnvironmentStatus.Offline ||
             row.environmentStatus == EnvironmentStatus.Revoked
         val statusSuffix = when (row.environmentStatus) {
@@ -298,8 +300,8 @@ private class MosaicSessionGroupsRendererImpl(
                 enabled = width > 0,
                 onClick = { onToggleTaskEnvironment(row.key) },
             ) { isFocused, hovered, pressed ->
-                val showSpinner = !row.expanded && row.hasRunning
-                val showError = !row.expanded && row.hasError
+                val showSpinner = !row.expanded && row.memberIds.any { reader.readSummary(it)?.running == true }
+                val showError = !row.expanded && row.memberIds.any { reader.readSummary(it)?.hasError == true }
                 val errorSuffix = if (showError) " [Error]" else ""
                 val label = (if (row.expanded) "▾ " else "▸ ") + runningIndicatorLabel(
                     name = row.title.visiblePathText() + statusSuffix + errorSuffix + countSuffix,
@@ -448,21 +450,20 @@ private class MosaicSessionGroupsRendererImpl(
     ) {
         val native = origin as MosaicCatalogOrigin
         entryMenu.Publish {
+            val summary = readSummary(row.agentId) ?: return@Publish
             if (native.isPlaced) key(native) {
                 val timeZone = TimeZone.currentSystemDefault()
                 with(host) {
                     SessionCatalogContextMenuPopup(
-                        entry = row.entry,
+                        entry = CatalogPresentation(row, summary),
                         anchor = native.anchor,
                         clickPosition = native.clickPosition,
-                        createdAt = row.entry.createdAt?.let { formatPopupTimestamp(it, timeZone) },
-                        updatedAt = row.entry.updatedAt?.let { formatPopupTimestamp(it, timeZone) },
+                        createdAt = summary.createdAt?.value?.let { formatPopupTimestamp(it, timeZone) },
+                        updatedAt = summary.updatedAt?.value?.let { formatPopupTimestamp(it, timeZone) },
                         onDismissRequest = onDismiss,
                         onRename = onRename,
-                        onDelete = onDelete?.let { delete ->
-                            { if (canDelete.value(row.entry.rootAgentId)) delete() }
-                        },
-                        deleteEnabled = deleteEnabled && canDelete.value(row.entry.rootAgentId),
+                        onDelete = onDelete,
+                        deleteEnabled = deleteEnabled,
                         onCopyId = onCopyId,
                         copyIdLabel = copyIdLabel,
                         onSetArchived = onSetArchived,
@@ -677,7 +678,7 @@ private fun SessionGroupRow.mosaicKey(): Any = when (this) {
     is SessionGroupRow.TaskEnvironmentHeader -> TaskEnvRowKey(key)
     is SessionGroupRow.Header -> CwdRowKey(GroupRowType.Header, key)
     is SessionGroupRow.LoadingEntries -> CwdRowKey(GroupRowType.LoadingEntries, key)
-    is SessionGroupRow.Entry -> entry.rootAgentId
+    is SessionGroupRow.Entry -> agentId
     is SessionGroupRow.Limit -> LimitRowKey(key, hiddenCount != null)
     is SessionGroupRow.IdleLimit -> IdleLimitRowKey(hiddenCount != null)
 }

@@ -13,7 +13,7 @@ import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
+import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.cli.components.RunningIndicatorFrames
 import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.components.TuiContextMenu
@@ -28,7 +28,7 @@ import io.github.stream29.kodex.cli.components.tuiPopupAnchor
 /** Row helper: primary click opens; secondary click/Menu/Shift-F10 supplies its exact anchor. */
 @Composable
 internal fun SessionCatalogRow(
-    entry: SessionCatalogRow,
+    entry: CatalogPresentation,
     maximumLabelColumns: Int,
     runningIndicatorFrame: String = RunningIndicatorFrames.first(),
     indentColumns: Int = 0,
@@ -65,7 +65,7 @@ internal fun SessionCatalogRow(
  */
 @Composable
 internal fun BoxScope.SessionCatalogContextMenuPopup(
-    entry: SessionCatalogRow,
+    entry: CatalogPresentation,
     anchor: TuiPopupAnchor,
     clickPosition: IntOffset?,
     onDismissRequest: () -> Unit,

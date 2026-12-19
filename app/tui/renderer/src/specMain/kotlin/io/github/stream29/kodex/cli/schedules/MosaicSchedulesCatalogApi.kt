@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.schedules
 
 import androidx.compose.runtime.Composable
 import com.jakewharton.mosaic.ui.BoxScope
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 
@@ -30,6 +29,5 @@ public expect fun BoxScope.rememberMosaicSchedulesSidebar(
     onCollapse: (() -> Unit)?,
     onFailure: (Throwable) -> Unit,
     onCopyId: ((String, String) -> Unit)? = null,
-    deleteEnabled: (AgentId) -> Boolean = { true },
     onOpenInteractiveOverlay: () -> Unit = {},
 ): MosaicSchedulesCatalogRenderer

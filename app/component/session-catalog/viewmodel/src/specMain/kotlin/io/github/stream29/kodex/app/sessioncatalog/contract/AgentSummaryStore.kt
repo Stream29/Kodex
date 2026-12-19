@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.StateFlow
 
 public interface AgentSummaryStore {
     public val summaries: StateFlow<Map<AgentId, AgentSummary>>
+    public fun subscribe(observer: (Map<AgentId, AgentSummary>) -> Unit): AutoCloseable
     public fun openTab(owner: Any, seed: AgentSummary): Unit
     public fun missing(owner: Any): Unit
     public fun closeTab(owner: Any): Unit
@@ -24,7 +25,7 @@ public interface AgentSummaryStore {
 /** Register immediately before I/O and close in finally. A closed ticket can never publish again. */
 public interface SummaryRead : AutoCloseable {
     public val startSeq: Long
-    public fun commit(rows: List<AgentSummary>, catalog: Any? = null, missing: Set<AgentId> = emptySet()): Set<AgentId>
+    public fun commit(rows: List<AgentSummary>, catalog: Any? = null, missing: Set<AgentId> = emptySet(), retained: Set<AgentId> = emptySet()): Set<AgentId>
 }
 
 public fun SubagentSummary.summary(lifecycle: SessionLifecycle? = null): AgentSummary = AgentSummary(

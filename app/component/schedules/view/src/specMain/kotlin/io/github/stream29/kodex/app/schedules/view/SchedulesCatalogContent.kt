@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.schedules.view
 
+import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
@@ -16,7 +17,7 @@ public interface SchedulesCatalogActions {
     public fun openSession(rootAgentId: AgentId)
     public fun renameSession(rootAgentId: AgentId)
     public fun deleteSession(rootAgentId: AgentId)
-    public fun sessionMenu(session: ScheduleSessionGroup, environmentName: String?): ScheduleSessionMenu
+    public fun sessionMenu(session: ScheduleSessionGroup, summary: AgentSummary, environmentName: String?, offline: Boolean): ScheduleSessionMenu
 }
 
 public data class ScheduleSessionMenu(
@@ -35,6 +36,8 @@ public data class ScheduleSessionMenuAction(
 /** Shared menu projection. Environment names come from inventory, never from a raw environment ID. */
 public expect fun scheduleSessionMenu(
     session: ScheduleSessionGroup,
+    summary: AgentSummary,
+    offline: Boolean,
     environmentName: String?,
     deleteEnabled: Boolean,
     onCopyId: ((text: String, toast: String) -> Unit)?,
@@ -49,6 +52,5 @@ public expect fun SchedulesCatalogContent(
     viewModel: SchedulesCatalogViewModel,
     onFailure: (Throwable) -> Unit,
     onCopyId: ((text: String, toast: String) -> Unit)? = null,
-    deleteEnabled: (AgentId) -> Boolean = { true },
     render: @Composable (SchedulesCatalogState, SchedulesCatalogActions) -> Unit,
 )

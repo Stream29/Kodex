@@ -17,6 +17,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
@@ -39,8 +40,9 @@ import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
-import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
+import io.github.stream29.kodex.app.sessioncatalog.contract.*
+import io.github.stream29.kodex.app.ui.readSummary
+import io.github.stream29.kodex.cli.sessioncatalog.CatalogPresentation
 import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
@@ -66,9 +68,9 @@ internal fun CatalogContextMenu(
     onSetArchived: ((AgentId, Boolean) -> Unit)?,
     onResume: ((AgentId) -> Unit)? = null,
 ) {
-    val entry = row.entry
+    val entry = CatalogPresentation(row, readSummary(row.agentId) ?: return)
     val graphical = origin as ComposeCatalogOrigin
-    fun isCurrent() = graphical.isPlaced && graphical.identity == entry.rootAgentId
+    fun isCurrent() = graphical.isPlaced && graphical.identity == entry.agentId
     val valid = isCurrent()
     restoration.Track(origin, graphical.fallback, LocalSidebarFocusRestoreAllowed.current,
         rowFocus = graphical.focus, isValid = ::isCurrent)
@@ -84,7 +86,7 @@ internal fun CatalogContextMenu(
             command()
         }
         val actions = sessionCatalogMenuActions(
-            row = row.entry,
+            row = entry,
             onRename = onRename,
             onDelete = onDelete,
             deleteEnabled = deleteEnabled,
@@ -98,8 +100,8 @@ internal fun CatalogContextMenu(
             val zone = TimeZone.currentSystemDefault()
             val lines = sessionCatalogMenuInformationLines(
                 row = entry,
-                createdAt = entry.createdAt?.let { formatPopupTimestamp(it, zone) },
-                updatedAt = entry.updatedAt?.let { formatPopupTimestamp(it, zone) },
+                createdAt = entry.summary.createdAt?.value?.let { formatPopupTimestamp(it, zone) },
+                updatedAt = entry.summary.updatedAt?.value?.let { formatPopupTimestamp(it, zone) },
             )
             lines.forEachIndexed { index, line ->
                 UiText(line, if (index == 0) UiTextRole.Title else UiTextRole.Supporting)
@@ -213,42 +215,42 @@ internal fun FocusRequester.requestMenuFocus(): Boolean =
 
 @Composable
 internal fun CatalogRow(
-    entry: SessionCatalogRow,
+    row: SessionGroupRow.Entry,
     fallback: FocusRequester,
     onOpen: () -> Unit,
-    selected: Boolean,
-    taskStatus: TaskSessionStatus?,
     onMenu: (SessionCatalogMenuOrigin) -> Unit,
 ) {
-    val time = entry.visibleUpdatedAt?.let { sidebarRelativeTime(it, Clock.System.now()) }
+    val summary = readSummary(row.agentId) ?: return
+    val entry = CatalogPresentation(row, summary)
+    val time = summary.visibleUpdatedAt()?.let { sidebarRelativeTime(it, Clock.System.now()) }
     SidebarMenuRow(
-        title = entry.title, identity = entry.rootAgentId, fallback = fallback, onOpen = onOpen,
-        selected = selected, onMenu = onMenu,
+        title = entry.title, identity = entry.agentId, fallback = fallback, onOpen = onOpen,
+        selected = row.selected, onMenu = onMenu,
         semantics = {
-            testTag = "session-catalog-row-${entry.rootAgentId}"
+            testTag = "session-catalog-row-${entry.agentId}"
             stateDescription = buildList {
-                if (entry.running) add("Running")
-                if (entry.hasPendingAsk) add("Awaiting reply")
-                if (entry.awaitingEvent) add("Awaiting event")
-                if (entry.hasError) add("Error")
+                if (summary.running == true) add("Running")
+                if (summary.hasPendingAsk == true) add("Awaiting reply")
+                if (summary.awaitingEvent == true) add("Awaiting event")
+                if (summary.hasError == true) add("Error")
                 if (entry.offline) add("Offline")
                 entry.completionLabel?.let(::add)
-                if (entry.archived) add("Archived")
-                if (entry.hasSchedule) add("Scheduled")
+                if (summary.archived) add("Archived")
+                if (summary.hasSchedule) add("Scheduled")
             }.joinToString("; ")
         },
     ) {
-        SidebarSessionTitle(entry.title, entry.running, time)
+        SidebarSessionTitle(entry.title, summary.running == true, time)
         SidebarCompletionLabel(entry.completionLabel, entry.completion)
         SidebarSessionStatus(
-            awaitingReply = entry.hasPendingAsk,
-            archived = entry.archived,
-            scheduled = entry.hasSchedule,
-            error = entry.hasError,
-            offline = taskStatus != null && entry.offline,
-            awaitingEvent = entry.awaitingEvent,
+            awaitingReply = summary.hasPendingAsk == true,
+            archived = summary.archived,
+            scheduled = summary.hasSchedule,
+            error = summary.hasError == true,
+            offline = row.taskStatus != null && entry.offline,
+            awaitingEvent = summary.awaitingEvent == true,
         )
-        if (taskStatus != null) TaskDirectoryContext(entry.cwd)
+        if (row.taskStatus != null) TaskDirectoryContext(summary.cwd?.value?.path ?: row.cwd)
     }
 }
 

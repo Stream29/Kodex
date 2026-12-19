@@ -98,7 +98,6 @@ public actual fun SessionTreeCliScreen(
     val currentNewLineKey by newLineKey.collectAsState()
     val sidebarConfiguration by sidebarSettings.state.collectAsState()
     val tabProjection = frame.tabs
-    val deleteEnabled: (AgentId) -> Boolean = { it !in tabProjection.runningRootAgentIds && viewModel.canDeleteOpenRoot(it) }
     val copyText: (String, String) -> Unit = { text, message ->
         print(terminalClipboardControlSequence(text))
         viewModel.toastHost?.show(message, FrontendToastSeverity.Info)
@@ -317,7 +316,6 @@ public actual fun SessionTreeCliScreen(
                 rememberMosaicSessionGroupsRenderer(
                     columns = (leftSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0),
                     modifier = Modifier,
-                    deleteEnabled = deleteEnabled,
                     collapseOnEscape = true,
                     onOpenInteractiveOverlay = { cancelSidebarResizes() },
                 )
@@ -326,7 +324,6 @@ public actual fun SessionTreeCliScreen(
                 rememberMosaicSessionGroupsRenderer(
                     columns = (rightSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0),
                     modifier = Modifier,
-                    deleteEnabled = { true },
                     collapseOnEscape = false,
                     onOpenInteractiveOverlay = { cancelSidebarResizes() },
                 )
@@ -339,7 +336,6 @@ public actual fun SessionTreeCliScreen(
                         onCollapse = { collapseWindow(ToolWindowSide.Left) },
                         onFailure = onOperationFailure,
                         onCopyId = copyText,
-                        deleteEnabled = deleteEnabled,
                         onOpenInteractiveOverlay = { cancelSidebarResizes() },
                     )
                 }
@@ -670,7 +666,6 @@ public actual fun SessionTreeCliScreen(
                 },
                 onOperationFailure = onOperationFailure,
                 onCopyText = copyText,
-                tabs = frame.tabs,
             )
             if (runtimeConfiguration != null) {
                 RuntimeConfigurationMenus(

@@ -20,7 +20,7 @@ public actual fun createTasksCatalogViewModel(
     scope: CoroutineScope, reads: SessionGroupReads, actions: SessionGroupActions,
 ): TasksCatalogViewModel = TasksCatalog(scope, reads, actions)
 
-private abstract class CatalogOwner(
+private abstract class CatalogActions(
     scope: CoroutineScope,
     protected val reads: SessionGroupReads,
     protected val actions: SessionGroupActions,
@@ -28,13 +28,15 @@ private abstract class CatalogOwner(
     private val owner = Job(scope.coroutineContext[Job])
     private val dispatcher = scope.coroutineContext.minusKey(Job)
     private val mounted = Mutex()
-    private val refresh = MutableStateFlow(0L)
-    private var lastFrame: CatalogFrame? = null
-    protected abstract fun row(rootAgentId: AgentId): SessionCatalogRow?
+    private var slot: ObservedQuerySlot<*, *>? = null
+    protected abstract fun contains(id: AgentId): Boolean
+    protected val store = actions.store
 
-    protected fun invalidate() = refresh.update { it + 1 }
+    init { owner.invokeOnCompletion { store.releaseCatalog(this) } }
 
-    protected suspend fun <T> owned(block: suspend () -> T): T = coroutineScope {
+    fun refresh() { slot?.refresh() }
+
+    protected suspend fun owned(block: suspend () -> Unit): Unit = coroutineScope {
         val binding = owner.invokeOnCompletion { cancel() }
         try {
             withContext(dispatcher) { owner.ensureActive(); block() }
@@ -43,71 +45,38 @@ private abstract class CatalogOwner(
         }
     }
 
-    /** Local choices supersede a read. G87 invalidations queue just the latest follow-up. */
-    protected suspend fun <Q> observe(
-        queries: Flow<Q>,
-        onFailure: (Throwable) -> Unit,
-        load: suspend (Q, CatalogEpoch) -> Unit,
+    protected suspend fun <Q : Any, R> observe(
+        queries: Flow<Q>, onFailure: (Throwable) -> Unit, load: suspend (Q, Long, R?) -> R,
     ): Unit = owned {
         mounted.withLock {
             coroutineScope {
-                val frame = MutableStateFlow(CatalogFrame(null))
-                launch(start = CoroutineStart.UNDISPATCHED) {
-                    var subscription: Job? = null
-                    refresh.collect {
-                        // A terminal source can be retried explicitly; live reconnect backoff stays in RPC.
-                        if (subscription?.isActive == true) return@collect
-                        subscription = launch(start = CoroutineStart.UNDISPATCHED) {
-                            report(onFailure) {
-                                val source = reads.unifiedSessionCatalogNonce()
-                                var replay = (source as? SharedFlow<Long>)?.replayCache?.lastOrNull()
-                                source.collect { revision ->
-                                    val next = lastFrame?.takeIf { it.revision == revision && revision == replay }
-                                        ?: CatalogFrame(revision)
-                                    replay = null
-                                    lastFrame = next
-                                    frame.value = next
-                                }
-                                error("Session catalog subscription ended unexpectedly (EOF)")
-                            }
-                            lastFrame = null
-                        }
-                    }
-                }
-                queries.distinctUntilChanged().collectLatest { query ->
-                    // A cold read need not wait for G87. Its first frame covers any subscription gap.
-                    combine(frame, refresh, ::CatalogEpoch).conflate().collect { epoch ->
-                        report(onFailure) { load(query, epoch) }
-                    }
-                }
+                slot = observeQuery(this, queries, reads.unifiedSessionCatalogNonce(),
+                    onFailure = { _, cause -> onFailure(cause) }, fetch = load)
+                try { awaitCancellation() } finally { slot?.close(); slot = null }
             }
         }
     }
 
-    override suspend fun open(rootAgentId: AgentId) = owned { row(rootAgentId)?.let { actions.open(it) }; Unit }
-    override suspend fun rename(rootAgentId: AgentId) = owned { row(rootAgentId)?.let { actions.rename(it) }; Unit }
-    protected suspend fun setArchivedRow(rootAgentId: AgentId, archived: Boolean): Unit = owned {
-        val row = row(rootAgentId)
-        if (row != null && !row.isChild &&
-            ((archived && row.lifecycle == SessionLifecycle.Active) || (!archived && row.lifecycle?.isArchived == true))
-        ) {
+    override suspend fun open(rootAgentId: AgentId) = owned { if (contains(rootAgentId)) actions.open(rootAgentId) }
+    override suspend fun rename(rootAgentId: AgentId) = owned { if (contains(rootAgentId)) actions.rename(rootAgentId) }
+    suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) = owned {
+        val lifecycle = store.summaries.value[rootAgentId]?.lifecycle?.value
+        if (contains(rootAgentId) && (if (archived) lifecycle == SessionLifecycle.Active else lifecycle?.isArchived == true)) {
             actions.setArchived(rootAgentId, archived)
         }
     }
     override suspend fun requestDelete(rootAgentId: AgentId) = owned {
-        row(rootAgentId)?.takeIf { canDeleteSession(it.running) }?.let { actions.requestDelete(it) }; Unit
+        if (contains(rootAgentId) && store.summaries.value[rootAgentId]?.running == false) actions.requestDelete(rootAgentId)
     }
     override fun close() = owner.cancel()
 }
 
 private class GroupedCatalog(scope: CoroutineScope, reads: SessionGroupReads, actions: SessionGroupActions) :
-    CatalogOwner(scope, reads, actions), SessionGroupsViewModel {
+    CatalogActions(scope, reads, actions), SessionGroupsViewModel {
     private val model = MutableStateFlow(SessionGroupsState())
-    private var loaded: LoadedGroups? = null
     override val state = model.asStateFlow()
     override val environments = reads.environments
 
-    override fun refresh() = invalidate()
     override fun setShowArchived(enabled: Boolean) = model.update {
         it.copy(showArchived = enabled)
     }
@@ -132,7 +101,6 @@ private class GroupedCatalog(scope: CoroutineScope, reads: SessionGroupReads, ac
         it.copy(pageLimits = it.pageLimits + (key to nextPageLimit(it.pageLimit(key))))
     }
     override fun showLess(key: SessionGroupKey) = model.update { it.copy(pageLimits = it.pageLimits - key) }
-    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) = setArchivedRow(rootAgentId, archived)
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) = owned {
         val target = environmentId?.takeIf(String::isNotBlank)
         val status = environments.value.firstOrNull { it.environmentId.value == target }?.status
@@ -141,34 +109,43 @@ private class GroupedCatalog(scope: CoroutineScope, reads: SessionGroupReads, ac
         }
         actions.requestNewSession(target, cwd)
     }
-    override fun row(rootAgentId: AgentId): SessionCatalogRow? {
+    override fun contains(id: AgentId): Boolean {
         val snapshot = state.value
         return snapshot.visibleGroups.orEmpty().asSequence().flatMap { snapshot.visibleEntries(it.key) }
-            .find { it.rootAgentId == rootAgentId }
+            .any { it.agentId == id }
     }
 
     override suspend fun observeGroups(focus: Flow<SessionGroupFocus?>, onFailure: (Throwable) -> Unit) {
         val latestFocusKey = MutableStateFlow<SessionGroupKey?>(null)
         val focusKeys = focus.map { it?.key }.distinctUntilChanged().onEach { latestFocusKey.value = it }
-        observe(combine(state, focusKeys) { snapshot, focusKey -> snapshot.query(focusKey) }, {
+        observe<CatalogReadQuery.View, LoadedGroups?>(combine(state, focusKeys) { snapshot, focusKey -> snapshot.query(focusKey) }, {
             model.update { state -> state.copy(failure = it) }
             onFailure(it)
-        }) { query, epoch ->
-            val next = loadGroups(query, epoch)
-            currentCoroutineContext().ensureActive()
-            val pages = next.pages.mapValues { it.value.rows }
-            model.update { current ->
-                if (current.query(latestFocusKey.value) != query) current
-                else current.copy(groups = next.groups, pages = pages, failure = null)
+        }) { query, epoch, cache: LoadedGroups? ->
+            val previous = cache?.takeIf {
+                it.epoch == epoch && it.query.showArchived == query.showArchived && it.query.showScheduled == query.showScheduled
             }
-            loaded = next
+            store.beginRead().use { read ->
+                val fresh = mutableListOf<AgentSummary>()
+                val next = loadGroups(query, epoch, previous, fresh)
+                currentCoroutineContext().ensureActive()
+                if (model.value.query(latestFocusKey.value) != query) return@use cache
+                val pages = next.pages.mapValues { it.value.rows }
+                val members = pages.values.flatMapTo(mutableSetOf()) { page -> page.entries.map { it.agentId } }
+                read.commit(fresh, this, retained = members)
+                model.update { it.copy(groups = next.groups, pages = pages, failure = null) }
+                next
+            }
         }
     }
 
-    private suspend fun loadGroups(query: CatalogReadQuery.View, epoch: CatalogEpoch): LoadedGroups {
-        val previous = loaded?.takeIf {
-            it.epoch == epoch && it.query.showArchived == query.showArchived &&
-                it.query.showScheduled == query.showScheduled
+    private suspend fun loadGroups(
+        query: CatalogReadQuery.View, epoch: Long, previous: LoadedGroups?, fresh: MutableList<AgentSummary>,
+    ): LoadedGroups {
+        fun UnifiedSessionGroupPage.loaded(key: Key, limit: Int): LoadedGroupPage {
+            check(environmentId == key.environmentId && entries.all { it.environmentId == key.environmentId && it.cwd == key.cwd })
+            entries.mapTo(fresh) { it.summary() }
+            return LoadedGroupPage(limit, SessionGroupRows(entries.map { it.index() }, hiddenCount))
         }
         if (previous != null) {
             val limits = query.expandedLimits(previous.groups)
@@ -193,30 +170,20 @@ private class GroupedCatalog(scope: CoroutineScope, reads: SessionGroupReads, ac
     }
 }
 
-private class CatalogFrame(val revision: Long?)
-private data class CatalogEpoch(val frame: CatalogFrame, val refresh: Long)
-
 private data class LoadedGroupPage(val limit: Int, val rows: SessionGroupRows)
 
 private data class LoadedGroups(
-    val epoch: CatalogEpoch,
+    val epoch: Long,
     val query: CatalogReadQuery.View,
     val groups: List<UnifiedSessionGroupSummary>,
     val pages: Map<SessionGroupKey, LoadedGroupPage>,
 )
 
-private fun UnifiedSessionGroupPage.loaded(key: Key, limit: Int): LoadedGroupPage {
-    check(environmentId == key.environmentId && entries.all { it.environmentId == key.environmentId && it.cwd == key.cwd })
-    return LoadedGroupPage(limit, SessionGroupRows(entries.map { it.toCatalogRow() }, hiddenCount))
-}
-
 private class TasksCatalog(scope: CoroutineScope, reads: SessionGroupReads, actions: SessionGroupActions) :
-    CatalogOwner(scope, reads, actions), TasksCatalogViewModel {
+    CatalogActions(scope, reads, actions), TasksCatalogViewModel {
     private val model = MutableStateFlow(TasksCatalogState())
-    private var loaded: Pair<UnifiedTasksQuery, CatalogEpoch>? = null
     override val state = model.asStateFlow()
     override val environments = reads.environments
-    override fun refresh() = invalidate()
     override fun setShowArchived(enabled: Boolean) = model.update {
         it.copy(showArchived = enabled)
     }
@@ -228,25 +195,30 @@ private class TasksCatalog(scope: CoroutineScope, reads: SessionGroupReads, acti
     override fun toggleEnvironment(key: TaskEnvironmentKey) = model.update {
         it.copy(manualEnvironmentExpansion = it.manualEnvironmentExpansion + (key to !it.isEnvironmentExpanded(key)))
     }
-    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) = setArchivedRow(rootAgentId, archived)
-    override fun row(rootAgentId: AgentId) = state.value.groups.orEmpty().asSequence().flatMap { it.rows }.find { it.rootAgentId == rootAgentId }
+    override fun contains(id: AgentId): Boolean {
+        val current = state.value
+        return current.groups.orEmpty().any { group ->
+            group.rows.any { it.agentId == id && current.isEnvironmentExpanded(TaskEnvironmentKey(group.status, it.environmentId)) }
+        }
+    }
     override suspend fun observeTasks(onFailure: (Throwable) -> Unit) =
         observe(state.map { it.query() }, {
             model.update { state -> state.copy(failure = it) }
             onFailure(it)
-        }) { query, epoch ->
-            if (loaded == (query to epoch) && state.value.failure == null) return@observe
-            val snapshot = reads.listTaskSessions(query)
-            val entries = snapshot.entries.groupBy { it.taskStatus }
-            val groups = TaskSessionStatus.entries.map { status ->
-                TaskSessionGroup(status, entries[status].orEmpty().map { it.toCatalogRow() })
+        }) { query, epoch, previous: Pair<UnifiedTasksQuery, Long>? ->
+            if (previous != (query to epoch) || state.value.failure != null) store.beginRead().use { read ->
+                val snapshot = reads.listTaskSessions(query)
+                currentCoroutineContext().ensureActive()
+                if (model.value.query() == query) {
+                    val entries = snapshot.entries.groupBy { it.taskStatus }
+                    val groups = TaskSessionStatus.entries.map { status ->
+                        TaskSessionGroup(status, entries[status].orEmpty().map { it.index() })
+                    }
+                    read.commit(snapshot.entries.map { it.summary() }, this)
+                    model.update { it.copy(groups = groups, hiddenIdleCount = snapshot.hiddenIdleCount, failure = null) }
+                }
             }
-            currentCoroutineContext().ensureActive()
-            model.update { current ->
-                if (current.query() == query) current.copy(groups = groups, hiddenIdleCount = snapshot.hiddenIdleCount, failure = null)
-                else current
-            }
-            if (state.value.query() == query) loaded = query to epoch
+            query to epoch
         }
 }
 
@@ -256,31 +228,4 @@ private fun TasksCatalogState.query() = UnifiedTasksQuery(
 
 private fun nextPageLimit(limit: Int): Int = limit.coerceAtMost(Int.MAX_VALUE - 25) + 25
 
-private fun UnifiedSessionEntry.toCatalogRow() =
-    SessionCatalogRow(
-        rootAgentId = rootAgentId,
-        name = name,
-        cwd = cwd,
-        environmentId = environmentId,
-        lifecycle = lifecycle,
-        running = running,
-        hasPendingAsk = hasPendingAsk,
-        awaitingEvent = awaitingEvent,
-        hasError = hasError,
-        offline = !environmentOnline,
-        updatedAt = updatedAt,
-        createdAt = createdAt,
-        runnerKind = runnerKind,
-        clientConfigId = clientConfigId,
-    )
-
-private suspend inline fun report(onFailure: (Throwable) -> Unit, work: () -> Unit) {
-    try {
-        work()
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (failure: Exception) {
-        currentCoroutineContext().ensureActive()
-        onFailure(failure)
-    }
-}
+private fun UnifiedSessionEntry.index() = SessionCatalogRow(rootAgentId, cwd, environmentId, lifecycle.kind)

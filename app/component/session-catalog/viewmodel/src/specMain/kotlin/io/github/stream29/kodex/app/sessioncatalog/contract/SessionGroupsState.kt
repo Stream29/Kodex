@@ -1,12 +1,10 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Instant
 
@@ -26,10 +24,6 @@ public val UnifiedSessionGroupSummary.latestUpdatedAt: Instant?
 
 public expect fun defaultSessionCatalogEnvironmentsState(): StateFlow<List<EnvironmentDescriptor>>
 
-/** `running` is runtime turn activity, not the display group or environment's reachability. */
-@Suppress("NOTHING_TO_INLINE")
-public inline fun canDeleteSession(running: Boolean): Boolean = !running
-
 /** A global/unbound directory action has no environment constraint; a named target must be online. */
 @Suppress("NOTHING_TO_INLINE")
 public inline fun canStartSessionIn(environmentId: String?, status: EnvironmentStatus?): Boolean =
@@ -43,52 +37,18 @@ public interface SessionGroupReads {
      * G87 frame revisions. The shared RPC source assigns each reconnect a fresh revision,
      * even when its initial wire nonce repeats. Replayed revisions identify covered reads.
      */
-    public fun unifiedSessionCatalogNonce(): Flow<Long>
+    public fun unifiedSessionCatalogNonce(): SharedFlow<Long>
     public suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult
     public suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot
 }
 
-/** Common row data; runtime identity is used for commands, not for presentation. */
+/** Structural index only. The lifecycle partition belongs to this query, not to command admission. */
 public data class SessionCatalogRow(
-    public val rootAgentId: AgentId,
-    public val name: String?,
+    public val agentId: AgentId,
     public val cwd: String?,
     public val environmentId: String,
-    public val lifecycle: SessionLifecycle? = SessionLifecycle.Active,
-    public val running: Boolean,
-    public val hasPendingAsk: Boolean,
-    public val awaitingEvent: Boolean = false,
-    public val hasError: Boolean = false,
-    public val offline: Boolean,
-    public val updatedAt: Instant?,
-    public val createdAt: Instant?,
-    public val runnerKind: SessionRunnerKind = SessionRunnerKind.Responses,
-    public val clientConfigId: String? = null,
-    public val environmentDisplayName: String? = null,
-    public val completion: AgentStateValue.Completed? = null,
-    public val isChild: Boolean = false,
-) {
-    init {
-        require(!isChild || lifecycle == null) {
-            "Subagent SessionCatalogRow cannot carry SessionLifecycle."
-        }
-    }
-
-    public val archived: Boolean get() = !isChild && lifecycle?.isArchived == true
-    public val hasSchedule: Boolean get() = !isChild && lifecycle?.isScheduled == true
-    public val completionLabel: String? get() = when (completion) {
-        AgentStateValue.Completed.Success -> "Completed"
-        is AgentStateValue.Completed.Failure -> "Failed"
-        null -> null
-    }
-    /** For display only. Actions and keys must use [rootAgentId]. */
-    public val displayId: Int get() = rootAgentId.value
-    public val title: String get() = name?.takeIf { it.isNotBlank() } ?: if (isChild) "Agent #$displayId" else "Session $displayId"
-    /** Row-only display projection: hides relative updated time while the session is running. */
-    public val visibleUpdatedAt: Instant? get() = if (running) null else updatedAt
-    public val environmentDisplayLabel: String
-        get() = environmentDisplayName?.takeIf(String::isNotBlank) ?: "Unknown"
-}
+    public val lifecycleKind: SessionLifecycleKind?,
+)
 
 public data class SessionGroupFocus(public val key: SessionGroupKey?, public val rootAgentId: AgentId)
 
@@ -134,7 +94,7 @@ public data class SessionGroupsState(
     public fun visibleEntries(key: SessionGroupKey): List<SessionCatalogRow> {
         if (key !in visibleKeys) return emptyList()
         return pages[key]?.entries.orEmpty().asSequence()
-            .filter { it.lifecycle != null && isLifecycleVisible(it.lifecycle.kind) }
+            .filter { it.lifecycleKind?.let(::isLifecycleVisible) == true }
             .take(pageLimit(key)).toList()
     }
 }

@@ -1,9 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
-import io.github.stream29.kodex.app.ui.AgentSummaryReader
 import androidx.compose.runtime.*
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
@@ -26,7 +23,6 @@ public actual fun <T : Any> applicationHistoryWidgetStateFor(
 /** Retains renderer keys by exact child; an observed departure retires its key before readmission. */
 @Composable
 public actual fun collectApplicationTabBar(navigation: ApplicationNavigationState): ApplicationTabBarProjection {
-    val reader = LocalAgentSummaryReader.current
     val identities = remember { SessionTabKeys<AgentTabViewModel>() }.identify(navigation.tabs)
     val tabs = identities.map { (target, identity) ->
         key(identity) { SessionTabRenderState(target, target.agent.collectAsState().value, identity) }
@@ -35,19 +31,13 @@ public actual fun collectApplicationTabBar(navigation: ApplicationNavigationStat
         tabs.map { SessionTabPresentation(it.identity, it.target.agentId) },
         tabs.firstOrNull { it.target === navigation.selectedTab }?.identity,
     )
-    return ApplicationTabProjection(tabs, state, reader)
+    return ApplicationTabProjection(tabs, state)
 }
 
 private class ApplicationTabProjection(
     override val tabs: List<SessionTabRenderState>,
     override val state: SessionTabBarState,
-    private val reader: AgentSummaryReader,
 ) : ApplicationTabBarProjection {
-    override val runningRootAgentIds: Set<AgentId>
-        get() = tabs.mapNotNullTo(mutableSetOf()) {
-            reader.readSummary(it.target.agentId)?.takeIf { row -> row.running != false }?.rootAgentId
-        }
-
     override fun targetFor(identity: SessionTabIdentity): AgentTabViewModel? =
         tabs.firstOrNull { it.identity == identity }?.target
 }

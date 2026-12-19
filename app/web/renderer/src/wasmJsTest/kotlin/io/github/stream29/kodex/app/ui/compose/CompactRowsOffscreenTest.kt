@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.ui.compose
 
+import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
+import io.github.stream29.kodex.app.schedules.view.scheduleSessionMenu
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -25,7 +27,10 @@ import io.github.stream29.kodex.app.agent.contract.HistoryIndexWindow
 import io.github.stream29.kodex.app.application.contract.EnvironmentDirectoryState
 import io.github.stream29.kodex.app.application.contract.EnvironmentFilesLocation
 import io.github.stream29.kodex.app.application.contract.EnvironmentFilesState
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.Known
+import io.github.stream29.kodex.app.ui.AgentSummaryReader
+import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.ui.BrowserDensity
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexRowPosition
@@ -55,18 +60,16 @@ private class FakeHistoryIndexViewModel(window: HistoryIndexWindow) : HistoryInd
     override fun close(): Unit = Unit
 }
 
-private fun sampleCatalogRow(id: Int, name: String, cwd: String? = "/work/project"): SessionCatalogRow =
-    SessionCatalogRow(
-        rootAgentId = AgentId(id),
-        name = name,
-        cwd = cwd,
-        environmentId = "env-1",
-        running = false,
-        hasPendingAsk = false,
-        offline = false,
-        updatedAt = null,
-        createdAt = null,
-    )
+private val sampleSummaries = AgentSummaryReader { id ->
+    val title = when (id.value) {
+        1 -> "Session one"
+        2 -> "Session two"
+        11 -> "Build density fix"
+        12 -> "Verify anchors"
+        else -> "Scaled task row"
+    }
+    AgentSummary(id, id, Known(null), Known(title), running = false, online = true)
+}
 
 private fun sampleFilesState(): EnvironmentFilesState = EnvironmentFilesState(
     location = EnvironmentFilesLocation("env-1", "Local", "/work"),
@@ -92,6 +95,16 @@ private fun assertHeightNear(expected: Float, actual: Float, label: String, tole
 }
 
 val compactRowsOffscreenTest by testSuite {
+    test("schedule menu masks completion and uses the shared summary") {
+        val id = AgentId(16)
+        val row = ScheduleSessionGroup(id, true, emptyList())
+        val summary = AgentSummary(id, id, Known(null), Known("Scheduled root"), running = false,
+            durablePosition = io.github.stream29.kodex.rpc.models.AgentStateValue.Completed.Success)
+        val menu = scheduleSessionMenu(row, summary, false, "Local", true, null, {}, {}, {})
+        kotlin.test.assertEquals("Scheduled root", menu.lines.first())
+        kotlin.test.assertFalse(menu.lines.any { "Completed" in it })
+    }
+
     test("buttons, menus, and collapsible tools follow desktop and relaxed density without shrinking larger targets") {
         val heightsByProfile = mutableMapOf<BrowserDensity, Map<String, Rect>>()
         for (profile in listOf(BrowserDensity.Desktop, BrowserDensity.Relaxed)) {
@@ -179,14 +192,14 @@ val compactRowsOffscreenTest by testSuite {
             ),
             SessionGroupRow.Entry(
                 cwd = "/work/project",
-                entry = sampleCatalogRow(1, "Session one"),
+                agentId = AgentId(1),
                 selected = false,
                 environmentId = "env-1",
                 taskStatus = null,
             ),
             SessionGroupRow.Entry(
                 cwd = "/work/project",
-                entry = sampleCatalogRow(2, "Session two"),
+                agentId = AgentId(2),
                 selected = true,
                 environmentId = "env-1",
                 taskStatus = null,
@@ -200,19 +213,18 @@ val compactRowsOffscreenTest by testSuite {
                 title = "Local",
                 environmentStatus = EnvironmentStatus.Online,
                 expanded = true,
-                hasRunning = false,
-                taskCount = 2,
+                memberIds = listOf(AgentId(11), AgentId(12)),
             ),
             SessionGroupRow.Entry(
                 cwd = "/work/project",
-                entry = sampleCatalogRow(11, "Build density fix"),
+                agentId = AgentId(11),
                 selected = false,
                 environmentId = "env-1",
                 taskStatus = TaskSessionStatus.Running,
             ),
             SessionGroupRow.Entry(
                 cwd = "/work/project",
-                entry = sampleCatalogRow(12, "Verify anchors"),
+                agentId = AgentId(12),
                 selected = false,
                 environmentId = "env-1",
                 taskStatus = TaskSessionStatus.Running,
@@ -227,7 +239,7 @@ val compactRowsOffscreenTest by testSuite {
                 val sessionsRenderer = rememberComposeSessionGroupsRenderer()
                 val tasksRenderer = rememberComposeSessionGroupsRenderer()
                 Column {
-                    CompositionLocalProvider(LocalCompactRowBoundsObserver provides { key, rect -> sessionBounds[key] = rect }) {
+                    CompositionLocalProvider(LocalAgentSummaryReader provides sampleSummaries, LocalCompactRowBoundsObserver provides { key, rect -> sessionBounds[key] = rect }) {
                         Box(Modifier.width(300.dp).height(300.dp)) {
                             sessionsRenderer.Panel(
                                 rows = sessionsRows,
@@ -252,7 +264,7 @@ val compactRowsOffscreenTest by testSuite {
                             )
                         }
                     }
-                    CompositionLocalProvider(LocalCompactRowBoundsObserver provides { key, rect -> taskBounds[key] = rect }) {
+                    CompositionLocalProvider(LocalAgentSummaryReader provides sampleSummaries, LocalCompactRowBoundsObserver provides { key, rect -> taskBounds[key] = rect }) {
                         Box(Modifier.width(300.dp).height(340.dp)) {
                             tasksRenderer.Panel(
                                 rows = tasksRows,
@@ -323,7 +335,7 @@ val compactRowsOffscreenTest by testSuite {
             val viewModel = FakeHistoryIndexViewModel(window)
             renderOffscreen(density = Density(1f), profile = profile, width = 700, height = 700) {
                 val historyIndexRenderer = rememberComposeHistoryIndexRenderer()
-                CompositionLocalProvider(LocalCompactRowBoundsObserver provides { key, rect -> observed[key] = rect }) {
+                CompositionLocalProvider(LocalAgentSummaryReader provides sampleSummaries, LocalCompactRowBoundsObserver provides { key, rect -> observed[key] = rect }) {
                     Column {
                         Box(Modifier.width(300.dp).height(220.dp)) {
                             historyIndexRenderer.List(viewModel, window, parentRowCount = 0) { scope ->
@@ -388,7 +400,7 @@ val compactRowsOffscreenTest by testSuite {
         val filesState = sampleFilesState()
         val taskEntry = SessionGroupRow.Entry(
             cwd = "/work/project",
-            entry = sampleCatalogRow(21, "Scaled task row"),
+            agentId = AgentId(21),
             selected = false,
             environmentId = "env-1",
             taskStatus = TaskSessionStatus.Running,
@@ -397,7 +409,7 @@ val compactRowsOffscreenTest by testSuite {
             renderOffscreen(density = Density(1f, fontScale), profile = BrowserDensity.Desktop, width = 600, height = 900) {
                 val historyRenderer = rememberComposeHistoryItemRenderer()
                 val groupsRenderer = rememberComposeSessionGroupsRenderer()
-                CompositionLocalProvider(LocalCompactRowBoundsObserver provides { key, rect -> target[key] = rect }) {
+                CompositionLocalProvider(LocalAgentSummaryReader provides sampleSummaries, LocalCompactRowBoundsObserver provides { key, rect -> target[key] = rect }) {
                     Column(Modifier.width(340.dp)) {
                         CompactTextButton(
                             onClick = {},

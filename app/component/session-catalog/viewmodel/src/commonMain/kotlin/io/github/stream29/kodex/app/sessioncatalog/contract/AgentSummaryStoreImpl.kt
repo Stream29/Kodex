@@ -74,6 +74,20 @@ internal class MemorySummaries : AgentSummaryStore {
     private val table = MutableStateFlow<Map<AgentId, AgentSummary>>(emptyMap())
     override val summaries = table.asStateFlow()
 
+    private val observers = mutableSetOf<(Map<AgentId, AgentSummary>) -> Unit>()
+
+    override fun subscribe(observer: (Map<AgentId, AgentSummary>) -> Unit): AutoCloseable = synchronized(lock) {
+        observer(table.value)
+        observers.add(observer)
+        AutoCloseable { synchronized(lock) { observers.remove(observer) } }
+    }
+
+    private fun publish(next: Map<AgentId, AgentSummary>) {
+        if (table.value == next) return
+        observers.forEach { it(next) }
+        table.value = next
+    }
+
     private fun publish() {
         // Missing handles still own their title. Only direct parents are implicit owners.
         val retained = buildSet {
@@ -82,7 +96,7 @@ internal class MemorySummaries : AgentSummaryStore {
             catalogs.values.forEach { addAll(it) }
         }
         slots.keys.retainAll(retained)
-        table.value = slots.mapValues { it.value.effective() }
+        publish(slots.mapValues { it.value.effective() })
     }
 
     override fun openTab(owner: Any, seed: AgentSummary) = synchronized(lock) {
@@ -125,7 +139,7 @@ internal class MemorySummaries : AgentSummaryStore {
         if (last != next) {
             slot.overlay = next
             val effective = slot.effective()
-            if (table.value[fields.agentId] != effective) table.value = table.value + (fields.agentId to effective)
+            if (table.value[fields.agentId] != effective) publish(table.value + (fields.agentId to effective))
         }
     }
 
@@ -162,7 +176,7 @@ internal class MemorySummaries : AgentSummaryStore {
         inFlight.add(seq)
         object : SummaryRead {
             override val startSeq = seq
-            override fun commit(rows: List<AgentSummary>, catalog: Any?, missing: Set<AgentId>): Set<AgentId> = synchronized(lock) {
+            override fun commit(rows: List<AgentSummary>, catalog: Any?, missing: Set<AgentId>, retained: Set<AgentId>): Set<AgentId> = synchronized(lock) {
                 if (seq !in inFlight) return@synchronized emptySet<AgentId>()
                 val accepted = mutableSetOf<AgentId>()
                 for (row in rows) {
@@ -173,7 +187,10 @@ internal class MemorySummaries : AgentSummaryStore {
                     slot.merge(row, seq)
                     accepted += id
                 }
-                if (catalog != null) catalogs[catalog] = accepted
+                if (catalog != null) {
+                    val reused = catalogs[catalog].orEmpty().intersect(retained)
+                    catalogs[catalog] = accepted + reused
+                }
                 publish()
                 accepted
             }

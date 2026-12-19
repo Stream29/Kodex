@@ -6,14 +6,14 @@ import com.jakewharton.mosaic.text.buildAnnotatedString
 import com.jakewharton.mosaic.text.withStyle
 import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.TextStyle
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
+import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.cli.components.RunningIndicatorFrames
 import io.github.stream29.kodex.cli.components.ellipsizeToTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 import kotlin.time.Clock
 import kotlin.time.Instant
 
-internal fun SessionCatalogRow.sessionBrowserLabel(
+internal fun CatalogPresentation.sessionBrowserLabel(
     maximumColumns: Int,
     now: Instant = Clock.System.now(),
     runningFrame: String = RunningIndicatorFrames.first(),
@@ -21,18 +21,18 @@ internal fun SessionCatalogRow.sessionBrowserLabel(
     errorColor: Color = Color.Unspecified,
 ): AnnotatedString {
     val badges = buildList {
-        if (hasPendingAsk) add("[Awaiting reply]")
-        if (awaitingEvent) add("[Awaiting event]")
-        if (hasError) add("[Error]")
+        if (summary.hasPendingAsk == true) add("[Awaiting reply]")
+        if (summary.awaitingEvent == true) add("[Awaiting event]")
+        if (summary.hasError == true) add("[Error]")
         completionLabel?.let { add("[$it]") }
-        if (archived) add("[Archived]")
-        if (hasSchedule) add("[Scheduled]")
+        if (summary.archived) add("[Archived]")
+        if (summary.hasSchedule) add("[Scheduled]")
     }
-    val runningPrefix = if (running) runningFrame else ""
+    val runningPrefix = if (summary.running == true) runningFrame else ""
     val badgePrefix = if (badges.isEmpty()) "" else badges.joinToString(" ") + " "
     val label = runningPrefix + badgePrefix + title.visiblePathText()
-    val envPart = if (showEnvironmentTag) " [$environmentDisplayLabel]" else ""
-    val timePart = visibleUpdatedAt?.relativeTimeFrom(now)?.let { " $it" }.orEmpty()
+    val envPart = if (showEnvironmentTag) " [${row.environmentLabel ?: "Unknown"}]" else ""
+    val timePart = summary.visibleUpdatedAt()?.relativeTimeFrom(now)?.let { " $it" }.orEmpty()
     val offlinePart = if (offline) " (Offline)" else ""
     val metadata = envPart + timePart
     // Reserve room for the offline marker before optional metadata, never at the expense of the title.

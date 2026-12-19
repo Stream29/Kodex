@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.cli.schedules
 
+import io.github.stream29.kodex.app.ui.readSummary
+import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -47,28 +51,25 @@ public actual fun BoxScope.rememberMosaicSchedulesSidebar(
     onCollapse: (() -> Unit)?,
     onFailure: (Throwable) -> Unit,
     onCopyId: ((String, String) -> Unit)?,
-    deleteEnabled: (AgentId) -> Boolean,
     onOpenInteractiveOverlay: () -> Unit,
 ): MosaicSchedulesCatalogRenderer {
     val report = rememberUpdatedState(onFailure)
     val collapse = rememberUpdatedState(onCollapse)
     val labels = remember(environments) {
-        environments.associate { it.environmentId.value to it.displayName }
+        environments.associateBy { it.environmentId.value }
     }
     val names = rememberUpdatedState(labels)
     val copy = rememberUpdatedState(onCopyId)
-    val canDelete = rememberUpdatedState(deleteEnabled)
     val openOverlay = rememberUpdatedState(onOpenInteractiveOverlay)
-    return remember(this, viewModel) { SchedulesRenderer(this, viewModel, names, collapse, copy, canDelete, openOverlay) { report.value(it) } }
+    return remember(this, viewModel) { SchedulesRenderer(this, viewModel, names, collapse, copy, openOverlay) { report.value(it) } }
 }
 
 private class SchedulesRenderer(
     private val host: BoxScope,
     private val model: SchedulesCatalogViewModel,
-    private val environmentLabels: State<Map<String, String>>,
+    private val inventory: State<Map<String, EnvironmentDescriptor>>,
     private val collapse: State<(() -> Unit)?>,
     private val copy: State<((String, String) -> Unit)?>,
-    private val deleteEnabled: State<(AgentId) -> Boolean>,
     private val openOverlay: State<() -> Unit>,
     private val onFailure: (Throwable) -> Unit,
 ) : MosaicSchedulesCatalogRenderer {
@@ -82,7 +83,6 @@ private class SchedulesRenderer(
         SchedulesCatalogContent(
             model, onFailure,
             onCopyId = copy.value,
-            deleteEnabled = deleteEnabled.value,
         ) { state, actions ->
             val list = rememberLazyListState()
             val collapsedEnvironments = remember { mutableStateMapOf<String, Unit>() }
@@ -143,22 +143,23 @@ private class SchedulesRenderer(
                             for (session in directory.sessions) {
                                 val sessionTarget = ScheduleRowTarget.Session(session.rootAgentId)
                                 item(key = sessionTarget) {
+                                    val summary = readSummary(session.rootAgentId) ?: return@item
                                     val disclosure = if (session.expanded) "▾" else "▸ (${session.scheduleCount})"
-                                    val frame by rememberRunningIndicatorFrame(session.running)
+                                    val frame by rememberRunningIndicatorFrame(summary.running == true)
                                     ScheduleSidebarRow(
                                         columns, depth = 2,
-                                        title = runningIndicatorLabel(session.title.visiblePathText(), session.running, frame),
+                                        title = runningIndicatorLabel(summary.displayTitle().visiblePathText(), summary.running == true, frame),
                                         disclosure = disclosure,
                                         onToggle = { actions.toggleSession(session.rootAgentId) },
                                         onOpen = { actions.openSession(session.rootAgentId) },
                                         onMenu = { anchor, click -> openMenu(sessionTarget, anchor, click) },
                                     ) {
-                                        if (session.hasPendingAsk) ScheduleMetadata("Awaiting reply")
-                                        if (session.awaitingEvent) ScheduleMetadata("Awaiting event")
-                                        if (session.hasError) {
+                                        if (summary.hasPendingAsk == true) ScheduleMetadata("Awaiting reply")
+                                        if (summary.awaitingEvent == true) ScheduleMetadata("Awaiting event")
+                                        if (summary.hasError == true) {
                                             EllipsizedText("Error", color = colors.error, textStyle = TuiTheme.typography.supporting)
                                         }
-                                        if (!session.environmentOnline) {
+                                        if (offline(environmentId, summary)) {
                                             EllipsizedText("Offline", color = colors.error, textStyle = TuiTheme.typography.supporting)
                                         }
                                     }
@@ -189,10 +190,14 @@ private class SchedulesRenderer(
     @Composable
     override fun Overlays() = overlays.Render()
 
-    private fun environmentName(id: String): String? = environmentLabels.value[id]?.takeIf(String::isNotBlank)
+    private fun offline(id: String, summary: AgentSummary) =
+        inventory.value[id]?.status?.let { it != EnvironmentStatus.Online } ?: (summary.online == false)
+
+    private fun environmentName(id: String): String? = inventory.value[id]?.displayName?.takeIf(String::isNotBlank)
 
     @Composable
     private fun BoxScope.MenusAndDialogs(state: SchedulesCatalogState, actions: SchedulesCatalogActions) {
+        val reader = LocalAgentSummaryReader.current
         menu?.let { opening ->
             val target = opening.target
             val located = state.locateSession(target.rootAgentId)
@@ -220,7 +225,8 @@ private class SchedulesRenderer(
                     when (target) {
                         is ScheduleRowTarget.Session -> {
                             val (environmentId, row) = checkNotNull(located)
-                            val projection = actions.sessionMenu(row, environmentName(environmentId))
+                            val summary = reader.readSummary(target.rootAgentId) ?: return@TuiContextMenu
+                            val projection = actions.sessionMenu(row, summary, environmentName(environmentId), offline(environmentId, summary))
                             TuiPopupMenuItem(key = "session-information", onClick = {}, enabled = false) {
                                 Column { projection.lines.forEach { Text(it.visiblePathText()) } }
                             }
@@ -231,7 +237,8 @@ private class SchedulesRenderer(
                                         if (menu === opening && opening.origin.isPlaced) {
                                             val (liveEnvironmentId, live) = model.state.value.locateSession(target.rootAgentId)
                                                 ?: return@TuiPopupMenuItem
-                                            val current = actions.sessionMenu(live, environmentName(liveEnvironmentId)).actions
+                                            val latest = reader.readSummary(target.rootAgentId) ?: return@TuiPopupMenuItem
+                                            val current = actions.sessionMenu(live, latest, environmentName(liveEnvironmentId), offline(liveEnvironmentId, latest)).actions
                                                 .firstOrNull { it.key == entry.key && it.enabled }
                                                 ?: return@TuiPopupMenuItem
                                             dismiss()
@@ -245,14 +252,14 @@ private class SchedulesRenderer(
                             val schedule = checkNotNull(item)
                             action("Edit…") {
                                 openOverlay.value()
-                                dialog = ScheduleDialog(target, it.title, checkNotNull(it.visibleItem(target.id)), false)
+                                dialog = ScheduleDialog(target, checkNotNull(it.visibleItem(target.id)), false)
                             }
                             action(schedule.toggleLabel) {
                                 model.submitScheduleMutation(target.rootAgentId, target.id, schedule.toggleMutation())
                             }
                             action("Delete…") {
                                 openOverlay.value()
-                                dialog = ScheduleDialog(target, it.title, checkNotNull(it.visibleItem(target.id)), true)
+                                dialog = ScheduleDialog(target, checkNotNull(it.visibleItem(target.id)), true)
                             }
                         }
                     }
@@ -274,7 +281,7 @@ private class SchedulesRenderer(
                 if (error == null) dismiss()
             } }
             if (live || receipt != null || error != null) {
-                ScheduleMutationDialog(opening.item, opening.sessionTitle, opening.deleting, receipt != null, error, live, ::dismiss) { mutation ->
+                ScheduleMutationDialog(opening.item, reader.readSummary(opening.target.rootAgentId)?.displayTitle() ?: "Session ${opening.target.rootAgentId}", opening.deleting, receipt != null, error, live, ::dismiss) { mutation ->
                     if (dialog === opening && receipt == null) {
                         error = null
                         receipt = model.submitScheduleMutation(opening.target.rootAgentId, opening.target.id, mutation)
@@ -374,7 +381,7 @@ private sealed interface ScheduleRowTarget {
 }
 
 private class ScheduleMenu(val target: ScheduleRowTarget, val origin: MosaicCatalogOrigin)
-private class ScheduleDialog(val target: ScheduleRowTarget.Item, val sessionTitle: String, val item: ScheduleItem, val deleting: Boolean)
+private class ScheduleDialog(val target: ScheduleRowTarget.Item, val item: ScheduleItem, val deleting: Boolean)
 
 private fun SchedulesCatalogState.locateSession(rootAgentId: AgentId): Pair<String, ScheduleSessionGroup>? {
     for (environment in groups) for (directory in environment.directories) {

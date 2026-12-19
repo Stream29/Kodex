@@ -451,7 +451,7 @@ private fun GraphicalApplication(
                                 val catalog = viewModel.tasksCatalog
                                 if (catalog != null) {
                                     ComposeTasksCatalog(catalog, frame.navigation.selectedTab?.let { readSummary(it.agentId)?.rootAgentId },
-                                        leftControlInset, frame.tabs.runningRootAgentIds,
+                                        leftControlInset,
                                         onCopyId = { copyId(it.value.toString(), "Session ID copied") },
                                         onCollapse = { collapsePanel(ToolWindowSide.Left) }, onFailure = onOperationFailure)
                                 } else {
@@ -463,13 +463,9 @@ private fun GraphicalApplication(
                                 val catalog = viewModel.schedulesCatalog
                                 if (catalog != null) {
                                     val environments = viewModel.sessionCatalog?.environments?.collectAsState()?.value.orEmpty()
-                                    val labels = remember(environments) {
-                                        environments.associate { it.environmentId.value to it.displayName }
-                                    }
                                     ComposeSchedulesCatalog(
-                                        catalog, leftControlInset, onOperationFailure, frame.navigation.selectedTab?.let { readSummary(it.agentId)?.rootAgentId }, labels,
+                                        catalog, leftControlInset, onOperationFailure, frame.navigation.selectedTab?.let { readSummary(it.agentId)?.rootAgentId }, environments,
                                         onCopyId = copyId,
-                                        deleteEnabled = { it !in frame.tabs.runningRootAgentIds },
                                         onCollapse = { collapsePanel(ToolWindowSide.Left) },
                                     )
                                 } else {
@@ -481,7 +477,7 @@ private fun GraphicalApplication(
                             if (catalog != null) {
                                 val focus = collectSessionGroupFocus(viewModel, frame)
                                 SessionGroupsContent(
-                                    catalog, focus, rememberComposeSessionGroupsRenderer(leftControlInset, frame.tabs.runningRootAgentIds),
+                                    catalog, focus, rememberComposeSessionGroupsRenderer(leftControlInset),
                                     onFailure = onOperationFailure,
                                     onCopyId = { copyId(it.value.toString(), "Session ID copied") },
                                     onCollapse = { collapsePanel(ToolWindowSide.Left) },
@@ -839,7 +835,6 @@ private fun GraphicalApplication(
                 focusEditedComposer = { owner -> if (frame.selectedAgent === owner) composerFocus.requestFocus() },
                 onOperationFailure = onOperationFailure,
                 onCopyText = copyId,
-                tabs = frame.tabs,
             )
             val streamingMenu = overlays.menu as? ApplicationOverlayMenu.StreamingHistory
             if (streamingMenu != null) {

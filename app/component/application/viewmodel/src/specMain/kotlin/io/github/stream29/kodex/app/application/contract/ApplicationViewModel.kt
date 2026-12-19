@@ -70,6 +70,7 @@ public class AgentPageActionTarget(
  * delete persisted Sessions, or close the shared RPC transport.
  */
 public interface ApplicationViewModel : AutoCloseable {
+    public fun subscribeSummaries(observer: (Map<AgentId, AgentSummary>) -> Unit): AutoCloseable
     public val summaries: StateFlow<Map<AgentId, AgentSummary>>
     /** Atomic tab order/selection; do not mirror child state into this snapshot. */
     public val navigation: StateFlow<ApplicationNavigationState>

@@ -2,7 +2,9 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
+import io.github.stream29.kodex.app.sessioncatalog.contract.*
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
@@ -42,10 +44,9 @@ public sealed interface SessionGroupRow {
         public val title: String,
         public val environmentStatus: EnvironmentStatus?,
         public val expanded: Boolean,
-        public val hasRunning: Boolean,
-        public val taskCount: Int,
-        public val hasError: Boolean = false,
+        public val memberIds: List<AgentId>,
     ) : SessionGroupRow {
+        public val taskCount: Int get() = memberIds.size
         public val key: TaskEnvironmentKey
             get() = TaskEnvironmentKey(status = status, environmentId = environmentId)
     }
@@ -75,10 +76,12 @@ public sealed interface SessionGroupRow {
 
     public data class Entry(
         public val cwd: String?,
-        public val entry: SessionCatalogRow,
+        public val agentId: AgentId,
         public val selected: Boolean,
         public val environmentId: String = "",
         public val taskStatus: TaskSessionStatus? = null,
+        public val environmentStatus: EnvironmentStatus? = null,
+        public val disambiguationSuffix: String = "",
         public val environmentLabel: String? = null,
     ) : SessionGroupRow {
         public val key: SessionGroupKey
@@ -99,6 +102,20 @@ public sealed interface SessionGroupRow {
     public data class IdleLimit(public val hiddenCount: Int?) : SessionGroupRow
 }
 
+/** Leaf projection. A root never exposes completion, even when the same ID is open in a tab. */
+public class CatalogPresentation(public val row: SessionGroupRow.Entry, public val summary: AgentSummary) {
+    public val agentId: AgentId get() = row.agentId
+    public val isChild: Boolean get() = summary.role is AgentTabRole.Subagent
+    public val title: String get() = summary.displayTitle() + row.disambiguationSuffix
+    public val completion: AgentStateValue.Completed? get() = summary.durablePosition?.completion.takeIf { isChild }
+    public val completionLabel: String? get() = when (completion) {
+        AgentStateValue.Completed.Success -> "Completed"
+        is AgentStateValue.Completed.Failure -> "Failed"
+        null -> null
+    }
+    public val offline: Boolean get() = row.environmentStatus?.let { it != EnvironmentStatus.Online } ?: (summary.online == false)
+}
+
 public data class SessionCatalogMenuAction(
     public val label: String,
     public val invoke: () -> Unit,
@@ -108,7 +125,7 @@ public data class SessionCatalogMenuAction(
 
 /** Text, ordering, and availability are shared across renderer implementations. */
 public expect fun sessionCatalogMenuActions(
-    row: SessionCatalogRow,
+    row: CatalogPresentation,
     onRename: (() -> Unit)?,
     onDelete: (() -> Unit)?,
     deleteEnabled: Boolean,
@@ -120,7 +137,7 @@ public expect fun sessionCatalogMenuActions(
 
 /** Read-only header lines shared across Web and TUI catalog context menus. */
 public expect fun sessionCatalogMenuInformationLines(
-    row: SessionCatalogRow,
+    row: CatalogPresentation,
     createdAt: String? = null,
     updatedAt: String? = null,
 ): List<String>

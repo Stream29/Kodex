@@ -8,6 +8,7 @@ import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.rpc.models.SubagentSummary
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.openai.OpenAiModelId
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -24,6 +25,76 @@ class AgentSummaryStoreTest {
     private val row = AgentSummary(root, root, Known(null), Known("first"), Known(AgentCwd("env", "/")),
         lifecycle = Known(SessionLifecycle.Active), running = true, hasPendingAsk = false)
     private val current get() = store.summaries.value.getValue(root)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun collapseReusesPagesWithoutRepublishingDormantTabFacts() = runTest {
+        val other = AgentId(2)
+        val first = Key("env", "/a")
+        val second = Key("env", "/b")
+        val calls = mutableListOf<CatalogReadQuery>()
+        val revisions = MutableSharedFlow<Long>(replay = 1).apply { tryEmit(1L) }
+        val reads = object : SessionGroupReads {
+            override val environments = defaultSessionCatalogEnvironmentsState()
+            override fun unifiedSessionCatalogNonce() = revisions
+            override suspend fun listTaskSessions(query: UnifiedTasksQuery) = error("unexpected task read")
+            override suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult {
+                calls += query
+                fun page(key: Key) = UnifiedSessionGroupPage("env", listOf(UnifiedSessionEntry(
+                    if (key == first) root else other, name = "old", cwd = key.cwd, environmentId = "env",
+                    lifecycle = SessionLifecycle.Active, running = false, hasPendingAsk = false, awaitingEvent = true,
+                    hasError = false, environmentOnline = true, createdAt = null, updatedAt = null,
+                )), 0)
+                if (query is CatalogReadQuery.GroupPage) return CatalogReadResult.GroupPage(page(second))
+                val keys = listOf(first, second)
+                return CatalogReadResult.View(keys.map { key ->
+                    UnifiedSessionGroupSummary("env", key.cwd, mapOf(SessionLifecycle.Active.kind to
+                        UnifiedSessionGroupPartition(false, false, null)))
+                }, keys.map { Page(it, page(it)) })
+            }
+        }
+        val actions = object : SessionGroupActions {
+            override val store = this@AgentSummaryStoreTest.store
+            override suspend fun open(rootAgentId: AgentId) = Unit
+            override suspend fun rename(rootAgentId: AgentId) = Unit
+            override suspend fun requestDelete(rootAgentId: AgentId) = Unit
+            override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) = Unit
+            override suspend fun requestNewSession(environmentId: String?, cwd: String?) = Unit
+        }
+        store.openTab(tab, row)
+        val groups = createSessionGroupsViewModel(backgroundScope, reads, actions)
+        val seen = mutableListOf<TaskSessionStatus?>()
+        val subscription = store.subscribe { table -> table[root]?.let { seen += it.taskStatus() } }
+        backgroundScope.launch { groups.observeGroups(MutableStateFlow(null)) { throw it } }
+        runCurrent()
+        val tasks = store.beginRead()
+        store.beginRead().use { it.commit(listOf(row.copy(name = Known("new"), awaitingEvent = false, hasError = false))) }
+        tasks.use { it.commit(listOf(row.copy(running = false, awaitingEvent = false, hasError = false)), "tasks") }
+        groups.toggleGroup(second, null)
+        runCurrent()
+        assertEquals(1, calls.size)
+        assertNull(store.summaries.value[other])
+        groups.toggleGroup(second, null)
+        runCurrent()
+        assertEquals(2, calls.size)
+        assertIs<CatalogReadQuery.GroupPage>(calls.last())
+        assertEquals("new", current.displayTitle())
+        assertEquals(TaskSessionStatus.Running, current.taskStatus())
+        assertFalse(TaskSessionStatus.Idle in seen)
+        assertNotNull(store.summaries.value[other])
+        subscription.close()
+        groups.close()
+    }
+
+    @Test fun repeatedStreamingFramesDoNotCopyTheSummaryTable() {
+        store.openTab(tab, row)
+        val binding = Any()
+        store.bind(tab, binding)
+        val frame = AgentSummary(root, running = true)
+        store.live(tab, binding, frame)
+        val table = store.summaries.value
+        repeat(100) { store.live(tab, binding, frame.copy()) }
+        assertSame(table, store.summaries.value)
+    }
 
     @Test fun firstInactiveFrameOwnsRunningAcrossAbaDisconnectAndClose() {
         store.openTab(tab, row)

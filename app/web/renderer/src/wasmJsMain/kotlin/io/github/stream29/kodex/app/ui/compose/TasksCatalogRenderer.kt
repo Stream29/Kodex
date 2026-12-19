@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.ui.compose
 
+import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,11 +34,11 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 @Composable
 internal fun ComposeTasksCatalog(
     viewModel: TasksCatalogViewModel, selected: AgentId?, endInset: Dp,
-    runningRootAgentIds: Set<AgentId> = emptySet(), onCopyId: ((AgentId) -> Unit)? = null,
+    onCopyId: ((AgentId) -> Unit)? = null,
     onCollapse: (() -> Unit)? = null,
     onFailure: (Throwable) -> Unit,
 ) {
-    TasksCatalogContent(viewModel, selected, rememberComposeSessionGroupsRenderer(endInset, runningRootAgentIds),
+    TasksCatalogContent(viewModel, selected, rememberComposeSessionGroupsRenderer(endInset),
         onFailure, onCopyId, onCollapse)
 }
 
@@ -87,6 +88,9 @@ internal fun TaskEnvironmentHeaderRow(
     onToggleTaskEnvironment: (TaskEnvironmentKey) -> Unit,
     endControlInset: Dp,
 ) {
+    val reader = LocalAgentSummaryReader.current
+    val running = !header.expanded && header.memberIds.any { reader.readSummary(it)?.running == true }
+    val error = !header.expanded && header.memberIds.any { reader.readSummary(it)?.hasError == true }
     val density = LocalBrowserDensity.current
     val colors = MaterialTheme.colorScheme
     val isWarningStatus = header.environmentStatus == EnvironmentStatus.Offline ||
@@ -109,8 +113,8 @@ internal fun TaskEnvironmentHeaderRow(
                 contentDescription = "${header.title} (${header.status.displayTitle})"
                 stateDescription = buildList {
                     add(if (header.expanded) "Expanded" else "Collapsed")
-                    if (header.hasRunning) add("Running")
-                    if (header.hasError) add("Error")
+                    if (running) add("Running")
+                    if (error) add("Error")
                     when (header.environmentStatus) {
                         EnvironmentStatus.Offline -> add("Offline")
                         EnvironmentStatus.Revoked -> add("Revoked")
@@ -147,11 +151,11 @@ internal fun TaskEnvironmentHeaderRow(
                     maxLines = 1,
                 )
             }
-            if (!header.expanded && header.hasRunning) {
+            if (!header.expanded && running) {
                 Spacer(Modifier.width(4.dp))
                 RunningSpinner()
             }
-            if (!header.expanded && header.hasError) {
+            if (!header.expanded && error) {
                 Spacer(Modifier.width(4.dp))
                 Text(
                     "Error",

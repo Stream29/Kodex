@@ -7,7 +7,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRowActions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Instant
 
@@ -26,16 +26,8 @@ public data class ScheduleItem(
 
 public data class ScheduleSessionGroup(
     public val rootAgentId: AgentId,
-    public val title: String,
     public val expanded: Boolean,
-    public val running: Boolean,
-    public val hasPendingAsk: Boolean,
-    public val environmentOnline: Boolean,
     public val items: List<ScheduleItem>,
-    public val createdAt: Instant? = null,
-    public val updatedAt: Instant? = null,
-    public val awaitingEvent: Boolean = false,
-    public val hasError: Boolean = false,
 ) {
     public val scheduleCount: Int get() = items.size
 }
@@ -66,27 +58,17 @@ public sealed interface ScheduleMutation {
     public data object Delete : ScheduleMutation
 }
 
-public interface SchedulesCatalogPort {
-    /**
-     * The independent BusinessWire schedules subscription. Each collection starts with a fresh
-     * complete snapshot; each subsequent emission replaces it, including an empty list.
-     * The port owns reconnects and reports initial, sustained and permanent failures via [onLoadError].
-     */
-    public fun getSchedulesFlow(onLoadError: (Throwable) -> Unit): Flow<List<ManagedScheduleEntry>>
-    public suspend fun updateSchedule(
-        scheduleId: Long,
-        trigger: ScheduleTriggerSpec?,
-        description: String?,
-        message: String? = null,
-        enabled: Boolean? = null,
-    )
-    public suspend fun deleteSchedule(scheduleId: Long)
-}
+public class SchedulesCatalogPort(
+    public val changes: SharedFlow<Long>,
+    public val list: suspend () -> List<ManagedScheduleEntry>,
+    public val update: suspend (Long, ScheduleMutation.Edit) -> Unit,
+    public val delete: suspend (Long) -> Unit,
+)
 
 /** Session commands use the parent rootAgentId; schedule mutations use only the child ID. */
 public interface SchedulesCatalogViewModel : SessionRowActions, AutoCloseable {
     public val state: StateFlow<SchedulesCatalogState>
-    /** Restarts the schedules subscription, keeping the last snapshot until a new one arrives. */
+    /** Requests a fresh read, keeping the last snapshot until a new one arrives. */
     public fun refresh()
     public fun toggleSession(rootAgentId: AgentId)
     /** Clears the most recent sidebar command diagnostic, without refreshing or changing rows. */

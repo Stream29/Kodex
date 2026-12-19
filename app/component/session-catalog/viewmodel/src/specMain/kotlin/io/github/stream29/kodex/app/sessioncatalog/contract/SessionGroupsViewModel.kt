@@ -6,12 +6,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
-/** Application-owned actions for root Session catalogs. Row metadata supplies display/initial tab values only. */
-public interface SessionGroupActions {
-    public suspend fun open(row: SessionCatalogRow)
-    public suspend fun rename(row: SessionCatalogRow)
+public interface SessionGroupActions : SessionRowActions {
+    public val store: AgentSummaryStore
     public suspend fun setArchived(rootAgentId: AgentId, archived: Boolean)
-    public suspend fun requestDelete(row: SessionCatalogRow)
     public suspend fun requestNewSession(environmentId: String?, cwd: String?)
 }
 

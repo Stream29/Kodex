@@ -71,18 +71,15 @@ internal fun Modifier.sidebarTreeGuides(depth: Int, color: Color): Modifier = dr
 @Composable
 internal fun rememberComposeSessionGroupsRenderer(
     endControlInset: Dp = 0.dp,
-    runningRootAgentIds: Set<AgentId> = emptySet(),
 ): SessionGroupsRenderer {
     val scope = rememberCoroutineScope()
     val inset = rememberUpdatedState(endControlInset)
-    val runningRoots = rememberUpdatedState(runningRootAgentIds)
-    return remember(scope) { ComposeSessionGroupsRenderer(RowMenuFocusRestoration(scope), inset, runningRoots) }
+    return remember(scope) { ComposeSessionGroupsRenderer(RowMenuFocusRestoration(scope), inset) }
 }
 
 private class ComposeSessionGroupsRenderer(
     private val restoration: RowMenuFocusRestoration,
     private val endControlInset: State<Dp>,
-    private val runningRoots: State<Set<AgentId>>,
 ) : SessionGroupsRenderer {
     private val groupHover = mutableStateOf<Any?>(null)
 
@@ -174,7 +171,7 @@ private class ComposeSessionGroupsRenderer(
                                 )
                                 .padding(end = endControlInset.value),
                         ) {
-                            CatalogRow(row.entry, fallback, { onOpen(row) }, row.selected, row.taskStatus) {
+                            CatalogRow(row, fallback, { onOpen(row) }) {
                                 groupHover.value = null
                                 onContextMenu(row, it)
                             }
@@ -210,7 +207,7 @@ private class ComposeSessionGroupsRenderer(
         onSetArchived: ((AgentId, Boolean) -> Unit)?,
         onResume: ((AgentId) -> Unit)?,
     ) = CatalogContextMenu(
-        row, origin, restoration, onDismiss, onRename, onDelete, deleteEnabled && row.entry.rootAgentId !in runningRoots.value,
+        row, origin, restoration, onDismiss, onRename, onDelete, deleteEnabled,
         onCopyId, copyIdLabel, onSetArchived, onResume,
     )
 
@@ -584,7 +581,7 @@ private fun SessionGroupRow.lazyKey(): String {
         is SessionGroupRow.LoadingEntries -> "loadingEntries:${groupKey(key)}"
         is SessionGroupRow.Limit -> "limit:${groupKey(key)}:${hiddenCount != null}"
         is SessionGroupRow.IdleLimit -> "idleLimit:${hiddenCount != null}"
-        is SessionGroupRow.Entry -> "entry:${entry.rootAgentId}"
+        is SessionGroupRow.Entry -> "entry:$agentId"
         is SessionGroupRow.TaskHeader -> "task:${status.name}"
     }
 }

@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
+import io.github.stream29.kodex.app.ui.canDelete
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -28,7 +30,6 @@ public actual fun ApplicationMenusContent(
     focusEditedComposer: (AgentViewModel) -> Unit,
     onOperationFailure: (Throwable) -> Unit,
     onCopyText: ((text: String, toast: String) -> Unit)?,
-    tabs: ApplicationTabBarProjection?,
 ) {
     val scope = rememberCoroutineScope()
     val acceptTab by rememberUpdatedState(admitTab)
@@ -68,8 +69,7 @@ public actual fun ApplicationMenusContent(
             ) block(tab)
         }
     }
-    val subtreeRunning = tabOpening != null &&
-        tabOpening.target.agentId in (tabs ?: collectApplicationTabBar(navigation)).runningRootAgentIds
+    val reader = LocalAgentSummaryReader.current
     ApplicationTabMenuContent(
         tabOpening, navigation.tabs.any { it === tabOpening?.target }, renderer,
         onDismiss = { acceptTab(it) },
@@ -91,7 +91,7 @@ public actual fun ApplicationMenusContent(
                 }
             }
         },
-        deleteEnabled = !subtreeRunning,
+        deleteEnabled = tabOpening != null && reader.canDelete(tabOpening.target.agentId),
         onCopyText = onCopyText?.let {
             { request, text, toast -> copy?.let { clipboard -> if (consumeTab(request)) clipboard(text, toast) } }
         },

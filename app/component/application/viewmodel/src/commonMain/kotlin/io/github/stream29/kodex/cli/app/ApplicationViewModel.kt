@@ -49,7 +49,7 @@ public actual fun createApplicationViewModel(
     summaryStore: AgentSummaryStore,
     sessionGroups: SessionGroupReads?,
     schedules: SchedulesCatalogPort?,
-    subagents: SubagentsCatalogPort?,
+    subagents: SubagentReads?,
     turnErrors: Flow<AgentTurnError>,
     toastHost: FrontendToastHost?,
     environmentFilesPort: EnvironmentFilesPort?,
@@ -73,10 +73,10 @@ internal class ApplicationViewModelImpl(
     private val createDirectoryPicker: (String, String) -> DirectoryPickerViewModel,
     newSessionArguments: NewSessionViewModelArguments,
     ownerScope: CoroutineScope,
-    summaryStore: AgentSummaryStore,
+    private val summaryStore: AgentSummaryStore,
     private val sessionGroups: SessionGroupReads? = null,
     private val schedules: SchedulesCatalogPort? = null,
-    subagents: SubagentsCatalogPort? = null,
+    subagents: SubagentReads? = null,
     turnErrors: Flow<AgentTurnError> = emptyFlow(),
     toastHost: FrontendToastHost? = null,
     environmentFilesPort: EnvironmentFilesPort? = null,
@@ -95,17 +95,15 @@ internal class ApplicationViewModelImpl(
     override val environmentFiles = environmentFilesPort?.let { EnvironmentFilesViewModelImpl(commands, it) }
     override val environmentPreview: EnvironmentPreviewViewModel? =
         environmentFilesPort?.let { EnvironmentPreviewViewModelImpl(commands, it) }
+    override fun subscribeSummaries(observer: (Map<AgentId, AgentSummary>) -> Unit) = summaryStore.subscribe(observer)
     override val summaries = summaryStore.summaries
     private val AgentTabViewModel.role get() = summaries.value[agentId]?.role ?: AgentTabRole.Resolving
     private val opening = mutableMapOf<AgentTabViewModel, Int>()
     private val catalogActions = object : SessionGroupActions {
-        override suspend fun open(row: SessionCatalogRow) {
-            openSession(row.rootAgentId)
-        }
-
-        override suspend fun rename(row: SessionCatalogRow) {
-            val tab = navigation.value.tabs.firstOrNull { it.agentId == row.rootAgentId && it.agent.value != null }
-            renamePopup(row.rootAgentId, tab, row.name)
+        override val store = summaryStore
+        override suspend fun open(rootAgentId: AgentId) { openSession(rootAgentId) }
+        override suspend fun rename(rootAgentId: AgentId) {
+            openRename(rootAgentId, navigation.value.tabs.firstOrNull { it.agentId == rootAgentId && it.agent.value != null })
         }
 
         override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) {
@@ -113,9 +111,7 @@ internal class ApplicationViewModelImpl(
             if (archived) sessions.archiveSession(rootAgentId) else sessions.unarchiveSession(rootAgentId)
         }
 
-        override suspend fun requestDelete(row: SessionCatalogRow) {
-            if (canDeleteSession(row.running)) deletePopup(row.rootAgentId, null, row.name)
-        }
+        override suspend fun requestDelete(rootAgentId: AgentId) { openDelete(rootAgentId, null) }
 
         override suspend fun requestNewSession(environmentId: String?, cwd: String?) = openNewSession(environmentId, cwd)
     }
@@ -147,7 +143,7 @@ internal class ApplicationViewModelImpl(
         mutableNavigation.asStateFlow()
     override val popup: StateFlow<ApplicationPopupState> = mutablePopup.asStateFlow()
     override val subagentsSidebar = subagents?.let {
-        SubagentsSidebarViewModelImpl(commands, it, { navigation.value.selectedTab }, { target ->
+        SubagentsSidebarViewModelImpl(commands, it, summaryStore, { navigation.value.selectedTab }, { target ->
             ensureOpen()
             sessions.resumeAgent(target)
         }, navigate = { source, target, relation, valid ->
@@ -514,14 +510,14 @@ internal class ApplicationViewModelImpl(
         newSession.environments.value.firstOrNull { it.environmentId.value == environmentId }?.displayName
 
     override suspend fun openRename(rootAgentId: AgentId, ownerTab: AgentTabViewModel?) =
-        renamePopup(rootAgentId, ownerTab, null)
+        renamePopup(rootAgentId, ownerTab)
 
-    private suspend fun renamePopup(rootAgentId: AgentId, tab: AgentTabViewModel?, catalogName: String?) = commandMutex.withLock {
+    private suspend fun renamePopup(rootAgentId: AgentId, tab: AgentTabViewModel?) = commandMutex.withLock {
         ensureOpen()
         val binding = tab?.agent?.value
         if (tab != null) require(tab.agentId == rootAgentId && ownsBinding(tab, binding, AgentTabRole.Root))
         lateinit var popup: ApplicationPopupState.RenameSession
-        val name = summaries.value[rootAgentId]?.displayTitle() ?: catalogName.orEmpty()
+        val name = summaries.value[rootAgentId]?.displayTitle().orEmpty()
         val child = createSessionRenameViewModel(name, SessionRenameDependencies { next ->
             ensureOpen()
             if (mutablePopup.value !== popup || tab != null && !ownsBinding(tab, binding, AgentTabRole.Root)) {
@@ -534,16 +530,16 @@ internal class ApplicationViewModelImpl(
     }
 
     override suspend fun openDelete(rootAgentId: AgentId, ownerTab: AgentTabViewModel?) =
-        deletePopup(rootAgentId, ownerTab, null)
+        deletePopup(rootAgentId, ownerTab)
 
-    private suspend fun deletePopup(rootAgentId: AgentId, tab: AgentTabViewModel?, catalogName: String?) = commandMutex.withLock {
+    private suspend fun deletePopup(rootAgentId: AgentId, tab: AgentTabViewModel?) = commandMutex.withLock {
         ensureOpen()
         val binding = tab?.agent?.value
         fun allowed() = (tab == null || tab.agentId == rootAgentId && ownsBinding(tab, binding, AgentTabRole.Root)) &&
             canDeleteOpenRoot(rootAgentId)
         if (!allowed()) return@withLock null
         lateinit var popup: ApplicationPopupState.DeleteSession
-        val name = summaries.value[rootAgentId]?.displayTitle() ?: catalogName
+        val name = summaries.value[rootAgentId]?.displayTitle()
         val child = createSessionDeleteViewModel(rootAgentId, name, SessionDeleteDependencies {
             ensureOpen()
             if (mutablePopup.value !== popup || !allowed() || !sessions.delete(it)) return@SessionDeleteDependencies false
@@ -648,11 +644,13 @@ internal class ApplicationViewModelImpl(
 
     override fun canDeleteOpenRoot(rootAgentId: AgentId): Boolean {
         val table = summaries.value
+        if (table[rootAgentId]?.running != false) return false
         return navigation.value.tabs.none { tab ->
-            val summary = table[tab.agentId]
-            if (tab.agentId == rootAgentId && summary?.role != AgentTabRole.Root) return@none true
+            val summary = table[tab.agentId] ?: return@none true
+            if (summary.role == AgentTabRole.Resolving) return@none true
+            if (tab.agentId == rootAgentId && summary.role != AgentTabRole.Root) return@none true
             val turn = tab.agent.value?.turnState?.value
-            summary != null && summary.rootAgentId == rootAgentId && (summary.running != false || turn != null && turn != TurnState.NotActive)
+            summary.rootAgentId == rootAgentId && (summary.running != false || turn != null && turn != TurnState.NotActive)
         }
     }
 
