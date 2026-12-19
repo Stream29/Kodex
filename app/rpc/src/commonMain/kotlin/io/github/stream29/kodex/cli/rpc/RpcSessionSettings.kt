@@ -4,12 +4,15 @@ package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataSource
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsSnapshot
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
@@ -93,16 +96,18 @@ public actual class RpcSessionSettingsSource private constructor(
         if (!isCurrent() || binding.coreSync.value != AgentCoreSyncState.Ready) return false
         val expected = (state.value as? SessionSettingsDataState.Available)?.snapshot ?: return false
         if (expected.revision != expectedRevision || !expected.editable || binding.settings.value.runner !is AgentRunnerSettings.Responses) return false
-        binding.settings.editField(
-            expected.settings.autoCompactionTokenLimit,
-            { it.autoCompactionTokenLimit },
-            { current -> current.copy(autoCompactionTokenLimit = settings.autoCompactionTokenLimit) },
-            {
-                checkOwner()
-                check(binding.coreSync.value == AgentCoreSyncState.Ready) { "Agent execution state is not synchronized." }
-                check(binding.settings.value.runner is AgentRunnerSettings.Responses) { "This provider does not support auto-compaction limits." }
-            },
-        )
+        checkOwner()
+        when (val result = binding.applyExecutionIntent(
+            ExecutionConfigurationIntent.AutoCompactionTokenLimit(settings.autoCompactionTokenLimit),
+            resume = false,
+            checkOwner = ::checkOwner,
+        )) {
+            is ReconfigureAgentExecutionResult.Updated -> true
+            is ReconfigureAgentExecutionResult.Rejected -> {
+                if (result.reason == ReconfigureAgentExecutionRejection.BaselineMismatch) false
+                else error(result.message ?: "Could not update auto-compaction token limit (${result.reason}).")
+            }
+        }
     }
 
     actual override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean = lock.withLock {
@@ -112,7 +117,7 @@ public actual class RpcSessionSettingsSource private constructor(
         val expected = (state.value as? SessionSettingsDataState.Available)?.snapshot ?: return false
         if (expected.revision != expectedRevision) return false
         checkOwner()
-        binding.renameSession(trimmed)
+        binding.renameAgent(trimmed)
         true
     }
 

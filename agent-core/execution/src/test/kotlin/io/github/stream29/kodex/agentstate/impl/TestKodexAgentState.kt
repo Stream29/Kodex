@@ -220,9 +220,6 @@ internal suspend fun MutableKodexAgentStorage.appendTestCommits(vararg commits: 
 internal suspend fun KodexAgentStorage.testState(): AgentState =
     currentMainTrackFrontier().let { getStateAt(it.revertClock, it.mainTrackIndex) }
 
-internal suspend fun TestProviderHost.compareAndSetSettings(expect: KodexAgentSettings, update: KodexAgentSettings): Boolean =
-    storage.compareAndSetSettings(expect, update, clock)
-
 internal fun testStateStorage(): InMemoryKodexAgentStorage = InMemoryKodexAgentStorage(testResponsesSettings())
 internal fun testUserMessage(text: String): StableUserMessage = StableUserMessage(listOf(ContentItem.InputText(text)))
 internal fun testAssistantMessage(text: String): StableAssistantMessage =

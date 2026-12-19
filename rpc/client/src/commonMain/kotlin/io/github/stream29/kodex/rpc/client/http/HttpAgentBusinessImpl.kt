@@ -2,7 +2,6 @@ package io.github.stream29.kodex.rpc.client.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -13,7 +12,6 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessParameters as P
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as R
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
-import io.github.stream29.kodex.rpc.models.AgentControlThrowRequest
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
@@ -53,13 +51,8 @@ private class HttpAgentBusinessAdapter(
     override suspend fun stop(agentId: AgentId, request: AgentControlStopRequest) =
         client.unary(R.stop, P.Agent(agentId), request)
 
-    override suspend fun throwTurn(agentId: AgentId, request: AgentControlThrowRequest) =
-        client.unary(R.throwTurn, P.Agent(agentId), request)
-
-    override suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings) =
-        client.unary(A.compareAndSetSettings, P.Agent(agentId), B.CompareAndSet(expect, update))
-    override suspend fun renameSession(agentId: AgentId, name: String) =
-        client.unary(A.renameSession, P.Agent(agentId), B.RenameSession(name))
+    override suspend fun renameAgent(agentId: AgentId, name: String) =
+        client.unary(A.renameAgent, P.Agent(agentId), B.RenameAgent(name))
 
     private suspend fun <T> accept(
         route: BusinessHttpRoute<P.Agent, T, TurnControlAccepted>,

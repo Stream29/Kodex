@@ -128,6 +128,9 @@ private suspend fun KodexAgentSettings.matchesExecution(
     validateDirectory: suspend (DirectoryQuery) -> DirectoryValidationResult,
     previousCwd: AgentCwd?,
 ): Boolean {
+    if (intent is ExecutionConfigurationIntent.AutoCompactionTokenLimit) {
+        return autoCompactionTokenLimit == intent.limit
+    }
     val responses = runner as? AgentRunnerSettings.Responses
     val acp = runner as? AgentRunnerSettings.Acp
     val gemini = runner as? AgentRunnerSettings.Gemini

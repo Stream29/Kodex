@@ -61,7 +61,6 @@ private class HttpGlobalBusiness(
     override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings) =
         call(G.compareAndSetSettings, B.CompareAndSet(expect, update))
 
-    override suspend fun listProviders(): List<ProviderSummary> = call(G.listProviders)
     override fun getProvidersFlow(): Flow<List<ProviderSummary>> = watch(G.getProvidersFlow)
     override suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary =
         call(G.upsertApiKeyProvider, request)

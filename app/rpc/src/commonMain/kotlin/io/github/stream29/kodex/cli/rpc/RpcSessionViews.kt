@@ -93,7 +93,7 @@ internal interface SessionViewsBackend : SessionDraftBackend {
     suspend fun openBinding(
         agentId: AgentId,
         scope: CoroutineScope,
-        onSessionRenamed: () -> Unit,
+        onAgentRenamed: () -> Unit,
         invalidate: (Throwable) -> Unit,
     ): RpcSessionBinding
 }
@@ -167,7 +167,7 @@ public actual class RpcSessionViews private constructor(
                 override suspend fun openBinding(
                     agentId: AgentId,
                     scope: CoroutineScope,
-                    onSessionRenamed: () -> Unit,
+                    onAgentRenamed: () -> Unit,
                     invalidate: (Throwable) -> Unit,
                 ): RpcSessionBinding = RpcSessionBinding.createFromHttp(
                     global = global,
@@ -176,7 +176,7 @@ public actual class RpcSessionViews private constructor(
                     liveErrors = liveErrors,
                     scope = scope,
                     agentId = agentId,
-                    onSessionRenamed = onSessionRenamed,
+                    onAgentRenamed = onAgentRenamed,
                     invalidate = invalidate,
                     reconnectNotifications = reconnectNotifications,
                 )
@@ -586,7 +586,7 @@ public actual class RpcAgentTab internal constructor(
                         }
                         opened.complete(backend.openBinding(
                             agentId, bindingScope,
-                            onSessionRenamed = { metadataScheduler.requestImmediateRefresh() },
+                            onAgentRenamed = { metadataScheduler.requestImmediateRefresh() },
                             invalidate = { failed.complete(it) },
                         ))
                         published.await()
@@ -757,10 +757,10 @@ public actual class RpcAgentTab internal constructor(
 
     actual override suspend fun rename(name: String) {
         val trimmed = name.trim()
-        require(trimmed.isNotEmpty()) { "Session name must not be blank." }
+        require(trimmed.isNotEmpty()) { "Agent name must not be blank." }
         val target = current()
-        check(role.value == AgentTabRole.Root && isOpenBinding(target)) { "Only the current root session can be renamed." }
-        target.renameSession(trimmed)
+        check(isOpenBinding(target)) { "Only the current Agent can be renamed." }
+        target.renameAgent(trimmed)
     }
     actual override suspend fun updateModel(model: OpenAiModelId): Unit = currentAgent().updateModel(model)
     actual override suspend fun updateWorkingDirectory(workingDirectory: String): Unit =

@@ -4,7 +4,6 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -12,7 +11,6 @@ import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
-import io.github.stream29.kodex.rpc.models.AgentControlThrowRequest
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
@@ -32,8 +30,7 @@ public interface AgentBusiness {
     public suspend fun snapshot(agentId: AgentId, query: AgentSnapshotQuery): AgentSnapshotResult
     public suspend fun history(agentId: AgentId, query: AgentHistoryQuery): AgentHistoryResult
 
-    public suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings): Boolean
-    public suspend fun renameSession(agentId: AgentId, name: String)
+    public suspend fun renameAgent(agentId: AgentId, name: String)
 
     /** The first three streams send a current snapshot before live changes. */
     public fun observeHead(agentId: AgentId): Flow<TimelineHead>
@@ -63,9 +60,6 @@ public interface AgentBusiness {
 
     /** Bypasses the queue, signals only the observed lease and never clears queued commands. */
     public suspend fun stop(agentId: AgentId, request: AgentControlStopRequest): StopResult
-
-    /** Requests failure of the calling Agent's own observed Turn; no new work is enqueued. */
-    public suspend fun throwTurn(agentId: AgentId, request: AgentControlThrowRequest): StopResult
 
     /** Independent A41 configuration snapshots; not part of the session-kernel streams. */
     public fun observeAcpConfigOptions(agentId: AgentId): Flow<List<AcpConfigOption>>

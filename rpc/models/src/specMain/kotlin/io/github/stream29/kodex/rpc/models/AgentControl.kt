@@ -69,13 +69,6 @@ public data class AgentControlStopRequest(
     public val expectedLeaseId: TurnLeaseId?,
 )
 
-/** Deliberately fail the caller's own active Turn; never retarget another lease. */
-@Serializable
-public data class AgentControlThrowRequest(
-    public val expectedLeaseId: TurnLeaseId,
-    public val message: String,
-)
-
 /** Current execution lease exposed to clients so Stop can be fenced to the observed turn. */
 @Serializable
 public data class AgentControlLease(

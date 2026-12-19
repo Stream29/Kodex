@@ -13,7 +13,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
-import io.github.stream29.kodex.rpc.models.AgentControlThrowRequest
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.currentCoroutineContext
@@ -43,13 +42,13 @@ internal class BackendTurnService(
         return controls.stop(agentId, expectedLeaseId, reason)
     }
 
-    suspend fun throwTurn(agentId: AgentId, request: AgentControlThrowRequest): StopResult {
+    suspend fun throwTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String): StopResult {
         val caller = currentCoroutineContext()[AuthenticatedAgentCaller]
         if (caller == null || caller.agentId != agentId) {
             throw AgentOperationRejected(BusinessErrorCode.FORBIDDEN, "Throw requires the calling Agent's own invocation.")
         }
         invocations.requireLive(caller.agentId, caller.invocationId)
-        return stop(agentId, request.expectedLeaseId, TurnStopReason.Failed(request.message))
+        return stop(agentId, expectedLeaseId, TurnStopReason.Failed(message))
     }
 
     suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted =

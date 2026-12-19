@@ -103,7 +103,7 @@ public actual fun httpFrontendServices(
                     initialHasError = hasError,
                 )
             },
-            rename = { id, name -> agent.renameSession(id, name) },
+            rename = agent::renameAgent,
         )
         FrontendApplicationBinding(
             sessions = views,

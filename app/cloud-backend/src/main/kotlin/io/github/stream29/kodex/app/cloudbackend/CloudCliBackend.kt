@@ -55,7 +55,6 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
-import io.github.stream29.kodex.rpc.models.AgentControlThrowRequest
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
@@ -349,7 +348,7 @@ internal class CloudCliBackend(
     override suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?) =
         agent.stop(agentId, AgentControlStopRequest(expectedLeaseId))
     override suspend fun throwAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String) =
-        agent.throwTurn(agentId, AgentControlThrowRequest(expectedLeaseId, message))
+        agent.throwTurn(agentId, expectedLeaseId, message)
 
     override suspend fun forkAgent(agentId: AgentId) = globalMarkerOutcome { global.forkAgent(agentId) }
 

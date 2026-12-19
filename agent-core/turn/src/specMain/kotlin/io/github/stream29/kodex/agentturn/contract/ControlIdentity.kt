@@ -21,6 +21,7 @@ private fun ExecutionConfigurationIntent.orderedIncludes(): ExecutionConfigurati
     is ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch -> copy(include = include?.sortedBy { it.name }?.toSet())
     is ExecutionConfigurationIntent.RunnerPatch.AcpOptions,
     is ExecutionConfigurationIntent.RunnerPatch.GeminiPatch,
+    is ExecutionConfigurationIntent.AutoCompactionTokenLimit,
     is ExecutionConfigurationIntent.Workspace -> this
 }
 

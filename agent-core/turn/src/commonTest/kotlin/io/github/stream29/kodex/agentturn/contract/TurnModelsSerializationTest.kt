@@ -174,6 +174,19 @@ val turnModelsSerializationTest by testSuite {
         assertEquals(patch, TurnControlJson.decodeFromString(serializer, encoded))
     }
 
+    test("AutoCompactionTokenLimit round-trips set and clear and rejects non-positive values") {
+        val serializer = ExecutionConfigurationIntent.serializer()
+        for (limit in listOf(120_000L, null)) {
+            val intent = ExecutionConfigurationIntent.AutoCompactionTokenLimit(limit)
+            val encoded = TurnControlJson.encodeToString(serializer, intent)
+            val fields = TurnControlJson.parseToJsonElement(encoded).jsonObject
+            assertEquals(JsonPrimitive("auto_compaction_token_limit"), fields["type"])
+            assertEquals(intent, TurnControlJson.decodeFromString(serializer, encoded))
+        }
+        assertFailsWith<IllegalArgumentException> { ExecutionConfigurationIntent.AutoCompactionTokenLimit(0L) }
+        assertFailsWith<IllegalArgumentException> { ExecutionConfigurationIntent.AutoCompactionTokenLimit(-1L) }
+    }
+
     test("AcpOptions round-trips set and unset overrides in one patch") {
         val patch = ExecutionConfigurationIntent.RunnerPatch.AcpOptions(
             mapOf("model" to "new-model", "old-override" to null),
@@ -187,6 +200,19 @@ val turnModelsSerializationTest by testSuite {
             fields.getValue("overrides").jsonObject,
         )
         assertEquals(patch, TurnControlJson.decodeFromString(serializer, encoded))
+    }
+
+    test("AutoCompactionTokenLimit round-trips set and clear and rejects non-positive values") {
+        val serializer = ExecutionConfigurationIntent.serializer()
+        for (limit in listOf(120_000L, null)) {
+            val intent = ExecutionConfigurationIntent.AutoCompactionTokenLimit(limit)
+            val encoded = TurnControlJson.encodeToString(serializer, intent)
+            val fields = TurnControlJson.parseToJsonElement(encoded).jsonObject
+            assertEquals(JsonPrimitive("auto_compaction_token_limit"), fields["type"])
+            assertEquals(intent, TurnControlJson.decodeFromString(serializer, encoded))
+        }
+        assertFailsWith<IllegalArgumentException> { ExecutionConfigurationIntent.AutoCompactionTokenLimit(0L) }
+        assertFailsWith<IllegalArgumentException> { ExecutionConfigurationIntent.AutoCompactionTokenLimit(-1L) }
     }
 
     test("The former environment-only patch is no longer accepted") {

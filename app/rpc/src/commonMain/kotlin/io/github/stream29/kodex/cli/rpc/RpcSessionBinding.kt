@@ -22,9 +22,7 @@ import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.history.HistoryProjectionPort
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.rpc.client.asSuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
-import io.github.stream29.kodex.rpc.contract.SuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
@@ -67,7 +65,7 @@ internal interface SessionBindingActions {
     suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId
     suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult
     suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedEpoch: RevertClock, resume: Boolean): ReconfigureAgentExecutionResult
-    suspend fun renameSession(name: String)
+    suspend fun renameAgent(name: String)
 }
 
 internal data class TerminalSnapshot(
@@ -81,15 +79,15 @@ public actual class RpcSessionBinding private constructor(
     public actual val running: StateFlow<Boolean>,
     internal val terminalSnapshot: StateFlow<TerminalSnapshot>,
     internal val retryTerminals: (AgentTerminalsLoadState.Failed) -> Unit,
-    public actual val settings: SuspendMutableStateFlow<KodexAgentSettings>,
     public actual val pendingSteer: StateFlow<List<AgentCommit.Steerable>>,
     internal val controls: StateFlow<ControlsSnapshot>,
     private val owner: Job,
     private val actions: SessionBindingActions,
-    private val onSessionRenamed: () -> Unit,
+    private val onAgentRenamed: () -> Unit,
     private val invalidate: (Throwable) -> Unit,
 ) {
     private val core = agent.core
+    public actual val settings: StateFlow<KodexAgentSettings> = core.settings
     public actual val projection: HistoryProjectionPort = agent.projection
     public actual val publishedCore: StateFlow<AgentSnapshotResult?> = agent.publishedCore
     public actual val initialOpen: AgentSnapshotResult.Open = agent.initialOpen
@@ -122,8 +120,21 @@ public actual class RpcSessionBinding private constructor(
     /** Reports against this exact binding generation, not whichever tab binding comes later. */
     internal fun failRecovery(failure: Throwable) { if (owner.isActive) invalidate(failure) }
 
-    private suspend fun <R> command(requiresCore: Boolean = true, action: suspend () -> R): R =
-        runSessionCommand(owner, invalidate, if (requiresCore) core else null, action)
+    private suspend fun <R> command(requiresCore: Boolean = true, action: suspend () -> R): R = coroutineScope {
+        val caller = coroutineContext[Job]!!
+        val detach = owner.invokeOnCompletion { caller.cancel() }
+        try {
+            owner.ensureActive()
+            if (requiresCore) core.commandEpoch()
+            action()
+        } catch (error: Throwable) {
+            val reason = error.toKnownSessionRejectionOrNull() ?: error
+            if (reason is AgentNotFound || reason is SessionNotFound) invalidate(reason)
+            throw reason
+        } finally {
+            detach.dispose()
+        }
+    }
 
     public actual suspend fun submit(content: List<ContentItem>): Unit =
         command { agent.submit(content) }
@@ -154,10 +165,10 @@ public actual class RpcSessionBinding private constructor(
         }
     }
 
-    public actual suspend fun renameSession(name: String): Unit =
+    public actual suspend fun renameAgent(name: String): Unit =
         command {
-            actions.renameSession(name)
-            onSessionRenamed()
+            actions.renameAgent(name)
+            onAgentRenamed()
         }
     public actual suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId =
         command { actions.forkHistory(untilExclusive, selectedCacheNonce) }
@@ -176,7 +187,7 @@ public actual class RpcSessionBinding private constructor(
             agentId: AgentId,
             invalidate: (Throwable) -> Unit,
             reconnectNotifications: RpcReconnectNotifications = RpcReconnectNotifications(),
-            onSessionRenamed: () -> Unit = {},
+            onAgentRenamed: () -> Unit = {},
         ): RpcSessionBinding {
             val owner = requireNotNull(scope.coroutineContext[Job])
             val terminalOwner = Job(owner)
@@ -244,7 +255,7 @@ public actual class RpcSessionBinding private constructor(
                     )
                 override suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedEpoch: RevertClock, resume: Boolean) =
                     core.switchExecution(agentId, intent, expectedEpoch, resume, global::validateDirectory)
-                override suspend fun renameSession(name: String) = runtime.renameSession(agentId, name)
+                override suspend fun renameAgent(name: String) = runtime.renameAgent(agentId, name)
             }
             return RpcSessionBinding(
                 agentId = agentId,
@@ -254,41 +265,15 @@ public actual class RpcSessionBinding private constructor(
                 retryTerminals = { failure ->
                     if (terminalOwner.isActive && terminals.value.status === failure) terminalRefresh.update { it + 1 }
                 },
-                settings = core.settings.asSuspendMutableStateFlow { expect, update ->
-                    runSessionCommand(owner, invalidate, core) { runtime.compareAndSetSettings(agentId, expect, update) }
-                },
                 pendingSteer = httpBinding.pendingSteer,
                 controls = core.subscriptions.controls,
                 owner = owner,
                 actions = actions,
-                onSessionRenamed = onSessionRenamed,
+                onAgentRenamed = onAgentRenamed,
                 invalidate = invalidate,
             )
         }
 
-    }
-}
-
-private suspend fun <R> runSessionCommand(
-    owner: Job,
-    invalidate: (Throwable) -> Unit,
-    core: BuiltInSessionCore? = null,
-    action: suspend () -> R,
-): R = coroutineScope {
-    val caller = coroutineContext[Job]!!
-    val detach = owner.invokeOnCompletion { caller.cancel() }
-    try {
-        owner.ensureActive()
-        core?.commandEpoch()
-        action()
-    } catch (error: Throwable) {
-        val reason = error.toKnownSessionRejectionOrNull() ?: error
-        if (reason is AgentNotFound || reason is SessionNotFound) {
-            invalidate(reason)
-        }
-        throw reason
-    } finally {
-        detach.dispose()
     }
 }
 

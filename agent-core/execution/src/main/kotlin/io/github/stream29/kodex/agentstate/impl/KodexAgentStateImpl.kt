@@ -48,7 +48,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTe
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
-import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
@@ -58,7 +57,6 @@ import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
-import kotlin.time.Clock
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
@@ -123,26 +121,6 @@ public suspend fun ProviderHost.compactAtSafePoint(
     return provider.compact(this, prefixSource, trigger, reason, phase)
 }
 
-/** Updates only non-execution settings; execution bindings are changed via [switchLlm]. */
-public suspend fun MutableKodexAgentStorage.compareAndSetSettings(
-    expect: KodexAgentSettings, update: KodexAgentSettings, clock: Clock,
-): Boolean {
-    try {
-        var matched = false
-        patchSettingsIfAt(currentHead().revertClock, timestamp = clock.now()) { current ->
-            if (current != expect) return@patchSettingsIfAt null
-            require(expect.cwd == update.cwd && expect.runner == update.runner) {
-                "Use switchLlm to change cwd or runner."
-            }
-            matched = true
-            update
-        }
-        return matched
-    } catch (_: RevertClockMismatchException) {
-        return false
-    }
-}
-
 /**
  * Validates replay at an owned safe point. Commits settings, optional checkpoint and continuation
  * changes together with the explicit operation's successor. A rejection does not advance history.
@@ -201,7 +179,15 @@ public suspend fun ProviderHost.switchLlm(
                 SwitchLlmRejection.InvalidState, "Cannot change execution configuration while tools or awaits are pending.",
             )
         }
-        val target = source.copy(cwd = request.cwd, runner = source.switchRunner(request))
+        val target = source.copy(
+            cwd = request.cwd,
+            runner = source.switchRunner(request),
+            autoCompactionTokenLimit = if (request.updateAutoCompactionTokenLimit) {
+                request.autoCompactionTokenLimit
+            } else {
+                source.autoCompactionTokenLimit
+            },
+        )
         val activeContinuation = storage.activeContinuationWithOrdinalAt(revertClock, index)
         val canReuseWithoutDelta = activeContinuation != null &&
             targetCodec.canReuseContinuation(source, activeContinuation.cursor, request)

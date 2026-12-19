@@ -37,6 +37,14 @@ public sealed interface ExecutionConfigurationIntent {
         public constructor(cwd: AgentCwd) : this(ExecutionWorkspace(cwd))
     }
 
+    @Serializable
+    @SerialName("auto_compaction_token_limit")
+    public data class AutoCompactionTokenLimit(public val limit: Long?) : ExecutionConfigurationIntent {
+        init {
+            require(limit == null || limit > 0L) { "Auto-compaction token limit must be null or positive." }
+        }
+    }
+
     /** Updates only the specified runner fields, using the binding at dequeue. */
     @Serializable
     public sealed interface RunnerPatch : ExecutionConfigurationIntent, ExecutionRunnerChange {
@@ -132,12 +140,14 @@ public sealed interface PromptCacheKeyChange {
 public fun ExecutionConfigurationIntent.workspaceOrNull(): ExecutionWorkspace? = when (this) {
     is ExecutionConfigurationIntent.Target -> cwd
     is ExecutionConfigurationIntent.Workspace -> cwd
+    is ExecutionConfigurationIntent.AutoCompactionTokenLimit,
     is ExecutionConfigurationIntent.RunnerPatch -> null
 }
 
 public fun ExecutionConfigurationIntent.runnerChangeOrNull(): ExecutionRunnerChange? = when (this) {
     is ExecutionConfigurationIntent.Target -> runner
-    is ExecutionConfigurationIntent.Workspace -> null
+    is ExecutionConfigurationIntent.Workspace,
+    is ExecutionConfigurationIntent.AutoCompactionTokenLimit -> null
     is ExecutionConfigurationIntent.RunnerPatch -> this
 }
 

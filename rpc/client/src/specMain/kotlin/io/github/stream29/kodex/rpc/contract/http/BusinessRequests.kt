@@ -78,7 +78,7 @@ public object BusinessRequests {
         public val id: String,
         public val cwd: String? = null,
     )
-    @Serializable public data class RenameSession(
+    @Serializable public data class RenameAgent(
         public val name: String,
     )
 }

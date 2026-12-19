@@ -67,8 +67,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.compareAndSetSettings) { _, b -> globalOutcome { global.compareAndSetSettings(b.expect, b.update) } }
     unary(G.reportFrontendError) { _, b -> global.reportFrontendError(b.message) }
 
-    // G88–G100: Providers Registry, Per-Provider Catalogs & Per-Provider Usage
-    unary(G.listProviders) { _, _ -> global.listProviders() }
+    // G89–G100: Providers Registry, Per-Provider Catalogs & Per-Provider Usage
     stream(G.getProvidersFlow) { _, _ -> global.getProvidersFlow() }
     unary(G.upsertApiKeyProvider) { _, b -> globalOutcome { global.upsertApiKeyProvider(b) } }
     unary(G.updateProvider) { _, b -> globalOutcome { global.updateProvider(b) } }

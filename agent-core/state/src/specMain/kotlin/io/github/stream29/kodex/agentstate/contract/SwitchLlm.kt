@@ -38,9 +38,14 @@ public data class SwitchLlmRequest(
     public val explicit: ResponsesExplicitFields = ResponsesExplicitFields(),
     public val resume: Boolean? = null,
     public val commandId: String? = null,
+    public val autoCompactionTokenLimit: Long? = null,
+    public val updateAutoCompactionTokenLimit: Boolean = false,
 ) {
     init {
         require(responsesOptions == null || providerConfig is AgentProviderConfig.Responses)
+        require(!updateAutoCompactionTokenLimit || autoCompactionTokenLimit == null || autoCompactionTokenLimit > 0L) {
+            "Auto-compaction token limit must be null or positive."
+        }
     }
 }
 

@@ -64,7 +64,6 @@ public interface GlobalBusiness {
     public suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean
 
     // --- Providers Registry, Per-Provider Catalog & Per-Provider Account Usage ---
-    public suspend fun listProviders(): List<ProviderSummary>
     public fun getProvidersFlow(): Flow<List<ProviderSummary>>
     public suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary
     public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary

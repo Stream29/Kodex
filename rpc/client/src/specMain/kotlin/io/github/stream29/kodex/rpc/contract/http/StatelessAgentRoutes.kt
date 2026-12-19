@@ -9,7 +9,6 @@ import io.github.stream29.kodex.backend.http.BusinessControlAcceptedStatus
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
-import io.github.stream29.kodex.rpc.models.AgentControlThrowRequest
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
@@ -84,12 +83,8 @@ public object StatelessAgentRoutes {
         agent("A65", AgentBusiness::stop, "/controls/stop", BusinessScope.CurrentTurn)
             .post(agentUrl, AgentControlStopRequest.serializer(), StopResult.serializer(), BusinessBudget.W)
 
-    public val throwTurn: BusinessHttpRoute<BusinessParameters.Agent, AgentControlThrowRequest, StopResult> =
-        agent("A69", AgentBusiness::throwTurn, "/controls/throw", BusinessScope.AgentInvocation, FORBIDDEN)
-            .post(agentUrl, AgentControlThrowRequest.serializer(), StopResult.serializer(), BusinessBudget.W)
-
     public val routes: List<BusinessHttpRoute<*, *, *>> =
-        listOf(submitAskUserAnswer, stop, throwTurn) + subscriptions + controls
+        listOf(submitAskUserAnswer, stop) + subscriptions + controls
 }
 
 private fun agent(

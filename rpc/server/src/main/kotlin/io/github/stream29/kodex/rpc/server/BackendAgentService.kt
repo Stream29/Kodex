@@ -47,6 +47,7 @@ import io.github.stream29.kodex.agentstorage.contract.requireHistoryBoundary
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
@@ -60,7 +61,6 @@ import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
-import io.github.stream29.kodex.rpc.models.AgentControlThrowRequest
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.rpc.models.AgentCoreView
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
@@ -82,14 +82,12 @@ import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.withContext
 import kotlin.time.Clock
 import kotlin.time.Instant
 
@@ -293,35 +291,6 @@ public class BackendAgentService internal constructor(
         sessions.renameSession(agentId, trimmed)
     }
 
-    public suspend fun compareAndSetSettings(
-        agentId: AgentId,
-        expect: KodexAgentSettings,
-        update: KodexAgentSettings,
-    ): Boolean {
-        val record = access.record(agentId)
-        val storage = access.mutableStorage(agentId)
-        return withContext(NonCancellable) {
-            var matched = false
-            try {
-                val index = storage.patchSettingsIfAt(storage.currentHead().revertClock, timestamp = clock.now()) { current ->
-                    if (current != expect) return@patchSettingsIfAt null
-                    require(expect.cwd == update.cwd && expect.runner == update.runner) { "Use SwitchLlm for execution settings." }
-                    if (expect.name != update.name) {
-                        val message = if (record.parentAgentId == null) "Use renameSession to rename a Session."
-                            else "Use renameAgent to rename a Subagent."
-                        throw AgentOperationRejected(BusinessErrorCode.INVALID_SETTINGS, message)
-                    }
-                    matched = true
-                    update
-                }
-                if (index != null) turnStore.publishDurableHead(agentId, storage)
-            } catch (_: RevertClockMismatchException) {
-                return@withContext false
-            }
-            matched
-        }
-    }
-
     public suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted {
         val prepared = sessionTitles?.prepareSubmitTitle(agentId, request.targetEpoch, request.content)
         val (accepted, firstAdmission) = turns.submitWithAdmission(agentId, request)
@@ -342,8 +311,8 @@ public class BackendAgentService internal constructor(
     public suspend fun stop(agentId: AgentId, request: AgentControlStopRequest): StopResult =
         turns.stop(agentId, request.expectedLeaseId, TurnStopReason.Cancelled)
 
-    public suspend fun throwTurn(agentId: AgentId, request: AgentControlThrowRequest): StopResult =
-        turns.throwTurn(agentId, request)
+    public suspend fun throwTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String): StopResult =
+        turns.throwTurn(agentId, expectedLeaseId, message)
 
     public suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult = subagents.spawn(request)
 

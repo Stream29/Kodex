@@ -32,6 +32,7 @@ import io.github.stream29.kodex.rpc.models.EnvironmentShellDescriptor
 import io.github.stream29.kodex.rpc.models.EnvironmentShellSpec
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
@@ -54,10 +55,10 @@ class BusinessRoutesGoldenTest {
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
         val expectedIds = ((1..9) + (12..13) + (15..16) + (25..27) + listOf(30, 32, 33, 36, 37, 45, 50) +
-            listOf(56, 57, 61, 62, 67, 70, 71, 73, 74) + (86..93) + (95..96) + (98..100) +
+            listOf(56, 57, 61, 62, 67, 70, 71, 73, 74) + (86..87) + (89..93) + (95..96) + (98..100) +
             (102..107) + (109..112) + 114 + (116..121)).map {
             "G" + it.toString().padStart(2, '0')
-        } + (listOf(11, 41, 43) + (50..54) + (57..63) + 65 + (67..69)).map {
+        } + (listOf(41, 43) + (50..54) + (57..63) + 65 + (67..68)).map {
             "A" + it.toString().padStart(2, '0')
         } + listOf("OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
@@ -340,9 +341,25 @@ class BusinessRoutesGoldenTest {
             assertTrue(tokens.query.isEmpty())
             assertEquals(parameters, answer.url.decode(tokens.path.mapValues { listOf(it.value) }, emptyMap()))
         }
-        assertEquals("A43", renameSession.id)
-        assertEquals("/agents/{agentId}/rename", renameSession.relativePath)
-        assertTrue(BusinessErrorCode.SESSION_NOT_FOUND in renameSession.domainErrors)
+        assertEquals("A43", renameAgent.id)
+        assertEquals("renameAgent", renameAgent.businessMethod)
+        assertEquals(BusinessHttpMethod.POST, renameAgent.method)
+        assertEquals("/agents/{agentId}/rename", renameAgent.relativePath)
+        assertEquals(BusinessScope.PersistentAgent, renameAgent.scope)
+        assertEquals(setOf(BusinessErrorCode.AGENT_NOT_FOUND, BusinessErrorCode.INVALID_REQUEST), renameAgent.domainErrors)
+        assertEquals(BusinessRequests.RenameAgent("项目"), BusinessJson.decode(
+            assertNotNull(renameAgent.requestSerializer), """{"name":"项目"}""",
+        ))
+    }
+
+    @Test
+    fun sessionSpawnAcceptsAnOptionalName() = with(GlobalBusinessRoutes.spawnSession) {
+        assertEquals("G45", id)
+        assertEquals(BusinessHttpMethod.POST, method)
+        assertEquals("/sessions/spawn", relativePath)
+        val body = assertNotNull(requestSerializer)
+        assertEquals(SessionSpawnRequest(), BusinessJson.decode(body, "{}"))
+        assertEquals(SessionSpawnRequest(name = "项目"), BusinessJson.decode(body, """{"name":"项目"}"""))
     }
 
     @Test

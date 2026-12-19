@@ -58,6 +58,7 @@ internal fun KodexAgentSettings.resolveIntent(
             AgentCwd(environmentId, workspace.path)
         }
     } ?: cwd
+    val limitIntent = intent as? ExecutionConfigurationIntent.AutoCompactionTokenLimit
     return SwitchLlmRequest(
         targetCwd, next.providerConfig, epoch,
         next as? AgentRunnerSettings.Responses,
@@ -71,6 +72,8 @@ internal fun KodexAgentSettings.resolveIntent(
             )
             else -> ResponsesExplicitFields(providerId = false, model = false, reasoningEffort = false, serviceTier = false)
         },
+        autoCompactionTokenLimit = limitIntent?.limit,
+        updateAutoCompactionTokenLimit = limitIntent != null,
     )
 }
 

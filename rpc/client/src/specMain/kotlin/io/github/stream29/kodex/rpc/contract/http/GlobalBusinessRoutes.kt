@@ -77,9 +77,6 @@ public object GlobalBusinessRoutes {
         .post(BusinessRequests.CompareAndSet.serializer(BackendSettings.serializer()), Boolean.serializer(), WX)
 
     // --- Providers Registry, Catalogs & Usage ---
-    public val listProviders: BusinessHttpRoute<Unit, Unit, List<ProviderSummary>> =
-        g("G88", GlobalBusiness::listProviders, "/providers", Provider)
-        .get(ListSerializer(ProviderSummary.serializer()), Q)
     public val getProvidersFlow: BusinessHttpRoute<Unit, Unit, List<ProviderSummary>> =
         g("G89", GlobalBusiness::getProvidersFlow, "/providers/changes", Provider)
         .watch(noUrl, ListSerializer(ProviderSummary.serializer()))
@@ -289,7 +286,7 @@ public object GlobalBusinessRoutes {
         listDeviceTokens, createDeviceToken, revokeDeviceToken, listPasskeys, deletePasskey, changeAccessPassword,
         logoutAllBrowserSessions, validateDirectory, listDirectories,
         getFrontendSettingsFlow, compareAndSetFrontendSettings, getSettingsFlow, compareAndSetSettings,
-        listProviders, getProvidersFlow, upsertApiKeyProvider, updateProvider, deleteProvider, testProviderConnection,
+        getProvidersFlow, upsertApiKeyProvider, updateProvider, deleteProvider, testProviderConnection,
         getProviderCatalogsFlow, refreshProviderModelCatalog,
         getProviderAccountUsageFlow, refreshProviderAccountUsage, consumeProviderUsageReset,
         listAcpClientConfigs, upsertAcpClientConfig, deleteAcpClientConfig, probeAcpClientConfigOptions,

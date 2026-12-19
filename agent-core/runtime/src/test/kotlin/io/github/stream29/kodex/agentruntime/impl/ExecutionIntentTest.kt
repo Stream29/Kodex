@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.AutoCompactionTokenLimit
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.AcpOptions
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Target
@@ -78,5 +79,20 @@ val executionIntentTest by testSuite {
             acp.copy(configOverrides = acp.configOverrides - "remove"),
             acpSettings.resolveIntent(AcpOptions(mapOf("remove" to null)), epoch, null)?.providerConfig,
         )
+    }
+
+    test("auto-compaction token limit patches preserve cwd and runner while updating or clearing the limit") {
+        val setRequest = assertNotNull(testSettings.resolveIntent(AutoCompactionTokenLimit(180_000L), epoch, null))
+        assertEquals(testSettings.cwd, setRequest.cwd)
+        assertEquals(testSettings.runner.providerConfig, setRequest.providerConfig)
+        assertEquals(true, setRequest.updateAutoCompactionTokenLimit)
+        assertEquals(180_000L, setRequest.autoCompactionTokenLimit)
+
+        val clearRequest = assertNotNull(
+            testSettings.copy(autoCompactionTokenLimit = 180_000L)
+                .resolveIntent(AutoCompactionTokenLimit(null), epoch, null),
+        )
+        assertEquals(true, clearRequest.updateAutoCompactionTokenLimit)
+        assertNull(clearRequest.autoCompactionTokenLimit)
     }
 }

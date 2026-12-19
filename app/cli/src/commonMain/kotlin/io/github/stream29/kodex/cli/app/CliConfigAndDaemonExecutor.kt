@@ -19,6 +19,7 @@ import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
+import kotlinx.coroutines.flow.first
 import kotlinx.io.files.Path
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
@@ -99,7 +100,7 @@ internal suspend fun executeCliConfigCommand(
     verifyConnection: suspend (backendUrl: String, token: String) -> Unit = { backendUrl, token ->
         preflightCloudBackendSession(backendUrl, token)
         withCloudNativeBusinessClient(backendUrl, token) { http ->
-            httpGlobalBusiness(http).listProviders()
+            httpGlobalBusiness(http).getProvidersFlow().first()
         }
     },
     writeStdout: (String) -> Unit = ::println,

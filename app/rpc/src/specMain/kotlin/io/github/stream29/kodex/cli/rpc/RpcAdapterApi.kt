@@ -132,7 +132,7 @@ public expect class RpcSessionBinding {
     public val state: StateFlow<AgentStateSnapshot>
     public val running: StateFlow<Boolean>
     public val environmentTerminals: StateFlow<Map<EnvironmentTerminalRef, EnvironmentTerminalSummary>>
-    public val settings: SuspendMutableStateFlow<KodexAgentSettings>
+    public val settings: StateFlow<KodexAgentSettings>
     public val pendingSteer: StateFlow<List<AgentCommit.Steerable>>
     public val tokenCount: StateFlow<LlmRequestMeta?>
     public val llmRequestMeta: StateFlow<LlmRequestMeta?>
@@ -146,7 +146,7 @@ public expect class RpcSessionBinding {
     public fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame>
     public suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef): Unit
     public suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult
-    public suspend fun renameSession(name: String): Unit
+    public suspend fun renameAgent(name: String): Unit
     public suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId
     public suspend fun readCreatedAt(): Instant?
     public suspend fun readUpdatedAt(): Instant?
