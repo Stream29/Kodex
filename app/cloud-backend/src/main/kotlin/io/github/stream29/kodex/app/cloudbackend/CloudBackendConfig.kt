@@ -2,31 +2,15 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.auth.CloudTlsConfig
 import io.github.stream29.kodex.environment.host.EnvironmentHubConfig
 import io.github.stream29.kodex.utils.redis.CommandAdmissionRedisRoot
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.TokenRole
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
-
-/** Direct TLS certificate and private key paths for Ktor Jetty HTTPS/WSS serving. */
-public data class CloudTlsConfig(
-    public val certificatePath: String,
-    public val privateKeyPath: String,
-    public val privateKeyPassword: String? = null,
-) {
-    init {
-        require(certificatePath.isNotBlank()) { "TLS certificate path must not be blank." }
-        require(privateKeyPath.isNotBlank()) { "TLS private key path must not be blank." }
-    }
-
-    override fun toString(): String =
-        "CloudTlsConfig(certificatePath=$certificatePath, privateKeyPath=$privateKeyPath, " +
-            "privateKeyPassword=${if (privateKeyPassword != null) "<redacted>" else "null"})"
-}
 
 /** Server transport, static hosting, and session configuration for [withCloudBackendServer]. */
 public data class CloudBackendServerConfig(
@@ -95,27 +79,6 @@ public data class CloudBackendServerConfig(
     }
 }
 
-/** Metadata for one persisted cloud device token (never contains plaintext or hash). */
-@Serializable
-public data class DeviceTokenRecord(
-    @SerialName("token_id") public val tokenId: String,
-    public val label: String,
-    public val role: TokenRole = TokenRole.FrontendClient,
-    @SerialName("bound_environment_id") public val boundEnvironmentId: EnvironmentId? = null,
-    @SerialName("created_at") public val createdAt: Instant,
-    @SerialName("expires_at") public val expiresAt: Instant? = null,
-    @SerialName("revoked_at") public val revokedAt: Instant? = null,
-    @SerialName("last_used_at") public val lastUsedAt: Instant? = null,
-)
-
-/** One-time issuance response carrying [plaintextToken] (redacted in [toString]). */
-@Serializable
-public data class IssuedDeviceToken(
-    public val record: DeviceTokenRecord,
-    @SerialName("token") public val plaintextToken: String,
-) {
-    override fun toString(): String = "IssuedDeviceToken(record=$record, plaintextToken=<redacted>)"
-}
 
 /** Response payload for `GET /api/v1/auth/session` and `POST /api/v1/auth/login`. */
 @Serializable

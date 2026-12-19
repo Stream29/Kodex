@@ -4,19 +4,24 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.environment.host.PersistedEnvironmentRecord
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
+import io.github.stream29.kodex.auth.BrowserAuthMethod
+import io.github.stream29.kodex.auth.VerifiedBrowserSession
+import io.github.stream29.kodex.auth.verifyBrowserSession
+import io.github.stream29.kodex.auth.verifyDeviceToken
+import io.github.stream29.kodex.backend.http.DeviceTokenRecord
+import io.github.stream29.kodex.backend.http.IssuedDeviceToken
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
+import kotlin.time.Clock
+import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineDispatcher
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.select
-import kotlin.time.Clock
-import kotlin.time.Instant
 
 internal const val DefaultTokenTouchMinIntervalMillis: Long = 60_000L
 
@@ -27,7 +32,7 @@ public class PostgresDeviceTokenStore(
     touchMinIntervalMillis: Long = DefaultTokenTouchMinIntervalMillis,
     private val onRevoked: () -> Unit = {},
 ) {
-    private val tokens = CloudAuthTokenStore(database, clock, touchMinIntervalMillis, onRevoked)
+    internal val tokens = CloudAuthTokenStore(database, clock, touchMinIntervalMillis, onRevoked)
     internal val environments = CloudEnvironmentRepository(database, clock)
     private val shells = EnvironmentShellRepository(database, clock)
 
@@ -64,7 +69,6 @@ public class PostgresDeviceTokenStore(
     public fun isTokenActive(tokenId: String, now: Instant = clock.now()): Boolean = tokens.isTokenActive(tokenId, now)
     public fun revokeToken(tokenId: String): Boolean = tokens.revokeToken(tokenId)
     public fun verifyDeviceToken(plaintextToken: String): DeviceTokenRecord? = tokens.verifyDeviceToken(plaintextToken)
-    public fun verifyTokenContext(rawToken: String): AuthenticatedTokenContext? = tokens.verifyTokenContext(rawToken)
 
     public fun createBrowserSession(tokenId: String, ttlSeconds: Long): String = database.transaction {
         insertBrowserSession(this, tokenId, BrowserAuthMethod.DeviceToken, ttlSeconds)

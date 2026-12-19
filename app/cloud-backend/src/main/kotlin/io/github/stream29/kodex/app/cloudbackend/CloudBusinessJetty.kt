@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.auth.loadPemKeyStore
+
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.engine.connector
 import io.ktor.server.engine.sslConnector
@@ -15,7 +17,6 @@ import io.ktor.utils.io.ReaderJob
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.job
-import org.bouncycastle.asn1.x509.KeyPurposeId
 import org.eclipse.jetty.http.MetaData
 import org.eclipse.jetty.http.HttpVersion
 import org.eclipse.jetty.http2.server.AbstractHTTP2ServerConnectionFactory
@@ -76,13 +77,15 @@ internal fun cloudBackendConnector(
     }
 }
 
+private const val ClientAuthExtendedKeyUsageOid = "1.3.6.1.5.5.7.3.2"
+
 private fun loadIngressClientCertificate(path: String): X509Certificate {
     val peer = Files.newInputStream(Path.of(path)).use { input ->
         CertificateFactory.getInstance("X.509").generateCertificates(input).singleOrNull() as? X509Certificate
     }
     requireNotNull(peer) { "KODEX_INGRESS_CERT must contain exactly one X.509 certificate." }
     peer.checkValidity()
-    require(peer.basicConstraints < 0 && peer.extendedKeyUsage?.contains(KeyPurposeId.id_kp_clientAuth.id) == true) {
+    require(peer.basicConstraints < 0 && peer.extendedKeyUsage?.contains(ClientAuthExtendedKeyUsageOid) == true) {
         "KODEX_INGRESS_CERT must be a non-CA leaf with clientAuth extended key usage."
     }
     return peer

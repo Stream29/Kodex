@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.auth.AgentInvocationVerifier
 import io.github.stream29.kodex.environment.host.EnvironmentChannel
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService

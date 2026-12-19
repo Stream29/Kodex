@@ -1,18 +1,22 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.utils.redis.RedisIpAttemptLimiter
-import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.env.protocol.BackendInstanceId
-import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.auth.AuthService
+import io.github.stream29.kodex.auth.PasskeyRejected
+import io.github.stream29.kodex.auth.PasskeyRelyingParty
+import io.github.stream29.kodex.auth.PasskeyVerifyRequest
+import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.stream29.kodex.utils.redis.RedisIpAttemptLimiter
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.receive
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.post
+import kotlin.time.Duration.Companion.minutes
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import kotlin.time.Duration.Companion.minutes
 
 @Serializable
 internal data class PasskeyLabelRequest(val label: String)
@@ -37,7 +41,7 @@ internal fun Route.installCloudPasskeyRoutes(
     database: PostgresDatabase,
     tokenStore: PostgresDeviceTokenStore,
     registry: AgentCliCredentialRegistry,
-    auth: CloudPasskeyAuth,
+    auth: AuthService,
     backendId: BackendInstanceId,
     redis: SharedRedisClient,
 ) {

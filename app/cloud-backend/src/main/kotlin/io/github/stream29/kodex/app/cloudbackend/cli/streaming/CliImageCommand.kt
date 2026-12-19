@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend.cli.streaming
 
+import io.github.stream29.kodex.backend.http.GlobalOperationRejected
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
@@ -20,7 +22,6 @@ import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
 import io.github.stream29.kodex.rpc.models.MinImageGifFrameCount
 import io.github.stream29.kodex.rpc.models.MinImageGifFrameDurationMs
 import io.github.stream29.kodex.rpc.models.ReferencedImageInput
-import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
 import io.ktor.http.HttpStatusCode
 import kotlin.io.encoding.Base64
 import kotlin.uuid.Uuid

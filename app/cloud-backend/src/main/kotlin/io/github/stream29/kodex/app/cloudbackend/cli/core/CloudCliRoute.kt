@@ -1,11 +1,13 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
+import io.github.stream29.kodex.auth.CallerIdentity
+import io.github.stream29.kodex.auth.withAuthenticatedAgentCaller
+
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.cloudbackend.AgentCliHostKey
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.BusinessSlowWriter
-import io.github.stream29.kodex.app.cloudbackend.CallerIdentity
 import io.github.stream29.kodex.app.cloudbackend.CloudBusinessAuthentication
 import io.github.stream29.kodex.app.cloudbackend.RpcProtocolVersionPlugin
 import io.github.stream29.kodex.app.cloudbackend.forDiagnosticLog
@@ -21,7 +23,6 @@ import io.github.stream29.kodex.backend.http.BusinessSseWriteTimeout
 import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
-import io.github.stream29.kodex.rpc.server.withAuthenticatedAgentCaller
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode

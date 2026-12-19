@@ -1,6 +1,16 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.auth.AuthService
+import io.github.stream29.kodex.auth.DeviceAuthPoll
+import io.github.stream29.kodex.auth.EffectiveRequestOrigin
+import io.github.stream29.kodex.auth.canonicalDeviceUserCode
+import io.github.stream29.kodex.auth.decide
+import io.github.stream29.kodex.auth.pendingTarget
+import io.github.stream29.kodex.auth.poll
+import io.github.stream29.kodex.auth.start
+import io.github.stream29.kodex.backend.http.DeviceTokenTarget
+import io.github.stream29.kodex.backend.http.IssuedDeviceToken
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -47,7 +57,7 @@ internal fun Route.installCloudDeviceAuthApi(
     database: PostgresDatabase,
     tokenStore: PostgresDeviceTokenStore,
     registry: AgentCliCredentialRegistry,
-    deviceAuth: CloudDeviceAuth,
+    deviceAuth: AuthService,
 ) {
     post("$DeviceApprovalPath/start") {
         val origin = resolveEffectiveOrigin(call, config, proxies)
@@ -82,14 +92,14 @@ internal fun Route.installCloudDeviceAuthApi(
         if (!call.allowAuthFacadeRequest(database, tokenStore, registry, origin)) return@post
         val request = call.receive<PollDeviceAuthRequest>()
         when (val result = credentialOperation("Polling device authorization") { deviceAuth.poll(request.deviceCode) }) {
-            CloudDeviceAuth.Poll.Pending -> call.respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse("pending"))
-            CloudDeviceAuth.Poll.Expired -> call.respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse("expired"))
-            CloudDeviceAuth.Poll.Denied -> call.respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse("denied"))
-            is CloudDeviceAuth.Poll.SlowDown -> {
+            DeviceAuthPoll.Pending -> call.respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse("pending"))
+            DeviceAuthPoll.Expired -> call.respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse("expired"))
+            DeviceAuthPoll.Denied -> call.respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse("denied"))
+            is DeviceAuthPoll.SlowDown -> {
                 call.response.header(HttpHeaders.RetryAfter, result.retryAfterSeconds.toString())
                 call.respondNoStore(HttpStatusCode.TooManyRequests, CloudErrorResponse("slow_down"))
             }
-            is CloudDeviceAuth.Poll.Claimed -> call.respondNoStore(HttpStatusCode.OK, result.issued)
+            is DeviceAuthPoll.Claimed -> call.respondNoStore(HttpStatusCode.OK, result.issued)
         }
     }
 }
@@ -101,7 +111,7 @@ internal fun Route.installCloudDeviceApproval(
     database: PostgresDatabase,
     tokenStore: PostgresDeviceTokenStore,
     registry: AgentCliCredentialRegistry,
-    deviceAuth: CloudDeviceAuth,
+    deviceAuth: AuthService,
 ) {
     route(DeviceApprovalPath) {
         install(RequestBodyLimit) { bodyLimit { 2048L } }

@@ -1,24 +1,26 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.backend.http.CredentialDiagnostic
+import io.github.stream29.kodex.backend.http.GlobalOperationRejected
+import io.github.stream29.kodex.backend.http.credentialFailure
+import io.github.stream29.kodex.provider.ProviderOAuth
+
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
-import io.github.stream29.kodex.rpc.server.CredentialDiagnostic
-import io.github.stream29.kodex.rpc.server.credentialFailure
 
-internal fun CloudBusinessRoutes.registerOAuthDomains(oauthAttempts: PostgresOAuthAttemptStore) {
+internal fun CloudBusinessRoutes.registerOAuthDomains(oauthAttempts: ProviderOAuth) {
     unary(G.startOAuthAttempt) { _, body ->
-        oauthOutcome { oauthAttempts.start(body.target) }
+        oauthOutcome { oauthAttempts.startAttempt(body.target) }
     }
     stream(G.observeOAuthAttempt) { p, _ ->
-        oauthAttempts.observe(p.ref)
+        oauthAttempts.observeAttempt(p.ref)
     }
     unary(G.releasePendingOAuthAttempt) { p, _ ->
-        oauthAttempts.cancel(p.ref, pendingOnly = true)
+        oauthAttempts.releasePending(p.ref)
     }
     unary(G.cancelOAuthAttempt) { p, _ ->
-        oauthAttempts.cancel(p.ref)
+        oauthAttempts.cancelAttempt(p.ref)
     }
 }
 

@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.provider.OAuthAttemptStore
+import io.github.stream29.kodex.provider.ProviderOAuth
+
+import io.github.stream29.kodex.rpc.server.McpLogin
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
@@ -20,8 +24,6 @@ import io.github.stream29.kodex.rpc.models.OAuthAttemptTerminalRetention
 import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
-import io.github.stream29.kodex.rpc.server.BackendOAuth
-import io.github.stream29.kodex.rpc.server.OAuthTargetControl
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.ktor.http.Url
@@ -92,12 +94,13 @@ internal class OAuthCommit(private val ref: AttemptRef, val mcp: Boolean) : Abst
 
 internal class PostgresOAuthAttemptStore(
     private val database: PostgresDatabase,
-    private val oauth: BackendOAuth,
+    private val oauth: ProviderOAuth,
+    private val mcpLogin: McpLogin,
     private val publicBaseUrl: String?,
     private val redis: SharedRedisClient,
     private val namespace: String,
-    private val ensureAdmission: () -> Unit,
-) : OAuthTargetControl, AutoCloseable {
+    private val checkAdmission: () -> Unit,
+) : OAuthAttemptStore, AutoCloseable {
     private val stopped = Job()
     private fun channel(ref: AttemptRef) = "kodex:oauth:$namespace:${ref.value}"
 
@@ -136,9 +139,9 @@ internal class PostgresOAuthAttemptStore(
         refs.forEach { cancel(it) }
     }
 
-    suspend fun start(target: OAuthTarget): OAuthAttemptStarted {
-        ensureAdmission()
-        if (isBusy(target)) rejectBusiness(BusinessErrorCode.OAUTH_BUSY)
+    override fun ensureAdmission() = checkAdmission()
+
+    override suspend fun start(target: OAuthTarget): OAuthAttemptStarted {
         val ref = AttemptRef(Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(16).also(random::nextBytes)))
         val targetJson = Json.encodeToString(target)
         val challenge: OAuthChallenge
@@ -158,7 +161,7 @@ internal class PostgresOAuthAttemptStore(
                 val uri = Url(redirect)
                 require(uri.protocol.name == "https" || uri.protocol.name == "http" && uri.host in setOf("localhost", "127.0.0.1"))
                 require(uri.user == null && uri.password == null && uri.parameters.isEmpty() && uri.fragment.isEmpty())
-                val login = oauth.prepareMcp(target, redirect)
+                val login = mcpLogin.prepareMcp(target, redirect)
                 val url = Url(login.authorizationUrl)
                 require(login.authorizationUrl.encodeToByteArray().size <= 16_384)
                 require(url.parameters.getAll("state") == listOf(login.state) && login.state.isNotBlank())
@@ -196,7 +199,7 @@ internal class PostgresOAuthAttemptStore(
         return OAuthAttemptStarted(ref, challenge)
     }
 
-    suspend fun read(ref: AttemptRef, expectedTarget: OAuthTarget? = null): OAuthAttemptState = database.suspendTransaction {
+    override suspend fun read(ref: AttemptRef, expectedTarget: OAuthTarget?): OAuthAttemptState = database.suspendTransaction {
         statement(
             """SELECT target_json, status, result_json, expires_at <= now()
                FROM cloud_oauth_attempts WHERE attempt_id=? AND $interactive
@@ -228,7 +231,7 @@ internal class PostgresOAuthAttemptStore(
         state
     }
 
-    suspend fun cancel(ref: AttemptRef, pendingOnly: Boolean = false) {
+    override suspend fun cancel(ref: AttemptRef, pendingOnly: Boolean) {
         val from = if (pendingOnly) "'PENDING'" else "'PENDING','EXCHANGING'"
         if (database.suspendTransaction { finish(ref, from, "CANCELLED", OAuthAttemptState.Cancelled) }) changed(ref)
     }
@@ -240,7 +243,7 @@ internal class PostgresOAuthAttemptStore(
         return exchange("state", state) { target, context ->
             if ("error" in query) return@exchange OAuthAttemptFailureReason.ProviderDenied
             val pending = Json.decodeFromString<McpOAuthPendingContext>(context)
-            val initialized = oauth.completeMcp(target as OAuthTarget.Mcp, pending, value)
+            val initialized = mcpLogin.completeMcp(target as OAuthTarget.Mcp, pending, value)
             val commit = checkNotNull(currentCoroutineContext()[OAuthCommit])
             if (!commit.writeAttempted) database.suspendTransaction {
                 val server = lockMcpServer(target.serverName)
@@ -312,7 +315,7 @@ internal class PostgresOAuthAttemptStore(
         }
     }
 
-    fun observe(ref: AttemptRef): Flow<OAuthAttemptState> = flow {
+    override fun observe(ref: AttemptRef): Flow<OAuthAttemptState> = flow {
         coroutineScope {
             val wake = Channel<Unit>(Channel.CONFLATED)
             val subscription = launch {

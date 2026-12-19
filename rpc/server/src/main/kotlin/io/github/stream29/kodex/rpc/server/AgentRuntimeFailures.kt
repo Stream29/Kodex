@@ -26,8 +26,6 @@ public class AgentTurnBusy(message: String) : IllegalStateException(message)
 public class AgentHistoryBoundaryInvalid(message: String) : IllegalArgumentException(message)
 public class AgentWorkingDirectoryInvalid(message: String) : IllegalArgumentException(message)
 public class AgentProviderUnavailable(message: String) : IllegalStateException(message)
-public class AgentProviderFailed(message: String) : IllegalStateException(message)
-public class AgentImageInputUnsupported(message: String) : IllegalArgumentException(message)
 
 /** At least one pending call was completed and committed before a later completion failed. */
 public class AgentPendingClearPartiallyCommitted(cause: Exception) : IllegalStateException(cause.message, cause)

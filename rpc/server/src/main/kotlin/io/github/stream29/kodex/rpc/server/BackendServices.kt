@@ -5,18 +5,14 @@ package io.github.stream29.kodex.rpc.server
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
+import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
-import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
-import io.github.stream29.kodex.cli.auth.BackendProviderStore
-import io.github.stream29.kodex.cli.auth.DefaultChatGptAccountBaseUrl
-import io.github.stream29.kodex.cli.auth.DefaultChatGptBaseUrl
-import io.github.stream29.kodex.cli.auth.ProviderRepository
+import io.github.stream29.kodex.auth.AgentInvocationVerifier
 import io.github.stream29.kodex.cli.sessiontitle.BackendSessionTitleService
 import io.github.stream29.kodex.cli.sessiontitle.OpenAiSessionTitleGenerator
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
@@ -24,6 +20,7 @@ import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsPersistence
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
+import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
@@ -33,6 +30,13 @@ import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as Client
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient as LoginClient
+import io.github.stream29.kodex.provider.DefaultChatGptAccountBaseUrl
+import io.github.stream29.kodex.provider.DefaultChatGptBaseUrl
+import io.github.stream29.kodex.provider.GlobalProviderTools
+import io.github.stream29.kodex.provider.ProviderManager
+import io.github.stream29.kodex.provider.ProviderOAuth
+import io.github.stream29.kodex.provider.ProviderStore
+import io.github.stream29.kodex.provider.ToolRoutingConfigPort
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.NotificationHook
@@ -40,6 +44,7 @@ import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
+import kotlin.time.Clock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -56,7 +61,6 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlin.time.Clock
 
 /** Transport composition and durable environment admission supplied by the hosting backend. */
 public class BackendMcpRuntime(
@@ -79,7 +83,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     clock: Clock = Clock.System,
     turnStore: TurnStore? = null,
     mcpRuntime: BackendMcpRuntime? = null,
-    providerRepository: ProviderRepository,
+    providerRepository: ProviderStore,
     executeFrontendErrorHook: (suspend (NotificationHook, String) -> Unit)? = null,
     streamingContentReader: StreamingContentReader? = null,
     invocationVerifier: AgentInvocationVerifier? = null,
@@ -118,12 +122,12 @@ internal suspend fun <R> withBackendServicesCore(
     defaults: BackendSettings = defaultBackendSettings(),
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
     createClient: () -> Client = { OpenAiClient() },
-    createTitleGenerator: ((Client, BackendProviderStore) -> SessionTitleGenerator)? = null,
+    createTitleGenerator: ((Client, ProviderManager) -> SessionTitleGenerator)? = null,
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,
     turnStore: TurnStore? = null,
     mcpRuntime: BackendMcpRuntime? = null,
-    providerRepository: ProviderRepository,
+    providerRepository: ProviderStore,
     executeFrontendErrorHook: (suspend (NotificationHook, String) -> Unit)? = null,
     streamingContentReader: StreamingContentReader? = null,
     invocationVerifier: AgentInvocationVerifier? = null,
@@ -139,7 +143,7 @@ internal suspend fun <R> withBackendServicesCore(
 ): R = coroutineScope {
     val owner = supervisorChildScope()
     var login: LoginClient? = null
-    var providers: BackendProviderStore? = null
+    var providers: ProviderManager? = null
     var client: Client? = null
     var failure: Throwable? = null
     try {
@@ -147,10 +151,14 @@ internal suspend fun <R> withBackendServicesCore(
         val store = unified.backendStore
         val loginClient = createLoginClient().also { login = it }
         val api = createClient().also { client = it }
-        val providerStore = BackendProviderStore(
+        val providerStore = ProviderManager(
             owner = owner,
             repository = providerRepository,
-            settingsStore = store,
+            settingsStore = object : ToolRoutingConfigPort {
+                override val settings = store.settings
+                override suspend fun update(transform: (BackendSettings) -> BackendSettings): BackendSettings =
+                    store.update(transform)
+            },
             loginClient = loginClient,
             openAiClient = api,
             defaultChatGptBaseUrl = defaultChatGptBaseUrl,
@@ -163,13 +171,13 @@ internal suspend fun <R> withBackendServicesCore(
         val mcpOAuth = owner.DefaultMcpOAuthClient()
         withBackendGlobalState(
             unified = unified,
-            modelCatalog = providerStore.asDefaultModelCatalogStore(),
+            modelCatalog = providerStore.catalog.asDefaultModelCatalogStore(),
             tokenRefresher = mcpOAuth,
             loginPreparer = mcpOAuth,
             mcpRuntime = mcpRuntime,
         ) { global ->
-            val account = BackendAccountState(owner, providerStore)
-            val oauth = BackendOAuth(providerStore, loginClient, global.mcpManager, mcpOAuth)
+            val oauth = ProviderOAuth(providerStore, loginClient)
+            val mcpLogin = McpLogin(global.mcpManager, mcpOAuth)
             owner.launch(start = CoroutineStart.UNDISPATCHED) {
                 var previousMcp = store.settings.value.mcpServers
                 store.settings.collect { next ->
@@ -185,7 +193,7 @@ internal suspend fun <R> withBackendServicesCore(
                     previousMcp = currentMcp
                 }
             }
-            val effects = BackendFrontendEffectsImpl(oauth) { message ->
+            val effects = BackendFrontendEffectsImpl(oauth, mcpLogin) { message ->
                 val executor = executeFrontendErrorHook ?: return@BackendFrontendEffectsImpl
                 val selected = unified.current.frontend.hooks.filter { NotificationHookType.StopUnhandledError in it.types }
                 if (selected.isEmpty()) return@BackendFrontendEffectsImpl
@@ -211,10 +219,10 @@ internal suspend fun <R> withBackendServicesCore(
                 contextSettings = global.contextSettings,
                 clock = clock,
                 turnStore = turnStore,
-                providerResolver = { providerId -> providerStore.resolveLlmExecutionTarget(providerId) },
-                geminiProviderResolver = providerStore::resolveGeminiExecutionTarget,
-                resolveResponses = providerStore::resolveResponses,
-                modelResolver = { providerId, model -> providerStore.resolveModelInfo(providerId, model) },
+                providerResolver = { providerId -> providerStore.execution.resolveLlmExecutionTarget(providerId) },
+                geminiProviderResolver = providerStore.execution::resolveGeminiExecutionTarget,
+                resolveResponses = providerStore.execution::resolveResponses,
+                modelResolver = { providerId, model -> providerStore.execution.resolveModel(providerId, model) },
             )
             var persistence: BackendPersistence? = null
             var operationFailure: Throwable? = null
@@ -236,10 +244,10 @@ internal suspend fun <R> withBackendServicesCore(
                     checkAdmission = activePersistence::ensureAdmission,
                 )
                 val titleGenerator = createTitleGenerator?.invoke(api, providerStore)
-                    ?: OpenAiSessionTitleGenerator(api, targetResolver = providerStore::resolveSessionTitleTarget)
+                    ?: OpenAiSessionTitleGenerator(api, targetResolver = providerStore.execution::resolveSessionTitleTarget)
                 val creation = AgentCreationResolver(
                     defaults = { store.settings.value.newSession },
-                    resolveCatalog = providerStore::resolveCreationCatalog,
+                    resolveCatalog = providerStore.execution::resolveCreationCatalog,
                     acpService = activePersistence.acpClientConfigService,
                     environments = activePersistence::getEnvironments,
                     validateDirectory = { id, query ->
@@ -251,7 +259,7 @@ internal suspend fun <R> withBackendServicesCore(
                     repository = activePersistence.sessionRepository,
                     invocations = resolvedInvocations,
                     creation = creation,
-                    modelsForProvider = providerStore::modelsForProvider,
+                    modelsForProvider = providerStore.execution::modelsForProvider,
                     catalogChanges = activePersistence.unifiedSessionCatalogNonce,
                     checkAdmission = activePersistence::ensureAdmission,
                 )
@@ -259,7 +267,7 @@ internal suspend fun <R> withBackendServicesCore(
                     repository = activePersistence.sessionRepository,
                     invocations = resolvedInvocations,
                     creation = creation,
-                    models = providerStore::modelsForProvider,
+                    models = providerStore.execution::modelsForProvider,
                     checkAdmission = activePersistence::ensureAdmission,
                 )
                 val sessionTitles = BackendSessionTitleService(
@@ -292,7 +300,7 @@ internal suspend fun <R> withBackendServicesCore(
                 val globalService = BackendGlobalService(
                     scope = owner,
                     settings = global,
-                    account = account,
+                    account = providerStore,
                     effects = effects,
                     sessions = management,
                     turnErrors = controls.observeTurnErrors(),
@@ -312,6 +320,7 @@ internal suspend fun <R> withBackendServicesCore(
                     notificationBus = notificationBus,
                     persistence = activePersistence,
                     oauth = oauth,
+                    mcpLogin = mcpLogin,
                 )
                 coroutineScope {
                     val runnerMonitor = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -330,7 +339,6 @@ internal suspend fun <R> withBackendServicesCore(
                 closeBackendResources(
                     operationFailure,
                     { persistence?.closeAndDrain() },
-                    { account.closeAndJoin() },
                 )
             }
         }
@@ -358,13 +366,14 @@ public class BackendServices internal constructor(
     public val agent: BackendAgentService,
     public val sessionTitles: BackendSessionTitleService,
     public val providerTools: GlobalProviderTools,
-    public val providerStore: BackendProviderStore,
+    public val providerStore: ProviderManager,
     public val controlSubmission: AgentControlSubmission,
     internal val schedules: ScheduleRepository,
     public val settings: BackendGlobalState,
     private val notificationBus: MutableSharedFlow<Notification>,
     private val persistence: BackendPersistence,
-    public val oauth: BackendOAuth,
+    public val oauth: ProviderOAuth,
+    public val mcpLogin: McpLogin,
 ) {
     public fun ensureAdmission(): Unit = persistence.ensureAdmission()
 

@@ -1,14 +1,19 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
-import io.github.stream29.kodex.backend.http.singleLineDiagnostic
-import io.github.stream29.kodex.backend.http.serializationDiagnostic
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.auth.AgentPrincipal
+import io.github.stream29.kodex.auth.AuthenticatedPrincipal
+import io.github.stream29.kodex.auth.VerifiedBrowserSession
+import io.github.stream29.kodex.auth.readToken
+import io.github.stream29.kodex.auth.resolvePrincipal
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
+import io.github.stream29.kodex.backend.http.DeviceTokenRecord
+import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
+import io.github.stream29.kodex.backend.http.serializationDiagnostic
+import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
-import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.ktor.http.ContentType
 import io.ktor.http.Cookie
@@ -51,6 +56,7 @@ import io.ktor.server.sessions.Sessions
 import io.ktor.server.sessions.cookie
 import io.ktor.server.sessions.get
 import io.ktor.server.sessions.sessions
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.EncodeDefault
@@ -59,8 +65,6 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
-import java.util.UUID
-import kotlin.time.Instant
 
 private val authPluginsLogger = KotlinLogging.logger {}
 
@@ -105,18 +109,11 @@ internal data class ReadyzResponse(
 @Serializable
 internal data class LoginRequest(val token: String? = null)
 
-internal data class AuthenticatedPrincipal(
-    val tokenId: String?,
-    val label: String?,
-    val role: TokenRole,
-    val boundEnvironmentId: EnvironmentId?,
-    val viaCookie: Boolean,
-    val sessionId: String? = null,
-    val agentCliCredential: ActiveAgentCliCredential? = null,
-    val expiresAt: Instant? = null,
-)
+internal val AgentPrincipal.tokenContext: AuthenticatedTokenContext
+    get() = AuthenticatedTokenContext(record.tokenId, record.role, record.boundEnvironmentId, record.revokedAt != null)
 
-internal data class AgentPrincipal(val tokenContext: AuthenticatedTokenContext)
+internal val AuthenticatedPrincipal.role: TokenRole
+    get() = if (agentCliCredential != null) TokenRole.AgentCli else device?.role ?: TokenRole.FrontendClient
 
 internal val NoStoreHeadersPlugin = createRouteScopedPlugin("NoStoreHeaders") {
     onCallRespond { call, _ ->
@@ -287,8 +284,8 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
                         "Token role ${TokenRole.AgentCli} is forbidden on $AgentConnectWebSocketPath.",
                     )
                 }
-                val tokenContext = withContext(database.ioDispatcher) { tokenStore.verifyTokenContext(rawToken) }
-                if (tokenContext == null || tokenContext.revoked) {
+                val tokenContext = withContext(database.ioDispatcher) { tokenStore.tokens.readToken(rawToken) }
+                if (tokenContext == null || tokenContext.revokedAt != null) {
                     return@authenticate rejectAuth(HttpStatusCode.Unauthorized, "Invalid or revoked EnvironmentAgent token.")
                 }
                 if (tokenContext.role != TokenRole.EnvironmentAgent) {
@@ -323,48 +320,8 @@ internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
         ?.takeIf { it.authScheme.equals("Bearer", ignoreCase = true) }
         ?.blob
         ?.trim()
-    if (!bearer.isNullOrEmpty()) {
-        if (agentCliRegistry.isCliToken(bearer)) {
-            val activeCli = agentCliRegistry.verify(bearer) ?: return null
-            return AuthenticatedPrincipal(
-                tokenId = activeCli.credentialId,
-                label = null,
-                role = TokenRole.AgentCli,
-                boundEnvironmentId = activeCli.hostKey.environmentId,
-                viaCookie = false,
-                agentCliCredential = activeCli,
-                expiresAt = activeCli.expiresAt,
-            )
-        }
-        val record = verifyDevice(bearer)
-        return record?.let {
-            AuthenticatedPrincipal(
-                tokenId = it.tokenId,
-                label = it.label,
-                role = it.role,
-                boundEnvironmentId = it.boundEnvironmentId,
-                viaCookie = false,
-                expiresAt = it.expiresAt,
-            )
-        }
-    }
-    if (request.headers[HttpHeaders.Authorization] != null) return null
-    val sessionCookie = sessions.get<CloudSessionCookie>()?.sessionId?.trim()
-    if (!sessionCookie.isNullOrEmpty()) {
-        val record = verifyBrowser(sessionCookie)
-        return record?.let {
-            AuthenticatedPrincipal(
-                tokenId = it.token?.tokenId,
-                label = it.token?.label,
-                role = TokenRole.FrontendClient,
-                boundEnvironmentId = null,
-                viaCookie = true,
-                sessionId = sessionCookie,
-                expiresAt = minOf(it.expiresAt, it.token?.expiresAt ?: it.expiresAt),
-            )
-        }
-    }
-    return null
+    return resolvePrincipal(bearer, request.headers[HttpHeaders.Authorization] != null,
+        { sessions.get<CloudSessionCookie>()?.sessionId?.trim() }, agentCliRegistry, verifyDevice, verifyBrowser)
 }
 
 internal fun ApplicationCall.singleAuthHeaderOrNull(): HttpAuthHeader? =

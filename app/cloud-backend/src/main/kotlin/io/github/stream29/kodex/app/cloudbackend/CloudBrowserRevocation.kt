@@ -1,22 +1,15 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.backend.http.credentialFailure
+
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.rpc.server.credentialFailure
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
-import kotlin.time.TimeSource
 
 private val logger = KotlinLogging.logger {}
 
@@ -56,47 +49,5 @@ internal suspend fun listenForAuthRevocations(bus: RedisPubSubBus, namespace: St
             }
             delay(1.seconds)
         }
-    }
-}
-
-/** Slow SSE readers and Redis reconnects must never stall the daemon recheck deadline. */
-internal suspend fun monitorCloudAuthRevocations(
-    bus: RedisPubSubBus,
-    namespace: String,
-    authReverifyIntervalMs: Long,
-    reverifyConnections: suspend () -> Unit,
-    reverifySubscriptions: suspend () -> Unit,
-) = coroutineScope {
-    val sockets = Channel<Unit>(Channel.CONFLATED)
-    val subscriptions = Channel<Unit>(Channel.CONFLATED)
-    val interval = authReverifyIntervalMs.milliseconds
-    // The deadline includes the verification itself, not just the time until its next start.
-    val verificationBudget = 3.seconds
-    launch {
-        sockets.recheckEvery(interval.coerceAtMost(5.seconds - verificationBudget)) {
-            withTimeout(verificationBudget) { reverifyConnections() }
-        }
-    }
-    launch { subscriptions.recheckEvery(interval.coerceAtMost(15.seconds - verificationBudget), reverifySubscriptions) }
-    listenForAuthRevocations(bus, namespace) {
-        sockets.trySend(Unit)
-        subscriptions.trySend(Unit)
-    }
-}
-
-private suspend fun Channel<Unit>.recheckEvery(interval: Duration, verify: suspend () -> Unit) {
-    var remaining = interval
-    while (currentCoroutineContext().isActive) {
-        withTimeoutOrNull(remaining) { receive() }
-        val started = TimeSource.Monotonic.markNow()
-        try {
-            verify()
-        } catch (failure: Exception) {
-            currentCoroutineContext().ensureActive()
-            logger.warn(credentialFailure("Reverifying active credentials", failure)) {
-                "Active credential verification failed; will retry."
-            }
-        }
-        remaining = interval - started.elapsedNow()
     }
 }

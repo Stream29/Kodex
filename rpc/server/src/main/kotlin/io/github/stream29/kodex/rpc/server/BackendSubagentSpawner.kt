@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.auth.AgentInvocationVerifier
+
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode

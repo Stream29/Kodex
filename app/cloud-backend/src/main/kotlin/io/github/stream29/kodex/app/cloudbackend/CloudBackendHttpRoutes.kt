@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.auth.AuthService
+import io.github.stream29.kodex.auth.PasskeyRelyingParty
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
@@ -19,14 +21,14 @@ import io.ktor.server.routing.route
 import io.ktor.server.sessions.get
 import io.ktor.server.sessions.sessions
 import io.ktor.util.toMap
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.seconds
 
 /** The shared client owns the connection and reconnect lifecycle. Keep the PING failure for /readyz. */
 internal class CloudRedisReadiness(private val client: SharedRedisClient) {
@@ -74,10 +76,7 @@ internal fun Routing.installCloudHttpRoutes(
     database: PostgresDatabase,
     tokenStore: PostgresDeviceTokenStore,
     agentCliRegistry: AgentCliCredentialRegistry,
-    adminStore: CloudAdminStore,
-    passwordAuth: CloudPasswordAuth,
-    passkeyAuth: CloudPasskeyAuth,
-    deviceAuth: CloudDeviceAuth,
+    auth: AuthService,
     activeHub: EnvironmentConnectionHub,
     oauthAttempts: PostgresOAuthAttemptStore?,
     onBrowserSessionRevoked: suspend (sessionId: String) -> Unit,
@@ -144,7 +143,7 @@ internal fun Routing.installCloudHttpRoutes(
                 )
                 return@get
             }
-            val admin = withContext(database.ioDispatcher) { adminStore.status() }
+            val admin = withContext(database.ioDispatcher) { auth.status() }
             val payload = CloudSessionAuthInfo(
                 authenticated = principal != null,
                 businessProtocol = protocolVersion,
@@ -162,13 +161,13 @@ internal fun Routing.installCloudHttpRoutes(
         }
 
         installCloudPasswordRoutes(
-            protocolVersion, config, trustedProxies, database, tokenStore, agentCliRegistry, passwordAuth, activeHub.channel.backendInstanceId,
+            protocolVersion, config, trustedProxies, database, tokenStore, agentCliRegistry, auth, activeHub.channel.backendInstanceId,
         )
         installCloudPasskeyRoutes(
-            protocolVersion, config, trustedProxies, database, tokenStore, agentCliRegistry, passkeyAuth, activeHub.channel.backendInstanceId,
+            protocolVersion, config, trustedProxies, database, tokenStore, agentCliRegistry, auth, activeHub.channel.backendInstanceId,
             sharedRedis,
         )
-        installCloudDeviceAuthApi(config, trustedProxies, database, tokenStore, agentCliRegistry, deviceAuth)
+        installCloudDeviceAuthApi(config, trustedProxies, database, tokenStore, agentCliRegistry, auth)
 
         post("/auth/login") {
             val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
@@ -185,7 +184,7 @@ internal fun Routing.installCloudHttpRoutes(
                 )
                 return@post
             }
-            val record = withContext(database.ioDispatcher) { tokenStore.verifyDeviceToken(token) }
+            val record = withContext(database.ioDispatcher) { auth.verifyDeviceToken(token) }
             if (record == null) {
                 call.respond(HttpStatusCode.Unauthorized, CloudErrorResponse("Invalid or revoked device token."))
                 return@post
@@ -218,7 +217,7 @@ internal fun Routing.installCloudHttpRoutes(
             if (!call.allowAuthFacadeRequest(database, tokenStore, agentCliRegistry, effectiveOrigin)) return@post
             val sessionId = call.sessions.get<CloudSessionCookie>()?.sessionId?.trim()
             if (!sessionId.isNullOrEmpty()) {
-                withContext(database.ioDispatcher) { tokenStore.revokeBrowserSession(sessionId) }
+                withContext(database.ioDispatcher) { auth.revokeBrowserSession(sessionId) }
                 onBrowserSessionRevoked(sessionId)
             }
             call.appendBrowserSessionCookie(value = "", maxAgeSeconds = 0, secure = effectiveOrigin.isSecure)
@@ -226,7 +225,7 @@ internal fun Routing.installCloudHttpRoutes(
         }
     }
 
-    installCloudDeviceApproval(config, trustedProxies, database, tokenStore, agentCliRegistry, deviceAuth)
+    installCloudDeviceApproval(config, trustedProxies, database, tokenStore, agentCliRegistry, auth)
 
     if (oauthAttempts != null) {
         route(CloudMcpOAuthCallbackPath) {

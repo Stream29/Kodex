@@ -304,6 +304,10 @@ moduleTree("app") {
     }
 }
 
+moduleTree("auth") {}
+
+moduleTree("provider") {}
+
 moduleTree("environment") {
     module("protocol")
     module("host")
@@ -341,7 +345,6 @@ moduleTree("tool") {
     module("apply-patch")
     module("await-event")
     module("core")
-    module("image-generation")
     module("intent-name")
     module("plan")
     moduleTree("read-media") {

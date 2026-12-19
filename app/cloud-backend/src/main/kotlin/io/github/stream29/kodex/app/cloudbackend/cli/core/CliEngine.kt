@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
+import io.github.stream29.kodex.backend.http.GlobalOperationRejected
+
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.boundDiagnostic
 import io.github.stream29.kodex.app.cloudbackend.businessDiagnostic
@@ -18,7 +20,6 @@ import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.contract.CliContract
 import io.github.stream29.kodex.cli.contract.CliNamespace
 import io.github.stream29.kodex.cli.contract.CliParseResult
-import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.SerializationStrategy

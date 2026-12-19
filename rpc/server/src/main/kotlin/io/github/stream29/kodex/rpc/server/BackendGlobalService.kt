@@ -3,6 +3,12 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.backend.http.GlobalOperationRejected
+import io.github.stream29.kodex.backend.http.globalRejection
+import io.github.stream29.kodex.provider.GlobalProviderTools
+import io.github.stream29.kodex.provider.ProviderManager
+import io.github.stream29.kodex.provider.generateImageForCli
+import io.github.stream29.kodex.provider.searchForCli
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigConflict
 import io.github.stream29.kodex.acp.backend.AcpClientNotFoundException
@@ -93,7 +99,7 @@ import kotlin.time.Duration.Companion.seconds
 public class BackendGlobalService internal constructor(
     private val scope: CoroutineScope,
     private val settings: BackendGlobalState,
-    private val account: BackendAccountState,
+    private val account: ProviderManager,
     private val effects: BackendFrontendEffects,
     private val sessions: BackendSessionManagement,
     private val turnErrors: Flow<AgentTurnError>,
@@ -175,7 +181,9 @@ public class BackendGlobalService internal constructor(
         inBackend {
             val snapshot = settings.unified.current
             if (snapshot.backend != expect) return@inBackend false
-            val normalized = account.providerStore.validateSettingsChange(expect, update, persistence.acpClientConfigService)
+            val normalized = account.validateSettingsChange(expect, update) { id ->
+                persistence.acpClientConfigService?.getClientConfig(id)?.environmentId
+            }
             settings.compareAndSetSettings(snapshot, normalized)
         }
 
@@ -187,11 +195,11 @@ public class BackendGlobalService internal constructor(
     public suspend fun refreshModelCatalog(): ModelCatalogRefreshResult = inBackend { settings.refreshModelCatalog() }
     public suspend fun getAuthentication(): SettingsAuthenticationState = observation { account.authentication.value }
     public fun getAuthenticationFlow(): Flow<SettingsAuthenticationState> = observation { account.authentication }
-    public suspend fun getAccountUsage(): SettingsAccountUsageState = observation { account.accountUsage.value }
-    public fun getAccountUsageFlow(): Flow<SettingsAccountUsageState> = observation { account.accountUsage }
-    public suspend fun refreshAccountUsage(): Unit = inBackend { account.refreshAccountUsage() }
+    public suspend fun getAccountUsage(): SettingsAccountUsageState = observation { account.catalog.accountUsage.value }
+    public fun getAccountUsageFlow(): Flow<SettingsAccountUsageState> = observation { account.catalog.accountUsage }
+    public suspend fun refreshAccountUsage(): Unit = inBackend { account.catalog.refreshAccountUsage() }
     public suspend fun consumeUsageReset(creditId: String): CodexRateLimitResetOutcome =
-        inBackend { account.consumeUsageReset(creditId) }
+        inBackend { account.catalog.consumeUsageReset(creditId) }
 
     public suspend fun removeAuthentication(credentialId: String): Unit =
         inBackend { effects.removeAuthentication(credentialId) }
@@ -207,36 +215,36 @@ public class BackendGlobalService internal constructor(
 
     // --- Providers Registry, Per-Provider Catalogs & Usage ---
 
-    public suspend fun listProviders(): List<ProviderSummary> = observation { account.providers.value }
-    public fun getProvidersFlow(): Flow<List<ProviderSummary>> = observation { account.providers }
+    public suspend fun listProviders(): List<ProviderSummary> = observation { account.list() }
+    public fun getProvidersFlow(): Flow<List<ProviderSummary>> = observation { account.providersFlow }
     public suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary =
-        inBackend { account.upsertApiKeyProvider(request) }
+        inBackend { account.upsertApiKey(request) }
     public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
-        inBackend { account.updateProvider(request) }
+        inBackend { account.update(request) }
     public suspend fun deleteProvider(providerId: String): Boolean =
-        inBackend { account.deleteProvider(providerId) }
+        inBackend { account.delete(providerId) }
     public suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult =
-        inBackend { account.testProviderConnection(providerId) }
+        inBackend { account.testConnection(providerId) }
     public suspend fun getProviderCatalogs(): List<ProviderCatalogEntry> =
-        observation { account.providerCatalogs.value }
+        observation { account.catalog.catalogsFlow.value }
     public fun getProviderCatalogsFlow(): Flow<List<ProviderCatalogEntry>> =
-        observation { account.providerCatalogs }
+        observation { account.catalog.catalogsFlow }
     public suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult =
-        inBackend { account.refreshProviderModelCatalog(providerId) }
+        inBackend { account.catalog.refreshModelCatalog(providerId) }
     public suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState =
-        inBackend { account.getProviderAccountUsage(providerId) }
+        inBackend { account.catalog.getProviderAccountUsage(providerId) }
     public suspend fun refreshProviderAccountUsage(providerId: String): SettingsAccountUsageState =
-        inBackend { account.refreshProviderAccountUsage(providerId) }
+        inBackend { account.catalog.refreshAccountUsage(providerId) }
     public suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome =
         inBackend {
             require(creditId.isNotBlank()) { "Reset credit ID must not be blank." }
-            account.consumeProviderUsageReset(providerId, creditId)
+            account.catalog.consumeUsageReset(providerId, creditId)
         }
 
     // --- Global Provider Tools ---
 
     override suspend fun runGlobalWebSearch(commands: SearchCommands): SearchResponse = inBackend {
-        val route = account.providerStore.resolveWebSearchTarget { throw globalRejection(BusinessErrorCode.UNAVAILABLE, it) }
+        val route = account.execution.resolveWebSearchClient { throw globalRejection(BusinessErrorCode.UNAVAILABLE, it) }
             ?: throw globalRejection(
                 BusinessErrorCode.UNAVAILABLE,
                 "No Web Search provider is configured in Settings > Providers > Tool routing.",
@@ -245,7 +253,7 @@ public class BackendGlobalService internal constructor(
     }
 
     override suspend fun generateGlobalImage(arguments: ImageGenToolArguments): GeneratedImagePayload = inBackend {
-        val (target, imageModel) = account.providerStore.resolveImageTarget()
+        val (target, imageModel) = account.execution.resolveImageClient()
             ?: throw globalRejection(
                 BusinessErrorCode.UNAVAILABLE,
                 "No Image Generation provider is configured in Settings > Providers > Tool routing.",

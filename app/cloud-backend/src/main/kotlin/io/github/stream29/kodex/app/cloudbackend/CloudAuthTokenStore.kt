@@ -4,10 +4,23 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
+import io.github.stream29.kodex.auth.AuthTokenStore
+import io.github.stream29.kodex.auth.AuthTransaction
+import io.github.stream29.kodex.auth.BrowserAuthMethod
+import io.github.stream29.kodex.auth.VerifiedBrowserSession
+import io.github.stream29.kodex.auth.acceptsBrowserSession
+import io.github.stream29.kodex.auth.issueDeviceToken
+import io.github.stream29.kodex.backend.http.DeviceTokenRecord
+import io.github.stream29.kodex.backend.http.DeviceTokenTarget
+import io.github.stream29.kodex.backend.http.IssuedDeviceToken
+import io.github.stream29.kodex.backend.http.credentialFailure
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
-import io.github.stream29.kodex.rpc.server.credentialFailure
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -30,27 +43,14 @@ import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.update
 import org.jetbrains.exposed.v1.jdbc.updateReturning
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.util.Base64
-import java.util.HexFormat
-import kotlin.time.Clock
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.minutes
-import kotlin.time.Duration.Companion.seconds
-import kotlin.time.Instant
 
 private val logger = KotlinLogging.logger {}
-private val TokenRandom = SecureRandom()
-private val HexFormatter = HexFormat.of()
-private val UrlSafeBase64 = Base64.getUrlEncoder().withoutPadding()
-
 internal class CloudAuthTokenStore(
     private val database: PostgresDatabase,
     private val clock: Clock,
     touchMinIntervalMillis: Long,
     private val onRevoked: () -> Unit = {},
-) {
+) : AuthTokenStore {
     private val touchInterval = touchMinIntervalMillis.coerceAtLeast(0).milliseconds
     private val tokens = CloudDeviceTokensTable
     private val sessions = CloudBrowserSessionsTable
@@ -64,25 +64,18 @@ internal class CloudAuthTokenStore(
         boundEnvironmentId: EnvironmentId?,
         expiresAt: Instant? = null,
     ): IssuedDeviceToken = with(transaction) {
-        val name = label.trim()
-        require(name.isNotEmpty()) { "Device token label must not be blank." }
-        require(role != TokenRole.EnvironmentAgent || boundEnvironmentId != null) {
-            "boundEnvironmentId is required when creating an EnvironmentAgent token."
-        }
-        val now = clock.now()
-        require(expiresAt == null || expiresAt > now) { "Device token expiration must be in the future." }
-        val id = "tok_${HexFormatter.formatHex(TokenRandom.generateBytes(12))}"
-        val plaintext = "kdx_${randomUrlSafeToken(32)}"
+        val issued = issueDeviceToken(DeviceTokenTarget(role, label, boundEnvironmentId), clock.now(), expiresAt)
+        val record = issued.record
         tokens.insert {
-            it[tokens.tokenId] = id
-            it[tokens.label] = name
-            it[tokens.tokenHash] = sha256Hex(plaintext)
+            it[tokens.tokenId] = record.tokenId
+            it[tokens.label] = record.label
+            it[tokens.tokenHash] = sha256Hex(issued.plaintextToken)
             it[tokens.role] = role.name
             it[tokens.boundEnvironmentId] = boundEnvironmentId?.value
-            it[tokens.createdAt] = now
+            it[tokens.createdAt] = record.createdAt
             it[tokens.expiresAt] = expiresAt
         }
-        IssuedDeviceToken(DeviceTokenRecord(id, name, role, boundEnvironmentId, now, expiresAt), plaintext)
+        issued
     }
 
     fun createEnrolledEnvironmentTokens(
@@ -95,7 +88,14 @@ internal class CloudAuthTokenStore(
         agent to client
     }
 
-    fun listTokens(): List<DeviceTokenRecord> = database.transaction {
+    override fun issueToken(tx: AuthTransaction?, target: DeviceTokenTarget, expiresAt: Instant?): IssuedDeviceToken =
+        if (tx == null) database.transaction { insertToken(this, target.label, target.role, target.environmentId, expiresAt) }
+        else insertToken(tx.jdbc, target.label, target.role, target.environmentId, expiresAt)
+
+    override fun issueSession(tx: AuthTransaction, method: BrowserAuthMethod, ttlSeconds: Long): String =
+        insertBrowserSession(tx.jdbc, null, method, ttlSeconds)
+
+    override fun listTokens(): List<DeviceTokenRecord> = database.transaction {
         tokens.select(tokenFields)
             .where { tokens.role neq TokenRole.AgentCli.name }
             .orderBy(tokens.createdAt to SortOrder.DESC, tokens.tokenId to SortOrder.ASC)
@@ -113,7 +113,7 @@ internal class CloudAuthTokenStore(
         }
     }
 
-    fun revokeToken(tokenId: String): Boolean {
+    override fun revokeToken(tokenId: String): Boolean {
         val id = tokenId.trim()
         if (id.isEmpty()) return false
         return database.transaction {
@@ -141,21 +141,7 @@ internal class CloudAuthTokenStore(
         sessions.update({ (sessions.tokenId inList ids) and sessions.revokedAt.isNull() }) { it[revokedAt] = now }
     }
 
-    fun verifyDeviceToken(plaintextToken: String): DeviceTokenRecord? =
-        lookupToken(plaintextToken)?.takeIf { it.revokedAt == null }
-
-    fun verifyTokenContext(rawToken: String): AuthenticatedTokenContext? = lookupToken(rawToken)?.let {
-        AuthenticatedTokenContext(
-            tokenId = it.tokenId,
-            role = it.role,
-            boundEnvironmentId = it.boundEnvironmentId,
-            revoked = it.revokedAt != null,
-        )
-    }
-
-    private fun lookupToken(rawToken: String): DeviceTokenRecord? {
-        if (rawToken.isBlank()) return null
-        val hash = sha256Hex(rawToken)
+    override fun lookupToken(hash: String): DeviceTokenRecord? {
         return database.transaction {
             val now = clock.now()
             val token = tokens.select(tokenFields).where { tokens.tokenHash eq hash }
@@ -198,9 +184,7 @@ internal class CloudAuthTokenStore(
         sessionId
     }
 
-    fun verifyBrowserSession(sessionId: String): VerifiedBrowserSession? {
-        if (sessionId.isBlank()) return null
-        val hash = sha256Hex(sessionId)
+    override fun lookupBrowserSession(hash: String): VerifiedBrowserSession? {
         return database.transaction {
             val now = clock.now()
             val row = sessions.leftJoin(tokens, { tokenId }, { tokenId })
@@ -215,9 +199,7 @@ internal class CloudAuthTokenStore(
             val token = if (tokenId != null) {
                 if (row.getOrNull(tokens.tokenId) == null) return@transaction null
                 record(row).also {
-                    if (it.revokedAt != null || it.expiresAt?.let { expiry -> expiry <= now } == true ||
-                        it.role != TokenRole.FrontendClient
-                    ) return@transaction null
+                    if (!it.acceptsBrowserSession(now)) return@transaction null
                     touchToken(it, now)
                 }
             } else {
@@ -234,7 +216,7 @@ internal class CloudAuthTokenStore(
         }
     }
 
-    fun revokeBrowserSession(sessionId: String): Boolean {
+    override fun revokeBrowserSession(sessionId: String): Boolean {
         if (sessionId.isBlank()) return false
         val hash = sha256Hex(sessionId)
         return database.transaction {
@@ -289,25 +271,3 @@ internal class CloudAuthTokenStore(
         )
     }
 }
-
-internal enum class BrowserAuthMethod(val wireName: String) {
-    DeviceToken("device_token"),
-    Password("password"),
-    Passkey("passkey"),
-}
-
-internal data class VerifiedBrowserSession(
-    val method: BrowserAuthMethod,
-    val token: DeviceTokenRecord?,
-    val expiresAt: Instant,
-)
-
-internal fun sha256Hex(input: String): String =
-    HexFormatter.formatHex(MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8)))
-
-internal fun constantTimeEquals(a: String, b: String): Boolean =
-    MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
-
-private fun SecureRandom.generateBytes(size: Int): ByteArray = ByteArray(size).also { nextBytes(it) }
-
-internal fun randomUrlSafeToken(byteCount: Int): String = UrlSafeBase64.encodeToString(TokenRandom.generateBytes(byteCount))

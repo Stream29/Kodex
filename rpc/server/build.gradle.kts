@@ -6,6 +6,8 @@ plugins {
 
 dependencies {
     api(project(":rpc-client"))
+    api(project(":auth"))
+    api(project(":provider"))
     api(project(":environment-host"))
     api(project(":openai-client"))
     api(project(":app-backend-settings"))
@@ -30,10 +32,8 @@ dependencies {
     implementation(project(":openai-account-usage"))
     implementation(project(":mcp-backend"))
     implementation(project(":openai-model-catalog"))
-    implementation(project(":tool-image-generation"))
     implementation(project(":utils-kotlinx-io-coroutines"))
     implementation(project(":utils-os-environment"))
-    implementation(project(":openai-account-usage-backend"))
     implementation(project(":utils-coroutines"))
     implementation(libs.ktor.http)
     implementation(libs.ktor.utils)

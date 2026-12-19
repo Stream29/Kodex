@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.auth.BusinessCredential
+import io.github.stream29.kodex.auth.BusinessCredentialKey
+
 import io.github.stream29.kodex.backend.http.BusinessSseLimitReason
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.BusinessRejected

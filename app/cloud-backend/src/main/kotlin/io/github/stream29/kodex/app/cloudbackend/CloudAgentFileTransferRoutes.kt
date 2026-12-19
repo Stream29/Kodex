@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.auth.AgentPrincipal
 import io.github.stream29.kodex.environment.host.FileTransferDirection
 import io.github.stream29.kodex.environment.host.FileTransferHub
 import io.github.stream29.kodex.environment.host.FileTransferLimitExceeded

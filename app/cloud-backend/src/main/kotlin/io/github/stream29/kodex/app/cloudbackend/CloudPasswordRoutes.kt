@@ -1,8 +1,14 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.auth.AdminPasswordHash
+import io.github.stream29.kodex.auth.AuthService
+import io.github.stream29.kodex.auth.EffectiveRequestOrigin
+import io.github.stream29.kodex.auth.originsMatch
+import io.github.stream29.kodex.auth.validAdminUsername
+import io.github.stream29.kodex.backend.http.DeviceTokenTarget
+import io.github.stream29.kodex.backend.http.IssuedDeviceToken
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
-import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -36,25 +42,6 @@ internal class CliPasswordLoginRequest(
     val label: String,
     @SerialName("environment_id") val environmentId: String? = null,
 )
-
-@Serializable
-internal data class DeviceTokenTarget(val role: TokenRole, val label: String, val environmentId: EnvironmentId?) {
-    companion object {
-        fun parse(role: String, label: String, environmentId: String?): DeviceTokenTarget? {
-            val cleanLabel = label.trim()
-            if (cleanLabel.length !in 1..128 || cleanLabel.any(Char::isISOControl)) return null
-            return when (role) {
-                "frontend" -> if (environmentId == null) DeviceTokenTarget(TokenRole.FrontendClient, cleanLabel, null) else null
-                "agent" -> {
-                    val id = environmentId?.trim() ?: return null
-                    if (id.length !in 1..128 || id.any(Char::isISOControl)) return null
-                    DeviceTokenTarget(TokenRole.EnvironmentAgent, cleanLabel, EnvironmentId(id))
-                }
-                else -> null
-            }
-        }
-    }
-}
 
 /** An explicit bearer never falls back to cookie/public access, including on public login endpoints. */
 internal suspend fun ApplicationCall.allowAuthFacadeRequest(
@@ -107,7 +94,7 @@ internal fun Route.installCloudPasswordRoutes(
     database: PostgresDatabase,
     tokenStore: PostgresDeviceTokenStore,
     registry: AgentCliCredentialRegistry,
-    passwordAuth: CloudPasswordAuth,
+    passwordAuth: AuthService,
     backendId: BackendInstanceId,
 ) {
     post("/auth/setup") {
@@ -123,7 +110,7 @@ internal fun Route.installCloudPasswordRoutes(
             val outcome = withContext(database.ioDispatcher) {
                 passwordAuth.setup(clientIpRateLimitKey(call, proxies), input.bootstrapCode, input.username, password)
             }
-            if (outcome == CloudPasswordAuth.Outcome.Allowed) {
+            if (outcome == AuthService.Outcome.Allowed) {
                 call.respondNoStore(HttpStatusCode.Created, CloudSessionAuthInfo(false, protocolVersion))
             } else {
                 call.respondPasswordRejection(outcome)
@@ -141,11 +128,11 @@ internal fun Route.installCloudPasswordRoutes(
         try {
             var sessionId: String? = null
             val outcome = withContext(database.ioDispatcher) {
-                passwordAuth.authenticate(clientIpRateLimitKey(call, proxies), input.username, password) {
-                    sessionId = tokenStore.insertBrowserSession(this, null, BrowserAuthMethod.Password, config.sessionTtlSeconds)
+                passwordAuth.loginPassword(clientIpRateLimitKey(call, proxies), input.username, password, config.sessionTtlSeconds) {
+                    sessionId = it
                 }
             }
-            if (outcome == CloudPasswordAuth.Outcome.Allowed) {
+            if (outcome == AuthService.Outcome.Allowed) {
                 call.finishAdminBrowserLogin(protocolVersion, checkNotNull(sessionId), backendId, config.sessionTtlSeconds, origin)
             } else {
                 call.respondPasswordRejection(outcome)
@@ -168,11 +155,11 @@ internal fun Route.installCloudPasswordRoutes(
         try {
             var issued: IssuedDeviceToken? = null
             val outcome = withContext(database.ioDispatcher) {
-                passwordAuth.authenticate(clientIpRateLimitKey(call, proxies), input.username, password) {
-                    issued = tokenStore.insertToken(this, target.label, target.role, target.environmentId)
+                passwordAuth.loginDevice(clientIpRateLimitKey(call, proxies), input.username, password, target) {
+                    issued = it
                 }
             }
-            if (outcome == CloudPasswordAuth.Outcome.Allowed) {
+            if (outcome == AuthService.Outcome.Allowed) {
                 call.respondNoStore(HttpStatusCode.Created, checkNotNull(issued))
             } else {
                 call.respondPasswordRejection(outcome)
@@ -183,16 +170,16 @@ internal fun Route.installCloudPasswordRoutes(
     }
 }
 
-private suspend fun ApplicationCall.respondPasswordRejection(outcome: CloudPasswordAuth.Outcome) {
+private suspend fun ApplicationCall.respondPasswordRejection(outcome: AuthService.Outcome) {
     when (outcome) {
-        CloudPasswordAuth.Outcome.Invalid ->
+        AuthService.Outcome.Invalid ->
             respondNoStore(HttpStatusCode.Unauthorized, CloudErrorResponse("Invalid credentials."))
-        CloudPasswordAuth.Outcome.Limited -> {
+        AuthService.Outcome.Limited -> {
             response.header(HttpHeaders.RetryAfter, "300")
             respondNoStore(HttpStatusCode.TooManyRequests, CloudErrorResponse("Too many attempts. Try again later."))
         }
-        CloudPasswordAuth.Outcome.AlreadyConfigured ->
+        AuthService.Outcome.AlreadyConfigured ->
             respondNoStore(HttpStatusCode.Conflict, CloudErrorResponse("Browser setup is not available."))
-        CloudPasswordAuth.Outcome.Allowed -> error("Unexpected successful password authentication outcome.")
+        AuthService.Outcome.Allowed -> error("Unexpected successful password authentication outcome.")
     }
 }

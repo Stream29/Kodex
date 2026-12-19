@@ -4,7 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.provider.SessionTitleTarget
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.Response
@@ -20,11 +20,6 @@ import kotlin.uuid.ExperimentalUuidApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
-
-internal data class SessionTitleTarget(
-    val target: ProviderTarget,
-    val selection: AgentProviderSelection.Responses,
-)
 
 internal class OpenAiSessionTitleGenerator(
     private val client: OpenAiClient,

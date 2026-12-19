@@ -27,27 +27,6 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 val cloudBackendUnitTest by testSuite {
-    test("TrustedProxyAllowlist matches IPv4/IPv6 CIDRs, IPv4-mapped IPv6, and rejects invalid entries") {
-        val allowlist = TrustedProxyAllowlist(listOf("127.0.0.1/32", "10.20.0.0/16", "::1/128", "fc00::/7"))
-        assertTrue(allowlist.isTrusted("127.0.0.1"))
-        assertTrue(allowlist.isTrusted("::ffff:127.0.0.1"))
-        assertTrue(allowlist.isTrusted("10.20.30.40"))
-        assertFalse(allowlist.isTrusted("10.21.0.1"))
-        assertTrue(allowlist.isTrusted("::1"))
-        assertTrue(allowlist.isTrusted("[::1]"))
-        assertTrue(allowlist.isTrusted("fd12:3456:789a::1"))
-        assertFalse(allowlist.isTrusted("2001:db8::1"))
-        assertFalse(allowlist.isTrusted("evil.example"))
-        assertFalse(allowlist.isTrusted(null))
-
-        assertFailsWith<IllegalArgumentException> {
-            TrustedProxyAllowlist(listOf("not-an-ip/24"))
-        }
-        assertFailsWith<IllegalArgumentException> {
-            TrustedProxyAllowlist(listOf("10.0.0.0/33"))
-        }
-    }
-
     test("validateTransportConfig refuses plain HTTP unless trustedProxies or insecureHttp is supplied") {
         // Non-loopback without TLS, trustedProxies, or insecureHttp -> rejected
         assertFailsWith<IllegalArgumentException> {
@@ -79,18 +58,6 @@ val cloudBackendUnitTest by testSuite {
                 insecureHttp = true,
             ),
         )
-    }
-
-    test("originsMatch normalizes default ports and rejects mismatched or malformed origins") {
-        assertTrue(originsMatch("https://kodex.example.com", "https://kodex.example.com:443"))
-        assertTrue(originsMatch("HTTPS://KODEX.EXAMPLE.COM:443", "https://kodex.example.com"))
-        assertTrue(originsMatch("http://127.0.0.1:80", "http://127.0.0.1"))
-        assertTrue(originsMatch("https://127.0.0.1:8443", "https://127.0.0.1:8443"))
-        assertFalse(originsMatch("http://kodex.example.com", "https://kodex.example.com"))
-        assertFalse(originsMatch("https://evil.example", "https://kodex.example.com"))
-        assertFalse(originsMatch("https://kodex.example.com:8443", "https://kodex.example.com:8444"))
-        assertFalse(originsMatch("https://kodex.example.com/path", "https://kodex.example.com"))
-        assertFalse(originsMatch("null", "https://kodex.example.com"))
     }
 
     test("Postgres SSL modes decode only supported values") {

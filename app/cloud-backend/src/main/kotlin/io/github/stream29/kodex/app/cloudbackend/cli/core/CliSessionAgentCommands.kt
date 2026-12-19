@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
+import io.github.stream29.kodex.auth.CallerIdentity
+
 import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.contract.CliAskAddress
 import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
@@ -27,7 +29,6 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchExcepti
 import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
 import io.github.stream29.kodex.eventbus.contract.DynamicEventException
 import io.github.stream29.kodex.backend.http.BusinessRejected
-import io.github.stream29.kodex.app.cloudbackend.CallerIdentity
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.chooseResponses

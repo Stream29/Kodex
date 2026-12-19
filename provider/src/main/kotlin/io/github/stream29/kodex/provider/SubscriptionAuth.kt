@@ -1,0 +1,53 @@
+package io.github.stream29.kodex.provider
+
+import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
+import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
+import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Instant
+
+internal data class ActiveSubscriptionAuth(
+    val tokens: OpenAiSubscriptionTokens,
+    val lastRefresh: Instant,
+) {
+    fun publicState(credentialId: String? = null): OpenAiSubscriptionAuthState {
+        val claims = tokens.idToken.subscriptionJwtClaims()
+        return OpenAiSubscriptionAuthState(
+            accessToken = tokens.accessToken,
+            accountId = tokens.accountId
+                ?.takeIf(String::isNotBlank)
+                ?: claims.accountId,
+            planType = claims.planType,
+            email = claims.email,
+            credentialId = credentialId,
+        )
+    }
+
+    val publicState: OpenAiSubscriptionAuthState
+        get() = publicState(credentialId = null)
+
+    fun refreshed(
+        response: OpenAiSubscriptionTokenRefresh,
+        refreshedAt: Instant,
+    ): ActiveSubscriptionAuth = copy(
+        tokens = tokens.copy(
+            idToken = response.idToken ?: tokens.idToken,
+            accessToken = response.accessToken ?: tokens.accessToken,
+            refreshToken = response.refreshToken ?: tokens.refreshToken,
+        ),
+        lastRefresh = refreshedAt,
+    )
+}
+
+internal fun subscriptionRefreshAt(
+    tokens: OpenAiSubscriptionTokens,
+    lastRefresh: Instant,
+): Instant {
+    val expiresAt = tokens.accessToken.subscriptionJwtClaims().expiresAt
+    return expiresAt?.minus(RefreshWindow) ?: lastRefresh + RefreshFallbackInterval
+}
+
+private val RefreshWindow: Duration = 5.minutes
+private val RefreshFallbackInterval: Duration = 8.days

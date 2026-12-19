@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
+import io.github.stream29.kodex.provider.ProviderOAuth
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.CliOAuthResumeTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
@@ -83,7 +84,7 @@ internal class CloudCliBackend(
     private val turnStore: TurnStore,
     private val terminals: CloudTerminalOperations,
     private val connectStore: EnvironmentInventory,
-    private val oauthStore: PostgresOAuthAttemptStore,
+    private val oauthStore: ProviderOAuth,
     private val backendUrl: () -> String,
     override val clock: Clock,
     private val environmentBridge: CloudEnvironmentRuntimeBridge,
@@ -252,8 +253,8 @@ internal class CloudCliBackend(
         val validator = CloudExecutionTargetValidator(
             environmentBridge,
             findAcpClient = { id -> global.listAcpClientConfigs().firstOrNull { it.id == id } },
-            resolveResponses = services.providerStore::resolveResponses,
-            resolveGemini = services.providerStore::resolveGemini,
+            resolveResponses = services.providerStore.execution::resolveResponses,
+            resolveGemini = services.providerStore.execution::resolveGemini,
         )
         val validated = when (val result = validator.validate(previous, preflightCwd, config)) {
             is Validation.Rejected -> throw CliOperationRejected(result.reason.name, result.detail)
@@ -306,7 +307,7 @@ internal class CloudCliBackend(
         )
         val previousResponses = previous as? AgentProviderConfig.Responses
         val providerId = explicitProvider ?: previousResponses?.providerId
-        val selected = services.providerStore.resolveResponses(previousResponses, patch) ?: throw CliOperationRejected(
+        val selected = services.providerStore.execution.resolveResponses(previousResponses, patch) ?: throw CliOperationRejected(
             "Unsupported",
             providerId?.let { "Responses provider '$it' is unavailable or does not support the requested configuration." }
                 ?: "No available provider supports the requested Responses configuration.",
@@ -408,7 +409,7 @@ internal class CloudCliBackend(
             }
         }
 
-    override suspend fun startOAuthAttempt(target: OAuthTarget) = oauthOutcome { oauthStore.start(target) }
+    override suspend fun startOAuthAttempt(target: OAuthTarget) = oauthOutcome { oauthStore.startAttempt(target) }
     override suspend fun validateOAuthResume(ref: AttemptRef, target: CliOAuthResumeTarget) {
         val expected = when (target) {
             is CliOAuthResumeTarget.ProviderLogin -> OAuthTarget.OpenAi(
@@ -417,11 +418,11 @@ internal class CloudCliBackend(
             is CliOAuthResumeTarget.McpLogin -> OAuthTarget.Mcp(target.serverName)
             is CliOAuthResumeTarget.McpAdd -> OAuthTarget.Mcp(target.serverName)
         }
-        oauthStore.read(ref, expectedTarget = expected)
+        oauthStore.readAttempt(ref, expectedTarget = expected)
     }
-    override suspend fun getOAuthAttempt(ref: AttemptRef) = oauthStore.read(ref)
-    override fun observeOAuthAttempt(ref: AttemptRef) = oauthStore.observe(ref)
-    override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = oauthStore.cancel(ref, pendingOnly = true)
+    override suspend fun getOAuthAttempt(ref: AttemptRef) = oauthStore.readAttempt(ref)
+    override fun observeOAuthAttempt(ref: AttemptRef) = oauthStore.observeAttempt(ref)
+    override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = oauthStore.releasePending(ref)
 }
 
 internal suspend fun SessionApplicationService.readAgentCommits(

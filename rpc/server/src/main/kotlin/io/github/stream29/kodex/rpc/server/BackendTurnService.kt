@@ -1,5 +1,10 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.auth.AgentInvocationVerifier
+import io.github.stream29.kodex.auth.AuthenticatedAgentCaller
+import io.github.stream29.kodex.auth.requireLive
+import io.github.stream29.kodex.auth.withVerifiedAuthor
+
 import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.TurnApplicationService
@@ -60,7 +65,7 @@ internal class BackendTurnService(
     ): InteractiveTurnSubmission {
         invocations.requireLive(agentId, request.expectedInvocationId)
         val events = if (request.content.isEmpty()) emptyList() else
-            listOf(StableUserMessage(request.content).withVerifiedAuthor(access, invocations))
+            listOf(StableUserMessage(request.content).withVerifiedAuthor({ access.record(it) }, invocations))
         return acceptInteractive(agentId, TurnControl.Steer(request.commandId, request.targetEpoch, events))
     }
 

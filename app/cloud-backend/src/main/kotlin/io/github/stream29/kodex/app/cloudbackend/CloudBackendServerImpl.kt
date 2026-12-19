@@ -3,34 +3,27 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.environment.host.runAgentWebSocketSession
-import io.github.stream29.kodex.utils.redis.SharedRedisClient
-
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
-import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.eventbus.contract.*
-import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
-import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
-import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
-import java.sql.Connection
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.scanUnclosedTurnAgents
 import io.github.stream29.kodex.agentstorage.postgres.settleAgentStop
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
+import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
+import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
 import io.github.stream29.kodex.agentturn.core.TurnWakeupWorker
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
-import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
-import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliDrain
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliMediaGateway
 import io.github.stream29.kodex.app.cloudbackend.cli.core.DaemonCliMediaFiles
+import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
 import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliEventWaits
-import kotlinx.coroutines.flow.first
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.asCliTerminalFollowBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliAgentSqlCommand
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliAskWaitCommands
@@ -38,17 +31,25 @@ import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliEventA
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliImageCommand
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliOAuthCommands
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliTerminalFollowCommand
+import io.github.stream29.kodex.auth.AgentPrincipal
+import io.github.stream29.kodex.auth.AuthService
+import io.github.stream29.kodex.auth.monitorAuthRevocations
+import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
+import io.github.stream29.kodex.eventbus.contract.*
+import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.CloudAccessOperations
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
+import io.github.stream29.kodex.utils.redis.RedisIpAttemptLimiter
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.KotlinxWebsocketSerializationConverter
-import io.ktor.server.application.install
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.application.install
 import io.ktor.server.auth.authenticate
 import io.ktor.server.auth.principal
 import io.ktor.server.engine.embeddedServer
@@ -60,6 +61,13 @@ import io.ktor.server.routing.routing
 import io.ktor.server.websocket.WebSockets
 import io.ktor.server.websocket.timeout
 import io.ktor.server.websocket.webSocket
+import java.io.File
+import java.sql.Connection
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
@@ -72,15 +80,11 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.File
-import java.util.concurrent.atomic.AtomicReference
-import kotlin.coroutines.EmptyCoroutineContext
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.seconds
 
 private val serverLogger = KotlinLogging.logger {}
 private val UnclosedTurnScanInterval: Duration = 5.seconds
@@ -177,11 +181,10 @@ internal suspend fun <R> withCloudBackendServerInternal(
     val bootstrapCode = withContext(database.ioDispatcher) {
         if (adminStore.read() == null) randomUrlSafeToken(24) else null
     }
-    val passwordAuth = CloudPasswordAuth(adminStore, bootstrapCode, sharedRedis, namespace)
 
     val resolvedBackendUrl = AtomicReference(config.publicBaseUrl?.trimEnd('/').orEmpty())
     val effectiveRegistry = environmentHub?.agentCliRegistry ?: agentCliRegistry
-        ?: AgentCliCredentialRegistry(sharedRedis, namespace, java.util.UUID.randomUUID().toString())
+        ?: AgentCliCredentialRegistry(RedisAgentCliCredentialStore(sharedRedis, namespace), java.util.UUID.randomUUID().toString())
     val activeHub = environmentHub ?: EnvironmentConnectionHub(
         tokenStore = tokenStore,
         config = config.environmentHub,
@@ -200,8 +203,10 @@ internal suspend fun <R> withCloudBackendServerInternal(
         environments = activeHub.channel.inventory.environmentsFlow,
         clock = activeHub.clock,
     )
-    val passkeyAuth = CloudPasskeyAuth(adminStore, CloudPasskeyStore(database), tokenStore, activeHub.channel.backendInstanceId)
-    val deviceAuth = CloudDeviceAuth(database, tokenStore)
+    val auth = AuthService(
+        adminStore, tokenStore.tokens, CloudPasskeyStore(database), PostgresDeviceAuthStore(database),
+        activeHub.channel.backendInstanceId.value, bootstrapCode, RedisIpAttemptLimiter(sharedRedis, namespace, "password", 10, 5.minutes),
+    )
     val previousBridgeDatabase = environmentBridge?.currentDatabase()
     environmentBridge?.attachHub(activeHub, resolvedBackendUrl::get)
     environmentBridge?.attachDatabase(database)
@@ -234,11 +239,11 @@ internal suspend fun <R> withCloudBackendServerInternal(
         acpBridges, environmentTerminalStore,
     )
     val oauthAttemptStore = PostgresOAuthAttemptStore(
-        database, services.oauth, config.publicBaseUrl ?: "http://localhost:${config.port}",
+        database, services.oauth, services.mcpLogin, config.publicBaseUrl ?: "http://localhost:${config.port}",
         sharedRedis, config.commandAdmissionNamespace, services::ensureAdmission,
     )
     val cliBackend = CloudCliBackend(
-        services, activeTurnStore, terminalOperations, environmentConnectStore, oauthAttemptStore,
+        services, activeTurnStore, terminalOperations, environmentConnectStore, services.oauth,
         resolvedBackendUrl::get, activeHub.clock,
         environmentBridge ?: CloudEnvironmentRuntimeBridge(initialHub = activeHub, database = database),
     )
@@ -272,7 +277,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
 
     fun cloudAccess(call: ApplicationCall): CloudAccessOperations =
         CloudAccessOperationsImpl(
-            tokenStore, passkeyAuth.store, adminStore, passwordAuth,
+            tokenStore, auth,
             connectStore = environmentConnectStore,
             backendBaseUrl = resolveEffectiveOrigin(call, config, trustedProxies).effectivePublicBaseUrl,
             rateLimitIp = clientIpRateLimitKey(call, trustedProxies),
@@ -307,10 +312,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
                 database = database,
                 tokenStore = tokenStore,
                 agentCliRegistry = effectiveRegistry,
-                adminStore = adminStore,
-                passwordAuth = passwordAuth,
-                passkeyAuth = passkeyAuth,
-                deviceAuth = deviceAuth,
+                auth = auth,
                 activeHub = activeHub,
                 oauthAttempts = oauthAttemptStore,
                 onBrowserSessionRevoked = { revokedSessionId ->
@@ -333,7 +335,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
                 registerGlobalDomains(services)
                 registerEnvironmentFileContent { activeHub }
                 registerAgentDomains(services)
-                registerOAuthDomains(oauthAttemptStore)
+                registerOAuthDomains(services.oauth)
                 registerEnvironmentTerminalDomains(terminalOperations)
             }
             route(BusinessHttpPrefix) { installCloudCliRoute(businessAuthentication, cliEngine, protocolVersion, cliDrain) }
@@ -433,7 +435,10 @@ internal suspend fun <R> withCloudBackendServerInternal(
             activeHub.channel.inventory.observeEnvironmentDirectory()
         }
         backgroundScope.launch(CoroutineName("cloud-auth-reverify")) {
-            monitorCloudAuthRevocations(bus, namespace, config.authReverifyIntervalMs, activeHub.channel::reverifyActiveConnections) {
+            monitorAuthRevocations(
+                { recheck -> listenForAuthRevocations(bus, namespace, recheck) },
+                config.authReverifyIntervalMs, activeHub.channel::reverifyActiveConnections,
+            ) {
                 businessSubscriptions.reverifyActive()
                 serverLogger.debug { "business SSE capacity ${businessSubscriptions.snapshot()}" }
             }

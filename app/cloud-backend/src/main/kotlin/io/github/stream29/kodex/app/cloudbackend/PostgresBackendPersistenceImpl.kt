@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.auth.AgentInvocationVerifier
 import io.github.stream29.kodex.environment.host.EnvironmentChannel
 import io.github.oshai.kotlinlogging.KotlinLogging
 
@@ -36,7 +37,6 @@ import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
 import io.github.stream29.kodex.rpc.server.BackendEnvironmentShells
 import io.github.stream29.kodex.rpc.server.BackendPersistence
 import io.github.stream29.kodex.rpc.server.BackendStopping
-import io.github.stream29.kodex.rpc.server.AgentInvocationVerifier
 import io.github.stream29.kodex.scheduler.contract.EngineOptions
 import io.github.stream29.kodex.scheduler.contract.SchedulerEngine
 import io.github.stream29.kodex.scheduler.postgres.PgTransactionRunner
@@ -291,10 +291,10 @@ internal class PostgresBackendPersistence(
     override val runnerFailure: CompletableDeferred<Throwable> = CompletableDeferred()
     override val invocationVerifier = AgentInvocationVerifier { agentId, invocationId ->
         val hub = environmentBridge.currentHub() ?: return@AgentInvocationVerifier false
-        val liveness = AgentCliHostLiveness(
+        val liveness = CloudAgentCliHostLiveness(
             database, hub, sessions.turnStore, acpBridgeRegistry, environmentBridge.currentTerminalStore(),
         )
-        hub.agentCliRegistry.hasLiveInvocation(agentId, invocationId, liveness::isLiveHost)
+        hub.agentCliRegistry.hasLiveInvocation(agentId, invocationId, liveness)
     }
     override val agentSql: BackendAgentSqlService = PostgresBackendAgentSqlService(
         database = database,

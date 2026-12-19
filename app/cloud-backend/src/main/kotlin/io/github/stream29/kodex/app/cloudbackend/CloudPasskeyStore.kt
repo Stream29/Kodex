@@ -1,38 +1,24 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.auth.AuthTransaction
+import io.github.stream29.kodex.auth.CloudPasskeyRecord
+import io.github.stream29.kodex.auth.PasskeyChallenge
+import io.github.stream29.kodex.auth.PasskeyInfo
+import io.github.stream29.kodex.auth.PasskeyStore
+import java.sql.Connection
+import kotlin.time.Clock
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
-import kotlin.time.Clock
-import kotlin.time.Instant
 
-@Serializable
-internal data class PasskeyInfo(
-    @SerialName("credential_id") val id: String,
-    val label: String,
-    @SerialName("created_at") val createdAt: Instant,
-    @SerialName("last_used_at") val lastUsedAt: Instant?,
-)
-
-internal class CloudPasskeyRecord(
-    val info: PasskeyInfo,
-    val publicKeyCose: ByteArray,
-    val count: Long,
-    val transports: List<String>,
-    val aaguid: String?,
-)
-
-internal class CloudPasskeyStore(private val database: PostgresDatabase, private val clock: Clock = Clock.System) {
-    fun get(id: String): CloudPasskeyRecord? = database.transaction {
+internal class CloudPasskeyStore(private val database: PostgresDatabase, private val clock: Clock = Clock.System) : PasskeyStore {
+    override fun get(id: String): CloudPasskeyRecord? = database.transaction {
         CloudWebAuthnCredentialsTable.selectAll().where { CloudWebAuthnCredentialsTable.credentialId eq id }
             .singleOrNull()?.let {
                 CloudPasskeyRecord(
@@ -47,11 +33,11 @@ internal class CloudPasskeyStore(private val database: PostgresDatabase, private
             }
     }
 
-    fun credentialIds(): List<String> = database.transaction {
+    override fun credentialIds(): List<String> = database.transaction {
         with(CloudWebAuthnCredentialsTable) { select(credentialId).map { it[credentialId] } }
     }
 
-    fun list(): List<PasskeyInfo> = database.transaction {
+    override fun list(): List<PasskeyInfo> = database.transaction {
         with(CloudWebAuthnCredentialsTable) {
             select(credentialId, label, createdAt, lastUsedAt)
                 .orderBy(createdAt to SortOrder.DESC)
@@ -59,19 +45,19 @@ internal class CloudPasskeyStore(private val database: PostgresDatabase, private
         }
     }
 
-    fun delete(id: String): Boolean = database.transaction {
+    override fun delete(id: String): Boolean = database.transaction {
         CloudWebAuthnCredentialsTable.deleteWhere { credentialId eq id } == 1
     }
 
-    fun insert(
-        transaction: JdbcTransaction,
+    override fun insert(
+        transaction: AuthTransaction,
         id: String,
         label: String,
         cose: ByteArray,
         count: Long,
         transports: List<String>,
         aaguid: String?,
-    ): PasskeyInfo? = with(transaction) {
+    ): PasskeyInfo? = with(transaction.jdbc) {
         val now = clock.now()
         val inserted = CloudWebAuthnCredentialsTable.insertIgnore {
             it[credentialId] = id
@@ -86,7 +72,7 @@ internal class CloudPasskeyStore(private val database: PostgresDatabase, private
     }
 
     /** CAS covers concurrent assertions, deletion and same-ID re-registration. Zero is valid for synced passkeys. */
-    fun advanceCounter(transaction: JdbcTransaction, previous: CloudPasskeyRecord, next: Long): Boolean = with(transaction) {
+    override fun advanceCounter(transaction: AuthTransaction, previous: CloudPasskeyRecord, next: Long): Boolean = with(transaction.jdbc) {
         if ((previous.count != 0L || next != 0L) && next <= previous.count) return@with false
         CloudWebAuthnCredentialsTable.update({
             (CloudWebAuthnCredentialsTable.credentialId eq previous.info.id) and
@@ -96,5 +82,38 @@ internal class CloudPasskeyStore(private val database: PostgresDatabase, private
             it[signCount] = next
             it[lastUsedAt] = clock.now()
         } == 1
+    }
+
+    private fun purpose(owner: String?): String = if (owner == null) "LOGIN" else "REGISTER"
+
+    override fun issueChallenge(
+        tx: AuthTransaction, id: String, challenge: PasskeyChallenge, ttlSeconds: Long, capacity: Int,
+    ): String? = with(tx.jdbc) {
+        exec("DELETE FROM cloud_passkey_challenges WHERE expires_at <= statement_timestamp()")
+        (connection.connection as Connection).prepareStatement(
+            """INSERT INTO cloud_passkey_challenges (challenge, purpose, payload_json, expires_at)
+               SELECT ?, ?, ?, statement_timestamp() + interval '${ttlSeconds} seconds'
+               WHERE (SELECT count(*) FROM cloud_passkey_challenges) < ?""",
+        ).use {
+            it.setString(1, id)
+            it.setString(2, purpose(challenge.registration?.owner))
+            it.setString(3, WireJson.encodeToString(challenge))
+            it.setInt(4, capacity)
+            if (it.executeUpdate() == 1) id else null
+        }
+    }
+
+    override fun consumeChallenge(tx: AuthTransaction, id: String, owner: String?): PasskeyChallenge? = with(tx.jdbc) {
+        (connection.connection as Connection).prepareStatement(
+            """DELETE FROM cloud_passkey_challenges
+               WHERE challenge = ? AND purpose = ? AND expires_at > statement_timestamp() RETURNING payload_json""",
+        ).use {
+            it.setString(1, id)
+            it.setString(2, purpose(owner))
+            it.executeQuery().use { row ->
+                if (!row.next()) return@with null
+                WireJson.decodeFromString<PasskeyChallenge>(row.getString(1))
+            }
+        }
     }
 }

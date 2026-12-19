@@ -368,6 +368,8 @@ dependencies {
     api(project(":environment-protocol"))
     api(project(":environment-host"))
     api(project(":rpc-server"))
+    api(project(":auth"))
+    implementation(project(":provider"))
     api(project(":agent-core-storage-postgres"))
     api(project(":agent-session-postgres"))
     api(project(":agent-schedule-postgres"))
@@ -413,13 +415,6 @@ dependencies {
     implementation(project(":utils-shell-client"))
     implementation(project(":utils-shell-client-system"))
     implementation(project(":utils-zlib"))
-    // The 1.80 POM requests bcutil [1.80,1.81), forcing a metadata lookup on every cold CI runner.
-    implementation(libs.bcpkix.jdk18on) {
-        exclude(group = "org.bouncycastle", module = "bcutil-jdk18on")
-    }
-    implementation(libs.bcutil.jdk18on)
-    implementation(libs.bcprov.jdk18on)
-    implementation(libs.webauthn4j.core)
     implementation(libs.clikt.core)
     implementation(libs.kotlin.logging)
     implementation(libs.kotlinx.schema.json)

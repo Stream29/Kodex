@@ -1,5 +1,10 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.auth.AgentInvocationVerifier
+import io.github.stream29.kodex.provider.ProviderManager
+import io.github.stream29.kodex.provider.generateImageForCli
+import io.github.stream29.kodex.provider.searchForCli
+
 
 import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
@@ -50,7 +55,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.cli.auth.BackendProviderStore
 import io.github.stream29.kodex.cli.sessiontitle.BackendSessionTitleService
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -117,7 +121,7 @@ public class BackendAgentService internal constructor(
     private val clock: Clock,
     private val environments: suspend () -> List<EnvironmentDescriptor>,
     private val client: OpenAiClient? = null,
-    private val providerStore: BackendProviderStore? = null,
+    private val providerStore: ProviderManager? = null,
     private val sessionTitles: BackendSessionTitleService? = null,
 ) {
     private val access = AgentAccess(sessions, checkAdmission)
@@ -346,7 +350,7 @@ public class BackendAgentService internal constructor(
         val record = access.record(agentId)
         val settings = access.storage(agentId).getSettingsAtOrNull(Int.MAX_VALUE) ?: throw AgentNotFound()
         val openAi = client ?: throw AgentProviderUnavailable("Web Search is not configured.")
-        val route = providerStore?.resolveWebSearchTarget { throw AgentProviderUnavailable(it) }
+        val route = providerStore?.execution?.resolveWebSearchClient { throw AgentProviderUnavailable(it) }
             ?: throw AgentProviderUnavailable("No Web Search provider is configured.")
         val sessionId = settings.threadId.ifEmpty { settings.firstWindowId.ifEmpty { "agent:${record.rootAgentId}" } }
         return openAi.searchForCli(commands, sessionId, route)
@@ -355,7 +359,7 @@ public class BackendAgentService internal constructor(
     public suspend fun generateImage(agentId: AgentId, arguments: ImageGenToolArguments): GeneratedImagePayload {
         access.record(agentId)
         val openAi = client ?: throw AgentProviderUnavailable("Image Generation is not configured.")
-        val (target, model) = providerStore?.resolveImageTarget()
+        val (target, model) = providerStore?.execution?.resolveImageClient()
             ?: throw AgentProviderUnavailable("No Image Generation provider is configured.")
         return openAi.generateImageForCli(arguments, imageModel = model, target = target)
     }

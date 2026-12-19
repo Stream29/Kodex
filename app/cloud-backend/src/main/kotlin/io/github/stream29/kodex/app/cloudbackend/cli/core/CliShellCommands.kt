@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
+import io.github.stream29.kodex.backend.http.GlobalOperationRejected
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.cli.contract.CliCommandId
@@ -11,7 +13,6 @@ import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.EnvironmentShellSpec
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
-import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
 import io.github.stream29.kodex.utils.shellclient.ShellName
 import io.ktor.http.HttpStatusCode
 

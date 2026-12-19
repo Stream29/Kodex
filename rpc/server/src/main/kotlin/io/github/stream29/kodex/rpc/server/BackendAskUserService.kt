@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.auth.AgentInvocationVerifier
+import io.github.stream29.kodex.auth.AuthenticatedAgentCaller
+import io.github.stream29.kodex.auth.requireLive
+
 import io.github.stream29.kodex.agentsession.contract.AskUserApplicationService
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.StoredAgent

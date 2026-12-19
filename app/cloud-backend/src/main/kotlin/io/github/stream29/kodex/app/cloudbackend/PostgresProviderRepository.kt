@@ -2,6 +2,12 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.provider.CredentialWritePayload
+import io.github.stream29.kodex.provider.ProviderMutationResult
+import io.github.stream29.kodex.provider.ProviderStore
+import io.github.stream29.kodex.provider.StoredProvider
+import io.github.stream29.kodex.provider.validatePatch
+
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresErrorKind
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
@@ -13,11 +19,6 @@ import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
-import io.github.stream29.kodex.cli.auth.CredentialWritePayload
-import io.github.stream29.kodex.cli.auth.ProviderMutationResult
-import io.github.stream29.kodex.cli.auth.ProviderRepository
-import io.github.stream29.kodex.cli.auth.StoredProvider
-import io.github.stream29.kodex.cli.auth.validatePatch
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
@@ -51,7 +52,7 @@ private val ModelOverrideRuleListSerializer = ListSerializer(ProviderModelOverri
 
 internal class PostgresProviderRepository(
     private val database: PostgresDatabase,
-) : ProviderRepository {
+) : ProviderStore {
     private suspend fun <T> providerTransaction(operation: String, block: JdbcTransaction.() -> T): T =
         credentialOperation(operation) { database.suspendTransaction(block) }
 

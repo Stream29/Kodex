@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.auth.withAuthenticatedAgentCaller
+import io.github.stream29.kodex.provider.AgentImageInputUnsupported
+import io.github.stream29.kodex.provider.AgentProviderFailed
+
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
@@ -18,15 +22,12 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
 import io.github.stream29.kodex.rpc.server.AgentHistoryBoundaryInvalid
-import io.github.stream29.kodex.rpc.server.AgentImageInputUnsupported
 import io.github.stream29.kodex.rpc.server.AgentOperationRejected
 import io.github.stream29.kodex.rpc.server.AgentPendingClearPartiallyCommitted
-import io.github.stream29.kodex.rpc.server.AgentProviderFailed
 import io.github.stream29.kodex.rpc.server.AgentProviderUnavailable
 import io.github.stream29.kodex.rpc.server.AgentTurnBusy
 import io.github.stream29.kodex.rpc.server.AgentWorkingDirectoryInvalid
 import io.github.stream29.kodex.rpc.server.BackendServices
-import io.github.stream29.kodex.rpc.server.withAuthenticatedAgentCaller
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
