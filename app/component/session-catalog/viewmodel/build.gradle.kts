@@ -10,9 +10,14 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":app-rpc-protocol"))
+            api(project(":rpc-models"))
             api(libs.kotlinx.coroutines.core)
         }
+        commonMain.dependencies {
+            implementation(libs.atomicfu)
+        }
         commonTest.dependencies {
+            implementation(libs.kotlinx.coroutines.test)
             implementation(libs.kotlinx.serialization.json)
         }
     }

@@ -6,7 +6,7 @@ import io.github.stream29.kodex.cli.rpc.RpcSessionDraft
 import io.github.stream29.kodex.cli.rpc.RpcSessionViews
 import kotlinx.coroutines.CoroutineScope
 
-public actual fun DefaultNewSessionViewModelFactory(
+internal fun DefaultNewSessionViewModelFactory(
     views: RpcSessionViews,
     sessions: AgentTabRegistry,
     global: RpcGlobalSettings,

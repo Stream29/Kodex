@@ -14,13 +14,6 @@ import kotlin.time.Instant
 
 public enum class AgentParentAnchor { Creation, Completion }
 
-public sealed interface AgentTabRole {
-    /** No authoritative ancestry yet. Neither root nor subagent actions are available. */
-    public data object Resolving : AgentTabRole
-    public data object Root : AgentTabRole
-    public data class Subagent(public val parentId: AgentId, public val rootId: AgentId) : AgentTabRole
-}
-
 /**
  * One stable local handle per Agent across activation and binding recovery.
  * Renderers borrow [agent] and never close it. Cached settings and names may outlive a binding;

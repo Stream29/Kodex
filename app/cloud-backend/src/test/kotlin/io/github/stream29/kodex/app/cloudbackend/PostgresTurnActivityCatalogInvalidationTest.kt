@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionReposi
 import io.github.stream29.kodex.agentsession.postgres.SessionGroupNonces
 import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -95,6 +96,59 @@ private suspend fun withActivitySessions(
 val postgresTurnActivityCatalogInvalidationTest by testSuite(
     testConfig = if (activityDatabase == null) TestConfig.disable() else TestConfig.testScope(isEnabled = false),
 ) {
+    test("G121 samples the parent lease once and reads entries and parents under repeatable read read only") {
+        InMemoryTurnStore(nowMs = { 1_000_000L }).use { store ->
+            withActivitySessions(store) { db, sessions ->
+                db.transaction {
+                    exec("""
+                        INSERT INTO agents (agent_id, parent_agent_id, session_type, cwd_environment, cwd_path, provider_config)
+                        VALUES (1, NULL, 'Root.Active', 'test', '/', '{"type":"responses","providerId":"test"}'),
+                               (2, 1, 'Subagent', 'test', '/', '{"type":"responses","providerId":"test"}'),
+                               (3, 1, 'Subagent', 'test', '/', '{"type":"responses","providerId":"test"}')
+                    """.trimIndent())
+                    exec("""
+                        INSERT INTO agent_commits (agent_id, commit_index, type, created_at, payload_json)
+                        SELECT agent_id, 0, 'ask_user_snapshot', now(), '[{"answer":null}]' FROM agents
+                    """.trimIndent())
+                    // Guard the actual lateral function calls, including the supplemental parent query.
+                    exec("ALTER FUNCTION agent_history_position(integer, integer) RENAME TO original_position")
+                    exec("""
+                        CREATE FUNCTION agent_history_position(target integer, through_index integer)
+                        RETURNS TABLE (state_id bigint, state_index integer, state_at timestamptz, state_type text,
+                            state_payload text, pending_index integer, pending_payload text)
+                        LANGUAGE plpgsql STABLE AS 'BEGIN
+                            IF current_setting(''transaction_isolation'') <> ''repeatable read''
+                                OR current_setting(''transaction_read_only'') <> ''on'' THEN
+                                RAISE EXCEPTION ''G121 isolation mismatch'';
+                            END IF;
+                            RETURN QUERY SELECT * FROM original_position(target, through_index);
+                        END;'
+                    """.trimIndent())
+                }
+                val root = AgentId(1)
+                val lease = store.startTurn(root, TurnLeaseId("parent")).leaseId
+                val catalog = PostgresUnifiedSessionCatalog(db, db.ioDispatcher, sessions, environments = { emptyList() },
+                    scope = this, catalogWakeups = emptyFlow(), fallbackRefreshInterval = Duration.INFINITE)
+                try {
+                    val ids = listOf(AgentId(3), AgentId(99), AgentId(2))
+                    val result = catalog.readTabs(TabsQuery(ids))
+                    assertEquals(ids, result.entries.map { it.agentId })
+                    assertEquals(TabLookup.NotFound(ids[1]), result.entries[1])
+                    assertTrue(result.entries.none { it is TabLookup.Found && it.hasPendingAsk })
+                    val parent = result.parents.single()
+                    assertEquals(root, parent.agentId)
+                    assertTrue(parent.running && parent.hasPendingAsk)
+                    val explicit = catalog.readTabs(TabsQuery(ids + root))
+                    assertTrue(explicit.parents.isEmpty())
+                    assertEquals(parent, explicit.entries.last())
+                } finally {
+                    catalog.closeAndJoin()
+                    store.releaseAndWake(root, lease)
+                }
+            }
+        }
+    }
+
     test("lease-only changes and a release after a committed answer refresh both the catalog and tabs") {
         InMemoryTurnStore(nowMs = { 1_000_000L }).use { store ->
             withActivitySessions(store) { db, sessions ->

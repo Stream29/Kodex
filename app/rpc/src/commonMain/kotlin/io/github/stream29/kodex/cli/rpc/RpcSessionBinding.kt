@@ -1,5 +1,3 @@
-@file:Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
@@ -73,44 +71,46 @@ internal data class TerminalSnapshot(
     val status: AgentTerminalsLoadState = AgentTerminalsLoadState.Loading,
 )
 
-public actual class RpcSessionBinding private constructor(
-    public actual val agentId: AgentId,
+internal class RpcSessionBinding private constructor(
+    val agentId: AgentId,
     private val agent: HttpBoundAgent,
-    public actual val running: StateFlow<Boolean>,
+    val running: StateFlow<Boolean>,
     internal val terminalSnapshot: StateFlow<TerminalSnapshot>,
     internal val retryTerminals: (AgentTerminalsLoadState.Failed) -> Unit,
-    public actual val pendingSteer: StateFlow<List<AgentCommit.Steerable>>,
+    val pendingSteer: StateFlow<List<AgentCommit.Steerable>>,
     internal val controls: StateFlow<ControlsSnapshot>,
     private val owner: Job,
     private val actions: SessionBindingActions,
-    private val onAgentRenamed: () -> Unit,
+    private val onAgentRenamed: (String) -> Unit,
     private val invalidate: (Throwable) -> Unit,
 ) {
     private val core = agent.core
-    public actual val settings: StateFlow<KodexAgentSettings> = core.settings
-    public actual val projection: HistoryProjectionPort = agent.projection
-    public actual val publishedCore: StateFlow<AgentSnapshotResult?> = agent.publishedCore
-    public actual val initialOpen: AgentSnapshotResult.Open = agent.initialOpen
-    public actual val head: StateFlow<TimelineHead> = agent.subscriptions.head
-    public actual val turnState: StateFlow<TurnState> = agent.subscriptions.turnState
-    public actual val state: StateFlow<AgentStateSnapshot> = agent.state
+    val observedRunning = core.observedRunning
+    lateinit var summaryName: StateFlow<String>
+    val settings: StateFlow<KodexAgentSettings> = core.settings
+    val projection: HistoryProjectionPort = agent.projection
+    val publishedCore: StateFlow<AgentSnapshotResult?> = agent.publishedCore
+    val initialOpen: AgentSnapshotResult.Open = agent.initialOpen
+    val head: StateFlow<TimelineHead> = agent.subscriptions.head
+    val turnState: StateFlow<TurnState> = agent.subscriptions.turnState
+    val state: StateFlow<AgentStateSnapshot> = agent.state
     internal val timelineControls: AgentTimelineControls = agent.timelineControls
     internal val askUserUpdates = core.askUserUpdates
     internal val askUserTrackUpdates = core.askUserTrackUpdates
-    public actual val environmentTerminals: StateFlow<Map<EnvironmentTerminalRef, EnvironmentTerminalSummary>> =
+    val environmentTerminals: StateFlow<Map<EnvironmentTerminalRef, EnvironmentTerminalSummary>> =
         terminalSnapshot.projectState { it.sessions }
     internal fun observeStreamingContent(cursor: StreamingCursor) = agent.subscriptions.observeStreamingContent(cursor)
     internal suspend fun submitAskUserAnswer(askId: AskId, request: BusinessRequests.SubmitAnswer) =
         command { agent.submitAskUserAnswer(askId, request) }
     internal suspend fun admitSubmit(request: TurnControlRequests.Submit) = command { agent.admitSubmit(request) }
-    public actual val llmRequestMeta: StateFlow<LlmRequestMeta?> = publishedCore.projectState { it?.core?.llmRequestMeta }
-    public actual val tokenCount: StateFlow<LlmRequestMeta?> = llmRequestMeta
-    public actual val latestResponseTpsSample: StateFlow<ResponseTpsSample?> = publishedCore.projectState { snapshot ->
+    val llmRequestMeta: StateFlow<LlmRequestMeta?> = publishedCore.projectState { it?.core?.llmRequestMeta }
+    val tokenCount: StateFlow<LlmRequestMeta?> = llmRequestMeta
+    val latestResponseTpsSample: StateFlow<ResponseTpsSample?> = publishedCore.projectState { snapshot ->
         snapshot?.core?.latestResponseTpsSample?.let { ResponseTpsSample(it.outputTokens, it.elapsedNanoseconds, it.timingScope) }
     }
-    public actual val acpConfigOptions: StateFlow<List<AcpConfigOption>> = core.acpConfigOptions
+    val acpConfigOptions: StateFlow<List<AcpConfigOption>> = core.acpConfigOptions
 
-    public actual fun ensureActive(): Unit = owner.ensureActive()
+    fun ensureActive(): Unit = owner.ensureActive()
     internal val coreSync = core.sync
     internal val recoveryEpoch = core.recoveryEpoch
     internal fun commandEpoch(): Any = core.commandEpoch()
@@ -136,16 +136,16 @@ public actual class RpcSessionBinding private constructor(
         }
     }
 
-    public actual suspend fun submit(content: List<ContentItem>): Unit =
+    suspend fun submit(content: List<ContentItem>): Unit =
         command { agent.submit(content) }
-    public actual suspend fun resume(): Unit = command { actions.resume() }
-    public actual suspend fun stop(): Unit = command { actions.stop() }
-    public actual fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> = flow {
+    suspend fun resume(): Unit = command { actions.resume() }
+    suspend fun stop(): Unit = command { actions.stop() }
+    fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> = flow {
         command(requiresCore = false) { actions.followEnvironmentTerminalOutput(ref, offset).collect { emit(it) } }
     }
-    public actual suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef): Unit =
+    suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef): Unit =
         command(requiresCore = false) { actions.killEnvironmentTerminal(ref) }
-    public actual suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult =
+    suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult =
         command { actions.reconfigureExecution(request) }
     internal suspend fun applyExecutionIntent(
         intent: ExecutionConfigurationIntent,
@@ -165,16 +165,16 @@ public actual class RpcSessionBinding private constructor(
         }
     }
 
-    public actual suspend fun renameAgent(name: String): Unit =
+    suspend fun renameAgent(name: String): Unit =
         command {
             actions.renameAgent(name)
-            onAgentRenamed()
+            onAgentRenamed(name)
         }
-    public actual suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId =
+    suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId =
         command { actions.forkHistory(untilExclusive, selectedCacheNonce) }
-    public actual suspend fun readCreatedAt(): Instant? =
+    suspend fun readCreatedAt(): Instant? =
         initialOpen.metadata.selected.createdAt?.takeUnless { it == Instant.DISTANT_PAST }
-    public actual suspend fun readUpdatedAt(): Instant? =
+    suspend fun readUpdatedAt(): Instant? =
         publishedCore.value?.core?.updatedAt?.takeUnless { it == Instant.DISTANT_PAST }
 
     internal companion object {
@@ -187,7 +187,7 @@ public actual class RpcSessionBinding private constructor(
             agentId: AgentId,
             invalidate: (Throwable) -> Unit,
             reconnectNotifications: RpcReconnectNotifications = RpcReconnectNotifications(),
-            onAgentRenamed: () -> Unit = {},
+            onAgentRenamed: (String) -> Unit = {},
         ): RpcSessionBinding {
             val owner = requireNotNull(scope.coroutineContext[Job])
             val terminalOwner = Job(owner)

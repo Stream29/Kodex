@@ -1,5 +1,3 @@
-@file:Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -60,7 +58,7 @@ private data class PendingFirstSubmit(
     val locationRevision: Long,
 )
 
-public actual class RpcSessionDraft actual constructor(
+internal class RpcSessionDraft constructor(
     private val initialWorkingDirectory: String,
     views: RpcSessionViews,
     private val global: RpcGlobalSettings,
@@ -92,10 +90,10 @@ public actual class RpcSessionDraft actual constructor(
         "A draft requires an explicit coroutine owner."
     })
     private val composerScope = CoroutineScope(ownerScope.coroutineContext + owner)
-    actual override val providerCatalog: StateFlow<List<ProviderCatalogEntry>> = global.providerCatalogs
-    actual override val environmentId: StateFlow<String> = location.projectState { it.environmentId }
-    actual override val environments: StateFlow<List<EnvironmentDescriptor>> = global.environments
-    actual override val settings: StateFlow<NewSessionDraftSettings> =
+    override val providerCatalog: StateFlow<List<ProviderCatalogEntry>> = global.providerCatalogs
+    override val environmentId: StateFlow<String> = location.projectState { it.environmentId }
+    override val environments: StateFlow<List<EnvironmentDescriptor>> = global.environments
+    override val settings: StateFlow<NewSessionDraftSettings> =
         combine(global.settings.projectState { it.newSession }, location, ::project)
             .stateIn(composerScope, SharingStarted.Eagerly, project(global.settings.value.newSession, location.value))
 
@@ -105,7 +103,7 @@ public actual class RpcSessionDraft actual constructor(
             providerSelection = providerFor(defaults, loc),
         )
 
-    actual override val composer: ComposerViewModel = createComposerDraft(ComposerOwnerId("session-draft"), composerScope)
+    override val composer: ComposerViewModel = createComposerDraft(ComposerOwnerId("session-draft"), composerScope)
     private var closed = false
 
     init {
@@ -186,7 +184,7 @@ public actual class RpcSessionDraft actual constructor(
         owner.ensureActive()
     }
 
-    actual override suspend fun <F> editDefaults(
+    override suspend fun <F> editDefaults(
         select: (KodexNewSessionSettings) -> F,
         replace: (KodexNewSessionSettings) -> KodexNewSessionSettings,
     ) {
@@ -198,7 +196,7 @@ public actual class RpcSessionDraft actual constructor(
         }) { "The edited field changed. Review the latest value." }
     }
 
-    actual override suspend fun <F> editResponses(
+    override suspend fun <F> editResponses(
         select: (AgentProviderSelection.Responses) -> F,
         replace: (AgentProviderSelection.Responses) -> AgentProviderSelection.Responses,
     ) {
@@ -222,7 +220,7 @@ public actual class RpcSessionDraft actual constructor(
         }
     }
 
-    actual override fun selectProvider(expectedCwd: AgentCwd?, configuration: AgentProviderConfig) {
+    override fun selectProvider(expectedCwd: AgentCwd?, configuration: AgentProviderConfig) {
         checkOpen()
         val selection: AgentProviderSelection = when (configuration) {
             is AgentProviderConfig.Acp -> configuration
@@ -236,12 +234,12 @@ public actual class RpcSessionDraft actual constructor(
         }
     }
 
-    actual override fun updateWorkingDirectory(path: String) {
+    override fun updateWorkingDirectory(path: String) {
         checkOpen()
         location.update { it.next(it.environmentId, path).copy(environmentEdited = it.environmentId.isNotBlank()) }
     }
 
-    actual override fun updateEnvironmentAndDirectory(environmentId: String, path: String) {
+    override fun updateEnvironmentAndDirectory(environmentId: String, path: String) {
         checkOpen()
         val normalized = environmentId.trim()
         if (normalized.isEmpty()) return
@@ -251,7 +249,7 @@ public actual class RpcSessionDraft actual constructor(
         }
     }
 
-    actual override suspend fun selectEnvironment(environmentId: String) {
+    override suspend fun selectEnvironment(environmentId: String) {
         checkOpen()
         val normalized = environmentId.trim()
         if (normalized.isEmpty()) return
@@ -294,11 +292,11 @@ public actual class RpcSessionDraft actual constructor(
         }
     }
 
-    actual override fun detachFirstSubmit(rootAgentId: AgentId) {
+    override fun detachFirstSubmit(rootAgentId: AgentId) {
         pendingFirstSubmit.update { it?.takeUnless { pending -> pending.rootAgentId == rootAgentId } }
     }
 
-    actual override suspend fun <T> submit(
+    override suspend fun <T> submit(
         expectedRevision: Long,
         canUseAcp: (AgentCwd, AgentProviderConfig.Acp) -> Boolean,
         open: suspend (AgentId) -> T,
@@ -375,7 +373,7 @@ public actual class RpcSessionDraft actual constructor(
     }
 
 
-    actual override fun close() {
+    override fun close() {
         closed = true
         pendingFirstSubmit.value = null
         composer.close()

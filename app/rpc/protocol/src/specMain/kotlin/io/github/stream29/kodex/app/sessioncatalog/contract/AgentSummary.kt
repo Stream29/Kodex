@@ -1,0 +1,83 @@
+package io.github.stream29.kodex.app.sessioncatalog.contract
+
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
+import io.github.stream29.kodex.rpc.models.AgentStateValue
+import kotlin.time.Instant
+
+/** A missing wrapper means the source did not supply this nullable field. */
+public data class Known<out T>(public val value: T?)
+
+public data class AgentSummary(
+    public val agentId: AgentId,
+    public val rootAgentId: AgentId? = null,
+    public val parentAgentId: Known<AgentId>? = null,
+    public val name: Known<String>? = null,
+    public val cwd: Known<AgentCwd>? = null,
+    public val environmentId: String? = cwd?.value?.environmentId,
+    public val lifecycle: Known<SessionLifecycle>? = null,
+    public val running: Boolean? = null,
+    public val durablePosition: AgentStateValue? = null,
+    public val hasPendingAsk: Boolean? = null,
+    public val awaitingEvent: Boolean? = durablePosition?.awaitingEvent,
+    public val hasError: Boolean? = durablePosition?.hasError,
+    public val runnerKind: SessionRunnerKind? = null,
+    public val clientConfigId: Known<String>? = null,
+    public val createdAt: Known<Instant>? = null,
+    public val updatedAt: Known<Instant>? = null,
+    public val online: Boolean? = null,
+)
+
+public val AgentSummary.role: AgentTabRole get() {
+    val root = rootAgentId ?: return AgentTabRole.Resolving
+    val parent = parentAgentId ?: return AgentTabRole.Resolving
+    return when {
+        parent.value != null -> AgentTabRole.Subagent(parent.value, root)
+        root == agentId -> AgentTabRole.Root
+        else -> AgentTabRole.Resolving
+    }
+}
+
+public fun AgentSummary.displayTitle(): String = name?.value?.takeIf(String::isNotBlank)
+    ?: if (role == AgentTabRole.Root) "Session $agentId" else "Agent #$agentId"
+
+public fun AgentSummary.taskStatus(): TaskSessionStatus? {
+    if (hasPendingAsk == true) return TaskSessionStatus.AwaitingReply
+    return TaskSessionStatus.fromFacts(hasPendingAsk ?: return null, running ?: return null,
+        awaitingEvent ?: return null, hasError ?: return null)
+}
+
+public fun AgentSummary.visibleUpdatedAt(): Instant? = updatedAt?.value?.takeIf { running == false }
+public val AgentSummary.archived: Boolean get() = lifecycle?.value?.isArchived == true
+public val AgentSummary.hasSchedule: Boolean get() = lifecycle?.value?.isScheduled == true
+public fun AgentSummary.statusTokens(bindingPhase: String? = null): List<String> = buildList {
+    bindingPhase?.takeIf(String::isNotBlank)?.let { add(it) }
+    if (archived) add("Archived")
+    if (hasSchedule) add("Scheduled")
+    if (hasPendingAsk == true) add("Awaiting reply")
+    if (running == true) add("Running")
+    if (awaitingEvent == true) add("Awaiting event")
+    if (hasError == true) add("Error")
+}
+
+public fun TabLookup.Found.summary(): AgentSummary = AgentSummary(
+    agentId, rootAgentId, Known(parentAgentId), Known(name), Known(cwd), lifecycle = Known(lifecycle),
+    running = running, durablePosition = state.durablePosition, hasPendingAsk = parentAgentId == null && hasPendingAsk,
+)
+
+public fun AgentProviderConfig.runnerKind(): SessionRunnerKind = when (this) {
+    is AgentProviderConfig.Responses -> SessionRunnerKind.Responses
+    is AgentProviderConfig.Gemini -> SessionRunnerKind.Gemini
+    is AgentProviderConfig.Acp -> SessionRunnerKind.Acp
+}
+
+public fun UnifiedSessionEntry.summary(): AgentSummary = AgentSummary(
+    rootAgentId, rootAgentId, Known(null), Known(name),
+    Known(cwd?.takeIf { it.isNotBlank() && environmentId.isNotBlank() }?.let { AgentCwd(environmentId, it) }),
+    environmentId, Known(lifecycle), running, hasPendingAsk = hasPendingAsk, awaitingEvent = awaitingEvent,
+    hasError = hasError, runnerKind = runnerKind, clientConfigId = Known(clientConfigId),
+    createdAt = Known(createdAt), updatedAt = Known(updatedAt), online = environmentOnline,
+)

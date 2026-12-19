@@ -124,10 +124,9 @@ public class PostgresUnifiedSessionCatalog(
 
     // Sample Redis once before borrowing the connection. SQL filtering and the returned rows use the same set.
     private suspend fun <T> withCatalog(
-        agentIds: List<AgentId>? = null,
         read: Connection.(Set<AgentId>) -> T,
     ): T {
-        val running = sessions.readRunningAgents(agentIds)
+        val running = sessions.readRunningAgents()
         return database.suspendTransaction(dispatcher) {
             val jdbc = connection.connection as Connection
             jdbc.isReadOnly = true
@@ -298,12 +297,15 @@ public class PostgresUnifiedSessionCatalog(
 
     public suspend fun readTabs(query: TabsQuery): TabsSnapshot {
         if (query.agentIds.isEmpty()) return TabsSnapshot(emptyList())
-        return withCatalog(query.agentIds) { running ->
-            withIds(query.agentIds) { ids ->
+        return withCatalog { running ->
+            createStatement().use { it.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY") }
+            fun lookup(requested: Collection<AgentId>): List<TabLookup> = withIds(requested) { ids ->
                 prepareStatement(
                     """
-                    SELECT r.id, ${rootAgentIdSql("a.agent_id")}, a.parent_agent_id, a.cwd_environment, a.cwd_path,
-                           a.name, a.archived_at, a.session_type, agent_state.*
+                    SELECT r.id, COALESCE(${rootAgentIdSql("a.agent_id")}, a.parent_agent_id), a.parent_agent_id,
+                           a.cwd_environment, a.cwd_path, a.name, a.archived_at, a.session_type,
+                           (a.agent_id IS NOT NULL AND a.parent_agent_id IS NULL AND ${pendingAskSql("a.agent_id")}),
+                           agent_state.*
                     FROM unnest(?::integer[]) WITH ORDINALITY AS r(id, seq)
                     LEFT JOIN agents a ON a.agent_id = r.id
                     ${agentStateJoinSql("a.agent_id")}
@@ -312,12 +314,13 @@ public class PostgresUnifiedSessionCatalog(
                 ).use { statement ->
                     statement.setArray(1, ids)
                     statement.executeQuery().use { rows ->
-                        TabsSnapshot(buildList {
-                            while (rows.next()) add(rows.tab(running))
-                        })
+                        buildList { while (rows.next()) add(rows.tab(running)) }
                     }
                 }
             }
+            val entries = lookup(query.agentIds)
+            val parents = entries.mapNotNull { (it as? TabLookup.Found)?.parentAgentId }.toSet() - query.agentIds.toSet()
+            TabsSnapshot(entries, if (parents.isEmpty()) emptyList() else lookup(parents).filterIsInstance<TabLookup.Found>())
         }
     }
 
@@ -401,6 +404,7 @@ private fun ResultSet.tab(running: Set<AgentId>): TabLookup {
         name = getString(6)?.takeIf(String::isNotBlank),
         cwd = AgentCwd(getString(4), getString(5)),
         lifecycle = if (parent == null) PostgresSessionType.fromWireName(getString(8)).rootLifecycle(instant(7)) else null,
+        hasPendingAsk = getBoolean(9),
         state = agentState().toAgentStateValue().let { if (agent in running) AgentStateValue.Running(it) else it },
     )
 }

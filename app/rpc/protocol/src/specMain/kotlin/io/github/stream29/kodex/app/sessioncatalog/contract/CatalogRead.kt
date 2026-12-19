@@ -122,7 +122,10 @@ public data class TabsQuery(public val agentIds: List<AgentId>) {
 }
 
 @Serializable
-public data class TabsSnapshot(public val entries: List<TabLookup>)
+public data class TabsSnapshot(
+    public val entries: List<TabLookup>,
+    public val parents: List<TabLookup.Found> = emptyList(),
+)
 
 @Serializable
 public sealed interface TabLookup {
@@ -138,6 +141,7 @@ public sealed interface TabLookup {
         public val cwd: AgentCwd,
         public val lifecycle: SessionLifecycle?,
         public val state: AgentStateValue,
+        public val hasPendingAsk: Boolean = false,
     ) : TabLookup {
         public val running: Boolean get() = state is AgentStateValue.Running
         public val hasError: Boolean get() = state.hasError

@@ -2,33 +2,15 @@
 
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 
-import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentturn.contract.TurnState
-import io.github.stream29.kodex.app.agent.contract.AgentViewModel
-import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
-import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreferencesViewModel
 import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsViewModel
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
 import io.github.stream29.kodex.app.hooksettings.HookSettingsViewModel
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
-import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
-import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
-import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
-import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
-import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
-import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsEffect
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsViewModel
@@ -38,32 +20,16 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataSource
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
-import io.github.stream29.kodex.cli.history.HistoryProjectionPort
-import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
-import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
-import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelInfo
-import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.contract.SuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
-import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.BackendSettings
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.OAuthTarget
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
-import kotlin.time.Instant
 
 /** Independent backend observations, not a locally writable combined settings snapshot. */
 public expect class RpcGlobalSettings : AutoCloseable {
@@ -121,37 +87,6 @@ public expect fun RpcNewSessionSettings(
     applicationScope: CoroutineScope,
 ): NewSessionSettingsViewModel
 
-/** A disposable frontend read/command binding. It is neither AgentRuntime nor AgentState. */
-public expect class RpcSessionBinding {
-    public val agentId: AgentId
-    public val projection: HistoryProjectionPort
-    public val publishedCore: StateFlow<AgentSnapshotResult?>
-    public val initialOpen: AgentSnapshotResult.Open
-    public val head: StateFlow<TimelineHead>
-    public val turnState: StateFlow<TurnState>
-    public val state: StateFlow<AgentStateSnapshot>
-    public val running: StateFlow<Boolean>
-    public val environmentTerminals: StateFlow<Map<EnvironmentTerminalRef, EnvironmentTerminalSummary>>
-    public val settings: StateFlow<KodexAgentSettings>
-    public val pendingSteer: StateFlow<List<AgentCommit.Steerable>>
-    public val tokenCount: StateFlow<LlmRequestMeta?>
-    public val llmRequestMeta: StateFlow<LlmRequestMeta?>
-    public val acpConfigOptions: StateFlow<List<AcpConfigOption>>
-    public val latestResponseTpsSample: StateFlow<ResponseTpsSample?>
-    public fun ensureActive(): Unit
-    /** Returns on admission, not completion of the turn. */
-    public suspend fun submit(content: List<ContentItem>): Unit
-    public suspend fun resume(): Unit
-    public suspend fun stop(): Unit
-    public fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame>
-    public suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef): Unit
-    public suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult
-    public suspend fun renameAgent(name: String): Unit
-    public suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId
-    public suspend fun readCreatedAt(): Instant?
-    public suspend fun readUpdatedAt(): Instant?
-}
-
 /** Local availability, not a remote execution state or a synthetic Agent lifecycle. */
 public sealed interface SessionViewStatus {
     public data object Loading : SessionViewStatus
@@ -159,151 +94,6 @@ public sealed interface SessionViewStatus {
     public data object Missing : SessionViewStatus
     public data class Failed(public val cause: Throwable) : SessionViewStatus
     public data object Closed : SessionViewStatus
-}
-
-/**
- * All open paths share the same tab until release. Dormant tabs have no subscriptions.
- */
-public expect class RpcSessionViews : AgentTabRegistry, AutoCloseable {
-    public val environments: StateFlow<List<EnvironmentDescriptor>>
-    override suspend fun open(rootAgentId: AgentId): RpcAgentTab
-    override suspend fun openAgent(agentId: AgentId): RpcAgentTab
-    override suspend fun openImmediate(agentId: AgentId): RpcAgentTab
-    override suspend fun dormant(agentId: AgentId): RpcAgentTab
-    override suspend fun refreshDormant(tabs: List<AgentTabViewModel>): List<AgentTabViewModel>
-    override suspend fun releaseAgent(target: AgentTabViewModel): Unit
-    public suspend fun release(view: RpcAgentTab): Unit
-
-    /** Also cancels a tab that is still initializing and has not returned a view to its caller. */
-    override suspend fun release(rootAgentId: AgentId): Unit
-    override suspend fun archiveSession(rootAgentId: AgentId): Unit
-    override suspend fun unarchiveSession(rootAgentId: AgentId): Unit
-    override suspend fun resumeAgent(agentId: AgentId): Unit
-    override suspend fun delete(rootAgentId: AgentId): Boolean
-    override suspend fun shutdown(): Unit
-
-    override fun close(): Unit
-    public suspend fun join(): Unit
-}
-
-/**
- * The coordinator outlives an individual subscription binding, not the frontend owner.
- * Recovery only repeats activation/reads; no failed or unacknowledged command is replayed.
- */
-public expect class RpcAgentTab : AgentTabViewModel {
-    override val agentId: AgentId
-    public val binding: StateFlow<RpcSessionBinding?>
-    public val status: StateFlow<SessionViewStatus>
-    /** Sole binding-owned Agent; recovery replaces it rather than wrapping the previous owner. */
-    override val agent: StateFlow<AgentViewModel?>
-    override val role: StateFlow<AgentTabRole>
-    override val running: StateFlow<Boolean>
-    override val settings: StateFlow<KodexAgentSettings>
-    override val models: StateFlow<List<ModelInfo>>
-    override val providerCatalog: StateFlow<List<ProviderCatalogEntry>>
-    override val environmentId: StateFlow<String>
-    override val name: StateFlow<String>
-    override val lifecycle: StateFlow<PersistedSessionLifecycleState>
-    override val sessionLifecycle: StateFlow<io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle?>
-    override val completion: StateFlow<AgentStateValue.Completed?>
-    override val hasError: StateFlow<Boolean>
-    override val parentNameFlow: StateFlow<String?>
-
-    override fun setActive(active: Boolean): Unit
-    override fun retry(): Unit
-    override fun observeCompletionAnchor(childAgentId: AgentId): Flow<Boolean>
-    override suspend fun locateChildEvent(
-        source: AgentViewModel, childAgentId: AgentId, anchor: AgentParentAnchor, isCurrent: () -> Boolean,
-    ): Unit
-    public fun current(): RpcSessionBinding
-    override suspend fun readCreatedAt(): Instant?
-    override suspend fun readUpdatedAt(): Instant?
-    override suspend fun rename(name: String): Unit
-    override suspend fun updateModel(model: OpenAiModelId): Unit
-    override suspend fun updateWorkingDirectory(workingDirectory: String): Unit
-    override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit
-    override suspend fun updateServiceTier(serviceTier: ServiceTier): Unit
-    override suspend fun updateModelConfiguration(
-        model: OpenAiModelId,
-        reasoningEffort: ReasoningEffort,
-        serviceTier: ServiceTier,
-    ): Unit
-    override suspend fun updateModelConfiguration(
-        providerId: String?,
-        model: OpenAiModelId,
-        reasoningEffort: ReasoningEffort,
-        serviceTier: ServiceTier,
-    ): Unit
-    override suspend fun shutdown(): Unit
-    override fun close(): Unit
-    public suspend fun join(): Unit
-}
-
-/**
- * Opening or editing this object does not allocate a backend Session.
- * Its original local owner is a child of [ownerScope]; parent cancellation/join
- * closes Composer and its observations. Explicit close cancels only this child.
- * Views, global observations and the shared backend are borrowed, never closed or stopped here.
- * Submission runs in the host's surviving command owner; this object adds no detached work
- * or secondary error outlet.
- */
-public expect class RpcSessionDraft(
-    initialWorkingDirectory: String,
-    views: RpcSessionViews,
-    global: RpcGlobalSettings,
-    ownerScope: CoroutineScope,
-    initialEnvironmentId: String = "",
-) : NewSessionDraftPort {
-    override val settings: StateFlow<NewSessionDraftSettings>
-    override val composer: ComposerViewModel
-    override val providerCatalog: StateFlow<List<ProviderCatalogEntry>>
-    override val environmentId: StateFlow<String>
-    override val environments: StateFlow<List<EnvironmentDescriptor>>
-
-    /** Freeze only this intent's target fields, preserving unrelated fields on CAS retry. */
-    override suspend fun <F> editDefaults(
-        select: (KodexNewSessionSettings) -> F,
-        replace: (KodexNewSessionSettings) -> KodexNewSessionSettings,
-    ): Unit
-
-    override suspend fun <F> editResponses(
-        select: (AgentProviderSelection.Responses) -> F,
-        replace: (AgentProviderSelection.Responses) -> AgentProviderSelection.Responses,
-    ): Unit
-
-    override fun updateWorkingDirectory(path: String): Unit
-    override fun selectProvider(expectedCwd: AgentCwd?, configuration: AgentProviderConfig): Unit
-    override fun updateEnvironmentAndDirectory(environmentId: String, path: String): Unit
-    override suspend fun selectEnvironment(environmentId: String): Unit
-
-    override fun detachFirstSubmit(rootAgentId: AgentId): Unit
-
-    /**
-     * [open] publishes the tab immediately and attaches its error observer. First admission
-     * uses the creation receipt directly, independently of loading that tab. Unconfirmed
-     * admission keeps the command identity for explicit retry of this exact draft.
-     */
-    override suspend fun <T> submit(
-        expectedRevision: Long,
-        canUseAcp: (AgentCwd, AgentProviderConfig.Acp) -> Boolean,
-        open: suspend (AgentId) -> T,
-    ): T?
-
-    override fun close(): Unit
-}
-
-/** A popup targets this exact binding; reactivation cannot silently retarget an old editor. */
-public expect class RpcSessionSettingsSource(
-    view: RpcAgentTab,
-    scope: CoroutineScope,
-) : SessionSettingsDataSource {
-    override val state: StateFlow<SessionSettingsDataState>
-    override suspend fun tryUpdateSettings(
-        expectedRevision: Long,
-        settings: KodexAgentSettings,
-    ): Boolean
-    override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean
-    override fun close(): Unit
 }
 
 /**

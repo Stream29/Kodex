@@ -22,6 +22,8 @@ import io.github.stream29.kodex.agentstorage.contract.InitialWindow
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
@@ -67,6 +69,21 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 class BusinessRoutesGoldenTest {
+    @Test
+    fun tabsCarryParentsAndRootPendingAsk() {
+        val root = TabLookup.Found(AgentId(1), AgentId(1), null, "parent", AgentCwd("test", "/"),
+            SessionLifecycle.Active, AgentStateValue.Empty, hasPendingAsk = true)
+        val child = root.copy(agentId = AgentId(2), parentAgentId = root.agentId, lifecycle = null, hasPendingAsk = false)
+        val snapshot = TabsSnapshot(listOf(child, TabLookup.NotFound(AgentId(3))), listOf(root))
+        val wire = BusinessJson.encode(TabsSnapshot.serializer(), snapshot)
+        assertTrue(wire.contains("\"parents\":[{"))
+        assertTrue(wire.contains("\"hasPendingAsk\":true"))
+        assertTrue(wire.contains("\"hasPendingAsk\":false"))
+        assertEquals(snapshot, BusinessJson.decode(TabsSnapshot.serializer(), wire))
+        val legacy = wire.substringBefore(",\"parents\":").replace(",\"hasPendingAsk\":false", "") + "}"
+        assertEquals(TabsSnapshot(snapshot.entries), BusinessJson.decode(TabsSnapshot.serializer(), legacy))
+    }
+
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all

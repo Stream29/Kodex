@@ -121,6 +121,9 @@ internal class BuiltInSessionCore(
     private val projections = MutableStateFlow(Projections())
     val publishedCore: StateFlow<AgentSnapshotResult?> = projections.projectState { it.published }
     val initialOpen: AgentSnapshotResult.Open get() = checkNotNull(projections.value.open)
+    // Null until the first real A51 frame. Keep the last sample across a disconnected round.
+    private val observedTurn = MutableStateFlow<Boolean?>(null)
+    val observedRunning = observedTurn.asStateFlow()
     private val turn = MutableStateFlow<TurnState>(TurnState.NotActive)
     private val activeTurnClock = MutableStateFlow<TurnClock?>(null)
     /** Keep the last start even if the turn stops before admission returns or before a commit. */
@@ -399,6 +402,7 @@ internal class BuiltInSessionCore(
         observe(StatelessAgentRoutes.turnState, { runtime.observeTurnState(agentId) }) {
             if (it is TurnState.Active && it.turnClock != null) activeTurnClock.value = it.turnClock
             turn.value = it
+            observedTurn.value = it is TurnState.Active
             haveTurn.complete(Unit)
         }
         observe(StatelessAgentRoutes.headChanges, { runtime.observeHead(agentId) }) {
