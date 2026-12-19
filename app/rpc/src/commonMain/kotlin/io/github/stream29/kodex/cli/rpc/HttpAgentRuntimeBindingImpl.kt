@@ -107,10 +107,8 @@ internal class HttpBoundAgent(
         runtime.stop(agentId, AgentControlStopRequest((subscriptions.turnState.value as? TurnState.Active)?.leaseId))
     }
 
-    suspend fun submitAskUserAnswer(askId: AskId, request: BusinessRequests.SubmitAnswer): AskUserEntry {
-        core.commandEpoch()
-        return runtime.submitAskUserAnswer(agentId, askId, request)
-    }
+    suspend fun submitAskUserAnswer(askId: AskId, request: BusinessRequests.SubmitAnswer): AskUserEntry =
+        runtime.submitAskUserAnswer(agentId, askId, request)
 
     suspend fun admitSubmit(request: TurnControlRequests.Submit): TurnControlAccepted = core.admit {
         runtime.submit(agentId, request.copy(targetEpoch = request.targetEpoch ?: subscriptions.head.value.revertClock))

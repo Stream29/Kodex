@@ -58,7 +58,7 @@ public actual fun AgentPageContent(
             idleControls = idleControls,
             settings = effectiveSettings,
             statusMetrics = metrics,
-            pendingToolPanelCount = if (coreReady && pendingRequest != null) 1 else 0,
+            pendingToolPanelCount = if (pendingRequest != null) 1 else 0,
             environmentId = environmentId,
             environment = environment,
             coreSync = coreSync,
@@ -73,7 +73,7 @@ public actual fun AgentPageContent(
             CompositionLocalProvider(LocalHistoryCwd provides settings.cwd.path) {
                 slots.History(viewModel.history, editable)
             }
-            if (coreReady && pendingRequest != null) {
+            if (pendingRequest != null) {
                 CompositionLocalProvider(LocalAgentPageAskSession provides session) {
                     slots.UserInput(viewModel.requestUserInput, pendingRequest)
                 }
