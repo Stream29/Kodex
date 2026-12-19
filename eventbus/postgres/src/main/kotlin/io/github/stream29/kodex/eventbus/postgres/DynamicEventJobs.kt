@@ -2,7 +2,10 @@ package io.github.stream29.kodex.eventbus.postgres
 
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import kotlinx.serialization.Serializable
 import io.github.stream29.kodex.scheduler.contract.Guard
 import io.github.stream29.kodex.scheduler.contract.JobCodec
 import io.github.stream29.kodex.scheduler.contract.JobDefinition
@@ -30,17 +33,29 @@ private object LongJobCodec : JobCodec<Long> {
     override fun decode(encoded: String): Long = encoded.toLong()
 }
 
-/** L0 `JobDefinition` for `await.expire`: fires once per wait deadline and resolves `W` (`cancelExpiryJob = false`). */
-public object ExpireAwaitJob : JobDefinition<Long> {
-    override val kind: JobKind = JobKind("await.expire")
-    override val codec: JobCodec<Long> = LongJobCodec
+@Serializable
+public data class AwaitTimeoutJobPayload(public val agentId: AgentId, public val anchor: AwaitTimeoutAnchor)
+
+public object AwaitTimeoutJob : JobDefinition<AwaitTimeoutJobPayload> {
+    override val kind: JobKind = JobKind.AwaitTimeout
+    override val codec: JobCodec<AwaitTimeoutJobPayload> = object : JobCodec<AwaitTimeoutJobPayload> {
+        override fun encode(value: AwaitTimeoutJobPayload): String =
+            DynamicEventJson.encodeToString(AwaitTimeoutJobPayload.serializer(), value)
+        override fun decode(encoded: String): AwaitTimeoutJobPayload =
+            DynamicEventJson.decodeFromString(AwaitTimeoutJobPayload.serializer(), encoded)
+    }
     override val retry: RetryPolicy = RetryPolicy(attempts = 8, base = 1.seconds, cap = 30.seconds)
-    override fun key(value: Long): JobKey = JobKey(value.toString())
+    override fun key(value: AwaitTimeoutJobPayload): JobKey {
+        val suffix = when (val a = value.anchor) {
+            is AwaitTimeoutAnchor.Builtin -> "builtin:${a.callId}"
+            is AwaitTimeoutAnchor.Acp -> "acp:${a.turnClock}:${a.promptSeq}"
+        }
+        return JobKey("${value.agentId}:${value.anchor.revertClock}:$suffix")
+    }
 }
 
-/** L0 `JobDefinition` for `events.gc:global`: fixed-delay batch GC for expired occurred events & retained awaits. */
 public object CollectEventsJob : JobDefinition<Unit> {
-    override val kind: JobKind = JobKind("events.gc")
+    override val kind: JobKind = JobKind.EventsGc
     override val codec: JobCodec<Unit> = object : JobCodec<Unit> {
         override fun encode(value: Unit): String = "{}"
         override fun decode(encoded: String) = Unit
@@ -49,11 +64,11 @@ public object CollectEventsJob : JobDefinition<Unit> {
     override fun key(value: Unit): JobKey = JobKey("global")
 }
 
-public fun JobDefinition<Long>.ref(awaitId: Long): JobRef<Long> = JobRef(this, JobKey(awaitId.toString()))
+public fun JobDefinition<Long>.ref(id: Long): JobRef<Long> = JobRef(this, JobKey(id.toString()))
 
 /** Shared L0 kind for `schedule.fire` so session tree deletion can cancel schedule jobs in Level 9 order. */
 public object FireScheduleJob : JobDefinition<Long> {
-    override val kind: JobKind = JobKind("schedule.fire")
+    override val kind: JobKind = JobKind.ScheduleFire
     override val codec: JobCodec<Long> = LongJobCodec
     override val retry: RetryPolicy = RetryPolicy(attempts = 6, base = 5.seconds, cap = 60.seconds)
     override fun key(value: Long): JobKey = JobKey(value.toString())
@@ -63,7 +78,7 @@ public object FireScheduleJob : JobDefinition<Long> {
 public fun scheduleFireJobRef(scheduleId: Long): JobRef<Long> =
     FireScheduleJob.ref(scheduleId)
 
-/** Called under the exclusive tree lock after `await.expire` cancellations (Level 9). */
+/** Called under the exclusive tree lock (Level 9). */
 public fun JdbcTransaction.cancelScheduleJobsInOrder(scheduleIds: Collection<Long>) {
     if (scheduleIds.isEmpty()) return
     val refs = scheduleIds.map(::scheduleFireJobRef).sortedBy { it.key.value }
@@ -84,193 +99,15 @@ public fun JdbcTransaction.ensureCollectEventsJobScheduled(
     }
 }
 
-/** Binds both `await.expire` and `events.gc` handlers onto an L0 PostgreSQL scheduler. */
-public fun PgHandlers.bindDynamicEventJobs(
-    agents: AgentTxLockPort,
-    schema: String,
-    gcBatchLimit: Int = 200,
-    eventRetention: Duration = DefaultOccurredEventRetention,
-    awaitRetention: Duration = DefaultAwaitResultRetention,
-    acpControlEncoder: AcpControlEncoder? = ::defaultAcpControlEncoder,
-) {
-    bind(ExpireAwaitJob) { firing ->
-        val awaitId = AwaitId(firing.payload)
-        PgEffect { now ->
-            expireAwaitInTx(
-                agents = agents,
-                schema = schema,
-                awaitId = awaitId,
-                now = now,
-                eventRetention = eventRetention,
-                awaitRetention = awaitRetention,
-                acpControlEncoder = acpControlEncoder,
-            )
-        }
+public fun PgHandlers.bindDynamicEventJobs(schema: String) {
+    bind(AwaitTimeoutJob) { firing ->
+        val (agent, anchor) = firing.payload
+        val command = TurnControl.AwaitTimeout(
+            "await.timeout:${firing.id.key.value}:${firing.id.version.revision}", RevertClock(anchor.revertClock), anchor,
+        )
+        PgEffect { now -> PostgresEventLedger(this, schema).enqueueDirectWakeup(agent, command, now) }
     }
     bind(CollectEventsJob) {
-        PgEffect { now ->
-            collectExpiredEventsAndAwaitsInTx(agents, now = now, batchLimit = gcBatchLimit)
-        }
-    }
-}
-
-/** Never cancel the firing job here: the scheduler must verify its lease and delete it after this effect. */
-public fun JdbcTransaction.expireAwaitInTx(
-    agents: AgentTxLockPort,
-    schema: String,
-    awaitId: AwaitId,
-    now: Instant,
-    eventRetention: Duration = DefaultOccurredEventRetention,
-    awaitRetention: Duration = DefaultAwaitResultRetention,
-    acpControlEncoder: AcpControlEncoder? = ::defaultAcpControlEncoder,
-) {
-    val jdbc = connection.connection as Connection
-    // Unlocked pre-read of W's agent and target events to follow §四.1 Receiver-Tree lock order.
-    val preAgentId = jdbc.prepareStatement("SELECT agent_id, result_json FROM event_awaits WHERE await_id = ?").use { stmt ->
-        stmt.setLong(1, awaitId.value)
-        stmt.executeQuery().use { rs ->
-            if (!rs.next()) return
-            if (rs.getString(2) != null) return // Already resolved; let L0 delete OneShot cleanly.
-            rs.getInt(1).let { if (rs.wasNull()) null else AgentId(it) }
-        }
-    }
-
-    val preRootId = preAgentId?.let { agents.lookupRootAgentId(this, it) }
-    if (preRootId != null) {
-        agents.acquireSessionTreeLocks(this, mapOf(preRootId to TreeLockMode.Shared))
-    }
-    if (preAgentId != null) {
-        val locked = agents.lockAgentsAscending(this, mapOf(preAgentId to RowLockMode.KeyShare))[preAgentId]
-        if (locked != null && locked.rootAgentId != preRootId) {
-            throw LockOrderDriftException("Wait $awaitId recipient $preAgentId root drifted.")
-        }
-    }
-
-    // Level 5: Lock W.
-    val wait = lockEventAwaitsAscending(listOf(awaitId))[awaitId] ?: return
-    if (wait.resultJson != null) return
-
-    // Level 6: Lock private timeout + all target events in COLLATE "C" ascending order.
-    val targetEvents = findEventsByWaitsUnlocked(jdbc, listOf(awaitId)) + DynamicEventId.Timeout(awaitId).encode()
-    val lockedEvents = lockDynamicEventsAscending(targetEvents)
-
-    resolveWaitInTx(
-        agents = agents,
-        schema = schema,
-        wait = wait,
-        lockedEvents = lockedEvents,
-        now = now,
-        timedOut = true,
-        directConsume = false,
-        cancelExpiryJob = false, // NEVER touch own job row inside firing effect!
-        acpControlEncoder = acpControlEncoder,
-        eventRetention = eventRetention,
-        awaitRetention = awaitRetention,
-    )
-}
-
-/** Collect expired, unreferenced occurrences and terminal waits; retain current stop evidence and dead-letter references. */
-public fun JdbcTransaction.collectExpiredEventsAndAwaitsInTx(
-    agents: AgentTxLockPort,
-    now: Instant,
-    batchLimit: Int = 200,
-): Pair<Int, Int> {
-    require(batchLimit > 0) { "batchLimit must be positive: $batchLimit" }
-    val jdbc = connection.connection as Connection
-    val cutoff = now.normalizeToPostgresMicros().toJavaInstant().atOffset(ZoneOffset.UTC)
-
-    val deletedEvents = jdbc.prepareStatement(
-        """
-        DELETE FROM dynamic_events e
-        WHERE e.event_id IN (
-            SELECT d.event_id
-            FROM dynamic_events d
-            WHERE d.occurred_at IS NOT NULL
-              AND d.deadline <= ?
-              AND NOT EXISTS (${agents.currentStopQuery})
-              AND NOT EXISTS (SELECT 1 FROM event_interests i WHERE i.event_id = d.event_id)
-              AND NOT EXISTS (SELECT 1 FROM pg_wakeup_outbox o WHERE o.event_id = d.event_id)
-            ORDER BY d.deadline ASC, d.event_id COLLATE "C" ASC
-            LIMIT ?
-            FOR UPDATE SKIP LOCKED
-        )
-        """.trimIndent(),
-    ).use { stmt ->
-        stmt.setObject(1, cutoff)
-        stmt.setInt(2, batchLimit)
-        stmt.executeUpdate()
-    }
-
-    val deletedAwaits = jdbc.prepareStatement(
-        """
-        DELETE FROM event_awaits w
-        WHERE w.await_id IN (
-            SELECT a.await_id
-            FROM event_awaits a
-            WHERE a.retain_until IS NOT NULL
-              AND a.retain_until <= ?
-              AND a.result_json IS NOT NULL
-              AND (a.mode IN ('external', 'ask_creator') OR a.consumed_at IS NOT NULL)
-              AND NOT EXISTS (SELECT 1 FROM event_interests i WHERE i.await_id = a.await_id)
-            ORDER BY a.retain_until ASC, a.await_id ASC
-            LIMIT ?
-            FOR UPDATE SKIP LOCKED
-        )
-        """.trimIndent(),
-    ).use { stmt ->
-        stmt.setObject(1, cutoff)
-        stmt.setInt(2, batchLimit)
-        stmt.executeUpdate()
-    }
-
-    return deletedEvents to deletedAwaits
-}
-
-/** Expired terminal preparing ticket entry returned by [scanExpiredTerminalPreparingTickets]. */
-public data class ExpiredTerminalPreparingTicket(
-    public val eventId: String,
-    public val payload: TerminalPreparingPayload,
-    public val deadline: Instant,
-)
-
-/** The caller fences the dispatch ticket before retiring a preparing row. */
-public fun JdbcTransaction.scanExpiredTerminalPreparingTickets(
-    now: Instant,
-    limit: Int = 64,
-    afterDeadline: Instant? = null,
-    afterEventId: String? = null,
-): List<ExpiredTerminalPreparingTicket> {
-    require((afterDeadline == null) == (afterEventId == null))
-    val cursor = if (afterDeadline == null) "" else """AND (deadline, event_id COLLATE "C") > (?, ?)"""
-    val jdbc = connection.connection as Connection
-    val cutoff = now.normalizeToPostgresMicros().toJavaInstant().atOffset(ZoneOffset.UTC)
-    return jdbc.prepareStatement(
-        """
-        SELECT event_id, payload_json, deadline
-        FROM dynamic_events
-        WHERE occurred_at IS NULL
-          AND deadline IS NOT NULL
-          AND deadline <= ?
-          $cursor
-        ORDER BY deadline ASC, event_id COLLATE "C" ASC
-        LIMIT ?
-        """.trimIndent(),
-    ).use { stmt ->
-        stmt.setObject(1, cutoff)
-        if (afterDeadline != null) {
-            stmt.setObject(2, afterDeadline.normalizeToPostgresMicros().toJavaInstant().atOffset(ZoneOffset.UTC))
-            stmt.setString(3, afterEventId)
-            stmt.setInt(4, limit)
-        } else stmt.setInt(2, limit)
-        stmt.executeQuery().use { rs ->
-            buildList {
-                while (rs.next()) {
-                    val eventId = rs.getString(1)
-                    val payload = DynamicEventJson.decodeFromString(TerminalPreparingPayload.serializer(), rs.getString(2))
-                    val deadline = rs.getObject(3, OffsetDateTime::class.java).toInstant().toKotlinInstant()
-                    add(ExpiredTerminalPreparingTicket(eventId, payload, deadline))
-                }
-            }
-        }
+        PgEffect { now -> PostgresEventLedger(this, schema).gc(now) }
     }
 }

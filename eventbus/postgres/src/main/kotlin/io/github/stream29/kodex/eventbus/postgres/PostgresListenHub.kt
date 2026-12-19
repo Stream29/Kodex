@@ -55,7 +55,7 @@ public class PostgresListenHub(
     private val schedulerReady = schedulerWakeupChannel(schema)
     private val schedulerDead = schedulerDeadLetterChannel(schema)
     private val outboxReady = outboxReadyChannel(schema)
-    private val dynamicEvents = dynamicEventsChannel(schema)
+    private val dynamicEvents = io.github.stream29.kodex.eventbus.contract.PendingEventsChannel
     private val schedulesChanged = schedulesChangedChannel(schema)
     private val sessionCatalog = sessionCatalogChannel(schema)
     private val allChannels = allSharedListenChannels(schema)

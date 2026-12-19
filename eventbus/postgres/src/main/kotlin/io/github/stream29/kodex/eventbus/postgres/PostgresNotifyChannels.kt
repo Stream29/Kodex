@@ -16,11 +16,6 @@ private fun schemaHash(schema: String): String =
 public fun outboxReadyChannel(schema: String): String =
     "kodex_outbox_ready_${schemaHash(schema)}"
 
-/** Schema-scoped `NOTIFY` channel for occurred or retired `dynamic_events` / resolved waits. */
-public fun dynamicEventsChannel(schema: String): String =
-    "kodex_events_${schemaHash(schema)}"
-
-/** Schema-scoped `NOTIFY` channel for `schedules` mutations (`changesNonce` invalidation). */
 public fun schedulesChangedChannel(schema: String): String =
     "kodex_schedules_${schemaHash(schema)}"
 
@@ -32,7 +27,7 @@ internal fun allSharedListenChannels(schema: String): List<String> = listOf(
     schedulerWakeupChannel(schema),
     schedulerDeadLetterChannel(schema),
     outboxReadyChannel(schema),
-    dynamicEventsChannel(schema),
+    io.github.stream29.kodex.eventbus.contract.PendingEventsChannel,
     schedulesChangedChannel(schema),
     sessionCatalogChannel(schema),
 )

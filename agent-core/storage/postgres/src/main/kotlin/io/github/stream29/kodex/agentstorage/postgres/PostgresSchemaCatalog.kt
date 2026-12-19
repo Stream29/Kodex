@@ -24,7 +24,6 @@ public class PostgresSchemaCatalog(
         val name: String,
         val type: String,
         val notNull: Boolean,
-        val compression: String,
         val identity: String,
     )
     private data class Constraint(val table: String, val name: String, val definition: String, val type: String)
@@ -42,7 +41,7 @@ public class PostgresSchemaCatalog(
 
     private val columns = connection.readCatalogWithOid(
         """
-        SELECT c.relname, a.attname, t.typname, a.attnotnull, a.attcompression, a.attidentity
+        SELECT c.relname, a.attname, t.typname, a.attnotnull, a.attidentity
         FROM pg_catalog.pg_class c
         JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
         JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
@@ -51,7 +50,7 @@ public class PostgresSchemaCatalog(
         ORDER BY a.attnum
         """.trimIndent(),
         namespaceOid,
-    ) { Column(it.getString(1), it.getString(2), it.getString(3), it.getBoolean(4), it.getString(5), it.getString(6)) }
+    ) { Column(it.getString(1), it.getString(2), it.getString(3), it.getBoolean(4), it.getString(5)) }
         .groupBy { it.table }
 
     private val constraints = connection.readCatalogWithOid(
@@ -131,12 +130,6 @@ public class PostgresSchemaCatalog(
         requireLayout(relation?.kind == "v" && !relation.updatable) { "Missing read-only view '$name'." }
         val actual = columns[name].orEmpty().map { "${it.name}:${it.type}" }
         requireLayout(actual == expectedColumns.toList()) { "Unexpected columns for '$name': $actual." }
-    }
-
-    public fun requireCompression(table: String, column: String, compression: String) {
-        requireLayout(columns[table]?.singleOrNull { it.name == column }?.compression == compression) {
-            "Unexpected compression for '$table.$column'."
-        }
     }
 
     internal fun requireIdentityByDefault(table: String, column: String) {

@@ -310,7 +310,11 @@ private const val CheckReadOnlySql = """
        AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member = r.oid)
        AND NOT EXISTS (
            SELECT FROM pg_catalog.pg_proc p WHERE p.proname = ANY (?::name[])
-             AND (p.pronamespace <> 'pg_catalog'::regnamespace OR p.prosecdef OR
+             AND ((p.pronamespace <> 'pg_catalog'::regnamespace AND NOT (
+                     p.pronamespace = current_schema()::regnamespace AND p.oid IN (
+                         'agent_history_position(integer,bigint)'::regprocedure,
+                         'agent_history_frontier(integer,bigint)'::regprocedure,
+                         'is_public_agent_commit(text,jsonb)'::regprocedure))) OR p.prosecdef OR
                  (p.provolatile = 'v' AND p.proname NOT IN
                      ('pg_sleep', 'pg_sleep_for', 'pg_sleep_until', 'clock_timestamp', 'timeofday',
                       'random', 'gen_random_uuid', 'pg_backend_pid')))
@@ -442,26 +446,22 @@ private val responsesPaths = listOf(
 private val SchemaGuide = PostgresAgentSqlSchemaResult(
     relations = emptyList(),
     functions = listOf(
-        "avg", "coalesce", "count", "json_array_elements", "json_array_length", "json_extract_path_text",
+        "avg", "coalesce", "count", "jsonb_array_elements", "jsonb_array_length", "jsonb_extract_path_text",
+        *ReadOnlyFunctions.map { it.substringBefore('(') }.toTypedArray(),
         "max", "min", "round", "sum",
     ),
-    payloadPaths = mapOf(
-        "settings_snapshot" to listOf("$.cwd.environmentId", "$.cwd.path", "$.name", "$.runner.type", "$.runner.providerConfig"),
-        "continuation" to listOf("$.revertClock", "$.cursor.type", "$.cursor.cwd", "$.cursor.providerId", "$.cursor.model", "$.cursor.clientConfigId"),
-        "continuation_invalid" to listOf("$.reason"),
-        "retry" to listOf("$.attempt", "$.message"),
-        "error" to listOf("$.message"),
-        "message_commit" to listOf(
-            "$.message", "$.todo", "$.todo[*].step", "$.todo[*].status",
-            "$.system_notice", "$.acp_native", "$.compaction",
-        ),
-        "event_terminal_exited" to listOf("$.session_id", "$.exit_code"),
-        "event_subagent_ask" to listOf("$.child_agent_id", "$.ask_id", "$.expected_epoch"),
-        "ask_user_snapshot" to listOf("$[*].ask_id", "$[*].answer", "$[*].cancelled"),
-        "llm_request_meta_response" to listOf(
-            "$.total_tokens", "$.output_tokens", "$.elapsed_ns", "$.ttft_ns", "$.retries",
-        ) + responsesPaths,
-        "responses_observation" to responsesPaths,
+    payloadPaths = io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType.entries.associate {
+        it.wireName to listOf("$.type")
+    } + mapOf(
+        "Snapshot.LlmSettings" to listOf("$.cwd.environmentId", "$.cwd.path", "$.runner.type", "$.runner.providerConfig"),
+        "Snapshot.AskUser" to listOf("$.entries[*].ask_id", "$.entries[*].answer"),
+        "Snapshot.PendingTools" to listOf("$.items[*].type", "$.items[*].call_id"),
+        "Continuation" to listOf("$.type", "$.reason", "$.historyUpperBound", "$.lastDispatchedCommitIndex"),
+        "IndexEvent.NoSteer.ProgressNote" to listOf("$.message", "$.todo", "$.todo[*].step", "$.todo[*].status", "$.system_notice"),
+        "Work.Event.TerminalExited" to listOf("$.session_id", "$.exit_code"),
+        "IndexEvent.Steer.SubagentAsk" to listOf("$.child_agent_id", "$.ask_id", "$.expected_epoch"),
+        "Log.ProviderRequest.Response" to listOf("$.total_tokens", "$.output_tokens", "$.elapsed_ns", "$.ttft_ns", "$.retries") + responsesPaths,
+        "Log.Other.ResponsesObservation" to responsesPaths,
     ),
     examples = listOf(
         PostgresAgentSqlExample(
@@ -475,49 +475,50 @@ private val SchemaGuide = PostgresAgentSqlSchemaResult(
         ),
         PostgresAgentSqlExample(
             title = "Timeline previews for Agent 12 (up to 10 older index groups before 42)",
-            sql = "SELECT agent_id, commit_index, type, created_at, payload_bytes, preview FROM agent_timeline_preview_view " +
+            sql = "SELECT agent_id, commit_index, part_index, commit_type, created_at, payload_bytes, preview FROM agent_timeline_preview_view " +
                 "WHERE agent_id = 12 AND commit_index IN (SELECT DISTINCT commit_index FROM agent_commits " +
-                "WHERE agent_id = 12 AND commit_index < 42 ORDER BY commit_index DESC LIMIT 10) ORDER BY commit_index DESC, type",
+                "WHERE agent_id = 12 AND commit_index < 42 ORDER BY commit_index DESC LIMIT 10) ORDER BY commit_index DESC, part_index DESC",
         ),
         PostgresAgentSqlExample(
-            title = "Next page of timeline row keys for Agent 12 (after cursor index 42, ordinal 1)",
-            sql = "SELECT commit_index, ordinal, type, created_at FROM agent_commits " +
-                "WHERE agent_id = 12 AND (commit_index, ordinal) < (42, 1) ORDER BY commit_index DESC, ordinal DESC LIMIT 30",
+            title = "Next page of timeline row keys for Agent 12 (after cursor index 42, part_index 1)",
+            sql = "SELECT commit_index, part_index, commit_type, created_at FROM agent_commits " +
+                "WHERE agent_id = 12 AND (commit_index, part_index) < (42, 1) ORDER BY commit_index DESC, part_index DESC LIMIT 30",
         ),
         PostgresAgentSqlExample(
             title = "Full payload for a selected timeline row (subject to the cell size limit)",
-            sql = "SELECT payload_json FROM agent_commits WHERE agent_id = 12 AND commit_index = 42 AND ordinal = 1",
+            sql = "SELECT payload FROM agent_commits WHERE agent_id = 12 AND commit_index = 42 AND part_index = 1",
         ),
         PostgresAgentSqlExample(
-            title = "Latest settings name for Agent 12",
-            sql = "SELECT coalesce(payload_json::json->>'name', '') AS name FROM agent_commits " +
-                "WHERE agent_id = 12 AND type = 'settings_snapshot' ORDER BY commit_index DESC, ordinal DESC LIMIT 1",
+            title = "Progress notes and todo lists for Agent 12",
+            sql = "SELECT commit_index, part_index, payload->>'message' AS message, payload->'todo' AS todo FROM agent_commits " +
+                "WHERE agent_id = 12 AND commit_type = 'IndexEvent.NoSteer' AND payload->>'type' = 'IndexEvent.NoSteer.ProgressNote' " +
+                "ORDER BY commit_index DESC, part_index DESC LIMIT 30",
         ),
         PostgresAgentSqlExample(
             title = "Recent terminal exits for Agent 12",
-            sql = "SELECT commit_index, ordinal, payload_json::json->>'session_id' AS terminal_id, " +
-                "payload_json::json->>'exit_code' AS exit_code FROM agent_commits " +
-                "WHERE agent_id = 12 AND type = 'event_terminal_exited' AND commit_index >= 0 " +
-                "ORDER BY commit_index DESC, ordinal DESC LIMIT 30",
+            sql = "SELECT commit_index, part_index, payload->>'session_id' AS terminal_id, " +
+                "payload->>'exit_code' AS exit_code FROM agent_commits " +
+                "WHERE agent_id = 12 AND commit_type = 'Work.Event' AND payload->>'type' = 'Work.Event.TerminalExited' " +
+                "ORDER BY commit_index DESC, part_index DESC LIMIT 30",
         ),
         PostgresAgentSqlExample(
             title = "First progress and generation interval (can overlap) for Agent 12",
-            sql = "SELECT commit_index, ordinal, payload_json::json->>'ttft_ns' AS ttft_ns, " +
-                "payload_json::json->>'elapsed_ns' AS elapsed_ns, " +
-                "payload_json::json->>'total_tokens' AS total_tokens FROM agent_commits " +
-                "WHERE agent_id = 12 AND type = 'llm_request_meta_response' AND commit_index >= 0 " +
-                "ORDER BY commit_index DESC, ordinal DESC LIMIT 30",
+            sql = "SELECT commit_index, part_index, payload->>'ttft_ns' AS ttft_ns, " +
+                "payload->>'elapsed_ns' AS elapsed_ns, " +
+                "payload->>'total_tokens' AS total_tokens FROM agent_commits " +
+                "WHERE agent_id = 12 AND commit_type = 'Log.ProviderRequest' AND payload->>'type' = 'Log.ProviderRequest.Response' " +
+                "ORDER BY commit_index DESC, part_index DESC LIMIT 30",
         ),
         PostgresAgentSqlExample(
             title = "Responses attempts by provider and request start (ns offsets; in flight per process including self; " +
                 "raw UTF-8 vs encoded HTTP bytes; WS enqueue is not a socket write)",
             sql = """
                 WITH samples AS (
-                  SELECT agent_id, commit_index, ordinal, payload_json::json->'diagnostics'->'responses' AS r
+                  SELECT agent_id, commit_index, part_index, payload->'diagnostics'->'responses' AS r
                   FROM agent_commits WHERE agent_id IN (12, 13)
-                    AND type IN ('llm_request_meta_response', 'responses_observation')
+                    AND payload->>'type' IN ('Log.ProviderRequest.Response', 'Log.Other.ResponsesObservation')
                 )
-                SELECT agent_id, commit_index, ordinal, r->>'logical_request_id' AS request_id,
+                SELECT agent_id, commit_index, part_index, r->>'logical_request_id' AS request_id,
                        r->>'provider_id' AS provider_id, r->>'started_at' AS started_at,
                        r->>'duration_ns' AS request_ns, r->>'outcome' AS request_outcome, n AS attempt,
                        a->>'transport' AS transport, a->>'connection_generation' AS generation,
@@ -533,18 +534,18 @@ private val SchemaGuide = PostgresAgentSqlSchemaResult(
                        a->>'consume_count' AS events, a->>'consume_max_ns' AS consume_max_ns,
                        a->>'consume_total_ns' AS consume_total_ns, a->>'outcome' AS outcome,
                        a->>'stage' AS stage, a->>'reason' AS reason, a->>'http_status' AS status
-                FROM samples LEFT JOIN LATERAL json_array_elements(r->'attempts') WITH ORDINALITY t(a,n) ON true
+                FROM samples LEFT JOIN LATERAL jsonb_array_elements(r->'attempts') WITH ORDINALITY t(a,n) ON true
                 WHERE r->>'provider_id' = 'test-provider'
                   AND (r->>'started_at')::timestamptz >= '2026-12-16T02:00:00+08:00'
                   AND (r->>'started_at')::timestamptz < '2026-12-16T02:05:00+08:00'
-                ORDER BY (r->>'started_at')::timestamptz, agent_id, commit_index, ordinal, n LIMIT 60
+                ORDER BY (r->>'started_at')::timestamptz, agent_id, commit_index, part_index, n LIMIT 60
             """.trimIndent(),
         ),
         PostgresAgentSqlExample(
             title = "Recent continuation changes, retries, and execution errors for Agent 12",
-            sql = "SELECT commit_index, ordinal, type, created_at FROM agent_commits " +
-                "WHERE agent_id = 12 AND type IN ('continuation', 'continuation_invalid', 'retry', 'error') " +
-                "ORDER BY commit_index DESC, ordinal DESC LIMIT 30",
+            sql = "SELECT commit_index, part_index, commit_type, created_at FROM agent_commits " +
+                "WHERE agent_id = 12 AND (commit_type IN ('Continuation','Completed.Failure') OR payload->>'type' = 'Log.Other.Retry') " +
+                "ORDER BY commit_index DESC, part_index DESC LIMIT 30",
         ),
     ),
 )

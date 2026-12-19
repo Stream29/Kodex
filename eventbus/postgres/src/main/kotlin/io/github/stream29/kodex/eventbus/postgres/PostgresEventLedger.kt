@@ -5,28 +5,139 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.eventbus.contract.*
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
-import kotlin.time.Duration
+import io.github.stream29.kodex.agentturn.contract.TurnControlJson
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.sanitizePostgresText
+import kotlinx.serialization.json.*
+import java.sql.Connection
+import java.sql.ResultSet
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import kotlin.time.Instant
+import kotlin.time.toJavaInstant
+import kotlin.time.toKotlinInstant
 
-/** Binds all operations to an existing transaction. No nested commits or connection acquisition. */
-public class PostgresEventLedger(
-    private val tx: JdbcTransaction, private val schema: String, private val agents: AgentTxLockPort,
-) : EventLedger {
-    override fun emit(
-        eventId: String, payload: DynamicEventRecordPayload, now: Instant, allowInsertOnEmit: Boolean,
-        expectedDispatchTicket: String?, epochlessOwnerSteer: Boolean, ownerTargetEpochOverride: RevertClock?,
-        eventRetention: Duration,
-    ): EmitDynamicEventResult = tx.emitDynamicEventInTx(
-        agents, schema, eventId, payload, now, allowInsertOnEmit, expectedDispatchTicket,
-        epochlessOwnerSteer, ownerTargetEpochOverride, eventRetention,
-    )
+/** The caller owns the transaction, including notification and relay writes. */
+public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String) : EventLedger {
+    private val jdbc = tx.connection.connection as Connection
 
-    override fun retire(eventIds: Set<String>, reason: String, now: Instant, allowDeleteTerminalPreparing: Boolean): Boolean =
-        tx.retireEventsInStrictOrder(agents, schema, eventIds, reason, now, allowDeleteTerminalPreparing = allowDeleteTerminalPreparing)
+    private fun ResultSet.event(eventId: String): PendingEvent {
+        val ids = getArray(1)
+        val listeners = try { (ids.array as Array<*>).map { AgentId(it as Int) } } finally { ids.free() }
+        return PendingEvent(
+            eventId, listeners,
+            getString(2)?.let { DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), it) },
+            getObject(3, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
+        )
+    }
 
-    override fun registerOwnerInterest(eventId: String, ownerAgentId: AgentId, ownerEpoch: RevertClock?): Unit =
-        tx.registerOwnerInterestInTx(eventId, ownerAgentId, ownerEpoch)
+    override fun read(eventId: String): PendingEvent? = jdbc.prepareStatement(
+        "SELECT listeners, payload, deadline FROM pending_events WHERE event_id = ?",
+    ).use { stmt ->
+        stmt.setString(1, eventId)
+        stmt.executeQuery().use { if (it.next()) it.event(eventId) else null }
+    }
 
-    override fun enqueueDirectWakeup(agentId: AgentId, command: TurnControl, eventId: String?, createdAt: Instant?): Unit =
-        tx.insertWakeupOutboxInTx(schema, agentId, command, eventId, createdAt)
+    override fun listen(eventId: String, agentId: AgentId): DynamicEventRecordPayload? = jdbc.prepareStatement(
+        """INSERT INTO pending_events AS p(event_id, listeners) VALUES (?, ARRAY[?]::integer[])
+           ON CONFLICT (event_id) DO UPDATE SET
+             listeners = CASE WHEN p.payload IS NULL AND NOT p.listeners @> excluded.listeners
+                              THEN p.listeners || excluded.listeners ELSE p.listeners END,
+             updated_at = now()
+           RETURNING payload""",
+    ).use { stmt ->
+        stmt.setString(1, eventId)
+        stmt.setInt(2, agentId.value)
+        stmt.executeQuery().use { rows ->
+            check(rows.next())
+            rows.getString(1)?.let { DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), it) }
+        }
+    }
+
+    override fun unlisten(eventId: String, agentId: AgentId) {
+        jdbc.prepareStatement(
+            """UPDATE pending_events SET listeners = array_remove(listeners, ?), updated_at = now()
+               WHERE event_id = ? AND payload IS NULL AND ? = ANY(listeners)""",
+        ).use {
+            it.setInt(1, agentId.value)
+            it.setString(2, eventId)
+            it.setInt(3, agentId.value)
+            it.executeUpdate()
+        }
+    }
+
+    override fun emit(eventId: String, payload: DynamicEventRecordPayload, now: Instant): Boolean {
+        // The upsert locks both a pre-existing subscription and a newly created address through commit.
+        val pending = jdbc.prepareStatement(
+            """INSERT INTO pending_events AS p(event_id) VALUES (?)
+               ON CONFLICT (event_id) DO UPDATE SET updated_at = now() WHERE p.payload IS NULL
+               RETURNING listeners, payload, deadline""",
+        ).use { stmt ->
+            stmt.setString(1, eventId)
+            stmt.executeQuery().use { if (!it.next()) return false else it.event(eventId) }
+        }
+        val encoded = DynamicEventJson.encodeToJsonElement(DynamicEventRecordPayload.serializer(), payload).cleanText()
+        jdbc.prepareStatement(
+            """UPDATE pending_events SET payload = ?::jsonb, listeners = '{}',
+               deadline = ?::timestamptz + interval '24 hours', updated_at = now() WHERE event_id = ?""",
+        ).use {
+            it.setString(1, encoded.toString())
+            it.setObject(2, now.toJavaInstant().atOffset(ZoneOffset.UTC))
+            it.setString(3, eventId)
+            check(it.executeUpdate() == 1)
+        }
+        val stored = DynamicEventJson.decodeFromJsonElement(DynamicEventRecordPayload.serializer(), encoded)
+        val recipients = pending.listeners.toMutableSet()
+        payload.ownerAgentId?.let { recipients.add(it) }
+        for (agent in recipients.sorted()) {
+            val id = "event:$eventId:$agent"
+            val owner = if (agent == payload.ownerAgentId) stored.toOwnerSteerableOrNull() else null
+            val steer = TurnControl.Steer(
+                commandId = id, targetEpoch = (stored.body as? DynamicEventBody.AskAnswered)?.epoch?.takeIf { agent == stored.ownerAgentId },
+                events = listOf(owner ?: stored.toObservedSteerable(eventId)),
+                sourceEventId = id, ownerAgentId = payload.ownerAgentId,
+            )
+            enqueueDirectWakeup(agent, steer, now)
+        }
+        jdbc.prepareStatement("SELECT pg_catalog.pg_notify(?, ?)").use {
+            it.setString(1, PendingEventsChannel)
+            it.setString(2, eventId)
+            it.executeQuery().close()
+        }
+        return true
+    }
+
+    override fun resetCompletion(agentId: AgentId) {
+        jdbc.prepareStatement("DELETE FROM pending_events WHERE event_id = ? AND payload IS NOT NULL").use {
+            it.setString(1, DynamicEventId.Completed(agentId).encode())
+            it.executeUpdate()
+        }
+    }
+
+    override fun gc(now: Instant): Int = jdbc.prepareStatement(
+        "DELETE FROM pending_events WHERE payload IS NOT NULL AND deadline <= ?",
+    ).use {
+        it.setObject(1, now.toJavaInstant().atOffset(ZoneOffset.UTC))
+        it.executeUpdate()
+    }
+
+    override fun enqueueDirectWakeup(agentId: AgentId, command: TurnControl, createdAt: Instant?) {
+        // Ignore listeners deleted since registration. The FK protects surviving recipients.
+        jdbc.prepareStatement(
+            """INSERT INTO pg_wakeup_outbox(agent_id, command_id, payload_json, created_at)
+               SELECT agent_id, ?, ?, COALESCE(?::timestamptz, statement_timestamp()) FROM agents WHERE agent_id = ?
+               ON CONFLICT (agent_id, command_id) DO NOTHING""",
+        ).use {
+            it.setString(1, command.commandId)
+            it.setString(2, TurnControlJson.encodeToString(TurnControl.serializer(), command))
+            it.setObject(3, createdAt?.toJavaInstant()?.atOffset(ZoneOffset.UTC))
+            it.setInt(4, agentId.value)
+            if (it.executeUpdate() == 1) jdbc.pgNotifyChannel(outboxReadyChannel(schema))
+        }
+    }
+}
+
+private fun JsonElement.cleanText(): JsonElement = when (this) {
+    is JsonPrimitive -> if (isString) JsonPrimitive(content.sanitizePostgresText()) else this
+    is JsonArray -> JsonArray(map { it.cleanText() })
+    is JsonObject -> JsonObject(entries.associate { it.key.sanitizePostgresText() to it.value.cleanText() })
 }

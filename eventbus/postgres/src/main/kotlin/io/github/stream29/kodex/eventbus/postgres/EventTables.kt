@@ -3,7 +3,6 @@ package io.github.stream29.kodex.eventbus.postgres
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.ColumnType
 import org.jetbrains.exposed.v1.core.CustomFunction
-import org.jetbrains.exposed.v1.core.ReferenceOption
 import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.datetime.OffsetDateTimeColumnType
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
@@ -79,7 +78,7 @@ public fun quotePostgresIdentifier(identifier: String): String {
     return "\"" + identifier.replace("\"", "\"\"") + "\""
 }
 
-private class RawJsonbColumnType : ColumnType<String>() {
+public class RawJsonbColumnType : ColumnType<String>() {
     override fun sqlType(): String = "JSONB"
 
     override fun valueFromDB(value: Any): String = value.toString()
@@ -90,50 +89,14 @@ private class RawJsonbColumnType : ColumnType<String>() {
     }
 }
 
-/** Canonical Exposed table mapping for `dynamic_events`. */
-public object DynamicEventsTable : Table("dynamic_events") {
+public object PendingEventsTable : Table("pending_events") {
     public val eventId: Column<String> = text("event_id")
-    public val payloadJson: Column<String?> = text("payload_json").nullable()
-    public val occurredAt: Column<Instant?> = instantWithTimeZone("occurred_at").nullable()
+    public val listeners: Column<List<Int>> = array<Int>("listeners").default(emptyList())
+    public val payload: Column<String?> = registerColumn("payload", RawJsonbColumnType()).nullable()
     public val deadline: Column<Instant?> = instantWithTimeZone("deadline").nullable()
-
+    public val createdAt: Column<Instant> = instantWithTimeZone("created_at").databaseGenerated()
+    public val updatedAt: Column<Instant> = instantWithTimeZone("updated_at").databaseGenerated()
     override val primaryKey: PrimaryKey = PrimaryKey(eventId)
-}
-
-/** Agent foreign keys are enforced by the schema migrations, independent of the storage mapping. */
-public object EventAwaitsTable : Table("event_awaits") {
-    public val awaitId: Column<Long> = long("await_id")
-    public val mode: Column<String> = text("mode")
-    public val principal: Column<String?> = text("principal").nullable()
-    public val hostBinding: Column<String?> = registerColumn("host_binding", RawJsonbColumnType()).nullable()
-    public val agentId: Column<Int?> = integer("agent_id").nullable()
-    public val epoch: Column<Long?> = long("epoch").nullable()
-    public val askId: Column<Long?> = long("ask_id").nullable()
-    public val turnClock: Column<Long?> = long("turn_clock").nullable()
-    public val leaseId: Column<String?> = text("lease_id").nullable()
-    public val promptSeq: Column<Long?> = long("prompt_seq").nullable()
-    public val callId: Column<String?> = text("call_id").nullable()
-    public val expiresAt: Column<Instant?> = instantWithTimeZone("expires_at").nullable()
-    public val attachVersion: Column<Long> = long("attach_version").default(0L)
-    public val attachSeq: Column<Long> = long("attach_seq").default(0L)
-    public val attachClaimed: Column<Boolean> = bool("attach_claimed").default(false)
-    public val attachHandle: Column<String?> = text("attach_handle").nullable()
-    public val activeUntil: Column<Instant?> = instantWithTimeZone("active_until").nullable()
-    public val attachedUntil: Column<Instant?> = instantWithTimeZone("attached_until").nullable()
-    public val resultJson: Column<String?> = text("result_json").nullable()
-    public val consumedAt: Column<Instant?> = instantWithTimeZone("consumed_at").nullable()
-    public val retainUntil: Column<Instant?> = instantWithTimeZone("retain_until").nullable()
-
-    override val primaryKey: PrimaryKey = PrimaryKey(awaitId)
-}
-
-/** Canonical Exposed table mapping for `event_interests`. */
-public object EventInterestsTable : Table("event_interests") {
-    public val eventId: Column<String> = text("event_id").references(DynamicEventsTable.eventId, onDelete = ReferenceOption.RESTRICT)
-    public val ownerAgentId: Column<Int?> = integer("owner_agent_id").nullable()
-    public val awaitId: Column<Long?> = long("await_id").references(EventAwaitsTable.awaitId, onDelete = ReferenceOption.CASCADE).nullable()
-    public val ownerEpoch: Column<Long?> = long("owner_epoch").nullable()
-    public val position: Column<Int?> = integer("position").nullable()
 }
 
 /** Canonical Exposed mapping for pure immediate PG-to-Redis wakeup outbox relay rows. */
@@ -142,7 +105,6 @@ public object WakeupOutboxTable : Table("pg_wakeup_outbox") {
     public val agentId: Column<Int> = integer("agent_id")
     public val commandId: Column<String> = text("command_id")
     public val payloadJson: Column<String> = text("payload_json")
-    public val eventId: Column<String?> = text("event_id").references(DynamicEventsTable.eventId, onDelete = ReferenceOption.RESTRICT).nullable()
     public val claimToken: Column<String?> = text("claim_token").nullable()
     public val claimUntil: Column<Instant?> = instantWithTimeZone("claim_until").nullable()
     public val attempts: Column<Int> = integer("attempts").default(0)

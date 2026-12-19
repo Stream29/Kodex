@@ -10,8 +10,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
-import io.github.stream29.kodex.agentturn.contract.settlementMessage
-import io.github.stream29.kodex.agentturn.contract.stopSettlementId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -73,40 +71,13 @@ private class TurnWatchdogImpl(
         val removed = if (snapshot == null) {
             turnStore.discardWatchdogWorkIfClaimed(entry)
         } else {
-            val expiredTurn = entry.expiredTurn
-            val expiredClock = expiredTurn?.turnClock
-            val cancelling = expiredTurn?.phase as? TurnPhase.Cancelling
-            // An already committed Resume is itself the work, even after its queue item was ACKed.
-            val wakeContinuation = cancelling == null && snapshot.phase == WatchdogAgentPhase.Resuming
-            val recovery: TurnControl? = if (expiredTurn == null) {
-                null
-            } else if (expiredClock != null && expiredClock.value < snapshot.frontier.turnClock.value) {
-                // A superseded lease cannot settle or recover a newer Turn.
-                null
-            } else if (cancelling != null) {
-                val settlementId = expiredTurn.leaseId.stopSettlementId()
-                val error = snapshot.stateError
-                val stopSettled = expiredClock != null && snapshot.isError && error != null &&
-                    error.stopCommandId == settlementId && error.turnClock == expiredClock.value &&
-                    error.revertClock == snapshot.frontier.revertClock.value
-                if (stopSettled) {
-                    null
-                } else {
-                    // If Stop won before PG issued the clock, the replacement records it in its own Turn.
-                    TurnControl.FailTurn(
-                        commandId = settlementId,
-                        targetEpoch = snapshot.frontier.revertClock,
-                        message = cancelling.reason.settlementMessage(),
-                        reason = cancelling.reason,
-                    )
-                }
-            } else if (expiredClock != snapshot.frontier.turnClock || snapshot.isError ||
-                snapshot.phase == WatchdogAgentPhase.Parked || wakeContinuation
-            ) {
-                null
-            } else {
-                snapshot.recoveryResume()
-            }
+            val expired = entry.expiredTurn
+            val cancelling = expired?.phase is TurnPhase.Cancelling
+            val wakeContinuation = cancelling || snapshot.phase == WatchdogAgentPhase.Resuming
+            val recovery = if (expired != null && !wakeContinuation && !snapshot.isError &&
+                (expired.turnClock == null || expired.turnClock == snapshot.frontier.turnClock) &&
+                snapshot.phase != WatchdogAgentPhase.Parked
+            ) snapshot.recoveryResume() else null
             if (turnStore.wakeWatchdogWorkIfClaimed(entry, recovery, wakeEvenIfIdle = wakeContinuation)) {
                 watchdogLogger.info { "Watchdog woke work for agent=${entry.agentId.value}" }
                 return true
@@ -136,7 +107,7 @@ private class TurnWatchdogImpl(
         commandId = Uuid.generateV7().toString(),
         targetEpoch = frontier.revertClock,
         interruptedAtIndex = frontier.mainTrackIndex,
-        reason = ResumeReason.RecoveryAfterDisconnect,
+        reason = ResumeReason.Recovery,
     )
 
     override suspend fun runLoop(intervalMs: Long) {
