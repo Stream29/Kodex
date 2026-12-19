@@ -20,8 +20,108 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.test.assertNull
+import kotlin.test.assertIs
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpPlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.openai.PlanItemArg
+import io.github.stream29.kodex.openai.StepStatus
+import io.github.stream29.kodex.openai.UpdatePlanArgs
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 
 class AcpSwitchCodecTest {
+    private fun frame(json: String) = Json.parseToJsonElement(json).jsonObject
+
+    @Test
+    fun nativePlanKeepsAllStepsOrRejectsTheWholeFrame() {
+        val note = checkNotNull(frame("""{"entries":[
+            {"content":"one","status":"running"},{"step":"two","status":"in_progress"},
+            {"title":"three","status":"SKIPPED"},{"content":"four","status":"failed"}
+        ]}""").toNativeTodoCommitOrNull())
+        assertTrue(note.acpNative)
+        assertEquals("Update todo\nthree: skipped\nfour: failed", note.message)
+        assertEquals(listOf(StepStatus.InProgress, StepStatus.InProgress, StepStatus.Completed, StepStatus.Completed),
+            note.todo?.map { it.status })
+        assertEquals(StableMessageCommit("reset", todo = emptyList(), acpNative = true),
+            frame("""{"explanation":"reset","steps":[]}""").toNativeTodoCommitOrNull())
+        for (bad in listOf("null", "{}", """{"step":" "}""", """{"step":"bad","status":42}""",
+            """{"step":"bad","status":"unknown"}""")) {
+            assertNull(frame("""{"plan":[{"step":"valid"},$bad]}""").toNativeTodoCommitOrNull())
+        }
+    }
+
+    @Test
+    fun splitToolInputAndBarePlanAreOneAdjacentMirrorOnly() {
+        val start = frame("""{"name":"update_steps","kind":"edit","rawInput":{"steps":[{"title":"one"}]}}""")
+        val end = JsonObject(start + frame("""{"status":"completed"}"""))
+        assertTrue(end.isNativePlanTool())
+        assertFalse(frame("""{"title":"update_plan"}""").isNativePlanTool())
+        val note = checkNotNull(end.getValue("rawInput").jsonObject.toNativeTodoCommitOrNull())
+        val bare = checkNotNull(frame("""{"entries":[{"content":"one","status":"pending"}]}""").toNativeTodoCommitOrNull())
+        val mirrors = NativeTodoMirrors()
+        assertTrue(mirrors.accept(bare, false, null))
+        assertFalse(mirrors.accept(note, true, "id"))
+        assertTrue(mirrors.accept(note, true, "id2"))
+        assertTrue(mirrors.accept(note, true, "id3"))
+        mirrors.reset()
+        assertTrue(mirrors.accept(bare, false, null))
+    }
+
+    @Test
+    fun nativeToolFramesCacheUntilSuccessAndNeverApplyFailedOrMalformedUpdates() = runTest {
+        val outputs = mutableListOf<StableMessageCommit>()
+        var cached: JsonObject? = null
+        suspend fun receive(frame: JsonObject, status: String): Boolean {
+            val merged = JsonObject(cached.orEmpty() + frame)
+            return merged.handleNativePlanTool(status, cache = { cached = merged }, complete = {
+                outputs += it
+                cached = null
+            })
+        }
+        val named = frame("""{"name":"update_plan","kind":"execute","args":{"plan":[]}}""")
+        assertTrue(receive(named, "pending"))
+        assertTrue(receive(frame("{}"), "in_progress"))
+        assertTrue(outputs.isEmpty())
+        assertTrue(receive(frame("{}"), "completed"))
+        assertNull(cached)
+        assertEquals(emptyList(), outputs.single().todo)
+        assertFalse(receive(frame("{}"), "completed"))
+        assertFalse(receive(named, "failed"))
+        assertFalse(receive(frame("""{"name":"update_steps","args":{"steps":[null]}}"""), "completed"))
+        assertEquals(1, outputs.size)
+        assertTrue(receive(named, "completed"))
+        assertEquals(2, outputs.size)
+        assertTrue(receive(named, "running"))
+        assertFalse(receive(frame("{}"), "cancelled"))
+        assertEquals(2, outputs.size)
+    }
+
+    @Test
+    fun malformedAndFailedPlanToolsStayDiagnosticFactsEvenWithExecutionKind() {
+        val call = frame("""{"name":"update_plan","kind":"execute","rawInput":{"command":"echo","plan":[{}]},
+            "rawOutput":{"message":"remote failure"}}""")
+        val tool = AcpToolProjection("id", call)
+        val failed = assertIs<StableAcpToolCall>(tool.completed("failed"))
+        assertEquals("failed", failed.status)
+        assertTrue("remote failure" in failed.summary.orEmpty())
+        val malformed = assertIs<StableAcpToolCall>(tool.completed("completed"))
+        assertEquals(call["rawInput"], malformed.rawInput)
+        assertTrue("todo unchanged" in malformed.summary.orEmpty())
+    }
+
+    @Test
+    fun summaryKeepsClearSeparateFromOldPlans() {
+        val old = StableAcpPlanUpdate(UpdatePlanArgs(plan = listOf(PlanItemArg("obsolete", StepStatus.Pending))))
+        val clear = StableMessageCommit("clear", todo = emptyList(), acpNative = true)
+        val summary = AcpSwitchCodec.summaryCheckpoint(listOf(
+            StableContextCompaction(encryptedContent = "native", retainedItems = listOf(old)), old, clear, user("keep"),
+        ), listOf(clear))
+        assertEquals("User: keep", summary.summary)
+        assertEquals(listOf(clear), summary.retainedItems)
+    }
+
     @Test
     fun switchCodecOnlyReusesAnAcpCursorMatchingTheTargetBinding() = runTest {
         val source = acpSettings()

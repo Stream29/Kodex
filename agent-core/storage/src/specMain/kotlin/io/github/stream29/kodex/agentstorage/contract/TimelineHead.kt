@@ -44,6 +44,7 @@ public class MainTrackFrontierMismatchException(
     public val expectedReplayThrough: Int? = null,
     public val actualHeadIndex: Int? = null,
     public val stopped: Boolean = false,
+    public val progressDrift: Boolean = false,
 ) : IllegalStateException(
     if (stopped) {
         "Turn ${expectedTurnClock.value} has already stopped."

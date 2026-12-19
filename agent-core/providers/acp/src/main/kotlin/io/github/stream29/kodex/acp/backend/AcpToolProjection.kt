@@ -20,7 +20,8 @@ import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.StepStatus
-import io.github.stream29.kodex.openai.UpdatePlanArgs
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.progressNoteProblem
 import io.github.stream29.kodex.openai.WebSearchAction
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
@@ -59,6 +60,7 @@ private fun JsonElement.withoutNulValue(): JsonElement = when (this) {
 }
 
 internal class AcpToolProjection(private val callId: String, call: JsonObject) {
+    private val nativePlan = call.isNativePlanTool()
     private val name = call.stringField("name")
     private val title = call.stringField("title") ?: name ?: callId
     private val kind = call.stringField("kind")
@@ -70,10 +72,10 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
     private val locations = call["locations"] as? JsonArray
     private val input = rawInput as? JsonObject
     private val output = rawOutput as? JsonObject
-    private val command = if (kind == "execute" || name == "run_command") commandArgs() else null
-    private val patchProjection = if (kind == "edit" || name in setOf("edit_file", "write_file") ||
+    private val command = if (!nativePlan && (kind == "execute" || name == "run_command")) commandArgs() else null
+    private val patchProjection = if (!nativePlan && (kind == "edit" || name in setOf("edit_file", "write_file") ||
         content.orEmpty().any { (it as? JsonObject)?.stringField("type") == "diff" }
-    ) {
+    )) {
         try {
             Result.success(patch())
         } catch (failure: ApplyPatchException) {
@@ -85,12 +87,10 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
         val diagnostic = "Could not parse the projected ACP patch: ${formatMcpDiagnostic(failure).withoutNul()}"
         summary?.takeIf(String::isNotBlank)?.let { "$it\n$diagnostic" } ?: diagnostic
     } ?: summary
-    private val plan = if (name in setOf("update_steps", "update_plan")) input?.toUpdatePlanArgs() else null
 
     fun pending(status: String): PendingRecord = when {
         command != null -> PendingSpawnTerminal(callId, arguments = command)
         patch != null -> PendingPatch(callId, diff = patch)
-        plan != null -> PendingPlanUpdate(callId, arguments = plan)
         else -> PendingAcpToolCall(callId, title, kind, status, projectedSummary, rawInput, rawOutput, content, locations)
     }
 
@@ -108,10 +108,11 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
                 deleted = emptyList(),
             ))),
         )
-        if (plan != null) return StablePlanUpdate(
-            callId, arguments = plan,
-            result = if (failed) StablePlanUpdateResult.Failure(failureMessage()) else StablePlanUpdateResult.Success,
-        )
+        if (nativePlan) {
+            val diagnostic = if (failed) failureMessage() else "Could not parse ACP plan; todo unchanged."
+            return StableAcpToolCall(callId, title, kind, status,
+                listOfNotNull(summary, diagnostic).distinct().joinToString("\n"), rawInput, rawOutput, content, locations)
+        }
         if (kind == "search" || name == "search_web") searchAction()?.let {
             return StableWebSearchCall(ResponseItem.WebSearchCall(ResponseItemId(callId), status, it))
         }
@@ -275,30 +276,74 @@ internal fun PendingRecord.failAcpTool(message: String): AgentCommit? = when (th
     else -> null
 }
 
-internal fun JsonObject.toUpdatePlanArgs(): UpdatePlanArgs? {
-    val entries = (get("entries") as? JsonArray) ?: (get("plan") as? JsonArray) ?: (get("steps") as? JsonArray)
-        ?: return null
-    val terminalDetails = mutableListOf<String>()
-    val items = entries.map { elem ->
-        val obj = elem as? JsonObject ?: return null
-        val step = obj.stringField("content") ?: obj.stringField("step") ?: obj.stringField("title") ?: return null
-        val rawStatus = obj.stringField("status")?.lowercase()
+internal fun JsonObject.isNativePlanTool(): Boolean = when (stringField("name")) {
+    "update_plan", "update_steps" -> true
+    else -> false
+}
+
+internal fun JsonObject.toNativeTodoCommitOrNull(): StableMessageCommit? {
+    val entries = (get("entries") ?: get("plan") ?: get("steps")) as? JsonArray ?: return null
+    val lines = mutableListOf(stringField("explanation")?.withoutNul()?.takeIf(String::isNotBlank) ?: "Update todo")
+    val items = entries.map { entry ->
+        val obj = entry as? JsonObject ?: return null
+        val step = (obj.stringField("content") ?: obj.stringField("step") ?: obj.stringField("title"))
+            ?.withoutNul()?.takeIf(String::isNotBlank) ?: return null
+        val rawStatus = when (obj["status"]) {
+            null, JsonNull -> "pending"
+            else -> obj.stringField("status")?.withoutNul()?.lowercase() ?: return null
+        }
         val status = when (rawStatus) {
+            "pending" -> StepStatus.Pending
             "in_progress", "inprogress", "running" -> StepStatus.InProgress
             "completed", "done" -> StepStatus.Completed
             "skipped", "failed" -> {
-                // The native plan has three statuses. Don't leave terminal steps pending or
-                // silently lose the distinction between skipped, failed, and successful.
-                terminalDetails += "$step: $rawStatus"
+                lines += "$step: $rawStatus"
                 StepStatus.Completed
             }
-            else -> StepStatus.Pending
+            else -> return null
         }
         PlanItemArg(step = step, status = status)
     }
-    return UpdatePlanArgs(
-        explanation = (listOfNotNull(stringField("explanation")) + terminalDetails)
-            .takeIf { it.isNotEmpty() }?.joinToString("\n"),
-        plan = items,
-    )
+    val message = lines.joinToString("\n")
+    if (progressNoteProblem(message, items, acpNative = true) != null) return null
+    return StableMessageCommit(message, todo = items, acpNative = true)
+}
+
+/** Match one adjacent pair only; a repeated update from the same source is a real occurrence. */
+internal class NativeTodoMirrors {
+    private var previous: StableMessageCommit? = null
+    private var previousId: String? = null
+    private var previousTool = false
+
+    fun reset() { previous = null }
+
+    fun accept(note: StableMessageCommit, tool: Boolean, id: String?): Boolean {
+        if (previous == note && previousTool != tool && (id == null || previousId == null || previousId == id)) {
+            reset()
+            return false
+        }
+        previous = note
+        previousTool = tool
+        previousId = id
+        return true
+    }
+}
+
+/** A plan tool owns no durable pending record unless its name was supplied late. */
+internal suspend fun JsonObject.handleNativePlanTool(
+    status: String,
+    cache: () -> Unit,
+    complete: suspend (StableMessageCommit) -> Unit,
+): Boolean {
+    if (!isNativePlanTool()) return false
+    when (status) {
+        "pending", "in_progress", "running" -> cache()
+        "completed" -> {
+            val input = get("rawInput")?.takeUnless { it == JsonNull } ?: get("args")
+            val note = (input as? JsonObject)?.toNativeTodoCommitOrNull() ?: return false
+            complete(note)
+        }
+        else -> return false
+    }
+    return true
 }

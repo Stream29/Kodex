@@ -543,8 +543,15 @@ internal class XaOracleModel {
         val facts = work.filterNot { it is StableAgentMessage }.mapNotNull { it.oracleRecoveryFact() }
         val lastProgress = work.filterIsInstance<StableAssistantMessage>().lastOrNull()?.text
         val warning = "Partial history. ${facts.size} activity records. Do not repeat actions; verify unknown outcomes."
+        val active = groups.flatMap { it.rows }.map { it.commit }
+        val point = active.indexOfLast { it is CompactionCheckpoint }
+        val prefix = (active.getOrNull(point) as? CompactionCheckpoint)?.retainedItems.orEmpty()
+        val current = (prefix + active.drop(point + 1)).filterIsInstance<CompactionRetainedItem>().lastOrNull {
+            it is StableMessageCommit && !it.isSystemNotice && it.todo != null || it is StableAcpPlanUpdate ||
+                it is StablePlanUpdate && it.result == StablePlanUpdateResult.Success
+        }
         val minimum = StableSummaryCompaction(
-            (listOf(warning) + messages).joinToString("\n"), required, SwitchBoundary(null),
+            (listOf(warning) + messages).joinToString("\n"), required + listOfNotNull(current), SwitchBoundary(null),
         )
         if (!fits(costOf(listOf(minimum)))) return null
         val previousRequest = lastAnswer?.let { answer ->
@@ -555,14 +562,6 @@ internal class XaOracleModel {
         val details = listOfNotNull(
             facts.takeIf { it.isNotEmpty() }?.joinToString("\n"),
             lastProgress?.takeIf { it.isNotBlank() }?.let { "Last progress: $it" },
-            work.lastOrNull { it is StableAcpPlanUpdate || it is StablePlanUpdate }?.let { plan ->
-                val steps = when (plan) {
-                    is StableAcpPlanUpdate -> plan.arguments.plan
-                    is StablePlanUpdate -> plan.arguments.plan
-                    else -> emptyList()
-                }
-                steps.joinToString("\n") { "${it.status}: ${it.step}" }
-            },
             work.filterIsInstance<StableSpawnTerminal>().lastOrNull()?.let {
                 (it.result as? StableSpawnTerminalResult.Output)?.value?.output?.takeIf(String::isNotBlank)
                     ?.let { text -> "Terminal ${it.callId} output:\n$text" }
@@ -581,7 +580,7 @@ internal class XaOracleModel {
             }
         }
         if (previousRequest != null) {
-            val withPrior = extract.copy(retainedItems = listOf(previousRequest) + required)
+            val withPrior = extract.copy(retainedItems = listOf(previousRequest) + extract.retainedItems)
             if (fits(costOf(listOf(withPrior)))) extract = withPrior
         }
         return extract

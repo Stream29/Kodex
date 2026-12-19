@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
@@ -25,6 +27,7 @@ public data class SwitchBoundary(
 
 /** The initial marker is last in its batch. Later progress always points to that original marker. */
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 @SerialName("switch_handoff")
 public data class StableSwitchHandoff(
     public val mode: SwitchMode,
@@ -40,6 +43,8 @@ public data class StableSwitchHandoff(
     public val upstreamRejected: Boolean = false,
     /** The original native checkpoint cannot be used again when interrupted selection resumes. */
     public val unreadableNativeCheckpoint: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val progress: List<StableMessageCommit> = emptyList(),
 ) : AgentCommit {
     init {
         require(retriesRemaining >= 0)

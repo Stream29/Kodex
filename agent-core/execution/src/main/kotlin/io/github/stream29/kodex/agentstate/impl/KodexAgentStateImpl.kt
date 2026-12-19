@@ -22,6 +22,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SwitchMode
 import io.github.stream29.kodex.agentstorage.contract.ext.switchHandoffAt
+import io.github.stream29.kodex.agentstorage.contract.ext.commitRetainedView
 import io.github.stream29.kodex.agentstorage.contract.ext.unclippedWindowAt
 import io.github.stream29.kodex.agentstate.contract.canCompact
 import io.github.stream29.kodex.agentstate.contract.getStateAt
@@ -265,6 +266,7 @@ public suspend fun ProviderHost.switchLlm(
             SwitchReplayInput(
                 projectedWindow, incremental, persisted, sourceHistory,
                 validateTurnPrefix = request.resume == null || source.cwd == target.cwd,
+                fromAcp = source.runner is AgentRunnerSettings.Acp,
             ),
             request,
             target,
@@ -308,7 +310,9 @@ public suspend fun ProviderHost.switchLlm(
             successor?.let { add(it) }
         }
         val commitIndex = try {
-            commit(frontier, commits, replayThrough = replayThrough)
+            storage.commitRetainedView(commits, replayThrough, revertClock, selected.validateRetention) { batch, head ->
+                commit(frontier, batch, replayThrough = head)
+            }
         } catch (failure: Throwable) {
             val outcomeUnknown = failure !is RevertClockMismatchException &&
                 failure !is MainTrackFrontierMismatchException

@@ -29,7 +29,7 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
         assertFailsWith<RevertClockMismatchException> { readPlaintextCommitsForHandoff(storage, atIndex, frontier.revertClock) }
     }
 
-    test("projectPlaintextHistoryForCompaction includes ACP tools/plans and summary compactions while stripping encrypted blobs") {
+    test("projectPlaintextHistoryForCompaction keeps ACP tools separate from plans and summary compactions while stripping encrypted blobs") {
         val retainedUser = StableUserMessage(listOf(ContentItem.InputText("Retained requirement")))
         val summaryCompaction = StableSummaryCompaction(summary = "Completed S1 migration", retainedItems = listOf(retainedUser))
         val acpToolCall = StableAcpToolCall(
@@ -66,14 +66,14 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
         }
         for (expected in listOf(
             "Retained requirement", "Retained by native checkpoint", "[Context Summary]\nCompleted S1 migration",
-            "[External Tool] Read build.gradle.kts (completed): Loaded project modules", "[Plan Update]",
-            "Update tests", "Run Gradle", "All checks lined up.",
+            "[External Tool] Read build.gradle.kts (completed): Loaded project modules",
+            "All checks lined up.",
         )) {
             assertTrue(expected in rendered, "Missing expected fragment: $expected")
         }
         val serialized = projected.toString()
         for (secret in listOf(
-            "encrypted-compaction-blob", "encrypted-reasoning-blob", "secret-acp-id",
+            "encrypted-compaction-blob", "encrypted-reasoning-blob", "secret-acp-id", "[Plan Update]", "Update tests", "Run Gradle",
             "never-leak-input", "never-leak-output", "private-cursor-invalidation", "private-observation",
         )) {
             assertFalse(secret in serialized, "Unexpected leak of $secret in $serialized")

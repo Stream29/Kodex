@@ -16,6 +16,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.isSystemNotice
+import io.github.stream29.kodex.agentstorage.contract.ext.selectsRetention
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
@@ -755,13 +757,24 @@ public class PostgresAgentStorage private constructor(
                     }
                     .limit(1)
                     .singleOrNull() != null
-                if (drifted) {
+                val progressDrift = !drifted && commits.selectsRetention && AgentCommitsTable
+                    .select(AgentCommitsTable.payloadJson)
+                    .where {
+                        (AgentCommitsTable.agentId eq sqlAgentId) and
+                            AgentCommitsTable.commitIndex.between(replayThrough + 1, currentHead) and
+                            (AgentCommitsTable.type eq AgentCommitType.MessageCommit.wireName)
+                    }.any { row ->
+                        val note = AgentCommitType.MessageCommit.decodePayloadJson(row[AgentCommitsTable.payloadJson], OpenAiJsonCodec)
+                        note is StableMessageCommit && !note.isSystemNotice
+                    }
+                if (drifted || progressDrift) {
                     throw MainTrackFrontierMismatchException(
                         turnClock,
                         mainTrackIndex,
                         MainTrackFrontier(locked.revertClock, locked.turnClock, checkNotNull(mainTrackIndex)),
                         expectedReplayThrough = replayThrough,
                         actualHeadIndex = currentHead,
+                        progressDrift = progressDrift,
                     )
                 }
             }

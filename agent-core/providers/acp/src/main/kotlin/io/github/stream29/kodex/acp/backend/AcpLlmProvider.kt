@@ -34,8 +34,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
@@ -58,6 +57,7 @@ import io.github.stream29.kodex.agentstorage.contract.ext.IndexedContinuation
 import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationWithIndex
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
+import io.github.stream29.kodex.agentstorage.contract.ext.commitRetainedView
 import io.github.stream29.kodex.agentstorage.contract.ext.computeAcpColdStartPlan
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
@@ -92,6 +92,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -843,6 +844,7 @@ public class AcpLlmProvider internal constructor(
         private val cursor = continuation.cursor as ContinuationCursor.Acp
         private val outputWriteMutex = Mutex()
         @Volatile private var cursorQuarantined = false
+        private val mirrors = NativeTodoMirrors()
         private val toolCalls = linkedMapOf<String, ToolCall>()
         private val settledToolCalls = mutableSetOf<String>()
         private var persistedAskCallIds: Set<String>? = null
@@ -1415,6 +1417,10 @@ public class AcpLlmProvider internal constructor(
             // Keep wire identities intact for correlation; sanitize only persisted payloads.
             val obj = update.updateObject.withoutNul()
             when (update.updateType) {
+                "plan", "tool_call", "tool_call_update" -> Unit
+                else -> mirrors.reset()
+            }
+            when (update.updateType) {
                 "agent_thought_chunk" ->
                     addText(Part.Reasoning, (obj["content"] as? JsonObject)?.stringField("text").orEmpty())
                 "agent_message_chunk", "assistant_message" ->
@@ -1424,11 +1430,8 @@ public class AcpLlmProvider internal constructor(
                     applyToolUpdate(callId, obj)
                 }
                 "plan" -> {
-                    val plan = obj.toUpdatePlanArgs() ?: return
-                    flush(finalMessage = false)
-                    val updatePlan = StablePlanUpdate("acp-plan-${Uuid.random()}", arguments = plan)
-                    commitOutput(listOf(updatePlan), patchSettings = updatePlan.planPatch())
-                    hasPromptProgress = true
+                    val note = obj.toNativeTodoCommitOrNull() ?: return mirrors.reset()
+                    persistTodo(note, update.updateObject.stringField("toolCallId"), tool = false, pending = null)
                 }
                 "usage_update" -> {
                     val used = (obj["used"] as? JsonPrimitive)?.longOrNull ?: return
@@ -1439,6 +1442,14 @@ public class AcpLlmProvider internal constructor(
                     outputWriteMutex.withLock { host.append(emptyList(), patchSettings = patch) }
                 }
             }
+        }
+
+        private suspend fun persistTodo(note: StableMessageCommit, id: String?, tool: Boolean, pending: PendingRecord?) {
+            val output = if (mirrors.accept(note, tool, id)) listOf(note) else emptyList()
+            if (pending != null) {
+                outputWriteMutex.withLock { host.settlePending(pending, completed = null, trailingCommits = output) }
+            } else if (output.isNotEmpty()) commitOutput(output)
+            hasPromptProgress = true
         }
 
         private suspend fun applyToolUpdate(callId: String, obj: JsonObject) {
@@ -1455,11 +1466,21 @@ public class AcpLlmProvider internal constructor(
                 settledToolCalls.add(callId)
                 return
             }
-            flush(finalMessage = false)
             val call = toolCalls[callId]
             val merged = JsonObject(call?.payload.orEmpty() + obj)
             val status = merged.stringField("status") ?: "pending"
             val previous = call?.pending
+            val handled = merged.handleNativePlanTool(status,
+                cache = { toolCalls[callId] = ToolCall(merged, previous) },
+                complete = { note ->
+                    persistTodo(note, callId, tool = true, pending = previous)
+                    toolCalls.remove(callId)
+                    settledToolCalls.add(callId)
+                },
+            )
+            if (handled) return
+            mirrors.reset()
+            flush(finalMessage = false)
             if (merged.stringField("name") == "ask_question") {
                 val args = merged.toNativeAskArgs()
                 if (status in NativeAskStatuses) {
@@ -1507,7 +1528,7 @@ public class AcpLlmProvider internal constructor(
                     host.settleAcpTool(pending, completed, continuation.takeIf { !cursorQuarantined })
                 }
             } else if (completed != null) {
-                commitOutput(listOf(completed), patchSettings = completed.planPatch())
+                commitOutput(listOf(completed))
             }
             if (completed != null) hasPromptProgress = true
             toolCalls.remove(callId)
@@ -1598,12 +1619,12 @@ public class AcpLlmProvider internal constructor(
                 usage: AcpContextUsage? = null,
                 invalidationReason: String = "compaction_summary",
             ): Int =
-                host.commit(frontier, listOfNotNull(
+                host.storage.commitRetainedView(listOfNotNull(
                     checkpoint, nextSettings, LlmRequestMeta.Compaction(usage?.used ?: 0L),
                     cursor?.let { StableContinuation(it, frontier.revertClock.value) }
                         ?: StableContinuationInvalid(invalidationReason),
                     StableResume(reason = null, commandId = null).takeIf { trigger == CompactionTrigger.Auto },
-                ))
+                ), headIndex, frontier.revertClock) { batch, through -> host.commit(frontier, batch, replayThrough = through) }
 
             if (active == null) return commitCheckpoint(null)
             val key = settings.bridgeKey()
@@ -1758,11 +1779,6 @@ private suspend fun KodexAgentStorage.headIndexAt(frontier: MainTrackFrontier): 
     return head.headIndex
 }
 
-private fun AgentCommit?.planPatch(): SettingsPatch? {
-    val plan = (this as? StablePlanUpdate)?.takeIf { it.result == StablePlanUpdateResult.Success }?.arguments ?: return null
-    return { current -> current.copy(plan = plan) }
-}
-
 private suspend fun ProviderHost.settleAcpTool(
     pending: PendingRecord,
     completed: AgentCommit?,
@@ -1774,7 +1790,6 @@ private suspend fun ProviderHost.settleAcpTool(
         completed?.takeUnless { it is AgentCommit.CompletedTool },
         continuation?.takeIf { completed != null && completed.commitType in AgentCommitType.ContinuationInvalidatingTypes },
     ),
-    patchSettings = completed.planPatch(),
 )
 
 private fun AcpAttachResult.ExternalMissing.logMissing() {

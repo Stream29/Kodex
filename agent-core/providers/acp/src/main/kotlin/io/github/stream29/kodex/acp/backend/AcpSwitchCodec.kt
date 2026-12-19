@@ -60,20 +60,28 @@ public object AcpSwitchCodec : SwitchCodec {
         window: List<AgentCommit>,
         retained: List<CompactionRetainedItem> = emptyList(),
     ): StableSummaryCompaction {
-        val retainedSet = retained.toSet()
-        val lines = window.asSequence()
+        val remaining = retained.groupingBy { it }.eachCount().toMutableMap()
+        fun retainedElsewhere(item: AgentCommit): Boolean {
+            if (item is PlanCommit) return true
+            if (item !is CompactionRetainedItem) return false
+            val count = remaining[item] ?: return false
+            if (count == 1) remaining.remove(item) else remaining[item] = count - 1
+            return true
+        }
+        val lines = window.asReversed().asSequence()
             .flatMap { commit ->
                 when {
-                    commit in retainedSet -> emptySequence()
+                    retainedElsewhere(commit) -> emptySequence()
                     commit is CompactionCheckpoint -> {
-                        val items = commit.retainedItems.asSequence().filterNot { it in retainedSet }.flatMap(::plaintext)
-                        if (commit is StableSummaryCompaction) items + commit.summary else items
+                        val items = commit.retainedItems.asReversed().asSequence()
+                            .filterNot(::retainedElsewhere).flatMap(::plaintext)
+                        if (commit is StableSummaryCompaction) sequenceOf(commit.summary) + items else items
                     }
                     else -> plaintext(commit)
                 }
             }
             .filter { it.isNotBlank() }
-            .toList()
+            .toList().asReversed()
         return StableSummaryCompaction(
             summary = boundedTranscript(lines, ManualSummaryCharBudget),
             retainedItems = retained,
@@ -95,9 +103,6 @@ public object AcpSwitchCodec : SwitchCodec {
         )
         is AgentCommit.Steerable -> formatSteerAsPromptParts(listOf(commit)).asSequence()
             .filterIsInstance<AcpPromptPart.Text>().map { it.text }
-        is PlanCommit -> sequenceOf(
-            "Plan: " + commit.arguments.plan.joinToString("\n") { "- [${it.status}] ${it.step}" },
-        )
         is StableSubagentCreatedEvent -> sequenceOf(commit.notice)
         is StableAcpToolCall -> sequenceOf("Remote tool [${commit.status}]: ${commit.title}")
         else -> emptySequence()

@@ -18,9 +18,54 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.openai.PlanItemArg
+import io.github.stream29.kodex.openai.StepStatus
+import io.github.stream29.kodex.openai.UpdatePlanArgs
 import kotlin.test.assertEquals
 
 val scheduleCompactionRetentionTest by testSuite {
+    test("only the latest todo survives repeated checkpoints and identical notes keep their positions") {
+        val storage = InMemoryKodexAgentStorage.empty()
+        val a = StableMessageCommit("first", todo = listOf(PlanItemArg("A", StepStatus.Pending)))
+        val b = StableMessageCommit("second", todo = listOf(PlanItemArg("B", StepStatus.Completed)))
+        val note = StableMessageCommit("duplicate")
+        val first = storage.appendFixture(listOf(StableSummaryCompaction("prior", listOf(a)), note, StableResume()))
+        assertEquals(listOf<CompactionRetainedItem>(a, note), storage.buildCompactionRetainedItems(first))
+        val next = storage.appendFixture(listOf(b, note))
+        val selected = storage.buildCompactionRetainedItems(next)
+        assertEquals(listOf<CompactionRetainedItem>(a.copy(todo = null), note, b, note), selected)
+        val clear = StableMessageCommit("clear", todo = emptyList())
+        var head = storage.appendFixture(listOf(StableSummaryCompaction("prior", selected), clear, StableResume()))
+        repeat(2) {
+            val items = storage.buildCompactionRetainedItems(head)
+            assertEquals(listOf(clear), items.filterIsInstance<StableMessageCommit>().filter { it.todo != null })
+            head = storage.appendFixture(listOf(StableSummaryCompaction("again", items), StableResume()))
+        }
+    }
+
+    test("an oversized recent note does not hide a snapshot or required input beyond the first page") {
+        val storage = InMemoryKodexAgentStorage.empty()
+        val snapshot = StableMessageCommit("plan", todo = listOf(PlanItemArg("A", StepStatus.Pending)))
+        val input = StableScheduleEvent(4, "unanswered")
+        storage.appendFixture(input)
+        storage.appendFixture(snapshot)
+        repeat(40) { storage.appendFixture(StableMessageCommit("note")) }
+        val end = storage.appendFixture(StableMessageCommit("x".repeat(256_000)))
+        assertEquals(listOf<CompactionRetainedItem>(input, snapshot),
+            storage.buildCompactionRetainedItems(end, requiredInbound = listOf(input)))
+    }
+
+    test("failed plans remain historical and cannot supersede a successful snapshot") {
+        val storage = InMemoryKodexAgentStorage.empty()
+        val success = StablePlanUpdate("old", arguments = UpdatePlanArgs(plan = listOf(PlanItemArg("kept", StepStatus.Pending))))
+        val failure = success.copy(callId = "bad", result = StablePlanUpdateResult.Failure("rejected"))
+        val end = storage.appendFixture(listOf(success, failure, StableMessageCommit("History reverted.")))
+        assertEquals(listOf<CompactionRetainedItem>(success, failure), storage.buildCompactionRetainedItems(end))
+    }
+
     test("progress is retained without revert notices or manual compaction receipts") {
         val storage = InMemoryKodexAgentStorage.empty()
         val note = StableMessageCommit("Review")

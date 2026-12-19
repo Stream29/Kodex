@@ -187,7 +187,15 @@ private class GeminiHistoryProjection(
         }
     }
 
-    private fun append(position: Int, commit: AgentCommit) {
+    private fun append(position: Int, commit: AgentCommit, retained: Boolean = false) {
+        if (commit is StableSwitchHandoff || retained && commit is StableMessageCommit) {
+            val notes = if (commit is StableSwitchHandoff) commit.progress else listOf(commit as StableMessageCommit)
+            for (note in notes) note.formatRetainedProgressNote()?.let {
+                val step = userInput(listOf(text(it)))
+                if (legacy.isEmpty()) emit(position, step) else notices += position to step
+            }
+            return
+        }
         if (commit.commitType !in AgentCommitType.CleanEventTypes || commit is StableResume) return
         val pair = toolPair(commit, position)
         if (pair != null) {
@@ -203,7 +211,7 @@ private class GeminiHistoryProjection(
         flushLegacy()
         when (commit) {
             is CompactionCheckpoint -> {
-                for (retained in commit.retainedItems) append(position, retained)
+                for (retained in commit.retainedItems) append(position, retained, retained = true)
                 flushLegacy()
                 when (commit) {
                     is StableContextCompaction -> if (after == null || commits[position].position > after) {

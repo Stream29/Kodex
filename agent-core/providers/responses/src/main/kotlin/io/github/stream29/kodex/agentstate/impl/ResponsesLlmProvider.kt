@@ -30,6 +30,8 @@ import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
+import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
+import io.github.stream29.kodex.agentstorage.contract.ext.commitRetainedView
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
@@ -291,7 +293,7 @@ public class ResponsesLlmProvider(
                 }
                 var full: ResponsesRequestInput? = null
                 suspend fun fullRequest(): ResponsesRequestInput = full ?: projectResponsesRequestInput(
-                    settings, { storage.activeMessageWindowAt(headIndex, frontier.revertClock) }, null,
+                    settings, { storage.modelWindowAt(headIndex, frontier.revertClock).map { it.commit } }, null,
                     false, renderedPrefix, toolSpecs, protocol,
                 ).also { full = it }
                 // Compare logical context, not just the suffix sent with a stored response ID.
@@ -308,6 +310,7 @@ public class ResponsesLlmProvider(
                         retriesRemaining = MAX_RETRIES - retries,
                         through = HistoryPosition(headIndex, Int.MAX_VALUE),
                         clipped = clips,
+                        progress = view?.progress.orEmpty(),
                     )
                     val cutoff = checkNotNull(progress.through)
                     val expected = frontier
@@ -385,7 +388,9 @@ public class ResponsesLlmProvider(
                         add(marker)
                     }
                     host.resetTurnSession()
-                    val index = host.commit(frontier, updates, replayThrough = replayThrough)
+                    val index = storage.commitRetainedView(updates, replayThrough, clock, plan.validateRetention) { batch, head ->
+                        host.commit(frontier, batch, replayThrough = head)
+                    }
                     frontier = frontier.copy(mainTrackIndex = index)
                     settings = storage.responsesSettings(frontier)
                     runner = settings.responsesRunner()
@@ -423,7 +428,7 @@ public class ResponsesLlmProvider(
                     }
                     val request = if (store && !cursor?.cursor?.previousResponseId.isNullOrBlank()) {
                         projectResponsesRequestInput(
-                            settings, { storage.activeMessageWindowAt(headIndex, frontier.revertClock) },
+                            settings, { storage.modelWindowAt(headIndex, frontier.revertClock).map { it.commit } },
                             cursor, true, renderedPrefix, toolSpecs, protocol,
                         )
                     } else fullRequest()
@@ -945,7 +950,7 @@ public class ResponsesLlmProvider(
                     check(target.protocol != OpenAiResponsesProtocol.DeepSeekResponses) {
                         "DeepSeek does not support native compaction."
                     }
-                    val window = storage.activeMessageWindowAt(headIndex, frontier.revertClock)
+                    val window = storage.activeMessageWindowAt(headIndex, frontier.revertClock).withoutStructuredProgress()
                     val metadata = settings.toResponsesMetadata(
                         requestKind = CodexResponsesRequestKind.Compaction(CompactionTurnMetadata(
                             trigger, reason, CompactionImplementation.ResponsesCompactionV2, phase, CompactionStrategy.Memento,
@@ -977,11 +982,11 @@ public class ResponsesLlmProvider(
             }
         }
         val nextSettings = settings.nextContextWindow()
-        return host.commit(frontier, listOfNotNull(
+        return storage.commitRetainedView(listOfNotNull(
             checkpoint, nextSettings, LlmRequestMeta.Compaction(0),
             StableContinuationInvalid(if (checkpoint is StableSummaryCompaction) "compaction_summary" else "compaction"),
             StableResume(reason = null, commandId = null).takeIf { trigger == CompactionTrigger.Auto },
-        ), replayThrough = headIndex)
+        ), headIndex, frontier.revertClock) { batch, head -> host.commit(frontier, batch, replayThrough = head) }
     }
 
     private suspend fun buildPlaintextSummaryCompaction(
@@ -1006,7 +1011,7 @@ public class ResponsesLlmProvider(
         } else ReasoningEffort.Low
         val budget = if (row != null) row.compactionThreshold(null)
             else target.executionBudget(runner.providerConfig.copy(model = model), null, contextBudgetTokens)
-        val input = if (deepSeek) projectDeepSeekHistory(history, model, summary = true)
+        val input = if (deepSeek) projectDeepSeekHistory(history.withoutStructuredProgress(), model, summary = true)
             else projectPlaintextHistoryForCompaction(history)
         host.requireActiveTurn()
         return StableSummaryCompaction(

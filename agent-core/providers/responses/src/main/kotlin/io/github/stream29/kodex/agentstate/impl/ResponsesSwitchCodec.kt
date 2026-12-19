@@ -14,6 +14,8 @@ import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.ext.historyReadInstruction
+import io.github.stream29.kodex.agentstorage.contract.ext.handoffProgressAt
+import io.github.stream29.kodex.agentstorage.contract.ext.withHandoffProgress
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
@@ -220,18 +222,46 @@ internal class ResponsesSwitchCodec(
         }
         fun fits(tokens: Long): Boolean = budget == null || tokens <= budget
         fun smaller(tokens: Long): Boolean = recovery == null || tokens < recovery.rejectedTokens
+        fun projected(window: List<AgentCommit>, progress: List<StableMessageCommit>): List<AgentCommit> {
+            if (progress.isEmpty()) return window
+            val boundary = through ?: HistoryPosition(checkNotNull(source).throughIndex + 1, Int.MAX_VALUE)
+            val marker = StableSwitchHandoff(SwitchMode.Replay, 0, through = boundary, progress = progress)
+            return window.mapIndexed { i, item -> IndexedAgentCommit(0, item, ordinal = i) }
+                .withHandoffProgress(marker).map { it.commit }
+        }
         fun selected(
             mode: SwitchMode,
             checkpoint: CompactionCheckpoint? = null,
             clipped: List<HistoryPosition> = emptyList(),
+            progress: List<StableMessageCommit> = emptyList(),
         ): SwitchReplaySelection = SwitchReplaySelection(
             continuationReused = mode == SwitchMode.Continue,
             handoff = StableSwitchHandoff(
-                mode, retries, through, clipped, compressionUsed,
+                mode, retries, through, clipped, compressionUsed, progress = progress,
                 rejectedTokens = recovery?.rejectedTokens,
                 reason = reasons.takeIf { it.isNotEmpty() }?.joinToString("; "),
             ),
             checkpoint = checkpoint,
+            validateRetention = { batch ->
+                val replacement = batch.filterIsInstance<CompactionCheckpoint>().singleOrNull()
+                val view = if (replacement != null) {
+                    if (replacement is StableSummaryCompaction && replacement.handoff?.readHistory == true) {
+                        val history = checkNotNull(source)
+                        listOf(replacement.copy(summary = history.storage.historyReadInstruction(
+                            through ?: HistoryPosition(Int.MAX_VALUE, Int.MAX_VALUE), history.revertClock,
+                        )))
+                    } else listOf(replacement)
+                } else {
+                    val marker = batch.filterIsInstance<StableSwitchHandoff>().single()
+                    val changed = replay.window.toMutableList()
+                    for ((i, row) in replay.persisted.withIndex()) {
+                        if (row.position in marker.clipped) changed[i] = checkNotNull(row.clippedToolOrNull())
+                    }
+                    projected(changed, marker.progress)
+                }
+                val tokens = cost(view)
+                check(fits(tokens) && smaller(tokens)) { "Updated progress exceeds the selected context window." }
+            },
             verifyTarget = {
                 currentCoroutineContext().ensureActive()
                 if ((providerResolver != null && providerResolver.invoke(config.providerId) != resolved) ||
@@ -268,6 +298,9 @@ internal class ResponsesSwitchCodec(
         val readable = checkpoints.isEmpty() || (!unreadable && protocol.supportsContinuation &&
             checkpoints.all { it.encryptedContent.isNotBlank() } &&
             canReadNativeCheckpoint(nativeCheckpointProviderId, config.providerId, resolved.target))
+        val directProgress = prior?.progress ?: if (replay.fromAcp && source != null) {
+            source.storage.handoffProgressAt(source.throughIndex, source.revertClock, nativeOnly = true)
+        } else emptyList()
         val full = if (needsHistoryTool && !canReadHistory) {
             reasons += "The previous history instruction requires an unavailable tool"
             null
@@ -276,7 +309,7 @@ internal class ResponsesSwitchCodec(
             reasons += "Provider '${config.providerId}' cannot replay the active encrypted checkpoint"
             null
         } else try {
-            cost(replay.window)
+            cost(projected(replay.window, directProgress))
         } catch (error: ReplayProjectionFailure) {
             // Never hide invalid settings, new input, or broken pairings behind a history read.
             val old = replay.window.getOrNull(error.position)
@@ -291,7 +324,7 @@ internal class ResponsesSwitchCodec(
             (readable || !cursor.cursor.previousResponseId.isNullOrBlank()) && (full == null || fits(full))
         ) return selected(SwitchMode.Continue)
         if (full != null && prior == null) {
-            if (fits(full)) return selected(SwitchMode.Replay)
+            if (fits(full)) return selected(SwitchMode.Replay, progress = directProgress)
             reasons += "Replay needs $full tokens; budget is $budget"
         }
         val tryIntermediate = !forced || retries > 0
@@ -303,7 +336,9 @@ internal class ResponsesSwitchCodec(
             }
             val clipped = prior?.clipped.orEmpty().toMutableSet()
             val view = replay.window.toMutableList()
-            var estimate: Long = full
+            val progress = if (prior?.mode == SwitchMode.Clip) prior.progress
+            else source.storage.handoffProgressAt(source.throughIndex, source.revertClock, nativeOnly = false)
+            var estimate = cost(projected(view, progress))
             for ((i, row) in replay.persisted.withIndex()) {
                 if (i >= lastWork) break
                 if (row.position in clipped) continue
@@ -322,8 +357,8 @@ internal class ResponsesSwitchCodec(
                 clipped += row.position
                 estimate -= benefit
                 if (fits(estimate) && smaller(estimate)) {
-                    val actual = cost(view)
-                    if (fits(actual) && smaller(actual)) return selected(SwitchMode.Clip, clipped = clipped.toList())
+                    val actual = cost(projected(view, progress))
+                    if (fits(actual) && smaller(actual)) return selected(SwitchMode.Clip, clipped = clipped.toList(), progress = progress)
                     estimate = actual
                 }
             }
@@ -337,15 +372,11 @@ internal class ResponsesSwitchCodec(
         val required = work.filterIsInstance<CompactionRetainedItem>().filter {
             it.commitType in AgentCommitType.InboundSteerTypes
         }
+        val retained = source.storage.buildCompactionRetainedItems(source.throughIndex, source.revertClock, required)
         val mode = resolved.compactionMode
         if (tryIntermediate && !compressionUsed && (mode != ResponsesCompactionMode.Disabled || unreadable) &&
             (prior == null || prior.mode < SwitchMode.Compact)
         ) {
-            val retained = source.storage.buildCompactionRetainedItems(source.throughIndex, source.revertClock).let { items ->
-                // The ordinary retention cap is not permission to drop an unanswered request.
-                if (items.filter { it.commitType in AgentCommitType.InboundSteerTypes }
-                        .takeLast(required.size) == required) items else required
-            }
             val boundary = SwitchBoundary(through)
             // Ordinary self-heal already permits one plaintext reconstruction for an
             // explicitly rejected checkpoint. Never pass the offending opaque item to /compact.
@@ -367,7 +398,7 @@ internal class ResponsesSwitchCodec(
                         it in row.availableReasoningEfforts(protocol)
                     } else ReasoningEffort.Low
                     val items = try {
-                        if (deepSeek) projectDeepSeekHistory(history, model, summary = true)
+                        if (deepSeek) projectDeepSeekHistory(history.withoutStructuredProgress(), model, summary = true)
                         else projectPlaintextHistoryForCompaction(history)
                     } catch (error: ReplayProjectionFailure) {
                         reasons += "Summary projection failed: ${error.message}"
@@ -393,7 +424,7 @@ internal class ResponsesSwitchCodec(
                 }
                 ResponsesCompactionMode.RemoteV2 -> {
                     val input = if (!needsHistoryTool && readable && protocol != OpenAiResponsesProtocol.DeepSeekResponses) {
-                        ModelHistoryProjection().project(replay.window)
+                        ModelHistoryProjection().project(replay.window.withoutStructuredProgress())
                     } else emptyList()
                     val limit = resolved.executionBudget(config, null, contextBudgetTokens)
                     val estimate = estimateResponsesInputTokens(input, targetSettings.instructions, tools, protocol) + 1
@@ -462,8 +493,12 @@ internal class ResponsesSwitchCodec(
         val facts = work.filterNot { it is StableAgentMessage }.mapNotNull { it.recoveryFact() }
         val lastProgress = work.filterIsInstance<StableAssistantMessage>().lastOrNull()?.text
         val warning = "Partial history. ${facts.size} activity records. Do not repeat actions; verify unknown outcomes."
+        val currentTodo = retained.filter {
+            it is StableMessageCommit && it.todo != null || it is StableAcpPlanUpdate ||
+                it is StablePlanUpdate && it.result == StablePlanUpdateResult.Success
+        }
         val minimum = StableSummaryCompaction(
-            (listOf(warning) + messages).joinToString("\n"), required, SwitchBoundary(through),
+            (listOf(warning) + messages).joinToString("\n"), required + currentTodo, SwitchBoundary(through),
         )
         val tokens = cost(listOf(minimum))
         if (fits(tokens) && smaller(tokens)) {
@@ -475,14 +510,6 @@ internal class ResponsesSwitchCodec(
             val details = listOfNotNull(
                 facts.takeIf { it.isNotEmpty() }?.joinToString("\n"),
                 lastProgress?.takeIf { it.isNotBlank() }?.let { "Last progress: $it" },
-                work.lastOrNull { it is StableAcpPlanUpdate || it is StablePlanUpdate }?.let { plan ->
-                    val steps = when (plan) {
-                        is StableAcpPlanUpdate -> plan.arguments.plan
-                        is StablePlanUpdate -> plan.arguments.plan
-                        else -> emptyList()
-                    }
-                    steps.joinToString("\n") { "${it.status}: ${it.step}" }
-                },
                 work.filterIsInstance<StableSpawnTerminal>().lastOrNull()?.let {
                     (it.result as? StableSpawnTerminalResult.Output)?.value?.output?.takeIf(String::isNotBlank)
                         ?.let { text -> "Terminal ${it.callId} output:\n$text" }
@@ -503,7 +530,7 @@ internal class ResponsesSwitchCodec(
                 }
             }
             if (previousRequest != null) {
-                val withPrior = extract.copy(retainedItems = listOf(previousRequest) + required)
+                val withPrior = extract.copy(retainedItems = listOf(previousRequest) + extract.retainedItems)
                 val priorCost = cost(listOf(withPrior))
                 if (fits(priorCost) && smaller(priorCost)) extract = withPrior
             }

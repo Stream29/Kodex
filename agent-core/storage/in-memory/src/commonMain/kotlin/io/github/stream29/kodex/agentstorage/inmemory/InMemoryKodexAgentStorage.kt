@@ -26,6 +26,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.isSystemNotice
+import io.github.stream29.kodex.agentstorage.contract.ext.selectsRetention
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
@@ -165,6 +167,7 @@ private class InMemoryTimeline(
         mainTrackIndex: MainTrackCommitIndex?,
         replayThrough: Int? = null,
         expectedLeaseId: String? = null,
+        selectsRetention: Boolean = false,
     ) {
         if (replayThrough != null) {
             val expectedMain = requireNotNull(mainTrackIndex) {
@@ -183,13 +186,17 @@ private class InMemoryTimeline(
             val drifted = positionsIn((replayThrough + 1)..headIndex).any { position ->
                 groups[position].records.any { it.commit.commitType in ReplayDriftTypes }
             }
-            if (drifted) {
+            val progressDrift = !drifted && selectsRetention && positionsIn((replayThrough + 1)..headIndex).any { position ->
+                groups[position].records.any { (it.commit as? StableMessageCommit)?.isSystemNotice == false }
+            }
+            if (drifted || progressDrift) {
                 throw MainTrackFrontierMismatchException(
                     turnClock,
                     mainTrackIndex,
                     frontier(),
                     expectedReplayThrough = replayThrough,
                     actualHeadIndex = headIndex,
+                    progressDrift = progressDrift,
                 )
             }
         }
@@ -536,7 +543,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
                     (error.stopCommandId == null && last?.turnClock == turn.value && last.revertClock == nonce.value)
             }
         ) throw TurnErrorAlreadyCommittedException()
-        requireFrontier(revertClock, turnClock, mainTrackIndex, replayThrough, expectedLeaseId)
+        requireFrontier(revertClock, turnClock, mainTrackIndex, replayThrough, expectedLeaseId, commits.selectsRetention)
         val effectiveCommits = if (pendingDrafts != null) {
             require(commits.none { it is UnstableSnapshot }) {
                 "pendingDrafts cannot be combined with an explicit UnstableSnapshot."

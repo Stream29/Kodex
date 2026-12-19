@@ -64,7 +64,14 @@ internal fun projectDeepSeekHistory(
         leading = false
     }
 
-    fun append(commit: AgentCommit, position: Int) {
+    fun append(commit: AgentCommit, position: Int, retained: Boolean = false) {
+        if (commit is StableSwitchHandoff || retained && commit is StableMessageCommit) {
+            val notes = if (commit is StableSwitchHandoff) commit.progress else listOf(commit as StableMessageCommit)
+            for (note in notes) note.formatRetainedProgressNote()?.let {
+                if (leading || outputs.isNotEmpty()) annotations += size to userFact(it) else add(userFact(it))
+            }
+            return
+        }
         if (commit.commitType !in AgentCommitType.CleanEventTypes || commit is StableResume) return
         fun reject(detail: String): Nothing = throw ReplayProjectionFailure(position, detail)
         when (commit) {
@@ -109,7 +116,7 @@ internal fun projectDeepSeekHistory(
                 closeSegment()
                 when (commit) {
                     is CompactionCheckpoint -> {
-                        for (retained in commit.retainedItems) append(retained, position)
+                        for (retained in commit.retainedItems) append(retained, position, retained = true)
                         closeSegment()
                         when (commit) {
                             is StableContextCompaction -> throw ReplayProjectionFailure(

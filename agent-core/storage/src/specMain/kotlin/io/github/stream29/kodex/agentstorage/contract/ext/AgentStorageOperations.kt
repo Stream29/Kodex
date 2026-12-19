@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCurs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
@@ -143,4 +144,39 @@ public expect suspend fun MutableKodexAgentStorage.appendCompaction(
 public expect suspend fun KodexAgentStorage.buildCompactionRetainedItems(
     upToIndex: Int,
     expectedRevertClock: RevertClock? = null,
+    requiredInbound: List<CompactionRetainedItem> = emptyList(),
 ): List<CompactionRetainedItem>
+
+/** Only new notes: the active checkpoint already owns its retained prefix. */
+public expect suspend fun KodexAgentStorage.handoffProgressAt(
+    index: Int,
+    expectedRevertClock: RevertClock,
+    nativeOnly: Boolean,
+): List<StableMessageCommit>
+
+/** Clean rows plus the single selected handoff at its original delivery boundary. */
+public expect suspend fun KodexAgentStorage.modelWindowAt(
+    index: Int,
+    expectedRevertClock: RevertClock,
+): List<IndexedAgentCommit>
+
+/** Strip superseded snapshots without moving or duplicating the remaining history. */
+public expect fun List<IndexedAgentCommit>.withHandoffProgress(
+    handoff: StableSwitchHandoff,
+): List<IndexedAgentCommit>
+
+/** Only initial view selection is fenced; subsequent acceptance records describe an already sent request. */
+public val List<AgentCommit>.selectsRetention: Boolean get() = any {
+    it is CompactionCheckpoint || it is StableSwitchHandoff && !it.selecting &&
+        (it.through == null || !it.accepted && it.rejectedTokens != null) &&
+        (it.clipped.isNotEmpty() || it.progress.isNotEmpty())
+}
+
+/** Retry only a proven, uncommitted progress conflict, never the upstream operation. */
+public expect suspend fun KodexAgentStorage.commitRetainedView(
+    commits: List<AgentCommit>,
+    through: Int,
+    epoch: RevertClock,
+    validate: suspend (List<AgentCommit>) -> Unit = {},
+    write: suspend (List<AgentCommit>, Int) -> Int,
+): Int

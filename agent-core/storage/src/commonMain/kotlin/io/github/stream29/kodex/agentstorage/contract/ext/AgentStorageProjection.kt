@@ -10,6 +10,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
@@ -35,9 +37,57 @@ public actual suspend fun KodexAgentStorage.activeMessageWindowAt(
 ): List<AgentCommit> {
     require(index >= 0) { "Index $index must be non-negative." }
     val revertClock = expectedRevertClock ?: currentHead().revertClock
-    val clips = switchHandoffAt(index, revertClock)?.clipped.orEmpty().toSet()
-    return unclippedWindowAt(index, revertClock).map {
-        if (it.position in clips) checkNotNull(it.clippedToolOrNull()) else it.commit
+    return clippedRowsAt(index, revertClock, switchHandoffAt(index, revertClock)).map { it.commit }
+}
+
+private suspend fun KodexAgentStorage.clippedRowsAt(
+    index: Int, epoch: RevertClock, marker: StableSwitchHandoff?,
+): List<IndexedAgentCommit> {
+    val rows = unclippedWindowAt(index, epoch)
+    val clips = marker?.clipped?.toSet().orEmpty()
+    if (clips.isEmpty()) return rows
+    return rows.map { if (it.position in clips) it.copy(commit = checkNotNull(it.clippedToolOrNull())) else it }
+}
+
+public actual suspend fun KodexAgentStorage.modelWindowAt(
+    index: Int,
+    expectedRevertClock: RevertClock,
+): List<IndexedAgentCommit> {
+    val marker = switchHandoffAt(index, expectedRevertClock)
+    val rows = clippedRowsAt(index, expectedRevertClock, marker)
+    return if (marker == null) rows else rows.withHandoffProgress(marker)
+}
+
+public actual fun List<IndexedAgentCommit>.withHandoffProgress(handoff: StableSwitchHandoff): List<IndexedAgentCommit> {
+    if (handoff.progress.isEmpty()) return this
+    val boundary = checkNotNull(handoff.through)
+    val marker = IndexedAgentCommit(boundary.index, handoff, ordinal = boundary.ordinal)
+    val supersedes = handoff.progress.any { it.hasTodo }
+    return buildList {
+        var delivered = false
+        for (row in this@withHandoffProgress) {
+            val checkpoint = row.commit as? CompactionCheckpoint
+            if (checkpoint != null && supersedes) {
+                val retained = checkpoint.retainedItems.mapNotNull {
+                    when {
+                        !it.hasTodo -> it
+                        it is StableMessageCommit -> it.copy(todo = null)
+                        else -> null
+                    }
+                }
+                add(row.copy(commit = when (checkpoint) {
+                    is StableSummaryCompaction -> checkpoint.copy(retainedItems = retained)
+                    is StableContextCompaction -> checkpoint.copy(retainedItems = retained)
+                }))
+            } else {
+                if (!delivered && row.position > boundary) {
+                    add(marker)
+                    delivered = true
+                }
+                add(row)
+            }
+        }
+        if (!delivered) add(marker)
     }
 }
 
@@ -87,6 +137,7 @@ public actual fun KodexAgentStorage.historyReadInstruction(
     expectedRevertClock: RevertClock,
 ): String = """
     Recover the current task, requirements and last results from Kodex history before continuing.
+    For message_commit, the latest payload_json.todo overrides prior plans; [] clears them.
     Previous tool results are facts; never rerun a tool just to reconstruct its output.
     Use spawn_terminal to run:
     kodex agent sql --query "SELECT c.commit_index,c.ordinal,c.type,left(c.payload_json,240) AS preview

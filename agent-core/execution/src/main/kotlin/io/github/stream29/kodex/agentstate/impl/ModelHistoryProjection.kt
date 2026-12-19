@@ -6,6 +6,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCom
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toCompactionRetainedResponseHistoryItems
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toResponseHistoryItems
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.FunctionCallOutputBody
@@ -34,10 +36,14 @@ internal class ModelHistoryProjection(
     }
 
     private fun MutableList<ResponseItem.HistoryItem>.appendCommit(commit: AgentCommit) {
+        if (commit is StableSwitchHandoff) {
+            for (note in commit.progress) addAll(note.toCompactionRetainedResponseHistoryItems())
+            return
+        }
         if (commit.commitType !in AgentCommitType.CleanEventTypes || commit is StableResume) return
         when (commit) {
             is StableContextCompaction -> {
-                for (retained: AgentCommit in commit.retainedItems) appendCommit(retained)
+                for (retained in commit.retainedItems) addAll(retained.toCompactionRetainedResponseHistoryItems())
                 if (includeNativeCompaction) {
                     add(ResponseItem.Compaction(id = commit.id, encryptedContent = commit.encryptedContent))
                 }

@@ -4,7 +4,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.position
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpPlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
@@ -107,7 +109,21 @@ public fun projectPlaintextHistoryForCompaction(
     ModelHistoryProjection(
         includeEncryptedReasoning = false,
         includeNativeCompaction = false,
-    ).project(commits)
+    ).project(commits.withoutStructuredProgress())
+
+/** The selector carries progress separately; do not let a summary model restate stale snapshots. */
+internal fun List<AgentCommit>.withoutStructuredProgress(): List<AgentCommit> = mapNotNull { commit ->
+    when (commit) {
+        is PlanCommit, is StableMessageCommit, is StableSwitchHandoff -> null
+        is StableSummaryCompaction -> commit.copy(retainedItems = commit.retainedItems.filterNot {
+            it is StableMessageCommit || it is PlanCommit
+        })
+        is StableContextCompaction -> commit.copy(retainedItems = commit.retainedItems.filterNot {
+            it is StableMessageCommit || it is PlanCommit
+        })
+        else -> commit
+    }
+}
 
 /**
  * Builds a deterministic plaintext handoff summary directly from commits when no LLM summary call
@@ -118,7 +134,7 @@ public fun buildDeterministicPlaintextSummary(commits: List<AgentCommit>): Strin
     val lines = mutableListOf<String>()
     for (commit in commits.filter {
         it is StableSummaryCompaction || it is StableUserMessage || it is StableAssistantMessage ||
-            it is StableAcpToolCall || it is StableAcpPlanUpdate
+            it is StableAcpToolCall
     }.takeLast(40)) {
         when (commit) {
             is StableSummaryCompaction -> {
@@ -137,10 +153,6 @@ public fun buildDeterministicPlaintextSummary(commits: List<AgentCommit>): Strin
             is StableAcpToolCall -> {
                 val detail = commit.summary?.take(200) ?: commit.status
                 lines += "Tool [${commit.title}]: $detail"
-            }
-            is StableAcpPlanUpdate -> {
-                val planText = commit.arguments.plan.joinToString("; ") { "${it.step} (${it.status})" }
-                if (planText.isNotEmpty()) lines += "Plan: ${planText.take(400)}"
             }
             else -> Unit
         }

@@ -76,6 +76,7 @@ public data class SwitchReplaySelection(
     public val continuationReused: Boolean,
     public val handoff: StableSwitchHandoff? = null,
     public val checkpoint: CompactionCheckpoint? = null,
+    public val validateRetention: suspend (List<AgentCommit>) -> Unit = {},
     public val verifyTarget: suspend () -> Unit = {},
 ) : SwitchReplayDecision {
     init {
@@ -125,6 +126,7 @@ public data class SwitchReplayInput(
     public val source: SwitchReplaySource? = null,
     /** False when the prospective workspace belongs to the next Turn, not this one. */
     public val validateTurnPrefix: Boolean = true,
+    public val fromAcp: Boolean = false,
 )
 
 /** Read-only frozen history. Pending settlement is part of [SwitchReplayInput.window], never clipped. */
