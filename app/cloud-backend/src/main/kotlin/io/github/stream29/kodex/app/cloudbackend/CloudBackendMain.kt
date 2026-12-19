@@ -28,7 +28,6 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.canGrantReadOnlySqlRole
 import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
-import io.github.stream29.kodex.eventbus.postgres.PostgresListenHub
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.verifyReadOnlySqlRole
@@ -40,10 +39,8 @@ import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiClientConfig
 import io.github.stream29.kodex.openai.client.OpenAiTransportObserver
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
-import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
-import io.github.stream29.kodex.rpc.server.StreamingContentReader
-import io.github.stream29.kodex.rpc.server.BackendStopping
-import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
+import io.github.stream29.kodex.agentsession.StreamingContentReader
+import io.github.stream29.kodex.agentsession.BackendStopping
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTlsConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
@@ -56,7 +53,6 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import java.io.File
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import kotlin.time.Clock
@@ -497,63 +493,28 @@ internal open class ServeCommand(
                                         transportObserver = CloudTelemetry.active()?.transportObserver,
                                     )
                                 }
-                                var acpBridges: AcpBridgeRegistry? = null
-                                var listenHub: PostgresListenHub? = null
                                 try {
-                                    run {
-                                        val settings = PostgresUnifiedSettingsPersistence(
-                                            database, sharedRedis, serverConfig.commandAdmissionNamespace,
-                                        )
-                                        withBackendServicesWithPersistence(
-                                            createClient = effectiveCreateClient,
-                                            checkAdmission = {
-                                                if (shutdownSignal.isCompleted) throw BackendStopping()
-                                            },
-                                            turnStore = turnStore,
-                                            mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore, settings),
-                                            providerRepository = PostgresProviderRepository(database),
-                                            executeFrontendErrorHook = environmentBridge::invokeEnvironmentHook,
-                                            settingsPersistence = settings,
-                                            streamingContentReader = StreamingContentReader(streamingStore::follow),
-                                            createPersistence = { owner, dependencies, checkAdmission ->
-                                                createPostgresBackendPersistence(
-                                                    owner = owner,
-                                                    database = database,
-                                                    dependencies = dependencies,
-                                                    checkAdmission = checkAdmission,
-                                                    environmentBridge = environmentBridge,
-                                                    injectKodexSystemPromptForAcp = serverConfig.injectKodexSystemPrompt,
-                                                    streamPublisher = streaming,
-                                                ).also { persistence ->
-                                                    acpBridges = persistence.acpBridgeRegistry
-                                                    listenHub = (persistence as? PostgresBackendPersistence)?.listenHub
-                                                }
-                                            },
-                                        ) { services ->
-                                            withCloudBackendServerInternal(
-                                                protocolVersion = CloudBackendBuildInfo.version,
-                                                config = serverConfig,
-                                                database = database,
-                                                tokenStore = tokenStore,
-                                                services = services,
-                                                checkRedisReady = CloudRedisReadiness(sharedRedis)::check,
-                                                sharedRedis = sharedRedis,
-                                                environmentBridge = environmentBridge,
-                                                turnStore = turnStore,
-                                                turnWakeupSource = turnWakeups.asTurnWakeupSource(),
-                                                enableTurnWakeupWorker = enableTurnWakeupWorker,
-                                                enableTurnWatchdog = enableTurnWatchdog,
-                                                drainSessionsOnShutdown = services::shutdownSessions,
-                                                acpBridges = acpBridges,
-                                                turnStreaming = streaming,
-                                                listenHub = listenHub,
-                                            ) { handle ->
-                                                cliLogger.info {
-                                                    "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"
-                                                }
-                                                shutdownSignal.await()
-                                            }
+                                    withCloudBackendServer(
+                                        protocolVersion = CloudBackendBuildInfo.version,
+                                        config = serverConfig,
+                                        database = database,
+                                        tokenStore = tokenStore,
+                                        createClient = effectiveCreateClient,
+                                        checkAdmission = { if (shutdownSignal.isCompleted) throw BackendStopping() },
+                                        checkRedisReady = CloudRedisReadiness(sharedRedis)::check,
+                                        sharedRedis = sharedRedis,
+                                        environmentBridge = environmentBridge,
+                                        turnStore = turnStore,
+                                        turnWakeupSource = turnWakeups.asTurnWakeupSource(),
+                                        enableTurnWakeupWorker = enableTurnWakeupWorker,
+                                        enableTurnWatchdog = enableTurnWatchdog,
+                                        turnStreaming = streaming,
+                                        streamingReader = StreamingContentReader(streamingStore::follow),
+                                    ) { handle ->
+                                        cliLogger.info {
+                                            "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"
                                         }
+                                        shutdownSignal.await()
                                     }
                                 } finally {
                                     streaming.close()

@@ -19,12 +19,6 @@ public data class WebSearchTarget(
     public val effort: ReasoningEffort.Known,
 )
 
-/** Session-independent provider operations. The HTTP layer authorizes callers before dispatch. */
-public interface GlobalProviderTools {
-    public suspend fun runGlobalWebSearch(commands: SearchCommands): SearchResponse
-    public suspend fun generateGlobalImage(arguments: ImageGenToolArguments): GeneratedImagePayload
-}
-
 public suspend fun OpenAiClient.searchForCli(
     commands: SearchCommands,
     sessionId: String,

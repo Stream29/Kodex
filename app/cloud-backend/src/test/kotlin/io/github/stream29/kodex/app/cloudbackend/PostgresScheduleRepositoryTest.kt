@@ -4,8 +4,11 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
+import io.github.stream29.kodex.agentschedule.ScheduleService
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
-import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
+import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleStore
+import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleTargetGuard
+import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleWakeupPort
 import io.github.stream29.kodex.agentschedule.postgres.bindScheduleJob
 import io.github.stream29.kodex.agentschedule.postgres.fireScheduleInTx
 import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
@@ -23,13 +26,16 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
-import io.github.stream29.kodex.eventbus.contract.ownerEventCommandId
-import io.github.stream29.kodex.eventbus.postgres.scheduleFireJobRef
 import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
-import io.github.stream29.kodex.eventbus.postgres.pgClockTimestamp
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.GlobalOperationRejected
+import io.github.stream29.kodex.eventbus.contract.CatalogRefreshBus
+import io.github.stream29.kodex.eventbus.contract.ownerEventCommandId
+import io.github.stream29.kodex.eventbus.postgres.pgClockTimestamp
+import io.github.stream29.kodex.eventbus.postgres.scheduleFireJobRef
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
@@ -45,6 +51,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -53,6 +60,7 @@ import kotlinx.datetime.TimeZone
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -66,12 +74,24 @@ import kotlin.time.Duration.Companion.seconds
 
 private val scheduleTestDatabase = System.getenv("KODEX_TEST_PG_DATABASE")
 
+private class RecordingCatalogRefreshBus : CatalogRefreshBus {
+    private val count = AtomicInteger(0)
+    val publishCount: Int get() = count.get()
+
+    override suspend fun publishChange() {
+        count.incrementAndGet()
+    }
+
+    override fun subscribeChanges(): Flow<Unit> = emptyFlow()
+}
+
 private class ScheduleFixture(
     val db: PostgresDatabase,
     val schema: String,
     val root: AgentId,
     val sessions: PostgresKodexSessionRepository,
-    val schedules: PostgresScheduleRepository,
+    val schedules: ScheduleService,
+    val catalogRefreshes: RecordingCatalogRefreshBus,
 ) {
     fun now() = db.transaction { pgClockTimestamp() }
     fun job(id: Long) = db.transaction { withJobs { inspect(scheduleFireJobRef(id)) } }
@@ -101,7 +121,7 @@ private class ScheduleFixture(
             schema = db.config.schema,
             options = EngineOptions(1, 10.seconds, 2.seconds, 50.milliseconds),
             externalWakeups = emptyFlow(),
-        ) { bindScheduleJob(db.config.schema) }
+        ) { bindScheduleJob(schedules, db.config.schema) }
         val worker = launch { scheduler.run() }
         try {
             withTimeout(10.seconds) {
@@ -135,9 +155,16 @@ private suspend fun withSchedules(block: suspend ScheduleFixture.() -> Unit) = w
                     val dependencies = KodexAgentDependencies(OfflineModelClient, catalog, TestAgentContextSettings, turnStore = store)
                     val sessions = PostgresKodexSessionRepository(db, dependencies)
                     try {
-                        PostgresScheduleRepository(db).use { schedules ->
+                        PostgresScheduleStore(db).use { scheduleStore ->
+                            val catalogRefreshes = RecordingCatalogRefreshBus()
+                            val schedules = ScheduleService(
+                                store = scheduleStore,
+                                targetGuard = PostgresScheduleTargetGuard(db),
+                                wakeup = PostgresScheduleWakeupPort(db),
+                                catalogRefresh = catalogRefreshes,
+                            )
                             val root = sessions.create(AgentCwd("test", "/"), AgentProviderConfig.Responses("test", OpenAiModelId("test")))
-                            ScheduleFixture(db, schema, root, sessions, schedules).block()
+                            ScheduleFixture(db, schema, root, sessions, schedules, catalogRefreshes).block()
                         }
                     } finally {
                         sessions.closeAndJoin()
@@ -158,21 +185,27 @@ val postgresScheduleRepositoryTest by testSuite(
             val before = now()
             val timer = schedules.create(root, ScheduleTriggerSpec.DelaySeconds(60), "old", "old body")
             val id = timer.scheduleId
+            assertEquals(1, catalogRefreshes.publishCount)
             assertTrue(assertNotNull(timer.triggerAt) in (before + 60.seconds)..(now() + 60.seconds))
             assertEquals(timer.copy(enabled = false), schedules.update(id, enabled = false))
+            assertEquals(2, catalogRefreshes.publishCount)
             assertNull(job(id))
             val past = before - 1.days
             val body = "  run this\nnow  "
-            val paused = assertNotNull(schedules.update(id, ScheduleTriggerSpec.At(past), "label", body))
+            val paused = assertNotNull(schedules.updateOrNull(id, ScheduleTriggerSpec.At(past), "label", body))
+            assertEquals(3, catalogRefreshes.publishCount)
             assertFalse(paused.enabled)
             assertEquals(past, paused.triggerAt)
             assertNull(job(id))
             assertEquals(SessionLifecycle.Scheduled, sessions.getEntry(root).lifecycle)
             assertFailsWith<SchedulesPreventArchiving> { sessions.archiveSession(root) }
-            db.transaction { fireScheduleInTx(schema, id, pgClockTimestamp()) }
+            db.transaction { fireScheduleInTx(schedules, schema, id, pgClockTimestamp()) }
+            assertFalse(schedules.fire(id, now()))
+            assertEquals(3, catalogRefreshes.publishCount)
             assertTrue(deliveries().isEmpty())
             val resumedAt = now()
-            val active = assertNotNull(schedules.update(id, enabled = true))
+            val active = assertNotNull(schedules.updateOrNull(id, enabled = true))
+            assertEquals(4, catalogRefreshes.publishCount)
             assertTrue(active.enabled)
             assertTrue(assertNotNull(active.triggerAt) in resumedAt..now())
             assertEquals(active.triggerAt, assertNotNull(job(id)).scheduledAt)
@@ -203,16 +236,16 @@ val postgresScheduleRepositoryTest by testSuite(
             makeDue()
             fireDue(1)
             makeDue()
-            val paused = assertNotNull(schedules.update(id, enabled = false))
+            val paused = assertNotNull(schedules.updateOrNull(id, enabled = false))
             assertNull(paused.triggerAt)
             assertNull(job(id))
-            val edited = assertNotNull(schedules.update(id, ScheduleTriggerSpec.Cron("CRON_TZ=+08:00  5 8 * * *"), message = "second"))
+            val edited = assertNotNull(schedules.updateOrNull(id, ScheduleTriggerSpec.Cron("CRON_TZ=+08:00  5 8 * * *"), message = "second"))
             assertFalse(edited.enabled)
             assertEquals("CRON_TZ=+08:00 5 8 * * *", edited.cron)
             assertNull(edited.triggerAt)
             assertNull(job(id))
             val before = now()
-            val active = assertNotNull(schedules.update(id, enabled = true))
+            val active = assertNotNull(schedules.updateOrNull(id, enabled = true))
             val next = assertNotNull(active.triggerAt)
             val expression = CronExpression("5 8 * * *")
             val zone = TimeZone.of("+08:00")
@@ -243,11 +276,23 @@ val postgresScheduleRepositoryTest by testSuite(
             val timer = ScheduleTriggerSpec.DelaySeconds(60)
             assertFailsWith<IllegalArgumentException> { schedules.create(root, timer, " ", "body") }
             assertFailsWith<IllegalArgumentException> { schedules.create(root, timer, "label", "\n") }
+            val missingAgentError = assertFailsWith<IllegalArgumentException> {
+                schedules.create(AgentId(999_999), timer, "label", "body")
+            }
+            assertEquals(BusinessErrorCode.AGENT_NOT_FOUND, assertIs<GlobalOperationRejected>(missingAgentError.cause).code)
+            assertEquals(0, catalogRefreshes.publishCount)
             val id = schedules.create(root, timer, "label", "body").scheduleId
             val original = assertNotNull(job(id))
+            val refreshesAfterCreate = catalogRefreshes.publishCount
             assertFailsWith<IllegalArgumentException> { schedules.update(id) }
             assertFailsWith<IllegalArgumentException> { schedules.update(id, ScheduleTriggerSpec.Cron("0 9 * * *")) }
             assertFailsWith<IllegalArgumentException> { schedules.update(id, ScheduleTriggerSpec.Cron("CRON_TZ=Invalid/Zone 0 9 * * *")) }
+            val missingScheduleError = assertFailsWith<IllegalArgumentException> {
+                schedules.update(999_999L, enabled = false)
+            }
+            assertEquals(BusinessErrorCode.SCHEDULE_NOT_FOUND, assertIs<GlobalOperationRejected>(missingScheduleError.cause).code)
+            assertNull(schedules.updateOrNull(999_999L, enabled = false))
+            assertEquals(refreshesAfterCreate, catalogRefreshes.publishCount)
             schedules.update(id, message = "changed", enabled = true)
             assertEquals(original, job(id))
             schedules.update(id, ScheduleTriggerSpec.DelaySeconds(120))
@@ -256,13 +301,23 @@ val postgresScheduleRepositoryTest by testSuite(
                 exec("UPDATE scheduled_jobs SET status = 'dead_letter', attempt = 1, last_error = 'fixture' WHERE kind = 'schedule.fire' AND job_key = '$id'")
             }
             assertEquals("fixture", assertNotNull(schedules.get(id)).deadLetterError)
-            val replaced = assertNotNull(schedules.update(id, ScheduleTriggerSpec.Cron("CRON_TZ=UTC 0 9 * * *")))
+            val replaced = assertNotNull(schedules.updateOrNull(id, ScheduleTriggerSpec.Cron("CRON_TZ=UTC 0 9 * * *")))
             assertNull(replaced.deadLetterError)
             assertEquals(JobStatus.Scheduled, assertNotNull(job(id)).status)
+            val refreshesBeforeDelete = catalogRefreshes.publishCount
             assertTrue(schedules.delete(id))
+            assertEquals(refreshesBeforeDelete + 1, catalogRefreshes.publishCount)
             assertNull(job(id))
             assertFalse(schedules.delete(id))
+            assertEquals(refreshesBeforeDelete + 1, catalogRefreshes.publishCount)
             assertEquals(SessionLifecycle.Active, sessions.getEntry(root).lifecycle)
+
+            sessions.archiveSession(root)
+            val archivedError = assertFailsWith<IllegalArgumentException> {
+                schedules.create(root, timer, "label", "body")
+            }
+            assertEquals(BusinessErrorCode.INVALID_SCHEDULE, assertIs<GlobalOperationRejected>(archivedError.cause).code)
+            assertTrue("Unarchive" in archivedError.message.orEmpty())
         }
     }
 
@@ -280,7 +335,7 @@ val postgresScheduleRepositoryTest by testSuite(
             schedules.update(pausedLast, enabled = false)
             val expected = listOf(earlier, tied, later, pausedFirst, pausedLast)
             assertEquals(expected, schedules.list(root).map { it.scheduleId })
-            assertEquals(expected, schedules.listAll().map { it.scheduleId })
+            assertEquals(expected, schedules.listAll().map { it.record.scheduleId })
             assertTrue(schedules.delete(pausedFirst))
             assertEquals(SessionLifecycle.Scheduled, sessions.getEntry(root).lifecycle)
             sessions.delete(root)

@@ -9,7 +9,8 @@ import io.github.stream29.kodex.app.cloudbackend.cli.core.*
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.contract.CliCommandId
-import io.github.stream29.kodex.rpc.server.BackendAgentService
+import io.github.stream29.kodex.agentsession.AskOperations
+import io.github.stream29.kodex.app.cloudbackend.globalOutcome
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.NonCancellable
@@ -36,7 +37,7 @@ internal fun EventOutcome.askOutput(): CliResult.Text = when (this) {
 }
 
 internal fun CliHandlers.registerCliAskWaitCommands(
-    backend: CliCoreBackend, agent: BackendAgentService, waits: CliEventWaits,
+    agent: AskOperations, waits: CliEventWaits,
 ) {
     createAskAndWait = { args ->
         args.operands(0)
@@ -60,13 +61,13 @@ internal fun CliHandlers.registerCliAskWaitCommands(
         args.operands(1)
         val (target, ask) = parseAskAddress(args.operand(0, "ask-id"))
         waitRequest {
-            val (entry, epoch) = backend.readAskUserAtCurrentEpoch(target, ask)
-                ?: rejectBusiness(BusinessErrorCode.ASK_NOT_FOUND)
-            // A settled entry may have survived a revert. Subscribe to its actual resolution epoch.
-            val resolvedEpoch = entry.answer?.resolvedEpoch ?: entry.cancelled?.resolvedEpoch ?: epoch
-            waits.external(waits.store.registerAskObserverWait(
-                askObserverPrincipal, target, ask, resolvedEpoch, homeEventReader, UUID.randomUUID().toString(),
-            ), ask = true)
+            globalOutcome {
+                agent.awaitAskUserAnswer(target, ask) { resolvedEpoch ->
+                    waits.external(waits.store.registerAskObserverWait(
+                        askObserverPrincipal, target, ask, resolvedEpoch, homeEventReader, UUID.randomUUID().toString(),
+                    ), ask = true)
+                }
+            }
         }
     }
 }

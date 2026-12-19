@@ -18,7 +18,7 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.CliResumeCursor
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.cli.contract.CliCommandId
-import io.github.stream29.kodex.rpc.server.AgentOperationRejected
+import io.github.stream29.kodex.agentsession.AgentOperationRejected
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*

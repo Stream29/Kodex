@@ -4,7 +4,43 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.environment.host.runAgentWebSocketSession
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
+import io.github.stream29.kodex.agentsession.*
+import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
+import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.auth.AuthenticatedAgentCaller
+import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.cli.settings.SessionTitleSettings
+import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
+import io.github.stream29.kodex.backend.http.globalRejection
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.provider.ProviderManager
+import io.github.stream29.kodex.provider.ProviderOAuth
+import io.github.stream29.kodex.provider.ToolRoutingConfigPort
+import io.github.stream29.kodex.provider.OpenAiSessionTitleGenerator
+import io.github.stream29.kodex.provider.generateImageForCli
+import io.github.stream29.kodex.openai.client.OpenAiLoginClient
+import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient as LoginClient
+import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
+import io.github.stream29.kodex.mcp.impl.McpManagerImpl
+import io.github.stream29.kodex.mcp.impl.RemoteMcpService
+import io.github.stream29.kodex.mcp.impl.remoteMcpService
+import io.github.stream29.kodex.mcp.impl.McpLogin
+import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
+import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.Notification
+import kotlin.time.Clock
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.channels.BufferOverflow
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
@@ -40,8 +76,6 @@ import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
-import io.github.stream29.kodex.rpc.server.BackendServices
-import io.github.stream29.kodex.rpc.server.CloudAccessOperations
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.redis.RedisIpAttemptLimiter
@@ -90,460 +124,529 @@ private val serverLogger = KotlinLogging.logger {}
 private val UnclosedTurnScanInterval: Duration = 5.seconds
 private const val UnclosedTurnScanBatchLimit: Int = 100
 
-/**
- * Starts the Ktor Jetty Cloud Backend server serving static pre-compressed Wasm assets,
- * health/readiness probes, role-scoped device-token / cookie authentication, HTTP/SSE
- * business routes (`/api/...`), Environment Agent execution control
- * WebSocket (`/agent/v1/connect`), and Cloud OAuth callback endpoints, and stops it cleanly
- * when [block] completes. An owning caller can use [drainSessionsOnShutdown] to cancel
- * session-owned work after wakeup consumers and their handed-off turns stop, while environment
- * connections are still available.
- */
-public suspend fun <R> withCloudBackendServer(
+internal suspend fun <R> withCloudBackendServer(
     protocolVersion: String,
     config: CloudBackendServerConfig,
     database: PostgresDatabase,
     tokenStore: PostgresDeviceTokenStore,
-    services: BackendServices,
+    createClient: () -> ModelClient,
+    checkAdmission: () -> Unit,
     checkRedisReady: suspend () -> Boolean,
-    checkTurnWakeupWorkerReady: (suspend () -> Boolean)? = null,
-    environmentHub: EnvironmentConnectionHub? = null,
-    environmentBridge: CloudEnvironmentRuntimeBridge? = null,
-    agentCliRegistry: AgentCliCredentialRegistry? = null,
-    turnStore: TurnStore? = null,
-    turnWakeupSource: TurnWakeupSource? = null,
-    enableTurnWakeupWorker: Boolean = true,
-    enableTurnWatchdog: Boolean = true,
+    environmentBridge: CloudEnvironmentRuntimeBridge,
+    turnStore: TurnStore,
+    turnWakeupSource: TurnWakeupSource,
+    enableTurnWakeupWorker: Boolean,
+    enableTurnWatchdog: Boolean,
     sharedRedis: SharedRedisClient,
-    drainSessionsOnShutdown: suspend () -> Unit = {},
-    acpBridges: AcpBridgeRegistry? = null,
-    listenHub: PostgresListenHub? = null,
-    block: suspend CoroutineScope.(CloudBackendHandle) -> R,
-): R = withCloudBackendServerInternal(
-    protocolVersion = protocolVersion,
-    config = config,
-    database = database,
-    tokenStore = tokenStore,
-    services = services,
-    checkRedisReady = checkRedisReady,
-    checkTurnWakeupWorkerReady = checkTurnWakeupWorkerReady,
-    environmentHub = environmentHub,
-    environmentBridge = environmentBridge,
-    agentCliRegistry = agentCliRegistry,
-    turnStore = turnStore,
-    turnWakeupSource = turnWakeupSource,
-    enableTurnWakeupWorker = enableTurnWakeupWorker,
-    enableTurnWatchdog = enableTurnWatchdog,
-    sharedRedis = sharedRedis,
-    drainSessionsOnShutdown = drainSessionsOnShutdown,
-    acpBridges = acpBridges,
-    turnStreaming = null,
-    listenHub = listenHub,
-    block = block,
-)
-
-internal suspend fun <R> withCloudBackendServerInternal(
-    protocolVersion: String,
-    config: CloudBackendServerConfig,
-    database: PostgresDatabase,
-    tokenStore: PostgresDeviceTokenStore,
-    services: BackendServices,
-    checkRedisReady: suspend () -> Boolean,
-    checkTurnWakeupWorkerReady: (suspend () -> Boolean)? = null,
-    environmentHub: EnvironmentConnectionHub? = null,
-    environmentBridge: CloudEnvironmentRuntimeBridge? = null,
-    agentCliRegistry: AgentCliCredentialRegistry? = null,
-    turnStore: TurnStore? = null,
-    turnWakeupSource: TurnWakeupSource? = null,
-    enableTurnWakeupWorker: Boolean = true,
-    enableTurnWatchdog: Boolean = true,
-    sharedRedis: SharedRedisClient,
-    drainSessionsOnShutdown: suspend () -> Unit = {},
-    acpBridges: AcpBridgeRegistry? = null,
-    turnStreaming: CloudTurnStreaming? = null,
-    listenHub: PostgresListenHub? = null,
+    turnStreaming: CloudTurnStreaming,
+    streamingReader: StreamingContentReader,
     block: suspend CoroutineScope.(CloudBackendHandle) -> R,
 ): R = coroutineScope {
-    require(protocolVersion.isNotBlank()) { "Business protocol version is required." }
-    services.controlSubmission.observeEnqueue = CloudTelemetry.active()?.controlObserver
-    val trustedProxies = validateTransportConfig(config)
-    val commandAdmission = CloudCommandAdmission(sharedRedis, config.commandAdmissionNamespace)
-    val cliAssetService = CloudCliAssetService(
-        cliAssetsDir = config.cliAssetsDir?.let(::File),
-        releaseBaseUrl = config.cliReleaseBaseUrl,
-        version = CloudBackendBuildInfo.version,
-    )
-    val webAssets = withContext(Dispatchers.IO) { CloudWebAssetIndex.load(config) }
-    val configureConnector = cloudBackendConnector(config)
-    val namespace = config.commandAdmissionNamespace
-    val bus = sharedRedis.bus
-    val adminStore = CloudAdminStore(database, onRevoked = authRevocationPublisher(sharedRedis, namespace))
-    val bootstrapCode = withContext(database.ioDispatcher) {
-        if (adminStore.read() == null) randomUrlSafeToken(24) else null
-    }
-
-    val resolvedBackendUrl = AtomicReference(config.publicBaseUrl?.trimEnd('/').orEmpty())
-    val effectiveRegistry = environmentHub?.agentCliRegistry ?: agentCliRegistry
-        ?: AgentCliCredentialRegistry(RedisAgentCliCredentialStore(sharedRedis, namespace), java.util.UUID.randomUUID().toString())
-    val activeHub = environmentHub ?: EnvironmentConnectionHub(
-        tokenStore = tokenStore,
-        config = config.environmentHub,
-        backendUrlProvider = resolvedBackendUrl::get,
-        agentCliRegistry = effectiveRegistry,
-        redis = sharedRedis,
-        bus = bus,
-        namespace = namespace,
-        replicaId = effectiveRegistry.replicaId,
-    )
-    val environmentConnectStore = activeHub.channel.inventory
-    val environmentTerminalStore = RedisEnvironmentTerminalStore(
-        redis = sharedRedis,
-        bus = bus,
-        namespace = "${config.turnKeyPrefix.trimEnd(':')}:env-terminal",
-        environments = activeHub.channel.inventory.environmentsFlow,
-        clock = activeHub.clock,
-    )
-    val auth = AuthService(
-        adminStore, tokenStore.tokens, CloudPasskeyStore(database), PostgresDeviceAuthStore(database),
-        activeHub.channel.backendInstanceId.value, bootstrapCode, RedisIpAttemptLimiter(sharedRedis, namespace, "password", 10, 5.minutes),
-    )
-    val previousBridgeDatabase = environmentBridge?.currentDatabase()
-    environmentBridge?.attachHub(activeHub, resolvedBackendUrl::get)
-    environmentBridge?.attachDatabase(database)
-    activeHub.attachTerminalStore(environmentTerminalStore)
-
-    val activeWakeupWorkerRef = AtomicReference<TurnWakeupWorker?>(null)
-    val effectiveCheckTurnWakeupWorkerReady: suspend () -> Boolean = checkTurnWakeupWorkerReady ?: {
-        if (turnStore != null && turnWakeupSource != null && enableTurnWakeupWorker) {
-            val worker = checkNotNull(activeWakeupWorkerRef.get()) { "Turn wakeup worker has not started." }
-            check(worker.isReady) { "Turn wakeup source is not ready." }
-            true
-        } else {
-            true
-        }
-    }
-
-    val backgroundScope = supervisorChildScope()
-    // Only a lost environment connection is generation-wide. One ACP process exit is handled by its transport.
-    activeHub.channel.onAcpEnvironmentDisconnected = acpBridges?.let { it::onEnvironmentDisconnected }
-    val activeTurnStore = turnStore ?: services.sessionRepository.turnStore
-    val attachmentPolicy = WaitAttachmentPolicy()
-    val attachmentStore = EventAwaitAttachmentStore(database, attachmentPolicy)
-    val persistence = lookupPostgresPersistence(services.sessionRepository)
-    val sharedListenHub = listenHub ?: persistence?.listenHub
-    val terminalEvents = PostgresTerminalEvents(database, sharedListenHub?.dynamicEventWakeups)
-    val terminalOperations = activeHub.terminalService(environmentTerminalStore, terminalEvents)
-    val cliDrain = CliDrain()
-    val businessSubscriptions = CloudBusinessSubscriptions(backgroundScope, config)
-    val businessAuthentication = CloudBusinessAuthentication(
-        protocolVersion, config, trustedProxies, database, tokenStore, effectiveRegistry, activeHub, activeTurnStore,
-        acpBridges, environmentTerminalStore,
-    )
-    val oauthAttemptStore = PostgresOAuthAttemptStore(
-        database, services.oauth, services.mcpLogin, config.publicBaseUrl ?: "http://localhost:${config.port}",
-        sharedRedis, config.commandAdmissionNamespace, services::ensureAdmission,
-    )
-    val cliBackend = CloudCliBackend(
-        services, activeTurnStore, terminalOperations, environmentConnectStore, services.oauth,
-        resolvedBackendUrl::get, activeHub.clock,
-        environmentBridge ?: CloudEnvironmentRuntimeBridge(initialHub = activeHub, database = database),
-    )
-    val cliMedia = CliMediaGateway(cliBackend, DaemonCliMediaFiles(activeHub))
-    val cliEngine = createCliCoreEngine(cliBackend, media = cliMedia, configureStreaming = {
-        val waits = CliEventWaits(
-            attachmentStore, activeTurnStore, cliDrain.draining, sharedListenHub?.dynamicEventWakeups,
-            attachmentPolicy.heartbeatLease, acpBridges = acpBridges,
-            isAcpRunner = { cliBackend.readAgentSnapshot(it).settings.runner is AgentRunnerSettings.Acp },
-        )
-        registerCliEventAwaitCommand(waits)
-        registerCliTerminalFollowCommand(environmentTerminalStore.asCliTerminalFollowBackend())
-        registerCliAskWaitCommands(cliBackend, services.agent, waits)
-        registerCliOAuthCommands(cliBackend)
-        registerCliImageCommand(cliMedia) { agentId, arguments ->
-            if (agentId == null) services.providerTools.generateGlobalImage(arguments)
-            else services.agent.generateImage(agentId, arguments)
-        }
-        registerCliAgentSqlCommand(services.global::queryAgentSql, services.global::getAgentSqlSchema)
-    })
-
-    effectiveRegistry.setRevocationListener { revokedIds ->
-        if (revokedIds.isEmpty()) return@setRevocationListener
-        businessSubscriptions.revokeAgentCli(revokedIds)
-    }
-    val detachEnvTokenListener = activeHub.channel.inventory.addEnvironmentTokenRevocationListener { revokedIds ->
-        for (tokenId in revokedIds) {
-            businessSubscriptions.revokeDevice(tokenId)
-        }
-    }
-
-    fun cloudAccess(call: ApplicationCall): CloudAccessOperations =
-        CloudAccessOperationsImpl(
-            tokenStore, auth,
-            connectStore = environmentConnectStore,
-            backendBaseUrl = resolveEffectiveOrigin(call, config, trustedProxies).effectivePublicBaseUrl,
-            rateLimitIp = clientIpRateLimitKey(call, trustedProxies),
-            onTokenRevoked = { tokenId ->
-                businessSubscriptions.revokeDevice(tokenId)
-                backgroundScope.launch(CoroutineName("device-token-revocation-close")) {
-                    activeHub.channel.disconnectRevokedToken(tokenId)
-                }
-            },
-        )
-
-    val engine = embeddedServer(
-        factory = Jetty,
-        configure = configureConnector,
-    ) {
-        installTrustedForwardedHeaders(trustedProxies)
-        installCloudJsonAndStatusPages()
-        installCloudCallObservabilityAndCompression()
-        installCloudSecurityAndAuthPlugins(config, trustedProxies, database, tokenStore, effectiveRegistry)
-        install(WebSockets) {
-            maxFrameSize = DefaultEnvironmentMaxFrameBytes.toLong()
-            timeout = 60.seconds
-            contentConverter = KotlinxWebsocketSerializationConverter(EnvironmentControlJson)
-        }
-
-        routing {
-            installCloudHttpRoutes(
-                protocolVersion = protocolVersion,
-                config = config,
-                sharedRedis = sharedRedis,
-                trustedProxies = trustedProxies,
-                database = database,
-                tokenStore = tokenStore,
-                agentCliRegistry = effectiveRegistry,
-                auth = auth,
-                activeHub = activeHub,
-                oauthAttempts = oauthAttemptStore,
-                onBrowserSessionRevoked = { revokedSessionId ->
-                    businessSubscriptions.revokeBrowser(revokedSessionId)
-                },
-                checkRedisReady = checkRedisReady,
-                checkTurnWakeupWorkerReady = effectiveCheckTurnWakeupWorkerReady,
-                webAssets = webAssets,
-                isDraining = { cliDrain.draining.isCompleted },
-            )
-
-            installCloudEnvironmentConnectRoutes(
-                config = config,
-                trustedProxies = trustedProxies,
-                connectStore = environmentConnectStore,
-                cliAssets = cliAssetService,
-            )
-
-            installCloudBusinessRoutes(businessAuthentication, businessSubscriptions, commandAdmission, access = ::cloudAccess) {
-                registerGlobalDomains(services)
-                registerEnvironmentFileContent { activeHub }
-                registerAgentDomains(services)
-                registerOAuthDomains(services.oauth)
-                registerEnvironmentTerminalDomains(terminalOperations)
-            }
-            route(BusinessHttpPrefix) { installCloudCliRoute(businessAuthentication, cliEngine, protocolVersion, cliDrain) }
-
-            route(AgentConnectWebSocketPath) {
-                install(NoStoreHeadersPlugin)
-                authenticate(AgentBearerAuth) {
-                    webSocket {
-                        val agentPrincipal = call.principal<AgentPrincipal>()!!
-                        activeHub.channel.runAgentWebSocketSession(
-                            session = KtorEnvironmentFrameSession(this),
-                            tokenContext = agentPrincipal.tokenContext,
-                            expectedProtocolVersion = protocolVersion,
-                        )
-                    }
-                    get {
-                        call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("WebSocket upgrade required."))
-                    }
-                }
-            }
-
-            installCloudAgentTerminalReportRoutes(terminalOperations)
-            installCloudAgentFileTransferRoutes(activeHub.channel.fileTransfers)
-
-            installCloudStaticWebRoutes(config, webAssets = webAssets)
-        }
-    }
-
-    var primaryError: Throwable? = null
-    var turnWorkerScope: CoroutineScope? = null
-    var turnExecutionScope: CoroutineScope? = null
-    var attachmentSweepJob: Job? = null
-    var waitConsumer: DynamicEventWaitConsumer? = null
-    var outboxWorker: WakeupOutboxWorker? = null
-    var terminalBridgeJob: Job? = null
-    var unclosedTurnScannerJob: Job? = null
-    val notificationHookDispatcher = CloudNotificationHookDispatcher(
-        parentScope = this,
-        hooksProvider = { services.settings.unified.current.backend.hooks },
-        agents = services.sessionRepository,
-        hub = activeHub,
-        notifications = services.notifications,
-    )
-    turnStreaming?.setHookSink { notificationHookDispatcher.submit(it) }
+    val owner = supervisorChildScope()
+    var loginClient: LoginClient? = null
+    var client: ModelClient? = null
+    var providerManager: ProviderManager? = null
+    var remoteService: RemoteMcpService? = null
+    var manager: McpManagerImpl? = null
+    var storage: CloudStorage? = null
+    var failure: Throwable? = null
     try {
-        // Register in-process bounded notification hook dispatcher BEFORE readiness (§2.3.4).
-        notificationHookDispatcher.start()
-        backgroundScope.launch(CoroutineName("cloud-auth-prune")) { tokenStore.runExpiryCleanup() }
-        attachmentSweepJob = backgroundScope.launch {
-            val wakeups = sharedListenHub?.dynamicEventWakeups
-            while (isActive) {
-                try {
-                    attachmentStore.sweepAttachmentsAndRetention(activeTurnStore, onAskCancelled = { agentId, head ->
-                        activeTurnStore.publishHead(agentId, head)
-                    })
-                } catch (failure: Exception) {
-                    currentCoroutineContext().ensureActive()
-                    serverLogger.warn(failure) { "Wait attachment sweep failed; retrying." }
+        val settings = PostgresUnifiedSettingsPersistence(database, sharedRedis, config.commandAdmissionNamespace)
+        val unified = UnifiedSettingsStore.open(settings, BackendSettings(
+            toolRouting = ToolRoutingSettings(), contextSources = AgentContextSourceSettings(),
+            newSession = KodexNewSessionSettings(), sessionTitle = SessionTitleSettings(), mcpServers = emptyMap(),
+        ))
+        val store = unified.backendStore
+        val login = OpenAiLoginClient().also { loginClient = it }
+        val api = createClient().also { client = it }
+        val providers = ProviderManager(
+            owner, PostgresProviderRepository(database), object : ToolRoutingConfigPort {
+                override val settings = store.settings
+                override suspend fun update(transform: (BackendSettings) -> BackendSettings) = store.update(transform)
+            }, login, api,
+        ).also { providerManager = it; it.start() }
+        owner.launch { unified.observeRevisions() }
+        val oauth = ProviderOAuth(providers, login)
+        val mcpOAuth = owner.DefaultMcpOAuthClient()
+        val configurations = BackendMcpConfigurationStore(store)
+        val remote = owner.remoteMcpService(store.settings, configurations, mcpOAuth, environmentBridge.stdio, PostgresMcpRefresh(settings))
+            .also { remoteService = it }
+        val mcp = owner.McpManagerImpl(store = configurations, service = remote, loginPreparer = mcpOAuth).also { manager = it }
+        val mcpLogin = McpLogin(mcp, mcpOAuth)
+        val edits = CloudSettingsEdits(unified, mcp, remote, tokenStore::isMcpStdioEnvironmentAvailable)
+        owner.launch(start = CoroutineStart.UNDISPATCHED) {
+            var previous = store.settings.value.mcpServers
+            store.settings.collect { next ->
+                for ((name, configBefore) in previous) {
+                    val old = configBefore as? McpServerConfiguration.StreamableHttp ?: continue
+                    if (old.oauth == null) continue
+                    val current = next.mcpServers[name] as? McpServerConfiguration.StreamableHttp
+                    if (current?.oauth == null || current.url != old.url) oauth.attempts?.cancelTarget(OAuthTarget.Mcp(name))
                 }
-                if (wakeups == null) delay(1.seconds) else withTimeoutOrNull(1.seconds) { wakeups.first() }
+                previous = next.mcpServers
             }
         }
-        waitConsumer = DynamicEventWaitConsumer(
-            acpControlEncoder = ::defaultAcpControlEncoder,
-            database = database,
-            scope = backgroundScope,
-            wakeups = sharedListenHub?.dynamicEventWakeups,
-            schedulerDeadLetters = persistence?.schedulerDeadLetters,
-            inspectOrphanWait = { inspectOrphanWait(database, activeTurnStore, it) },
-            onUnconsumedResolvedWait = { unconsumed ->
-                formatUnconsumedWaitAlert(unconsumed)?.let { message -> serverLogger.error { message } }
-            },
+        val dependencies = KodexAgentDependencies(
+            client = api,
+            modelCatalog = providers.catalog.asDefaultModelCatalogStore(),
+            contextSettings = store.settings.map { ContextSnapshot(it.contextSources) }
+                .stateIn(owner, SharingStarted.Eagerly, ContextSnapshot(store.settings.value.contextSources)),
+            clock = Clock.System,
+            turnStore = turnStore,
+            providerResolver = { providers.execution.resolveLlmExecutionTarget(it) },
+            geminiProviderResolver = providers.execution::resolveGeminiExecutionTarget,
+            resolveResponses = providers.execution::resolveResponses,
+            modelResolver = { id, model -> providers.execution.resolveModel(id, model) },
         )
-        val outboxAdmissionWindowMs = minOf(30_000L, (activeTurnStore.deduplicationTtlMs / 2L).coerceAtLeast(1L))
-        outboxWorker = WakeupOutboxWorker(
-            database = database,
-            scope = backgroundScope,
-            turnStore = activeTurnStore,
-            wakeups = sharedListenHub?.outboxWakeups,
-            admissionWindowMs = outboxAdmissionWindowMs,
-            onDeadLetterAlert = { agentId, commandId, reason ->
-                serverLogger.error {
-                    "Wakeup outbox dead-lettered for agent=${agentId.value} commandId=$commandId reason=$reason"
-                }
-            },
-        )
-        engine.startSuspend(wait = false)
-        if (bootstrapCode != null) {
-            serverLogger.warn { "No administrator is configured. One-time browser setup code: $bootstrapCode" }
+        val persistence = openCloudStorage(
+            owner, database, dependencies, checkAdmission, environmentBridge = environmentBridge,
+            injectKodexSystemPromptForAcp = config.injectKodexSystemPrompt, streamPublisher = turnStreaming,
+        ).also { storage = it }
+        val repository = persistence.sessionRepository
+        val admission = CloudAdmission(owner, persistence::ensureAdmission)
+        val controls = AgentControlSubmission(agents = repository, store = turnStore, checkAdmission = persistence::ensureAdmission)
+        val invocations = InvocationVerifierPort(persistence.invocationVerifier::isLive)
+        val caller = CallerContextPort {
+            currentCoroutineContext()[AuthenticatedAgentCaller]?.let { AuthenticatedCaller(it.agentId, it.invocationId) }
         }
-        val boundPort = engine.engine.resolvedConnectors().single().port
-        if (resolvedBackendUrl.get().isEmpty()) {
-            val scheme = if (config.tls != null) "https" else "http"
-            resolvedBackendUrl.set("$scheme://${config.host}:$boundPort")
-        }
-        backgroundScope.launch(CoroutineName("cloud-environment-directory")) {
-            activeHub.channel.inventory.observeEnvironmentDirectory()
-        }
-        backgroundScope.launch(CoroutineName("cloud-auth-reverify")) {
-            monitorAuthRevocations(
-                { recheck -> listenForAuthRevocations(bus, namespace, recheck) },
-                config.authReverifyIntervalMs, activeHub.channel::reverifyActiveConnections,
-            ) {
-                businessSubscriptions.reverifyActive()
-                serverLogger.debug { "business SSE capacity ${businessSubscriptions.snapshot()}" }
-            }
-        }
-        terminalBridgeJob = startEnvironmentTerminalLeaseReaper(
-            scope = backgroundScope,
-            hub = activeHub,
-            terminalStore = environmentTerminalStore,
-            events = terminalEvents,
-            database = database,
-            clock = activeHub.clock,
-        )
-        unclosedTurnScannerJob = startUnclosedTurnFallbackScanner(backgroundScope, database, activeTurnStore)
-        val activeTurnWatchdog = if (turnStore != null) {
-            val workerScope = supervisorChildScope().also { turnWorkerScope = it }
-            // Explicitly joined below: server cancellation must stop consumers before cancelling turns.
-            val turnScope = CoroutineScope(
-                coroutineContext + SupervisorJob() + CoroutineName("cloud-turn-execution") +
-                    (CloudTelemetry.active()?.turnObserver ?: EmptyCoroutineContext),
-            )
-                .also { turnExecutionScope = it }
-            startCloudTurnWorkers(
-                workerScope = workerScope,
-                turnScope = turnScope,
-                config = config,
-                database = database,
-                services = services,
-                turnStore = turnStore,
-                turnWakeupSource = turnWakeupSource,
-                activeWakeupWorkerRef = activeWakeupWorkerRef,
-                enableTurnWakeupWorker = enableTurnWakeupWorker,
-                enableTurnWatchdog = enableTurnWatchdog,
-            )
-        } else {
-            null
-        }
-        block(
-            CloudBackendHandle(
-                boundPort = boundPort,
-                isTls = config.tls != null,
-                backendInstanceId = activeHub.channel.backendInstanceId,
-                environmentHub = activeHub,
-                turnWatchdog = activeTurnWatchdog,
-                agentCliRegistry = effectiveRegistry,
+        val notifications = MutableSharedFlow<Notification>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val environments = suspend { admission.read { environmentBridge.getEnvironments() } }
+        val sessions = SessionOperations(
+            repository, invocations,
+            creation = AgentCreationResolver(
+                defaults = { store.settings.value.newSession },
+                resolveCatalog = providers.execution::resolveCreationCatalog,
+                acpClientLookup = AcpClientConfigLookup(persistence.acpClientConfigService::getClientConfig),
+                environments = environments,
+                cwdValidator = CwdValidatorPort { id, query ->
+                    admission.read { EnvironmentFileSystem.validateDirectory(environmentBridge.currentHub()?.channel, id, query) }
+                },
+            ),
+            modelsForProvider = providers.execution::modelsForProvider,
+            catalogChanges = persistence.unifiedSessionCatalogNonce,
+            checkAdmission = persistence::ensureAdmission,
+            titleGeneration = SessionTitleGenerationConfig(
+                owner, turnStore::listControlsWithVersion, { store.settings.value.sessionTitle },
+                OpenAiSessionTitleGenerator(api, targetResolver = providers.execution::resolveSessionTitleTarget),
             ),
         )
-    } catch (failure: Throwable) {
-        primaryError = failure
-        throw failure
-    } finally {
-        try {
-            withContext(NonCancellable) {
-                cliDrain.drain()
-                businessSubscriptions.stop()
-                try {
-                    try {
-                        var stopError: Throwable? = null
-                        suspend fun stopStep(step: suspend () -> Unit) {
-                            try {
-                                step()
-                            } catch (error: Throwable) {
-                                if (stopError == null) stopError = error else stopError.addSuppressed(error)
-                            }
-                        }
-                        stopStep { turnWorkerScope?.cancelAndJoin() }
-                        stopStep { turnExecutionScope?.cancelAndJoin() }
-                        stopStep { attachmentSweepJob?.cancelJobAndJoin() }
-                        stopStep { waitConsumer?.closeAndJoin() }
-                        stopStep { outboxWorker?.closeAndJoin() }
-                        stopStep { terminalBridgeJob?.cancelJobAndJoin() }
-                        stopStep { unclosedTurnScannerJob?.cancelJobAndJoin() }
-                        stopStep { backgroundScope.cancelAndJoin() }
-                        stopStep { drainSessionsOnShutdown() }
-                        stopError?.let { throw it }
-                    } finally {
-                        effectiveRegistry.setRevocationListener(null)
-                        runCatching { effectiveRegistry.revokeOwnedEphemeral(effectiveRegistry.replicaId) }
-                            .onFailure { serverLogger.warn(it) { "Failed to revoke this replica's ephemeral CLI credentials." } }
-                        runCatching { turnStreaming?.setHookSink(null) }
-                        runCatching { notificationHookDispatcher.closeAndJoin() }
-                        environmentBridge?.attachDatabase(previousBridgeDatabase)
-                        activeHub.attachTerminalStore(null)
-                        try {
-                            activeHub.closeAll()
-                        } finally {
-                            environmentBridge?.detachHub(activeHub)
-                        }
-                    }
-                } finally {
-                    try {
-                        engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000)
-                    } finally {
-                        activeHub.channel.onAcpEnvironmentDisconnected = null
-                        detachEnvTokenListener()
-                        runCatching { oauthAttemptStore.close() }
-                        runCatching { environmentTerminalStore.close() }
+        val heads = turnStore.asTimelineHeadBus()
+        val acpBridges = persistence.acpBridgeRegistry
+        val agent = AgentControlOperations(
+            repository, turnStore, controls, streamingReader, invocations, caller, acpBridges, persistence::ensureAdmission,
+            environments = environments, headBus = heads, sessionTitles = sessions,
+        )
+        val asks = AskOperations(repository, heads, invocations, caller, checkAdmission = persistence::ensureAdmission) {
+            notifications.tryEmit(it)
+        }
+        persistence.startScheduleRunner()
+        coroutineScope {
+            val monitor = launch(start = CoroutineStart.UNDISPATCHED) { throw persistence.runnerFailure.await() }
+            try {
+                require(protocolVersion.isNotBlank()) { "Business protocol version is required." }
+                controls.observeEnqueue = CloudTelemetry.active()?.controlObserver
+                val trustedProxies = validateTransportConfig(config)
+                val commandAdmission = CloudCommandAdmission(sharedRedis, config.commandAdmissionNamespace)
+                val cliAssetService = CloudCliAssetService(
+                    cliAssetsDir = config.cliAssetsDir?.let(::File),
+                    releaseBaseUrl = config.cliReleaseBaseUrl,
+                    version = CloudBackendBuildInfo.version,
+                )
+                val webAssets = withContext(Dispatchers.IO) { CloudWebAssetIndex.load(config) }
+                val configureConnector = cloudBackendConnector(config)
+                val namespace = config.commandAdmissionNamespace
+                val bus = sharedRedis.bus
+                val adminStore = CloudAdminStore(database, onRevoked = authRevocationPublisher(sharedRedis, namespace))
+                val bootstrapCode = withContext(database.ioDispatcher) {
+                    if (adminStore.read() == null) randomUrlSafeToken(24) else null
+                }
+
+                val resolvedBackendUrl = AtomicReference(config.publicBaseUrl?.trimEnd('/').orEmpty())
+                val effectiveRegistry = AgentCliCredentialRegistry(RedisAgentCliCredentialStore(sharedRedis, namespace), java.util.UUID.randomUUID().toString())
+                val activeHub = EnvironmentConnectionHub(
+                    tokenStore = tokenStore,
+                    config = config.environmentHub,
+                    backendUrlProvider = resolvedBackendUrl::get,
+                    agentCliRegistry = effectiveRegistry,
+                    redis = sharedRedis,
+                    bus = bus,
+                    namespace = namespace,
+                    replicaId = effectiveRegistry.replicaId,
+                )
+                val environmentConnectStore = activeHub.channel.inventory
+                val environmentTerminalStore = RedisEnvironmentTerminalStore(
+                    redis = sharedRedis,
+                    bus = bus,
+                    namespace = "${config.turnKeyPrefix.trimEnd(':')}:env-terminal",
+                    environments = activeHub.channel.inventory.environmentsFlow,
+                    clock = activeHub.clock,
+                )
+                val auth = AuthService(
+                    adminStore, tokenStore.tokens, CloudPasskeyStore(database), PostgresDeviceAuthStore(database),
+                    activeHub.channel.backendInstanceId.value, bootstrapCode, RedisIpAttemptLimiter(sharedRedis, namespace, "password", 10, 5.minutes),
+                )
+                val previousBridgeDatabase = environmentBridge.currentDatabase()
+                environmentBridge.attachHub(activeHub, resolvedBackendUrl::get)
+                environmentBridge.attachDatabase(database)
+                activeHub.attachTerminalStore(environmentTerminalStore)
+
+                val activeWakeupWorkerRef = AtomicReference<TurnWakeupWorker?>(null)
+                val effectiveCheckTurnWakeupWorkerReady: suspend () -> Boolean = {
+                    if (enableTurnWakeupWorker) {
+                        val worker = checkNotNull(activeWakeupWorkerRef.get()) { "Turn wakeup worker has not started." }
+                        check(worker.isReady) { "Turn wakeup source is not ready." }
+                        true
+                    } else {
+                        true
                     }
                 }
+
+                val backgroundScope = supervisorChildScope()
+                // Only a lost environment connection is generation-wide. One ACP process exit is handled by its transport.
+                activeHub.channel.onAcpEnvironmentDisconnected = acpBridges::onEnvironmentDisconnected
+                val attachmentPolicy = WaitAttachmentPolicy()
+                val attachmentStore = EventAwaitAttachmentStore(database, attachmentPolicy)
+                val sharedListenHub = persistence.listenHub
+                val terminalEvents = PostgresTerminalEvents(database, sharedListenHub.dynamicEventWakeups)
+                val terminalOperations = activeHub.terminalService(environmentTerminalStore, terminalEvents)
+                val cliDrain = CliDrain()
+                val businessSubscriptions = CloudBusinessSubscriptions(backgroundScope, config)
+                val businessAuthentication = CloudBusinessAuthentication(
+                    protocolVersion, config, trustedProxies, database, tokenStore, effectiveRegistry, activeHub, turnStore,
+                    acpBridges, environmentTerminalStore,
+                )
+                val oauthAttemptStore = PostgresOAuthAttemptStore(
+                    database, oauth, mcpLogin, config.publicBaseUrl ?: "http://localhost:${config.port}",
+                    sharedRedis, config.commandAdmissionNamespace, persistence::ensureAdmission,
+                )
+                val cliBackend = CloudCliBackend(
+                    admission, sessions, persistence.scheduleService, providers, unified, edits, persistence.acpClientConfigService,
+                    persistence.acpAccountUsageStore, persistence.environmentShells, mcp, mcpLogin, agent, asks, repository, remote, api,
+                    turnStore, terminalOperations, environmentConnectStore, oauth,
+                    resolvedBackendUrl::get, activeHub.clock,
+                    environmentBridge,
+                )
+                val cliMedia = CliMediaGateway(cliBackend, DaemonCliMediaFiles(activeHub))
+                val cliEngine = createCliCoreEngine(cliBackend, media = cliMedia, configureStreaming = {
+                    val waits = CliEventWaits(
+                        attachmentStore, turnStore, cliDrain.draining, sharedListenHub.dynamicEventWakeups,
+                        attachmentPolicy.heartbeatLease, acpBridges = acpBridges,
+                        isAcpRunner = { cliBackend.readAgentSnapshot(it).settings.runner is AgentRunnerSettings.Acp },
+                    )
+                    registerCliEventAwaitCommand(waits)
+                    registerCliTerminalFollowCommand(environmentTerminalStore.asCliTerminalFollowBackend())
+                    registerCliAskWaitCommands(asks, waits)
+                    registerCliOAuthCommands(cliBackend)
+                    registerCliImageCommand(cliMedia) { agentId, arguments ->
+                        if (agentId == null) admission.run {
+                            val (target, model) = providers.execution.resolveImageClient() ?: throw globalRejection(
+                                BusinessErrorCode.UNAVAILABLE, "No Image Generation provider is configured in Settings > Providers > Tool routing.",
+                            )
+                            api.generateImageForCli(arguments, imageModel = model, target = target)
+                        } else sessions.withPersistedAgent(agentId) {
+                            val (target, model) = providers.execution.resolveImageClient()
+                                ?: throw AgentProviderUnavailable("No Image Generation provider is configured.")
+                            api.generateImageForCli(arguments, imageModel = model, target = target)
+                        }
+                    }
+                    registerCliAgentSqlCommand({ sql -> admission.read { persistence.agentSql.query(sql) } }, { admission.read { persistence.agentSql.schema() } })
+                })
+
+                effectiveRegistry.setRevocationListener { revokedIds ->
+                    if (revokedIds.isEmpty()) return@setRevocationListener
+                    businessSubscriptions.revokeAgentCli(revokedIds)
+                }
+                val detachEnvTokenListener = activeHub.channel.inventory.addEnvironmentTokenRevocationListener { revokedIds ->
+                    for (tokenId in revokedIds) {
+                        businessSubscriptions.revokeDevice(tokenId)
+                    }
+                }
+
+                fun cloudAccess(call: ApplicationCall): CloudAccessOperations =
+                    CloudAccessOperations(
+                        tokenStore, auth,
+                        connectStore = environmentConnectStore,
+                        backendBaseUrl = resolveEffectiveOrigin(call, config, trustedProxies).effectivePublicBaseUrl,
+                        rateLimitIp = clientIpRateLimitKey(call, trustedProxies),
+                        onTokenRevoked = { tokenId ->
+                            businessSubscriptions.revokeDevice(tokenId)
+                            backgroundScope.launch(CoroutineName("device-token-revocation-close")) {
+                                activeHub.channel.disconnectRevokedToken(tokenId)
+                            }
+                        },
+                    )
+
+                val engine = embeddedServer(
+                    factory = Jetty,
+                    configure = configureConnector,
+                ) {
+                    installTrustedForwardedHeaders(trustedProxies)
+                    installCloudJsonAndStatusPages()
+                    installCloudCallObservabilityAndCompression()
+                    installCloudSecurityAndAuthPlugins(config, trustedProxies, database, tokenStore, effectiveRegistry)
+                    install(WebSockets) {
+                        maxFrameSize = DefaultEnvironmentMaxFrameBytes.toLong()
+                        timeout = 60.seconds
+                        contentConverter = KotlinxWebsocketSerializationConverter(EnvironmentControlJson)
+                    }
+
+                    routing {
+                        installCloudHttpRoutes(
+                            protocolVersion = protocolVersion,
+                            config = config,
+                            sharedRedis = sharedRedis,
+                            trustedProxies = trustedProxies,
+                            database = database,
+                            tokenStore = tokenStore,
+                            agentCliRegistry = effectiveRegistry,
+                            auth = auth,
+                            activeHub = activeHub,
+                            oauthAttempts = oauthAttemptStore,
+                            onBrowserSessionRevoked = { revokedSessionId ->
+                                businessSubscriptions.revokeBrowser(revokedSessionId)
+                            },
+                            checkRedisReady = checkRedisReady,
+                            checkTurnWakeupWorkerReady = effectiveCheckTurnWakeupWorkerReady,
+                            webAssets = webAssets,
+                            isDraining = { cliDrain.draining.isCompleted },
+                        )
+
+                        installCloudEnvironmentConnectRoutes(
+                            config = config,
+                            trustedProxies = trustedProxies,
+                            connectStore = environmentConnectStore,
+                            cliAssets = cliAssetService,
+                        )
+
+                        installCloudBusinessRoutes(businessAuthentication, businessSubscriptions, commandAdmission, access = ::cloudAccess) {
+                            registerGlobalDomains(
+                                admission, sessions, persistence.scheduleService, providers, unified, edits,
+                                persistence.acpClientConfigService, persistence.acpAccountUsageStore, persistence.environmentShells,
+                                mcp, mcpLogin, oauth, environmentConnectStore, environmentBridge, controls,
+                                persistence.unifiedSessionCatalogNonce, persistence.catalog,
+                            )
+                            registerEnvironmentFileContent { activeHub }
+                            registerAgentDomains(agent, sessions, asks)
+                            registerOAuthDomains(oauth)
+                            registerEnvironmentTerminalDomains(terminalOperations)
+                        }
+                        route(BusinessHttpPrefix) { installCloudCliRoute(businessAuthentication, cliEngine, protocolVersion, cliDrain) }
+
+                        route(AgentConnectWebSocketPath) {
+                            install(NoStoreHeadersPlugin)
+                            authenticate(AgentBearerAuth) {
+                                webSocket {
+                                    val agentPrincipal = call.principal<AgentPrincipal>()!!
+                                    activeHub.channel.runAgentWebSocketSession(
+                                        session = KtorEnvironmentFrameSession(this),
+                                        tokenContext = agentPrincipal.tokenContext,
+                                        expectedProtocolVersion = protocolVersion,
+                                    )
+                                }
+                                get {
+                                    call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("WebSocket upgrade required."))
+                                }
+                            }
+                        }
+
+                        installCloudAgentTerminalReportRoutes(terminalOperations)
+                        installCloudAgentFileTransferRoutes(activeHub.channel.fileTransfers)
+
+                        installCloudStaticWebRoutes(config, webAssets = webAssets)
+                    }
+                }
+
+                var primaryError: Throwable? = null
+                var turnWorkerScope: CoroutineScope? = null
+                var turnExecutionScope: CoroutineScope? = null
+                var attachmentSweepJob: Job? = null
+                var waitConsumer: DynamicEventWaitConsumer? = null
+                var outboxWorker: WakeupOutboxWorker? = null
+                var terminalBridgeJob: Job? = null
+                var unclosedTurnScannerJob: Job? = null
+                val notificationHookDispatcher = CloudNotificationHookDispatcher(
+                    parentScope = this,
+                    hooksProvider = { unified.current.backend.hooks },
+                    agents = repository,
+                    hub = activeHub,
+                    notifications = notifications,
+                )
+                turnStreaming.setHookSink { notificationHookDispatcher.submit(it) }
+                try {
+                    // Register in-process bounded notification hook dispatcher BEFORE readiness (§2.3.4).
+                    notificationHookDispatcher.start()
+                    backgroundScope.launch(CoroutineName("cloud-auth-prune")) { tokenStore.runExpiryCleanup() }
+                    attachmentSweepJob = backgroundScope.launch {
+                        val wakeups = sharedListenHub.dynamicEventWakeups
+                        while (isActive) {
+                            try {
+                                attachmentStore.sweepAttachmentsAndRetention(turnStore, onAskCancelled = { agentId, head ->
+                                    turnStore.publishHead(agentId, head)
+                                })
+                            } catch (failure: Exception) {
+                                currentCoroutineContext().ensureActive()
+                                serverLogger.warn(failure) { "Wait attachment sweep failed; retrying." }
+                            }
+                            withTimeoutOrNull(1.seconds) { wakeups.first() }
+                        }
+                    }
+                    waitConsumer = DynamicEventWaitConsumer(
+                        acpControlEncoder = ::defaultAcpControlEncoder,
+                        database = database,
+                        scope = backgroundScope,
+                        wakeups = sharedListenHub.dynamicEventWakeups,
+                        schedulerDeadLetters = persistence.schedulerDeadLetters,
+                        inspectOrphanWait = { inspectOrphanWait(database, turnStore, it) },
+                        onUnconsumedResolvedWait = { unconsumed ->
+                            formatUnconsumedWaitAlert(unconsumed)?.let { message -> serverLogger.error { message } }
+                        },
+                    )
+                    val outboxAdmissionWindowMs = minOf(30_000L, (turnStore.deduplicationTtlMs / 2L).coerceAtLeast(1L))
+                    outboxWorker = WakeupOutboxWorker(
+                        database = database,
+                        scope = backgroundScope,
+                        turnStore = turnStore,
+                        wakeups = sharedListenHub.outboxWakeups,
+                        admissionWindowMs = outboxAdmissionWindowMs,
+                        onDeadLetterAlert = { agentId, commandId, reason ->
+                            serverLogger.error {
+                                "Wakeup outbox dead-lettered for agent=${agentId.value} commandId=$commandId reason=$reason"
+                            }
+                        },
+                    )
+                    engine.startSuspend(wait = false)
+                    if (bootstrapCode != null) {
+                        serverLogger.warn { "No administrator is configured. One-time browser setup code: $bootstrapCode" }
+                    }
+                    val boundPort = engine.engine.resolvedConnectors().single().port
+                    if (resolvedBackendUrl.get().isEmpty()) {
+                        val scheme = if (config.tls != null) "https" else "http"
+                        resolvedBackendUrl.set("$scheme://${config.host}:$boundPort")
+                    }
+                    backgroundScope.launch(CoroutineName("cloud-environment-directory")) {
+                        activeHub.channel.inventory.observeEnvironmentDirectory()
+                    }
+                    backgroundScope.launch(CoroutineName("cloud-auth-reverify")) {
+                        monitorAuthRevocations(
+                            { recheck -> listenForAuthRevocations(bus, namespace, recheck) },
+                            config.authReverifyIntervalMs, activeHub.channel::reverifyActiveConnections,
+                        ) {
+                            businessSubscriptions.reverifyActive()
+                            serverLogger.debug { "business SSE capacity ${businessSubscriptions.snapshot()}" }
+                        }
+                    }
+                    terminalBridgeJob = startEnvironmentTerminalLeaseReaper(
+                        scope = backgroundScope,
+                        hub = activeHub,
+                        terminalStore = environmentTerminalStore,
+                        events = terminalEvents,
+                        database = database,
+                        clock = activeHub.clock,
+                    )
+                    unclosedTurnScannerJob = startUnclosedTurnFallbackScanner(backgroundScope, database, turnStore)
+                    val activeTurnWatchdog = run {
+                        val workerScope = supervisorChildScope().also { turnWorkerScope = it }
+                        // Explicitly joined below: server cancellation must stop consumers before cancelling turns.
+                        val turnScope = CoroutineScope(
+                            coroutineContext + SupervisorJob() + CoroutineName("cloud-turn-execution") +
+                                (CloudTelemetry.active()?.turnObserver ?: EmptyCoroutineContext),
+                        )
+                            .also { turnExecutionScope = it }
+                        startCloudTurnWorkers(
+                            workerScope = workerScope,
+                            turnScope = turnScope,
+                            config = config,
+                            database = database,
+                            repository = repository,
+                            turnStore = turnStore,
+                            turnWakeupSource = turnWakeupSource,
+                            activeWakeupWorkerRef = activeWakeupWorkerRef,
+                            enableTurnWakeupWorker = enableTurnWakeupWorker,
+                            enableTurnWatchdog = enableTurnWatchdog,
+                        )
+                    }
+                    block(
+                        CloudBackendHandle(
+                            boundPort = boundPort,
+                            isTls = config.tls != null,
+                            backendInstanceId = activeHub.channel.backendInstanceId,
+                            environmentHub = activeHub,
+                            turnWatchdog = activeTurnWatchdog,
+                            agentCliRegistry = effectiveRegistry,
+                        ),
+                    )
+                } catch (failure: Throwable) {
+                    primaryError = failure
+                    throw failure
+                } finally {
+                    try {
+                        withContext(NonCancellable) {
+                            cliDrain.drain()
+                            businessSubscriptions.stop()
+                            try {
+                                try {
+                                    var stopError: Throwable? = null
+                                    suspend fun stopStep(step: suspend () -> Unit) {
+                                        try {
+                                            step()
+                                        } catch (error: Throwable) {
+                                            if (stopError == null) stopError = error else stopError.addSuppressed(error)
+                                        }
+                                    }
+                                    stopStep { turnWorkerScope?.cancelAndJoin() }
+                                    stopStep { turnExecutionScope?.cancelAndJoin() }
+                                    stopStep { attachmentSweepJob?.cancelJobAndJoin() }
+                                    stopStep { waitConsumer?.closeAndJoin() }
+                                    stopStep { outboxWorker?.closeAndJoin() }
+                                    stopStep { terminalBridgeJob?.cancelJobAndJoin() }
+                                    stopStep { unclosedTurnScannerJob?.cancelJobAndJoin() }
+                                    stopStep { backgroundScope.cancelAndJoin() }
+                                    stopStep { persistence.shutdownSessions() }
+                                    stopError?.let { throw it }
+                                } finally {
+                                    effectiveRegistry.setRevocationListener(null)
+                                    runCatching { effectiveRegistry.revokeOwnedEphemeral(effectiveRegistry.replicaId) }
+                                        .onFailure { serverLogger.warn(it) { "Failed to revoke this replica's ephemeral CLI credentials." } }
+                                    runCatching { turnStreaming.setHookSink(null) }
+                                    runCatching { notificationHookDispatcher.closeAndJoin() }
+                                    environmentBridge.attachDatabase(previousBridgeDatabase)
+                                    activeHub.attachTerminalStore(null)
+                                    try {
+                                        activeHub.closeAll()
+                                    } finally {
+                                        environmentBridge.detachHub(activeHub)
+                                    }
+                                }
+                            } finally {
+                                try {
+                                    engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000)
+                                } finally {
+                                    activeHub.channel.onAcpEnvironmentDisconnected = null
+                                    detachEnvTokenListener()
+                                    runCatching { oauthAttemptStore.close() }
+                                    runCatching { environmentTerminalStore.close() }
+                                }
+                            }
+                        }
+                    } catch (cleanup: Throwable) {
+                        if (primaryError == null) throw cleanup else primaryError.addSuppressed(cleanup)
+                    }
+                }
+            } finally {
+                monitor.cancel()
             }
-        } catch (cleanup: Throwable) {
-            if (primaryError == null) throw cleanup else primaryError.addSuppressed(cleanup)
         }
+    } catch (error: Throwable) {
+        failure = error
+        throw error
+    } finally {
+        closeBackendResources(failure, { storage?.closeAndDrain() }, { manager?.close() }, { remoteService?.close() },
+            { providerManager?.close() }, { owner.cancelAndJoin() }, { client?.close() }, { loginClient?.close() })
     }
 }
+
+private data class ContextSnapshot(override val sources: AgentContextSourceSettings) : AgentContextSettings
+
 
 internal fun formatUnconsumedWaitAlert(wait: UnconsumedResolvedWait): String? {
     if (wait.hasLiveOutboxRow) return null
@@ -690,7 +793,7 @@ private fun startCloudTurnWorkers(
     turnScope: CoroutineScope,
     config: CloudBackendServerConfig,
     database: PostgresDatabase,
-    services: BackendServices,
+    repository: KodexSessionRepository,
     turnStore: TurnStore,
     turnWakeupSource: TurnWakeupSource?,
     activeWakeupWorkerRef: AtomicReference<TurnWakeupWorker?>,
@@ -709,7 +812,7 @@ private fun startCloudTurnWorkers(
             handleCloudTurnWakeup(
                 agentId = agentId,
                 turnStore = turnStore,
-                sessionRepository = services.sessionRepository,
+                sessionRepository = repository,
                 turnScope = turnScope,
             )
         }

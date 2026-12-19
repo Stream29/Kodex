@@ -1,5 +1,10 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
@@ -348,3 +353,28 @@ private suspend fun executeRemoteHook(
         }
     }
 }
+
+internal suspend fun CloudEnvironmentRuntimeBridge.reportFrontendError(unified: UnifiedSettingsStore, message: String?) {
+    require(message == null || (message.length <= 8192 && message.encodeToByteArray().size <= 8192)) {
+        "Frontend error message exceeds the permitted size"
+    }
+    val selected = unified.current.frontend.hooks.filter { NotificationHookType.StopUnhandledError in it.types }
+    if (selected.isEmpty()) return
+    val payloadJson = buildJsonObject {
+        put("type", JsonPrimitive("unhandled_error"))
+        put("message", message?.let(::JsonPrimitive) ?: JsonNull)
+    }.toString()
+    for (hook in selected) {
+        try {
+            invokeEnvironmentHook(hook, payloadJson)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            frontendHookLogger.warn(failure) {
+                "Frontend error hook '${hook.name}' failed for env='${hook.environmentId}'."
+            }
+        }
+    }
+}
+
+private val frontendHookLogger = KotlinLogging.logger {}

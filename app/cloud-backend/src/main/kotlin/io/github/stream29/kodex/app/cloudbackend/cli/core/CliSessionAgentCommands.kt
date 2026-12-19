@@ -66,7 +66,7 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnSource
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.SubagentSpawnStage
-import io.github.stream29.kodex.rpc.server.AgentOperationRejected
+import io.github.stream29.kodex.agentsession.AgentOperationRejected
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
@@ -674,8 +674,11 @@ internal fun <T> decodeStrictJson(
 
 private suspend inline fun <T> withRootScheduleTarget(agentId: AgentId, call: () -> T): T = try {
     call()
-} catch (_: NonRootScheduleTargetException) {
-    rejectBusiness(BusinessErrorCode.INVALID_SCHEDULE)
+} catch (failure: IllegalArgumentException) {
+    if (generateSequence<Throwable>(failure) { it.cause }.any { it is NonRootScheduleTargetException }) {
+        rejectBusiness(BusinessErrorCode.INVALID_SCHEDULE)
+    }
+    throw failure
 }
 
 internal class CliSubagentPartialException(val partial: SubagentSpawnResult.Partial) : Exception()

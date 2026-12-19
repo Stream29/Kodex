@@ -3,7 +3,7 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.provider.OAuthAttemptStore
 import io.github.stream29.kodex.provider.ProviderOAuth
 
-import io.github.stream29.kodex.rpc.server.McpLogin
+import io.github.stream29.kodex.mcp.impl.McpLogin
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
@@ -161,7 +161,7 @@ internal class PostgresOAuthAttemptStore(
                 val uri = Url(redirect)
                 require(uri.protocol.name == "https" || uri.protocol.name == "http" && uri.host in setOf("localhost", "127.0.0.1"))
                 require(uri.user == null && uri.password == null && uri.parameters.isEmpty() && uri.fragment.isEmpty())
-                val login = mcpLogin.prepareMcp(target, redirect)
+                val login = mcpLogin.prepareMcp(target.serverName, redirect)
                 val url = Url(login.authorizationUrl)
                 require(login.authorizationUrl.encodeToByteArray().size <= 16_384)
                 require(url.parameters.getAll("state") == listOf(login.state) && login.state.isNotBlank())
@@ -243,7 +243,7 @@ internal class PostgresOAuthAttemptStore(
         return exchange("state", state) { target, context ->
             if ("error" in query) return@exchange OAuthAttemptFailureReason.ProviderDenied
             val pending = Json.decodeFromString<McpOAuthPendingContext>(context)
-            val initialized = mcpLogin.completeMcp(target as OAuthTarget.Mcp, pending, value)
+            val initialized = mcpLogin.completeMcp((target as OAuthTarget.Mcp).serverName, pending, value)
             val commit = checkNotNull(currentCoroutineContext()[OAuthCommit])
             if (!commit.writeAttempted) database.suspendTransaction {
                 val server = lockMcpServer(target.serverName)

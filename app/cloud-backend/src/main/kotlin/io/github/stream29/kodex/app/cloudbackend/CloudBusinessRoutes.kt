@@ -38,8 +38,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
-import io.github.stream29.kodex.rpc.server.BackendStopping
-import io.github.stream29.kodex.rpc.server.CloudAccessOperations
+import io.github.stream29.kodex.agentsession.BackendStopping
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod

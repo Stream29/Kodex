@@ -21,13 +21,15 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
-import io.github.stream29.kodex.rpc.server.AgentHistoryBoundaryInvalid
-import io.github.stream29.kodex.rpc.server.AgentOperationRejected
-import io.github.stream29.kodex.rpc.server.AgentPendingClearPartiallyCommitted
-import io.github.stream29.kodex.rpc.server.AgentProviderUnavailable
-import io.github.stream29.kodex.rpc.server.AgentTurnBusy
-import io.github.stream29.kodex.rpc.server.AgentWorkingDirectoryInvalid
-import io.github.stream29.kodex.rpc.server.BackendServices
+import io.github.stream29.kodex.agentsession.AgentControlOperations
+import io.github.stream29.kodex.agentsession.SessionOperations
+import io.github.stream29.kodex.agentsession.AskOperations
+import io.github.stream29.kodex.agentsession.AgentHistoryBoundaryInvalid
+import io.github.stream29.kodex.agentsession.AgentOperationRejected
+import io.github.stream29.kodex.agentsession.AgentPendingClearPartiallyCommitted
+import io.github.stream29.kodex.agentsession.AgentProviderUnavailable
+import io.github.stream29.kodex.agentsession.AgentTurnBusy
+import io.github.stream29.kodex.agentsession.AgentWorkingDirectoryInvalid
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
@@ -40,9 +42,10 @@ import kotlinx.coroutines.flow.catch
 
 /** Wire the durable Agent services, history and ACP routes. */
 internal fun CloudBusinessRoutes.registerAgentDomains(
-    services: BackendServices,
+    agent: AgentControlOperations,
+    sessions: SessionOperations,
+    asks: AskOperations,
 ) {
-    val agent = services.agent
 
     agentUnary(A.snapshot) { p, query ->
         requireProjectionOperator()
@@ -55,7 +58,7 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     registerStatelessAgentSubscriptions(agent)
 
     agentUnary(S.submit) { p, b -> withVerifiedCaller { agent.submit(p.agentId, b) } }
-    agentUnary(S.submitAskUserAnswer) { p, b -> withVerifiedCaller { agent.submitAskUserAnswer(p.agentId, p.askId, b) } }
+    agentUnary(S.submitAskUserAnswer) { p, b -> withVerifiedCaller { asks.submitAskUserAnswer(p.agentId, p.askId, b.expectedEpoch, b.response) } }
     agentUnary(S.resume) { p, b -> agent.resume(p.agentId, b) }
     agentUnary(S.compact) { p, b -> agent.compact(p.agentId, b) }
     agentUnary(S.switchLlm) { p, b -> agent.switchLlm(p.agentId, b) }
@@ -63,7 +66,7 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     agentUnary(S.clearPending) { p, b -> agent.clearPending(p.agentId, b) }
     agentUnary(S.stop) { p, b -> agent.stop(p.agentId, b) }
 
-    agentUnary(A.renameAgent) { p, b -> agent.renameAgent(p.agentId, b.name) }
+    agentUnary(A.renameAgent) { p, b -> sessions.renameAgent(p.agentId, b.name) }
 }
 
 private suspend fun <T> CloudBusinessCall.withVerifiedCaller(block: suspend () -> T): T {

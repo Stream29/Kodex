@@ -18,4 +18,4 @@ class SpecApiModulePlugin : Plugin<Project> {
     }
 }
 
-private val jvmReportOnlyModules = setOf(":acp-backend", ":agent-core-execution", ":app-cloud-backend", ":rpc-server")
+private val jvmReportOnlyModules = setOf(":acp-backend", ":agent-core-execution", ":app-cloud-backend")

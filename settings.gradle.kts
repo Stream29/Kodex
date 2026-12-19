@@ -332,7 +332,6 @@ moduleTree("rpc") {
     module("browser-client")
     module("client")
     module("models")
-    module("server")
 }
 
 moduleTree("scheduler") {

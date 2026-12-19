@@ -1,5 +1,23 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentsession.readAgentCommits
+import io.github.stream29.kodex.agentsession.SessionOperations
+import io.github.stream29.kodex.agentschedule.ScheduleService
+import io.github.stream29.kodex.provider.ProviderManager
+import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
+import io.github.stream29.kodex.acp.backend.AcpClientConfigService
+import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
+import io.github.stream29.kodex.shell.ShellCatalogService
+import io.github.stream29.kodex.mcp.impl.McpManagerImpl
+import io.github.stream29.kodex.mcp.impl.McpLogin
+import io.github.stream29.kodex.backend.http.globalRejection
+import io.github.stream29.kodex.agentsession.AgentControlOperations
+import io.github.stream29.kodex.agentsession.AskOperations
+import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
+import io.github.stream29.kodex.mcp.impl.RemoteMcpService
+import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.provider.searchForCli
 import io.github.stream29.kodex.terminal.TerminalService
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.provider.ProviderOAuth
@@ -9,9 +27,8 @@ import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
-import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
-import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCommitPage
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
+import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -26,7 +43,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.Validation
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.rpc.server.toAgentStateValue
+import io.github.stream29.kodex.agentsession.toAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
@@ -57,7 +74,6 @@ import io.github.stream29.kodex.env.protocol.matchCwdEnvironment
 import io.github.stream29.kodex.env.protocol.parseQualifiedCwd
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
-import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
@@ -72,16 +88,30 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
-import io.github.stream29.kodex.rpc.server.AgentOperationRejected
-import io.github.stream29.kodex.rpc.server.AgentProviderUnavailable
-import io.github.stream29.kodex.rpc.server.BackendServices
+import io.github.stream29.kodex.agentsession.AgentOperationRejected
+import io.github.stream29.kodex.agentsession.AgentProviderUnavailable
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.serialization.json.JsonObject
 import kotlin.time.Clock
 
 internal class CloudCliBackend(
-    private val services: BackendServices,
+    private val admission: CloudAdmission,
+    private val sessions: SessionOperations,
+    private val schedules: ScheduleService,
+    private val providers: ProviderManager,
+    private val unified: UnifiedSettingsStore,
+    private val edits: CloudSettingsEdits,
+    private val acp: AcpClientConfigService,
+    private val usage: AcpAccountUsageStore,
+    private val shells: ShellCatalogService,
+    private val mcp: McpManagerImpl,
+    private val login: McpLogin,
+    private val agent: AgentControlOperations,
+    private val asks: AskOperations,
+    private val repository: KodexSessionRepository,
+    private val remote: RemoteMcpService,
+    private val client: OpenAiClient,
     private val turnStore: TurnStore,
     private val terminals: TerminalService,
     private val connectStore: EnvironmentInventory,
@@ -90,27 +120,25 @@ internal class CloudCliBackend(
     override val clock: Clock,
     private val environmentBridge: CloudEnvironmentRuntimeBridge,
 ) : CliCoreBackend, CliOAuthBackend {
-    private val agent get() = services.agent
-    private val global get() = services.global
     override val publicBackendUrl: String? get() = backendUrl().takeIf(String::isNotEmpty)
 
-    override suspend fun getEnvironments() = global.getEnvironments()
+    override suspend fun getEnvironments() = admission.read { environmentBridge.getEnvironments() }
     override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest) =
         globalOutcome {
             connectStore.createConnectCommand(publicBackendUrl ?: rejectBusiness(BusinessErrorCode.UNAVAILABLE), request)
         }
     override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String) =
-        globalOutcome { global.renameEnvironment(environmentId, displayName) }
-    override suspend fun revokeEnvironment(environmentId: EnvironmentId) = global.revokeEnvironment(environmentId)
+        globalOutcome { admission.run { connectStore.renameChecked(environmentId, displayName) } }
+    override suspend fun revokeEnvironment(environmentId: EnvironmentId) = admission.run { connectStore.revoke(environmentId) }
 
     override suspend fun listEnvironmentShells(environmentId: EnvironmentId) =
-        globalOutcome { global.listEnvironmentShells(environmentId) }
+        globalOutcome { admission.read { shells.list(environmentId) } }
     override suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest) =
-        globalOutcome { global.upsertEnvironmentShell(request) }
+        globalOutcome { admission.run { shells.upsert(request) } }
     override suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest) =
-        globalOutcome { global.deleteEnvironmentShell(request) }
+        globalOutcome { admission.run { shells.removeDerived(request) } }
     override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId) =
-        globalOutcome { global.refreshEnvironmentShells(environmentId) }
+        globalOutcome { admission.run { shells.refresh(environmentId) } }
 
     override suspend fun spawnEnvironmentTerminal(host: AgentCliHostKey?, request: EnvironmentTerminalSpawnRequest) =
         terminals.spawn(host, request)
@@ -134,49 +162,49 @@ internal class CloudCliBackend(
         agentId: AgentId,
         arguments: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode,
-    ) = askOutcome { agent.createAskUserWithRevertClock(agentId, BusinessRequests.CreateAsk(arguments, deliveryMode)) }
+    ) = askOutcome { asks.createAskUserWithRevertClock(agentId, arguments, deliveryMode) }
     override suspend fun readAskUserAtCurrentEpoch(agentId: AgentId, askId: AskId) =
-        askOutcome { agent.readAskUserAtCurrentEpoch(agentId, askId) }
-    override suspend fun listAskUsers(agentId: AgentId?) = askOutcome { agent.listAskUsers(agentId) }
+        askOutcome { asks.readAskUserAtCurrentEpoch(agentId, askId) }
+    override suspend fun listAskUsers(agentId: AgentId?) = askOutcome { asks.listAskUsers(agentId) }
     override suspend fun submitAskUserAnswer(
         agentId: AgentId, askId: AskId, expectedEpoch: RevertClock, response: RequestUserInputResponse,
-    ): AskUserEntry = askOutcome { agent.submitAskUserAnswer(agentId, askId, BusinessRequests.SubmitAnswer(expectedEpoch, response)) }
+    ): AskUserEntry = askOutcome { asks.submitAskUserAnswer(agentId, askId, expectedEpoch, response) }
 
     override suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String, message: String) =
-        globalOutcome { global.createSchedule(agentId, trigger, description, message) }
+        globalOutcome { admission.run { schedules.create(agentId, trigger, description, message) } }
     override suspend fun listSchedules(agentId: AgentId) =
-        globalOutcome { global.listSchedules(agentId) }
-    override suspend fun listAllSchedules() = global.listAllSchedules()
+        globalOutcome { admission.run { schedules.list(agentId) } }
+    override suspend fun listAllSchedules() = admission.read { schedules.listAll() }
     override suspend fun updateSchedule(
         scheduleId: Long,
         trigger: ScheduleTriggerSpec?,
         description: String?,
         message: String?,
         enabled: Boolean?,
-    ) = globalOutcome { global.updateSchedule(scheduleId, trigger, description, message, enabled) }
-    override suspend fun deleteSchedule(scheduleId: Long) = global.deleteSchedule(scheduleId)
+    ) = globalOutcome { admission.run { schedules.update(scheduleId, trigger, description, message, enabled) } }
+    override suspend fun deleteSchedule(scheduleId: Long) = admission.run { schedules.delete(scheduleId) }
 
-    override suspend fun getSessionCatalog(includeArchived: Boolean) = global.getSessionCatalog(includeArchived)
-    override suspend fun isRootAgent(agentId: AgentId) = global.isRootAgent(agentId)
+    override suspend fun getSessionCatalog(includeArchived: Boolean) = sessions.getSessionCatalog(includeArchived)
+    override suspend fun isRootAgent(agentId: AgentId) = sessions.isRootAgent(agentId)
     override suspend fun spawnSession(request: SessionSpawnRequest) =
-        globalMarkerOutcome { global.spawnSession(request) }
-    override suspend fun renameSession(rootAgentId: AgentId, name: String) = agent.renameSession(rootAgentId, name)
+        globalMarkerOutcome { sessions.spawnSession(request) }
+    override suspend fun renameSession(rootAgentId: AgentId, name: String) = sessions.renameSession(rootAgentId, name)
     override suspend fun archiveSession(rootAgentId: AgentId) =
-        globalMarkerOutcome { global.archiveSession(rootAgentId) }
+        globalMarkerOutcome { sessions.archiveSession(rootAgentId) }
     override suspend fun unarchiveSession(rootAgentId: AgentId) =
-        globalMarkerOutcome { global.unarchiveSession(rootAgentId) }
+        globalMarkerOutcome { sessions.unarchiveSession(rootAgentId) }
     override suspend fun deleteSession(rootAgentId: AgentId) =
-        globalMarkerOutcome { global.deleteSession(rootAgentId) }
+        globalMarkerOutcome { sessions.deleteSession(rootAgentId) }
 
     private suspend fun storage(agentId: AgentId) =
-        services.sessionRepository.getAgentStorage(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
+        repository.getAgentStorage(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
 
-    override suspend fun listAgents(query: AgentCatalogQuery) = global.listAgents(query)
-    override suspend fun renameAgent(agentId: AgentId, name: String) = agent.renameAgent(agentId, name)
+    override suspend fun listAgents(query: AgentCatalogQuery) = sessions.listAgents(query)
+    override suspend fun renameAgent(agentId: AgentId, name: String) = sessions.renameAgent(agentId, name)
     override suspend fun readAgentCommits(
         agentId: AgentId, types: Set<AgentCommitType>, from: Int, to: Int?,
         first: Int?, last: Int?, expectedEpoch: RevertClock?,
-    ) = services.sessionRepository.readAgentCommits(agentId, types, from, to, first, last, expectedEpoch)
+    ) = globalOutcome { admission.read { repository.readAgentCommits(agentId, types, from, to, first, last, expectedEpoch) } }
 
     override suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot {
         val storage = storage(agentId)
@@ -186,11 +214,11 @@ internal class CloudCliBackend(
         val position = storage.getStateAt(head.revertClock, head.headIndex).toAgentStateValue()
         val status = agent.getAgentStatusSnapshot(agentId)
         val isRoot = status.parentAgentId == null
-        val lifecycle = if (isRoot) services.sessionRepository.getEntry(agentId).lifecycle else null
+        val lifecycle = if (isRoot) repository.getEntry(agentId).lifecycle else null
         if (storage.currentHead().revertClock != head.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
         return CliAgentSnapshot(
             latestIndex = head.headIndex,
-            settings = settings.copy(name = services.sessionRepository.getAgentName(agentId).orEmpty()),
+            settings = settings.copy(name = repository.getAgentName(agentId).orEmpty()),
             state = if (status.active) AgentStateValue.Running(position) else position,
             tokenMeta = meta,
             lifecycle = lifecycle,
@@ -204,7 +232,7 @@ internal class CloudCliBackend(
     }
 
     override suspend fun readAgentCwd(agentId: AgentId): AgentCwd? =
-        services.sessionRepository.getAgentCwd(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
+        repository.getAgentCwd(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
 
     override suspend fun appendMessageCommit(agentId: AgentId, message: String) = agent.appendMessageCommit(agentId, message)
 
@@ -253,9 +281,9 @@ internal class CloudCliBackend(
         }
         val validator = CloudExecutionTargetValidator(
             environmentBridge,
-            findAcpClient = { id -> global.listAcpClientConfigs().firstOrNull { it.id == id } },
-            resolveResponses = services.providerStore.execution::resolveResponses,
-            resolveGemini = services.providerStore.execution::resolveGemini,
+            findAcpClient = { id -> admission.run { acp.listClientConfigs() }.firstOrNull { it.id == id } },
+            resolveResponses = providers.execution::resolveResponses,
+            resolveGemini = providers.execution::resolveGemini,
         )
         val validated = when (val result = validator.validate(previous, preflightCwd, config)) {
             is Validation.Rejected -> throw CliOperationRejected(result.reason.name, result.detail)
@@ -281,7 +309,7 @@ internal class CloudCliBackend(
         val currentGemini = previous as? AgentProviderConfig.Gemini
         val explicitProvider = change.providerId
         val requestedId = explicitProvider ?: currentGemini?.providerId
-        val entry = requestedId?.let { id -> global.getProviderCatalogs().firstOrNull { it.provider.id == id } }
+        val entry = requestedId?.let { id -> admission.read { providers.catalog.catalogsFlow.value }.firstOrNull { it.provider.id == id } }
         val isGemini = if (explicitProvider == null) currentGemini != null
             else entry?.provider?.protocol == ProviderProtocol.GeminiInteractions
         if (isGemini) {
@@ -308,7 +336,7 @@ internal class CloudCliBackend(
         )
         val previousResponses = previous as? AgentProviderConfig.Responses
         val providerId = explicitProvider ?: previousResponses?.providerId
-        val selected = services.providerStore.execution.resolveResponses(previousResponses, patch) ?: throw CliOperationRejected(
+        val selected = providers.execution.resolveResponses(previousResponses, patch) ?: throw CliOperationRejected(
             "Unsupported",
             providerId?.let { "Responses provider '$it' is unavailable or does not support the requested configuration." }
                 ?: "No available provider supports the requested Responses configuration.",
@@ -316,7 +344,7 @@ internal class CloudCliBackend(
         return selected to patch
     }
 
-    override suspend fun spawnSubagent(request: SubagentSpawnRequest) = agent.spawnSubagent(request)
+    override suspend fun spawnSubagent(request: SubagentSpawnRequest) = sessions.spawnSubagent(request)
     override suspend fun submitAgentMessage(
         agentId: AgentId, commandId: String, content: List<ContentItem>, expectedInvocationId: String?,
     ) = agent.submit(agentId, TurnControlRequests.Submit(commandId, content, expectedInvocationId = expectedInvocationId))
@@ -354,57 +382,105 @@ internal class CloudCliBackend(
     override suspend fun throwAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String) =
         agent.throwTurn(agentId, expectedLeaseId, message)
 
-    override suspend fun forkAgent(agentId: AgentId) = globalMarkerOutcome { global.forkAgent(agentId) }
+    override suspend fun forkAgent(agentId: AgentId) = globalMarkerOutcome { sessions.forkAgent(agentId) }
 
-    override suspend fun listAcpEnvironments() = global.listAcpEnvironments()
-    override suspend fun listAcpClientConfigs() = global.listAcpClientConfigs()
-    override suspend fun getAcpClientAccountUsage(id: String) = globalOutcome { global.getAcpClientAccountUsage(id) }
+    override suspend fun listAcpEnvironments() = admission.read { acp.listEnvironments() }
+    override suspend fun listAcpClientConfigs() = admission.run { acp.listClientConfigs() }
+    override suspend fun getAcpClientAccountUsage(id: String) = globalOutcome { admission.run(cancelWithCaller = true) { usage.readUsage(id) } }
     override suspend fun refreshAcpClientAccountUsage(id: String, maxAgeSeconds: Long?) =
-        globalOutcome { global.refreshAcpClientAccountUsage(id, maxAgeSeconds) }
+        globalOutcome { admission.run { usage.refreshChecked(id, maxAgeSeconds) } }
     override suspend fun upsertAcpClientConfig(
         id: String?, name: String, environmentId: String, command: String, args: List<String>, defaults: Map<String, String>,
-    ) = globalOutcome { global.upsertAcpClientConfig(id, name, environmentId, command, args, defaults) }
+    ) = globalOutcome { admission.run { acp.upsertChecked(id, name, environmentId, command, args, defaults) } }
     override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?) =
-        globalOutcome { global.probeAcpClientConfigOptions(id, cwd) }
+        globalOutcome { admission.run { acp.probeChecked(id, cwd) } }
     override suspend fun deleteAcpClientConfig(id: String) =
-        globalOutcome { global.deleteAcpClientConfig(id) }
+        globalOutcome { admission.run { acp.deleteClientConfig(id) } }
 
-    override suspend fun getMcpServers() = global.getMcpServers()
-    override fun observeMcpServers() = global.getMcpServersFlow()
+    override suspend fun getMcpServers() = admission.read { edits.projectedMcpServers() }
+    override fun observeMcpServers() = admission.read { edits.projectedMcpServersFlow }
     override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean) =
-        globalOutcome { global.setMcpServerEnabled(serverName, enabled) }
+        globalOutcome { admission.run { edits.setMcpServerEnabled(serverName, enabled) } }
     override suspend fun reconnectMcpServer(serverName: String) =
-        globalOutcome { global.reconnectMcpServer(serverName) }
+        globalOutcome { admission.run { mcp.reconnect(serverName) } }
     override suspend fun logoutMcpServer(serverName: String) =
-        globalOutcome { global.logoutMcpServer(serverName) }
-    override suspend fun listMcpTools() = global.listMcpTools()
-    override suspend fun callMcpTool(serverName: String, toolName: String, arguments: JsonObject) =
-        globalOutcome { global.callMcpTool(serverName, toolName, arguments) }
+        globalOutcome { admission.run { login.logout(serverName, oauthStore) } }
+    override suspend fun listMcpTools(): List<McpCatalogTool> = admission.read {
+        remote.clients.value
+            .entries
+            .sortedBy { it.key }
+            .flatMap { (_, client) ->
+                client.listTools().map { tool ->
+                    McpCatalogTool(
+                        serverName = tool.serverName,
+                        serverInstructions = tool.serverInstructions,
+                        toolName = tool.toolName,
+                        description = tool.description,
+                        inputSchema = tool.inputSchema,
+                        outputSchema = tool.outputSchema,
+                    )
+                }
+            }
+    }
 
-    override suspend fun listProviders() = global.listProviders()
-    override suspend fun getProviderCatalogs() = global.getProviderCatalogs()
+    override suspend fun callMcpTool(serverName: String, toolName: String, arguments: JsonObject) = globalOutcome {
+        admission.run(cancelWithCaller = true) {
+            val client = remote.clients.value[serverName]
+                ?: run {
+                    val code = when (unified.backendStore.settings.value.mcpServers[serverName]?.enabled) {
+                        null -> BusinessErrorCode.MCP_SERVER_NOT_FOUND
+                        false -> BusinessErrorCode.MCP_SERVER_DISABLED
+                        true -> BusinessErrorCode.UNAVAILABLE
+                    }
+                    throw globalRejection(code, "MCP server '$serverName' is not enabled or does not exist.")
+                }
+            val tool = client.listTools().firstOrNull { it.toolName == toolName }
+                ?: throw globalRejection(
+                    BusinessErrorCode.MCP_TOOL_NOT_FOUND, "MCP server '$serverName' has no tool named '$toolName'.",
+                )
+            val raw = tool.call(arguments)
+            raw.validateImagePayloadBudget()
+            raw
+        }
+    }
+
+    override suspend fun listProviders() = admission.read { providers.list() }
+    override suspend fun getProviderCatalogs() = admission.read { providers.catalog.catalogsFlow.value }
     override suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest) =
-        globalOutcome { global.upsertApiKeyProvider(request) }
+        globalOutcome { admission.run { providers.upsertApiKey(request) } }
     override suspend fun updateProvider(request: UpdateProviderRequest) =
-        globalOutcome { global.updateProvider(request) }
+        globalOutcome { admission.run { providers.update(request) } }
     override suspend fun deleteProvider(providerId: String) =
-        globalOutcome { global.deleteProvider(providerId) }
+        globalOutcome { admission.run { providers.delete(providerId) } }
     override suspend fun testProviderConnection(providerId: String) =
-        globalOutcome { global.testProviderConnection(providerId) }
+        globalOutcome { admission.run { providers.testConnection(providerId) } }
     override suspend fun refreshProviderModelCatalog(providerId: String) =
-        globalOutcome { global.refreshProviderModelCatalog(providerId) }
+        globalOutcome { admission.run { providers.catalog.refreshModelCatalog(providerId) } }
 
-    override suspend fun getSettings() = global.getSettings()
+    override suspend fun getSettings() = admission.read { unified.backendStore.settings.value }
     override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings) =
-        globalOutcome { global.compareAndSetSettings(expect, update) }
-    override suspend fun getFrontendSettings() = global.getFrontendSettings()
+        globalOutcome { admission.run { edits.updateBackend(expect, update, providers, acp) } }
+    override suspend fun getFrontendSettings() = admission.read { unified.current.frontend }
     override suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings) =
-        globalOutcome { global.compareAndSetFrontendSettings(expect, update) }
+        globalOutcome { admission.run { edits.compareAndSetFrontendSettings(expect, update) } }
 
     override suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands) =
         globalOutcome {
-            if (agentId == null) services.providerTools.runGlobalWebSearch(commands) else try {
-                agent.runWebSearch(agentId, commands)
+            if (agentId == null) admission.run {
+                val route = providers.execution.resolveWebSearchClient { throw globalRejection(BusinessErrorCode.UNAVAILABLE, it) }
+                    ?: throw globalRejection(
+                        BusinessErrorCode.UNAVAILABLE,
+                        "No Web Search provider is configured in Settings > Providers > Tool routing.",
+                    )
+                client.searchForCli(commands, sessionId = "global", route = route)
+            } else try {
+                sessions.withPersistedAgent(agentId) { record ->
+                    val settings = repository.getAgentStorage(agentId)?.getSettingsAtOrNull(Int.MAX_VALUE) ?: throw AgentNotFound()
+                    val route = providers.execution.resolveWebSearchClient { throw AgentProviderUnavailable(it) }
+                        ?: throw AgentProviderUnavailable("No Web Search provider is configured.")
+                    val id = settings.threadId.ifEmpty { settings.firstWindowId.ifEmpty { "agent:${record.rootAgentId}" } }
+                    client.searchForCli(commands, id, route)
+                }
             } catch (failure: AgentProviderUnavailable) {
                 rejectBusiness(BusinessErrorCode.PROVIDER_UNAVAILABLE, failure.message, failure)
             }
@@ -425,25 +501,3 @@ internal class CloudCliBackend(
     override fun observeOAuthAttempt(ref: AttemptRef) = oauthStore.observeAttempt(ref)
     override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = oauthStore.releasePending(ref)
 }
-
-internal suspend fun SessionApplicationService.readAgentCommits(
-    agentId: AgentId, types: Set<AgentCommitType>, from: Int, to: Int?,
-    first: Int?, last: Int?, expectedEpoch: RevertClock?,
-): CliCommitPage = withAgentReadSnapshot(agentId) {
-    val head = storage.currentHead()
-    if (expectedEpoch != null && expectedEpoch != head.revertClock) {
-        throw RevertClockMismatchException(expectedEpoch, head.revertClock)
-    }
-    val range = from..minOf(to ?: head.headIndex, head.headIndex)
-    if (range.isEmpty()) return@withAgentReadSnapshot CliCommitPage(head, range, emptyList(), hasMore = false)
-    val limit = first ?: last ?: 20
-    // Storage selects distinct indices after filtering and always returns ascending (index, ordinal).
-    val commits = if (first != null) {
-        storage.getFirstCommitsIn(range, types, limit + 1, expectedRevertClock = head.revertClock)
-    } else {
-        storage.getLastCommitsIn(range, types, limit + 1, expectedRevertClock = head.revertClock)
-    }
-    val groups = commits.groupBy { it.index }.values.toList()
-    val visible = if (first != null) groups.take(limit) else groups.takeLast(limit)
-    CliCommitPage(head, range, visible, hasMore = groups.size > limit)
-} ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)

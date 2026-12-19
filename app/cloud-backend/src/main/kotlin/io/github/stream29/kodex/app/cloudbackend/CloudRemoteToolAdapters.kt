@@ -56,7 +56,6 @@ import io.github.stream29.kodex.env.protocol.QualifiedCwd
 import io.github.stream29.kodex.env.protocol.isCwdEnvironmentName
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.mcp.impl.RemoteStdioBinding
-import io.github.stream29.kodex.rpc.server.validateImagePayloadBudget
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools

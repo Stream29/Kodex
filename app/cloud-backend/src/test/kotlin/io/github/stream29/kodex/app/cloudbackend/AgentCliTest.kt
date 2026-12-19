@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentsession.readAgentCommits
 import io.github.stream29.kodex.auth.BusinessCredential
 import io.github.stream29.kodex.auth.BusinessCredentialKey
 import io.github.stream29.kodex.auth.CallerIdentity
@@ -32,7 +33,7 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
-import io.github.stream29.kodex.rpc.server.toAgentStateValue
+import io.github.stream29.kodex.agentsession.toAgentStateValue
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject

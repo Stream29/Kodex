@@ -5,7 +5,10 @@ import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
-import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
+import io.github.stream29.kodex.agentschedule.ScheduleService
+import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleStore
+import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleTargetGuard
+import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleWakeupPort
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCoreBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliScheduleDeleteOutput
@@ -17,7 +20,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-private fun PostgresScheduleRepository.cli() = object : CliCoreBackend by unusedPorts {
+private fun ScheduleService.cli() = object : CliCoreBackend by unusedPorts {
     override suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String, message: String) =
         create(agentId, trigger, description, message)
 
@@ -29,7 +32,7 @@ private fun PostgresScheduleRepository.cli() = object : CliCoreBackend by unused
         description: String?,
         message: String?,
         enabled: Boolean?,
-    ) = checkNotNull(update(scheduleId, trigger, description, message, enabled))
+    ) = update(scheduleId, trigger, description, message, enabled)
 
     override suspend fun deleteSchedule(scheduleId: Long) = delete(scheduleId)
 }.engine()
@@ -40,7 +43,8 @@ val postgresScheduleCliTest by testSuite(
     test("schedule commands preserve messages, pause and resume cron, and order enabled and paused schedules") {
         withAgentTree { db, _, root, _ ->
             coroutineScope {
-                PostgresScheduleRepository(db).use { schedules ->
+                PostgresScheduleStore(db, scope = this).use { store ->
+                    val schedules = ScheduleService(store, PostgresScheduleTargetGuard(db), PostgresScheduleWakeupPort(db))
                     val cli = schedules.cli()
                     suspend fun command(vararg args: String, stdin: String? = null, exit: Int = 0) =
                         cli.runCliText("schedule", *args, caller = root, stdin = stdin, exit = exit)
@@ -93,7 +97,8 @@ val postgresScheduleCliTest by testSuite(
     test("schedule creation rejects child agents and archived roots") {
         withAgentTree { db, sessions, root, child ->
             coroutineScope {
-                PostgresScheduleRepository(db).use { schedules ->
+                PostgresScheduleStore(db, scope = this).use { store ->
+                    val schedules = ScheduleService(store, PostgresScheduleTargetGuard(db), PostgresScheduleWakeupPort(db))
                     val cli = schedules.cli()
                     suspend fun create(target: AgentId, exit: Int) = cli.runCliText(
                         "schedule", "create", "--agent=$target", "--description=timer", "--message=ping",
@@ -104,7 +109,7 @@ val postgresScheduleCliTest by testSuite(
                     // The repository-backed port exposes the rejection before the RPC service maps it.
                     val archived = assertFailsWith<IllegalArgumentException> { create(root, exit = 1) }
                     assertTrue("Unarchive" in archived.message.orEmpty())
-                    assertTrue(schedules.listAll().isEmpty())
+                    assertTrue(schedules.listAllRecords().isEmpty())
                 }
             }
         }

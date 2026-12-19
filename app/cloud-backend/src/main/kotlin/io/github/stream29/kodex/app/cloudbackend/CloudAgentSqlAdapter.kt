@@ -12,18 +12,17 @@ import io.github.stream29.kodex.rpc.models.AgentSqlExample
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlRelation
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
-import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
 import kotlinx.coroutines.CoroutineDispatcher
 
 internal class PostgresBackendAgentSqlService(
     database: PostgresDatabase,
     dispatcher: CoroutineDispatcher,
-) : BackendAgentSqlService {
+) {
     private val engine: PostgresAgentSql = PostgresAgentSql(database = database, dispatcher = dispatcher)
 
-    override suspend fun query(sql: String): AgentSqlQueryResult = engine.query(sql).toRpcResult()
+    suspend fun query(sql: String): AgentSqlQueryResult = engine.query(sql).toRpcResult()
 
-    override suspend fun schema(): AgentSqlSchemaResult = engine.schema().toRpcSchema()
+    suspend fun schema(): AgentSqlSchemaResult = engine.schema().toRpcSchema()
 }
 
 private fun PostgresAgentSqlQueryResult.toRpcResult(): AgentSqlQueryResult = AgentSqlQueryResult(

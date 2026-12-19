@@ -1,5 +1,20 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentsession.SessionOperations
+import io.github.stream29.kodex.agentschedule.ScheduleService
+import io.github.stream29.kodex.provider.ProviderManager
+import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
+import io.github.stream29.kodex.acp.backend.AcpClientConfigService
+import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
+import io.github.stream29.kodex.shell.ShellCatalogService
+import io.github.stream29.kodex.mcp.impl.McpManagerImpl
+import io.github.stream29.kodex.mcp.impl.McpLogin
+import io.github.stream29.kodex.backend.http.globalRejection
+import io.github.stream29.kodex.provider.ProviderOAuth
+import io.github.stream29.kodex.environment.host.EnvironmentInventory
+import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
+import kotlinx.coroutines.flow.Flow
 import io.github.stream29.kodex.backend.http.GlobalOperationRejected
 import io.github.stream29.kodex.environment.host.InvalidEnvironmentConnectRequest
 import io.github.stream29.kodex.backend.http.rejectBusiness
@@ -15,8 +30,7 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.InvalidFrontendSettings
 import io.github.stream29.kodex.mcp.contract.McpOperationRejected
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
-import io.github.stream29.kodex.rpc.server.AgentOperationRejected
-import io.github.stream29.kodex.rpc.server.BackendServices
+import io.github.stream29.kodex.agentsession.AgentOperationRejected
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
@@ -28,102 +42,132 @@ import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 /**
  * Registers Global business HTTP/SSE routes onto [CloudBusinessRoutes].
  */
-internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices) {
-    val global = services.global
-    val sessions = services.sessions
-
+internal fun CloudBusinessRoutes.registerGlobalDomains(
+    admission: CloudAdmission,
+    sessions: SessionOperations,
+    schedules: ScheduleService,
+    providers: ProviderManager,
+    unified: UnifiedSettingsStore,
+    edits: CloudSettingsEdits,
+    acp: AcpClientConfigService,
+    usage: AcpAccountUsageStore,
+    shells: ShellCatalogService,
+    mcp: McpManagerImpl,
+    login: McpLogin,
+    oauthStore: ProviderOAuth,
+    connectStore: EnvironmentInventory,
+    environmentBridge: CloudEnvironmentRuntimeBridge,
+    controls: AgentControlSubmission,
+    catalogNonce: Flow<Long>,
+    catalog: PostgresUnifiedSessionCatalog,
+) {
     // Selection never waits for the independently cancellable enumeration request.
-    unary(G.validateEnvironmentDirectory) { p, query -> daemon { global.validateEnvironmentDirectory(p.environmentId.value, query) } }
-    unary(G.listEnvironmentEntries) { p, query -> daemon { global.listEnvironmentEntries(p.environmentId.value, query) } }
-    unary(G.openEnvironmentFileLocally) { p, query -> daemon { global.openEnvironmentFileLocally(p.environmentId.value, query) } }
+    unary(G.validateEnvironmentDirectory) { p, query -> daemon { admission.read { EnvironmentFileSystem.validateDirectory(environmentBridge.currentHub()?.channel, p.environmentId.value, query) } } }
+    unary(G.listEnvironmentEntries) { p, query -> daemon { admission.read {
+        val channel = environmentBridge.currentHub()?.channel
+        EnvironmentFileSystem.listEntries(channel, p.environmentId.value, query) { environmentBridge.currentHub()?.channel === channel }
+    } } }
+    unary(G.openEnvironmentFileLocally) { p, query -> daemon { admission.run { EnvironmentFileSystem.bind(environmentBridge.currentHub()?.channel, p.environmentId.value).openFileLocally(query) } } }
 
-    stream(G.turnErrors) { _, _ -> global.turnErrors() }
+    stream(G.turnErrors) { _, _ -> controls.observeTurnErrors() }
     stream(G.unifiedSessionCatalogNonce) { _, _ ->
         requireProjectionOperator()
-        global.unifiedSessionCatalogNonce()
+        admission.read { catalogNonce }
     }
     unary(G.readCatalog) { _, query ->
         requireProjectionOperator()
-        globalOutcome { global.readCatalog(query) }
+        globalOutcome { admission.run(cancelWithCaller = true) {
+            if (!query.isValid()) throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Invalid session catalog query.")
+            catalog.readCatalog(query)
+        } }
     }
     unary(G.readTabs) { _, query ->
         requireProjectionOperator()
-        globalOutcome { global.readTabs(query) }
+        globalOutcome { admission.run(cancelWithCaller = true) {
+            if (!query.isValid()) throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Expected at most 32 unique agent IDs.")
+            catalog.readTabs(query)
+        } }
     }
     unary(G.listTaskSessions) { _, b ->
         requireProjectionOperator()
-        globalOutcome { global.listTaskSessions(b) }
+        globalOutcome { admission.run(cancelWithCaller = true) {
+            requireIdleLimit(b.idleLimit)
+            catalog.tasks(b)
+        } }
     }
     unary(G.listSubagents) { p, query ->
         requireProjectionOperator()
-        globalOutcome { global.listSubagents(p.agentId, query) }
+        globalOutcome { admission.run(cancelWithCaller = true) {
+            requireIdleLimit(query.idleLimit)
+            catalog.subagents(p.agentId, query) ?: throw AgentNotFound()
+        } }
     }
 
     registerAccountAccessDomains()
 
-    stream(G.getFrontendSettingsFlow) { _, _ -> global.getFrontendSettingsFlow() }
+    stream(G.getFrontendSettingsFlow) { _, _ -> admission.read { unified.frontendSettings } }
     unary(G.compareAndSetFrontendSettings) { _, b ->
-        globalOutcome { global.compareAndSetFrontendSettings(b.expect, b.update) }
+        globalOutcome { admission.run { edits.compareAndSetFrontendSettings(b.expect, b.update) } }
     }
-    stream(G.getSettingsFlow) { _, _ -> global.getSettingsFlow() }
-    unary(G.compareAndSetSettings) { _, b -> globalOutcome { global.compareAndSetSettings(b.expect, b.update) } }
-    unary(G.reportFrontendError) { _, b -> global.reportFrontendError(b.message) }
+    stream(G.getSettingsFlow) { _, _ -> admission.read { unified.backendStore.settings } }
+    unary(G.compareAndSetSettings) { _, b -> globalOutcome { admission.run { edits.updateBackend(b.expect, b.update, providers, acp) } } }
+    unary(G.reportFrontendError) { _, b -> admission.run { environmentBridge.reportFrontendError(unified, b.message) } }
 
     // G89–G100: Providers Registry, Per-Provider Catalogs & Per-Provider Usage
-    stream(G.getProvidersFlow) { _, _ -> global.getProvidersFlow() }
-    unary(G.upsertApiKeyProvider) { _, b -> globalOutcome { global.upsertApiKeyProvider(b) } }
-    unary(G.updateProvider) { _, b -> globalOutcome { global.updateProvider(b) } }
-    unary(G.deleteProvider) { _, b -> globalOutcome { global.deleteProvider(b.providerId) } }
-    unary(G.testProviderConnection) { _, b -> globalOutcome { global.testProviderConnection(b.providerId) } }
-    stream(G.getProviderCatalogsFlow) { _, _ -> global.getProviderCatalogsFlow() }
+    stream(G.getProvidersFlow) { _, _ -> admission.read { providers.providersFlow } }
+    unary(G.upsertApiKeyProvider) { _, b -> globalOutcome { admission.run { providers.upsertApiKey(b) } } }
+    unary(G.updateProvider) { _, b -> globalOutcome { admission.run { providers.update(b) } } }
+    unary(G.deleteProvider) { _, b -> globalOutcome { admission.run { providers.delete(b.providerId) } } }
+    unary(G.testProviderConnection) { _, b -> globalOutcome { admission.run { providers.testConnection(b.providerId) } } }
+    stream(G.getProviderCatalogsFlow) { _, _ -> admission.read { providers.catalog.catalogsFlow } }
     unary(G.refreshProviderModelCatalog) { _, b ->
         if (b.providerId.isBlank()) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
-        globalOutcome { global.refreshProviderModelCatalog(b.providerId) }
+        globalOutcome { admission.run { providers.catalog.refreshModelCatalog(b.providerId) } }
     }
-    unary(G.getProviderAccountUsage) { p, _ -> globalOutcome { global.getProviderAccountUsage(p.providerId) } }
-    unary(G.refreshProviderAccountUsage) { p, _ -> globalOutcome { global.refreshProviderAccountUsage(p.providerId) } }
+    unary(G.getProviderAccountUsage) { p, _ -> globalOutcome { admission.run { providers.catalog.getProviderAccountUsage(p.providerId) } } }
+    unary(G.refreshProviderAccountUsage) { p, _ -> globalOutcome { admission.run { providers.catalog.refreshAccountUsage(p.providerId) } } }
     unary(G.consumeProviderUsageReset) { p, b ->
         if (b.creditId.isBlank()) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
-        globalOutcome { global.consumeProviderUsageReset(p.providerId, b.creditId) }
+        globalOutcome { admission.run { providers.catalog.consumeUsageReset(p.providerId, b.creditId) } }
     }
 
     // G102–G105: ACP Client Profiles
-    unary(G.listAcpClientConfigs) { _, _ -> global.listAcpClientConfigs() }
+    unary(G.listAcpClientConfigs) { _, _ -> admission.run { acp.listClientConfigs() } }
     unary(G.upsertAcpClientConfig) { _, b ->
         globalOutcome {
-            global.upsertAcpClientConfig(b.id, b.name, b.environmentId, b.command, b.args, b.defaults)
+            admission.run { acp.upsertChecked(b.id, b.name, b.environmentId, b.command, b.args, b.defaults) }
         }
     }
-    unary(G.deleteAcpClientConfig) { _, b -> globalOutcome { global.deleteAcpClientConfig(b.id) } }
+    unary(G.deleteAcpClientConfig) { _, b -> globalOutcome { admission.run { acp.deleteClientConfig(b.id) } } }
     unary(G.probeAcpClientConfigOptions) { _, b ->
-        globalOutcome { global.probeAcpClientConfigOptions(b.id, b.cwd) }
+        globalOutcome { admission.run { acp.probeChecked(b.id, b.cwd) } }
     }
-    unary(G.getAcpClientAccountUsage) { p, _ -> globalOutcome { global.getAcpClientAccountUsage(p.clientId) } }
+    unary(G.getAcpClientAccountUsage) { p, _ -> globalOutcome { admission.run(cancelWithCaller = true) { usage.readUsage(p.clientId) } } }
     unary(G.refreshAcpClientAccountUsage) { p, b ->
-        globalOutcome { global.refreshAcpClientAccountUsage(p.clientId, b.maxAgeSeconds) }
+        globalOutcome { admission.run { usage.refreshChecked(p.clientId, b.maxAgeSeconds) } }
     }
 
-    stream(G.getMcpServersFlow) { _, _ -> global.getMcpServersFlow() }
-    unary(G.reconnectMcpServer) { _, b -> globalOutcome { global.reconnectMcpServer(b.serverName) } }
-    unary(G.logoutMcpServer) { _, b -> globalOutcome { global.logoutMcpServer(b.serverName) } }
+    stream(G.getMcpServersFlow) { _, _ -> admission.read { edits.projectedMcpServersFlow } }
+    unary(G.reconnectMcpServer) { _, b -> globalOutcome { admission.run { mcp.reconnect(b.serverName) } } }
+    unary(G.logoutMcpServer) { _, b -> globalOutcome { admission.run { login.logout(b.serverName, oauthStore) } } }
 
-    stream(G.getEnvironmentsFlow) { _, _ -> global.getEnvironmentsFlow() }
-    unary(G.revokeEnvironment) { _, b -> global.revokeEnvironment(b.environmentId) }
-    unary(G.renameEnvironment) { _, b -> globalOutcome { global.renameEnvironment(b.environmentId, b.displayName) } }
+    stream(G.getEnvironmentsFlow) { _, _ -> admission.read { environmentBridge.getEnvironmentsFlow() } }
+    unary(G.revokeEnvironment) { _, b -> admission.run { connectStore.revoke(b.environmentId) } }
+    unary(G.renameEnvironment) { _, b -> globalOutcome { admission.run { connectStore.renameChecked(b.environmentId, b.displayName) } } }
     unary(G.createEnvironmentConnectCommand) { _, b -> globalOutcome { access.createEnvironmentConnectCommand(b) } }
-    unary(G.listEnvironmentShells) { p, _ -> globalOutcome { global.listEnvironmentShells(p.environmentId) } }
-    unary(G.upsertEnvironmentShell) { _, b -> globalOutcome { global.upsertEnvironmentShell(b) } }
-    unary(G.deleteEnvironmentShell) { _, b -> globalOutcome { global.deleteEnvironmentShell(b) } }
-    unary(G.refreshEnvironmentShells) { p, _ -> daemon { globalOutcome { global.refreshEnvironmentShells(p.environmentId) } } }
+    unary(G.listEnvironmentShells) { p, _ -> globalOutcome { admission.read { shells.list(p.environmentId) } } }
+    unary(G.upsertEnvironmentShell) { _, b -> globalOutcome { admission.run { shells.upsert(b) } } }
+    unary(G.deleteEnvironmentShell) { _, b -> globalOutcome { admission.run { shells.removeDerived(b) } } }
+    unary(G.refreshEnvironmentShells) { p, _ -> daemon { globalOutcome { admission.run { shells.refresh(p.environmentId) } } } }
     unary(G.spawnSession) { _, b -> globalOutcome { sessions.spawnSession(b) } }
 
-    unary(G.deleteSchedule) { _, b -> global.deleteSchedule(b.scheduleId) }
-    unary(G.listAllSchedules) { _, _ -> global.listAllSchedules() }
+    unary(G.deleteSchedule) { _, b -> admission.run { schedules.delete(b.scheduleId) } }
+    unary(G.listAllSchedules) { _, _ -> admission.read { schedules.listAll() } }
     unary(G.updateSchedule) { _, b ->
-        globalOutcome { global.updateSchedule(b.scheduleId, b.trigger, b.description, b.message, b.enabled) }
+        globalOutcome { admission.run { schedules.update(b.scheduleId, b.trigger, b.description, b.message, b.enabled) } }
     }
 
-    unary(G.forkAgentHistory) { p, b -> globalOutcome { sessions.forkAgentHistory(p.agentId, b) } }
+    unary(G.forkAgentHistory) { p, b -> globalOutcome { sessions.forkAgentHistory(p.agentId, b.untilExclusive, b.expectedCacheNonce) } }
     unary(G.deleteSession) { p, _ -> globalOutcome { sessions.deleteSession(p.rootAgentId) } }
     unary(G.archiveSession) { p, _ -> globalOutcome { sessions.archiveSession(p.rootAgentId) } }
     unary(G.unarchiveSession) { p, _ -> globalOutcome { sessions.unarchiveSession(p.rootAgentId) } }
@@ -238,3 +282,7 @@ internal fun classifyGlobalIllegalArgument(failure: IllegalArgumentException): T
         else -> failure
     }
 }
+
+private fun requireIdleLimit(limit: Int?) {
+        if (limit != null && limit < 0) throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Idle limit must not be negative.")
+    }

@@ -2,10 +2,10 @@
 
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
+import io.github.stream29.kodex.agentsession.AgentCommitPage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
-import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -20,7 +20,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.rpc.server.BackendAskReceipt
+import io.github.stream29.kodex.agentsession.BackendAskReceipt
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -97,18 +97,12 @@ internal data class CliAgentSnapshot(
 
 internal data class CliCompactionStatus(val receipt: IndexedAgentCommit? = null, val queued: Boolean = false)
 
-internal data class CliCommitPage(
-    val head: TimelineHead,
-    val range: IntRange,
-    val groups: List<List<IndexedAgentCommit>>,
-    val hasMore: Boolean,
-)
 
 /**
  * Decoupled server-side port backing `POST /cli` core commands and dynamic MCP dispatch.
  *
  * Implementations (wired by T20) delegate directly to stateless Agent/Session/Turn services,
- * [TerminalStore], atomic [ScheduleRepository], provider/ACP/MCP services, and settings stores.
+ * [TerminalStore], atomic [ScheduleService], provider/ACP/MCP services, and settings stores.
  * Account security mutations (password, passkeys, browser logout, device tokens) and plaintext
  * upstream provider credentials are deliberately absent from this contract.
  */
@@ -187,7 +181,7 @@ internal interface CliCoreBackend {
     suspend fun readAgentCommits(
         agentId: AgentId, types: Set<AgentCommitType>, from: Int, to: Int?,
         first: Int?, last: Int?, expectedEpoch: RevertClock?,
-    ): CliCommitPage
+    ): AgentCommitPage
     suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot
     suspend fun readAgentCwd(agentId: AgentId): AgentCwd? = readAgentSnapshot(agentId).settings.cwd
     suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange, resume: Boolean): TurnControlAccepted
