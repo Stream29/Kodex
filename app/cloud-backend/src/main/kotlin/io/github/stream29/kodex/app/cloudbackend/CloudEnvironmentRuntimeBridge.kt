@@ -25,7 +25,7 @@ import io.github.stream29.kodex.eventbus.contract.DynamicEventBody
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.eventbus.postgres.PostgresEventLedger
-import io.github.stream29.kodex.mcp.impl.RemoteStdioBinding
+import io.github.stream29.kodex.mcp.cloud.RemoteStdioBinding
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.terminal.TerminalService

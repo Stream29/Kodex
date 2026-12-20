@@ -1,4 +1,4 @@
-package io.github.stream29.kodex.mcp.impl
+package io.github.stream29.kodex.mcp.cloud
 
 import io.github.stream29.kodex.env.protocol.StdioMcpDispatchAdmission
 import io.github.stream29.kodex.env.protocol.RemoteCallState

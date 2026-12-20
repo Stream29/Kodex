@@ -1,8 +1,4 @@
-package io.github.stream29.kodex.mcp.impl
-
-import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
-import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
-import io.github.stream29.kodex.mcp.contract.ReservedMcpServerNames
+package io.github.stream29.kodex.mcp.contract
 
 /**
  * Validates complete proposals at the persistence boundary. Unlike draft

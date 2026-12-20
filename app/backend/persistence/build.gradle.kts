@@ -26,6 +26,7 @@ dependencies {
     api(project(":eventbus-contract"))
     api(project(":eventbus-postgres"))
     api(project(":mcp-backend"))
+    api(project(":mcp-cloud"))
     api(project(":provider"))
     api(project(":rpc-models"))
     api(project(":scheduler-contract"))

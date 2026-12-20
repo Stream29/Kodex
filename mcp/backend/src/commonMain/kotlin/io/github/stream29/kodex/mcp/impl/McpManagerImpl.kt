@@ -8,10 +8,13 @@ import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpManager
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
+import io.github.stream29.kodex.mcp.contract.McpOAuthLoginPreparer
+import io.github.stream29.kodex.mcp.contract.McpOAuthPendingContext
 import io.github.stream29.kodex.mcp.contract.McpOperationRejected
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
+import io.github.stream29.kodex.mcp.contract.PreparedMcpOAuthLogin
 import io.github.stream29.kodex.mcp.contract.projectMcpServers
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CancellationException

@@ -37,9 +37,6 @@ kotlin {
             implementation(libs.kotlinx.schema.json)
             implementation(libs.kotlinx.serialization.json)
         }
-        jvmMain.dependencies {
-            api(project(":environment-protocol"))
-        }
         linuxMain.dependencies {
             implementation(libs.bundles.ktor.client.linux.engines)
         }

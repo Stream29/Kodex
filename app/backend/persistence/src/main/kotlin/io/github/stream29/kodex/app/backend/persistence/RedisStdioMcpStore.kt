@@ -3,8 +3,8 @@ package io.github.stream29.kodex.app.backend.persistence
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.mcp.impl.StdioMcpSnapshot
-import io.github.stream29.kodex.mcp.impl.StdioMcpStore
+import io.github.stream29.kodex.mcp.cloud.StdioMcpSnapshot
+import io.github.stream29.kodex.mcp.cloud.StdioMcpStore
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable

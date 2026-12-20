@@ -63,9 +63,9 @@ import io.github.stream29.kodex.env.protocol.matchCwdEnvironment
 import io.github.stream29.kodex.env.protocol.parseQualifiedCwd
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
-import io.github.stream29.kodex.mcp.impl.McpLogin
+import io.github.stream29.kodex.mcp.cloud.RemoteMcpService
+import io.github.stream29.kodex.mcp.contract.McpLogin
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
-import io.github.stream29.kodex.mcp.impl.RemoteMcpService
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient

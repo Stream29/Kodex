@@ -12,7 +12,7 @@ import io.github.stream29.kodex.backend.http.globalRejection
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
-import io.github.stream29.kodex.mcp.impl.McpLogin
+import io.github.stream29.kodex.mcp.contract.McpLogin
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.provider.ProviderOAuth
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog

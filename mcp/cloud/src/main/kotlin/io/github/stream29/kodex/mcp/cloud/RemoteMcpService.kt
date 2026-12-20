@@ -1,12 +1,15 @@
-package io.github.stream29.kodex.mcp.impl
+package io.github.stream29.kodex.mcp.cloud
 
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
+import io.github.stream29.kodex.mcp.contract.McpRefreshCoordinator
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
+import io.github.stream29.kodex.mcp.contract.createMcpService
+import io.github.stream29.kodex.mcp.contract.validateMcpConfigurationUpdate
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
@@ -45,7 +48,7 @@ public class RemoteMcpService internal constructor(
 ) : McpService {
     private val httpSettings: StateFlow<McpSettings> = settings.map(::httpOnlySettings)
         .stateIn(scope, SharingStarted.Eagerly, httpOnlySettings(settings.value))
-    private val localHttpClients = scope.McpServiceImpl(
+    private val localHttpClients = scope.createMcpService(
         settings = httpSettings,
         configurationStore = store,
         tokenRefresher = refresher,

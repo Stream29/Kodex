@@ -82,11 +82,11 @@ import io.github.stream29.kodex.environment.host.runAgentWebSocketSession
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.mcp.cloud.RemoteMcpService
+import io.github.stream29.kodex.mcp.cloud.remoteMcpService
+import io.github.stream29.kodex.mcp.contract.McpLogin
 import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
-import io.github.stream29.kodex.mcp.impl.McpLogin
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
-import io.github.stream29.kodex.mcp.impl.RemoteMcpService
-import io.github.stream29.kodex.mcp.impl.remoteMcpService
 import io.github.stream29.kodex.openai.client.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient as LoginClient

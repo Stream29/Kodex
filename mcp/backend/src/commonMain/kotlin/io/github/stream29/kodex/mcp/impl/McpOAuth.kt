@@ -4,10 +4,14 @@ package io.github.stream29.kodex.mcp.impl
 
 import io.github.stream29.kodex.mcp.contract.McpOAuthClient
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
+import io.github.stream29.kodex.mcp.contract.McpOAuthLoginPreparer
+import io.github.stream29.kodex.mcp.contract.McpOAuthPendingContext
 import io.github.stream29.kodex.mcp.contract.McpOAuthTokenEndpointAuthMethod
 import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.mcp.contract.PreparedMcpOAuthLogin
+import io.github.stream29.kodex.mcp.contract.ResolvedOAuthMetadata
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import io.github.stream29.kodex.mcp.streamablehttp.McpStreamableHttpClient
 import io.github.stream29.kodex.mcp.pkceS256CodeChallenge

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.mcp.impl
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.mcp.contract.validateMcpConfigurationUpdate
 import kotlin.test.assertEquals
 
 val mcpRouteAdmissionTest by testSuite {

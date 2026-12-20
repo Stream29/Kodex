@@ -318,6 +318,7 @@ moduleTree("environment") {
 moduleTree("mcp") {
     module("contract")
     module("backend")
+    module("cloud")
 }
 
 moduleTree("openai") {
@@ -347,7 +348,9 @@ moduleTree("shell") {}
 moduleTree("terminal") {}
 
 moduleTree("tool") {
-    module("apply-patch")
+    moduleTree("apply-patch") {
+        module("backend")
+    }
     moduleTree("await-event") {
         module("backend")
     }
@@ -361,6 +364,7 @@ moduleTree("tool") {
     }
     moduleTree("spawn-terminal") {
         module("contract")
+        module("backend")
     }
 }
 

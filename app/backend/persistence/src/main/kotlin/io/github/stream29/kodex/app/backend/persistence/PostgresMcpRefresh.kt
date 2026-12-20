@@ -2,7 +2,7 @@ package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration.Initialized
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration.StreamableHttp
-import io.github.stream29.kodex.mcp.impl.McpRefreshCoordinator
+import io.github.stream29.kodex.mcp.contract.McpRefreshCoordinator
 import java.security.MessageDigest
 import java.sql.Connection
 import java.sql.Timestamp

@@ -4,8 +4,8 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.rejectBusiness
-import io.github.stream29.kodex.mcp.impl.McpLogin
-import io.github.stream29.kodex.mcp.impl.McpOAuthPendingContext
+import io.github.stream29.kodex.mcp.contract.McpLogin
+import io.github.stream29.kodex.mcp.contract.McpOAuthPendingContext
 import io.github.stream29.kodex.openai.OpenAiDeviceCodeChallenge
 import io.github.stream29.kodex.openai.OpenAiDeviceCodePoll
 import io.github.stream29.kodex.openai.OpenAiResult

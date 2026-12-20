@@ -29,7 +29,7 @@ import io.github.stream29.kodex.environment.host.InvalidEnvironmentConnectReques
 import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
 import io.github.stream29.kodex.eventbus.contract.DynamicEventException
 import io.github.stream29.kodex.mcp.contract.McpOperationRejected
-import io.github.stream29.kodex.mcp.impl.McpLogin
+import io.github.stream29.kodex.mcp.contract.McpLogin
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.provider.ProviderOAuth

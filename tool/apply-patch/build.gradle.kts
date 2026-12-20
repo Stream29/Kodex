@@ -19,9 +19,5 @@ kotlin {
             implementation(project(":agent-core-history"))
             implementation(project(":openai-json-codec"))
         }
-        jvmMain.dependencies {
-            api(project(":tool-core"))
-            api(project(":environment-host"))
-        }
     }
 }

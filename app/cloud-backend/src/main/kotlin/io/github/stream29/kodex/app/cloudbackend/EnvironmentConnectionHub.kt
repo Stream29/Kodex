@@ -32,8 +32,8 @@ import io.github.stream29.kodex.environment.host.InjectedEnvironment
 import io.github.stream29.kodex.environment.host.OnEnvironmentRevoked
 import io.github.stream29.kodex.environment.host.OnShellsDiscovered
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
-import io.github.stream29.kodex.mcp.impl.EnvironmentStdioMcpControl
-import io.github.stream29.kodex.mcp.impl.StdioMcpDirectory
+import io.github.stream29.kodex.mcp.cloud.EnvironmentStdioMcpControl
+import io.github.stream29.kodex.mcp.cloud.StdioMcpDirectory
 import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.shell.ShellProbePort
 import io.github.stream29.kodex.terminal.TerminalStore

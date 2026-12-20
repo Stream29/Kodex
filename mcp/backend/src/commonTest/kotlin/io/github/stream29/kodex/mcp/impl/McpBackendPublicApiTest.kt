@@ -3,6 +3,8 @@ package io.github.stream29.kodex.mcp.impl
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.mcp.contract.McpOAuthClient
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
+import io.github.stream29.kodex.mcp.contract.McpOAuthPendingContext
+import io.github.stream29.kodex.mcp.contract.ResolvedOAuthMetadata
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.test.assertEquals
