@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 /** Wake live readers after a durable write, without reporting a failed write if the wakeup fails. */
@@ -65,13 +66,17 @@ internal class RuntimeStreams(
 }
 
 /** Subscription readiness, reconnects and writes invalidate the durable head, even with no Redis snapshot. */
-internal fun Flow<Unit>.durableHeads(read: suspend () -> TimelineHead): Flow<TimelineHead> {
+internal fun Flow<Unit>.withPeriodicReconcile(interval: Duration = 30.seconds): Flow<Unit> {
+    if (interval.isInfinite()) return conflate()
     val reconcile = flow {
         while (true) {
             // Repair missed publications and out-of-band writes.
-            delay(30.seconds)
+            delay(interval)
             emit(Unit)
         }
     }
-    return merge(this, reconcile).conflate().map { read() }.distinctUntilChanged()
+    return merge(this, reconcile).conflate()
 }
+
+internal fun Flow<Unit>.durableHeads(read: suspend () -> TimelineHead): Flow<TimelineHead> =
+    withPeriodicReconcile().map { read() }.distinctUntilChanged()

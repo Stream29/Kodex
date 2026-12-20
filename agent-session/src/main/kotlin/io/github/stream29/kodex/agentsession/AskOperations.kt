@@ -27,6 +27,8 @@ import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 public data class BackendAskReceipt(
     public val agentId: AgentId,
@@ -106,15 +108,23 @@ public class AskOperations(
         }
 
     /** A settled question can survive a revert; observe the epoch in which it actually resolved. */
-    public suspend fun awaitAskUserAnswer(agentId: AgentId, askId: AskId, epoch: RevertClock): AskUserEntry {
+    public suspend fun awaitAskUserAnswer(
+        agentId: AgentId,
+        askId: AskId,
+        epoch: RevertClock,
+        reconcileInterval: Duration = 30.seconds,
+    ): AskUserEntry {
         suspend fun current(): AskUserEntry? {
             val (entries, clock) = readEntries(agentId)
             if (clock != epoch) unavailable()
             return (entries.firstOrNull { it.askId == askId } ?: unavailable()).takeUnless { it.isPending }
         }
-        readAskUserAtCurrentEpoch(agentId, askId) ?: unavailable()
-        return headBus.subscribeHead(agentId).onStart { emit(access.mutableStorage(agentId).currentHead()) }
-            .mapNotNull { current() }.first()
+        val (_, currentEpoch) = readAskUserAtCurrentEpoch(agentId, askId) ?: unavailable()
+        if (currentEpoch != epoch) unavailable()
+        return headBus.headInvalidations(agentId)
+            .withPeriodicReconcile(reconcileInterval)
+            .mapNotNull { current() }
+            .first()
     }
 
     private fun unavailable(): Nothing =

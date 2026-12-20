@@ -601,6 +601,19 @@ public class InMemoryTurnStore(
     override fun subscribeHead(agentId: AgentId): Flow<TimelineHead> =
         subscribe(agentId, AgentSlot::heads, AgentSlot::head)
 
+    override fun headInvalidations(agentId: AgentId): Flow<Unit> = flow {
+        val (topic, channel) = access {
+            val slot = slotFor(agentId)
+            slot.heads to slot.heads.subscribe(slot.head)
+        }
+        try {
+            emit(Unit)
+            for (ignored in channel) emit(Unit)
+        } finally {
+            synchronized(lock) { topic.unsubscribe(channel) }
+        }
+    }
+
     private fun <T : Any> subscribe(
         agentId: AgentId,
         topicOf: (AgentSlot) -> Topic<T>,

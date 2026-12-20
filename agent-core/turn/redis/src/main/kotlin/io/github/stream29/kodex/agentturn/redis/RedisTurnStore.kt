@@ -9,6 +9,7 @@ import io.github.stream29.kodex.utils.redis.RedisTlsConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.redactRedisUri
+import kotlinx.coroutines.flow.Flow
 
 private const val DEFAULT_DEDUP_TTL_MS: Long = 86_400_000L
 
@@ -34,6 +35,8 @@ public sealed interface RedisTurnStreamAppendResult {
  * Redis-backed [TurnStore]. The lease and FIFO format requires a drained old namespace at cutover.
  */
 public interface RedisTurnStoreHandle : TurnStore, TimelineHeadBus {
+    public override fun headInvalidations(agentId: AgentId): Flow<Unit>
+
     /** Best-effort cleanup only after durable deletion. Watchdog remains the crash fallback. */
     public suspend fun clearDeletedAgentWork(agentId: AgentId)
 
