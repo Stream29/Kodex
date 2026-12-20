@@ -36,7 +36,7 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
         )
         is RuntimeRunnerConfiguration.Gemini -> {
             val provider = state.providerOptions.firstOrNull { it.providerId == runner.providerId }
-            val storage = provider?.geminiStore?.let { if (it) " · Google storage on" else " · Google storage off" }.orEmpty()
+            val storage = provider?.geminiStore?.let { if (it) " (Google storage on)" else " (Google storage off)" }.orEmpty()
             if (runner.unavailableReason != null) "${runner.model.value} (unavailable)" else runner.model.value + storage
         }
         is RuntimeRunnerConfiguration.Unselected -> "Select provider"

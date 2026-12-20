@@ -13,7 +13,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.rpc.models.ActiveTextMaxChunkBytes
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalActiveLease
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalDetails
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalMaxRetainedBytes
@@ -73,6 +72,7 @@ private const val MinExpiryWakeupMs = 25L
 private const val IndexZsetExpiryPaddingMillis: Long = 60_000L
 private const val FrozenTicketRetentionMillis: Long = 24L * 60L * 60L * 1000L
 private const val ReapBatchSize: Long = 64L
+private const val TerminalFollowChunkBytes: Int = 16 * 1024
 
 private val TerminalOutboxJson: Json = Json {
     ignoreUnknownKeys = true
@@ -832,7 +832,7 @@ public class RedisEnvironmentTerminalStore(
             var cursor = offset
             var initialEmitted = false
             while (true) {
-                val (record, slice) = readOutput(ref, cursor, ActiveTextMaxChunkBytes.toUInt()).requireChunk()
+                val (record, slice) = readOutput(ref, cursor, TerminalFollowChunkBytes.toUInt()).requireChunk()
                 val lifecycle = record.summary.lifecycle
                 val advanced = slice.nextOffset > cursor
                 val done = lifecycle != TerminalLifecycle.Running && slice.nextOffset >= slice.totalByteCount

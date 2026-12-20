@@ -49,11 +49,14 @@ import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.update
 import java.sql.Connection
+import java.sql.PreparedStatement
+import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlin.time.toJavaInstant
+import kotlin.time.toKotlinInstant
 
 private data class WriteOutcome<out T>(
     val head: TimelineHead?,
@@ -143,6 +146,11 @@ public fun correlatedLatestCommitIndexExpression(): org.jetbrains.exposed.v1.cor
     )
 
 private val NonMainTrackWireTypes = CommitType.NonMainTrackCommitTypes.map { it.wireName }
+private val ProgressNoteLeafType: String = IndexEvent.NoSteer.ProgressNote.serializer().descriptor.serialName
+private val IndexEventNoSteerWireType: String = CommitType.IndexEventNoSteer.wireName
+private val OrdinaryIndexWireTypes: Array<String> =
+    (CommitType.IndexCommitTypes - CommitType.IndexEventNoSteer).map { it.wireName }.toTypedArray()
+private val WorkWireTypes: Array<String> = CommitType.WorkCommitTypes.map { it.wireName }.toTypedArray()
 private fun JdbcTransaction.readTimelineHeadFor(sqlAgentId: Int): TimelineHead =
     timelineHeadOrNull(sqlAgentId) ?: throw NoSuchElementException("Missing agent $sqlAgentId.")
 
@@ -1291,6 +1299,96 @@ private abstract class AgentReads(
         expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit> = readCommitGroups(range, types, limit, expectedRevertClock, SortOrder.DESC)
 
+    override suspend fun getFirstHistoryCommitsIn(
+        range: LongRange,
+        scope: HistoryProjectionScope,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> = readHistoryCommitGroups(range, scope, limit, expectedRevertClock, SortOrder.ASC)
+
+    override suspend fun getLastHistoryCommitsIn(
+        range: LongRange,
+        scope: HistoryProjectionScope,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> = readHistoryCommitGroups(range, scope, limit, expectedRevertClock, SortOrder.DESC)
+
+    private suspend fun readHistoryCommitGroups(
+        range: LongRange,
+        scope: HistoryProjectionScope,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+        groupOrder: SortOrder,
+    ): List<IndexedAgentCommit> {
+        require(limit >= 0) { "Limit $limit must be non-negative." }
+        val rawRows = read(expectedRevertClock) {
+            if (limit == 0 || range.isEmpty()) return@read emptyList()
+            require(range.first >= 0) { "Index lower bound ${range.first} must be non-negative." }
+            val upper = upperBound(range.last)
+            if (range.first > upper) return@read emptyList()
+            val jdbc = connection.connection as Connection
+            val sql = if (limit == Int.MAX_VALUE) {
+                """
+                SELECT c.commit_index, c.part_index, c.commit_type, c.payload, c.created_at
+                FROM agent_commits c
+                WHERE c.agent_id = ?
+                  AND c.commit_index BETWEEN ? AND ?
+                  AND ${scope.sqlPredicate("c")}
+                ORDER BY c.commit_index ASC, c.part_index ASC
+                """.trimIndent()
+            } else {
+                val direction = if (groupOrder == SortOrder.DESC) "DESC" else "ASC"
+                """
+                SELECT c.commit_index, c.part_index, c.commit_type, c.payload, c.created_at
+                FROM agent_commits c
+                WHERE c.agent_id = ?
+                  AND c.commit_index BETWEEN ? AND ?
+                  AND ${scope.sqlPredicate("c")}
+                  AND c.commit_index IN (
+                      SELECT DISTINCT g.commit_index
+                      FROM agent_commits g
+                      WHERE g.agent_id = ?
+                        AND g.commit_index BETWEEN ? AND ?
+                        AND ${scope.sqlPredicate("g")}
+                      ORDER BY g.commit_index $direction
+                      LIMIT ?
+                  )
+                ORDER BY c.commit_index ASC, c.part_index ASC
+                """.trimIndent()
+            }
+            jdbc.prepareStatement(sql).use { stmt ->
+                var idx = 1
+                stmt.setInt(idx++, sqlAgentId)
+                stmt.setLong(idx++, range.first)
+                stmt.setLong(idx++, upper)
+                idx = scope.bindPredicate(stmt, idx)
+                if (limit != Int.MAX_VALUE) {
+                    stmt.setInt(idx++, sqlAgentId)
+                    stmt.setLong(idx++, range.first)
+                    stmt.setLong(idx++, upper)
+                    idx = scope.bindPredicate(stmt, idx)
+                    stmt.setInt(idx, limit)
+                }
+                stmt.executeQuery().use { rs ->
+                    buildList {
+                        while (rs.next()) {
+                            add(
+                                RawIndexedCommitRow(
+                                    index = rs.getLong("commit_index"),
+                                    partIndex = rs.getInt("part_index"),
+                                    wireType = rs.getString("commit_type"),
+                                    payloadJson = rs.getString("payload"),
+                                    createdAt = rs.getObject("created_at", OffsetDateTime::class.java).toInstant().toKotlinInstant(),
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return decodeIndexedRows(rawRows)
+    }
+
     private suspend fun readCommitGroups(
         range: LongRange,
         types: Set<CommitType>,
@@ -1344,40 +1442,48 @@ private abstract class AgentReads(
         return read {
             val jdbc = connection.connection as Connection
             val sql = """
-                SELECT agg.first_idx, agg.last_idx, agg.item_count, agg.last_created_at
+                SELECT agg.first_idx, agg.last_idx, agg.item_count, agg.progress_note_count, agg.last_created_at
                 FROM unnest(?::int8[], ?::int8[]) WITH ORDINALITY AS r(start_idx, end_idx, ord)
                 CROSS JOIN LATERAL (
                     SELECT
                         MIN(c.commit_index) AS first_idx,
                         MAX(c.commit_index) AS last_idx,
-                        COUNT(*) AS item_count,
+                        COUNT(*) FILTER (WHERE c.commit_type = ANY(?::text[])) AS item_count,
+                        COUNT(*) FILTER (WHERE c.commit_type = ? AND c.payload->>'type' = ?) AS progress_note_count,
                         MAX(c.created_at) AS last_created_at
                     FROM agent_commits c
                     WHERE c.agent_id = ?
                       AND c.commit_index BETWEEN r.start_idx AND r.end_idx
-                      AND c.commit_type = ANY(?::text[])
+                      AND (c.commit_type = ANY(?::text[]) OR (c.commit_type = ? AND c.payload->>'type' = ?))
                 ) agg
                 ORDER BY r.ord ASC
             """.trimIndent()
             jdbc.prepareStatement(sql).use { stmt ->
                 stmt.setObject(1, LongArray(ranges.size) { ranges[it].startIndex })
                 stmt.setObject(2, LongArray(ranges.size) { upperBound(ranges[it].endIndex) })
-                stmt.setInt(3, sqlAgentId)
-                stmt.setObject(4, CommitType.WorkCommitTypes.map { it.wireName }.toTypedArray())
+                stmt.setObject(3, WorkWireTypes)
+                stmt.setString(4, IndexEventNoSteerWireType)
+                stmt.setString(5, ProgressNoteLeafType)
+                stmt.setInt(6, sqlAgentId)
+                stmt.setObject(7, WorkWireTypes)
+                stmt.setString(8, IndexEventNoSteerWireType)
+                stmt.setString(9, ProgressNoteLeafType)
                 stmt.executeQuery().use { rs ->
                     buildList(ranges.size) {
                         while (rs.next()) {
-                            val count = rs.getInt("item_count")
-                            if (count == 0) {
+                            val itemCount = rs.getInt("item_count")
+                            val progressNoteCount = rs.getInt("progress_note_count")
+                            if (itemCount == 0 && progressNoteCount == 0) {
                                 add(WorkIntervalSummary())
                             } else {
-                                val ts = rs.getTimestamp("last_created_at")?.toInstant()
+                                val ts = rs.getObject("last_created_at", OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant()
                                 add(
                                     WorkIntervalSummary(
                                         firstIndex = rs.getLong("first_idx"),
                                         lastIndex = rs.getLong("last_idx"),
-                                        itemCount = count,
-                                        lastCreatedAt = ts?.let { Instant.fromEpochSeconds(it.epochSecond, it.nano) },
+                                        itemCount = itemCount,
+                                        lastCreatedAt = ts,
+                                        progressNoteCount = progressNoteCount,
                                     ),
                                 )
                             }
@@ -1387,6 +1493,36 @@ private abstract class AgentReads(
             }
         }
     }
+}
+
+private fun HistoryProjectionScope.sqlPredicate(alias: String): String = when (this) {
+    HistoryProjectionScope.OuterAnchors ->
+        "($alias.commit_type = ANY(?::text[]) OR ($alias.commit_type = ? AND $alias.payload->>'type' <> ?))"
+    HistoryProjectionScope.ProgressNotes ->
+        "($alias.commit_type = ? AND $alias.payload->>'type' = ?)"
+    HistoryProjectionScope.WorkSpan ->
+        "($alias.commit_type = ANY(?::text[]) OR ($alias.commit_type = ? AND $alias.payload->>'type' = ?))"
+}
+
+private fun HistoryProjectionScope.bindPredicate(stmt: PreparedStatement, startIndex: Int): Int {
+    var idx = startIndex
+    when (this) {
+        HistoryProjectionScope.OuterAnchors -> {
+            stmt.setObject(idx++, OrdinaryIndexWireTypes)
+            stmt.setString(idx++, IndexEventNoSteerWireType)
+            stmt.setString(idx++, ProgressNoteLeafType)
+        }
+        HistoryProjectionScope.ProgressNotes -> {
+            stmt.setString(idx++, IndexEventNoSteerWireType)
+            stmt.setString(idx++, ProgressNoteLeafType)
+        }
+        HistoryProjectionScope.WorkSpan -> {
+            stmt.setObject(idx++, WorkWireTypes)
+            stmt.setString(idx++, IndexEventNoSteerWireType)
+            stmt.setString(idx++, ProgressNoteLeafType)
+        }
+    }
+    return idx
 }
 
 private fun commitFilter(agentId: Int, range: LongRange, types: Set<CommitType>): Op<Boolean> {

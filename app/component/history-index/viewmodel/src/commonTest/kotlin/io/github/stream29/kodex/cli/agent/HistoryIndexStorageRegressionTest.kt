@@ -12,32 +12,52 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ManualCompactionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexDependencies
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
+import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
+import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
+import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
+import io.github.stream29.kodex.cli.history.AgentHistorySource
+import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
 import io.github.stream29.kodex.history.testing.HistoryTestStorage
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryKind
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -106,6 +126,32 @@ val historyIndexProjectionTest by testSuite {
         }
     }
 
+    test("ask history index titles omit U+00B7 separators") {
+        val storage = HistoryTestStorage(testIndexSettings("ask-titles"))
+        val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Confirm", "Proceed?")))
+        val response = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("yes"))))
+        val subagentAskIndex = storage.commit(
+            StableSubagentAskEvent(childAgentId = AgentId(9), askId = AskId(4), expectedEpoch = RevertClock(0)),
+        )
+        val answeredAskIndex = storage.commit(
+            StableAskUserEvent(askId = AskId(5), arguments = args, response = response),
+        )
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val model = storageIndex(storage, scope)
+        try {
+            val window = model.awaitIndexes(listOf(subagentAskIndex, answeredAskIndex))
+            val subagentTitle = assertNotNull(window.entryAtOrNull(subagentAskIndex)?.detail?.titleOverride)
+            val answeredTitle = assertNotNull(window.entryAtOrNull(answeredAskIndex)?.detail?.titleOverride)
+            assertEquals("Ask 9:4 (from subagent)", subagentTitle)
+            assertEquals("Ask 1:5 (answered)", answeredTitle)
+            assertFalse('\u00b7' in subagentTitle)
+            assertFalse('\u00b7' in answeredTitle)
+        } finally {
+            model.close()
+            scope.cancelAndJoin()
+        }
+    }
+
     test("index pages retain every partIndex and Go to forwards the selected storage row") {
         val storage = HistoryTestStorage(testIndexSettings("grouped"))
         repeat(70) { storage.commit(StableUserMessage(listOf(ContentItem.InputText("row $it")))) }
@@ -134,6 +180,96 @@ val historyIndexProjectionTest by testSuite {
             assertEquals(70, replacement.entriesAt(group).size)
         } finally {
             model.close()
+            scope.cancelAndJoin()
+        }
+    }
+
+    test("checking out sealed and collapsed open progress notes expands only the outer work group and scrolls to the heading") {
+        val storage = HistoryTestStorage(testIndexSettings("progress-jump"))
+        val work = StableWebSearchCall(ResponseItem.WebSearchCall(status = "completed"))
+        val u1 = storage.commit(StableUserMessage(listOf(ContentItem.InputText("turn 1"))))
+        storage.commit(work)
+        val sealedNote = storage.appendMessageCommit("sealed progress heading")
+        val sealedWork = storage.commit(work)
+        val a1 = storage.commit(AssistantMessage.Final(listOf(ContentItem.OutputText("done 1"))))
+        val u2 = storage.commit(StableUserMessage(listOf(ContentItem.InputText("turn 2"))))
+        val openNote1 = storage.appendMessageCommit("open folded heading")
+        val openWork1 = storage.commit(work)
+        val openNote2 = storage.appendMessageCommit("open latest heading")
+
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val historyScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val historyModel = createAgentHistoryViewModel(
+            AgentHistorySource(storage.projection),
+            historyScope,
+            MutableStateFlow(false),
+        )
+        val indexModel = createHistoryIndexViewModel(
+            object : HistoryIndexDependencies {
+                override val projection = storage.projection
+                override fun requestScrollToStorageIndex(index: Long) = historyModel.requestScrollToStorageIndex(index)
+                override fun requestScrollToStorageRow(index: Long, partIndex: Int) =
+                    historyModel.requestScrollToRow(HistoryRowKey(index, partIndex))
+            },
+            scope,
+        )
+        try {
+            withContext(Dispatchers.Default) {
+                withTimeout(5.seconds) {
+                    historyModel.loadState.first { it == AgentHistoryLoadState.Ready }
+                    val indexWindow = indexModel.awaitIndexes(listOf(u1, sealedNote.commitIndex, a1, u2, openNote1.commitIndex, openNote2.commitIndex))
+                    assertEquals(HistoryIndexEntryKind.ProgressNote, indexWindow.entryAtOrNull(sealedNote.commitIndex)?.kind)
+                    assertEquals(HistoryIndexEntryKind.ProgressNote, indexWindow.entryAtOrNull(openNote1.commitIndex)?.kind)
+
+                    // 1. Check out sealed ProgressNote: expands outer WorkGroup once without expanding inner work.
+                    assertTrue(indexModel.checkOut(indexWindow.generation, sealedNote.commitIndex, sealedNote.partIndex))
+                    val sealedEffect = assertNotNull(historyModel.pendingScrollEffect.first { it != null })
+                    val sealedTarget = assertIs<ProgressNoteHistoryItemViewModel>(
+                        assertIs<HistoryScrollTarget.Item>(sealedEffect.target).item,
+                    )
+                    assertEquals(sealedNote.commitIndex, sealedTarget.commitIndex)
+                    assertIs<ProgressNoteHistoryItemState.Collapsed>(sealedTarget.state.value)
+                    val windowAfterSealedJump = historyModel.historyItems.value
+                    val sealedPos = (0 until windowAfterSealedJump.size).first {
+                        windowAfterSealedJump.keyAt(it) == HistoryRowKey(sealedNote.commitIndex, sealedNote.partIndex)
+                    }
+                    assertEquals(1, windowAfterSealedJump.nestingDepthAt(sealedPos))
+                    assertFalse((0 until windowAfterSealedJump.size).any {
+                        windowAfterSealedJump.keyAt(it) == HistoryRowKey(sealedWork, 0)
+                    })
+                    historyModel.acknowledgeScrollEffect(sealedEffect)
+
+                    // 2. Collapse open WorkGroup, then check out open folded ProgressNote: auto-expands open WorkGroup only.
+                    val openGroup = List(windowAfterSealedJump.size) { windowAfterSealedJump.peek(it) }
+                        .filterIsInstance<WorkGroupHistoryItemViewModel>()
+                        .first { it.state.value is WorkGroupHistoryItemState.Open }
+                    openGroup.collapse()
+                    historyModel.historyItems.first { w ->
+                        (0 until w.size).none { w.keyAt(it) == HistoryRowKey(openNote1.commitIndex, openNote1.partIndex) }
+                    }
+                    assertTrue(indexModel.checkOut(indexWindow.generation, openNote1.commitIndex, openNote1.partIndex))
+                    val openEffect = assertNotNull(historyModel.pendingScrollEffect.first { it != null })
+                    val openTarget = assertIs<ProgressNoteHistoryItemViewModel>(
+                        assertIs<HistoryScrollTarget.Item>(openEffect.target).item,
+                    )
+                    assertEquals(openNote1.commitIndex, openTarget.commitIndex)
+                    assertIs<ProgressNoteHistoryItemState.Collapsed>(openTarget.state.value)
+                    assertTrue((openGroup.state.value as WorkGroupHistoryItemState.Open).expanded)
+                    val windowAfterOpenJump = historyModel.historyItems.value
+                    val openPos = (0 until windowAfterOpenJump.size).first {
+                        windowAfterOpenJump.keyAt(it) == HistoryRowKey(openNote1.commitIndex, openNote1.partIndex)
+                    }
+                    assertEquals(1, windowAfterOpenJump.nestingDepthAt(openPos))
+                    assertFalse((0 until windowAfterOpenJump.size).any {
+                        windowAfterOpenJump.keyAt(it) == HistoryRowKey(openWork1, 0)
+                    })
+                    historyModel.acknowledgeScrollEffect(openEffect)
+                }
+            }
+        } finally {
+            indexModel.close()
+            historyModel.close()
+            historyScope.cancelAndJoin()
             scope.cancelAndJoin()
         }
     }

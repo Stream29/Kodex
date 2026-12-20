@@ -41,7 +41,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import io.github.stream29.kodex.app.history.contract.*
 import io.github.stream29.kodex.app.history.contract.item.*
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.cli.history.*
 import io.github.stream29.kodex.cli.app.ApplicationHistoryMenuPlacement
 import kotlinx.coroutines.flow.first
@@ -101,7 +100,7 @@ internal fun ComposeHistoryViewState.canToggleStoredMarkdown(
 ): Boolean {
     if (owner !== model || mount == null || !model.contains(generation, index)) return false
     val message = item as? MessageHistoryItemViewModel ?: return false
-    if (message.index != index || (message.state.value as? MessageHistoryItemState.Ready)?.event !is AssistantMessage) return false
+    if (message.index != index || message.message !is HistoryMessageEvent.Assistant) return false
     val current = model.currentWindow()
     return current.generation == generation && (0 until current.size).any { current.peek(it) === item }
 }
@@ -407,8 +406,7 @@ private class ComposeHistoryListRenderer(
     }
     @Composable override fun StoredItem(item: HistoryItemViewModel, generation: Long) {
         val message = item as? MessageHistoryItemViewModel
-        val messageState = message?.state?.collectAsState()?.value
-        val displayable = (messageState as? MessageHistoryItemState.Ready)?.event is AssistantMessage
+        val displayable = message?.message is HistoryMessageEvent.Assistant
         val callback = if (menu.value == null || (!editable.value && !displayable)) null else { child: HistoryItemViewModel, index: Long, placement: ApplicationHistoryMenuPlacement ->
             menu.value?.invoke(generation, index, child, placement)
             Unit
@@ -581,12 +579,11 @@ private class ComposeHistoryListScope(
             val current = window[pos]
             // In reverseLayout, index pos + 1 is the immediately preceding older committed item.
             val older = if (pos + 1 < window.size) window.peek(pos + 1) else null
-            val olderIsAssistant = ((older as? MessageHistoryItemViewModel)?.state?.collectAsState()?.value as? MessageHistoryItemState.Ready)?.event is AssistantMessage
+            val olderIsAssistant = (older as? MessageHistoryItemViewModel)?.message is HistoryMessageEvent.Assistant
             val depth = window.nestingDepthAt(pos)
             CompositionLocalProvider(
                 LocalSuppressAssistantHeading provides olderIsAssistant,
                 LocalHistoryNestingDepth provides depth,
-                LocalHistoryOpenCommitRow provides (depth > 0),
             ) {
                 val key = CommittedRowKey(window.generation, window.keyAt(pos))
                 Box(Modifier.onFocusChanged {

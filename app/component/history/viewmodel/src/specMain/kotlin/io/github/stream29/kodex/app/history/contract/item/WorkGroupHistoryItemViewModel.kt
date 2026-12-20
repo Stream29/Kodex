@@ -8,32 +8,60 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
 
 /**
- * One sealed span of work items.
+ * One span of work items and progress notes (either sealed by an outer anchor or currently open).
  *
- * The collapsed form retains only its sparse storage range, count, and collapsed state. Concrete
- * nested child ViewModels exist only in [WorkGroupHistoryItemState.Expanded].
+ * A collapsed sealed group retains only its sparse storage range, counts, and collapsed state.
+ * Concrete nested child ViewModels exist only in [WorkGroupHistoryItemState.Expanded].
+ * An unsealed open group uses [WorkGroupHistoryItemState.Open] and projects its children as
+ * virtualized window rows in [io.github.stream29.kodex.app.history.contract.HistoryItemWindow].
  */
 public interface WorkGroupHistoryItemViewModel : HistoryItemViewModel {
     /** Non-empty sparse storage span covered by this group, with a positive first index. */
     public val indexRange: LongRange
 
-    /** Number of work items. */
+    /** Number of work items, including those nested under progress notes. */
     public val itemCount: Int
+
+    /** Number of progress notes contained in this group. */
+    public val progressNoteCount: Int get() = 0
 
     public val state: StateFlow<WorkGroupHistoryItemState>
 
-    /** Requests `Collapsed|Failed -> Expanding -> Expanded`; all other states are unchanged. */
+    /** Requests `Collapsed|Failed -> Expanding -> Expanded`, or expands a collapsed open group. */
     public fun expand()
 
     /**
-     * Releases nested child ViewModels via `Expanding|Expanded|Failed -> Collapsed`. Collapsing
-     * [WorkGroupHistoryItemState.Expanding] also cancels its loading Job.
+     * Releases nested child ViewModels via `Expanding|Expanded|Failed -> Collapsed`, or collapses
+     * an expanded open group. Collapsing [WorkGroupHistoryItemState.Expanding] also cancels its loading Job.
      */
     public fun collapse()
 }
 
-/** Complete state machine for one folded work group. */
+/** Complete state machine for one folded or open work group. */
 public sealed interface WorkGroupHistoryItemState {
+    /**
+     * An unsealed outer work group whose children are projected as virtualized window rows,
+     * not retained inside [Expanded.children]. Defaults to expanded and can be collapsed or expanded.
+     * @throws IllegalArgumentException if counts are negative, all counts are zero, or [elapsed] is negative or infinite.
+     */
+    public data class Open(
+        public val expanded: Boolean = true,
+        public val committedWorkCount: Int = 0,
+        public val pendingWorkCount: Int = 0,
+        public val progressNoteCount: Int = 0,
+        public val elapsed: Duration = Duration.ZERO,
+    ) : WorkGroupHistoryItemState {
+        init {
+            require(committedWorkCount >= 0 && pendingWorkCount >= 0 && progressNoteCount >= 0) {
+                "Invalid open work group counts: committed=$committedWorkCount, pending=$pendingWorkCount, notes=$progressNoteCount."
+            }
+            require(committedWorkCount > 0 || pendingWorkCount > 0 || progressNoteCount > 0) {
+                "An open work group must cover at least one work item or progress note."
+            }
+            requireHistoryItemElapsed(elapsed)
+        }
+    }
+
     /**
      * Only [WorkGroupHistoryItemViewModel.indexRange], item count, and this state are retained.
      * @throws IllegalArgumentException if [elapsed] is negative or infinite.
@@ -60,7 +88,7 @@ public sealed interface WorkGroupHistoryItemState {
     }
 
     /**
-     * Work items, newest first, retained until collapse.
+     * Bare work items and [ProgressNoteHistoryItemViewModel]s, newest first, retained until collapse.
      * @throws IllegalArgumentException if [children] is empty or not strictly newest-first, or
      * [elapsed] is negative or infinite.
      */

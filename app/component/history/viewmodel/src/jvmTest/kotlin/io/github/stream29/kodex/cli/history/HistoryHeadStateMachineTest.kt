@@ -4,6 +4,7 @@ import de.infix.testBalloon.framework.core.TestSuiteScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
@@ -21,9 +22,11 @@ import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
-import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.HistoryMessageEvent
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import io.github.stream29.kodex.history.testing.InMemoryHistoryProjectionPort
 import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
@@ -143,6 +146,20 @@ val historyHeadStateMachineTest by testSuite {
                 HistoryHeadAction.PageNewer,
                 HistoryHeadAction.SetFollowsLatest(follow = true),
             ),
+            "open-progress-notes-fold-seal-and-revert" to listOf(
+                HistoryHeadAction.AppendUser(label = "prompt", sparseMetaBefore = 0),
+                HistoryHeadAction.AppendWork(count = 1, labelPrefix = "lead"),
+                HistoryHeadAction.AppendProgressNote(message = "step-1"),
+                HistoryHeadAction.AppendWork(count = 2, labelPrefix = "s1"),
+                HistoryHeadAction.AppendProgressNote(message = "step-2"),
+                HistoryHeadAction.AppendWork(count = 1, labelPrefix = "s2"),
+                HistoryHeadAction.AppendAssistantFinal(label = "done-1"),
+                HistoryHeadAction.AppendProgressNote(message = "step-3"),
+                HistoryHeadAction.AppendWork(count = 2, labelPrefix = "s3"),
+                HistoryHeadAction.RevertByFraction(keepNumerator = 2, keepDenominator = 3),
+                HistoryHeadAction.AppendProgressNote(message = "step-4"),
+                HistoryHeadAction.AppendAssistantFinal(label = "done-2"),
+            ),
             "revert-to-empty-and-regrow-timeline" to listOf(
                 HistoryHeadAction.AppendUser(label = "first", sparseMetaBefore = 1),
                 HistoryHeadAction.AppendAssistantFinal(label = "reply"),
@@ -160,6 +177,7 @@ private sealed interface HistoryHeadAction {
     data class AppendUser(val label: String, val sparseMetaBefore: Int) : HistoryHeadAction
     data class AppendMultiPart(val count: Int, val labelPrefix: String) : HistoryHeadAction
     data class AppendWork(val count: Int, val labelPrefix: String) : HistoryHeadAction
+    data class AppendProgressNote(val message: String) : HistoryHeadAction
     data class AppendAssistantFinal(val label: String) : HistoryHeadAction
     data class AppendBatch(val count: Int, val sparseStride: Int, val labelPrefix: String) : HistoryHeadAction
     data class SetFollowsLatest(val follow: Boolean) : HistoryHeadAction
@@ -182,15 +200,34 @@ private sealed interface RefCommit {
     data class User(val text: String) : RefCommit
     data class AssistantFinal(val text: String) : RefCommit
     data class WorkTool(val callId: String) : RefCommit
+    data class ProgressNote(val message: String) : RefCommit
     data object InvisibleMeta : RefCommit
 }
 
 private sealed interface RefRow {
     val key: HistoryRowKey
+    val depth: Int
 
-    data class Message(override val key: HistoryRowKey, val isUser: Boolean, val text: String) : RefRow
-    data class OpenTool(override val key: HistoryRowKey, val callId: String) : RefRow
-    data class WorkGroup(override val key: HistoryRowKey, val itemCount: Int) : RefRow
+    data class Message(override val key: HistoryRowKey, val isUser: Boolean, val text: String) : RefRow {
+        override val depth: Int = 0
+    }
+    data class ProgressNote(
+        override val key: HistoryRowKey,
+        val message: String,
+        val workItemCount: Int,
+        val isOpen: Boolean,
+    ) : RefRow {
+        override val depth: Int = 1
+    }
+    data class OpenTool(override val key: HistoryRowKey, val callId: String, override val depth: Int) : RefRow
+    data class WorkGroup(
+        override val key: HistoryRowKey,
+        val itemCount: Int,
+        val progressNoteCount: Int,
+        val isOpen: Boolean,
+    ) : RefRow {
+        override val depth: Int = 0
+    }
 }
 
 private data class HistoryHeadObservation(
@@ -226,29 +263,99 @@ private class HistoryHeadReferenceModel {
         val latestAnchorIndex = groups.indexOfLast { group ->
             group.any { it is RefCommit.User || it is RefCommit.AssistantFinal }
         }
+        val sealedThrough = if (latestAnchorIndex >= 0) latestAnchorIndex + 1L else 0L
         val ascending = mutableListOf<RefRow>()
         var sealedWorkCount = 0
-        for ((commitIndex, group) in groups.withIndex()) {
+        var sealedNoteCount = 0
+        for (commitIndex in 0..latestAnchorIndex) {
+            val group = groups[commitIndex]
             val hasAnchor = group.any { it is RefCommit.User || it is RefCommit.AssistantFinal }
             if (hasAnchor) {
                 sealedWorkCount += group.count { it is RefCommit.WorkTool }
-                if (sealedWorkCount > 0) {
-                    ascending += RefRow.WorkGroup(HistoryRowKey(commitIndex + 1L, -1), sealedWorkCount)
+                sealedNoteCount += group.count { it is RefCommit.ProgressNote }
+                if (sealedWorkCount > 0 || sealedNoteCount > 0) {
+                    ascending += RefRow.WorkGroup(
+                        HistoryRowKey(commitIndex + 1L, -1),
+                        sealedWorkCount,
+                        sealedNoteCount,
+                        isOpen = false,
+                    )
                     sealedWorkCount = 0
+                    sealedNoteCount = 0
                 }
                 for ((partIndex, commit) in group.withIndex()) {
                     when (commit) {
                         is RefCommit.User -> ascending += RefRow.Message(HistoryRowKey(commitIndex + 1L, partIndex), true, commit.text)
                         is RefCommit.AssistantFinal -> ascending += RefRow.Message(HistoryRowKey(commitIndex + 1L, partIndex), false, commit.text)
-                        is RefCommit.WorkTool, RefCommit.InvisibleMeta -> Unit
+                        is RefCommit.WorkTool, is RefCommit.ProgressNote, RefCommit.InvisibleMeta -> Unit
                     }
                 }
-            } else if (commitIndex <= latestAnchorIndex) {
-                sealedWorkCount += group.count { it is RefCommit.WorkTool }
             } else {
-                for ((partIndex, commit) in group.withIndex()) {
-                    if (commit is RefCommit.WorkTool) {
-                        ascending += RefRow.OpenTool(HistoryRowKey(commitIndex + 1L, partIndex), commit.callId)
+                sealedWorkCount += group.count { it is RefCommit.WorkTool }
+                sealedNoteCount += group.count { it is RefCommit.ProgressNote }
+            }
+        }
+        val openStart = latestAnchorIndex + 1
+        if (openStart < groups.size) {
+            var openWorkCount = 0
+            var openNoteCount = 0
+            var lastOpenNoteIndex = -1
+            for (commitIndex in openStart until groups.size) {
+                for (commit in groups[commitIndex]) {
+                    when (commit) {
+                        is RefCommit.WorkTool -> openWorkCount++
+                        is RefCommit.ProgressNote -> {
+                            openNoteCount++
+                            lastOpenNoteIndex = commitIndex
+                        }
+                        is RefCommit.User, is RefCommit.AssistantFinal, RefCommit.InvisibleMeta -> Unit
+                    }
+                }
+            }
+            if (openWorkCount > 0 || openNoteCount > 0) {
+                ascending += RefRow.WorkGroup(
+                    HistoryRowKey(sealedThrough + 1L, -1),
+                    openWorkCount,
+                    openNoteCount,
+                    isOpen = true,
+                )
+                var pendingNoteKey: HistoryRowKey? = null
+                var pendingNoteMessage: String? = null
+                var pendingNoteWorkCount = 0
+                for (commitIndex in openStart until groups.size) {
+                    for ((partIndex, commit) in groups[commitIndex].withIndex()) {
+                        val key = HistoryRowKey(commitIndex + 1L, partIndex)
+                        when (commit) {
+                            is RefCommit.ProgressNote -> {
+                                if (pendingNoteKey != null) {
+                                    ascending += RefRow.ProgressNote(
+                                        pendingNoteKey,
+                                        checkNotNull(pendingNoteMessage),
+                                        pendingNoteWorkCount,
+                                        isOpen = false,
+                                    )
+                                }
+                                if (commitIndex == lastOpenNoteIndex) {
+                                    pendingNoteKey = null
+                                    pendingNoteMessage = null
+                                    pendingNoteWorkCount = 0
+                                    ascending += RefRow.ProgressNote(key, commit.message, workItemCount = 0, isOpen = true)
+                                } else {
+                                    pendingNoteKey = key
+                                    pendingNoteMessage = commit.message
+                                    pendingNoteWorkCount = 0
+                                }
+                            }
+                            is RefCommit.WorkTool -> {
+                                if (pendingNoteKey != null) {
+                                    pendingNoteWorkCount++
+                                } else {
+                                    val depth = if (lastOpenNoteIndex >= 0 && commitIndex > lastOpenNoteIndex) 2 else 1
+                                    ascending += RefRow.OpenTool(key, commit.callId, depth)
+                                }
+                            }
+                            is RefCommit.User, is RefCommit.AssistantFinal, RefCommit.InvisibleMeta -> Unit
+                        }
                     }
                 }
             }
@@ -278,6 +385,13 @@ private class HistoryHeadReferenceModel {
                 repeat(action.count) { i ->
                     groups += listOf(RefCommit.WorkTool("${action.labelPrefix}-$i"))
                 }
+                if (!followsLatest && hadRows) {
+                    mustBeAtNewest = false
+                }
+            }
+            is HistoryHeadAction.AppendProgressNote -> {
+                val hadRows = fullVisibleRows().isNotEmpty()
+                groups += listOf(RefCommit.ProgressNote(action.message))
                 if (!followsLatest && hadRows) {
                     mustBeAtNewest = false
                 }
@@ -625,6 +739,13 @@ private class HistoryHeadSut(
                 storage.appendGroups(batches)
                 awaitRefreshSettled(prev, newIndex)
             }
+            is HistoryHeadAction.AppendProgressNote -> {
+                val prev = model.historyItems.value
+                lastSupersededWindow = prev
+                val newIndex = storage.head.value.headIndex + 1
+                storage.appendGroups(listOf(listOf(IndexEvent.NoSteer.ProgressNote(action.message))))
+                awaitRefreshSettled(prev, newIndex)
+            }
             is HistoryHeadAction.AppendMultiPart -> {
                 val prev = model.historyItems.value
                 lastSupersededWindow = prev
@@ -915,20 +1036,24 @@ private suspend fun assertContiguousProjectionAndEdgeFlags(model: HistoryHeadRef
 
     for (i in 0 until window.size) {
         val item = window.peek(i)
-        when (val ref = expectedFull[start + i]) {
+        val ref = expectedFull[start + i]
+        assertEquals(ref.depth, window.nestingDepthAt(i), "Nesting depth mismatch at $i (${ref.key}).")
+        when (ref) {
             is RefRow.Message -> {
                 val msg = assertNotNull(item as? MessageHistoryItemViewModel, "Expected Message row at $i, got $item")
                 assertEquals(ref.key.commitIndex, msg.index)
-                val ready = assertNotNull(
-                    msg.state.value as? MessageHistoryItemState.Ready,
-                    "Expected Ready state for message at ${ref.key}, got ${msg.state.value}",
-                )
-                val actualText = when (val ev = ready.event) {
-                    is StableUserMessage -> (ev.content.single() as ContentItem.InputText).text
-                    is AssistantMessage -> (ev.content.single() as ContentItem.OutputText).text
+                val actualText = when (val ev = msg.message) {
+                    is HistoryMessageEvent.User -> (ev.commit.content.single() as ContentItem.InputText).text
+                    is HistoryMessageEvent.Assistant -> (ev.commit.content.single() as ContentItem.OutputText).text
                     else -> error("Unexpected message event: $ev")
                 }
                 assertEquals(ref.text, actualText, "Message content at ${ref.key} must match reference projection.")
+            }
+            is RefRow.ProgressNote -> {
+                val note = assertNotNull(item as? ProgressNoteHistoryItemViewModel, "Expected ProgressNote row at $i, got $item")
+                assertEquals(ref.key.commitIndex, note.commitIndex)
+                assertEquals(ref.message, note.message)
+                assertEquals(ref.workItemCount, note.workItemCount)
             }
             is RefRow.OpenTool -> {
                 val tool = assertNotNull(item as? ToolHistoryItemViewModel, "Expected Tool row at $i, got $item")
@@ -936,7 +1061,14 @@ private suspend fun assertContiguousProjectionAndEdgeFlags(model: HistoryHeadRef
             }
             is RefRow.WorkGroup -> {
                 val group = assertNotNull(item as? WorkGroupHistoryItemViewModel, "Expected WorkGroup row at $i, got $item")
-                assertEquals(ref.itemCount, group.itemCount, "WorkGroup itemCount must match reference count.")
+                assertEquals(ref.isOpen, group.state.value is WorkGroupHistoryItemState.Open, "WorkGroup open state mismatch at $i.")
+                if (!ref.isOpen || !window.hasNewer) {
+                    assertEquals(ref.itemCount, group.itemCount, "WorkGroup itemCount must match reference count.")
+                    assertEquals(ref.progressNoteCount, group.progressNoteCount, "WorkGroup progressNoteCount must match reference count.")
+                } else {
+                    assertTrue(group.itemCount <= ref.itemCount, "Partial open WorkGroup itemCount ${group.itemCount} exceeded ${ref.itemCount}.")
+                    assertTrue(group.progressNoteCount <= ref.progressNoteCount, "Partial open WorkGroup noteCount ${group.progressNoteCount} exceeded ${ref.progressNoteCount}.")
+                }
             }
         }
     }
@@ -1028,10 +1160,11 @@ private fun generateHistoryHeadTrace(random: Random): List<HistoryHeadAction> {
             )
         }
         when (random.nextInt(100)) {
-            in 0..17 -> HistoryHeadAction.AppendUser("u-${seq++}", sparseMetaBefore = random.nextInt(0, 3))
-            in 18..25 -> HistoryHeadAction.AppendMultiPart(random.nextInt(2, 5), "mo-${seq++}")
-            in 26..33 -> HistoryHeadAction.AppendWork(random.nextInt(1, 4), "wk-${seq++}")
-            in 34..42 -> HistoryHeadAction.AppendAssistantFinal("a-${seq++}")
+            in 0..15 -> HistoryHeadAction.AppendUser("u-${seq++}", sparseMetaBefore = random.nextInt(0, 3))
+            in 16..23 -> HistoryHeadAction.AppendMultiPart(random.nextInt(2, 5), "mo-${seq++}")
+            in 24..30 -> HistoryHeadAction.AppendWork(random.nextInt(1, 4), "wk-${seq++}")
+            in 31..35 -> HistoryHeadAction.AppendProgressNote("pn-${seq++}")
+            in 36..42 -> HistoryHeadAction.AppendAssistantFinal("a-${seq++}")
             in 43..48 -> HistoryHeadAction.AppendBatch(random.nextInt(65, 140), random.nextInt(1, 3), "bg-${seq++}")
             in 49..56 -> HistoryHeadAction.SetFollowsLatest(random.nextBoolean())
             in 57..66 -> HistoryHeadAction.PageOlder

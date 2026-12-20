@@ -30,11 +30,10 @@ public actual fun HistoryPlanContent(event: PendingPlanUpdate, renderer: History
     PlanContent(event.arguments.explanation, event.arguments.plan, true, renderer)
 }
 
-internal const val TodoCleared = "Todo cleared"
-
 @Composable
 internal fun HistoryContentRenderer.InlineTodo(steps: List<PlanItemArg>) {
-    Plan(HistoryPlanModel(null, steps, pending = false, emptyLabel = TodoCleared, inline = true))
+    if (steps.isEmpty()) return
+    Plan(HistoryPlanModel(null, steps, pending = false, emptyLabel = null, inline = true))
 }
 
 @Composable
@@ -56,8 +55,7 @@ public actual fun HistorySpawnTerminalContent(event: StableSpawnTerminal, render
         is StableSpawnTerminalResult.Output -> when {
             outcome.value.status == TerminalExecutionStatus.Disconnected ||
                 outcome.value.status == TerminalExecutionStatus.Killed -> "failed"
-            outcome.value.exitCode == null -> "completed"
-            outcome.value.exitCode == 0 -> "succeeded"
+            outcome.value.exitCode == null || outcome.value.exitCode == 0 -> ""
             else -> "failed"
         }
     }
@@ -97,6 +95,14 @@ public actual fun SpawnTerminalArguments.expandedCommandContext(): String = comp
 internal fun compactToolLine(name: String, vararg fields: Pair<String, Any?>): String = buildString {
     append(name)
     fields.forEach { (key, value) -> if (value != null) append("; $key=$value") }
+}
+
+public actual fun String.historyToolDisplayStatus(): String {
+    val normalized = trim()
+    return when (normalized.lowercase()) {
+        "", "completed", "succeeded" -> ""
+        else -> normalized
+    }
 }
 
 public actual fun Duration.historyElapsedSuffix(): String = " +${roundToMilliseconds()}"

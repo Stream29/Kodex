@@ -8,12 +8,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
@@ -23,14 +22,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
@@ -44,6 +39,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.app.history.contract.item.HistoryMessageEvent
 import io.github.stream29.kodex.app.history.contract.item.historyTitle
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.history.HistoryTextStyle as TextStyle
@@ -71,26 +67,21 @@ public actual fun HistoryEventContent(
     CompositionLocalProvider(
         LocalHistoryRenderer provides renderer,
     ) {
+        val messageEvent = (event as? IndexCommit)?.let(HistoryMessageEvent::fromOrNull)
+        if (messageEvent != null) {
+            HistoryMessageContentInternal(
+                messageEvent,
+                heading = { text, role -> renderer.Heading(text, TextStyle.Bold, role) },
+                body = { text, supporting -> DetailText(text, if (supporting) TextStyle.Dim else TextStyle.Normal) },
+                assistantBody = { renderer.AssistantText(it) },
+                renderer = renderer,
+                creationIndex = null,
+                childName = null,
+                elapsed = elapsed,
+            )
+            return@CompositionLocalProvider
+        }
         with(event) { when (this) {
-            is StableUserMessage,
-            is AssistantMessage,
-            is IndexEvent.NoSteer.LegacyDeveloperMessage,
-            is StableAgentMessage,
-            is StableScheduleEvent,
-            is IndexEvent.NoSteer.SubagentCreated,
-            is StableSubagentCompletedEvent,
-            is StableSubagentAskEvent,
-                ->
-                HistoryMessageContentInternal(
-                    this,
-                    heading = { text, role -> renderer.Heading(text, TextStyle.Bold, role) },
-                    body = { text, supporting -> DetailText(text, if (supporting) TextStyle.Dim else TextStyle.Normal) },
-                    assistantBody = { renderer.AssistantText(it) },
-                    renderer = renderer,
-                    creationIndex = null,
-                    childName = null,
-                    elapsed = elapsed,
-                )
             is StableTerminalExitedEvent -> renderer.TerminalExit(
                 summary = terminalExitSummary(),
                 status = terminalExitHistoryStatus(),
@@ -120,14 +111,6 @@ public actual fun HistoryEventContent(
             is Work.Event -> renderer.Text(notice, TextStyle.Dim)
             is UnknownWork -> renderer.Text(data.toString(), TextStyle.Dim)
             is StablePlanUpdate -> LegacyToolPlanContent(this, renderer)
-            is IndexEvent.NoSteer.ProgressNote -> {
-                val steps = todo
-                if (steps == null) renderer.Text(message, TextStyle.Normal)
-                else renderer.Frame {
-                    renderer.Text(message, TextStyle.Normal)
-                    renderer.InlineTodo(steps)
-                }
-            }
             is StablePatch -> renderer.StablePatch(this)
             is StableAwait -> renderAwaitEvent()
             is StableSpawnTerminal -> HistorySpawnTerminalContent(this, renderer)
@@ -145,7 +128,7 @@ internal fun StableTerminalExitedEvent.terminalExitSummary(): String =
     "$name (terminal ${terminalHistoryId()}: ${terminalExitOutcome()})"
 
 internal fun StableTerminalExitedEvent.terminalExitHistoryStatus(): String =
-    if (status == StableTerminalExitedEvent.Status.Exited && exitCode == 0) "completed" else "failed"
+    if (status == StableTerminalExitedEvent.Status.Exited && exitCode == 0) "" else "failed"
 
 private fun StableTerminalExitedEvent.terminalHistoryId(): String = terminalId?.value ?: "#$sessionId"
 
@@ -259,7 +242,7 @@ private fun StableInvalidToolCall.renderInvalidToolCall() {
 
 @Composable
 private fun StableServerToolSearch.renderServerToolSearch() {
-    val normalizedStatus = output.status.trim().lowercase().ifEmpty { "completed" }
+    val normalizedStatus = output.status.trim().lowercase().historyToolDisplayStatus()
     BuiltInToolEvent(
         summary = functionToolSummary("server_tool_search", null, failed = normalizedStatus == "failed"),
         firstLine = call.arguments.toolSearchContext("server_tool_search"),
@@ -283,7 +266,7 @@ private fun StableWebSearchCall.renderHostedWebSearch() {
         summary = titles.firstOrNull() ?: "Search the web",
         expandedSummary = titles.joinToString("\n").ifEmpty { "Search the web" },
         firstLine = "hosted_web_search",
-        status = item.status ?: "completed",
+        status = item.status.orEmpty().historyToolDisplayStatus(),
         expansionKey = item.id?.value ?: "hosted_web_search",
     )
 }
@@ -293,7 +276,7 @@ private fun StableImageGenerationCall.renderHostedImageGeneration() {
     BuiltInToolEvent(
         summary = "Generate image",
         firstLine = "hosted_image_generation",
-        status = item.status,
+        status = item.status.historyToolDisplayStatus(),
         expansionKey = item.id?.value ?: "hosted_image_generation",
     ) {
         item.revisedPrompt?.takeIf(String::isNotEmpty)?.let { RecordedField("revised_prompt", it) }
@@ -354,7 +337,7 @@ private fun StableAcpToolCall.renderAcpToolCall() {
     ToolEvent(
         summary = acpHistoryTitle(title, kind, summary, rawInput, locations).display(LocalHistoryCwd.current),
         rawName = null,
-        status = acpHistoryStatus(status, summary, "completed"),
+        status = acpHistoryStatus(status, summary, "").historyToolDisplayStatus(),
         expansionKey = toolCallId,
     ) {
         acpDetails(rawInput, rawOutput, content, locations)
@@ -435,7 +418,7 @@ private fun StableAwait.renderAwaitEvent() {
         summary = arguments.displayMessage,
         firstLine = "await_event",
         status = when (result) {
-            is StableAwaitEventResult.Output -> "succeeded"
+            is StableAwaitEventResult.Output -> ""
             is StableAwaitEventResult.Failure -> "failed"
         },
         expansionKey = callId,
@@ -597,14 +580,13 @@ internal fun AwaitEventInput.description(): String = when (this) {
 }
 
 private fun StableReadMediaResult.status(): String = when (this) {
-    is StableReadMediaResult.Success -> "succeeded"
+    is StableReadMediaResult.Success -> ""
     is StableReadMediaResult.Failure -> "failed"
 }
 
 private fun Boolean?.completedStatus(): String = when (this) {
-    true -> "succeeded"
+    true, null -> ""
     false -> "failed"
-    null -> "completed"
 }
 
 private fun InvalidToolInvocation.displayName(): String = when (this) {

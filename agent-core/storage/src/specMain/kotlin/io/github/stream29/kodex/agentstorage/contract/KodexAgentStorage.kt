@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -49,7 +50,36 @@ public data class WorkIntervalSummary(
     public val itemCount: Int = 0,
     @SerialName("last_created_at")
     public val lastCreatedAt: Instant? = null,
+    @SerialName("progress_note_count")
+    public val progressNoteCount: Int = 0,
 )
+
+/** History-projection filters separating outer anchors, progress notes, and work spans. */
+public enum class HistoryProjectionScope {
+    /** Outer sealing anchors `A = I - P` (all [CommitType.IndexCommitTypes] excluding [IndexEvent.NoSteer.ProgressNote]). */
+    OuterAnchors,
+
+    /** Progress notes `P` ([IndexEvent.NoSteer.ProgressNote] only). */
+    ProgressNotes,
+
+    /** Work-group contents `S = W ∪ P` ([CommitType.WorkCommitTypes] plus [IndexEvent.NoSteer.ProgressNote]). */
+    WorkSpan;
+
+    public val coarseCommitTypes: Set<CommitType>
+        get() = when (this) {
+            OuterAnchors -> CommitType.IndexCommitTypes
+            ProgressNotes -> setOf(CommitType.IndexEventNoSteer)
+            WorkSpan -> WorkSpanCoarseCommitTypes
+        }
+
+    public fun matches(commit: AgentCommit): Boolean = when (this) {
+        OuterAnchors -> commit.commitType in CommitType.IndexCommitTypes && commit !is IndexEvent.NoSteer.ProgressNote
+        ProgressNotes -> commit is IndexEvent.NoSteer.ProgressNote
+        WorkSpan -> commit.commitType in CommitType.WorkCommitTypes || commit is IndexEvent.NoSteer.ProgressNote
+    }
+}
+
+private val WorkSpanCoarseCommitTypes: Set<CommitType> = CommitType.WorkCommitTypes + CommitType.IndexEventNoSteer
 
 public interface KodexAgentStorage {
     public val agentId: AgentId?
@@ -93,18 +123,94 @@ public interface KodexAgentStorage {
         expectedRevertClock: RevertClock? = null,
     ): List<IndexedAgentCommit>
 
+    public suspend fun getFirstHistoryCommitsIn(
+        range: LongRange,
+        scope: HistoryProjectionScope,
+        limit: Int = Int.MAX_VALUE,
+        expectedRevertClock: RevertClock? = null,
+    ): List<IndexedAgentCommit> =
+        readHistoryCommitsByScope(range, scope, limit, expectedRevertClock, newest = false)
+
+    public suspend fun getLastHistoryCommitsIn(
+        range: LongRange,
+        scope: HistoryProjectionScope,
+        limit: Int = Int.MAX_VALUE,
+        expectedRevertClock: RevertClock? = null,
+    ): List<IndexedAgentCommit> =
+        readHistoryCommitsByScope(range, scope, limit, expectedRevertClock, newest = true)
+
     public suspend fun summarizeWorkIntervals(
         ranges: List<WorkIntervalRange>,
     ): List<WorkIntervalSummary> =
         ranges.map { range ->
-            val span = getFirstCommitsIn(range.toLongRange(), CommitType.WorkCommitTypes)
-            WorkIntervalSummary(
-                firstIndex = span.firstOrNull()?.commitIndex,
-                lastIndex = span.lastOrNull()?.commitIndex,
-                itemCount = span.size,
-                lastCreatedAt = span.maxOfOrNull { it.createdAt },
-            )
+            val span = getFirstHistoryCommitsIn(range.toLongRange(), HistoryProjectionScope.WorkSpan)
+            val itemCount = span.count { it.commit.commitType in CommitType.WorkCommitTypes }
+            val progressNoteCount = span.count { it.commit is IndexEvent.NoSteer.ProgressNote }
+            if (itemCount == 0 && progressNoteCount == 0) {
+                WorkIntervalSummary()
+            } else {
+                WorkIntervalSummary(
+                    firstIndex = span.first().commitIndex,
+                    lastIndex = span.last().commitIndex,
+                    itemCount = itemCount,
+                    lastCreatedAt = span.maxOfOrNull { it.createdAt },
+                    progressNoteCount = progressNoteCount,
+                )
+            }
         }
+}
+
+private suspend fun KodexAgentStorage.readHistoryCommitsByScope(
+    range: LongRange,
+    scope: HistoryProjectionScope,
+    limit: Int,
+    expectedRevertClock: RevertClock?,
+    newest: Boolean,
+): List<IndexedAgentCommit> {
+    require(limit >= 0) { "Limit $limit must be non-negative." }
+    if (limit == 0 || range.isEmpty()) {
+        return getFirstCommitsIn(range, emptySet(), 0, expectedRevertClock)
+    }
+    require(range.first >= 0) { "Index lower bound ${range.first} must be non-negative." }
+    val coarse = scope.coarseCommitTypes
+    if (limit == Int.MAX_VALUE) {
+        return getFirstCommitsIn(range, coarse, Int.MAX_VALUE, expectedRevertClock).filter { scope.matches(it.commit) }
+    }
+    val batchSize = limit.coerceAtLeast(HistoryPaging.PageSize)
+    val collected = mutableListOf<List<IndexedAgentCommit>>()
+    var remaining = range
+    while (!remaining.isEmpty() && collected.size < limit) {
+        val page = if (newest) {
+            getLastCommitsIn(remaining, coarse, batchSize, expectedRevertClock)
+        } else {
+            getFirstCommitsIn(remaining, coarse, batchSize, expectedRevertClock)
+        }
+        if (page.isEmpty()) break
+        val groupsByIndex = LinkedHashMap<Long, MutableList<IndexedAgentCommit>>()
+        for (row in page) {
+            groupsByIndex.getOrPut(row.commitIndex) { mutableListOf() }.add(row)
+        }
+        val groupList = groupsByIndex.values.toList()
+        val orderedGroups = if (newest) groupList.asReversed() else groupList
+        for (group in orderedGroups) {
+            val matching = group.filter { scope.matches(it.commit) }
+            if (matching.isNotEmpty()) {
+                collected += matching
+                if (collected.size == limit) break
+            }
+        }
+        if (collected.size == limit || groupList.size < batchSize) break
+        if (newest) {
+            val oldestIndex = groupList.first().first().commitIndex
+            if (oldestIndex <= remaining.first) break
+            remaining = remaining.first..(oldestIndex - 1)
+        } else {
+            val newestIndex = groupList.last().first().commitIndex
+            if (newestIndex >= remaining.last) break
+            remaining = (newestIndex + 1)..remaining.last
+        }
+    }
+    return (if (newest) collected.asReversed() else collected).flatten()
 }
 
 public interface MutableKodexAgentStorage : KodexAgentStorage {

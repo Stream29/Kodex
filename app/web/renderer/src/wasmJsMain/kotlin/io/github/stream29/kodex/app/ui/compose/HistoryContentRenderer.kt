@@ -434,8 +434,9 @@ private class ComposeHistoryContentRenderer(
         val pending = LocalPendingAcpDisclosure.current
         val expanded = expansion.value ?: pending?.expanded ?: localExpanded
         val colors = MaterialTheme.colorScheme
-        val color = historyToolColor(status, colors.onSurface)
-        val elapsedColor = historyToolColor(status, colors.onSurfaceVariant)
+        val displayStatus = status.historyToolDisplayStatus()
+        val color = historyToolColor(displayStatus, colors.onSurface)
+        val elapsedColor = historyToolColor(displayStatus, colors.onSurfaceVariant)
         val trailingAction = if (LocalHistoryPatchTitle.current && !LocalInsideToolDetails.current) {
             LocalHistoryPatchReviewAction.current
         } else null
@@ -451,7 +452,8 @@ private class ComposeHistoryContentRenderer(
                     },
                     modifier = buttonModifier.semantics {
                         contentDescription = description
-                        stateDescription = "$status; ${if (expanded) "Expanded" else "Collapsed"}"
+                        val disclosureLabel = if (expanded) "Expanded" else "Collapsed"
+                        stateDescription = if (displayStatus.isEmpty()) disclosureLabel else "$displayStatus; $disclosureLabel"
                     },
                     stage = if (expansion.value != null) DisclosureFocusStage.Expanded else null,
                 ) {
@@ -542,7 +544,7 @@ private class ComposeHistoryContentRenderer(
             Tool(
                 presentation.header, null, when (presentation.status) {
                     PatchPresentationStatus.Running -> "running"
-                    PatchPresentationStatus.Completed -> "succeeded"
+                    PatchPresentationStatus.Completed -> ""
                     PatchPresentationStatus.Failed -> "failed"
                 }, identity, HistoryTextStyle.Normal, null,
             ) {

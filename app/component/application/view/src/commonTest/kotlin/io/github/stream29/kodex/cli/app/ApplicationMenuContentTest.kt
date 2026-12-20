@@ -4,7 +4,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.HistoryMessageEvent
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummary
 import io.github.stream29.kodex.openai.ContentItem
@@ -14,7 +14,6 @@ import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import kotlin.test.*
-import kotlin.time.Duration
 import kotlin.time.Instant
 
 val applicationMenuContentTest by testSuite {
@@ -58,17 +57,12 @@ val applicationMenuContentTest by testSuite {
         assertFalse(actions(AgentStateValue.Completed.Success, running = true).last().enabled)
     }
 
-    test("only ready entirely textual user messages round trip without trimming") {
-        fun ready(content: List<ContentItem>) = MessageHistoryItemState.Ready(StableUserMessage(content), Duration.ZERO)
-        assertEquals("  第一行\n\n第二行  ", ready(listOf(ContentItem.InputText("  第一行\n"), ContentItem.OutputText("\n第二行  "))).revertAndEditText())
-        assertEquals("", ready(emptyList()).revertAndEditText())
-        assertNull(ready(listOf(ContentItem.InputText("text"), ContentItem.InputImage("https://example.invalid/image"))).revertAndEditText())
-        assertNull(MessageHistoryItemState.Ready(AssistantMessage.Final(listOf(ContentItem.OutputText("text"))), Duration.ZERO).revertAndEditText())
-        assertNull(
-            MessageHistoryItemState.Failed(
-                io.github.stream29.kodex.app.history.contract.HistoryReadFailure(IllegalStateException("History unavailable")),
-            ).revertAndEditText(),
-        )
+    test("only entirely textual user messages round trip without trimming") {
+        fun user(content: List<ContentItem>) = HistoryMessageEvent.User(StableUserMessage(content))
+        assertEquals("  第一行\n\n第二行  ", user(listOf(ContentItem.InputText("  第一行\n"), ContentItem.OutputText("\n第二行  "))).revertAndEditText())
+        assertEquals("", user(emptyList()).revertAndEditText())
+        assertNull(user(listOf(ContentItem.InputText("text"), ContentItem.InputImage("https://example.invalid/image"))).revertAndEditText())
+        assertNull(HistoryMessageEvent.Assistant(AssistantMessage.Final(listOf(ContentItem.OutputText("text")))).revertAndEditText())
         assertNull(null.revertAndEditText())
     }
 }

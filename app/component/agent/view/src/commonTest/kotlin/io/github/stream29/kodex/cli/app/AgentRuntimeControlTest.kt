@@ -1,6 +1,15 @@
 package io.github.stream29.kodex.cli.app
 
+import androidx.compose.runtime.AbstractApplier
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Composition
+import androidx.compose.runtime.Recomposer
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
@@ -10,11 +19,27 @@ import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
+import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerFailure
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
 import io.github.stream29.kodex.app.agent.contract.ComposerState
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
+import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
+import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
+import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
+import io.github.stream29.kodex.app.history.contract.HistoryScrollEffect
+import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationModelOption
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationProviderOption
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
+import io.github.stream29.kodex.app.runtimeconfiguration.projectRuntimeMenuControls
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.cli.agent.AgentIdleControl
 import io.github.stream29.kodex.cli.agent.AgentIdleControl.*
 import io.github.stream29.kodex.cli.agent.ComposerPrimaryAction
@@ -23,15 +48,25 @@ import io.github.stream29.kodex.cli.agent.ComposerPrimaryAction.Stop
 import io.github.stream29.kodex.cli.agent.composerPrimaryAction
 import io.github.stream29.kodex.cli.agent.idleControls
 import io.github.stream29.kodex.cli.agent.isCancelling
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration
 import kotlin.time.Instant
 
 private val awaits: List<PendingAwaitRecord> = listOf(
@@ -128,4 +163,220 @@ val agentRuntimeControlTest by testSuite {
         assertFalse(canEditHistory(AgentCoreSyncState.Reconnecting, TurnState.NotActive))
         assertFalse(canEditHistory(AgentCoreSyncState.Ready, TurnState.Active(TurnLeaseId("test-lease"))))
     }
+
+    test("Running snapshot preserves capabilities while TurnState.Active hides idle controls") {
+        val runningSnapshot = AgentStateSnapshot(
+            value = AgentStateValue.Running(AgentStateValue.Resuming),
+            canResume = true,
+            canCompact = true,
+        )
+        assertEquals(listOf(Resume, Compact, CompactAndResume), runningSnapshot.idleControls())
+
+        val activeTurn = TurnState.Active(TurnLeaseId("test-lease"), TurnClock(1), TurnPhase.Running)
+        val viewModel = StatusTestAgentViewModel(runningSnapshot, activeTurn)
+        val scope = CoroutineScope(Dispatchers.Unconfined)
+        val recomposer = Recomposer(scope.coroutineContext)
+        fun renderStatus(turnState: TurnState, renderer: RecordingStatusRenderer) {
+            val composition = Composition(object : AbstractApplier<Unit>(Unit) {
+                override fun insertTopDown(index: Int, instance: Unit) = Unit
+                override fun insertBottomUp(index: Int, instance: Unit) = Unit
+                override fun remove(index: Int, count: Int) = Unit
+                override fun move(from: Int, to: Int, count: Int) = Unit
+                override fun onClear() = Unit
+            }, recomposer)
+            try {
+                composition.setContent {
+                    AgentRuntimeStatusContent(
+                        viewModel = viewModel,
+                        state = runningSnapshot,
+                        turnState = turnState,
+                        settings = viewModel.settings.value,
+                        metrics = null,
+                        renderer = renderer,
+                        onBrowseWorkingDirectory = {},
+                        onOpenSettings = {},
+                        environment = null,
+                        coreSync = AgentCoreSyncState.Ready,
+                    )
+                }
+            } finally {
+                composition.dispose()
+            }
+        }
+        try {
+            val activeRenderer = RecordingStatusRenderer()
+            renderStatus(activeTurn, activeRenderer)
+            assertEquals(listOf("Stop"), activeRenderer.actions.map { it.label })
+            assertTrue(activeRenderer.actions.single().enabled)
+            activeRenderer.actions.single().onClick()
+            assertEquals(listOf("cancel"), viewModel.invocations)
+
+            viewModel.turnState.value = TurnState.NotActive
+            val idleRenderer = RecordingStatusRenderer()
+            renderStatus(TurnState.NotActive, idleRenderer)
+            assertEquals(listOf("Resume", "Compact", "Compact and resume"), idleRenderer.actions.map { it.label })
+            assertTrue(idleRenderer.actions.all { it.enabled })
+            idleRenderer.actions.forEach { it.onClick() }
+            assertEquals(
+                listOf("cancel", "resume", "compact:false", "compact:true"),
+                viewModel.invocations,
+            )
+        } finally {
+            recomposer.cancel()
+            scope.cancel()
+        }
+    }
+
+    test("Gemini runtime trigger labels use parentheses without U+00B7") {
+        val model = RuntimeConfigurationModelOption(OpenAiModelId("gemini-2.5-pro"), emptyList(), emptyList())
+        val stored = RuntimeConfigurationProviderOption(
+            "g-on", "Gemini", ProviderProtocol.GeminiInteractions, listOf(model), geminiStore = true,
+        )
+        val unstored = RuntimeConfigurationProviderOption(
+            "g-off", "Gemini NoStore", ProviderProtocol.GeminiInteractions, listOf(model), geminiStore = false,
+        )
+        val onTrigger = projectRuntimeMenuControls(
+            RuntimeConfigurationState(
+                runner = RuntimeRunnerConfiguration.Gemini("g-on", model.model),
+                providerOptions = listOf(stored, unstored),
+                modelOptions = listOf(model),
+            ),
+        ).single().triggerLabel
+        val offTrigger = projectRuntimeMenuControls(
+            RuntimeConfigurationState(
+                runner = RuntimeRunnerConfiguration.Gemini("g-off", model.model),
+                providerOptions = listOf(stored, unstored),
+                modelOptions = listOf(model),
+            ),
+        ).single().triggerLabel
+        assertEquals("gemini-2.5-pro (Google storage on)", onTrigger)
+        assertEquals("gemini-2.5-pro (Google storage off)", offTrigger)
+        assertFalse('\u00b7' in onTrigger)
+        assertFalse('\u00b7' in offTrigger)
+    }
+}
+
+private data class RecordedStatusAction(
+    val label: String,
+    val enabled: Boolean,
+    val onClick: () -> Unit,
+)
+
+private class RecordingStatusRenderer : AgentStatusRenderer {
+    val actions = mutableListOf<RecordedStatusAction>()
+
+    @Composable
+    override fun Frame(regular: @Composable () -> Unit, settings: @Composable () -> Unit) {
+        regular()
+        settings()
+    }
+
+    @Composable
+    override fun Text(value: String) = Unit
+
+    @Composable
+    override fun Action(label: String, enabled: Boolean, onClick: () -> Unit) {
+        actions += RecordedStatusAction(label, enabled, onClick)
+    }
+
+    @Composable
+    override fun Configuration(viewModel: RuntimeConfigurationViewModel, enabled: Boolean) = Unit
+
+    @Composable
+    override fun Workspace(
+        environmentName: String?,
+        directory: String,
+        status: EnvironmentStatus?,
+        enabled: Boolean,
+        onBrowse: () -> Unit,
+    ) = Unit
+
+    @Composable
+    override fun Settings(onOpen: () -> Unit) = Unit
+}
+
+private class StatusTestAgentViewModel(
+    initialState: AgentStateSnapshot,
+    initialTurn: TurnState,
+) : AgentViewModel {
+    val invocations = mutableListOf<String>()
+    override val coreSync = MutableStateFlow(AgentCoreSyncState.Ready)
+    override val state = MutableStateFlow(initialState)
+    override val turnState = MutableStateFlow(initialTurn)
+    override val tokenCount = MutableStateFlow<Long?>(null)
+    override val settings = MutableStateFlow(
+        KodexAgentSettings(
+            AgentCwd("test", "/repo"),
+            runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("test")),
+        ),
+    )
+    override val models = MutableStateFlow(emptyList<ModelInfo>())
+    override val pendingSteer = MutableStateFlow(emptyList<AgentCommit.Steerable>())
+    override val runtimeConfiguration: RuntimeConfigurationViewModel = object : RuntimeConfigurationViewModel {
+        override val state = MutableStateFlow(RuntimeConfigurationState(RuntimeRunnerConfiguration.Unselected("test")))
+        override val controls = MutableStateFlow(emptyList<RuntimeMenuControl>())
+        override fun submit(selection: RuntimeMenuSelection, resume: Boolean) = Unit
+        override suspend fun select(selection: RuntimeMenuSelection) = RuntimeConfigurationResult.Applied
+        override suspend fun updateModelConfiguration(
+            providerId: String?,
+            model: OpenAiModelId,
+            effort: ReasoningEffort,
+            tier: ServiceTier,
+        ) = RuntimeConfigurationResult.Applied
+        override suspend fun updateAcpConfigOption(configId: String, value: String) = Unit
+        override fun close() = Unit
+    }
+    override val composer = object : ComposerViewModel {
+        override val state = MutableStateFlow(ComposerState(ComposerOwnerId("test")))
+        override fun update(text: String, cursorOffset: Int) = error("Unexpected edit")
+        override fun clear(expectedRevision: Long) = error("Unexpected clear")
+        override suspend fun submit(expectedRevision: Long) = error("Unexpected submit")
+        override fun close() = Unit
+    }
+    override val history = object : AgentHistoryViewModel {
+        override val activeTurnDuration = MutableStateFlow<Duration?>(null)
+        override val followsLatest = MutableStateFlow(true)
+        override val historyItems: Nothing get() = error("Unexpected history read")
+        override val loadState: Nothing get() = error("Unexpected history read")
+        override val pendingTools: Nothing get() = error("Unexpected history read")
+        override val streamingItem: Nothing get() = error("Unexpected history read")
+        override val pendingScrollEffect: Nothing get() = error("Unexpected history read")
+        override fun acknowledgeScrollEffect(effect: HistoryScrollEffect) = Unit
+        override fun reportViewport(window: HistoryItemWindow, visibleItems: List<HistoryItemViewModel>) = Unit
+        override fun setFollowsLatest(window: HistoryItemWindow, followsLatest: Boolean) = Unit
+        override fun contains(generation: Long, storageIndex: Long) = false
+        override fun requestScrollToLatest() = Unit
+        override fun requestScrollToStorageIndex(storageIndex: Long) = Unit
+        override fun close() = Unit
+    }
+    override val historyIndex: Nothing get() = error("Unexpected index read")
+    override val requestUserInput: Nothing get() = error("Unexpected user input read")
+    override val terminals: Nothing get() = error("Unexpected terminal read")
+    override val historyAction: Nothing get() = error("Unexpected history action")
+    override val lifecycle: Nothing get() = error("Unexpected lifecycle read")
+    override val head: Nothing get() = error("Unexpected head read")
+    override fun resume() {
+        invocations += "resume"
+    }
+    override fun cancel() {
+        invocations += "cancel"
+    }
+    override fun forceCompact(resume: Boolean) {
+        invocations += "compact:$resume"
+    }
+    override fun requestHistoryRevert(untilExclusive: Long, expectedGeneration: Long) = error("Unexpected revert")
+    override suspend fun forkHistory(untilExclusive: Long, expectedGeneration: Long) = error("Unexpected fork")
+    override suspend fun revertHistory(untilExclusive: Long, expectedGeneration: Long, resume: Boolean) = Unit
+    override fun dismissHistoryRevert(requestId: Long) = Unit
+    override fun confirmHistoryRevert(requestId: Long, resume: Boolean) = Unit
+    override suspend fun updateModel(model: OpenAiModelId) = Unit
+    override suspend fun updateWorkingDirectory(workingDirectory: String) = Unit
+    override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort) = Unit
+    override suspend fun updateServiceTier(serviceTier: ServiceTier) = Unit
+    override suspend fun updateModelConfiguration(
+        model: OpenAiModelId,
+        reasoningEffort: ReasoningEffort,
+        serviceTier: ServiceTier,
+    ) = Unit
+    override fun close() = Unit
 }

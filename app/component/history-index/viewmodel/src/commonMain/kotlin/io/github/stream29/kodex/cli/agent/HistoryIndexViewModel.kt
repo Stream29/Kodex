@@ -298,8 +298,8 @@ private fun IndexCommit.toHistoryIndexEntryKind(): HistoryIndexEntryKind = when 
 private fun IndexCommit.toHistoryIndexTitleOverride(agentId: AgentId): String? = when (this) {
     is IndexEvent.NoSteer.SubagentCreated -> "Subagent created"
     is StableSubagentCompletedEvent -> if (outcome == AgentCompletionOutcome.Failure) "Subagent failed" else "Subagent completed"
-    is StableSubagentAskEvent -> "Ask ${childAgentId.value}:${askId.value} · from subagent"
-    is StableAskUserEvent -> "Ask ${agentId.value}:${askId.value} · answered"
+    is StableSubagentAskEvent -> "Ask ${childAgentId.value}:${askId.value} (from subagent)"
+    is StableAskUserEvent -> "Ask ${agentId.value}:${askId.value} (answered)"
     is StableUserMessage -> if (authorAgentId != null || authorName != null) {
         "Subagent ${subagentIndexIdentity(authorAgentId, authorName)}"
     } else null

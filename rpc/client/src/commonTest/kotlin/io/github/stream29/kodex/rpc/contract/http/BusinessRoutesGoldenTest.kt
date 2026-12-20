@@ -224,7 +224,7 @@ class BusinessRoutesGoldenTest {
             settings = KodexAgentSettings(
                 cwd = AgentCwd("local", "/tmp"), runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("client")),
             ),
-            settingsCommitIndex = 1L, previousSettingsCwd = null, ask = null, pending = emptyList(),
+            settingsCommitIndex = 1L, previousSettingsCwd = null, ask = null,
             llmRequestMeta = null, latestResponseTpsSample = null, lastStreamInvalidatingIndex = null,
             lastCompactionIndex = null, activeTurnStart = null, updatedAt = null,
         )

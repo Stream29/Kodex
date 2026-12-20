@@ -5,15 +5,13 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
-import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.HistoryMessageEvent
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
@@ -231,9 +229,8 @@ public actual fun ApplicationHistoryMenuContent(
     val current = opening ?: return
     val window = current.agent.history.historyItems.collectAsState().value
     val message = current.item as? MessageHistoryItemViewModel
-    val messageState = message?.state?.collectAsState()?.value
     val display = current.displayOption.takeIf {
-        (messageState as? MessageHistoryItemState.Ready)?.event is AssistantMessage
+        message?.message is HistoryMessageEvent.Assistant
     }
     val canEdit = current.agent.collectCanEditBoundHistory()
     val targetMatches = current.tab === selectedTab && current.agent === selectedAgent &&
@@ -242,7 +239,7 @@ public actual fun ApplicationHistoryMenuContent(
     val placed = renderer.isHistoryPlaced(current.placement)
     LaunchedEffect(current, targetMatches, placed) { if (!targetMatches || !placed) onDismiss(current) }
     if (!targetMatches || !placed) return
-    val text = messageState.revertAndEditText()?.takeIf { current.storageIndex > 0 }
+    val text = message?.message.revertAndEditText()?.takeIf { current.storageIndex > 0 }
     val timestamp = if (canEdit) rememberApplicationMenuTimestamp(current) { message?.readTimestamp() } else null
     val entries = buildList {
         if (canEdit) {
@@ -320,8 +317,8 @@ public actual fun AgentHistoryRevertContent(agent: AgentViewModel?, renderer: Ap
     }
 }
 
-public actual fun MessageHistoryItemState?.revertAndEditText(): String? {
-    val message = (this as? MessageHistoryItemState.Ready)?.event as? StableUserMessage ?: return null
+public actual fun HistoryMessageEvent?.revertAndEditText(): String? {
+    val message = (this as? HistoryMessageEvent.User)?.commit ?: return null
     return message.editableHistoryText()
 }
 

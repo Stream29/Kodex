@@ -6,7 +6,7 @@ import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
-import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.HistoryMessageEvent
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
@@ -134,7 +134,7 @@ public expect fun ApplicationHistoryMenuContent(
 public expect fun AgentHistoryRevertContent(agent: AgentViewModel?, renderer: ApplicationMenuRenderer): Unit
 
 /** Only original entirely textual User content can round-trip, retaining whitespace and newlines. */
-public expect fun MessageHistoryItemState?.revertAndEditText(): String?
+public expect fun HistoryMessageEvent?.revertAndEditText(): String?
 
 /**
  * Waits for the captured owner's revert to take effect before refilling its draft.

@@ -5,6 +5,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
@@ -12,10 +14,13 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.backend.http.BusinessJson
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 class FrontendHttpModelGoldenTest {
@@ -203,6 +208,45 @@ class FrontendHttpModelGoldenTest {
         assertEquals(childSnapshot, BusinessJson.decode(snapSer, BusinessJson.encode(snapSer, childSnapshot)))
         assertFailsWith<IllegalArgumentException> {
             childSnapshot.copy(selectedSessionLifecycle = SessionLifecycle.Active)
+        }
+    }
+
+    @Test
+    fun agentCoreViewUsesStatePendingAsSingleSourceAndPreservesRunningCapabilities() {
+        val waiting = PendingAwait(
+            "wait-1",
+            arguments = AwaitEventArguments("event", 5),
+            timeoutAt = Instant.parse("2026-12-13T09:30:00Z"),
+        )
+        val core = AgentCoreView(
+            state = AgentStateSnapshot(
+                value = AgentStateValue.Running(AgentStateValue.AwaitPending(listOf(waiting))),
+                pending = listOf(waiting),
+                canResume = true,
+                canCompact = true,
+            ),
+            settings = KodexAgentSettings(
+                cwd = AgentCwd("env-1", "/repo"),
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp-1")),
+            ),
+            settingsCommitIndex = 1L,
+            previousSettingsCwd = null,
+            ask = null,
+            llmRequestMeta = null,
+            latestResponseTpsSample = null,
+            lastStreamInvalidatingIndex = null,
+            lastCompactionIndex = null,
+            activeTurnStart = null,
+            updatedAt = null,
+        )
+        val serializer = AgentCoreView.serializer()
+        val wire = BusinessJson.encode(serializer, core)
+        val root = Json.parseToJsonElement(wire).jsonObject
+        assertFalse("pending" in root, "AgentCoreView must not duplicate top-level pending: $wire")
+        assertTrue("pending" in root.getValue("state").jsonObject)
+        assertEquals(core, BusinessJson.decode(serializer, wire))
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(serializer, wire.dropLast(1) + ""","pending":[]}""")
         }
     }
 }

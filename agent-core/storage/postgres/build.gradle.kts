@@ -22,4 +22,5 @@ dependencies {
     implementation(libs.postgresql)
     implementation(libs.hikaricp)
     implementation(libs.kotlin.logging)
+    testImplementation(project(":agent-core-storage-in-memory"))
 }

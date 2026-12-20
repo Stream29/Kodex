@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentstorage.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import kotlinx.serialization.SerialName
@@ -78,6 +79,7 @@ public sealed interface AgentHistoryResult {
         override val head: TimelineHead,
         public val items: List<WorkItem>,
         public val previousTimestamp: Instant?,
+        public val progressNotes: List<UnitRow.ProgressNote> = emptyList(),
     ) : AgentHistoryResult
 
     @Serializable @SerialName("turn_patches")
@@ -108,7 +110,8 @@ public sealed interface WindowQuery {
         override val atHead: TimelineHead,
         public val afterExclusive: Long,
         public val size: Int,
-        public val expandCallIds: List<String>,
+        public val expandCallIds: List<String> = emptyList(),
+        public val previousOpenProgressNote: Row? = null,
     ) : WindowQuery
 
     @Serializable @SerialName("tail")
@@ -116,7 +119,8 @@ public sealed interface WindowQuery {
         override val atHead: TimelineHead,
         public val newestLoaded: Long?,
         public val size: Int,
-        public val expandCallIds: List<String>,
+        public val expandCallIds: List<String> = emptyList(),
+        public val previousOpenProgressNote: Row? = null,
     ) : WindowQuery
 }
 
@@ -198,7 +202,22 @@ public sealed interface ChildMatch {
 }
 
 @Serializable
-public data class Boundary(public val sealedThrough: Long)
+public data class ProgressNoteSummary(
+    public val row: Row,
+    public val itemCount: Int,
+    public val elapsed: Duration,
+) {
+    init {
+        require(itemCount >= 0) { "Invalid progress note item count: $itemCount." }
+    }
+}
+
+@Serializable
+public data class Boundary(
+    public val sealedThrough: Long,
+    public val openProgressNote: Row? = null,
+    public val openProgressNoteSummary: ProgressNoteSummary? = null,
+)
 
 @Serializable
 public data class WorkItem(public val row: IndexedAgentCommit, public val elapsed: Duration)
@@ -216,15 +235,46 @@ public sealed interface UnitRow {
         public val itemCount: Int,
         public val elapsed: Duration,
         public val anchorIndex: Long,
-    ) : UnitRow
+        public val progressNoteCount: Int = 0,
+    ) : UnitRow {
+        init {
+            require(itemCount >= 0 && progressNoteCount >= 0) {
+                "Invalid work group counts: itemCount=$itemCount, progressNoteCount=$progressNoteCount."
+            }
+        }
+    }
 
+    @Serializable @SerialName("progress_note")
+    public data class ProgressNote(
+        public val row: IndexedAgentCommit,
+        public val workIndexRange: Span?,
+        public val itemCount: Int,
+        public val elapsed: Duration,
+    ) : UnitRow {
+        init {
+            require(row.commit is IndexEvent.NoSteer.ProgressNote) {
+                "UnitRow.ProgressNote requires an IndexEvent.NoSteer.ProgressNote commit."
+            }
+            require(itemCount >= 0) { "Invalid progress note item count: $itemCount." }
+        }
+    }
 }
 
 @Serializable
 public data class CreationLink(public val completion: Row, public val lookup: CreationLookup)
 
 @Serializable
-public data class ExpandedGroup(public val anchorIndex: Long, public val group: AgentHistoryResult.Group)
+public data class ExpandedProgressNote(
+    public val row: Row,
+    public val items: List<WorkItem>,
+)
+
+@Serializable
+public data class ExpandedGroup(
+    public val anchorIndex: Long,
+    public val group: AgentHistoryResult.Group,
+    public val expandedProgressNotes: List<ExpandedProgressNote> = emptyList(),
+)
 
 @Serializable
 public data class WindowView(

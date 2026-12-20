@@ -378,12 +378,11 @@ private suspend fun KodexAgentStorage.readCore(
             ?.commit as? LlmRequestMeta.Response
     val state = frontier.toSnapshot()
     return AgentCoreView(
-        state = if (running) AgentStateSnapshot(AgentStateValue.Running(state.value), state.pending) else state,
+        state = if (running) state.copy(value = AgentStateValue.Running(state.value)) else state,
         settings = current.commit as KodexAgentSettings,
         settingsCommitIndex = current.commitIndex,
         previousSettingsCwd = (settings.lastOrNull { it.commitIndex < current.commitIndex }?.commit as? KodexAgentSettings)?.cwd,
         ask = if (userAnswers) latest(setOf(CommitType.SnapshotAskUser))?.commit as? Snapshot.AskUser else null,
-        pending = frontier.pending,
         llmRequestMeta = meta,
         latestResponseTpsSample = response?.let { Tps(it.outputTokens, it.elapsedNanoseconds, it.timingScope) },
         lastStreamInvalidatingIndex = lastStreamInvalidatingIndex(head),

@@ -1,15 +1,32 @@
 package io.github.stream29.kodex.app.history.contract.item
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.openai.AgentMessageInputContent
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.UpdatePlanArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.applypatch.Patch
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -93,5 +110,65 @@ val expandableHistoryItemContractTest by testSuite(compartment = { TestCompartme
         assertFailsWith<IllegalArgumentException> {
             WorkGroupHistoryItemState.Collapsed(Duration.INFINITE)
         }
+        val planUpdate = IndexEvent.NoSteer.PlanUpdate(UpdatePlanArgs(plan = emptyList()))
+        assertEquals(planUpdate, PlanUpdateHistoryItemViewModel(1L, planUpdate, Duration.ZERO).event)
+        assertFailsWith<IllegalArgumentException> {
+            PlanUpdateHistoryItemViewModel(0L, planUpdate, Duration.ZERO)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            PlanUpdateHistoryItemViewModel(1L, planUpdate, (-1).milliseconds)
+        }
+        val ask = StableAskUserEvent(
+            AskId(1),
+            RequestUserInputArgs(emptyList()),
+            RequestUserInputResponse(emptyMap()),
+        )
+        val askItem = RequestUserInputHistoryItemViewModel(2L, ask, Duration.ZERO, AgentId(7))
+        assertEquals(AgentId(7), askItem.agentId)
+        assertFailsWith<IllegalArgumentException> {
+            RequestUserInputHistoryItemViewModel(0L, ask, Duration.ZERO, AgentId(7))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            RequestUserInputHistoryItemViewModel(2L, ask, Duration.INFINITE, AgentId(7))
+        }
+    }
+
+    test("historyMessageEventClosesOverConversationMessagesOnly") {
+        assertIs<HistoryMessageEvent.User>(
+            HistoryMessageEvent.fromOrNull(StableUserMessage(listOf(ContentItem.InputText("hi")))),
+        )
+        assertIs<HistoryMessageEvent.Assistant>(
+            HistoryMessageEvent.fromOrNull(AssistantMessage.Final(listOf(ContentItem.OutputText("ok")))),
+        )
+        assertIs<HistoryMessageEvent.Developer>(
+            HistoryMessageEvent.fromOrNull(IndexEvent.NoSteer.LegacyDeveloperMessage(emptyList())),
+        )
+        assertIs<HistoryMessageEvent.Agent>(
+            HistoryMessageEvent.fromOrNull(
+                StableAgentMessage("a", "b", listOf(AgentMessageInputContent.InputText("ping"))),
+            ),
+        )
+        assertIs<HistoryMessageEvent.Schedule>(
+            HistoryMessageEvent.fromOrNull(StableScheduleEvent(1L, "desc")),
+        )
+        assertIs<HistoryMessageEvent.SubagentCreated>(
+            HistoryMessageEvent.fromOrNull(IndexEvent.NoSteer.SubagentCreated(AgentId(2))),
+        )
+        assertIs<HistoryMessageEvent.SubagentCompleted>(
+            HistoryMessageEvent.fromOrNull(StableSubagentCompletedEvent(AgentId(2))),
+        )
+        assertIs<HistoryMessageEvent.SubagentAsk>(
+            HistoryMessageEvent.fromOrNull(StableSubagentAskEvent(AgentId(2), AskId(1), RevertClock(0))),
+        )
+
+        assertNull(HistoryMessageEvent.fromOrNull(IndexEvent.NoSteer.ProgressNote("step")))
+        assertNull(HistoryMessageEvent.fromOrNull(IndexEvent.NoSteer.PlanUpdate(UpdatePlanArgs(plan = emptyList()))))
+        assertNull(HistoryMessageEvent.fromOrNull(IndexEvent.NoSteer.FailureNotice("boom")))
+        assertNull(HistoryMessageEvent.fromOrNull(IndexEvent.Steer.TurnAborted(TurnAbortReason.Cancelled)))
+        assertNull(
+            HistoryMessageEvent.fromOrNull(
+                StableAskUserEvent(AskId(1), RequestUserInputArgs(emptyList()), RequestUserInputResponse(emptyMap())),
+            ),
+        )
     }
 }

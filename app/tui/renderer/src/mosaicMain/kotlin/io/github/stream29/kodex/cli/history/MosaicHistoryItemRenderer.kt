@@ -20,6 +20,9 @@ import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Column
+import com.jakewharton.mosaic.ui.Row
+import com.jakewharton.mosaic.ui.Text
+import com.jakewharton.mosaic.ui.TextStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import com.jakewharton.mosaic.ui.unit.IntSize
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -28,6 +31,7 @@ import io.github.stream29.kodex.app.history.contract.item.ContextCompactionHisto
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ReasoningHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
@@ -71,6 +75,11 @@ internal class MosaicHistoryItemRenderer(
     }
     @Composable override fun TurnMarker(duration: Duration) { HistoryTurnTimeMarkerRow(duration) }
     @Composable override fun Entry(item: HistoryItemViewModel, storageIndex: Long, content: @Composable () -> Unit) {
+        if (item is ProgressNoteHistoryItemViewModel) {
+            // The note heading owns both activation and its menu; don't add a second focus stop.
+            content()
+            return
+        }
         val rowFocus = focusRequester.takeIf { item === rootItem }
         val anchor = rememberTuiPopupAnchor()
         val secondary = onOpenContextMenu?.let { open ->
@@ -124,10 +133,69 @@ internal class MosaicHistoryItemRenderer(
         TuiPressable(
             onClick, Modifier.fillMaxWidth(), focusRequester = focusRequester.takeIf { group === rootItem },
         ) { focused, hovered, pressed ->
+            val marker = when (disclosure) {
+                HistoryDisclosureState.Collapsed -> ">"
+                HistoryDisclosureState.Loading -> "~"
+                HistoryDisclosureState.Expanded -> "v"
+            }
             HistoryItemHeader(
-                "${if (disclosure == HistoryDisclosureState.Expanded) "v" else ">"} $value", elapsed, Modifier.fillMaxWidth(),
+                "$marker $value", elapsed, Modifier.fillMaxWidth(),
                 textStyle = tuiInteractionTextStyle(selected = focused, hovered = hovered, pressed = pressed),
             )
+        }
+    }
+
+    @Composable override fun ProgressNoteHeading(
+        item: ProgressNoteHistoryItemViewModel,
+        disclosure: HistoryDisclosureState?,
+        onToggle: () -> Unit,
+    ) {
+        if (disclosure == null) {
+            val anchor = rememberTuiPopupAnchor()
+            val secondary = onOpenContextMenu?.let { open ->
+                { position: IntOffset? -> open(generation, item.commitIndex, item, anchor, position) }
+            }
+            MosaicEntryFocusBox(
+                focusRequester = focusRequester.takeIf { item === rootItem },
+                onSecondaryClick = secondary,
+                modifier = Modifier.fillMaxWidth().tuiPopupAnchor(anchor),
+            ) {
+                Row(Modifier.fillMaxWidth()) {
+                    Text("• ", textStyle = TextStyle.Dim)
+                    Box(Modifier.weight(1f)) { WrappedHistoryText(item.message, TextStyle.Bold) }
+                }
+            }
+            return
+        }
+        EntryPressable(
+            item, item.commitIndex, focusRequester.takeIf { item === rootItem },
+            onClick = onToggle,
+        ) { focused, hovered, pressed ->
+            val style = tuiInteractionTextStyle(
+                selected = focused, hovered = hovered, pressed = pressed,
+                idleTextStyle = TextStyle.Bold,
+            )
+            val metadata = progressNoteMetadata(item)
+            val metadataStyle = style + TextStyle.Dim
+            when (disclosure) {
+                HistoryDisclosureState.Collapsed, HistoryDisclosureState.Loading -> {
+                    val marker = if (disclosure == HistoryDisclosureState.Loading) "~ " else "> "
+                    EllipsizedTextWithTrailingContent(
+                        "$marker${item.message}", Modifier.fillMaxWidth(), textStyle = style,
+                    ) {
+                        if (metadata.isNotEmpty()) Text(" $metadata", textStyle = metadataStyle)
+                    }
+                }
+                HistoryDisclosureState.Expanded -> {
+                    Row(Modifier.fillMaxWidth()) {
+                        Text("v ", textStyle = style)
+                        Box(Modifier.weight(1f, fill = false)) {
+                            WrappedHistoryText(item.message, style)
+                        }
+                        if (metadata.isNotEmpty()) Text(" $metadata", textStyle = metadataStyle)
+                    }
+                }
+            }
         }
     }
 

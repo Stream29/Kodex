@@ -262,8 +262,12 @@ public interface AgentViewModel :
     public suspend fun forkHistory(untilExclusive: Long, expectedGeneration: Long): AgentId
 
     /**
-     * Requests removal of records at or after [untilExclusive], without asking for confirmation.
-     * The boundary must preserve initialization (index zero), but need not name a history row.
+     * Requests removal of commit groups at or after the exclusive 1-based `commitIndex` boundary
+     * [untilExclusive] (dropping every 0-based `partIndex` row in those groups), without asking
+     * for confirmation.
+     * Commit groups are 1-based (`commitIndex >= 1L`, with initialization at `commitIndex = 1L`),
+     * `0L` is the empty-history watermark (`untilExclusive - 1` must lie in `0L..headIndex`),
+     * and [untilExclusive] need not name an existing history row.
      * Rejects a stale [expectedGeneration], an unavailable Agent, or an out-of-range boundary.
      *
      * Returns only after [AgentTimelineControls] observes the new RevertClock, not on HTTP 202.

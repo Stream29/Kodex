@@ -28,7 +28,10 @@ public data class SessionCatalogEntry(
     public val cwd: AgentCwd,
     public val providerConfig: AgentProviderConfig,
     public val name: String? = null,
-    /** Exact timestamp at index zero; null when that record is absent. */
+    /**
+     * Exact timestamp of the initial 1-based commit group (`commitIndex = 1L`, `partIndex = 0`);
+     * null when the timeline is at the empty-history watermark (`0L`) or that record is absent.
+     */
     public val createdAt: Instant? = null,
     /** Latest persisted timestamp, also used for catalog activity ordering and relative labels. */
     public val updatedAt: Instant? = null,

@@ -4,10 +4,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ProvidableCompositionLocal
 import androidx.compose.runtime.compositionLocalOf
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
+import io.github.stream29.kodex.app.history.contract.item.HistoryMessageEvent
 import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
@@ -58,7 +58,7 @@ public expect fun rememberSubagentHistoryRowNavigation(
  */
 @Composable
 public expect fun HistoryMessageContent(
-    event: IndexCommit,
+    event: HistoryMessageEvent,
     heading: @Composable (String) -> Unit = { UiText(it, UiTextRole.Title, maximumLines = 1) },
     body: @Composable (String, supporting: Boolean) -> Unit = { text, supporting ->
         UiProse(text, if (supporting) UiTextRole.Supporting else UiTextRole.Body)

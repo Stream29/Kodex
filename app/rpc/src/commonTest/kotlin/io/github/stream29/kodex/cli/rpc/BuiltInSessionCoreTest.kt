@@ -51,7 +51,7 @@ private fun projection(option: String? = null, pending: Boolean = false): AgentC
         settings = KodexAgentSettings(AgentCwd("test", "/"), runner = runner),
         settingsCommitIndex = 0, previousSettingsCwd = null,
         ask = if (pending) AskUserSnapshot(listOf(question)) else null,
-        pending = emptyList(), llmRequestMeta = null, latestResponseTpsSample = null,
+        llmRequestMeta = null, latestResponseTpsSample = null,
         lastStreamInvalidatingIndex = null, lastCompactionIndex = null, activeTurnStart = null, updatedAt = null,
         acpConfigOptions = option?.let { listOf(AcpConfigOption("mode", "Mode", currentValue = it)) }.orEmpty(),
     )

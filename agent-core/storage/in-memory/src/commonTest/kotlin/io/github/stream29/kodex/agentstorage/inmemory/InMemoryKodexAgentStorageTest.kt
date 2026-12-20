@@ -45,4 +45,65 @@ val inMemoryKodexAgentStorageTest by testSuite {
         val row = storage().appendMessageCommit("a\u0000b\\u0000")
         assertEquals("a\uFFFDb\\u0000", assertIs<IndexEvent.NoSteer.ProgressNote>(row.commit).message)
     }
+
+    test("history projection scopes filter before limit and summarize work spans accurately") {
+        val db = storage()
+        val (_, f1) = db.beginTurn()
+        val u1 = db.commitIfAt(f1.revertClock, f1.turnClock, f1.mainTrackIndex, listOf(userMessage("start")), timestamp(10))
+        val w1 = db.commitIfAt(
+            f1.revertClock,
+            f1.turnClock,
+            u1,
+            listOf(StableWebSearchCall(ResponseItem.WebSearchCall(status = "completed"))),
+            timestamp(12),
+        )
+        val noteIndexes = (1..70).map { offset ->
+            db.appendMessageCommit("note-$offset", timestamp(12L + offset)).commitIndex
+        }
+        val failureIdx = db.commitIfAt(
+            f1.revertClock,
+            f1.turnClock,
+            w1,
+            listOf(IndexEvent.NoSteer.FailureNotice("outer anchor")),
+            timestamp(90),
+        )
+        val head = db.currentHead()
+
+        // OuterAnchors must skip all 70 ProgressNotes before applying limit = 1.
+        assertEquals(
+            listOf(u1),
+            db.getLastHistoryCommitsIn(1L until failureIdx, HistoryProjectionScope.OuterAnchors, limit = 1, head.revertClock)
+                .map { it.commitIndex },
+        )
+        assertEquals(
+            listOf(failureIdx),
+            db.getFirstHistoryCommitsIn((u1 + 1)..head.headIndex, HistoryProjectionScope.OuterAnchors, limit = 1, head.revertClock)
+                .map { it.commitIndex },
+        )
+        // ProgressNotes excludes FailureNotice.
+        assertEquals(
+            listOf(noteIndexes.last()),
+            db.getLastHistoryCommitsIn(1L..head.headIndex, HistoryProjectionScope.ProgressNotes, limit = 1, head.revertClock)
+                .map { it.commitIndex },
+        )
+        // WorkSpan includes W and P, excludes FailureNotice.
+        val summary = db.summarizeWorkIntervals(
+            listOf(
+                WorkIntervalRange(u1 + 1, failureIdx),
+                WorkIntervalRange(noteIndexes.first(), failureIdx),
+                WorkIntervalRange(failureIdx, failureIdx),
+            ),
+        )
+        assertEquals(
+            listOf(
+                WorkIntervalSummary(w1, noteIndexes.last(), itemCount = 1, lastCreatedAt = timestamp(82), progressNoteCount = 70),
+                WorkIntervalSummary(noteIndexes.first(), noteIndexes.last(), itemCount = 0, lastCreatedAt = timestamp(82), progressNoteCount = 70),
+                WorkIntervalSummary(),
+            ),
+            summary,
+        )
+        assertFailsWith<RevertClockMismatchException> {
+            db.getLastHistoryCommitsIn(1L..head.headIndex, HistoryProjectionScope.OuterAnchors, limit = 1, RevertClock(99))
+        }
+    }
 }

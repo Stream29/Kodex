@@ -154,5 +154,8 @@ public expect fun HistorySpawnTerminalContent(event: StableSpawnTerminal, render
 
 public expect fun SpawnTerminalArguments.expandedCommandContext(): String
 
+/** Omits redundant healthy completion labels (`completed`/`succeeded`); preserves active or failed statuses. */
+public expect fun String.historyToolDisplayStatus(): String
+
 /** Same nearest-millisecond rounding as the History turn marker; infinite values stay infinite. */
 public expect fun Duration.historyElapsedSuffix(): String

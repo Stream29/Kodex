@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.history
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import kotlin.time.Duration
 
@@ -24,6 +25,23 @@ public interface HistoryItemRenderer : HistoryContentRenderer {
         group: WorkGroupHistoryItemViewModel, value: String, elapsed: Duration,
         disclosure: HistoryDisclosureState, onClick: () -> Unit,
     )
+    /**
+     * Show the complete multiline note for a leaf or expanded progress note, and an ellipsized single
+     * line when collapsed or loading. A null [disclosure] marks a non-interactive leaf: align its
+     * bold note with the disclosure rows and omit tool metadata. Open notes show the current
+     * committed and pending tool count; elapsed time is shown only after work is committed.
+     */
+    @Composable public fun ProgressNoteHeading(
+        item: ProgressNoteHistoryItemViewModel,
+        disclosure: HistoryDisclosureState?,
+        onToggle: () -> Unit,
+    ) {
+        if (disclosure == null) {
+            Text("• ${item.message}", HistoryTextStyle.Bold)
+            return
+        }
+        Collapsed(item.message, progressNoteMetadata(item), Duration.ZERO, onToggle)
+    }
     /** Called once per nesting level to mount a group's children. */
     @Composable public fun NestedItems(content: @Composable () -> Unit) { content() }
 
@@ -53,6 +71,13 @@ public interface HistoryItemRenderer : HistoryContentRenderer {
         event: AgentCommit, elapsed: Duration, onCollapse: (() -> Unit)?,
     )
 }
+
+/** Tool count and committed elapsed time for a progress note's trailing metadata. */
+@Composable
+public expect fun progressNoteMetadata(
+    item: ProgressNoteHistoryItemViewModel,
+    formatElapsed: (Duration) -> String = Duration::historyElapsedSuffix,
+): String
 
 /** Reads the exact committed child, including WorkGroup children; no cache, I/O or owner disposal. */
 @Composable

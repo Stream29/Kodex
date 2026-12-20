@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.InitialWindow
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.WindowView
@@ -60,7 +59,6 @@ public data class AgentCoreView(
     public val settingsCommitIndex: Long,
     public val previousSettingsCwd: AgentCwd?,
     public val ask: AskUserSnapshot?,
-    public val pending: List<PendingRecord>,
     public val llmRequestMeta: LlmRequestMeta?,
     public val latestResponseTpsSample: Tps?,
     public val lastStreamInvalidatingIndex: Long?,

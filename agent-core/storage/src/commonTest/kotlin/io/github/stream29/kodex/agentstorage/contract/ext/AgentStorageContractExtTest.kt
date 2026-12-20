@@ -38,26 +38,35 @@ private fun work(status: String): StableWebSearchCall =
     StableWebSearchCall(ResponseItem.WebSearchCall(status = status))
 
 val agentStorageContractExtTest by testSuite {
-    test("work expands directly into ordered items between top-level notes") {
+    test("progress note folds inside outer work group and work interval summary counts both") {
         val db = storage()
         db.appendFixture(user("start"))
         val work = listOf(work("first"), work("second"))
         val index = db.appendFixture(work)
         val note = IndexEvent.NoSteer.ProgressNote("status", todo = emptyList())
-        db.appendFixture(note)
-        db.appendFixture(assistant("done"))
+        val noteIndex = db.appendFixture(note)
+        val doneIndex = db.appendFixture(assistant("done"))
         val head = db.currentHead()
         val view = db.readHistoryWindow(InitialWindow.Latest(64), head)
         val group = view.items.filterIsInstance<UnitRow.WorkGroup>().single()
         assertEquals(2, group.itemCount)
-        assertTrue(index in group.indexRange.toLongRange())
-        assertTrue(view.items.filterIsInstance<UnitRow.Stable>().any { it.row.commit == note })
+        assertEquals(1, group.progressNoteCount)
+        assertEquals(Span(index, noteIndex), group.indexRange)
+        assertEquals(doneIndex, group.anchorIndex)
+        assertTrue(view.items.filterIsInstance<UnitRow.Stable>().none { it.row.commit == note })
         val expanded = assertIs<AgentHistoryResult.Group>(db.readHistory(AgentHistoryQuery.Group(head, group.indexRange), head))
         assertEquals(work, expanded.items.map { it.row.commit })
         assertEquals(listOf(0, 1), expanded.items.map { it.row.partIndex })
+        val projectedNote = expanded.progressNotes.single()
+        assertEquals(note, projectedNote.row.commit)
+        assertEquals(noteIndex, projectedNote.row.commitIndex)
+        assertNull(projectedNote.workIndexRange)
+        assertEquals(0, projectedNote.itemCount)
         val summary = db.summarizeWorkIntervals(listOf(WorkIntervalRange(index, head.headIndex))).single()
         assertEquals(2, summary.itemCount)
-        assertEquals(index, summary.lastIndex)
+        assertEquals(1, summary.progressNoteCount)
+        assertEquals(index, summary.firstIndex)
+        assertEquals(noteIndex, summary.lastIndex)
     }
 
     test("page limits count matching groups, not parts") {

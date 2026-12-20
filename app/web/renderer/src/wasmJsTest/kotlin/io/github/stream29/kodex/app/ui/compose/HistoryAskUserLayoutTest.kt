@@ -17,7 +17,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
-import io.github.stream29.kodex.app.history.contract.item.RequestUserInputHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.RequestUserInputHistoryItemViewModel
 import io.github.stream29.kodex.cli.history.*
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
@@ -25,12 +24,12 @@ import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
 import io.github.stream29.kodex.tool.requestuserinput.*
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.jetbrains.skiko.wasm.onWasmReady
 import kotlin.coroutines.resume
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 
@@ -40,12 +39,12 @@ val historyAskUserLayoutTest by testSuite {
         RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Color", "Which color?"))),
         RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("Blue")))),
     )
-    val item = object : RequestUserInputHistoryItemViewModel {
-        override val index = 1L
-        override val state = MutableStateFlow<RequestUserInputHistoryItemState>(
-            RequestUserInputHistoryItemState.Ready(ask, Duration.ZERO, AgentId(7)),
-        )
-    }
+    val item = RequestUserInputHistoryItemViewModel(
+        index = 1L,
+        event = ask,
+        elapsed = Duration.ZERO,
+        agentId = AgentId(7),
+    )
 
     test("Ask identifier sits above the first question at the same 8dp inset") {
         historyScene({ HistoryItemContent(item, rememberComposeHistoryItemRenderer()) }) { nodes ->
@@ -73,7 +72,7 @@ val historyAskUserLayoutTest by testSuite {
         historyScene({
             val renderer = FrameRecorder(rememberComposeHistoryItemRenderer(), calls)
             HistoryItemContent(item, renderer)
-            HistoryEventContent(IndexEvent.NoSteer.ProgressNote("Done"), renderer)
+            HistoryEventContent(Work.Event.DynamicEventObserved("e", "Done"), renderer)
             HistoryEventContent(CompactionPoint.Summary("Summary"), renderer)
             HistoryEventContent(IndexEvent.Steer.TurnAborted(message = "Stopped", abortReason = TurnAbortReason.Interrupted), renderer)
         }) {
@@ -86,6 +85,14 @@ val historyAskUserLayoutTest by testSuite {
                 ),
                 calls,
             )
+        }
+    }
+
+    test("ProgressNote is rejected by generic HistoryEventContent to prevent duplicate Notice rendering") {
+        assertFailsWith<IllegalArgumentException> {
+            historyScene({
+                HistoryEventContent(IndexEvent.NoSteer.ProgressNote("Done"), rememberComposeHistoryItemRenderer())
+            }) {}
         }
     }
 

@@ -18,6 +18,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.AskUserCreation
+import io.github.stream29.kodex.agentstorage.contract.HistoryProjectionScope
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
@@ -64,6 +65,18 @@ public expect class InMemoryKodexAgentStorage(
     override suspend fun getLastCommitsIn(
         range: LongRange,
         types: Set<CommitType>,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit>
+    override suspend fun getFirstHistoryCommitsIn(
+        range: LongRange,
+        scope: HistoryProjectionScope,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit>
+    override suspend fun getLastHistoryCommitsIn(
+        range: LongRange,
+        scope: HistoryProjectionScope,
         limit: Int,
         expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit>

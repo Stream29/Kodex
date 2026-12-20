@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -29,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -44,6 +46,7 @@ import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -55,8 +58,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.app.history.contract.item.ContextCompactionHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
-import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.HistoryMessageEvent
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ReasoningHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
@@ -95,7 +100,6 @@ internal class DisclosureFocusOwner(private val item: HistoryItemViewModel) {
 
 internal val LocalDisclosureFocusOwner = staticCompositionLocalOf<DisclosureFocusOwner?> { null }
 internal val LocalPrimaryEntryFocus = staticCompositionLocalOf<FocusRequester?> { null }
-internal val LocalHistoryOpenCommitRow = staticCompositionLocalOf { false }
 
 @Composable
 internal fun HistoryDisclosureButton(
@@ -226,15 +230,16 @@ private class ComposeHistoryItemRenderer(
         }
         DisposableEffect(origin) { onDispose { origin.bounds = null } }
         val depth = LocalHistoryNestingDepth.current
-        val msgState = (item as? MessageHistoryItemViewModel)?.state?.collectAsState()?.value
+        val userMessageItem = (item as? MessageHistoryItemViewModel)
+            ?.takeIf { it.message is HistoryMessageEvent.User }
         val patchItem = item as? PatchHistoryItemViewModel
         val patchState = patchItem?.state?.collectAsState()?.value
-        val readyUser = (msgState as? MessageHistoryItemState.Ready)?.takeIf { it.event is StableUserMessage }
         val hasPrimaryDisclosure = when (item) {
             is ToolHistoryItemViewModel -> item.state.collectAsState().value !is ToolHistoryItemState.Failed
             is PatchHistoryItemViewModel -> patchState !is PatchHistoryItemState.Failed
             is ReasoningHistoryItemViewModel -> item.summary.isNotBlank()
             is ContextCompactionHistoryItemViewModel -> !item.summary.isNullOrBlank()
+            is ProgressNoteHistoryItemViewModel -> item.state.collectAsState().value != ProgressNoteHistoryItemState.Leaf
             is WorkEventHistoryItemViewModel -> item.event is StableTerminalExitedEvent
             else -> false
         }
@@ -283,15 +288,15 @@ private class ComposeHistoryItemRenderer(
                 LocalHistoryPatchReviewAction provides patchReviewAction,
             ) {
                 val row: @Composable () -> Unit = {
-                    if (readyUser != null) {
-                        val userMessage = readyUser.event as StableUserMessage
+                    if (userMessageItem != null) {
+                        val userMessage = (userMessageItem.message as HistoryMessageEvent.User).commit
                         Column(Modifier.fillMaxWidth()) {
                             UserMessageBubble(
                                 parts = userMessage.toUserBubbleParts(),
-                                elapsed = readyUser.elapsed,
+                                elapsed = userMessageItem.elapsed,
                                 author = userMessage.subagentHistoryTitle(),
                             )
-                            readyUser.turnDuration?.let { TurnMarker(it) }
+                            userMessageItem.turnDuration?.let { TurnMarker(it) }
                         }
                     } else {
                         Column(Modifier.fillMaxWidth()) {
@@ -306,11 +311,7 @@ private class ComposeHistoryItemRenderer(
                     Box(
                         Modifier.fillMaxWidth()
                             .historyNestingGuides(depth, colors.outlineVariant.copy(alpha = HistoryGuideLineAlpha))
-                            .testTag(when {
-                                LocalHistoryOpenCommitRow.current -> "history-open-commit-guide"
-                                depth == 1 -> "history-workgroup-guide"
-                                else -> "history-message-commit-guide"
-                            }),
+                            .testTag(if (depth == 1) "history-workgroup-guide" else "history-progress-note-guide"),
                         content = { row() },
                     )
                 }
@@ -336,6 +337,72 @@ private class ComposeHistoryItemRenderer(
             }
         }
     }
+    @Composable override fun ProgressNoteHeading(
+        item: ProgressNoteHistoryItemViewModel, disclosure: HistoryDisclosureState?, onToggle: () -> Unit,
+    ) {
+        val colors = MaterialTheme.colorScheme
+        val messageStyle = MaterialTheme.typography.bodyLarge
+        val firstLineHeight = with(LocalDensity.current) { messageStyle.lineHeight.toDp() }
+        if (disclosure == null) {
+            Box(
+                Modifier.fillMaxWidth().defaultMinSize(minHeight = 32.dp).padding(horizontal = 8.dp, vertical = 4.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                    Box(
+                        Modifier.width(12.dp).height(firstLineHeight).testTag("history-progress-note-leaf-marker"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(Modifier.size(6.dp).background(colors.outline, CircleShape))
+                    }
+                    KodexSelectionContainer(Modifier.weight(1f).padding(start = 4.dp, end = 8.dp)) {
+                        Text(item.message, color = colors.onSurface, fontWeight = FontWeight.Bold, style = messageStyle)
+                    }
+                }
+            }
+            return
+        }
+        val expanded = disclosure == HistoryDisclosureState.Expanded
+        val metadata = progressNoteMetadata(item, Duration::formatWebElapsedSuffix)
+        val primaryFocus = LocalPrimaryEntryFocus.current
+        CompactTextButton(
+            onToggle,
+            Modifier.fillMaxWidth()
+                .then(if (primaryFocus != null) Modifier.focusRequester(primaryFocus) else Modifier)
+                .semantics {
+                    contentDescription = "History progress note: ${item.message}"
+                    stateDescription = disclosure.name
+                },
+            colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurfaceVariant),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                Box(
+                    Modifier.height(firstLineHeight).testTag("history-progress-note-disclosure"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    HistoryDisclosureIndicator(disclosure, colors.onSurfaceVariant)
+                }
+                HistoryCollapsedPreviewText(
+                    text = item.message,
+                    expanded = expanded,
+                    modifier = Modifier.weight(1f).padding(start = 4.dp, end = 8.dp),
+                    color = colors.onSurface,
+                    fontWeight = FontWeight.Bold,
+                    style = messageStyle,
+                )
+                if (metadata.isNotEmpty()) Box(Modifier.height(firstLineHeight), contentAlignment = Alignment.CenterEnd) {
+                    Text(
+                        text = metadata,
+                        modifier = Modifier.avoidSkikoTightTextOverflow(),
+                        color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
+    }
     @Composable override fun NestedItems(content: @Composable () -> Unit) {
         CompositionLocalProvider(LocalHistoryNestingDepth provides (LocalHistoryNestingDepth.current + 1)) {
             content()
@@ -345,14 +412,16 @@ private class ComposeHistoryItemRenderer(
         summary: String, status: String, elapsed: Duration, onClick: () -> Unit,
     ) {
         val colors = MaterialTheme.colorScheme
-        val color = historyToolColor(status, colors.onSurface)
-        val elapsedColor = historyToolColor(status, colors.onSurfaceVariant)
+        val displayStatus = status.historyToolDisplayStatus()
+        val color = historyToolColor(displayStatus, colors.onSurface)
+        val elapsedColor = historyToolColor(displayStatus, colors.onSurfaceVariant)
         val trailingAction = if (LocalHistoryPatchTitle.current) LocalHistoryPatchReviewAction.current else null
         val disclosureButton: @Composable (Modifier) -> Unit = { buttonModifier ->
             HistoryDisclosureButton(
                 onClick, buttonModifier.semantics {
                     contentDescription = "Expand History item: $summary"
-                    stateDescription = "$status; ${HistoryDisclosureState.Collapsed.name}"
+                    stateDescription = if (displayStatus.isEmpty()) HistoryDisclosureState.Collapsed.name
+                        else "$displayStatus; ${HistoryDisclosureState.Collapsed.name}"
                 },
                 stage = DisclosureFocusStage.Collapsed,
             ) {

@@ -4,13 +4,11 @@ import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.ChildKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
-import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.HistoryMessageEvent
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,6 +19,23 @@ public expect fun defaultHistoryCanRevertAndForkState(): StateFlow<Boolean>
 
 /** Stable committed-row identity within a history generation. Part -1 denotes a virtual Work Group. */
 public data class HistoryRowKey(public val commitIndex: Long, public val partIndex: Int)
+
+/** Ownership, visibility, and nesting depth of live tail rows (pending tools and non-final streaming) at the newest edge. */
+public data class HistoryLiveTailState(
+    /** Whether live tail rows owned by the open work group or progress note are visible (false when hidden by collapse). */
+    public val visible: Boolean = true,
+    /** Structural nesting depth for owned live tail rows (`0` unowned, `1` under open WorkGroup, `2` under open ProgressNote). */
+    public val depth: Int = 0,
+) {
+    init {
+        require(depth in 0..2) { "Live tail nesting depth must be in 0..2, was $depth." }
+        require(visible || depth > 0) { "Only an owned live tail (depth > 0) can be hidden by collapse." }
+    }
+
+    public companion object {
+        public val Unowned: HistoryLiveTailState = HistoryLiveTailState(visible = true, depth = 0)
+    }
+}
 
 /**
  * One immutable newest-first snapshot of the materialized history-item window.
@@ -36,7 +51,7 @@ public interface HistoryItemWindow {
     /** Destructive replacement generation for context-action validation. */
     public val generation: Long
 
-    /** Number of top-level rows; an expanded Work Group still occupies one row. */
+    /** Number of visible rows in this window projection. */
     public val size: Int
 
     /** An adjacent older page may be requested. */
@@ -54,8 +69,20 @@ public interface HistoryItemWindow {
     /** Use as the lazy row key; older renderers may still use [peek] for viewport identity. */
     public fun keyAt(index: Int): Any = peek(index)
 
-    /** Structural nesting depth of the top-level row at [index]. */
+    /** Structural nesting depth (`0`, `1`, or `2`) of the visible row at [index]. */
     public fun nestingDepthAt(index: Int): Int = 0
+
+    /** Ownership, visibility, and nesting depth of live tail rows at this window's newest edge. */
+    public val liveTailState: HistoryLiveTailState
+        get() = HistoryLiveTailState.Unowned
+
+    /**
+     * Whether expanded [io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel]
+     * and [io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemViewModel] children
+     * are projected as separate visible rows in this window (with [nestingDepthAt] supplying their depth).
+     */
+    public val projectsExpandedChildren: Boolean
+        get() = false
 
     /**
      * Returns that same child and submits an access hint for two-sided prefetch.
@@ -138,6 +165,9 @@ public sealed interface HistoryStreamingItem {
     /** Render the transient compaction indicator. */
     public data object Compacting : HistoryStreamingItem
 }
+
+/** Whether this stream belongs inside the open work group or progress note rather than to a top-level final reply. */
+public expect fun HistoryStreamingItem.belongsToOpenWorkGroup(): Boolean
 
 /** Complete accumulated parts of one flow, in part-index order. */
 public data class HistoryStreamingOutput(public val stream: TurnStream, public val parts: List<HistoryStreamingPart>)
@@ -286,10 +316,9 @@ public interface AgentHistoryViewModel : AutoCloseable {
         for (position in 0 until window.size) {
             val item = window.peek(position) as? MessageHistoryItemViewModel ?: continue
             if (item.rowKey != rowKey) continue
-            val event = (item.state.value as? MessageHistoryItemState.Ready)?.event ?: continue
-            val matches = when (event) {
-                is IndexEvent.NoSteer.SubagentCreated -> event.childAgentId == childAgentId
-                is StableSubagentCompletedEvent -> event.childAgentId == childAgentId
+            val matches = when (val msg = item.message) {
+                is HistoryMessageEvent.SubagentCreated -> msg.commit.childAgentId == childAgentId
+                is HistoryMessageEvent.SubagentCompleted -> msg.commit.childAgentId == childAgentId
                 else -> false
             }
             if (matches) return true
@@ -343,10 +372,9 @@ public interface AgentHistoryViewModel : AutoCloseable {
         if (window.generation != generation || !isCurrent()) return
         for (position in 0 until window.size) {
             val message = window.peek(position) as? MessageHistoryItemViewModel ?: continue
-            val commit = (message.state.value as? MessageHistoryItemState.Ready)?.event ?: continue
             val matches = when (event) {
-                ChildKind.Creation -> commit is IndexEvent.NoSteer.SubagentCreated && commit.childAgentId == childId
-                ChildKind.Completion -> commit is StableSubagentCompletedEvent && commit.childAgentId == childId
+                ChildKind.Creation -> (message.message as? HistoryMessageEvent.SubagentCreated)?.commit?.childAgentId == childId
+                ChildKind.Completion -> (message.message as? HistoryMessageEvent.SubagentCompleted)?.commit?.childAgentId == childId
             }
             if (matches) return requestScrollToRow(message.rowKey)
         }

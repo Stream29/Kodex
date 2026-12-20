@@ -374,20 +374,92 @@ public actual class InMemoryKodexAgentStorage private constructor(
         expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit> = page(range, types, limit, expectedRevertClock, newest = true)
 
+    public actual override suspend fun getFirstHistoryCommitsIn(
+        range: LongRange,
+        scope: HistoryProjectionScope,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> =
+        pageByPredicate(range, limit, expectedRevertClock, newest = false) { scope.matches(it.commit) }
+
+    public actual override suspend fun getLastHistoryCommitsIn(
+        range: LongRange,
+        scope: HistoryProjectionScope,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> =
+        pageByPredicate(range, limit, expectedRevertClock, newest = true) { scope.matches(it.commit) }
+
+    public actual override suspend fun summarizeWorkIntervals(
+        ranges: List<WorkIntervalRange>,
+    ): List<WorkIntervalSummary> {
+        if (ranges.isEmpty()) return emptyList()
+        return access {
+            ranges.map { range ->
+                var firstIndex: Long? = null
+                var lastIndex: Long? = null
+                var itemCount = 0
+                var progressNoteCount = 0
+                var lastCreatedAt: Instant? = null
+                for (position in positionsIn(range.toLongRange())) {
+                    for (record in groups[position].records) {
+                        val isWork = record.commit.commitType in CommitType.WorkCommitTypes
+                        val isNote = record.commit is IndexEvent.NoSteer.ProgressNote
+                        if (!isWork && !isNote) continue
+                        if (firstIndex == null) firstIndex = record.commitIndex
+                        lastIndex = record.commitIndex
+                        if (isWork) itemCount++
+                        if (isNote) progressNoteCount++
+                        val current = lastCreatedAt
+                        if (current == null || record.createdAt > current) lastCreatedAt = record.createdAt
+                    }
+                }
+                if (itemCount == 0 && progressNoteCount == 0) {
+                    WorkIntervalSummary()
+                } else {
+                    WorkIntervalSummary(
+                        firstIndex = firstIndex,
+                        lastIndex = lastIndex,
+                        itemCount = itemCount,
+                        lastCreatedAt = lastCreatedAt,
+                        progressNoteCount = progressNoteCount,
+                    )
+                }
+            }
+        }
+    }
+
     private suspend fun page(
         range: LongRange,
         types: Set<CommitType>,
         limit: Int,
         expectedRevertClock: RevertClock?,
         newest: Boolean,
+    ): List<IndexedAgentCommit> {
+        if (types.isEmpty()) {
+            return access {
+                requireRevertClock(expectedRevertClock)
+                require(limit >= 0) { "Limit $limit must be non-negative." }
+                emptyList()
+            }
+        }
+        return pageByPredicate(range, limit, expectedRevertClock, newest) { it.commit.commitType in types }
+    }
+
+    private suspend fun pageByPredicate(
+        range: LongRange,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+        newest: Boolean,
+        predicate: (IndexedAgentCommit) -> Boolean,
     ): List<IndexedAgentCommit> = access {
         requireRevertClock(expectedRevertClock)
         require(limit >= 0) { "Limit $limit must be non-negative." }
-        if (limit == 0 || range.isEmpty() || types.isEmpty()) return@access emptyList()
+        if (limit == 0 || range.isEmpty()) return@access emptyList()
         require(range.first >= 0) { "Index lower bound ${range.first} must be non-negative." }
         val positions = positionsIn(range)
         val matchingGroups = (if (newest) positions.reversed() else positions).asSequence()
-            .map { position -> groups[position].records.filter { it.commit.commitType in types } }
+            .map { position -> groups[position].records.filter(predicate) }
             .filter { it.isNotEmpty() }
             .take(limit)
             .toList()
