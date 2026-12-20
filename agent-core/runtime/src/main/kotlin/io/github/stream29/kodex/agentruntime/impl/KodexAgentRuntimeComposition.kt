@@ -260,11 +260,10 @@ private class ComposedRuntime(
             val reason = cancellation.reason
             withContext(NonCancellable) {
                 val frontier = storage.currentMainTrackFrontier()
-                if (inherited.turnClock != null && inherited.turnClock == frontier.turnClock &&
-                    storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex) !is AgentState.Completed.Failure
-                ) {
+                if (inherited.turnClock != null && inherited.turnClock == frontier.turnClock) {
                     // Watchdog sealed `stopped:<turnClock>` in PG to fence the expired worker before handing
-                    // the Cancelling lease here; this handoff write is still fenced by Redis lease + PG frontier.
+                    // the Cancelling lease here; this handoff write is still fenced by Redis lease + PG frontier
+                    // and deduplicated by `frontier.failureReceipt` in `failActiveTurn`.
                     val cleanup = RuntimeProviderHost(storage, store, agentId, leaseId, frontier,
                         currentCoroutineContext().job, ControlsMirror(store, agentId, leaseId), dependencies.clock,
                         streamPublisher, streamSink, turnNotificationCallbacks).pendingCleanupHost(allowStoppedTurn = true)
