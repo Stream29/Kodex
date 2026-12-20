@@ -41,6 +41,7 @@ public sealed interface CompactionPoint : IndexCommit {
     public data class Handoff(
         @SerialName("through_commit_index") public val throughCommitIndex: Long,
         @SerialName("through_part_index") public val throughPartIndex: Int,
+        @SerialName("retained_items") override val retainedItems: List<CompactionRetainedItem> = emptyList(),
     ) : CompactionPoint {
         init { require(throughCommitIndex > 0L && throughPartIndex >= 0) }
     }

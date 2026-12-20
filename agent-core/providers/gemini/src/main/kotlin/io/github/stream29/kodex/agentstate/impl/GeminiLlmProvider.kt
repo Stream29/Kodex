@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 
 import io.github.stream29.kodex.agentstorage.contract.ext.*
@@ -44,9 +45,8 @@ public class GeminiLlmProvider(
             source.runner.providerConfig == target.runner.providerConfig && source.cwd == target.cwd
 
         override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean {
-            if (window.any { it is CompactionPoint.Native || it is UnknownWork ||
-                    it is StableReasoning && !it.item.encryptedContent.isNullOrEmpty() }) return false
-            val input = safeProjection(indexed(window.filterNot { it is CompactionPoint.Handoff }), null) ?: return false
+            if (window.hasUnreplayableRecord()) return false
+            val input = safeProjection(indexed(window.withoutHandoffs()), null) ?: return false
             return RequestContext(target.instructions, buildJsonObject {}, tools, target.autoCompactionTokenLimit).fits(input)
         }
     }
@@ -54,7 +54,10 @@ public class GeminiLlmProvider(
     override suspend fun requestLlm(host: ProviderHost, turn: ProviderTurn, prefix: AgentContextPrefixSource): RequestFinish {
         if (host.hasValidPreemptingControl()) return RequestFinish.Deferred
         var attempted = false
-        var compacted = false
+        var preCompactionAttempted = false
+        var preCompactionPrimaryFailed = false
+        var forcedPrimaryAttempted = false
+        var fallbackStage = LocalCompactionFallbackStage.None
         while (true) {
             host.requireActiveTurn()
             var frontier = host.currentFrontier()
@@ -71,14 +74,88 @@ public class GeminiLlmProvider(
             val rows = storage.geminiWindow(historyThrough, frontier.revertClock)
             val scope = context.scope(storage, frontier, settings, binding.target)
             val full = safeProjection(rows, scope)
-            suspend fun compactOnce() {
-                check(!compacted) { GeminiRecoveryBudgetMessage }
-                compacted = true
-                compact(host, prefix, CompactionTrigger.Auto, CompactionReason.ContextLimit, CompactionPhase.MidTurn)
+            suspend fun commitLocalFallback(targetFrontier: MainTrackFrontier, targetSettings: KodexAgentSettings): Boolean {
+                if (fallbackStage == LocalCompactionFallbackStage.PureHandoff) return false
+                host.requireActiveTurn()
+                val fallbackHead = storage.geminiContentHead(targetFrontier)
+                val through = storage.getLastCommitsIn(
+                    fallbackHead..fallbackHead, limit = 1, expectedRevertClock = targetFrontier.revertClock,
+                ).lastOrNull()?.position ?: return false
+                val window = storage.modelWindowAt(fallbackHead, targetFrontier.revertClock).map { it.commit }
+                val pruned = if (fallbackStage == LocalCompactionFallbackStage.None) {
+                    pruneWindowWithHandoff(window, through)?.takeIf { candidate ->
+                        safeProjection(indexed(listOf(candidate).withoutHandoffs()), null) != null
+                    }
+                } else {
+                    null
+                }
+                val checkpoint: CompactionPoint = if (pruned != null) {
+                    fallbackStage = LocalCompactionFallbackStage.PrunedWithHandoff
+                    pruned
+                } else {
+                    fallbackStage = LocalCompactionFallbackStage.PureHandoff
+                    val retained = try {
+                        storage.buildCompactionRetainedItems(fallbackHead, targetFrontier.revertClock)
+                            .essentialHandoffRetainedItems()
+                    } catch (failure: Exception) {
+                        if (failure.isNonSwallowableCompactionControlFailure()) throw failure
+                        GeminiCompactionLogger.warn(failure) {
+                            "Failed to build retained items for Gemini pure Handoff fallback (agent=${storage.agentId}); continuing without retained items."
+                        }
+                        emptyList()
+                    }
+                    pureHandoffCheckpoint(through, retained)
+                }
+                val batch = listOf(
+                    checkpoint,
+                    targetSettings.nextContextWindow(),
+                    Continuation.Invalid("compaction_fallback"),
+                    Resume(),
+                )
+                if (checkpoint is CompactionPoint.Handoff) {
+                    storage.commitRetainedView(batch, fallbackHead, targetFrontier.revertClock) { commits, head ->
+                        host.commit(targetFrontier, commits, replayThrough = head)
+                    }
+                } else {
+                    host.commit(targetFrontier, batch, replayThrough = fallbackHead)
+                }
+                return true
             }
-            if (full == null || !context.fits(full)) {
-                compactOnce()
+            suspend fun recoverForced(targetFrontier: MainTrackFrontier, targetSettings: KodexAgentSettings): Boolean {
+                preCompactionAttempted = true
+                if (!preCompactionPrimaryFailed && !forcedPrimaryAttempted &&
+                    fallbackStage == LocalCompactionFallbackStage.None
+                ) {
+                    forcedPrimaryAttempted = true
+                    try {
+                        compact(host, prefix, CompactionTrigger.Auto, CompactionReason.ContextLimit, CompactionPhase.MidTurn)
+                        return true
+                    } catch (compactionFailure: Exception) {
+                        if (compactionFailure.isNonSwallowableCompactionControlFailure()) throw compactionFailure
+                        GeminiCompactionLogger.warn(compactionFailure) {
+                            "Primary Gemini compaction failed (agent=${storage.agentId}); falling back to local window compaction."
+                        }
+                    }
+                }
+                return commitLocalFallback(targetFrontier, targetSettings)
+            }
+            if (full == null) {
+                check(recoverForced(frontier, settings)) { GeminiRecoveryBudgetMessage }
                 continue
+            }
+            if (!context.fits(full) && !preCompactionAttempted) {
+                preCompactionAttempted = true
+                try {
+                    compact(host, prefix, CompactionTrigger.Auto, CompactionReason.ContextLimit, CompactionPhase.MidTurn)
+                    forcedPrimaryAttempted = true
+                    continue
+                } catch (compactionFailure: Exception) {
+                    if (compactionFailure.isNonSwallowableCompactionControlFailure()) throw compactionFailure
+                    preCompactionPrimaryFailed = true
+                    GeminiCompactionLogger.warn(compactionFailure) {
+                        "Best-effort Gemini pre-compaction failed (agent=${storage.agentId}); continuing with uncompacted context."
+                    }
+                }
             }
             if (full.isEmpty()) return if (attempted) RequestFinish.Finish else RequestFinish.Skipped
             val candidate = if (binding.target.store)
@@ -146,9 +223,11 @@ public class GeminiLlmProvider(
             } catch (failure: GeminiInteractionsException) {
                 if (failure.kind == GeminiInteractionsErrorKind.OUTCOME_UNKNOWN || exposedText) throw failure
                 host.commit(frontier, listOf(StableResponsesObservation(receipt("Rejected"))), replayThrough = replayThrough)
-                if (failure.kind != GeminiInteractionsErrorKind.CONTEXT_WINDOW_EXCEEDED || compacted) throw failure
-                compactOnce()
-                continue
+                if (failure.kind != GeminiInteractionsErrorKind.CONTEXT_WINDOW_EXCEEDED) throw failure
+                if (recoverForced(frontier, settings)) {
+                    continue
+                }
+                throw failure
             }
             val requiresTools = response.status == GeminiInteractionsStatus.REQUIRES_ACTION
             val projected = projectGeminiResponse(response.steps, scope, requiresTools)
@@ -337,6 +416,8 @@ public class GeminiLlmProvider(
     }
 
 }
+
+private val GeminiCompactionLogger = KotlinLogging.logger {}
 
 private const val GeminiRecoveryBudgetMessage =
     "Gemini cannot fit the unanswered input and the recorded tool actions. Choose a larger context or reduce the configured prefix/tools."

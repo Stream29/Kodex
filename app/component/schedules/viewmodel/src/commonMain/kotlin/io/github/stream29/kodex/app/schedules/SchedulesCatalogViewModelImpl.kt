@@ -15,18 +15,24 @@ public actual fun createSchedulesCatalogViewModel(
     scope: CoroutineScope,
     port: SchedulesCatalogPort,
     actions: SessionGroupActions,
-): SchedulesCatalogViewModel = SchedulesCatalogViewModelImpl(scope, port, actions)
+    initialFolds: SchedulesCatalogManualFolds?,
+): SchedulesCatalogViewModel = SchedulesCatalogViewModelImpl(scope, port, actions, initialFolds)
 
 private class SchedulesCatalogViewModelImpl(
     scope: CoroutineScope,
     private val port: SchedulesCatalogPort,
     private val actions: SessionGroupActions,
+    initialFolds: SchedulesCatalogManualFolds? = null,
 ) : SchedulesCatalogViewModel {
     private val owner = Job(scope.coroutineContext[Job])
     private val commands = CoroutineScope(scope.coroutineContext + owner)
     private val actionMutex = Mutex()
     private val mutableState = MutableStateFlow(SchedulesCatalogState())
     override val state = mutableState.asStateFlow()
+    private var collapsedSessions: Set<AgentId> = initialFolds?.collapsedSessions.orEmpty()
+    private var foldsTouchedByUser: Boolean = false
+    private val mutableLocalFoldsPersistence = MutableStateFlow<SchedulesCatalogManualFolds?>(null)
+    override val localFoldsPersistence = mutableLocalFoldsPersistence.asStateFlow()
     private val slot = observeQuery(
         commands, mutableState.subscriptionCount.map { if (it > 0) Unit else null }, port.changes,
         onFailure = { _, failure ->
@@ -38,7 +44,7 @@ private class SchedulesCatalogViewModelImpl(
             val sessions = port.list().groupBy { it.rootAgentId }
             currentCoroutineContext().ensureActive()
             read.commit(sessions.values.map { it.first().summary() }, this)
-            val collapsed = this.sessions().filterNot { it.expanded }.map { it.rootAgentId }.toSet()
+            val collapsed = collapsedSessions
             val groups = sessions.values.groupBy { it.first().environmentId }.map { (environment, roots) ->
                 ScheduleEnvironmentGroup(environment, roots.groupBy { it.first().cwd }.map { (cwd, directory) ->
                     ScheduleDirectoryGroup(cwd, directory.map { entries ->
@@ -64,10 +70,35 @@ private class SchedulesCatalogViewModelImpl(
     override fun refresh() = slot.refresh()
     override fun toggleSession(rootAgentId: AgentId) {
         val target = member(rootAgentId) ?: return
+        val nextExpanded = !target.expanded
+        foldsTouchedByUser = true
+        collapsedSessions = if (nextExpanded) collapsedSessions - rootAgentId else collapsedSessions + rootAgentId
+        val collapsed = collapsedSessions
         mutableState.update { state ->
             state.copy(groups = state.groups.map { env ->
                 env.copy(directories = env.directories.map { dir ->
-                    dir.copy(sessions = dir.sessions.map { if (it === target) it.copy(expanded = !it.expanded) else it })
+                    dir.copy(sessions = dir.sessions.map {
+                        if (it.rootAgentId == rootAgentId) it.copy(expanded = it.rootAgentId !in collapsed) else it
+                    })
+                })
+            })
+        }
+        mutableLocalFoldsPersistence.value = SchedulesCatalogManualFolds(collapsed)
+    }
+
+    override fun restoreManualFolds(folds: SchedulesCatalogManualFolds, onlyIfUntouched: Boolean) {
+        if (!owner.isActive) return
+        if (onlyIfUntouched && foldsTouchedByUser) return
+        collapsedSessions = folds.collapsedSessions
+        val collapsed = collapsedSessions
+        mutableState.update { current ->
+            if (current.groups.isEmpty()) current
+            else current.copy(groups = current.groups.map { env ->
+                env.copy(directories = env.directories.map { dir ->
+                    dir.copy(sessions = dir.sessions.map { session ->
+                        val expanded = session.rootAgentId !in collapsed
+                        if (session.expanded == expanded) session else session.copy(expanded = expanded)
+                    })
                 })
             })
         }

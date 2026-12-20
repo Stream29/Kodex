@@ -94,7 +94,11 @@ private fun operand(name: String, optional: Boolean = false) = listOf(CliOperand
 private val file = opt("file", "[ENV:]PATH", "Read the payload from a Daemon file ([<env>:]<path>).")
 private val json = opt("json", "JSON", "Inline JSON payload.")
 private val message = opt("message", "TEXT", "Inline UTF-8 message text.")
-private val resumeChoice = opt("resume", "true|false", "Continue inference after the operation succeeds.")
+private val resumeChoice = opt(
+    "resume",
+    "true|false",
+    "Whether to continue inference after the operation succeeds (false stops the turn immediately).",
+)
 private val agent = opt("agent", "ID", "Target Agent ID. May be in another session. Does not change the caller.", "a")
 private val agentOrCaller = agent.copy(description = "Target Agent ID, including other sessions. Defaults to the calling Agent.")
 private val env = opt("env", "ENV", "Target environment name or ID.", "e")
@@ -232,10 +236,15 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         agent, opt("compact-command", "ID", "Read only this compaction result. Unknown does not mean failed; do not resubmit."),
     )),
     CliLeaf(AgentConfigGet, "Read the current execution workspace and runner configuration.", listOf(agentOrCaller)),
-    CliLeaf(AgentConfigSet, "Validate and queue an execution configuration change.", listOf(agentOrCaller) +
-        spawn.filterNot { it.name == "--cwd" } + resumeChoice +
-        opt("cwd", "ENV:DIR", "Set <env_name>:<path>, or resolve a path against the Agent's workspace when the change runs.") +
-        opt("unset-acp-config", "KEY", "Remove an ACP config override (repeatable).", repeat = true)) {
+    CliLeaf(
+        AgentConfigSet,
+        "Validate and queue an execution configuration change.",
+        listOf(agentOrCaller) +
+            spawn.filterNot { it.name == "--cwd" } + resumeChoice +
+            opt("cwd", "ENV:DIR", "Set <env_name>:<path>, or resolve a path against the Agent's workspace when the change runs.") +
+            opt("unset-acp-config", "KEY", "Remove an ACP config override (repeatable).", repeat = true),
+        epilog = "When targeting an active turn (including omitting --agent on the calling Agent), the change preempts the current turn at the next safepoint and starts a new ACP session if --cwd or runner changes. Use --resume true if the Agent must continue working or send a reply; use --resume false only to stop immediately after applying the change. Switch early before long work when changing --cwd.",
+    ) {
         val responses = listOf("--provider", "--model", "--reasoning-effort", "--service-tier").any(::flag)
         val acp = listOf("--acp-client", "--acp-config", "--unset-acp-config").any(::flag)
         requireSyntax(option("--resume") in listOf("true", "false")) { "Specify --resume true or --resume false." }
@@ -256,7 +265,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         either("--message", "--file")
     },
     CliLeaf(AgentResume, "Continue without a new message; return on admission.", listOf(agent)) { required("--agent") },
-    CliLeaf(AgentStop, "Request cancellation of only the currently running turn.", listOf(agent)) { required("--agent") },
+    CliLeaf(AgentStop, "Stop the currently running turn or a parked event wait (excluding pending questions).", listOf(agent)) { required("--agent") },
     CliLeaf(AgentThrow, "Fail the calling Agent's active turn with the supplied message.", listOf(message, file)) {
         either("--message", "--file")
     },

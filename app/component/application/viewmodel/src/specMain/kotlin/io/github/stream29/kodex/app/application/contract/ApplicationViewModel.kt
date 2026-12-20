@@ -6,6 +6,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummary
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
+import io.github.stream29.kodex.app.pathpicker.contract.RecentDirectoriesRegistry
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
@@ -87,6 +88,8 @@ public interface ApplicationViewModel : AutoCloseable {
     /** Stable application children, available when the host supplies a environment-files port. */
     public val environmentFiles: EnvironmentFilesViewModel? get() = null
     public val environmentPreview: EnvironmentPreviewViewModel? get() = null
+    /** Bounded per-environment registry of recently confirmed canonical directories. */
+    public val recentDirectories: RecentDirectoriesRegistry? get() = null
     /** Live control rejection notices. The host may supply its existing notification host. */
     public val toastHost: FrontendToastHost? get() = null
     /** The exclusive overlay; children are borrowed by its renderer. */

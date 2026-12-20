@@ -5,15 +5,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Composition
 import androidx.compose.runtime.Recomposer
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
@@ -26,6 +31,8 @@ import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
 import io.github.stream29.kodex.app.agent.contract.ComposerState
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
+import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
+import io.github.stream29.kodex.app.agent.contract.RequestUserInputViewModel
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
 import io.github.stream29.kodex.app.history.contract.HistoryScrollEffect
@@ -45,6 +52,7 @@ import io.github.stream29.kodex.cli.agent.AgentIdleControl.*
 import io.github.stream29.kodex.cli.agent.ComposerPrimaryAction
 import io.github.stream29.kodex.cli.agent.ComposerPrimaryAction.Send
 import io.github.stream29.kodex.cli.agent.ComposerPrimaryAction.Stop
+import io.github.stream29.kodex.cli.agent.canStopParkedAwait
 import io.github.stream29.kodex.cli.agent.composerPrimaryAction
 import io.github.stream29.kodex.cli.agent.idleControls
 import io.github.stream29.kodex.cli.agent.isCancelling
@@ -53,10 +61,15 @@ import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.rpc.models.AgentCoreView
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.coroutines.CoroutineScope
@@ -156,6 +169,157 @@ val agentRuntimeControlTest by testSuite {
         assertEquals(Send(false), composerPrimaryAction(running, draft, AgentCoreSyncState.Busy, false))
         assertEquals(Send(false), composerPrimaryAction(running, draft.copy(submitEnabled = false), ready, false))
         assertEquals(Send(false), composerPrimaryAction(idle, draft.copy(lifecycle = ComposerLifecycle.Closed), ready, false))
+
+        // Parked stoppable AwaitPending: blank draft selects Stop; non-blank draft still prioritizes Send.
+        assertEquals(Stop(enabled = true, cancelling = false), composerPrimaryAction(idle, blank, ready, false, canStopParked = true))
+        assertEquals(Stop(enabled = true, cancelling = false), composerPrimaryAction(idle, blank, ready, true, canStopParked = true))
+        for (sync in notReady) {
+            assertEquals(Stop(enabled = false, cancelling = false), composerPrimaryAction(idle, blank, sync, false, canStopParked = true))
+        }
+        assertEquals(Send(true), composerPrimaryAction(idle, draft, ready, false, canStopParked = true))
+        assertEquals(Send(true), composerPrimaryAction(idle, failed, ready, false, canStopParked = true))
+        assertEquals(Send(false), composerPrimaryAction(idle, draft, ready, true, canStopParked = true))
+        assertEquals(Send(false), composerPrimaryAction(idle, submitting, ready, false, canStopParked = true))
+        assertEquals(Send(false), composerPrimaryAction(idle, draft, AgentCoreSyncState.Busy, false, canStopParked = true))
+        assertEquals(Send(false), composerPrimaryAction(idle, blank, ready, false, canStopParked = false))
+    }
+
+    test("canStopParkedAwait allows only parked AwaitPending with positive pendingSnapshotIndex and no pending AskUser") {
+        val idle = TurnState.NotActive
+        val active = TurnState.Active(TurnLeaseId("test-lease"), TurnClock(1), TurnPhase.Running)
+        val awaitState = AgentStateValue.AwaitPending(awaits)
+        val awaitSnapshot = AgentStateSnapshot(awaitState, pending = awaits)
+        val settings = KodexAgentSettings(
+            AgentCwd("test", "/repo"),
+            runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("test")),
+        )
+        val askEntry = AskUserEntry(
+            askId = AskId(1L),
+            questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Input", "Proceed?"))),
+            createdAt = Instant.fromEpochSeconds(1),
+        )
+        val answeredAsk = askEntry.copy(
+            answer = AskUserAnswer(
+                response = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(answers = listOf("yes")))),
+                answeredAt = Instant.fromEpochSeconds(2),
+                resolvedEpoch = RevertClock(1L),
+            ),
+        )
+        fun core(
+            state: AgentStateSnapshot = awaitSnapshot,
+            pendingSnapshotIndex: Long? = 10L,
+            ask: AskUserSnapshot? = null,
+        ) = AgentCoreView(
+            state = state,
+            settings = settings,
+            settingsCommitIndex = 1L,
+            previousSettingsCwd = null,
+            ask = ask,
+            llmRequestMeta = null,
+            latestResponseTpsSample = null,
+            lastStreamInvalidatingIndex = null,
+            lastCompactionIndex = null,
+            activeTurnStart = null,
+            updatedAt = null,
+            pendingSnapshotIndex = pendingSnapshotIndex,
+        )
+
+        assertTrue(canStopParkedAwait(idle, core()))
+        assertTrue(canStopParkedAwait(idle, core(ask = AskUserSnapshot(listOf(answeredAsk)))))
+        assertFalse(canStopParkedAwait(active, core()))
+        assertFalse(canStopParkedAwait(idle, core(pendingSnapshotIndex = null)))
+        assertFalse(canStopParkedAwait(idle, core(pendingSnapshotIndex = 0L)))
+        assertFalse(canStopParkedAwait(idle, core(pendingSnapshotIndex = -1L)))
+        assertFalse(canStopParkedAwait(idle, core(ask = AskUserSnapshot(listOf(askEntry)))))
+        assertFalse(canStopParkedAwait(idle, core(state = AgentStateSnapshot(AgentStateValue.Completed.Success))))
+        assertFalse(canStopParkedAwait(idle, core(state = AgentStateSnapshot(AgentStateValue.Empty))))
+        assertFalse(canStopParkedAwait(idle, null as AgentCoreView?))
+
+        assertTrue(canStopParkedAwait(idle, awaitState, pendingSnapshotIndex = 5L, hasPendingAsk = false))
+        assertFalse(canStopParkedAwait(idle, awaitState, pendingSnapshotIndex = 5L, hasPendingAsk = true))
+        assertFalse(canStopParkedAwait(idle, awaitState, pendingSnapshotIndex = null, hasPendingAsk = false))
+        assertFalse(canStopParkedAwait(active, awaitState, pendingSnapshotIndex = 5L, hasPendingAsk = false))
+
+        assertTrue(canStopParkedAwait(idle, awaitSnapshot, hasPendingAsk = false))
+        assertFalse(canStopParkedAwait(idle, awaitSnapshot, hasPendingAsk = true))
+        assertFalse(canStopParkedAwait(active, awaitSnapshot, hasPendingAsk = false))
+        assertFalse(canStopParkedAwait(idle, AgentStateSnapshot(AgentStateValue.Completed.Success), hasPendingAsk = false))
+    }
+
+    test("status bar exposes Stop for parked AwaitPending, excludes pending AskUser, and re-verifies before cancel") {
+        val awaitSnapshot = AgentStateSnapshot(AgentStateValue.AwaitPending(awaits), pending = awaits)
+        val pendingAsk = RequestUserInputState.Pending(
+            askId = AskId(1L),
+            arguments = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Input", "Proceed?"))),
+        )
+        val viewModel = StatusTestAgentViewModel(awaitSnapshot, TurnState.NotActive)
+        val scope = CoroutineScope(Dispatchers.Unconfined)
+        val recomposer = Recomposer(scope.coroutineContext)
+        fun renderStatus(renderer: RecordingStatusRenderer) {
+            val composition = Composition(object : AbstractApplier<Unit>(Unit) {
+                override fun insertTopDown(index: Int, instance: Unit) = Unit
+                override fun insertBottomUp(index: Int, instance: Unit) = Unit
+                override fun remove(index: Int, count: Int) = Unit
+                override fun move(from: Int, to: Int, count: Int) = Unit
+                override fun onClear() = Unit
+            }, recomposer)
+            try {
+                composition.setContent {
+                    AgentRuntimeStatusContent(
+                        viewModel = viewModel,
+                        state = viewModel.state.value,
+                        turnState = viewModel.turnState.value,
+                        settings = viewModel.settings.value,
+                        metrics = null,
+                        renderer = renderer,
+                        onBrowseWorkingDirectory = {},
+                        onOpenSettings = {},
+                        environment = null,
+                        coreSync = viewModel.coreSync.value,
+                    )
+                }
+            } finally {
+                composition.dispose()
+            }
+        }
+        try {
+            // Parked AwaitPending without pending Ask -> shows enabled Stop and invokes cancel().
+            val parkedRenderer = RecordingStatusRenderer()
+            renderStatus(parkedRenderer)
+            assertEquals(listOf("Stop"), parkedRenderer.actions.map { it.label })
+            assertTrue(parkedRenderer.actions.single().enabled)
+            parkedRenderer.actions.single().onClick()
+            assertEquals(listOf("cancel"), viewModel.invocations)
+
+            // Re-verification blocks stale click once a pending AskUser arrives.
+            viewModel.invocations.clear()
+            viewModel.askState.value = pendingAsk
+            parkedRenderer.actions.single().onClick()
+            assertTrue(viewModel.invocations.isEmpty())
+
+            // Pending AskUser also hides Stop on render.
+            val askRenderer = RecordingStatusRenderer()
+            renderStatus(askRenderer)
+            assertTrue(askRenderer.actions.isEmpty())
+
+            // Re-verification blocks stale click once durable state leaves AwaitPending or sync drops.
+            viewModel.askState.value = RequestUserInputState.Idle
+            val staleRenderer = RecordingStatusRenderer()
+            renderStatus(staleRenderer)
+            assertEquals(listOf("Stop"), staleRenderer.actions.map { it.label })
+
+            viewModel.state.value = AgentStateSnapshot(AgentStateValue.Completed.Success)
+            staleRenderer.actions.single().onClick()
+            assertTrue(viewModel.invocations.isEmpty())
+
+            viewModel.state.value = awaitSnapshot
+            viewModel.coreSync.value = AgentCoreSyncState.Reconnecting
+            staleRenderer.actions.single().onClick()
+            assertTrue(viewModel.invocations.isEmpty())
+        } finally {
+            recomposer.cancel()
+            scope.cancel()
+        }
     }
     test("history editing requires ready sync and no active turn") {
         assertTrue(canEditHistory(AgentCoreSyncState.Ready, TurnState.NotActive))
@@ -300,6 +464,7 @@ private class StatusTestAgentViewModel(
     initialTurn: TurnState,
 ) : AgentViewModel {
     val invocations = mutableListOf<String>()
+    val askState = MutableStateFlow<RequestUserInputState>(RequestUserInputState.Idle)
     override val coreSync = MutableStateFlow(AgentCoreSyncState.Ready)
     override val state = MutableStateFlow(initialState)
     override val turnState = MutableStateFlow(initialTurn)
@@ -350,7 +515,14 @@ private class StatusTestAgentViewModel(
         override fun close() = Unit
     }
     override val historyIndex: Nothing get() = error("Unexpected index read")
-    override val requestUserInput: Nothing get() = error("Unexpected user input read")
+    override val requestUserInput: RequestUserInputViewModel = object : RequestUserInputViewModel {
+        override val state = askState
+        override fun selectOption(askId: AskId, questionId: String, label: String): Boolean = false
+        override fun selectOther(askId: AskId, questionId: String): Boolean = false
+        override fun updateFreeForm(askId: AskId, questionId: String, text: String): Boolean = false
+        override suspend fun submit(askId: AskId, expectedRevision: Long) = Unit
+        override fun close() = Unit
+    }
     override val terminals: Nothing get() = error("Unexpected terminal read")
     override val historyAction: Nothing get() = error("Unexpected history action")
     override val lifecycle: Nothing get() = error("Unexpected lifecycle read")

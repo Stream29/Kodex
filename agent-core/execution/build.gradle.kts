@@ -23,6 +23,7 @@ dependencies {
     implementation(project(":tool-spawn-terminal"))
     implementation(project(":openai-json-codec"))
     implementation(project(":utils-coroutines"))
+    implementation(libs.kotlin.logging)
     testImplementation(project(":agent-core-turn-in-memory"))
     testImplementation(project(":agent-core-execution-test"))
     testImplementation(project(":utils-test-model-dsl"))

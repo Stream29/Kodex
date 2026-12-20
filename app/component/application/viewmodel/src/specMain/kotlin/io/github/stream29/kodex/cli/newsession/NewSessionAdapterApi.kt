@@ -12,6 +12,7 @@ import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdStat
 import io.github.stream29.kodex.app.agent.contract.defaultAgentProviderCatalogState
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
+import io.github.stream29.kodex.app.session.contract.NewSessionLocalOverrides
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
 import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
@@ -21,7 +22,10 @@ import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelInfo
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+
+private val emptyDraftLocalOverridesState: StateFlow<NewSessionLocalOverrides?> = MutableStateFlow(null)
 
 /** ACP client catalog and probe operations for the New Session provider. */
 public interface NewSessionAcpClientsPort {
@@ -49,6 +53,12 @@ public expect class DefaultNewSessionViewModelFactory(
 public interface NewSessionDraftPort : AutoCloseable {
     /** Forget a pending first submission to this root when its tab closes. Keep the editable draft. */
     public fun detachFirstSubmit(rootAgentId: AgentId): Unit = Unit
+    public val localOverrides: StateFlow<NewSessionLocalOverrides?>
+        get() = emptyDraftLocalOverridesState
+    public fun restoreLocalOverrides(
+        overrides: NewSessionLocalOverrides,
+        onlyIfUntouched: Boolean = false,
+    ): Unit = Unit
     public val settings: StateFlow<NewSessionDraftSettings>
     public val composer: ComposerViewModel
     public val providerCatalog: StateFlow<List<ProviderCatalogEntry>>

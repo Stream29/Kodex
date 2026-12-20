@@ -4,6 +4,7 @@ import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.cli.history.LocalHistoryCwd
+import io.github.stream29.kodex.cli.agent.canStopParkedAwait
 import io.github.stream29.kodex.cli.agent.idleControls
 import io.github.stream29.kodex.cli.agent.AgentPageAskSession
 import io.github.stream29.kodex.cli.agent.LocalAgentPageAskSession
@@ -27,9 +28,10 @@ public actual fun AgentPageContent(
         val coreReady = coreSync == AgentCoreSyncState.Ready
         val turnState = viewModel.turnState.collectAsState().value
         val timelineCommandInProgress = viewModel.timelineCommandInProgress.collectAsState().value
-        val idleControls = if (turnState == TurnState.NotActive) state.idleControls() else emptyList()
         val pendingSteer = viewModel.pendingSteer.collectAsState().value
         val pendingRequest = viewModel.requestUserInput.state.collectAsState().value as? RequestUserInputState.Pending
+        val canStopParked = canStopParkedAwait(turnState, state, hasPendingAsk = pendingRequest != null)
+        val idleControls = if (turnState == TurnState.NotActive && !canStopParked) state.idleControls() else emptyList()
         val settings = viewModel.settings.collectAsState().value
         val pendingWorkspace = viewModel.pendingWorkspace.collectAsState().value
         val workspaceSnapshot = pendingWorkspace ?: settings.cwd
@@ -64,6 +66,7 @@ public actual fun AgentPageContent(
             coreSync = coreSync,
             providerSelectionRequired = pendingWorkspace != null,
             timelineCommandInProgress = timelineCommandInProgress,
+            canStopParked = canStopParked,
         )
         val session = remember { AgentPageAskSession() }
         val autoFocus = coreReady && pendingRequest == null && session.allowComposerAutoFocus
@@ -87,6 +90,7 @@ public actual fun AgentPageContent(
                     onBrowseWorkingDirectory, onOpenSettings,
                     environment = environment,
                     coreSync = coreSync,
+                    canStopParked = canStopParked,
                 )
             }
         }

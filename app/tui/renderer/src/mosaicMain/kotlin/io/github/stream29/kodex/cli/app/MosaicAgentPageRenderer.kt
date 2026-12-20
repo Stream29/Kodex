@@ -109,7 +109,7 @@ private class MosaicAgentPageRenderer(
                 }
             },
         )
-        val actionWidths = agentStatusActionWidths(inputs.turnState, inputs.idleControls)
+        val actionWidths = agentStatusActionWidths(inputs.turnState, inputs.idleControls, inputs.canStopParked)
         CompositionLocalProvider(LocalStatusMetricsActionWidths provides actionWidths) {
             Column(Modifier.width(columns).height(rows)) { content(slots) }
         }
@@ -247,6 +247,7 @@ internal fun measureAgentPage(
         coreSync = inputs.coreSync,
         runtimeState = runtimeState,
         executionUnavailable = executionUnavailable,
+        canStopParked = inputs.canStopParked,
     )
     val flexibleRows =
         (rows - HistoryComposerSeparatorRows - statusBarRows - composerFailureRows - providerSelectionRows)

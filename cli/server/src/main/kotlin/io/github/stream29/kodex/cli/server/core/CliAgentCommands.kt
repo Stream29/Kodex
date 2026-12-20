@@ -20,6 +20,7 @@ import io.github.stream29.kodex.env.protocol.isCwdEnvironmentName
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
@@ -289,12 +290,66 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         val target = args.requiredAgentId()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "stop") {
             val lease = backend.getActiveTurnLeaseId(target)
-            when (backend.stopAgentTurn(target, lease)) {
-                StopResult.Requested, StopResult.AlreadyRequested, StopResult.NoActiveLease -> Unit
-                StopResult.LeaseChanged ->
-                    throw CliOperationRejected("stop_target_changed", "The running turn changed before Stop was applied.")
+            val request = if (lease != null) {
+                AgentControlStopRequest(expectedLeaseId = lease)
+            } else {
+                val snapshot = backend.readAgentSnapshot(target)
+                when {
+                    snapshot.state is AgentStateValue.Running ->
+                        throw CliOperationRejected(
+                            "stop_target_changed",
+                            "The Agent started a running turn before Stop was applied.",
+                        )
+
+                    snapshot.state is AgentStateValue.AwaitPending &&
+                        snapshot.pendingSnapshotIndex != null &&
+                        snapshot.pendingSnapshotIndex > 0L &&
+                        !snapshot.hasPendingAsk
+                    -> AgentControlStopRequest(
+                        epoch = snapshot.revertClock,
+                        pendingSnapshotIndex = snapshot.pendingSnapshotIndex,
+                    )
+
+                    else ->
+                        throw CliOperationRejected(
+                            "no_active_work",
+                            "The Agent has no active turn or stoppable parked wait.",
+                        )
+                }
             }
-            buildJsonObject { put("agent_id", target.value) }
+            when (val result = backend.stopAgentTurn(target, request)) {
+                StopResult.Requested,
+                StopResult.AlreadyRequested,
+                StopResult.SettledParked,
+                -> buildJsonObject {
+                    put("agent_id", target.value)
+                    put("status", result.name)
+                }
+
+                StopResult.LeaseChanged ->
+                    throw CliOperationRejected(
+                        "stop_target_changed",
+                        "The running turn changed before Stop was applied.",
+                    )
+
+                StopResult.TargetChanged ->
+                    throw CliOperationRejected(
+                        "stop_target_changed",
+                        "The parked wait target changed before Stop was applied.",
+                    )
+
+                StopResult.NoActiveLease ->
+                    throw CliOperationRejected(
+                        "no_active_work",
+                        "The running turn had already ended before Stop was applied.",
+                    )
+
+                StopResult.NoActiveWork ->
+                    throw CliOperationRejected(
+                        "no_active_work",
+                        "The Agent has no active turn or stoppable parked wait.",
+                    )
+            }
         }
     }
 
@@ -317,8 +372,12 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
             val result = backend.throwAgentTurn(caller, lease, message)
             when (result) {
                 StopResult.Requested, StopResult.AlreadyRequested -> Unit
-                StopResult.NoActiveLease, StopResult.LeaseChanged ->
-                    throw CliOperationRejected("stop_target_changed", "The running turn changed before Throw was applied.")
+                StopResult.NoActiveLease,
+                StopResult.LeaseChanged,
+                StopResult.SettledParked,
+                StopResult.TargetChanged,
+                StopResult.NoActiveWork,
+                -> throw CliOperationRejected("stop_target_changed", "The running turn changed before Throw was applied.")
             }
             buildJsonObject {
                 put("agent_id", caller.value)

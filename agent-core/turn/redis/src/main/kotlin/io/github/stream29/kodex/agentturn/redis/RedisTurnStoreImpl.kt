@@ -99,6 +99,21 @@ internal class RedisTurnStoreImpl(
         return TurnLease(leaseId, deadline, leaseTtlMs)
     }
 
+    override suspend fun acquireParkedStopLease(agentId: AgentId, leaseId: TurnLeaseId): TurnLease? {
+        require(leaseId.isParkedStopLease()) {
+            "Parked stop leaseId must start with '$ParkedStopLeasePrefix', got '${leaseId.value}'."
+        }
+        val state = TurnState.Active(leaseId = leaseId, turnClock = null, phase = TurnPhase.Running)
+        val deadline = runTurnScript<Long>(
+            agentId,
+            LUA_ACQUIRE_PARKED_STOP_LEASE,
+            ScriptOutputType.INTEGER,
+            encodeTurn(state),
+        )
+        if (deadline == 0L) return null
+        return TurnLease(leaseId, deadline, leaseTtlMs)
+    }
+
     override suspend fun heartbeatTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease {
         val deadline = runTurnScript<Long>(agentId, LUA_HEARTBEAT_TURN, ScriptOutputType.INTEGER, leaseId.value)
         if (deadline == 0L) throw TurnInvalidException()

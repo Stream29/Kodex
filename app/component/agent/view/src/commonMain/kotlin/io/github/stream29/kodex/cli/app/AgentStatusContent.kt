@@ -6,7 +6,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
+import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
 import io.github.stream29.kodex.cli.agent.AgentIdleControl
+import io.github.stream29.kodex.cli.agent.canStopParkedAwait
 import io.github.stream29.kodex.cli.agent.idleControls
 import io.github.stream29.kodex.cli.agent.isCancelling
 import io.github.stream29.kodex.cli.agent.label
@@ -30,11 +32,14 @@ public actual fun AgentRuntimeStatusContent(
     environment: EnvironmentDescriptor?,
     coreSync: AgentCoreSyncState?,
 ) {
+    val hasPendingAsk = viewModel.requestUserInput.state.collectAsState().value is RequestUserInputState.Pending
+    val canStopParked = canStopParkedAwait(turnState, state, hasPendingAsk = hasPendingAsk)
     renderAgentRuntimeStatus(
-        viewModel, turnState, if (turnState == TurnState.NotActive) state.idleControls() else emptyList(),
+        viewModel, turnState, if (turnState == TurnState.NotActive && !canStopParked) state.idleControls() else emptyList(),
         viewModel.timelineCommandInProgress.collectAsState().value,
         settings, metrics, renderer, onBrowseWorkingDirectory, onOpenSettings, environment,
         coreSync ?: viewModel.coreSync.collectAsState().value,
+        canStopParked = canStopParked,
     )
 }
 
@@ -51,6 +56,7 @@ internal fun renderAgentRuntimeStatus(
     onOpenSettings: () -> Unit,
     environment: EnvironmentDescriptor?,
     coreSync: AgentCoreSyncState,
+    canStopParked: Boolean = false,
 ) {
     val pending = viewModel.pendingWorkspace.collectAsState().value
     val resolvedEnvironmentId = (pending ?: settings.cwd).environmentId
@@ -59,11 +65,17 @@ internal fun renderAgentRuntimeStatus(
         regular = {
             val ready = coreSync == AgentCoreSyncState.Ready
             if (ready) metrics?.let { renderer.Metrics(it) }
-            if (turnState is TurnState.Active) {
+            if (turnState is TurnState.Active || canStopParked) {
                 renderer.Action("Stop", ready && !turnState.isCancelling()) {
                     val liveTurn = viewModel.turnState.value
+                    val liveCanStopLive = liveTurn is TurnState.Active && !liveTurn.isCancelling()
+                    val liveCanStopParked = canStopParkedAwait(
+                        turnState = liveTurn,
+                        state = viewModel.state.value,
+                        hasPendingAsk = viewModel.requestUserInput.state.value is RequestUserInputState.Pending,
+                    )
                     if (viewModel.coreSync.value == AgentCoreSyncState.Ready &&
-                        liveTurn is TurnState.Active && !liveTurn.isCancelling()
+                        (liveCanStopLive || liveCanStopParked)
                     ) viewModel.cancel()
                 }
             } else {

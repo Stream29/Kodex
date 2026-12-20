@@ -20,6 +20,9 @@ public data class BrowserSignOutAction(
     val pending: Boolean,
     val failure: String?,
     val request: () -> Unit,
+    val confirmationMessage: String? = null,
+    val confirm: (() -> Unit)? = null,
+    val dismissConfirmation: (() -> Unit)? = null,
 )
 
 /**

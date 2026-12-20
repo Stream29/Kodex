@@ -6,10 +6,12 @@ import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.rpc.models.BackendSettings
-import io.github.stream29.kodex.rpc.models.CliFrontendSettings
+import io.github.stream29.kodex.rpc.models.NotificationHook
+import io.github.stream29.kodex.rpc.models.NotificationHookType
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
@@ -24,7 +26,7 @@ val unifiedSettingsStoreTest by testSuite {
     val changed = initial.copy(newSession = initial.newSession.copy(defaultEnvironmentId = "test-env"))
 
     test("stale concrete proposals fail and adopt the winning revision, including ABA") {
-        val persistence = MemorySettings(UnifiedSettings(initial, CliFrontendSettings()))
+        val persistence = MemorySettings(UnifiedSettings(initial))
         val first = PostgresUnifiedSettingsStore.open(persistence, initial)
         val second = PostgresUnifiedSettingsStore.open(persistence, initial)
         assertTrue(first.compareAndSet(initial, changed))
@@ -38,18 +40,55 @@ val unifiedSettingsStoreTest by testSuite {
         assertEquals(2L, persistence.value.revision)
     }
 
-    test("pure merges retain concurrent frontend changes and stop after three conflicting writes") {
-        val persistence = MemorySettings(UnifiedSettings(initial, CliFrontendSettings()))
+    test("pure merges retain concurrent newLineKey changes and stop after three conflicting writes") {
+        val persistence = MemorySettings(UnifiedSettings(initial))
         val store = PostgresUnifiedSettingsStore.open(persistence, initial)
         persistence.conflicts = 2
-        assertEquals(changed, store.update { changed })
-        assertEquals(NewLineKey.Enter, store.current.frontend.newLineKey)
+        val merged = store.update { current ->
+            current.copy(newSession = current.newSession.copy(defaultEnvironmentId = "test-env"))
+        }
+        val expected = changed.copy(newLineKey = NewLineKey.Enter)
+        assertEquals(expected, merged)
+        assertEquals(NewLineKey.Enter, store.current.backend.newLineKey)
         assertEquals(3L, store.current.revision)
         persistence.conflicts = 4
         assertFailsWith<IllegalStateException> { store.update { initial } }
         assertEquals(1, persistence.conflicts)
         assertEquals(persistence.value, store.current)
-        assertEquals(changed, store.current.backend)
+        assertEquals(expected, store.current.backend)
+    }
+
+    test("frontendErrorHooks only permit stop_unhandled_error while backend hooks allow all types") {
+        val persistence = MemorySettings(UnifiedSettings(initial))
+        val store = PostgresUnifiedSettingsStore.open(persistence, initial)
+        val validBackendHook = NotificationHook(
+            name = "notify",
+            types = NotificationHookType.entries.toSet(),
+            command = "echo backend",
+            environmentId = "env-1",
+        )
+        val validFrontendHook = NotificationHook(
+            name = "notify",
+            types = setOf(NotificationHookType.StopUnhandledError),
+            command = "echo frontend",
+            environmentId = "env-1",
+        )
+        val invalidFrontendHook = validFrontendHook.copy(
+            types = setOf(NotificationHookType.StopAssistantMessage),
+        )
+        val updated = initial.copy(
+            hooks = listOf(validBackendHook),
+            frontendErrorHooks = listOf(validFrontendHook),
+        )
+        assertTrue(store.compareAndSet(initial, updated))
+        assertEquals(listOf(validBackendHook), store.current.backend.hooks)
+        assertEquals(listOf(validFrontendHook), store.current.backend.frontendErrorHooks)
+
+        val rejected = assertFailsWith<IllegalArgumentException> {
+            store.compareAndSet(updated, updated.copy(frontendErrorHooks = listOf(invalidFrontendHook)))
+        }
+        assertIs<InvalidFrontendErrorHooks>(rejected.cause)
+        assertEquals(updated, store.current.backend)
     }
 }
 
@@ -62,7 +101,7 @@ private class MemorySettings(var value: UnifiedSettings) : UnifiedSettingsPersis
         if (conflicts > 0) {
             conflicts--
             this.value = this.value.copy(
-                frontend = this.value.frontend.copy(newLineKey = NewLineKey.Enter),
+                backend = this.value.backend.copy(newLineKey = NewLineKey.Enter),
                 revision = this.value.revision + 1,
             )
         }

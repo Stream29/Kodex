@@ -77,7 +77,6 @@ public actual class RpcGlobalSettings private constructor(
     public actual val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
     public actual val mcp: StateFlow<List<McpManagedServerState>>,
     public actual val environments: StateFlow<List<EnvironmentDescriptor>>,
-    internal val frontend: RpcFrontendSettings,
     private val widths: MutableStateFlow<SidebarWidthRequests>,
     private val localScope: CoroutineScope,
     private val owner: Job,
@@ -261,6 +260,12 @@ public actual class RpcGlobalSettings private constructor(
         widths.value = SidebarWidthRequests(left.toDouble(), right.toDouble())
     }
 
+    internal fun resizeSidebars(left: Double, right: Double) {
+        ensureActive()
+        require(left.isFinite() && left >= 0 && right.isFinite() && right >= 0)
+        widths.value = SidebarWidthRequests(left, right)
+    }
+
     internal fun resizeSidebar(side: ToolWindowSide, columns: Double) {
         ensureActive()
         require(columns.isFinite() && columns >= 0)
@@ -302,9 +307,8 @@ public actual class RpcGlobalSettings private constructor(
                 ) }
                 val mcp = async { local.resilientRpcStateIn("MCP servers", rpc::getMcpServersFlow, notifications) }
                 val environmentReads = async { local.resilientRpcStateIn("Environments", rpc::getEnvironmentsFlow, notifications) }
-                val frontend = async { RpcFrontendSettings.open(rpc, local, notifications) }
                 // A stream can cancel independently while another has not produced its first value.
-                awaitAll(settings, providers, providerCatalogs, mcp, environmentReads, frontend)
+                awaitAll(settings, providers, providerCatalogs, mcp, environmentReads)
                 val initialWidth = (applicationWidth / 4).toDouble()
                 val widths = MutableStateFlow(SidebarWidthRequests(initialWidth, initialWidth))
                 val environments = environmentReads.await()
@@ -317,7 +321,6 @@ public actual class RpcGlobalSettings private constructor(
                     providerCatalogs = providerCatalogs.await(),
                     mcp = mcp.await(),
                     environments = environments,
-                    frontend = frontend.await(),
                     widths = widths,
                     localScope = local,
                     owner = owner,

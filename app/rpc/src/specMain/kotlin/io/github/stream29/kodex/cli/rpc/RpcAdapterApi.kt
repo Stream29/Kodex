@@ -62,6 +62,7 @@ public expect class RpcGlobalEditor(
     rpc: GlobalBusiness,
     applicationScope: CoroutineScope,
     startLogin: (suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt)? = null,
+    clearLocalBrowserData: (suspend () -> Unit)? = null,
 ) : GlobalSettingsViewModel {
     override val environmentSettings: EnvironmentSettingsViewModel
     override val contextSourceSettings: ContextSourceSettingsViewModel

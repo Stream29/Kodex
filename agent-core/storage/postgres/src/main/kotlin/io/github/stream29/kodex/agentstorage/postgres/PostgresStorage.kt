@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.openai.PlanItemArg
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.*
@@ -11,7 +13,6 @@ import io.github.stream29.kodex.agentstorage.contract.ext.selectsRetention
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.scheduler.contract.*
-import io.github.stream29.kodex.scheduler.postgres.withJobs
 import io.github.stream29.kodex.scheduler.postgres.withJobs
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -58,6 +59,16 @@ import kotlin.time.Instant
 import kotlin.time.toJavaInstant
 import kotlin.time.toKotlinInstant
 
+private const val ParkedAwaitStopMessage: String = "Turn cancelled."
+
+private data class ParkedAwaitPosition(
+    val pendingIndex: Long?,
+    val pendingItems: List<PendingRecord>,
+    val stateIndex: Long?,
+    val stateType: CommitType?,
+    val state: AgentState,
+)
+
 private data class WriteOutcome<out T>(
     val head: TimelineHead?,
     val result: T,
@@ -84,6 +95,62 @@ private fun PendingEvent.occurrence(): EventOutcome.Occurred? = payload?.let {
         DynamicEventJson.encodeToString(DynamicEventRecordPayload.serializer(), it), it.ownerAgentId)
 }
 
+internal fun JdbcTransaction.deleteUnclaimedListenerWakeups(
+    agent: AgentId,
+    targets: Set<String>,
+): Int {
+    if (targets.isEmpty()) return 0
+    val jdbc = connection.connection as Connection
+    val commandIds = targets.map { "event:$it:$agent" }.toTypedArray()
+    val commandArray = jdbc.createArrayOf("text", commandIds)
+    val toDelete = try {
+        jdbc.prepareStatement(
+            """
+            SELECT id, payload_json
+            FROM pg_wakeup_outbox
+            WHERE agent_id = ?
+              AND command_id = ANY(?)
+              AND claim_token IS NULL
+            ORDER BY id ASC
+            FOR UPDATE
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setInt(1, agent.value)
+            stmt.setArray(2, commandArray)
+            stmt.executeQuery().use { rs ->
+                buildList {
+                    while (rs.next()) {
+                        val rowId = rs.getLong(1)
+                        val payloadJson = rs.getString(2)
+                        val control = runCatching {
+                            TurnControlJson.decodeFromString(TurnControl.serializer(), payloadJson)
+                        }.getOrNull() as? TurnControl.Steer ?: continue
+                        val observed = control.events.singleOrNull() as? Work.Event.DynamicEventObserved ?: continue
+                        if (observed.eventId in targets && control.ownerAgentId != agent) {
+                            add(rowId)
+                        }
+                    }
+                }
+            }
+        }
+    } finally {
+        commandArray.free()
+    }
+    if (toDelete.isEmpty()) return 0
+    val idArray = jdbc.createArrayOf("int8", toDelete.toTypedArray())
+    return try {
+        jdbc.prepareStatement(
+            "DELETE FROM pg_wakeup_outbox WHERE agent_id = ? AND id = ANY(?) AND claim_token IS NULL",
+        ).use { stmt ->
+            stmt.setInt(1, agent.value)
+            stmt.setArray(2, idArray)
+            stmt.executeUpdate()
+        }
+    } finally {
+        idArray.free()
+    }
+}
+
 /** Diff the entire snapshot: two pending calls may share the same listener. */
 private fun JdbcTransaction.syncAwaits(
     locked: LockedAgentMetadata, previous: List<PendingRecord>, next: List<PendingRecord>,
@@ -95,20 +162,28 @@ private fun JdbcTransaction.syncAwaits(
     val ledger = PostgresEventLedger(this, checkNotNull((connection.connection as Connection).schema))
     val before = old.flatMap { it.targets() }.toSet()
     val after = current.flatMap { it.targets() }.toSet()
+    val immediateWakeups = mutableListOf<Pair<String, DynamicEventRecordPayload>>()
     for (id in (before + after).sorted()) {
         when {
             id !in after -> ledger.unlisten(id, agent)
             id !in before -> {
                 parseDynamicEventId(id)
                 val payload = ledger.listen(id, agent) ?: continue
-                val source = "event:$id:$agent"
-                val owner = if (payload.ownerAgentId == agent) payload.toOwnerSteerableOrNull() else null
-                ledger.enqueueDirectWakeup(agent, TurnControl.Steer(
-                    source, events = listOf(owner ?: payload.toObservedSteerable(id)),
-                    sourceEventId = source, ownerAgentId = payload.ownerAgentId,
-                ))
+                immediateWakeups += id to payload
             }
         }
+    }
+    val removedTargets = before - after
+    if (removedTargets.isNotEmpty()) {
+        deleteUnclaimedListenerWakeups(agent, removedTargets)
+    }
+    for ((id, payload) in immediateWakeups) {
+        val source = "event:$id:$agent"
+        val owner = if (payload.ownerAgentId == agent) payload.toOwnerSteerableOrNull() else null
+        ledger.enqueueDirectWakeup(agent, TurnControl.Steer(
+            source, events = listOf(owner ?: payload.toObservedSteerable(id)),
+            sourceEventId = source, ownerAgentId = payload.ownerAgentId,
+        ))
     }
     val prior = old.associateBy { it.callId }
     val active = current.associateBy { it.callId }
@@ -576,7 +651,7 @@ public class PostgresAgentStorage private constructor(
         commits: List<AgentCommit>,
         timestamp: Instant,
     ) {
-        val containsCompletion = commits.any { it.commitType.isExecutionResult() }
+        val containsCompletion = commits.any { it.isExecutionResult() }
         writeTimeline(lockParentAscending = containsCompletion) { locked ->
             checkRevertClock(expectedRevertClock, locked.revertClock)
             check(mainTrackIndex() == 0L) { "Agent timeline is already initialized." }
@@ -597,6 +672,7 @@ public class PostgresAgentStorage private constructor(
         expectedLeaseId: String?,
         pendingDrafts: List<PendingToolDraft>?,
         sourceEventIds: Map<Int, String>,
+        expectedPending: List<PendingRecord>?,
     ): Long {
         if (replayThrough != null) {
             val expectedMain = requireNotNull(mainTrackIndex) {
@@ -606,10 +682,33 @@ public class PostgresAgentStorage private constructor(
                 "replayThrough ($replayThrough) must be >= mainTrackIndex ($expectedMain)."
             }
         }
-        val containsCompletion = commits.any { it.commitType.isExecutionResult() }
+        if (expectedPending != null) {
+            requireNotNull(mainTrackIndex) {
+                "expectedPending requires a non-null mainTrackIndex."
+            }
+            requireNotNull(replayThrough) {
+                "expectedPending requires a non-null replayThrough."
+            }
+        }
+        val containsCompletion = commits.any { it.isExecutionResult() }
         return writeTimeline(lockParentAscending = containsCompletion) { locked ->
             checkWriteFrontier(locked, revertClock, turnClock, expectedLeaseId, mainTrackIndex)
             val currentHead = tailUnsafe(sqlAgentId)
+            if (expectedPending != null) {
+                val expectedHead = requireNotNull(replayThrough) {
+                    "expectedPending requires a non-null replayThrough."
+                }
+                val actualPending = latestPending()
+                if (currentHead != expectedHead || actualPending != expectedPending) {
+                    throw MainTrackFrontierMismatchException(
+                        turnClock,
+                        mainTrackIndex,
+                        MainTrackFrontier(locked.revertClock, locked.turnClock, mainTrackIndex()),
+                        expectedReplayThrough = expectedHead.takeIf { currentHead != expectedHead },
+                        actualHeadIndex = currentHead.takeIf { currentHead != expectedHead },
+                    )
+                }
+            }
             if (replayThrough != null && currentHead > replayThrough && commits.selectsRetention) {
                 val drift = AgentCommitsTable.select(AgentCommitsTable.payload).where {
                     (AgentCommitsTable.agentId eq sqlAgentId) and (AgentCommitsTable.commitIndex greater replayThrough) and
@@ -728,7 +827,7 @@ public class PostgresAgentStorage private constructor(
         buildCompletedCommit: (PendingRecord, EventOutcome?, Instant) -> AgentCommit.CompletedTool,
         timestamp: Instant,
     ): BuiltinAwaitBatchSettlementResult = writeTimeline(
-        lockParentAscending = trailingCommits.any { it.commitType.isExecutionResult() },
+        lockParentAscending = trailingCommits.any { it.isExecutionResult() },
     ) { locked ->
         checkWriteFrontier(locked, revertClock, turnClock, expectedLeaseId)
         val previous = latestPending()
@@ -873,7 +972,7 @@ public class PostgresAgentStorage private constructor(
         sourceEventIds: Map<Int, String>,
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
     ): Long {
-        val containsCompletion = trailingCommits.any { it.commitType.isExecutionResult() }
+        val containsCompletion = trailingCommits.any { it.isExecutionResult() }
         return writeTimeline(lockParentAscending = containsCompletion) { locked ->
             checkWriteFrontier(locked, revertClock, turnClock, expectedLeaseId)
             val previous = latestPending()
@@ -908,6 +1007,68 @@ public class PostgresAgentStorage private constructor(
         appendBatch(sqlAgentId, locked, index, listOf(Snapshot.PendingTools(records)), timestamp, index)
     }
 
+    public override suspend fun settleParkedAwaitStopIfAt(
+        epoch: RevertClock,
+        pendingSnapshotIndex: Long,
+        expectedTurnClock: TurnClock,
+    ): Long? {
+        if (pendingSnapshotIndex <= 0L) return null
+        return writeTimeline(lockParentAscending = true) { locked ->
+            try {
+                checkWriteFrontier(locked, epoch, expectedTurnClock, expectedLeaseId = null)
+            } catch (_: RevertClockMismatchException) {
+                return@writeTimeline WriteOutcome(head = null, result = null)
+            } catch (_: MainTrackFrontierMismatchException) {
+                return@writeTimeline WriteOutcome(head = null, result = null)
+            }
+            if (latestAskUserEntries(sqlAgentId).any(AskUserEntry::isPending)) {
+                return@writeTimeline WriteOutcome(head = null, result = null)
+            }
+            val (pendingIndex, pendingItems, stateIndex, stateType, state) =
+                (connection.connection as Connection).readAgentStateRow(agentId) {
+                    val rowPendingIndex = getLong("pending_index").takeUnless { wasNull() }
+                    val rowPendingItems = effectivePending()
+                    val rowStateIndex = getLong("state_index").takeUnless { wasNull() }
+                    val rowStateType = getString("state_type")?.let(CommitType::fromWireName)
+                    val rowState = agentState()
+                    ParkedAwaitPosition(rowPendingIndex, rowPendingItems, rowStateIndex, rowStateType, rowState)
+                } ?: return@writeTimeline WriteOutcome(head = null, result = null)
+            val coveredByCompletion = stateType != null &&
+                stateType.isExecutionResult() &&
+                stateIndex != null &&
+                pendingIndex != null &&
+                stateIndex >= pendingIndex
+            if (state !is AgentState.AwaitPending ||
+                coveredByCompletion ||
+                pendingIndex != pendingSnapshotIndex ||
+                pendingItems.isEmpty() ||
+                pendingItems.any { it !is PendingAwaitRecord }
+            ) {
+                return@writeTimeline WriteOutcome(head = null, result = null)
+            }
+            val pgNow = pgClockTimestamp()
+            val message = ParkedAwaitStopMessage
+            val failedTools = pendingItems.mapNotNull { it.toFailedCommitOrNull(message) }
+            val commits = buildList<AgentCommit> {
+                addAll(failedTools)
+                add(Snapshot.PendingTools(emptyList()))
+                add(IndexEvent.Steer.TurnAborted(TurnAbortReason.Cancelled, message))
+                add(Completed.Failure(message, TurnAbortReason.Cancelled))
+            }
+            val index = nextIndex(tailUnsafe(sqlAgentId))
+            appendBatch<Long?>(
+                sqlAgentId = sqlAgentId,
+                locked = locked,
+                commitIndex = index,
+                commits = commits,
+                timestamp = pgNow,
+                result = index,
+            ).also {
+                publishBatchCompletionInTx(schema, locked, index, commits)
+            }
+        }
+    }
+
     private fun JdbcTransaction.latestPending(): List<PendingRecord> =
         (connection.connection as Connection).readAgentStateRow(agentId) { effectivePending() }.orEmpty()
 
@@ -919,7 +1080,7 @@ public class PostgresAgentStorage private constructor(
         expectedLeaseId: String?,
         transform: (KodexAgentSettings) -> KodexAgentSettings?,
     ): Long? {
-        val containsCompletion = trailingCommits.any { it.commitType.isExecutionResult() }
+        val containsCompletion = trailingCommits.any { it.isExecutionResult() }
         return writeTimeline(lockParentAscending = containsCompletion) { locked ->
             if (expectedTurnClock == null) checkRevertClock(expectedRevertClock, locked.revertClock)
             else checkWriteFrontier(locked, expectedRevertClock, expectedTurnClock, expectedLeaseId)

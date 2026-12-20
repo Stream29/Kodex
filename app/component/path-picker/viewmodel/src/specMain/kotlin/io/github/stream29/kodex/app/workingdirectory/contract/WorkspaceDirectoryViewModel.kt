@@ -11,6 +11,7 @@ public data class WorkspaceDirectoryDraft(
     public val picker: DirectoryPickerViewModel,
     public val submitting: Boolean = false,
     public val error: String? = null,
+    public val recentDirectories: List<String> = emptyList(),
 )
 
 public interface WorkspaceDirectoryViewModel : WorkingDirectoryViewModel {

@@ -12,6 +12,8 @@ public data class DirectoryPickerState(
     public val filterQuery: String = "",
     /** Current request lifecycle and its observable result. */
     public val loadState: DirectoryPickerLoadState,
+    /** Bounded recently confirmed canonical directories for this picker's environment (newest first). */
+    public val recentDirectories: List<String> = emptyList(),
 )
 
 /**

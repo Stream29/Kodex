@@ -67,6 +67,8 @@ public data class AgentCoreView(
     public val updatedAt: Instant?,
     /** Current bridge projection for this runner, independent of the durable history index. */
     public val acpConfigOptions: List<AcpConfigOption> = emptyList(),
+    /** Effective pending snapshot commit index when parked in stoppable AwaitPending (excluding pending AskUser). */
+    public val pendingSnapshotIndex: Long? = null,
 )
 
 @Serializable

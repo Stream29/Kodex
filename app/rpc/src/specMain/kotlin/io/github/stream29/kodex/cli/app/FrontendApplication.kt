@@ -5,9 +5,11 @@ import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummaryStore
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
+import io.github.stream29.kodex.app.application.contract.SidebarLocalSeed
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.application.contract.EnvironmentFilesPort
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
+import io.github.stream29.kodex.app.pathpicker.contract.RecentDirectoriesRegistry
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
 import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
@@ -47,6 +49,9 @@ public expect suspend fun <R> withFrontendApplication(
     workingDirectory: String = "",
     applicationWidth: Int? = null,
     backendUrl: String? = null,
+    initialSidebarSeed: SidebarLocalSeed? = null,
+    initialWorkspaceSeed: WorkspaceLocalSeed? = null,
+    clearLocalBrowserData: (suspend () -> Unit)? = null,
     render: suspend CoroutineScope.(KodexApplication) -> R,
 ): R
 
@@ -59,6 +64,9 @@ public class FrontendApplicationContext internal constructor(
     public val workingDirectory: String,
     public val applicationWidth: Int?,
     public val backendUrl: String?,
+    public val initialSidebarSeed: SidebarLocalSeed? = null,
+    public val initialWorkspaceSeed: WorkspaceLocalSeed? = null,
+    public val clearLocalBrowserData: (suspend () -> Unit)? = null,
     public val reportUnhandledError: (Throwable) -> Unit,
     public val authenticationExpired: StateFlow<String?>,
     public val onAuthExpired: (Throwable) -> Unit,
@@ -88,4 +96,5 @@ public class FrontendApplicationBinding(
     public val subagents: io.github.stream29.kodex.app.application.contract.SubagentReads? = null,
     public val turnErrors: Flow<AgentTurnError> = emptyFlow(),
     public val environmentFilesPort: EnvironmentFilesPort? = null,
+    public val recentDirectories: RecentDirectoriesRegistry? = null,
 )

@@ -252,6 +252,17 @@ class CliContractTest {
         usage("session", "rename", "--session=1", "--name=x")
     }
 
+    @Test
+    fun agentConfigSetHelpDocumentsPreemptionAndResumeSemantics() {
+        val help = assertIs<CliParseResult.Help>(CliContract.parse(listOf("agent", "config", "set", "--help")))
+        val normalized = help.text.replace(Regex("\\s+"), " ")
+        assertTrue("false stops the turn immediately" in normalized)
+        assertTrue("preempts the current turn at the next safepoint" in normalized)
+        assertTrue("Use --resume true if the Agent must continue working or send a reply" in normalized)
+        assertTrue("use --resume false only to stop immediately after applying the change" in normalized)
+        assertTrue("Switch early before long work when changing --cwd." in normalized)
+    }
+
     private fun parsed(vararg args: String): CliParseResult.ParsedCommand =
         assertIs<CliParseResult.ParsedCommand>(CliContract.parse(args.toList()))
 

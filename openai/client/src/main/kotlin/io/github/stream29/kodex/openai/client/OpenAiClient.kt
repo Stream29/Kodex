@@ -1658,7 +1658,12 @@ internal fun Throwable.isRetryableOpenAiException(
     if (cause is OpenAiHttpStreamException && cause.bodyLimitExceeded) return false
     val status = openAiHttpStatus()
     if (status != null && status !in 200..299) {
-        return HttpStatusCode.fromValue(status).isRetryableOpenAiStatus(retry)
+        if (HttpStatusCode.fromValue(status).isRetryableOpenAiStatus(retry)) return true
+        val diagnostic = (cause as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic ?: return false
+        return status == HttpStatusCode.BadRequest.value &&
+            retry.retryServerErrors &&
+            diagnostic.reason == OpenAiFailureReason.ServerError &&
+            (diagnostic.errorCode == "upstream_error" || diagnostic.errorType == "upstream_error")
     }
     return cause.isRetryableOpenAiTransportException(retry)
 }

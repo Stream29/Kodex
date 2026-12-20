@@ -100,7 +100,8 @@ public actual fun CompactionRetainedItem.toCompactionRetainedResponseHistoryItem
 
 public actual fun CompactionPoint.Handoff.render(agentId: AgentId, revertClock: Long): String {
     require(revertClock >= 0L)
-    return "Prior context through ($throughCommitIndex,$throughPartIndex). Read it with " +
+    return "Prior history through ($throughCommitIndex,$throughPartIndex) was omitted or pruned from this window. " +
+        "Read full history on demand with " +
         "`kodex agent read --agent $agentId --to $throughCommitIndex --expected-epoch $revertClock` " +
         "or `kodex agent sql --query 'SELECT commit_index, part_index, commit_type, payload FROM agent_commits " +
         "WHERE agent_id = $agentId AND (commit_index, part_index) <= ($throughCommitIndex,$throughPartIndex) " +

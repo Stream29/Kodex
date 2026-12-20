@@ -5,6 +5,7 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.createAgentTimelineControls
@@ -12,6 +13,7 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
@@ -102,9 +104,30 @@ internal class HttpBoundAgent(
         }
     }
 
-    override suspend fun stop() {
+    override fun captureStopTarget(): AgentControlStopRequest? {
+        val active = subscriptions.turnState.value as? TurnState.Active
+        if (active != null) return AgentControlStopRequest(expectedLeaseId = active.leaseId)
+        val snapshot = publishedCore.value ?: return null
+        if (snapshot.head.revertClock != subscriptions.head.value.revertClock) return null
+        val coreView = snapshot.core
+        if (coreView.state.value.durablePosition !is AgentStateValue.AwaitPending) return null
+        val pendingIndex = coreView.pendingSnapshotIndex?.takeIf { it > 0L } ?: return null
+        if (coreView.ask?.entries?.any(AskUserEntry::isPending) == true) return null
+        return AgentControlStopRequest(
+            epoch = snapshot.head.revertClock,
+            pendingSnapshotIndex = pendingIndex,
+        )
+    }
+
+    override suspend fun stop(): StopResult {
         core.commandEpoch()
-        runtime.stop(agentId, AgentControlStopRequest((subscriptions.turnState.value as? TurnState.Active)?.leaseId))
+        val request = captureStopTarget() ?: return StopResult.NoActiveWork
+        return runtime.stop(agentId, request)
+    }
+
+    override suspend fun stop(request: AgentControlStopRequest): StopResult {
+        core.commandEpoch()
+        return runtime.stop(agentId, request)
     }
 
     suspend fun submitAskUserAnswer(askId: AskId, request: BusinessRequests.SubmitAnswer): AskUserEntry =

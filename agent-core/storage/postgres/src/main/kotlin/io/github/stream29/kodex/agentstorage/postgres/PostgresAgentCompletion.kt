@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstate.contract.atSafePoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.contract.executionPositionInGroup
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -54,13 +55,22 @@ private fun completionPayload(
     body = DynamicEventBody.SubagentCompleted(source.agentId, source.parentAgentId, outcome, reason, sourceEventId = eventId),
 )
 
+internal fun AgentCommit.isTransparentSwitchCheckpoint(): Boolean =
+    this is CompactionPoint.Repaired || this is CompactionPoint.Pruned || this is CompactionPoint.Handoff
+
+internal fun AgentCommit.isExecutionResult(): Boolean =
+    !isTransparentSwitchCheckpoint() && commitType.isExecutionResult()
+
 internal fun JdbcTransaction.publishBatchCompletionInTx(
     schema: String,
     source: LockedAgentMetadata,
     index: Long,
     commits: List<AgentCommit>,
 ) {
-    val selected = commits.executionPositionInGroup { it.commitType } ?: return
+    val selected = commits
+        .filterNot { it.isTransparentSwitchCheckpoint() }
+        .executionPositionInGroup { it.commitType }
+        ?: return
     if (!selected.commitType.isExecutionResult()) return
     val jdbc = connection.connection as Connection
     val result = jdbc.readAgentStateRow(source.agentId, index) {

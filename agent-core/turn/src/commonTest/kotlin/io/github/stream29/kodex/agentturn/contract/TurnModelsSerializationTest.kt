@@ -219,4 +219,32 @@ val turnModelsSerializationTest by testSuite {
         assertFailsWith<IllegalArgumentException> { ControlDeduplicationScope.fromWireName("other") }
 
     }
+
+    test("StopResult preserves existing entries, appends parked stop outcomes, and round-trips") {
+        assertEquals(
+            listOf(
+                StopResult.Requested,
+                StopResult.AlreadyRequested,
+                StopResult.NoActiveLease,
+                StopResult.LeaseChanged,
+                StopResult.SettledParked,
+                StopResult.TargetChanged,
+                StopResult.NoActiveWork,
+            ),
+            StopResult.entries,
+        )
+        for (result in StopResult.entries) {
+            val encoded = TurnControlJson.encodeToString(StopResult.serializer(), result)
+            assertEquals(result, TurnControlJson.decodeFromString(StopResult.serializer(), encoded))
+        }
+    }
+
+    test("ParkedStopLeasePrefix identifies only leases in the parked stop namespace") {
+        assertEquals("parked-stop:", ParkedStopLeasePrefix)
+        assertTrue(TurnLeaseId("${ParkedStopLeasePrefix}abc").isParkedStopLease())
+        assertTrue(TurnLeaseId(ParkedStopLeasePrefix).isParkedStopLease())
+        assertFalse(TurnLeaseId("parked-stop").isParkedStopLease())
+        assertFalse(TurnLeaseId("prefix-${ParkedStopLeasePrefix}abc").isParkedStopLease())
+        assertFalse(TurnLeaseId("regular-turn").isParkedStopLease())
+    }
 }

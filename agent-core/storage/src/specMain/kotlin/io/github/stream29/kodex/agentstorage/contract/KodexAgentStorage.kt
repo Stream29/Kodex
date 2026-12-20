@@ -238,6 +238,7 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         expectedLeaseId: String? = null,
         pendingDrafts: List<PendingToolDraft>? = null,
         sourceEventIds: Map<Int, String> = emptyMap(),
+        expectedPending: List<PendingRecord>? = null,
     ): Long
 
     public suspend fun addPendingIfAt(
@@ -268,6 +269,17 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         timestamp: Instant,
         expectedLeaseId: String? = null,
     ): Long
+
+    /**
+     * Atomically settles a parked `AwaitPending` Stop at the exact `(epoch, pendingSnapshotIndex, expectedTurnClock)`
+     * without advancing `turnClock`, excluding pending `AskUser` entries and completed positions.
+     * Returns the newly appended commit group index on match, or `null` if the target no longer matches.
+     */
+    public suspend fun settleParkedAwaitStopIfAt(
+        epoch: RevertClock,
+        pendingSnapshotIndex: Long,
+        expectedTurnClock: TurnClock,
+    ): Long?
 
     public suspend fun patchSettingsIfAt(
         expectedRevertClock: RevertClock,

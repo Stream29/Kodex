@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchExcepti
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
+import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
@@ -302,7 +303,48 @@ internal class RpcAgentViewModel(
         if (turnState.value != TurnState.NotActive || binding.controls.value.commands.any { it is TurnControl.Resume }) return
         operate { binding.resume() }
     }
-    override fun cancel(): Unit = operate { binding.stop() }
+    override fun cancel() {
+        if (!owner.isActive) return
+        binding.ensureActive()
+        val epoch = try {
+            binding.commandEpoch()
+        } catch (failure: IllegalStateException) {
+            report(failure)
+            return
+        }
+        val target = binding.captureStopTarget()
+        if (target == null) {
+            report(IllegalStateException("Nothing active or waiting to stop."))
+            return
+        }
+        local.launch {
+            try {
+                binding.ensureCommandEpoch(epoch)
+                when (binding.stop(target)) {
+                    StopResult.Requested,
+                    StopResult.AlreadyRequested,
+                    StopResult.SettledParked,
+                    -> Unit
+
+                    StopResult.LeaseChanged ->
+                        report(IllegalStateException("The running turn changed before Stop was applied."))
+
+                    StopResult.TargetChanged ->
+                        report(IllegalStateException("The waiting state changed before Stop was applied."))
+
+                    StopResult.NoActiveLease ->
+                        report(IllegalStateException("The running turn had already ended before Stop was applied."))
+
+                    StopResult.NoActiveWork ->
+                        report(IllegalStateException("Nothing active or waiting to stop."))
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Throwable) {
+                report(error)
+            }
+        }
+    }
     override fun forceCompact(resume: Boolean) {
         if (!state.value.canForceCompact() || timelineCommandInProgress.value) return
         command(start = CoroutineStart.UNDISPATCHED) { binding.timelineControls.compact(resume) }

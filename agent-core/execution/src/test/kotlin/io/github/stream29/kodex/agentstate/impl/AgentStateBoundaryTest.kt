@@ -164,4 +164,74 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         assertEquals(AgentState.ToolPending(listOf(ordinary)), phase(CommitType.WorkCompletedTool, 12, 11, listOf(ordinary)))
         assertEquals(AgentState.AwaitPending(listOf(await)), phase(CommitType.AssistantMessageCommentary, 12, 11, listOf(await)))
     }
+
+    test("only Repaired, Pruned, and Handoff switch checkpoints are transparent to execution state") {
+        val repaired = CompactionPoint.Repaired(listOf(testUserMessage("repaired")))
+        val pruned = CompactionPoint.Pruned(listOf(testUserMessage("pruned")))
+        val handoff = CompactionPoint.Handoff(throughCommitIndex = 1L, throughPartIndex = 0)
+        val transparentPoints = listOf<CompactionPoint>(repaired, pruned, handoff)
+        val switchSettings = testResponsesSettings(model = OpenAiModelId("switched"))
+
+        // Transparent checkpoints on an empty timeline stay Empty; Native/Summary become Completed.Success.
+        for (point in transparentPoints) {
+            val s = testStateStorage()
+            val idx = s.appendTestCommits(switchSettings, point, Continuation.Invalid("switch_llm"))
+            assertEquals(AgentState.Empty, s.getStateAt(s.currentHead().revertClock, idx))
+        }
+
+        // Transparent checkpoints preserve every preceding durable phase, even across consecutive switches.
+        val baselines: List<Pair<AgentCommit, AgentState>> = listOf(
+            Completed.Failure("boom") to AgentState.Completed.Failure("boom", cancelled = false),
+            Completed.Success to AgentState.Completed.Success,
+            testUserMessage("hello") to AgentState.UserMessage,
+            testCompletedTool(testFunctionCall("lookup", "call-t1"), "ok") to AgentState.ToolCompleted,
+            Resume() to AgentState.Resuming,
+        )
+        for ((baselineCommit, expectedState) in baselines) {
+            val s = testStateStorage()
+            s.appendTestCommits(baselineCommit)
+            val clock = s.currentHead().revertClock
+            for (point in transparentPoints) {
+                val at = s.appendTestCommits(switchSettings, point, Continuation.Invalid("switch_llm"))
+                assertEquals(expectedState, s.getStateAt(clock, at))
+            }
+            // Native and Summary still project to Completed.Success.
+            val nativeAt = s.appendTestCommits(CompactionPoint.Native(encryptedContent = "n"))
+            assertEquals(AgentState.Completed.Success, s.getStateAt(clock, nativeAt))
+            val summaryAt = s.appendTestCommits(CompactionPoint.Summary("s"))
+            assertEquals(AgentState.Completed.Success, s.getStateAt(clock, summaryAt))
+        }
+
+        // Same-group settled tool + transparent switch checkpoint (resume = false) projects to ToolCompleted.
+        val settledTool = testCompletedTool(testFunctionCall("lookup", "call-same"), "ok")
+        for (point in transparentPoints) {
+            val s = testStateStorage()
+            val clock = s.currentHead().revertClock
+            val withoutResume = s.appendTestCommits(
+                Snapshot.PendingTools(emptyList()),
+                settledTool,
+                switchSettings,
+                point,
+                Continuation.Invalid("switch_llm"),
+            )
+            assertEquals(AgentState.ToolCompleted, s.getStateAt(clock, withoutResume))
+
+            val withResume = s.appendTestCommits(
+                switchSettings,
+                point,
+                Continuation.Invalid("switch_llm"),
+                Resume(),
+            )
+            assertEquals(AgentState.Resuming, s.getStateAt(clock, withResume))
+        }
+
+        // Reverting to a transparent switch checkpoint after UserMessage still sees UserMessage as retainedState.
+        val revertStorage = testStateStorage()
+        val (_, f) = revertStorage.beginTurn()
+        revertStorage.appendTestCommits(testUserMessage("unfinished"))
+        val cut = revertStorage.appendTestCommits(switchSettings, handoff, Continuation.Invalid("switch_llm"))
+        revertStorage.appendTestCommits(testUserMessage("tail"))
+        val rewound = revertStorage.revertTo(f.revertClock, f.turnClock, cut, resume = false)
+        assertEquals(AgentState.Completed.Success, revertStorage.getStateAt(rewound.revertClock, rewound.headIndex))
+    }
 }

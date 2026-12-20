@@ -3,7 +3,9 @@ package io.github.stream29.kodex.cli.agent
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.ComposerState
+import io.github.stream29.kodex.rpc.models.AgentCoreView
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 
 /** A timeline control available only when the Agent has no active turn. */
 public enum class AgentIdleControl {
@@ -19,15 +21,48 @@ public expect fun AgentIdleControl.label(): String
 
 public expect fun TurnState.isCancelling(): Boolean
 
+/**
+ * Authoritative predicate for whether a parked `AwaitPending` core projection is eligible for Stop:
+ * requires no active turn, durable `AwaitPending`, positive `pendingSnapshotIndex`, and no
+ * unanswered `AskUserEntry`.
+ */
+public expect fun canStopParkedAwait(
+    turnState: TurnState,
+    core: AgentCoreView?,
+): Boolean
+
+/**
+ * Explicit-field predicate for parked `AwaitPending` Stop eligibility:
+ * requires no active turn, durable `AwaitPending`, positive [pendingSnapshotIndex], and no
+ * pending `AskUser`.
+ */
+public expect fun canStopParkedAwait(
+    turnState: TurnState,
+    state: AgentStateValue,
+    pendingSnapshotIndex: Long?,
+    hasPendingAsk: Boolean,
+): Boolean
+
+/**
+ * View-layer predicate over [AgentStateSnapshot] where `pendingSnapshotIndex` lives on the
+ * binding: requires no active turn, durable `AwaitPending`, and no pending `AskUser`.
+ */
+public expect fun canStopParkedAwait(
+    turnState: TurnState,
+    state: AgentStateSnapshot,
+    hasPendingAsk: Boolean = false,
+): Boolean
+
 public sealed interface ComposerPrimaryAction {
     public data class Send(public val enabled: Boolean) : ComposerPrimaryAction
     public data class Stop(public val enabled: Boolean, public val cancelling: Boolean) : ComposerPrimaryAction
 }
 
-/** Projects the one Composer button; a blank draft selects Stop only during an active turn. */
+/** Projects the one Composer button; a blank draft selects Stop during an active turn or stoppable parked await. */
 public expect fun composerPrimaryAction(
     turnState: TurnState,
     composer: ComposerState,
     coreSync: AgentCoreSyncState,
     providerSelectionRequired: Boolean,
+    canStopParked: Boolean = false,
 ): ComposerPrimaryAction

@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 public actual fun createApplicationPreferencesViewModel(
@@ -29,7 +30,19 @@ private class DefaultApplicationPreferencesViewModel(
     init {
         scope.launch {
             combine(dependencies.widths, dependencies.newLineKey) { _, _ -> Unit }
-                .collect { if (active) mutable.value = project() }
+                .collect {
+                    if (active) {
+                        val widths = dependencies.widths.value
+                        val key = dependencies.newLineKey.value
+                        mutable.update { current ->
+                            current.copy(
+                                leftWidth = widths.first.coerceAtLeast(MinimumSidebarWidthColumns),
+                                rightWidth = widths.second.coerceAtLeast(MinimumSidebarWidthColumns),
+                                newLineKey = key,
+                            )
+                        }
+                    }
+                }
         }
         owner.invokeOnCompletion { close() }
         if (!owner.isActive) close()
@@ -41,6 +54,7 @@ private class DefaultApplicationPreferencesViewModel(
             leftWidth = widths.first.coerceAtLeast(MinimumSidebarWidthColumns),
             rightWidth = widths.second.coerceAtLeast(MinimumSidebarWidthColumns),
             newLineKey = dependencies.newLineKey.value,
+            canClearLocalBrowserData = dependencies.clearLocalBrowserData != null,
         )
     }
 
@@ -61,6 +75,49 @@ private class DefaultApplicationPreferencesViewModel(
         }
     }
     override fun setSubmitKey(submitKey: SubmitKey) { setNewLineKey(submitKey.newLineKey) }
+
+    override fun clearLocalBrowserData() {
+        if (!active) return
+        val action = dependencies.clearLocalBrowserData ?: return
+        if (mutable.value.clearingLocalBrowserData) return
+        mutable.update {
+            it.copy(
+                clearingLocalBrowserData = true,
+                clearLocalBrowserDataError = null,
+                clearLocalBrowserDataCompleted = false,
+            )
+        }
+        scope.launch {
+            try {
+                action()
+                if (active) {
+                    mutable.update {
+                        it.copy(
+                            clearingLocalBrowserData = false,
+                            clearLocalBrowserDataError = null,
+                            clearLocalBrowserDataCompleted = true,
+                        )
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                if (active) {
+                    val detail = failure.message?.takeIf(String::isNotBlank)
+                        ?: failure::class.simpleName
+                        ?: "Could not clear local browser data."
+                    mutable.update {
+                        it.copy(
+                            clearingLocalBrowserData = false,
+                            clearLocalBrowserDataError = detail,
+                            clearLocalBrowserDataCompleted = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private fun safely(action: () -> Unit) {
         try {
             action()

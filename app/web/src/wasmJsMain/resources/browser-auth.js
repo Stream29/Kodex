@@ -31,6 +31,11 @@ const deviceCode = requestedCodes.length === 1 &&
 
 const SHELL_SCHEMA_VERSION = 1;
 const hex64Pattern = /^[0-9a-f]{64}$/;
+const backendInstanceIdPattern = /^[a-zA-Z0-9._-]{1,128}$/;
+
+function parseBackendInstanceId(raw) {
+    return typeof raw === "string" && backendInstanceIdPattern.test(raw) ? raw : null;
+}
 const maxAuthResponseBytes = 65_536;
 const maxManifestResponseBytes = 262_144;
 const documentId = globalThis.crypto?.randomUUID?.() ?? `doc-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -156,6 +161,7 @@ const repairedAssetUrls = new Set(); // bounded 1 active repair per key per docu
 let authGeneration = 0;
 let lastIssuedGeneration = 0;
 let pendingHandoff = null;
+let activeBackendInstanceId = null;
 let browserAuthenticated = false;
 let passkeyRegistrationAllowed = false;
 let authAdmitted = false;
@@ -841,6 +847,7 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
                 httpStatus: 401,
                 protocol: "",
                 tokenLabel: null,
+                backendInstanceId: null,
                 release: null,
                 releaseState: "not-applicable",
                 releaseMismatch: false,
@@ -866,6 +873,7 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
                 httpStatus: 401,
                 protocol: "",
                 tokenLabel: null,
+                backendInstanceId: null,
                 release: null,
                 releaseState: "not-applicable",
                 releaseMismatch: false,
@@ -889,8 +897,16 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
                     errorMeta,
                 );
             }
+            if (workspace && result.authenticated && result.backend_instance_id != null &&
+                typeof result.backend_instance_id !== "string") {
+                throw new DisplayError(
+                    describe("Invalid session response: 'backend_instance_id' must be a string or null."),
+                    errorMeta,
+                );
+            }
             const releaseCheck = await verifyProductionRelease(response);
             const protocol = result.authenticated ? (result.business_protocol ?? "") : "";
+            const backendInstanceId = result.authenticated ? parseBackendInstanceId(result.backend_instance_id) : null;
             const protocolMismatch = isProductionManifest && result.authenticated &&
                 Boolean(docProtocol) && protocol !== docProtocol;
             const protocolDiagnostic = protocolMismatch
@@ -902,6 +918,7 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
                 httpStatus: response.status,
                 protocol,
                 tokenLabel: result.authenticated ? (result.token_label ?? null) : null,
+                backendInstanceId,
                 release: releaseCheck.release,
                 releaseState: releaseCheck.state,
                 releaseMismatch: releaseCheck.state === "mismatch",
@@ -947,6 +964,7 @@ function revokePasskeyAndSlot() {
 
 function revokeSessionUi() {
     revokePasskeyAndSlot();
+    activeBackendInstanceId = null;
     browserAuthenticated = false;
     authAdmitted = false;
     invalidateNavigationLock();
@@ -959,10 +977,13 @@ function takeHandoffSession() {
     if (!slot) return null;
     if (slot.documentId !== documentId || slot.generation !== authGeneration) return null;
     if (isProductionManifest && slot.release !== docRelease) return null;
+    const backendInstanceId = parseBackendInstanceId(slot.backendInstanceId);
+    activeBackendInstanceId = backendInstanceId;
     return {
         authenticated: true,
         protocol: slot.protocol,
         tokenLabel: slot.tokenLabel,
+        backendInstanceId,
         generation: slot.generation,
         release: slot.release,
         httpStatus: slot.httpStatus,
@@ -987,6 +1008,7 @@ async function workspaceSession() {
                 authenticated: false,
                 protocol: status.protocol,
                 tokenLabel: null,
+                backendInstanceId: null,
                 generation: gen,
                 release: status.release,
                 httpStatus: status.httpStatus,
@@ -1005,6 +1027,7 @@ async function workspaceSession() {
                 authenticated: false,
                 protocol: status.protocol,
                 tokenLabel: null,
+                backendInstanceId: null,
                 generation: gen,
                 release: status.release,
                 httpStatus: status.httpStatus,
@@ -1015,10 +1038,15 @@ async function workspaceSession() {
             };
         }
         if (gen === authGeneration && updateCheck?.expired) cancelUpdateCheck();
+        const backendInstanceId = status.authenticated ? parseBackendInstanceId(status.backendInstanceId) : null;
+        if (gen === authGeneration) {
+            activeBackendInstanceId = backendInstanceId;
+        }
         return {
             authenticated: status.authenticated,
             protocol: status.authenticated ? status.protocol : "",
             tokenLabel: status.authenticated ? status.tokenLabel : null,
+            backendInstanceId,
             generation: gen,
             release: status.release,
             httpStatus: status.httpStatus,
@@ -1039,6 +1067,7 @@ async function workspaceSession() {
             authenticated: false,
             protocol: "",
             tokenLabel: null,
+            backendInstanceId: null,
             generation: gen,
             release: error?.release ?? null,
             httpStatus: error?.httpStatus ?? 0,
@@ -1911,6 +1940,7 @@ function issueHandoffAndAdmit(gen, status) {
             release: status.release ?? docRelease,
             protocol: status.protocol,
             tokenLabel: status.tokenLabel ?? null,
+            backendInstanceId: parseBackendInstanceId(status.backendInstanceId),
             httpStatus: status.httpStatus ?? 200,
             authenticated: true,
         });
@@ -2200,6 +2230,13 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
             const status = await session(true);
             if (gen !== authGeneration || !workspaceActive) return;
             if (status.authenticated && status.releaseState !== "proof-failed" && !status.releaseMismatch && !status.protocolMismatch) {
+                if (activeBackendInstanceId != null && status.backendInstanceId !== activeBackendInstanceId) {
+                    hideBfCacheVeil();
+                    cancelUpdateCheck();
+                    revokeSessionUi();
+                    workspaceHooks?.onBfCacheExpire?.("Cloud backend instance changed.");
+                    return;
+                }
                 hideBfCacheVeil();
                 workspaceHooks?.onBfCacheResume?.("ok");
                 requestUpdateCheck(false, true);

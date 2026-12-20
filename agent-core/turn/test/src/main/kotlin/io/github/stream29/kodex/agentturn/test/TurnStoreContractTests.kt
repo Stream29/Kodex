@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentturn.contract.ControlClaim
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.ParkedStopLeasePrefix
 import io.github.stream29.kodex.agentturn.contract.PeekedControlEntry
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.StopResult
@@ -22,10 +23,12 @@ import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
+import io.github.stream29.kodex.agentturn.contract.TurnRecoveryStatus
 import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnStream
+import io.github.stream29.kodex.agentturn.contract.isParkedStopLease
 import io.github.stream29.kodex.openai.ContentItem
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -279,6 +282,265 @@ public object TurnStoreContractTests {
         assertEquals(unconsumed, next.control, "only the command not removed before Stop is left")
         assertTrue(store.dequeueHead(agent, replacement, next))
         assertTrue(store.finishTurnIfIdle(agent, replacement))
+    }
+
+    public suspend fun testParkedStopLeaseAcquisitionAndContention(
+        store: TurnStore,
+        advanceMs: suspend (Long) -> Unit,
+    ) {
+        val idleAgent = AgentId(130)
+        assertFailsWith<IllegalArgumentException> {
+            store.acquireParkedStopLease(idleAgent, TurnLeaseId("regular-lease"))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            store.acquireParkedStopLease(idleAgent, TurnLeaseId("parked-stop"))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            store.acquireParkedStopLease(idleAgent, TurnLeaseId("x-${ParkedStopLeasePrefix}1"))
+        }
+
+        val parkedLeaseId = TurnLeaseId("${ParkedStopLeasePrefix}idle-1")
+        assertTrue(parkedLeaseId.isParkedStopLease())
+        val expectedState = TurnState.Active(leaseId = parkedLeaseId, turnClock = null, phase = TurnPhase.Running)
+
+        store.activeAgentInvalidations().observe { activeUpdates ->
+            activeUpdates.receive()
+            store.subscribeTurnState(idleAgent).observe { stateUpdates ->
+                assertEquals(TurnState.NotActive, stateUpdates.receive())
+                val lease = assertNotNull(store.acquireParkedStopLease(idleAgent, parkedLeaseId))
+                assertEquals(parkedLeaseId, lease.leaseId)
+                assertTrue(lease.ttlMs > 0L)
+                assertEquals(expectedState, store.getTurnState(idleAgent))
+                assertEquals(expectedState, stateUpdates.receive())
+                activeUpdates.receive()
+                assertTrue(idleAgent in store.listActiveAgents())
+
+                assertNull(store.acquireParkedStopLease(idleAgent, TurnLeaseId("${ParkedStopLeasePrefix}contender")))
+                assertFailsWith<TurnAlreadyActiveException> {
+                    store.startTurn(idleAgent, TurnLeaseId("worker-contender"))
+                }
+
+                assertEquals(TurnReleasePhase.Active, store.releaseAndWake(idleAgent, parkedLeaseId))
+                assertEquals(TurnState.NotActive, stateUpdates.receive())
+                activeUpdates.receive()
+                assertEquals(TurnState.NotActive, store.getTurnState(idleAgent))
+                assertFalse(idleAgent in store.listActiveAgents())
+            }
+        }
+        assertEquals(TurnRecoveryStatus(null, null, false), store.inspectTurnRecoveryState(idleAgent))
+        advanceMs(10_000L)
+        assertTrue(store.claimExpiredWatchdog().isEmpty(), "idle parked-stop release must disarm Watchdog")
+
+        // Active regular lease blocks acquireParkedStopLease.
+        val activeAgent = AgentId(131)
+        val regularLease = store.startTurn(activeAgent, TurnLeaseId("regular-active")).leaseId
+        assertNull(store.acquireParkedStopLease(activeAgent, TurnLeaseId("${ParkedStopLeasePrefix}vs-active")))
+        assertEquals(TurnState.Active(regularLease), store.getTurnState(activeAgent))
+        assertTrue(store.finishTurnIfIdle(activeAgent, regularLease))
+
+        // Non-empty control queue blocks acquireParkedStopLease.
+        val queuedAgent = AgentId(132)
+        assertEquals(ControlAdmission.Accepted, store.enqueueControl(queuedAgent, steer("queued-control")))
+        assertNull(store.acquireParkedStopLease(queuedAgent, TurnLeaseId("${ParkedStopLeasePrefix}vs-queue")))
+        assertEquals(TurnState.NotActive, store.getTurnState(queuedAgent))
+        val drainLease = store.startTurn(queuedAgent, TurnLeaseId("drain-queue")).leaseId
+        assertTrue(
+            store.dequeueHead(
+                queuedAgent,
+                drainLease,
+                assertNotNull(store.peekHeadEntry(queuedAgent, drainLease)).toDequeueCandidate(),
+            ),
+        )
+        assertTrue(store.finishTurnIfIdle(queuedAgent, drainLease))
+
+        // Retained expired state and active Watchdog claim both block acquireParkedStopLease.
+        val retainedAgent = AgentId(133)
+        val expiredLease = store.startTurn(retainedAgent, TurnLeaseId("expired-regular"))
+        advanceMs(expiredLease.ttlMs + 1L)
+        assertEquals(TurnState.NotActive, store.getTurnState(retainedAgent))
+        assertNotNull(store.inspectTurnRecoveryState(retainedAgent).retainedState)
+        assertNull(store.acquireParkedStopLease(retainedAgent, TurnLeaseId("${ParkedStopLeasePrefix}vs-retained")))
+
+        val claimed = store.claimExpiredWatchdog().single { it.agentId == retainedAgent }
+        assertTrue(store.inspectTurnRecoveryState(retainedAgent).hasActiveClaim)
+        assertNull(store.acquireParkedStopLease(retainedAgent, TurnLeaseId("${ParkedStopLeasePrefix}vs-claim")))
+        assertTrue(store.removeWatchdogIfClaimed(claimed))
+
+        // Handed-off historical cancellation (retainedState only, empty queue, no claim) must not be taken over.
+        val stoppedAgent = AgentId(134)
+        val stoppedLease = store.startTurn(stoppedAgent, TurnLeaseId("historical-stop"))
+        assertEquals(StopResult.Requested, store.signalCancel(stoppedAgent, stoppedLease.leaseId))
+        advanceMs(stoppedLease.ttlMs + 1L)
+        val stoppedClaim = store.claimExpiredWatchdog().single { it.agentId == stoppedAgent }
+        assertTrue(store.wakeWatchdogWorkIfClaimed(stoppedClaim))
+        val beforeTakeover = store.inspectTurnRecoveryState(stoppedAgent)
+        assertNull(beforeTakeover.liveTurn)
+        assertFalse(beforeTakeover.hasActiveClaim)
+        assertNotNull(beforeTakeover.retainedState)
+        assertTrue(store.listControlsWithVersion(stoppedAgent).commands.isEmpty())
+        assertNull(store.acquireParkedStopLease(stoppedAgent, TurnLeaseId("${ParkedStopLeasePrefix}vs-stopped")))
+        assertEquals(beforeTakeover.retainedState, store.inspectTurnRecoveryState(stoppedAgent).retainedState)
+        val takeoverLease = store.startTurn(stoppedAgent, TurnLeaseId("takeover-stop")).leaseId
+        assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(stoppedAgent, takeoverLease, stopSettled = true))
+
+        // Active Watchdog claim alone (no live turn, no retained state, empty queue) blocks acquireParkedStopLease.
+        val claimOnlyAgent = AgentId(135)
+        val seedLease = store.startTurn(claimOnlyAgent, TurnLeaseId("seed-idle-wake")).leaseId
+        assertEquals(TurnReleasePhase.Active, store.releaseAndWake(claimOnlyAgent, seedLease, wakeEvenIfIdle = true))
+        advanceMs(10_000L)
+        val claimOnly = store.claimExpiredWatchdog().single { it.agentId == claimOnlyAgent }
+        assertEquals(TurnRecoveryStatus(null, null, true), store.inspectTurnRecoveryState(claimOnlyAgent))
+        assertTrue(store.listControlsWithVersion(claimOnlyAgent).commands.isEmpty())
+        assertNull(store.acquireParkedStopLease(claimOnlyAgent, TurnLeaseId("${ParkedStopLeasePrefix}vs-claim-only")))
+        assertTrue(store.removeWatchdogIfClaimed(claimOnly))
+
+        val cleanLease = TurnLeaseId("${ParkedStopLeasePrefix}after-clean")
+        assertNotNull(store.acquireParkedStopLease(claimOnlyAgent, cleanLease))
+        assertEquals(TurnReleasePhase.Active, store.releaseAndWake(claimOnlyAgent, cleanLease))
+    }
+
+    public suspend fun testParkedStopLeaseRejectsSignalCancelAndReleases(
+        store: TurnStore,
+        advanceMs: suspend (Long) -> Unit,
+        consumeWakeups: (suspend () -> List<AgentId>)? = null,
+    ) {
+        val agent = AgentId(136)
+        val leaseId = TurnLeaseId("${ParkedStopLeasePrefix}cancel-guard")
+        val expectedState = TurnState.Active(leaseId = leaseId, turnClock = null, phase = TurnPhase.Running)
+        val queued = steer("arrived-during-parked-stop")
+
+        consumeWakeups?.invoke()
+        store.subscribeTurnState(agent).observe { updates ->
+            assertEquals(TurnState.NotActive, updates.receive())
+            assertNotNull(store.acquireParkedStopLease(agent, leaseId))
+            assertEquals(expectedState, updates.receive())
+
+            // Concurrent Stop/Throw calls must never rewrite a parked-stop lease to Cancelling.
+            assertEquals(StopResult.LeaseChanged, store.signalCancel(agent, leaseId, TurnStopReason.Cancelled))
+            assertEquals(StopResult.LeaseChanged, store.signalCancel(agent, leaseId, TurnStopReason.Failed("boom")))
+            assertEquals(
+                StopResult.LeaseChanged,
+                store.signalCancel(agent, TurnLeaseId("other-lease"), TurnStopReason.Cancelled),
+            )
+            assertEquals(
+                StopResult.LeaseChanged,
+                store.signalCancel(agent, TurnLeaseId("${ParkedStopLeasePrefix}other"), TurnStopReason.Failed("boom")),
+            )
+            assertEquals(StopResult.LeaseChanged, store.signalCancel(agent, null, TurnStopReason.Cancelled))
+            assertEquals(StopResult.LeaseChanged, store.signalCancel(agent, null, TurnStopReason.Failed("boom")))
+
+            assertEquals(expectedState, store.getTurnState(agent))
+            assertNull(withTimeoutOrNull(150L) { updates.receive() }, "rejected signalCancel must not change turn state")
+
+            // Controls enqueued while holding the parked-stop lease wait for releaseAndWake to wake a worker.
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, queued))
+            if (consumeWakeups != null) {
+                assertTrue(consumeWakeups().isEmpty(), "enqueue during live parked-stop lease must not wake yet")
+            }
+
+            assertEquals(TurnReleasePhase.Active, store.releaseAndWake(agent, leaseId))
+            assertEquals(TurnState.NotActive, updates.receive())
+        }
+
+        if (consumeWakeups != null) {
+            assertEquals(listOf(agent), consumeWakeups(), "releaseAndWake must wake controls enqueued during parked stop")
+        }
+        assertEquals(TurnRecoveryStatus(null, null, false), store.inspectTurnRecoveryState(agent))
+        assertEquals(listOf(queued), store.listControlsWithVersion(agent).commands)
+
+        // Verify Watchdog was re-armed for the remaining queued control.
+        advanceMs(10_000L)
+        val queuedOnly = store.claimExpiredWatchdog().single { it.agentId == agent }
+        assertNull(queuedOnly.expiredTurn)
+        assertTrue(store.wakeWatchdogWorkIfClaimed(queuedOnly))
+        if (consumeWakeups != null) {
+            assertEquals(listOf(agent), consumeWakeups())
+        }
+        val workerLease = store.startTurn(agent, TurnLeaseId("after-parked-stop")).leaseId
+        val next = assertNotNull(store.peekHeadEntry(agent, workerLease)).toDequeueCandidate()
+        assertEquals(queued, next.control)
+        assertTrue(store.dequeueHead(agent, workerLease, next))
+        assertTrue(store.finishTurnIfIdle(agent, workerLease))
+
+        // Idle release must not wake and must disarm Watchdog.
+        val idleLeaseId = TurnLeaseId("${ParkedStopLeasePrefix}idle-release")
+        assertNotNull(store.acquireParkedStopLease(agent, idleLeaseId))
+        assertEquals(TurnReleasePhase.Active, store.releaseAndWake(agent, idleLeaseId))
+        if (consumeWakeups != null) {
+            assertTrue(consumeWakeups().isEmpty(), "idle parked-stop release must not emit a wakeup")
+        }
+        advanceMs(10_000L)
+        assertTrue(store.claimExpiredWatchdog().isEmpty(), "idle parked-stop release must not leave a Watchdog entry")
+    }
+
+    public suspend fun testParkedStopLeaseExpiryWatchdogCleanup(
+        store: TurnStore,
+        advanceMs: suspend (Long) -> Unit,
+        consumeWakeups: (suspend () -> List<AgentId>)? = null,
+    ) {
+        consumeWakeups?.invoke()
+
+        // Case 1: parked-stop lease expires with empty queue -> Watchdog claims and removes cleanly.
+        val emptyAgent = AgentId(137)
+        val emptyLeaseId = TurnLeaseId("${ParkedStopLeasePrefix}crash-empty")
+        val expectedEmpty = TurnState.Active(leaseId = emptyLeaseId, turnClock = null, phase = TurnPhase.Running)
+        val emptyClaimed = store.subscribeTurnState(emptyAgent).observe { updates ->
+            assertEquals(TurnState.NotActive, updates.receive())
+            val lease = assertNotNull(store.acquireParkedStopLease(emptyAgent, emptyLeaseId))
+            assertEquals(expectedEmpty, updates.receive())
+            advanceMs(lease.ttlMs + 1L)
+            assertEquals(TurnState.NotActive, store.getTurnState(emptyAgent))
+            assertNull(store.acquireParkedStopLease(emptyAgent, TurnLeaseId("${ParkedStopLeasePrefix}unclaimed")))
+            val entry = store.claimExpiredWatchdog().single { it.agentId == emptyAgent }
+            assertEquals(TurnState.NotActive, updates.receive())
+            entry
+        }
+        assertEquals(expectedEmpty, emptyClaimed.expiredTurn)
+        assertNull(emptyClaimed.expiredTurn?.turnClock)
+        assertFalse(emptyClaimed.expiredTurn?.phase is TurnPhase.Cancelling)
+        assertFalse(store.wakeWatchdogWorkIfClaimed(emptyClaimed))
+        assertTrue(store.removeWatchdogIfClaimed(emptyClaimed))
+        assertEquals(TurnRecoveryStatus(null, null, false), store.inspectTurnRecoveryState(emptyAgent))
+        if (consumeWakeups != null) {
+            assertTrue(consumeWakeups().isEmpty(), "empty expired parked-stop lease must not emit wakeups")
+        }
+        advanceMs(10_000L)
+        assertTrue(store.claimExpiredWatchdog().isEmpty())
+        val reopenedLeaseId = TurnLeaseId("${ParkedStopLeasePrefix}reopened")
+        assertNotNull(store.acquireParkedStopLease(emptyAgent, reopenedLeaseId))
+        assertEquals(TurnReleasePhase.Active, store.releaseAndWake(emptyAgent, reopenedLeaseId))
+
+        // Case 2: parked-stop lease expires with queued work -> Watchdog wakes without carrying over Cancelling.
+        val busyAgent = AgentId(138)
+        val busyLeaseId = TurnLeaseId("${ParkedStopLeasePrefix}crash-busy")
+        val expectedBusy = TurnState.Active(leaseId = busyLeaseId, turnClock = null, phase = TurnPhase.Running)
+        val queued = steer("arrived-before-parked-stop-crash")
+        val busyLease = assertNotNull(store.acquireParkedStopLease(busyAgent, busyLeaseId))
+        assertEquals(ControlAdmission.Accepted, store.enqueueControl(busyAgent, queued))
+        if (consumeWakeups != null) {
+            assertTrue(consumeWakeups().isEmpty())
+        }
+        advanceMs(busyLease.ttlMs + 1L)
+        val busyClaimed = store.claimExpiredWatchdog().single { it.agentId == busyAgent }
+        assertEquals(expectedBusy, busyClaimed.expiredTurn)
+        assertNull(busyClaimed.expiredTurn?.turnClock)
+        assertFalse(busyClaimed.expiredTurn?.phase is TurnPhase.Cancelling)
+        assertFalse(store.removeWatchdogIfClaimed(busyClaimed), "non-empty queue cannot be disarmed without waking")
+        assertTrue(store.wakeWatchdogWorkIfClaimed(busyClaimed))
+        if (consumeWakeups != null) {
+            assertEquals(listOf(busyAgent), consumeWakeups())
+        }
+        assertEquals(TurnRecoveryStatus(null, null, false), store.inspectTurnRecoveryState(busyAgent))
+
+        val workerLease = store.startTurn(busyAgent, TurnLeaseId("worker-after-crash")).leaseId
+        assertEquals(
+            TurnState.Active(workerLease, turnClock = null, phase = TurnPhase.Running),
+            store.getTurnState(busyAgent),
+        )
+        val next = assertNotNull(store.peekHeadEntry(busyAgent, workerLease)).toDequeueCandidate()
+        assertEquals(queued, next.control)
+        assertTrue(store.dequeueHead(busyAgent, workerLease, next))
+        assertTrue(store.finishTurnIfIdle(busyAgent, workerLease))
     }
 
     public suspend fun testVersionedControls(store: TurnStore) {

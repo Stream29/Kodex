@@ -7,6 +7,7 @@ import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerFailure
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
+import io.github.stream29.kodex.app.pathpicker.contract.RecentDirectoriesRegistry
 import io.github.stream29.kodex.app.pathpicker.contract.parentDirectory
 import io.github.stream29.kodex.app.workingdirectory.directoryDiagnostic
 import io.github.stream29.kodex.rpc.models.EnvironmentDirectoryPage
@@ -38,6 +39,7 @@ internal class DirectoryPickerViewModelImpl(
     parentScope: CoroutineScope,
     override val environmentId: String = "",
     override val environmentLabel: String? = null,
+    private val recentDirectories: RecentDirectoriesRegistry? = null,
 ) : DirectoryPickerViewModel {
     private val browser: DirectoryPickerBrowser = dependencies.browser
     private val scope = parentScope.supervisorChildScope()
@@ -47,6 +49,7 @@ internal class DirectoryPickerViewModelImpl(
                 requestId = InitialRequestId,
                 requestedDirectory = initialDirectory,
             ),
+            recentDirectories = recentDirectories?.recentFor(environmentId).orEmpty(),
         ),
     )
     private val effectChannel = Channel<DirectoryPickerEffect>(Channel.BUFFERED)
@@ -56,6 +59,17 @@ internal class DirectoryPickerViewModelImpl(
     override val effects: Flow<DirectoryPickerEffect> = effectChannel.receiveAsFlow()
 
     init {
+        if (recentDirectories != null && environmentId.isNotBlank()) {
+            val normalizedEnvId = environmentId.trim()
+            scope.launch {
+                recentDirectories.state.collect { byEnv ->
+                    val latest = byEnv[normalizedEnvId].orEmpty()
+                    mutableState.update { current ->
+                        if (current.recentDirectories == latest) current else current.copy(recentDirectories = latest)
+                    }
+                }
+            }
+        }
         launchLoad(checkNotNull(mutableState.value.loadState as? DirectoryPickerLoadState.Loading))
     }
 
@@ -118,6 +132,14 @@ internal class DirectoryPickerViewModelImpl(
                         if (!validated.path.isRepresentablePath()) {
                             publish(stamp, current.failed(unsupportedPathSpelling))
                         } else if (scope.isActive && stampFor(mutableState.value.loadState.requestId) == stamp) {
+                            if (recentDirectories != null) {
+                                recentDirectories.recordConfirmed(environmentId, validated.path)
+                                val latestRecent = recentDirectories.recentFor(environmentId)
+                                mutableState.update { state ->
+                                    if (state.recentDirectories == latestRecent) state
+                                    else state.copy(recentDirectories = latestRecent)
+                                }
+                            }
                             effectChannel.trySend(
                                 DirectoryPickerEffect.DirectorySelected(validated.path),
                             )
@@ -256,5 +278,13 @@ public actual fun createDirectoryPickerViewModel(
     ownerScope: CoroutineScope,
     environmentId: String,
     environmentLabel: String?,
+    recentDirectories: RecentDirectoriesRegistry?,
 ): DirectoryPickerViewModel =
-    DirectoryPickerViewModelImpl(initialDirectory, dependencies, ownerScope, environmentId, environmentLabel)
+    DirectoryPickerViewModelImpl(
+        initialDirectory,
+        dependencies,
+        ownerScope,
+        environmentId,
+        environmentLabel,
+        recentDirectories,
+    )

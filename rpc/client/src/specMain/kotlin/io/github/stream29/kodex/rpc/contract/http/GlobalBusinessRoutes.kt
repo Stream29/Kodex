@@ -55,13 +55,6 @@ public object GlobalBusinessRoutes {
     public val logoutAllBrowserSessions: BusinessHttpRoute<Unit, Unit, Unit> =
         g("G07", GlobalBusiness::logoutAllBrowserSessions, "/access/browser-sessions/logout-all", Access)
         .command(noUrl, W)
-    public val getFrontendSettingsFlow: BusinessHttpRoute<Unit, Unit, CliFrontendSettings> =
-        g("G12", GlobalBusiness::getFrontendSettingsFlow, "/settings/frontend/changes", Settings)
-        .watch(noUrl, CliFrontendSettings.serializer())
-    public val compareAndSetFrontendSettings: BusinessHttpRoute<Unit, BusinessRequests.CompareAndSet<CliFrontendSettings>, Boolean> =
-        g("G13", GlobalBusiness::compareAndSetFrontendSettings,
-        "/settings/frontend/compare-and-set", Settings, errors = arrayOf(INVALID_SETTINGS))
-        .post(BusinessRequests.CompareAndSet.serializer(CliFrontendSettings.serializer()), Boolean.serializer(), WX)
     public val getSettingsFlow: BusinessHttpRoute<Unit, Unit, BackendSettings> =
         g("G15", GlobalBusiness::getSettingsFlow, "/settings/backend/changes", Settings)
         .watch(noUrl, BackendSettings.serializer())
@@ -281,7 +274,7 @@ public object GlobalBusinessRoutes {
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
         listDeviceTokens, createDeviceToken, revokeDeviceToken, listPasskeys, deletePasskey, changeAccessPassword,
         logoutAllBrowserSessions, validateEnvironmentDirectory,
-        getFrontendSettingsFlow, compareAndSetFrontendSettings, getSettingsFlow, compareAndSetSettings,
+        getSettingsFlow, compareAndSetSettings,
         getProvidersFlow, upsertApiKeyProvider, updateProvider, deleteProvider, testProviderConnection,
         getProviderCatalogsFlow, refreshProviderModelCatalog,
         getProviderAccountUsage, refreshProviderAccountUsage, consumeProviderUsageReset,

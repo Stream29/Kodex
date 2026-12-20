@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.backend.http.BusinessJson
 import kotlinx.serialization.SerializationException
@@ -20,6 +21,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 
@@ -244,9 +246,104 @@ class FrontendHttpModelGoldenTest {
         val root = Json.parseToJsonElement(wire).jsonObject
         assertFalse("pending" in root, "AgentCoreView must not duplicate top-level pending: $wire")
         assertTrue("pending" in root.getValue("state").jsonObject)
+        assertNull(core.pendingSnapshotIndex)
         assertEquals(core, BusinessJson.decode(serializer, wire))
         assertFailsWith<SerializationException> {
             BusinessJson.decode(serializer, wire.dropLast(1) + ""","pending":[]}""")
+        }
+
+        val parkedCore = core.copy(
+            state = AgentStateSnapshot(
+                value = AgentStateValue.AwaitPending(listOf(waiting)),
+                pending = listOf(waiting),
+            ),
+            pendingSnapshotIndex = 9_007_199_254_740_993L,
+        )
+        val parkedWire = BusinessJson.encode(serializer, parkedCore)
+        assertTrue(""""pendingSnapshotIndex":"9007199254740993"""" in parkedWire, parkedWire)
+        assertEquals(parkedCore, BusinessJson.decode(serializer, parkedWire))
+
+        val withoutPendingIndex = wire.replace(""","pendingSnapshotIndex":null""", "")
+        assertEquals(core, BusinessJson.decode(serializer, withoutPendingIndex))
+    }
+
+    @Test
+    fun agentControlStopRequestEnforcesMutualExclusionAndRoundTrips() {
+        val serializer = AgentControlStopRequest.serializer()
+        val legacyIdle = AgentControlStopRequest()
+        val legacyWire = """{"expectedLeaseId":null,"epoch":null,"pendingSnapshotIndex":null}"""
+        assertEquals(legacyWire, BusinessJson.encode(serializer, legacyIdle))
+        assertEquals(legacyIdle, BusinessJson.decode(serializer, legacyWire))
+        assertEquals(legacyIdle, BusinessJson.decode(serializer, "{}"))
+        assertEquals(legacyIdle, BusinessJson.decode(serializer, """{"expectedLeaseId":null}"""))
+
+        val live = AgentControlStopRequest(expectedLeaseId = TurnLeaseId("lease-1"))
+        val liveWire = """{"expectedLeaseId":"lease-1","epoch":null,"pendingSnapshotIndex":null}"""
+        assertEquals(liveWire, BusinessJson.encode(serializer, live))
+        assertEquals(live, BusinessJson.decode(serializer, liveWire))
+        assertEquals(live, BusinessJson.decode(serializer, """{"expectedLeaseId":"lease-1"}"""))
+
+        val parked = AgentControlStopRequest(
+            epoch = RevertClock(7L),
+            pendingSnapshotIndex = 9_007_199_254_740_993L,
+        )
+        val parkedWire = """{"expectedLeaseId":null,"epoch":"7","pendingSnapshotIndex":"9007199254740993"}"""
+        assertEquals(parkedWire, BusinessJson.encode(serializer, parked))
+        assertEquals(parked, BusinessJson.decode(serializer, parkedWire))
+        assertEquals(
+            parked,
+            BusinessJson.decode(serializer, """{"epoch":"7","pendingSnapshotIndex":"9007199254740993"}"""),
+        )
+
+        assertFailsWith<IllegalArgumentException> {
+            AgentControlStopRequest(epoch = RevertClock(1L), pendingSnapshotIndex = null)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AgentControlStopRequest(epoch = null, pendingSnapshotIndex = 4L)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AgentControlStopRequest(
+                expectedLeaseId = TurnLeaseId("lease-1"),
+                epoch = RevertClock(1L),
+                pendingSnapshotIndex = 4L,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AgentControlStopRequest(epoch = RevertClock(1L), pendingSnapshotIndex = 0L)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AgentControlStopRequest(epoch = RevertClock(1L), pendingSnapshotIndex = -3L)
+        }
+
+        for (invalidWire in listOf(
+            """{"epoch":"1"}""",
+            """{"pendingSnapshotIndex":"4"}""",
+            """{"expectedLeaseId":"lease-1","epoch":"1","pendingSnapshotIndex":"4"}""",
+            """{"epoch":"1","pendingSnapshotIndex":"0"}""",
+            """{"epoch":"1","pendingSnapshotIndex":"-3"}""",
+        )) {
+            assertFailsWith<SerializationException>(invalidWire) {
+                BusinessJson.decode(serializer, invalidWire)
+            }
+        }
+
+        val resultSerializer = AgentControlStopResult.serializer()
+        assertEquals(
+            setOf(
+                AgentControlStopResult.Requested,
+                AgentControlStopResult.AlreadyRequested,
+                AgentControlStopResult.NoActiveLease,
+                AgentControlStopResult.LeaseChanged,
+                AgentControlStopResult.SettledParked,
+                AgentControlStopResult.TargetChanged,
+                AgentControlStopResult.NoActiveWork,
+            ),
+            AgentControlStopResult.entries.toSet(),
+        )
+        for (value in AgentControlStopResult.entries) {
+            val encoded = BusinessJson.encode(resultSerializer, value)
+            assertEquals(""""${value.name}"""", encoded)
+            assertEquals(value, BusinessJson.decode(resultSerializer, encoded))
         }
     }
 }

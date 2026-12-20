@@ -3,8 +3,9 @@ package io.github.stream29.kodex.cli.settings
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.providerssettings.ProvidersRoute
 import io.github.stream29.kodex.app.settings.contract.*
+import io.github.stream29.kodex.app.ui.UiActionRole
+import io.github.stream29.kodex.app.ui.UiActions
 import io.github.stream29.kodex.app.ui.UiText
-import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.newsessiondefaults.NewSessionDefaultsContent
 import io.github.stream29.kodex.cli.sessionsettings.SessionSettingsChildren
 import io.github.stream29.kodex.cli.sessionsettings.SessionSettingsContent
@@ -50,6 +51,7 @@ public actual fun SettingsContent(
         }
         renderer.PreparePage(selectedPage)
         val fields = renderer.fields
+        var confirmClearLocalData by remember(viewModel, selectedPage) { mutableStateOf(false) }
         val access = viewModel.access?.takeIf { selectedPage == SettingsPage.Access }
         val accessPresentation = if (selectedPage == SettingsPage.Access) remember { AccessPagePresentation() } else null
         val tokenReveal = access?.tokenReveal?.collectAsState()?.value
@@ -67,6 +69,7 @@ public actual fun SettingsContent(
                 SettingsPage.General -> ApplicationPreferencesContent(
                     viewModel.global.applicationPreferences, fields.preferences,
                     showSidebarWidths = capabilities.sidebarWidths,
+                    onRequestClearLocalBrowserData = { confirmClearLocalData = true },
                 )
                 SettingsPage.Environments -> EnvironmentSettingsPage(viewModel.global.environmentSettings, fields.preferences)
                 SettingsPage.ContextSources -> if (capabilities.contextPathEditing) {
@@ -99,7 +102,38 @@ public actual fun SettingsContent(
             }
         }
         when (selectedPage) {
-            SettingsPage.General -> renderer.Menus(SettingsFieldGroup.Preferences)
+            SettingsPage.General -> {
+                renderer.Menus(SettingsFieldGroup.Preferences)
+                if (confirmClearLocalData) {
+                    val dismissClear = { confirmClearLocalData = false }
+                    renderer.Modal(SettingsModalFrame.Access, "Clear local browser data?", dismissClear) {
+                        UiText(
+                            "This permanently clears all Kodex data stored in this browser, including unsent drafts, " +
+                                "open workspace tabs, new-session overrides, and sidebar or preview preferences. " +
+                                "Cloud sessions and backend settings are not affected.",
+                        )
+                        UiActions {
+                            fields.preferences.Action(
+                                "Cancel",
+                                dismissClear,
+                                enabled = true,
+                                autoFocus = true,
+                                role = UiActionRole.Normal,
+                            )
+                            fields.preferences.Action(
+                                "Clear local browser data",
+                                onClick = {
+                                    dismissClear()
+                                    viewModel.global.applicationPreferences.clearLocalBrowserData()
+                                },
+                                enabled = true,
+                                autoFocus = false,
+                                role = UiActionRole.Destructive,
+                            )
+                        }
+                    }
+                }
+            }
             SettingsPage.ContextSources -> if (capabilities.contextPathEditing) {
                 ContextSourceSettingsDialogHost(viewModel.global.contextSourceSettings, fields.preferences) { title, dismiss, content ->
                     renderer.Modal(SettingsModalFrame.ContextSource, title, dismiss, content)

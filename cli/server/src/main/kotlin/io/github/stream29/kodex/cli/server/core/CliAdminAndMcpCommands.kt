@@ -726,12 +726,13 @@ private fun CliHandlers.registerHookCommands(backend: CliCoreBackend) {
         val scope = args.option("--scope") ?: "all"
         if (scope !in setOf("all", "backend", "frontend")) cliUsage("Choose all, backend, or frontend for --scope.")
         val envsById = backend.getEnvironments().associateBy { it.environmentId.value }
+        val settings = backend.getSettings()
         val rows = buildList {
             if (scope == "all" || scope == "backend") {
-                backend.getSettings().hooks.forEach { add(it.toCliRow("backend", envsById)) }
+                settings.hooks.forEach { add(it.toCliRow("backend", envsById)) }
             }
             if (scope == "all" || scope == "frontend") {
-                backend.getFrontendSettings().hooks.forEach { add(it.toCliRow("frontend", envsById)) }
+                settings.frontendErrorHooks.forEach { add(it.toCliRow("frontend", envsById)) }
             }
         }
         cliJson(ListSerializer(CliHookRow.serializer()), rows)
@@ -761,18 +762,17 @@ private fun CliHandlers.registerHookCommands(backend: CliCoreBackend) {
             command = command,
             environmentId = target.environmentId.value,
         )
+        val current = backend.getSettings()
         val applied = if (scope == "backend") {
-            val current = backend.getSettings()
             if (current.hooks.any { it.name == trimmedName }) {
                 return@command CliResult.Text("A backend hook named '$trimmedName' already exists.\n", exitCode = 1)
             }
             backend.compareAndSetSettings(current, current.copy(hooks = current.hooks + hook))
         } else {
-            val current = backend.getFrontendSettings()
-            if (current.hooks.any { it.name == trimmedName }) {
+            if (current.frontendErrorHooks.any { it.name == trimmedName }) {
                 return@command CliResult.Text("A frontend hook named '$trimmedName' already exists.\n", exitCode = 1)
             }
-            backend.compareAndSetFrontendSettings(current, current.copy(hooks = current.hooks + hook))
+            backend.compareAndSetSettings(current, current.copy(frontendErrorHooks = current.frontendErrorHooks + hook))
         }
         if (!applied) {
             return@command CliResult.Text("Settings conflict: settings changed during this command; retry 'kodex hook add'.\n", exitCode = 1)
@@ -788,20 +788,19 @@ private fun CliHandlers.registerHookCommands(backend: CliCoreBackend) {
         val trimmedName = args.option("--name")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Hook name must not be blank.")
         val scope = args.option("--scope") ?: "backend"
         if (scope != "backend" && scope != "frontend") cliUsage("Choose backend or frontend for --scope.")
+        val current = backend.getSettings()
         val applied = if (scope == "backend") {
-            val current = backend.getSettings()
             val updated = current.hooks.filterNot { it.name == trimmedName }
             if (updated.size == current.hooks.size) {
                 return@command CliResult.Text("No backend hook named '$trimmedName' was found.\n", exitCode = 1)
             }
             backend.compareAndSetSettings(current, current.copy(hooks = updated))
         } else {
-            val current = backend.getFrontendSettings()
-            val updated = current.hooks.filterNot { it.name == trimmedName }
-            if (updated.size == current.hooks.size) {
+            val updated = current.frontendErrorHooks.filterNot { it.name == trimmedName }
+            if (updated.size == current.frontendErrorHooks.size) {
                 return@command CliResult.Text("No frontend hook named '$trimmedName' was found.\n", exitCode = 1)
             }
-            backend.compareAndSetFrontendSettings(current, current.copy(hooks = updated))
+            backend.compareAndSetSettings(current, current.copy(frontendErrorHooks = updated))
         }
         if (!applied) {
             return@command CliResult.Text("Settings conflict: settings changed during this command; retry 'kodex hook remove'.\n", exitCode = 1)

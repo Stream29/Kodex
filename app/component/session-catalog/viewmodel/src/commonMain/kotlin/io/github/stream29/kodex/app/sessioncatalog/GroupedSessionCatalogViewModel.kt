@@ -14,11 +14,13 @@ public actual fun defaultSessionCatalogEnvironmentsState(): StateFlow<List<Envir
 
 public actual fun createSessionGroupsViewModel(
     scope: CoroutineScope, reads: SessionGroupReads, actions: SessionGroupActions,
-): SessionGroupsViewModel = GroupedCatalog(scope, reads, actions)
+    initialFolds: SessionCatalogManualFolds?,
+): SessionGroupsViewModel = GroupedCatalog(scope, reads, actions, initialFolds)
 
 public actual fun createTasksCatalogViewModel(
     scope: CoroutineScope, reads: SessionGroupReads, actions: SessionGroupActions,
-): TasksCatalogViewModel = TasksCatalog(scope, reads, actions)
+    initialFolds: TasksCatalogManualFolds?,
+): TasksCatalogViewModel = TasksCatalog(scope, reads, actions, initialFolds)
 
 private abstract class CatalogActions(
     scope: CoroutineScope,
@@ -71,11 +73,34 @@ private abstract class CatalogActions(
     override fun close() = owner.cancel()
 }
 
-private class GroupedCatalog(scope: CoroutineScope, reads: SessionGroupReads, actions: SessionGroupActions) :
-    CatalogActions(scope, reads, actions), SessionGroupsViewModel {
-    private val model = MutableStateFlow(SessionGroupsState())
+private fun sanitizeSessionCatalogManualFolds(folds: SessionCatalogManualFolds): SessionCatalogManualFolds =
+    SessionCatalogManualFolds(
+        manualEnvironmentExpansion = folds.manualEnvironmentExpansion.filterKeys { it.isNotBlank() },
+        manualExpansion = folds.manualExpansion.filterKeys { it.environmentId.isNotBlank() && it.cwd != "" },
+    )
+
+private class GroupedCatalog(
+    scope: CoroutineScope,
+    reads: SessionGroupReads,
+    actions: SessionGroupActions,
+    initialFolds: SessionCatalogManualFolds? = null,
+) : CatalogActions(scope, reads, actions), SessionGroupsViewModel {
+    private val initialSanitizedFolds = initialFolds?.let(::sanitizeSessionCatalogManualFolds)
+    private val model = MutableStateFlow(
+        if (initialSanitizedFolds == null) {
+            SessionGroupsState()
+        } else {
+            SessionGroupsState(
+                manualEnvironmentExpansion = initialSanitizedFolds.manualEnvironmentExpansion,
+                manualExpansion = initialSanitizedFolds.manualExpansion,
+            )
+        },
+    )
+    private var foldsTouchedByUser: Boolean = false
+    private val mutableLocalFoldsPersistence = MutableStateFlow<SessionCatalogManualFolds?>(null)
     override val state = model.asStateFlow()
     override val environments = reads.environments
+    override val localFoldsPersistence = mutableLocalFoldsPersistence.asStateFlow()
 
     override fun setShowArchived(enabled: Boolean) = model.update {
         it.copy(showArchived = enabled)
@@ -83,19 +108,45 @@ private class GroupedCatalog(scope: CoroutineScope, reads: SessionGroupReads, ac
     override fun setShowScheduled(enabled: Boolean) = model.update {
         it.copy(showScheduled = enabled)
     }
-    override fun toggleEnvironment(environmentId: String, focus: SessionGroupFocus?) = model.update {
-        val nextExpanded = !it.isEnvironmentExpanded(environmentId, focus)
-        it.copy(
-            manualEnvironmentExpansion = it.manualEnvironmentExpansion + (environmentId to nextExpanded),
-            pages = if (nextExpanded) it.pages else it.pages.filterKeys { key -> key.environmentId != environmentId },
+    override fun toggleEnvironment(environmentId: String, focus: SessionGroupFocus?) {
+        foldsTouchedByUser = true
+        val updated = model.updateAndGet {
+            val nextExpanded = !it.isEnvironmentExpanded(environmentId, focus)
+            it.copy(
+                manualEnvironmentExpansion = it.manualEnvironmentExpansion + (environmentId to nextExpanded),
+                pages = if (nextExpanded) it.pages else it.pages.filterKeys { key -> key.environmentId != environmentId },
+            )
+        }
+        mutableLocalFoldsPersistence.value = sanitizeSessionCatalogManualFolds(
+            SessionCatalogManualFolds(updated.manualEnvironmentExpansion, updated.manualExpansion),
         )
     }
-    override fun toggleGroup(key: SessionGroupKey, focus: SessionGroupFocus?) = model.update {
-        val nextExpanded = !it.isDirectoryExpanded(key, focus)
-        it.copy(
-            manualExpansion = it.manualExpansion + (key to nextExpanded),
-            pages = if (nextExpanded) it.pages else it.pages - key,
+    override fun toggleGroup(key: SessionGroupKey, focus: SessionGroupFocus?) {
+        foldsTouchedByUser = true
+        val updated = model.updateAndGet {
+            val nextExpanded = !it.isDirectoryExpanded(key, focus)
+            it.copy(
+                manualExpansion = it.manualExpansion + (key to nextExpanded),
+                pages = if (nextExpanded) it.pages else it.pages - key,
+            )
+        }
+        mutableLocalFoldsPersistence.value = sanitizeSessionCatalogManualFolds(
+            SessionCatalogManualFolds(updated.manualEnvironmentExpansion, updated.manualExpansion),
         )
+    }
+    override fun restoreManualFolds(folds: SessionCatalogManualFolds, onlyIfUntouched: Boolean) {
+        if (onlyIfUntouched && foldsTouchedByUser) return
+        val sanitized = sanitizeSessionCatalogManualFolds(folds)
+        model.update { current ->
+            current.copy(
+                manualEnvironmentExpansion = sanitized.manualEnvironmentExpansion,
+                manualExpansion = sanitized.manualExpansion,
+                pages = current.pages.filterKeys { key ->
+                    sanitized.manualEnvironmentExpansion[key.environmentId] != false &&
+                        sanitized.manualExpansion[key] != false
+                },
+            )
+        }
     }
     override fun showMore(key: SessionGroupKey) = model.update {
         it.copy(pageLimits = it.pageLimits + (key to nextPageLimit(it.pageLimit(key))))
@@ -179,11 +230,24 @@ private data class LoadedGroups(
     val pages: Map<SessionGroupKey, LoadedGroupPage>,
 )
 
-private class TasksCatalog(scope: CoroutineScope, reads: SessionGroupReads, actions: SessionGroupActions) :
-    CatalogActions(scope, reads, actions), TasksCatalogViewModel {
-    private val model = MutableStateFlow(TasksCatalogState())
+private class TasksCatalog(
+    scope: CoroutineScope,
+    reads: SessionGroupReads,
+    actions: SessionGroupActions,
+    initialFolds: TasksCatalogManualFolds? = null,
+) : CatalogActions(scope, reads, actions), TasksCatalogViewModel {
+    private val model = MutableStateFlow(
+        if (initialFolds == null) {
+            TasksCatalogState()
+        } else {
+            TasksCatalogState(manualEnvironmentExpansion = initialFolds.manualEnvironmentExpansion)
+        },
+    )
+    private var foldsTouchedByUser: Boolean = false
+    private val mutableLocalFoldsPersistence = MutableStateFlow<TasksCatalogManualFolds?>(null)
     override val state = model.asStateFlow()
     override val environments = reads.environments
+    override val localFoldsPersistence = mutableLocalFoldsPersistence.asStateFlow()
     override fun setShowArchived(enabled: Boolean) = model.update {
         it.copy(showArchived = enabled)
     }
@@ -192,8 +256,18 @@ private class TasksCatalog(scope: CoroutineScope, reads: SessionGroupReads, acti
     }
     override fun showMoreIdle() = model.update { it.copy(idleLimit = nextPageLimit(it.idleLimit)) }
     override fun showLessIdle() = model.update { it.copy(idleLimit = 20) }
-    override fun toggleEnvironment(key: TaskEnvironmentKey) = model.update {
-        it.copy(manualEnvironmentExpansion = it.manualEnvironmentExpansion + (key to !it.isEnvironmentExpanded(key)))
+    override fun toggleEnvironment(key: TaskEnvironmentKey) {
+        foldsTouchedByUser = true
+        val updated = model.updateAndGet {
+            it.copy(manualEnvironmentExpansion = it.manualEnvironmentExpansion + (key to !it.isEnvironmentExpanded(key)))
+        }
+        mutableLocalFoldsPersistence.value = TasksCatalogManualFolds(updated.manualEnvironmentExpansion)
+    }
+    override fun restoreManualFolds(folds: TasksCatalogManualFolds, onlyIfUntouched: Boolean) {
+        if (onlyIfUntouched && foldsTouchedByUser) return
+        model.update { current ->
+            current.copy(manualEnvironmentExpansion = folds.manualEnvironmentExpansion)
+        }
     }
     override fun contains(id: AgentId): Boolean {
         val current = state.value

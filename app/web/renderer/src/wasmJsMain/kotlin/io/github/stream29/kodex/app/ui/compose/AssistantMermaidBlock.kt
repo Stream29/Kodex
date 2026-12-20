@@ -56,8 +56,8 @@ internal enum class MermaidVisibility { Outside, Nearby, Visible }
 
 internal fun mermaidErrorMessage(code: String): String = when (code) {
     "SYNTAX" -> "Invalid diagram"
-    "LIMIT" -> "Diagram too large"
-    "POLICY" -> "Diagram blocked by policy"
+    "INPUT_LIMIT" -> "Diagram too large"
+    "RASTER_LIMIT" -> "Inline preview too large"
     "RASTER" -> "Inline preview unavailable"
     "TIMEOUT" -> "Rendering timed out"
     else -> "Diagram unavailable"
@@ -86,7 +86,8 @@ internal fun AssistantMermaidBlock(source: String, style: TextStyle, cache: Merm
     }
     val png = subscription?.entry?.png
     val error = if (subscription == null) cache.sourceError(source) else subscription?.entry?.error
-    val rejected = isMermaidSourceError(error)
+    val sourceRejected = isMermaidSourceError(error)
+    val canRetry = isMermaidRetryableError(error)
     var natural by remember(cache, source, key.dark) { mutableStateOf(cache.naturalSize(key)) }
     var simplified by remember(cache, source, key.dark) { mutableStateOf(false) }
     if (png != null) SideEffect {
@@ -119,14 +120,14 @@ internal fun AssistantMermaidBlock(source: String, style: TextStyle, cache: Merm
             FlowRow(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
                 if (error == null) {
                     MermaidModeButton("Diagram", !sourceVisible) { showSource = false }
-                } else if (!rejected) {
+                } else if (canRetry) {
                     CompactTextButton({ subscription?.retry() }) { Text("Retry") }
                 }
                 MermaidModeButton("Source", sourceVisible) { if (!sourceVisible) showSource = true }
                 CompactTextButton({
                     scope.launch(start = CoroutineStart.UNDISPATCHED) { copied = copyBrowserText(source) }
                 }) { Text("Copy") }
-                if (enlarge != null && !rejected) {
+                if (enlarge != null && !sourceRejected) {
                     CompactTextButton({ enlarge(source, requester) }, Modifier.focusRequester(requester)) { Text("Enlarge") }
                 }
             }

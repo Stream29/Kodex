@@ -5,45 +5,21 @@ internal const val MermaidViewerDocument = """
 <!doctype html><html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-__NONCE__'; style-src 'unsafe-inline'; img-src 'none'; connect-src 'none'; font-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
 <style>
-html,body{margin:0;width:100%;height:100%;overflow:hidden;touch-action:none;user-select:none;cursor:grab}
-body:active{cursor:grabbing}main{position:absolute;transform-origin:0 0;pointer-events:none}
+html,body{margin:0;width:100%;height:100%;overflow:hidden;touch-action:none;user-select:none;cursor:grab;font-family:system-ui,sans-serif}
+body:active{cursor:grabbing}
+main{position:absolute;left:0;top:0;transform-origin:0 0;pointer-events:none;overflow:hidden}
 </style></head><body><main></main><script nonce="__NONCE__">
 (() => {
     'use strict';
     document.currentScript.remove();
+""" + MermaidPassiveSurfaceScript + """
     const stage = document.querySelector('main');
-    const svg = new Set(('svg g defs style title desc path polygon polyline line rect circle ellipse text tspan ' +
-        'textPath marker clipPath mask pattern linearGradient radialGradient stop symbol use foreignObject').split(' '));
-    const html = new Set('div span p b i strong em br small sub sup s code pre ul ol li'.split(' '));
-    const attrs = new Set(('class id style role aria-label aria-roledescription aria-describedby aria-labelledby ' +
-        'x y width height viewBox preserveAspectRatio d points x1 x2 y1 y2 r rx ry cx cy dx dy fx fy transform ' +
-        'refX refY orient markerWidth markerHeight markerUnits clipPathUnits gradientUnits gradientTransform offset ' +
-        'patternUnits patternTransform textLength lengthAdjust startOffset rotate fill fill-opacity fill-rule ' +
-        'color opacity stroke stroke-width stroke-opacity stroke-linecap stroke-linejoin stroke-dasharray stroke-dashoffset ' +
-        'marker-start marker-mid marker-end font-family font-size font-style font-weight text-decoration text-anchor ' +
-        'dominant-baseline alignment-baseline letter-spacing display visibility overflow stop-color stop-opacity ' +
-        'clip-path mask vector-effect shape-rendering').split(' '));
-    function parse(text) {
-        const doc = new DOMParser().parseFromString(text, 'image/svg+xml'), root = doc.documentElement;
-        if (doc.doctype || doc.querySelector('parsererror') || root.localName !== 'svg' ||
-            root.namespaceURI !== 'http://www.w3.org/2000/svg') throw Error();
-        for (const node of [root, ...root.querySelectorAll('*')]) {
-            const vector = node.namespaceURI === root.namespaceURI;
-            if (!(vector && svg.has(node.localName)) && !(node.namespaceURI === 'http://www.w3.org/1999/xhtml' &&
-                    node.closest('foreignObject') && html.has(node.localName))) {
-                node.remove();
-                continue;
-            }
-            for (const a of Array.from(node.attributes)) {
-                if (a.localName === 'href' && vector && /^#[\w:.-]+$/.test(a.value)) continue;
-                if (a.namespaceURI || !attrs.has(a.name)) node.removeAttributeNode(a);
-            }
+    let surfaceLayer = null, surfaceShadow = null;
+    addEventListener('click', e => {
+        if (e.target?.closest?.('a,area') || e.composedPath().some(n => n?.localName === 'a' || n?.localName === 'area')) {
+            e.preventDefault();
         }
-        const {width, height} = root.viewBox.baseVal;
-        if (![width, height].every(n => Number.isFinite(n) && n > 0)) throw Error();
-        return {node:document.importNode(root, true), width, height};
-    }
-    addEventListener('click', e => { if (e.target.closest('a,area')) e.preventDefault(); }, true);
+    }, true);
     function attach(e) {
         const initial = e.data;
         if (e.source !== parent || initial?.type !== 'attach' || e.ports.length !== 1) return;
@@ -128,10 +104,19 @@ body:active{cursor:grabbing}main{position:absolute;transform-origin:0 0;pointer-
                 else { resize.observe(document.body); paint(); }
             } else if (v.type === 'display' && v.renderSeq > shown) {
                 try {
-                    const image = parse(v.svg);
+                    const image = verifyPassiveSvg(v.svg);
+                    const layer = document.createElement('div');
+                    layer.style.cssText = 'display:block;width:' + image.width + 'px;height:' + image.height +
+                        'px;overflow:hidden;pointer-events:none;user-select:none';
+                    const shadow = layer.attachShadow({ mode: 'closed' });
+                    shadow.appendChild(image.node);
                     document.documentElement.style.backgroundColor = v.themeBg;
                     if (!v.preserveViewport || !shown) fit = true;
-                    stage.replaceChildren(image.node);
+                    stage.style.width = image.width + 'px';
+                    stage.style.height = image.height + 'px';
+                    stage.replaceChildren(layer);
+                    surfaceLayer = layer;
+                    surfaceShadow = shadow;
                     w = image.width;
                     h = image.height;
                     current = {viewerGen:v.viewerGen, renderSeq:v.renderSeq, themeBg:v.themeBg, preserveViewport:v.preserveViewport};

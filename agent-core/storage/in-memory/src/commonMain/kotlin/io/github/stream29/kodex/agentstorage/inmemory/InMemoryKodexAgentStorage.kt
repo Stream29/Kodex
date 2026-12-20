@@ -6,9 +6,11 @@ import io.github.stream29.kodex.openai.PlanItemArg
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.*
@@ -27,6 +29,18 @@ import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
+
+private const val ParkedAwaitStopMessage: String = "Turn cancelled."
+
+private fun AgentCommit.isExecutionCompletion(): Boolean = when (this) {
+    is Completed.Success,
+    is Completed.Failure,
+    is AssistantMessage.Final,
+    is CompactionPoint.Native,
+    is CompactionPoint.Summary,
+    -> true
+    else -> false
+}
 
 private class CommitGroup(
     val index: Long,
@@ -111,6 +125,7 @@ private class InMemoryTimeline(
         replayThrough: Long? = null,
         expectedLeaseId: String? = null,
         selectsRetention: Boolean = false,
+        expectedPending: List<PendingRecord>? = null,
     ) {
         if (replayThrough != null) {
             val expectedMain = requireNotNull(mainTrackIndex) {
@@ -120,10 +135,32 @@ private class InMemoryTimeline(
                 "replayThrough ($replayThrough) must be >= mainTrackIndex ($expectedMain)."
             }
         }
+        if (expectedPending != null) {
+            requireNotNull(mainTrackIndex) {
+                "expectedPending requires a non-null mainTrackIndex."
+            }
+            requireNotNull(replayThrough) {
+                "expectedPending requires a non-null replayThrough."
+            }
+        }
         requireRevertClock(revertClock)
         val stopped = expectedLeaseId != null && turnClock == turn && turnClock.value > 0 && lastStopped == turnClock
         if (turnClock != turn || (mainTrackIndex != null && mainTrackIndex != mainIndex) || stopped) {
             throw MainTrackFrontierMismatchException(turnClock, mainTrackIndex, frontier(), stopped = stopped)
+        }
+        if (expectedPending != null) {
+            val expectedHead = requireNotNull(replayThrough) {
+                "expectedPending requires a non-null replayThrough."
+            }
+            if (headIndex != expectedHead || latestPending() != expectedPending) {
+                throw MainTrackFrontierMismatchException(
+                    turnClock,
+                    mainTrackIndex,
+                    frontier(),
+                    expectedReplayThrough = expectedHead.takeIf { headIndex != expectedHead },
+                    actualHeadIndex = headIndex.takeIf { headIndex != expectedHead },
+                )
+            }
         }
         if (replayThrough != null && headIndex > replayThrough && selectsRetention) {
             val progressDrift = positionsIn((replayThrough + 1)..headIndex).any { position ->
@@ -151,6 +188,17 @@ private class InMemoryTimeline(
 
     fun latestPending(): List<PendingRecord> =
         (latestPendingCommit()?.commit as? Snapshot.PendingTools)?.items.orEmpty()
+
+    fun latestStateRecord(): IndexedAgentCommit? =
+        groups.asReversed().firstNotNullOfOrNull { group ->
+            group.records
+                .filterNot {
+                    it.commit is CompactionPoint.Repaired ||
+                        it.commit is CompactionPoint.Pruned ||
+                        it.commit is CompactionPoint.Handoff
+                }
+                .executionPositionInGroup { it.commit.commitType }
+        }
 
     private fun syncExecution(settings: KodexAgentSettings?) {
         if (settings != null) execution = settings.cwd to settings.runner.providerConfig
@@ -228,7 +276,14 @@ private class InMemoryTimeline(
             group.records.lastOrNull { it.commit is Snapshot.PendingTools }?.commit as? Snapshot.PendingTools
         }?.items.orEmpty()
         val retainedState = retained.firstNotNullOfOrNull { group ->
-            group.records.executionPositionInGroup { it.commit.commitType }?.commit
+            group.records
+                .filterNot {
+                    it.commit is CompactionPoint.Repaired ||
+                        it.commit is CompactionPoint.Pruned ||
+                        it.commit is CompactionPoint.Handoff
+                }
+                .executionPositionInGroup { it.commit.commitType }
+                ?.commit
         }
         val decision = revertExecutionDecision(
             resume, retainedState?.commitType,
@@ -496,9 +551,18 @@ public actual class InMemoryKodexAgentStorage private constructor(
         expectedLeaseId: String?,
         pendingDrafts: List<PendingToolDraft>?,
         sourceEventIds: Map<Int, String>,
+        expectedPending: List<PendingRecord>?,
     ): Long = access {
         requireRevertClock(revertClock)
-        requireFrontier(revertClock, turnClock, mainTrackIndex, replayThrough, expectedLeaseId, commits.selectsRetention)
+        requireFrontier(
+            revertClock,
+            turnClock,
+            mainTrackIndex,
+            replayThrough,
+            expectedLeaseId,
+            commits.selectsRetention,
+            expectedPending,
+        )
         val effectiveCommits = if (pendingDrafts != null) {
             require(commits.none { it is Snapshot.PendingTools }) {
                 "pendingDrafts cannot be combined with an explicit Snapshot.PendingTools."
@@ -552,6 +616,44 @@ public actual class InMemoryKodexAgentStorage private constructor(
         requireFrontier(revertClock, turnClock, mainTrackIndex = null, expectedLeaseId = expectedLeaseId)
         val updated = editPending(oldPending) { set(it, newPending) }
         appendNotifying(listOf(Snapshot.PendingTools(updated)), timestamp)
+    }
+
+    public actual override suspend fun settleParkedAwaitStopIfAt(
+        epoch: RevertClock,
+        pendingSnapshotIndex: Long,
+        expectedTurnClock: TurnClock,
+    ): Long? {
+        if (pendingSnapshotIndex <= 0L) return null
+        return access {
+            try {
+                requireFrontier(epoch, expectedTurnClock, mainTrackIndex = null, expectedLeaseId = null)
+            } catch (_: RevertClockMismatchException) {
+                return@access null
+            } catch (_: MainTrackFrontierMismatchException) {
+                return@access null
+            }
+            if (askUsers().any(AskUserEntry::isPending)) return@access null
+            val pendingCommit = latestPendingCommit() ?: return@access null
+            if (pendingCommit.commitIndex != pendingSnapshotIndex) return@access null
+            val items = (pendingCommit.commit as? Snapshot.PendingTools)?.items.orEmpty()
+            if (items.isEmpty() || items.any { it !is PendingAwaitRecord }) return@access null
+            val latestState = latestStateRecord()
+            if (latestState != null &&
+                latestState.commitIndex >= pendingCommit.commitIndex &&
+                latestState.commit.isExecutionCompletion()
+            ) {
+                return@access null
+            }
+            val message = ParkedAwaitStopMessage
+            val failedTools = items.mapNotNull { it.toFailedCommitOrNull(message) }
+            val commits = buildList<AgentCommit> {
+                addAll(failedTools)
+                add(Snapshot.PendingTools(emptyList()))
+                add(IndexEvent.Steer.TurnAborted(TurnAbortReason.Cancelled, message))
+                add(Completed.Failure(message, TurnAbortReason.Cancelled))
+            }
+            appendNotifying(commits, Clock.System.now())
+        }
     }
 
     private inline fun InMemoryTimeline.editPending(

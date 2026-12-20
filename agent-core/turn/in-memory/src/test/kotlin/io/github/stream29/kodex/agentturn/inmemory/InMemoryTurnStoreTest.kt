@@ -123,6 +123,33 @@ val inMemoryTurnStoreTest by testSuite(
         InMemoryTurnStore().use { TurnStoreContractTests.testPureStop(it) }
     }
 
+    test("parked stop lease validates prefix and rejects contention from active lease, queue, retained state or claim") {
+        val clock = FakeClock()
+        InMemoryTurnStore(nowMs = clock::now).use {
+            TurnStoreContractTests.testParkedStopLeaseAcquisitionAndContention(it, clock::advance)
+        }
+    }
+
+    test("parked stop lease rejects concurrent signalCancel and wakes queued controls on release") {
+        val clock = FakeClock()
+        val wakes = mutableListOf<AgentId>()
+        InMemoryTurnStore(nowMs = clock::now, onWakeup = { wakes += it }).use { store ->
+            TurnStoreContractTests.testParkedStopLeaseRejectsSignalCancelAndReleases(store, clock::advance) {
+                wakes.toList().also { wakes.clear() }
+            }
+        }
+    }
+
+    test("expired parked stop lease disarms when idle and wakes queued work without Cancelling") {
+        val clock = FakeClock()
+        val wakes = mutableListOf<AgentId>()
+        InMemoryTurnStore(nowMs = clock::now, onWakeup = { wakes += it }).use { store ->
+            TurnStoreContractTests.testParkedStopLeaseExpiryWatchdogCleanup(store, clock::advance) {
+                wakes.toList().also { wakes.clear() }
+            }
+        }
+    }
+
     test("controls subscription preserves the version across an observation gap") {
         InMemoryTurnStore().use { TurnStoreContractTests.testVersionedControls(it) }
     }

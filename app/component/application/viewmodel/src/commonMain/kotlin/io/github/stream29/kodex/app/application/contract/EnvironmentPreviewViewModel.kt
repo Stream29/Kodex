@@ -25,10 +25,14 @@ internal class EnvironmentPreviewViewModelImpl(
     override val activationRequests = mutableActivationRequests.asStateFlow()
     private val mutablePendingReplacement = MutableStateFlow(false)
     override val pendingReplacement = mutablePendingReplacement.asStateFlow()
+    private val mutableDefaultDocumentMode = MutableStateFlow(DocumentPreviewMode.Render)
+    override val defaultDocumentMode = mutableDefaultDocumentMode.asStateFlow()
+    private val mutableLocalDocumentModePersistence = MutableStateFlow<DocumentPreviewMode?>(null)
+    override val localDocumentModePersistence = mutableLocalDocumentModePersistence.asStateFlow()
+    private var modeTouchedByUser = false
     private var replacement: Replacement? = null
     private var textSnapshot: LoadedTextSnapshot? = null
     private var draftRevision = 0L
-    private val modes = mutableMapOf<FileIdentity, DocumentPreviewMode>()
     private var generation = 0L
     private var loadJob: Job? = null
     private var bundleJob: Job? = null
@@ -262,13 +266,30 @@ internal class EnvironmentPreviewViewModelImpl(
         if (index in review.patches.indices) mutableState.value = review.copy(selectedIndex = index)
     }
 
+    override fun restoreDefaultDocumentMode(mode: DocumentPreviewMode, onlyIfUntouched: Boolean) {
+        if (!scope.isActive) return
+        if (onlyIfUntouched && modeTouchedByUser) return
+        mutableDefaultDocumentMode.value = mode
+        if (replacement == null && !editIsBusy()) {
+            applyDocumentModeToLoadedFile(mode)
+        }
+    }
+
     override fun setMode(mode: DocumentPreviewMode) {
         if (!acceptsInteraction()) return
         val file = currentFile() ?: return
         val payload = file.payload() ?: return
+        if (file.editSession != null || !payload.kind.isDocument()) return
+        modeTouchedByUser = true
+        mutableDefaultDocumentMode.value = mode
+        mutableLocalDocumentModePersistence.value = mode
+        applyDocumentModeToLoadedFile(mode)
+    }
+
+    private fun applyDocumentModeToLoadedFile(mode: DocumentPreviewMode) {
+        val file = currentFile() ?: return
+        val payload = file.payload() ?: return
         if (file.editSession != null || !payload.kind.isDocument() || file.documentMode == mode) return
-        val key = checkNotNull(file.identity)
-        if (mode == DocumentPreviewMode.Render) modes.remove(key) else modes[key] = mode
         val changed = file.copy(
             documentMode = mode,
             expandedInApp = file.expandedInApp && mode == DocumentPreviewMode.Render,
@@ -463,10 +484,9 @@ internal class EnvironmentPreviewViewModelImpl(
         admission: EnvironmentTextAdmission,
     ): EnvironmentPreviewState.File {
         textSnapshot = (admission as? EnvironmentTextAdmission.Editable)?.snapshot
-        val identity = FileIdentity(file.target.environmentId, payload.canonicalPath)
         return file.copy(
             loadState = EnvironmentFileLoadState.Loaded(payload),
-            documentMode = if (payload.kind.isDocument()) modes[identity] ?: DocumentPreviewMode.Render
+            documentMode = if (payload.kind.isDocument()) mutableDefaultDocumentMode.value
             else DocumentPreviewMode.Render,
             editSession = null,
             canEdit = textSnapshot != null,

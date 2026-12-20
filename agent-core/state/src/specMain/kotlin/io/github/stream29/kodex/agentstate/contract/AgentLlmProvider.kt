@@ -129,6 +129,7 @@ public interface ProviderHost {
         expected: MainTrackFrontier,
         commits: List<AgentCommit>,
         replayThrough: Long? = null,
+        expectedPending: List<PendingRecord>? = null,
     ): Long
 
     public suspend fun commitModelResponse(

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentstate.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
@@ -52,10 +53,39 @@ public val AgentState.canCompact: Boolean
 public val AgentState.canResume: Boolean
     get() = canRequestLlm || this is AgentState.ToolPending || this is AgentState.Completed
 
+private fun AgentCommit.isTransparentSwitchCheckpoint(): Boolean =
+    this is CompactionPoint.Repaired || this is CompactionPoint.Pruned || this is CompactionPoint.Handoff
+
 /** Reads the selected state-bearing record at or before a fixed history boundary. */
-public suspend fun KodexAgentStorage.getLatestStateCommitAt(revertClock: RevertClock, commitIndex: Long): IndexedAgentCommit? =
-    getLastCommitsIn(1L..commitIndex, CommitType.StateHistoryCommitTypes, limit = 1, expectedRevertClock = revertClock)
-        .executionPositionInGroup { it.commit.commitType }
+public suspend fun KodexAgentStorage.getLatestStateCommitAt(revertClock: RevertClock, commitIndex: Long): IndexedAgentCommit? {
+    var upper = commitIndex
+    var batchSize = 1
+    while (true) {
+        val rows = getLastCommitsIn(
+            1L..upper,
+            CommitType.StateHistoryCommitTypes,
+            limit = batchSize,
+            expectedRevertClock = revertClock,
+        )
+        if (rows.isEmpty()) return null
+        val groupsByIndex = LinkedHashMap<Long, MutableList<IndexedAgentCommit>>()
+        for (row in rows) {
+            groupsByIndex.getOrPut(row.commitIndex) { mutableListOf() }.add(row)
+        }
+        val groupList = groupsByIndex.values.toList()
+        for (i in groupList.lastIndex downTo 0) {
+            val selected = groupList[i]
+                .filterNot { it.commit.isTransparentSwitchCheckpoint() }
+                .executionPositionInGroup { it.commit.commitType }
+            if (selected != null) return selected
+        }
+        if (groupList.size < batchSize) return null
+        val oldestIndex = groupList.first().first().commitIndex
+        if (oldestIndex <= 1L) return null
+        upper = oldestIndex - 1L
+        batchSize = 16
+    }
+}
 
 /**
  * Projects the latest state-bearing group and effective pending snapshot at or before [commitIndex].

@@ -281,6 +281,52 @@ private class ComposedRuntime(
         var ranTurn = false
         var failure: Throwable? = null
         val worker = async(start = CoroutineStart.LAZY) {
+            // Pre-filter stale in-flight pure-listener DynamicEventObserved wakeups before beginTurn
+            // so cancelled/stopped awaits neither invoke the provider nor advance turn_clock or write source_event_id.
+            var discardedStaleListener = false
+            while (true) {
+                val snapshot = store.listRawControlsWithVersion(agentId)
+                val entry = snapshot.entries.firstOrNull() as? QueuedControlEntry.Valid ?: break
+                val command = entry.control as? TurnControl.Steer ?: break
+                val preFrontier = storage.currentMainTrackFrontier()
+                if (command.targetEpoch != null && command.targetEpoch != preFrontier.revertClock) break
+                val observedEventId = command.pureListenerObservedEventIdOrNull(agentId) ?: break
+                val prePosition = storage.getStateAndPendingAt(preFrontier.revertClock, preFrontier.mainTrackIndex)
+                if (prePosition.pending.hasActiveBuiltinAwaitFor(observedEventId)) break
+                val live = store.getTurnState(agentId) as? TurnState.Active
+                if (live?.leaseId != leaseId) throw TurnOwnershipLost()
+                if (live.phase is TurnPhase.Cancelling) throw TurnStopRequested()
+                if (!store.ackControl(agentId, leaseId, entry.rawToken, expectedVersion = snapshot.version, expectedIndex = entry.index)) {
+                    continue
+                }
+                discardedStaleListener = true
+            }
+            if (discardedStaleListener) {
+                val preFrontier = storage.currentMainTrackFrontier()
+                val prePhase = storage.getStateAt(preFrontier.revertClock, preFrontier.mainTrackIndex)
+                if (prePhase.canPark || prePhase == AgentState.Empty) {
+                    val finished = withContext(NonCancellable) {
+                        release.finishing = true
+                        try {
+                            store.finishTurnIfIdle(agentId, leaseId).also { done ->
+                                release.released = done
+                                if (done) {
+                                    release.parked = prePhase is AgentState.AwaitPending || prePhase is AgentState.Completed.Failure
+                                    release.completedNotified = true
+                                    closeStreamBestEffort(leaseId)
+                                    notifyTurnCompletedBestEffort(leaseId)
+                                }
+                            }
+                        } finally {
+                            if (!release.released) release.finishing = false
+                        }
+                    }
+                    if (finished) {
+                        onLeaseAcquired()
+                        return@async
+                    }
+                }
+            }
             val initial = TurnState.Active(leaseId)
             val previous = storage.currentMainTrackFrontier().turnClock
             check(previous.value < Long.MAX_VALUE) { "Agent $agentId turn clock is exhausted." }
@@ -747,6 +793,13 @@ private class ComposedRuntime(
                     SwitchLlmRejection.InvalidState,
                     "Execution switching requires initialized settings.",
                 )
+            val frozenPending = pendingAt(frozenFrontier)
+            if (frozenPending.any { it !is PendingAwaitRecord }) {
+                return SwitchLlmResult.Rejected(
+                    SwitchLlmRejection.InvalidState,
+                    "Cannot change execution configuration while ordinary tools are pending.",
+                )
+            }
             val continuation = storage.latestActiveContinuationWithIndex(
                 frozenFrontier.revertClock.value,
                 frozenFrontier.mainTrackIndex,
@@ -766,6 +819,7 @@ private class ComposedRuntime(
                     accepted.releaseGuard?.invoke()
                 }
             }
+            val nonNotifyRunningTerminals = mutableListOf<EnvironmentTerminalRef>()
             val result = try {
                 val actual = host.currentFrontier()
                 if (actual != frozenFrontier) {
@@ -786,6 +840,35 @@ private class ComposedRuntime(
                     ?: return SwitchLlmResult.Rejected(
                         SwitchLlmRejection.TargetUnavailable, normalizedRequest.providerConfig.unavailableMessage(),
                     )
+                val settled = mutableListOf<AgentCommit.CompletedTool>()
+                if (frozenPending.isNotEmpty()) {
+                    val now = dependencies.clock.now()
+                    for (record in frozenPending) {
+                        when (record) {
+                            is PendingAwait -> {
+                                settled += StableAwait(
+                                    callId = record.callId,
+                                    itemId = record.itemId,
+                                    arguments = record.arguments,
+                                    result = StableAwaitEventResult.Output(
+                                        AwaitEventOutput(now, interrupted = true),
+                                    ),
+                                )
+                            }
+                            is PendingSpawnTerminalAwait -> {
+                                val prepared = prepareSpawnTerminalSettlementForReconfigure(record)
+                                settled += prepared.commit
+                                if (!record.arguments.notifyOnExit && !prepared.isTerminal) {
+                                    nonNotifyRunningTerminals += record.terminalId
+                                }
+                            }
+                            else -> return SwitchLlmResult.Rejected(
+                                SwitchLlmRejection.InvalidState,
+                                "Cannot change execution configuration while ordinary tools are pending.",
+                            )
+                        }
+                    }
+                }
                 val commitPreparation = SwitchCommitPreparation { prevSettings, targetSettings, activeCursor, reuse ->
                     when (val reconciled = executionReconfigureHooks.reconcileBeforeCommit(
                         agentId, prevSettings, targetSettings, activeCursor, reuse,
@@ -797,7 +880,14 @@ private class ComposedRuntime(
                     }
                 }
                 val apply: suspend () -> SwitchLlmResult = {
-                    host.switchLlm(normalizedRequest, targetProvider.switchCodec, commitPreparation)
+                    host.switchLlm(
+                        frozenFrontier = frozenFrontier,
+                        request = normalizedRequest,
+                        targetCodec = targetProvider.switchCodec,
+                        commitPreparation = commitPreparation,
+                        frozenPending = frozenPending,
+                        settled = settled,
+                    )
                 }
                 if (request.commandId != null) {
                     host.withControlSource(checkNotNull(request.commandId), { it is KodexAgentSettings }, apply)
@@ -808,8 +898,11 @@ private class ComposedRuntime(
                 }
             }
             if (result is SwitchLlmResult.Applied && result.commitIndex > frozenFrontier.mainTrackIndex) {
-                onCommitted(emptyList(), result)
+                onCommitted(frozenPending, result)
                 withContext(NonCancellable) {
+                    if (nonNotifyRunningTerminals.isNotEmpty()) {
+                        disableTerminalNotificationsBestEffort(nonNotifyRunningTerminals)
+                    }
                     try {
                         val applied = storage.getSettingsAt(result.commitIndex)
                         executionReconfigureHooks.onReconfigured(agentId, previous, applied, result.continuationReused)
@@ -835,8 +928,11 @@ private class ComposedRuntime(
                     expected: MainTrackFrontier,
                     commits: List<AgentCommit>,
                     replayThrough: Long?,
+                    expectedPending: List<PendingRecord>?,
                 ): Long {
-                    if (commits.none { it is CompactionPoint }) return host.commit(expected, commits, replayThrough)
+                    if (commits.none { it is CompactionPoint }) {
+                        return host.commit(expected, commits, replayThrough, expectedPending)
+                    }
                     commitFrontier = expected
                     val batch = commits.map { item ->
                         when (item) {
@@ -847,7 +943,7 @@ private class ComposedRuntime(
                     }
                     val next = if (command.resume) Resume() else Completed.Success
                     return host.withControlSource(command.commandId, { it is CompactionPoint }) {
-                        host.commit(expected, batch + next, replayThrough)
+                        host.commit(expected, batch + next, replayThrough, expectedPending)
                     }.also { committedIndex = it }
                 }
             }
@@ -968,7 +1064,7 @@ private class ComposedRuntime(
                 val fact = NoProgressFact(refreshedAfter.version, afterFrontier.revertClock, afterFrontier.mainTrackIndex)
                 val hasActionable = when (result) {
                     RequestFinish.Deferred ->
-                        refreshedAfter.commands.candidateIndex(selectionFor(afterPhase, refreshedAfter)) >= 0
+                        refreshedAfter.hasActionableCandidate(selectionFor(afterPhase, refreshedAfter))
                     RequestFinish.Continue ->
                         storage.hasValidPreemptingHead(refreshedAfter.commands, afterFrontier, promptSeq = host.promptSeq())
                     RequestFinish.Finish, RequestFinish.Skipped -> false
@@ -1007,8 +1103,10 @@ private class ComposedRuntime(
 
                 val snapshot = controls.current()
                 val selection = selectionFor(phase, snapshot)
-                val candidate = snapshot.commands.getOrNull(snapshot.commands.candidateIndex(selection))
-                if (candidate != null) {
+                val candidate = if (selection != null) {
+                    snapshot.commands.getOrNull(snapshot.commands.candidateIndex(selection))
+                } else null
+                if (selection != null && candidate != null) {
                     val command = candidate
                     val validEpoch = command.targetEpoch == null || command.targetEpoch == frontier.revertClock
                     val selected = if (selection == ControlSelection.Head) peekedHead else controls.peekHead(selection)
@@ -1040,6 +1138,11 @@ private class ComposedRuntime(
                         controls.ackExact(entry, snapshot.version) {
                             check(receiptId in storage.findCommittedSourceEventIds(setOf(receiptId), receiptEpoch))
                         }
+                        if (command is TurnControl.ReconfigureExecution && !command.resume) {
+                            release.parked = true
+                            release.wakeEvenIfIdle = false
+                            return
+                        }
                         continue
                     }
                     // Use the queue item's identity, not its text, to recover an already committed input.
@@ -1054,6 +1157,19 @@ private class ComposedRuntime(
                         controls.ackExact(entry, snapshot.version) {
                             check(steerSourceId in storage.findCommittedSourceEventIds(setOf(steerSourceId)))
                         }
+                        continue
+                    }
+                    val stalePureListenerEventId = if (validEpoch && command is TurnControl.Steer) {
+                        command.pureListenerObservedEventIdOrNull(agentId)?.takeUnless { eventId ->
+                            host.promptSeq() > 0L || position.pending.hasActiveBuiltinAwaitFor(eventId)
+                        }
+                    } else null
+                    if (stalePureListenerEventId != null) {
+                        // Drop unmatched in-flight pure-listener DynamicEventObserved without invoking provider
+                        // or writing source_event_id, preserving future await_event subscriptions on the same event.
+                        controls.ackExact(entry, snapshot.version) {}
+                        noProgress = 0
+                        lastNoProgressFact = null
                         continue
                     }
                     // Read before ACK: a storage failure must not discard the pending control.
@@ -1085,7 +1201,6 @@ private class ComposedRuntime(
                                 (command.interruptedAtIndex == null || !storage.hasPendingAcpNativeAsk(frontier.revertClock)) &&
                                 phase !is AgentState.AwaitPending
                             ) {
-                                if (phase is AgentState.ToolPending) host.settleInterruptedTools()
                                 val ready = host.currentFrontier()
                                 val readyPhase = storage.getStateAt(ready.revertClock, ready.mainTrackIndex)
                                 if (readyPhase.canRequestLlm || readyPhase is AgentState.Completed) {
@@ -1219,7 +1334,7 @@ private class ComposedRuntime(
                             is TurnControl.ReconfigureExecution -> {
                                 reconfigure(command, frontier) { settledPending, cwdChanged ->
                                     reconfigured = true
-                                    if (cwdChanged) {
+                                    if (cwdChanged || !command.resume) {
                                         release.parked = true
                                         release.wakeEvenIfIdle = command.resume
                                     }
@@ -1356,7 +1471,7 @@ private class ComposedRuntime(
                     }
                     val refreshed = controls.refresh()
                     if (refreshed.entries.firstOrNull() is QueuedControlEntry.Corrupted) continue
-                    if (refreshed.commands.candidateIndex(selectionFor(phase, refreshed)) >= 0) continue
+                    if (refreshed.hasActionableCandidate(selectionFor(phase, refreshed))) continue
                     if (host.currentFrontier() != frontier) continue
                     val active = provider(frontier)
                     val turn = ProviderTurn(
@@ -1387,7 +1502,8 @@ private class ComposedRuntime(
                         ).isNotEmpty()
                     dispatchTools = (result == RequestFinish.Continue || result == RequestFinish.Finish) &&
                         after.mainTrackIndex > before.mainTrackIndex &&
-                        next is AgentState.ToolPending && next.events.any { it is PendingToolCall }
+                        next is AgentState.ToolPending &&
+                        next.events.any { it is PendingToolCall && it !is PendingAwaitRecord }
                     if (result == RequestFinish.Continue || result == RequestFinish.Finish) {
                         beforeInputs = null
                         obligation = if (result == RequestFinish.Continue && next.canRequestLlm) {
@@ -1420,14 +1536,19 @@ private class ComposedRuntime(
             val currentFrontier = host.currentFrontier()
             val currentPhase = storage.getStateAt(currentFrontier.revertClock, currentFrontier.mainTrackIndex)
             if (currentPhase !is AgentState.ToolPending) return false
-            return refreshed.commands.candidateIndex(selectionFor(currentPhase, refreshed)) >= 0
+            return refreshed.hasActionableCandidate(selectionFor(currentPhase, refreshed))
         }
 
-        private fun selectionFor(phase: AgentState, snapshot: RawControlsSnapshot): ControlSelection {
+        private fun RawControlsSnapshot.hasActionableCandidate(selection: ControlSelection?): Boolean =
+            selection != null && commands.candidateIndex(selection) >= 0
+
+        private fun selectionFor(phase: AgentState, snapshot: RawControlsSnapshot): ControlSelection? {
             val head = snapshot.commands.firstOrNull()
-            return if (phase is AgentState.ToolPending &&
-                (head is TurnControl.Steer || head is TurnControl.AwaitTimeout)
-            ) ControlSelection.ResumeBehindSteers else ControlSelection.Head
+            return when {
+                phase !is AgentState.ToolPending -> ControlSelection.Head
+                head is TurnControl.Revert -> ControlSelection.Head
+                else -> null
+            }
         }
 
         // Only the current execution position can authorize a resume, never an older request.
@@ -1547,6 +1668,7 @@ private class ComposedRuntime(
         private suspend fun prepareSpawnTerminalSettlement(
             pending: PendingSpawnTerminalAwait,
             didTimeOut: Boolean,
+            missingSnapshotMessage: String = "Terminal ${pending.terminalId.value} is no longer available.",
         ): PreparedTerminalSettlement {
             host.requireActiveTurn()
             val terminalId = pending.terminalId
@@ -1560,9 +1682,42 @@ private class ComposedRuntime(
             val completed = StableSpawnTerminal(
                 pending.callId, pending.itemId, pending.arguments,
                 if (snapshot != null) StableSpawnTerminalResult.Output(snapshot)
-                else StableSpawnTerminalResult.Failure("Terminal ${terminalId.value} is no longer available."),
+                else StableSpawnTerminalResult.Failure(missingSnapshotMessage),
             )
             return PreparedTerminalSettlement(completed, isTerminal)
+        }
+
+        private suspend fun prepareSpawnTerminalSettlementForReconfigure(
+            pending: PendingSpawnTerminalAwait,
+        ): PreparedTerminalSettlement {
+            val unknownMessage = "等待已中断，终端状态未知"
+            return try {
+                prepareSpawnTerminalSettlement(
+                    pending = pending,
+                    didTimeOut = false,
+                    missingSnapshotMessage = unknownMessage,
+                )
+            } catch (failure: Exception) {
+                if (failure is CancellationException ||
+                    failure is TurnInvalidException ||
+                    failure is TurnCancellingException ||
+                    failure.isProviderWriteOwnershipLost()
+                ) {
+                    throw failure
+                }
+                logger.warn(failure) {
+                    "Could not snapshot terminal ${pending.terminalId.value} while interrupting await for reconfigure."
+                }
+                PreparedTerminalSettlement(
+                    commit = StableSpawnTerminal(
+                        callId = pending.callId,
+                        itemId = pending.itemId,
+                        arguments = pending.arguments,
+                        result = StableSpawnTerminalResult.Failure(unknownMessage),
+                    ),
+                    isTerminal = false,
+                )
+            }
         }
 
         private suspend fun disableTerminalNotificationsBestEffort(terminals: List<EnvironmentTerminalRef>) {

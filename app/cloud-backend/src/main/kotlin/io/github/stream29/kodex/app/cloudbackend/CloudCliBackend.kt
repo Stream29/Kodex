@@ -15,8 +15,6 @@ import io.github.stream29.kodex.agentsession.SessionOperations
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.readAgentCommits
-import io.github.stream29.kodex.agentsession.toAgentStateValue
-import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
@@ -26,8 +24,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
@@ -73,10 +71,10 @@ import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.provider.ProviderOAuth
 import io.github.stream29.kodex.provider.searchForCli
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
-import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
@@ -210,18 +208,27 @@ internal class CloudCliBackend(
     override suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot {
         val storage = storage(agentId)
         val head = agent.getHead(agentId)
-        val settings = storage.getSettingsAt(head.headIndex)
-        val meta = storage.getLlmRequestMetaAtOrNull(head.headIndex)
-        val position = storage.getStateAt(head.revertClock, head.headIndex).toAgentStateValue()
+        val core = agent.snapshot(agentId, AgentSnapshotQuery.Core(head)).core
         val status = agent.getAgentStatusSnapshot(agentId)
         val isRoot = status.parentAgentId == null
         val lifecycle = if (isRoot) repository.getEntry(agentId).lifecycle else null
+        val hasPendingAsk = if (isRoot) {
+            core.ask?.entries?.any(AskUserEntry::isPending) == true
+        } else {
+            (storage.getLastCommitsIn(
+                1L..head.headIndex,
+                setOf(CommitType.SnapshotAskUser),
+                limit = 1,
+                expectedRevertClock = head.revertClock,
+            ).lastOrNull()?.commit as? Snapshot.AskUser)?.entries?.any(AskUserEntry::isPending) == true
+        }
+        val position = core.state.value.durablePosition
         if (storage.currentHead().revertClock != head.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
         return CliAgentSnapshot(
             latestIndex = head.headIndex,
-            settings = settings.copy(name = repository.getAgentName(agentId).orEmpty()),
+            settings = core.settings.copy(name = repository.getAgentName(agentId).orEmpty()),
             state = if (status.active) AgentStateValue.Running(position) else position,
-            tokenMeta = meta,
+            tokenMeta = core.llmRequestMeta,
             lifecycle = lifecycle,
             revertClock = head.revertClock,
             turnClock = status.turnClock.value,
@@ -229,6 +236,8 @@ internal class CloudCliBackend(
             lastStopEventId = status.lastStopEventId,
             nextStopEventId = status.nextStopEventId,
             completionEventId = status.completionEventId,
+            pendingSnapshotIndex = core.pendingSnapshotIndex,
+            hasPendingAsk = hasPendingAsk,
         )
     }
 
@@ -384,8 +393,8 @@ internal class CloudCliBackend(
         agent.revertTo(agentId, TurnControlRequests.RevertTo(commandId, expectedEpoch, untilExclusive, resume))
     override suspend fun getActiveTurnLeaseId(agentId: AgentId) =
         (turnStore.getTurnState(agentId) as? TurnState.Active)?.leaseId
-    override suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?) =
-        agent.stop(agentId, AgentControlStopRequest(expectedLeaseId))
+    override suspend fun stopAgentTurn(agentId: AgentId, request: AgentControlStopRequest) =
+        agent.stop(agentId, request)
     override suspend fun throwAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String) =
         agent.throwTurn(agentId, expectedLeaseId, message)
 
@@ -467,9 +476,6 @@ internal class CloudCliBackend(
     override suspend fun getSettings() = admission.read { unified.settings.value }
     override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings) =
         globalOutcome { admission.run { edits.updateBackend(expect, update, providers, acp) } }
-    override suspend fun getFrontendSettings() = admission.read { unified.current.frontend }
-    override suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings) =
-        globalOutcome { admission.run { edits.compareAndSetFrontendSettings(expect, update) } }
 
     override suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands) =
         globalOutcome {

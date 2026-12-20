@@ -10,6 +10,7 @@ import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.session.contract.DraftProviderSelection
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
+import io.github.stream29.kodex.app.session.contract.NewSessionLocalOverrides
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.llmProviderFor
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
@@ -72,16 +73,23 @@ internal class RpcSessionDraft constructor(
     private val seedDefaults = global.settings.value.newSession
     private val seedEnvironmentId = defaultEnvironment(seedDefaults, global.environments.value.onlineIds())
     private val submission = Mutex()
+    private var userInteracted: Boolean = false
     private data class DraftLocation(
         val environmentId: String,
         val path: String,
         val revision: Long,
         val providerOverride: DraftProviderSelection? = null,
         val environmentEdited: Boolean = false,
+        val localOverrideModified: Boolean = false,
     ) {
         val cwd: AgentCwd? get() = environmentId.takeIf(String::isNotBlank)?.let { id ->
             path.takeIf(String::isNotBlank)?.let { AgentCwd(id, it) }
         }
+
+        fun toLocalOverrides(): NewSessionLocalOverrides = NewSessionLocalOverrides(
+            explicitLocation = if (environmentEdited) cwd else null,
+            providerOverride = (providerOverride as? DraftProviderSelection.Selected)?.configuration,
+        )
     }
     private val location = MutableStateFlow(
         DraftLocation(seedEnvironmentId, defaultPath(seedEnvironmentId), 0),
@@ -93,6 +101,8 @@ internal class RpcSessionDraft constructor(
     override val providerCatalog: StateFlow<List<ProviderCatalogEntry>> = global.providerCatalogs
     override val environmentId: StateFlow<String> = location.projectState { it.environmentId }
     override val environments: StateFlow<List<EnvironmentDescriptor>> = global.environments
+    override val localOverrides: StateFlow<NewSessionLocalOverrides?> =
+        location.projectState { loc -> if (!loc.localOverrideModified) null else loc.toLocalOverrides() }
     override val settings: StateFlow<NewSessionDraftSettings> =
         combine(global.settings.projectState { it.newSession }, location, ::project)
             .stateIn(composerScope, SharingStarted.Eagerly, project(global.settings.value.newSession, location.value))
@@ -168,7 +178,32 @@ internal class RpcSessionDraft constructor(
         val selected = DraftProviderSelection.Selected(selection)
         val current = providerFor(global.settings.value.newSession, this)
         val target = if (current == selected) this else next(environmentId, path)
-        return target.copy(providerOverride = selected, environmentEdited = true)
+        return target.copy(providerOverride = selected, environmentEdited = true, localOverrideModified = true)
+    }
+
+    override fun restoreLocalOverrides(overrides: NewSessionLocalOverrides, onlyIfUntouched: Boolean) {
+        if (closed || !owner.isActive) return
+        if (onlyIfUntouched && userInteracted) return
+        if (overrides.isEmpty) return
+        var resolvedTarget: DraftLocation? = null
+        location.update { current ->
+            if (onlyIfUntouched && userInteracted) return@update current
+            val explicit = overrides.explicitLocation
+            val nextEnvId = explicit?.environmentId?.trim()?.takeIf(String::isNotBlank) ?: current.environmentId
+            val nextPath = explicit?.path?.takeIf(String::isNotBlank) ?: current.path
+            val nextEnvEdited = explicit != null || current.environmentEdited
+            val nextProvider = overrides.providerOverride?.let { DraftProviderSelection.Selected(it) }
+                ?: current.providerOverride
+            val next = current.next(nextEnvId, nextPath).copy(
+                environmentEdited = nextEnvEdited,
+                providerOverride = nextProvider,
+            )
+            if (next.path == "~") resolvedTarget = next
+            next
+        }
+        resolvedTarget?.let { target ->
+            composerScope.launch { resolveHome(target) }
+        }
     }
 
     private fun PendingFirstSubmit.matches(
@@ -201,6 +236,7 @@ internal class RpcSessionDraft constructor(
         replace: (AgentProviderSelection.Responses) -> AgentProviderSelection.Responses,
     ) {
         checkOpen()
+        userInteracted = true
         val before = location.value
         if (before.providerOverride == null && global.settings.value.newSession.providerConfig is AgentProviderSelection.Responses) {
             super<NewSessionDraftPort>.editResponses(select, replace)
@@ -222,6 +258,7 @@ internal class RpcSessionDraft constructor(
 
     override fun selectProvider(expectedCwd: AgentCwd?, configuration: AgentProviderConfig) {
         checkOpen()
+        userInteracted = true
         val selection: AgentProviderSelection = when (configuration) {
             is AgentProviderConfig.Acp -> configuration
             is AgentProviderConfig.Gemini -> configuration
@@ -236,16 +273,27 @@ internal class RpcSessionDraft constructor(
 
     override fun updateWorkingDirectory(path: String) {
         checkOpen()
-        location.update { it.next(it.environmentId, path).copy(environmentEdited = it.environmentId.isNotBlank()) }
+        userInteracted = true
+        location.update {
+            val edited = it.environmentId.isNotBlank()
+            it.next(it.environmentId, path).copy(
+                environmentEdited = edited,
+                localOverrideModified = it.localOverrideModified || edited,
+            )
+        }
     }
 
     override fun updateEnvironmentAndDirectory(environmentId: String, path: String) {
         checkOpen()
         val normalized = environmentId.trim()
         if (normalized.isEmpty()) return
+        userInteracted = true
         location.update { current ->
-            current.next(normalized, path).copy(environmentEdited = true,
-                providerOverride = current.providerAfterMove(global.settings.value.newSession, normalized))
+            current.next(normalized, path).copy(
+                environmentEdited = true,
+                localOverrideModified = true,
+                providerOverride = current.providerAfterMove(global.settings.value.newSession, normalized),
+            )
         }
     }
 
@@ -253,10 +301,17 @@ internal class RpcSessionDraft constructor(
         checkOpen()
         val normalized = environmentId.trim()
         if (normalized.isEmpty()) return
+        userInteracted = true
         val next = location.updateAndGet { previous ->
-            if (previous.environmentId == normalized) previous.copy(environmentEdited = true)
-            else previous.next(normalized, "~").copy(environmentEdited = true,
-                providerOverride = previous.providerAfterMove(global.settings.value.newSession, normalized))
+            if (previous.environmentId == normalized) {
+                previous.copy(environmentEdited = true, localOverrideModified = true)
+            } else {
+                previous.next(normalized, "~").copy(
+                    environmentEdited = true,
+                    localOverrideModified = true,
+                    providerOverride = previous.providerAfterMove(global.settings.value.newSession, normalized),
+                )
+            }
         }
         resolveHome(next)
     }
@@ -364,6 +419,7 @@ internal class RpcSessionDraft constructor(
             if (!intent.matches(current) || !composer.clear(intent.draftRevision)) return persisted
             if (provider !is AgentProviderConfig.Acp) {
                 val next = current.next(current.environmentId, defaultPath(current.environmentId))
+                    .copy(localOverrideModified = current.localOverrideModified || current.environmentEdited)
                 if (location.compareAndSet(current, next)) composerScope.launch { resolveHome(next) }
             }
             return persisted

@@ -13,6 +13,8 @@ import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteDependen
 import io.github.stream29.kodex.app.sessionrename.createSessionRenameViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameDependencies
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
+import io.github.stream29.kodex.app.pathpicker.contract.RecentDirectoriesRegistry
+import io.github.stream29.kodex.app.pathpicker.contract.createRecentDirectoriesRegistry
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.schedules.createSchedulesCatalogViewModel
 import io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryViewModel
@@ -53,10 +55,13 @@ public actual fun createApplicationViewModel(
     turnErrors: Flow<AgentTurnError>,
     toastHost: FrontendToastHost?,
     environmentFilesPort: EnvironmentFilesPort?,
+    recentDirectories: RecentDirectoriesRegistry?,
+    initialWorkspaceSeed: WorkspaceLocalSeed?,
 ): ApplicationViewModel = ApplicationViewModelImpl(
     sessions, newSessionFactory,
     settingsFactory, loginFactory, createDirectoryPicker, newSessionArguments,
     ownerScope, summaryStore, sessionGroups, schedules, subagents, turnErrors, toastHost, environmentFilesPort,
+    recentDirectories, initialWorkspaceSeed,
 )
 
 /**
@@ -80,6 +85,8 @@ internal class ApplicationViewModelImpl(
     turnErrors: Flow<AgentTurnError> = emptyFlow(),
     toastHost: FrontendToastHost? = null,
     environmentFilesPort: EnvironmentFilesPort? = null,
+    recentDirectories: RecentDirectoriesRegistry? = null,
+    private val initialWorkspaceSeed: WorkspaceLocalSeed? = null,
 ) : ApplicationViewModel {
     private val commandMutex = Mutex()
     private val submissionGate = MutableStateFlow(false)
@@ -92,7 +99,11 @@ internal class ApplicationViewModelImpl(
     private val commands = CoroutineScope(ownerScope.coroutineContext + commandOwner)
     private val closed = MutableStateFlow(false)
     override val toastHost: FrontendToastHost = toastHost ?: FrontendToastHost(commands)
-    override val environmentFiles = environmentFilesPort?.let { EnvironmentFilesViewModelImpl(commands, it) }
+    override val recentDirectories: RecentDirectoriesRegistry =
+        recentDirectories ?: createRecentDirectoriesRegistry(initialWorkspaceSeed?.recentDirectories.orEmpty())
+    override val environmentFiles = environmentFilesPort?.let {
+        EnvironmentFilesViewModelImpl(commands, it, initialWorkspaceSeed?.environmentFileFolds.orEmpty())
+    }
     override val environmentPreview: EnvironmentPreviewViewModel? =
         environmentFilesPort?.let { EnvironmentPreviewViewModelImpl(commands, it) }
     override fun subscribeSummaries(observer: (Map<AgentId, AgentSummary>) -> Unit) = summaryStore.subscribe(observer)
@@ -116,16 +127,16 @@ internal class ApplicationViewModelImpl(
         override suspend fun requestNewSession(environmentId: String?, cwd: String?) = openNewSession(environmentId, cwd)
     }
     private val lazyCatalog = lazy { sessionGroups?.takeUnless { closed.value }?.let {
-        createSessionGroupsViewModel(commands, it, catalogActions)
+        createSessionGroupsViewModel(commands, it, catalogActions, initialWorkspaceSeed?.sessionCatalogFolds)
     } }
     private val lazyTasks = lazy { sessionGroups?.takeUnless { closed.value }?.let {
-        createTasksCatalogViewModel(commands, it, catalogActions)
+        createTasksCatalogViewModel(commands, it, catalogActions, initialWorkspaceSeed?.tasksCatalogFolds)
     } }
     override val sessionCatalog: SessionGroupsViewModel? get() = lazyCatalog.value
     override val tasksCatalog get() = lazyTasks.value
     private val lazySchedules = lazy {
         schedules?.takeUnless { closed.value }?.let { port ->
-            createSchedulesCatalogViewModel(commands, port, catalogActions)
+            createSchedulesCatalogViewModel(commands, port, catalogActions, initialWorkspaceSeed?.schedulesCatalogFolds)
         }
     }
     override val schedulesCatalog get() = lazySchedules.value
@@ -150,7 +161,7 @@ internal class ApplicationViewModelImpl(
             navigateFromAgent(target, relation) {
                 !closed.value && navigation.value.selectedTab === source && valid()
             } != null
-        })
+        }, initialFolds = initialWorkspaceSeed?.subagentsFolds)
     }
 
     init {
@@ -482,6 +493,7 @@ internal class ApplicationViewModelImpl(
             val child = createWorkspaceDirectoryViewModel(
                 initialEnvironmentId = envId, initialDirectory = directory.ifBlank { "~" },
                 environments = newSession.environments, canChangeEnvironment = true, createPicker = createDirectoryPicker,
+                recentDirectories = recentDirectories,
             ) { chosen, cwd ->
                 ensureOpen()
                 if (page != null) {

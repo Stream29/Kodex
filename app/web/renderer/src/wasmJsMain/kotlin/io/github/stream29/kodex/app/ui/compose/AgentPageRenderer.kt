@@ -351,7 +351,13 @@ private class ComposeAgentPageScope(
         val composerState by viewModel.state.collectAsState()
         val scope = rememberCoroutineScope()
         val coreReady = inputs.coreSync == AgentCoreSyncState.Ready
-        val action = composerPrimaryAction(inputs.turnState, composerState, inputs.coreSync, inputs.providerSelectionRequired)
+        val action = composerPrimaryAction(
+            inputs.turnState,
+            composerState,
+            inputs.coreSync,
+            inputs.providerSelectionRequired,
+            canStopParked = inputs.canStopParked,
+        )
         ComposeComposerCard(
             variant = ComposerCardVariant.Docked,
             focusHandle = composerFocus,
@@ -376,11 +382,22 @@ private class ComposeAgentPageScope(
                     stopStyle = stopping,
                     onClick = {
                         val currentDraft = viewModel.state.value
+                        val liveTurn = agent?.turnState?.value ?: inputs.turnState
+                        val liveCanStopParked = if (agent != null) {
+                            canStopParkedAwait(
+                                turnState = liveTurn,
+                                state = agent.state.value,
+                                hasPendingAsk = agent.requestUserInput.state.value is RequestUserInputState.Pending,
+                            )
+                        } else {
+                            inputs.canStopParked
+                        }
                         val liveAction = composerPrimaryAction(
-                            agent?.turnState?.value ?: inputs.turnState,
+                            liveTurn,
                             currentDraft,
                             agent?.coreSync?.value ?: inputs.coreSync,
                             if (agent != null) agent.pendingWorkspace.value != null else inputs.providerSelectionRequired,
+                            canStopParked = liveCanStopParked,
                         )
                         when {
                             stopping && liveAction is ComposerPrimaryAction.Stop && liveAction.enabled ->

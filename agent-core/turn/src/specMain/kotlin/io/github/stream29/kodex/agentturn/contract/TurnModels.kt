@@ -26,6 +26,12 @@ public value class TurnLeaseId(public val value: String) {
     }
 }
 
+/** Dedicated [TurnLeaseId] prefix reserving a short mutual-exclusion lease for parked Stop settlement. */
+public const val ParkedStopLeasePrefix: String = "parked-stop:"
+
+/** Returns whether this lease belongs to the parked Stop mutual-exclusion namespace. */
+public fun TurnLeaseId.isParkedStopLease(): Boolean = value.startsWith(ParkedStopLeasePrefix)
+
 @Serializable
 public data class TurnLease(
     public val leaseId: TurnLeaseId,

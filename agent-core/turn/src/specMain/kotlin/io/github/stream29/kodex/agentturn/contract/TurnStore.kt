@@ -27,6 +27,18 @@ public interface TurnStore : AutoCloseable {
     public suspend fun startTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease
 
     /**
+     * Atomically installs a short mutual-exclusion lease
+     * (`TurnState.Active(leaseId, turnClock = null, phase = TurnPhase.Running)`, never `Cancelling`)
+     * for settling a parked `AwaitPending` Stop. Succeeds only when no live lease exists, no
+     * retained state exists, no active Watchdog claim exists, and the control queue is empty;
+     * never takes over historical cancellation and returns `null` if any precondition fails.
+     *
+     * Callers must supply a [leaseId] in the dedicated parked-stop namespace
+     * ([TurnLeaseId.isParkedStopLease]); implementations reject non-matching IDs via `require`.
+     */
+    public suspend fun acquireParkedStopLease(agentId: AgentId, leaseId: TurnLeaseId): TurnLease?
+
+    /**
      * Extends the exact active lease and its Watchdog deadline, without changing its state.
      * @throws TurnInvalidException if the lease no longer owns the slot.
      */
@@ -78,7 +90,9 @@ public interface TurnStore : AutoCloseable {
 
     /**
      * Atomically changes the observed lease to cancelling. Null represents an idle observation:
-     * never cancel a newly acquired lease. The first request's [reason] survives renewal and
+     * never cancel a newly acquired lease. Leases in the parked-stop namespace
+     * ([TurnLeaseId.isParkedStopLease]) are never transitioned to cancelling and always return
+     * [StopResult.LeaseChanged]. The first request's [reason] survives renewal and
      * expiry; later requests do not change it. Does not mutate the FIFO, renew the lease, or wake work.
      * This operation and [dequeueHead] share the same ordering: if cancellation wins, no new
      * command can be removed; a command already removed is not requeued.

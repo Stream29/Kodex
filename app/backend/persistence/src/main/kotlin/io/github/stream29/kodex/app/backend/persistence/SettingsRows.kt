@@ -2,10 +2,10 @@ package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.migrateCloudSettingsFrontendColumn
 import io.github.stream29.kodex.backend.http.serializationDiagnostic
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration.StreamableHttp
 import io.github.stream29.kodex.rpc.models.BackendSettings
-import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.utils.redis.RedisPubSubEvent
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
@@ -17,6 +17,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
@@ -64,6 +65,11 @@ internal class SettingsRows(
         true
     }
 
+    internal suspend fun migrateLegacyFrontendColumnIfNeeded(): Boolean =
+        withContext(database.ioDispatcher) {
+            migrateCloudSettingsFrontendColumn(database)
+        }
+
     override suspend fun load(defaults: UnifiedSettings): UnifiedSettings =
         read() ?: defaults.copy(revision = 0)
 
@@ -72,7 +78,6 @@ internal class SettingsRows(
             .where { CloudSettingsTable.singletonKey eq 1 }.singleOrNull() ?: return@suspendTransaction null
         UnifiedSettings(
             backend = decodeColumn(BackendSettings.serializer(), row[CloudSettingsTable.backendJson], "backend_json"),
-            frontend = decodeColumn(CliFrontendSettings.serializer(), row[CloudSettingsTable.frontendJson], "frontend_json"),
             revision = row[CloudSettingsTable.revision],
         )
     }
@@ -81,22 +86,20 @@ internal class SettingsRows(
         val expected = value.revision
         require(expected >= 0)
         val backend = cloudSettingsJson.encodeToString(BackendSettings.serializer(), value.backend)
-        val frontend = cloudSettingsJson.encodeToString(CliFrontendSettings.serializer(), value.frontend)
         val oauthCommit = currentCoroutineContext()[OAuthCommit]?.takeIf { it.mcp }
         val refresh = currentCoroutineContext()[RefreshClaim]
         val revision = database.suspendTransaction {
             val sql = if (expected == 0L) {
-                """INSERT INTO cloud_settings(singleton_key, backend_json, frontend_json, updated_at)
-                   VALUES (1, ?, ?, now()) ON CONFLICT (singleton_key) DO NOTHING RETURNING revision"""
+                """INSERT INTO cloud_settings(singleton_key, backend_json, updated_at)
+                   VALUES (1, ?, now()) ON CONFLICT (singleton_key) DO NOTHING RETURNING revision"""
             } else {
-                """UPDATE cloud_settings SET backend_json = ?, frontend_json = ?, updated_at = now(),
+                """UPDATE cloud_settings SET backend_json = ?, updated_at = now(),
                    revision = revision + 1 WHERE singleton_key = 1 AND revision = ? RETURNING revision"""
             }
             val jdbc = connection.connection as Connection
             val next = jdbc.prepareStatement(sql).use { statement ->
                 statement.setString(1, backend)
-                statement.setString(2, frontend)
-                if (expected != 0L) statement.setLong(3, expected)
+                if (expected != 0L) statement.setLong(2, expected)
                 statement.executeQuery().use { if (it.next()) it.getLong(1) else null }
             } ?: return@suspendTransaction null
             oauthCommit?.complete(this)

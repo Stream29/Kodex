@@ -1,7 +1,31 @@
 const retryBudget = 2;
 const attemptMillis = 2500;
 const workerMillis = 6500;
+const pageHideDrainMillis = 350;
 const quietFailure = () => Error('Client local SQLite operation failed');
+
+function getSharedBeforePageHideHandlers() {
+    let handlers = globalThis.__kodexLocalSqliteBeforePageHideFlush;
+    if (!(handlers instanceof Set)) {
+        handlers = new Set(Array.isArray(handlers) ? handlers : []);
+        globalThis.__kodexLocalSqliteBeforePageHideFlush = handlers;
+    }
+    return handlers;
+}
+
+/**
+ * Registers a flush/draining hook invoked synchronously on `pagehide` BEFORE any open SQLite
+ * Worker session closes. Returning a Promise delays closing (within a bounded drain window)
+ * until the hook and all in-flight SQLite queries settle.
+ */
+export function registerBeforePageHideFlush(handler) {
+    if (typeof handler !== 'function') return () => {};
+    const handlers = getSharedBeforePageHideHandlers();
+    handlers.add(handler);
+    return () => {
+        handlers.delete(handler);
+    };
+}
 
 function openWorker(schema, memory, partition) {
     const worker = new Worker(new URL('./kodex-sqlite.worker.js', import.meta.url), {type: 'module'});
@@ -59,10 +83,76 @@ function openWorker(schema, memory, partition) {
 export function createSqliteClient(schema, memory, partition = '', coordinate = true) {
     let session;
     let closed = false;
+    let pageHideDrain = null;
+    const inFlight = new Set();
+
+    function trackQuery(promise) {
+        inFlight.add(promise);
+        const cleanup = () => { inFlight.delete(promise); };
+        promise.then(cleanup, cleanup);
+        return promise;
+    }
+
+    async function drainAndCloseSession(activeSession) {
+        const handlers = [...getSharedBeforePageHideHandlers()];
+        const flushPromises = [];
+        for (const handler of handlers) {
+            try {
+                const maybePromise = handler();
+                if (maybePromise && typeof maybePromise.then === 'function') {
+                    flushPromises.push(Promise.resolve(maybePromise).catch(() => {}));
+                }
+            } catch {
+                // Keep draining remaining handlers and close the SQLite session cleanly.
+            }
+        }
+        const waitForFlushAndQueries = async () => {
+            if (flushPromises.length > 0) {
+                await Promise.allSettled(flushPromises);
+            } else if (handlers.length > 0) {
+                // Allow a synchronous handler that schedules a microtask write to enqueue on this session.
+                await Promise.resolve();
+            }
+            let rounds = 0;
+            while (inFlight.size > 0 && rounds < 4) {
+                rounds++;
+                await Promise.allSettled([...inFlight]);
+            }
+        };
+
+        let timedOut = false;
+        let timer;
+        await Promise.race([
+            waitForFlushAndQueries(),
+            new Promise((resolve) => {
+                timer = setTimeout(() => {
+                    timedOut = true;
+                    resolve();
+                }, pageHideDrainMillis);
+            }),
+        ]);
+        clearTimeout(timer);
+        if (session === activeSession) {
+            session = undefined;
+        }
+        await activeSession.close(timedOut);
+    }
+
     const pagehide = () => {
-        session?.close(true);
-        session = undefined;
+        const activeSession = session;
+        if (!activeSession || pageHideDrain) return;
+        const handlers = getSharedBeforePageHideHandlers();
+        if (handlers.size === 0 && inFlight.size === 0) {
+            session = undefined;
+            void activeSession.close(true);
+            return;
+        }
+        const drain = drainAndCloseSession(activeSession).finally(() => {
+            if (pageHideDrain === drain) pageHideDrain = null;
+        });
+        pageHideDrain = drain;
     };
+
     return {
         query(operation, args) {
             if (closed) return Promise.reject(quietFailure());
@@ -70,13 +160,18 @@ export function createSqliteClient(schema, memory, partition = '', coordinate = 
                 session = openSession(schema, memory, partition, coordinate);
                 addEventListener('pagehide', pagehide);
             }
-            return session.query(operation, args);
+            return trackQuery(session.query(operation, args));
         },
         close() {
             if (closed) return;
             closed = true;
             removeEventListener('pagehide', pagehide);
-            return session?.close(false);
+            const activeSession = session;
+            session = undefined;
+            if (pageHideDrain) {
+                return pageHideDrain.then(() => activeSession?.close(false));
+            }
+            return activeSession?.close(false);
         },
     };
 }

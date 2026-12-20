@@ -7,6 +7,7 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpQuotaBucket
 import io.github.stream29.kodex.acp.contract.AcpQuotaGroup
 import io.github.stream29.kodex.acp.contract.AcpQuotaRemaining
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -21,6 +22,8 @@ import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.InitialWindow
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
@@ -30,16 +33,22 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
+import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentCoreView
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentDirectoryPage
@@ -49,6 +58,8 @@ import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.EnvironmentShellDescriptor
 import io.github.stream29.kodex.rpc.models.EnvironmentShellSpec
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.NotificationHook
+import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
@@ -87,7 +98,7 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        val expectedIds = ((1..8) + (12..13) + (15..16) + (25..27) + listOf(30, 32, 33, 36, 37, 45, 50) +
+        val expectedIds = ((1..8) + (15..16) + (25..27) + listOf(30, 32, 33, 36, 37, 45, 50) +
             listOf(56, 57, 61, 62, 67, 70, 71, 73, 74) + (86..87) + (89..93) + (95..96) + (98..100) +
             (102..107) + (109..112) + 114 + (116..121)).map {
             "G" + it.toString().padStart(2, '0')
@@ -96,7 +107,7 @@ class BusinessRoutesGoldenTest {
         } + listOf("OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
         assertEquals(expectedIds.size, routes.size)
-        assertEquals(15, routes.count { it.response.event != null })
+        assertEquals(14, routes.count { it.response.event != null })
         assertEquals(routes.size, routes.map { it.family to it.businessMethod }.toSet().size)
         assertEquals(routes.size * 2, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
         assertEquals(routes.size, routes.map { it.method to it.pathTemplate }.toSet().size)
@@ -137,13 +148,14 @@ class BusinessRoutesGoldenTest {
             assertTrue(BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT in control.domainErrors, control.id)
             assertFalse(control.domainErrors.any { it.name == "AGENT_COMPLETED" }, control.id)
         }
-        assertTrue(routes.none { it.id == "G53" || it.id == "G54" })
+        assertTrue(routes.none { it.id == "G12" || it.id == "G13" || it.id == "G53" || it.id == "G54" })
         for (unregistered in listOf(
             "/api/invoke", "/api/events", "/rpc/v1", "/api/business/v1/models", "/agent/v1/connect",
             "/api/acp/configs", "/api/acp/sessions/{acpSessionId}/prompts",
             "/api/auth/openai", "/api/models", "/api/sessions", "/api/agents/{agentId}/environment",
             "/api/events/await", "/api/tools/web-search", "/api/tools/generate-image", "/api/acp/environments",
             "/api/agents/{agentId}/complete",
+            "/api/settings/frontend/changes", "/api/settings/frontend/compare-and-set",
         )) {
             assertFalse(routes.any { it.pathTemplate == unregistered })
         }
@@ -609,5 +621,103 @@ class BusinessRoutesGoldenTest {
         val restoredWire = """{"rootAgentId":7,"lifecycle":{"type":"active"},"changed":false}"""
         assertEquals(restoredWire, unarchiveSession.encodeValue(restored))
         assertEquals(restored, unarchiveSession.decodeValue(restoredWire.encodeToByteArray()))
+    }
+
+    @Test
+    fun stopRouteForwardsLiveAndParkedTargetsAndAllStopResults() = runTest {
+        val route = StatelessAgentRoutes.stop
+        assertEquals("A65", route.id)
+        assertEquals(BusinessHttpMethod.POST, route.method)
+        assertEquals("/api/agents/{agentId}/controls/stop", route.pathTemplate)
+        val requestSerializer = assertNotNull(route.requestSerializer)
+
+        val liveRequest = AgentControlStopRequest(expectedLeaseId = TurnLeaseId("lease-42"))
+        assertEquals(
+            liveRequest,
+            BusinessJson.decode(requestSerializer, BusinessJson.encode(requestSerializer, liveRequest)),
+        )
+        val parkedRequest = AgentControlStopRequest(
+            epoch = RevertClock(3L),
+            pendingSnapshotIndex = 9_007_199_254_740_993L,
+        )
+        assertEquals(
+            parkedRequest,
+            BusinessJson.decode(requestSerializer, BusinessJson.encode(requestSerializer, parkedRequest)),
+        )
+
+        val allResults = listOf(
+            StopResult.Requested,
+            StopResult.AlreadyRequested,
+            StopResult.NoActiveLease,
+            StopResult.LeaseChanged,
+            StopResult.SettledParked,
+            StopResult.TargetChanged,
+            StopResult.NoActiveWork,
+        )
+        assertEquals(allResults.toSet(), StopResult.entries.toSet())
+        for (result in allResults) {
+            assertEquals(result, route.decodeValue(route.encodeValue(result).encodeToByteArray()))
+        }
+
+        val recorded = mutableListOf<Pair<AgentId, AgentControlStopRequest>>()
+        val replies = ArrayDeque(listOf(StopResult.Requested, StopResult.SettledParked, StopResult.TargetChanged))
+        val business = httpAgentBusiness(object : BusinessHttpClient {
+            override fun oauthAttemptStates(ref: AttemptRef): Nothing = error("Unexpected OAuth attempt")
+            override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Nothing =
+                error("Unexpected subscription: ${route.id}")
+            override suspend fun <P, B, R> unary(
+                route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
+            ): R {
+                assertEquals(StatelessAgentRoutes.stop.id, route.id)
+                recorded += (parameters as BusinessParameters.Agent).agentId to (body as AgentControlStopRequest)
+                val reply = replies.removeFirst()
+                return route.decodeValue(StatelessAgentRoutes.stop.encodeValue(reply).encodeToByteArray())
+            }
+        })
+
+        assertEquals(StopResult.Requested, business.stop(AgentId(7), liveRequest))
+        assertEquals(StopResult.SettledParked, business.stop(AgentId(7), parkedRequest))
+        assertEquals(StopResult.TargetChanged, business.stop(AgentId(7), parkedRequest))
+        assertEquals(
+            listOf(AgentId(7) to liveRequest, AgentId(7) to parkedRequest, AgentId(7) to parkedRequest),
+            recorded,
+        )
+    }
+
+    @Test
+    fun backendSettingsRoutesEncodeNewLineKeyAndFrontendErrorHooks() = with(GlobalBusinessRoutes) {
+        assertEquals("G15", getSettingsFlow.id)
+        assertEquals("/api/settings/backend/changes", getSettingsFlow.pathTemplate)
+        assertEquals("G16", compareAndSetSettings.id)
+        assertEquals("/api/settings/backend/compare-and-set", compareAndSetSettings.pathTemplate)
+
+        val expect = BackendSettings(
+            contextSources = AgentContextSourceSettings(),
+            newSession = KodexNewSessionSettings(),
+            sessionTitle = SessionTitleSettings(),
+            mcpServers = emptyMap(),
+            newLineKey = NewLineKey.ShiftEnter,
+            frontendErrorHooks = emptyList(),
+        )
+        val update = expect.copy(
+            newLineKey = NewLineKey.Enter,
+            frontendErrorHooks = listOf(
+                NotificationHook(
+                    name = "fe-error",
+                    types = setOf(NotificationHookType.StopUnhandledError),
+                    command = "echo fe",
+                    environmentId = "env-1",
+                ),
+            ),
+        )
+        val encodedSnapshot = getSettingsFlow.encodeValue(update)
+        assertTrue("\"newLineKey\":\"enter\"" in encodedSnapshot)
+        assertTrue("\"frontendErrorHooks\":[{" in encodedSnapshot)
+        assertEquals(update, getSettingsFlow.decodeValue(encodedSnapshot.encodeToByteArray()))
+
+        val casSerializer = assertNotNull(compareAndSetSettings.requestSerializer)
+        val casPayload = BusinessRequests.CompareAndSet(expect, update)
+        val encodedCas = BusinessJson.encode(casSerializer, casPayload)
+        assertEquals(casPayload, BusinessJson.decode(casSerializer, encodedCas))
     }
 }

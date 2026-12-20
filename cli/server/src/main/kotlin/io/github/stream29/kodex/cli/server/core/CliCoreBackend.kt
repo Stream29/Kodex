@@ -53,6 +53,8 @@ public data class CliAgentSnapshot(
     public val lastStopEventId: String? = null,
     public val nextStopEventId: String? = null,
     public val completionEventId: String? = null,
+    public val pendingSnapshotIndex: Long? = null,
+    public val hasPendingAsk: Boolean = false,
 )
 
 public data class CliCompactionStatus(public val receipt: IndexedAgentCommit? = null, public val queued: Boolean = false)
@@ -157,7 +159,7 @@ public interface CliCoreBackend {
     public suspend fun readCompactionStatus(agentId: AgentId, commandId: String): CliCompactionStatus
     public suspend fun revertAgent(agentId: AgentId, commandId: String, expectedEpoch: RevertClock, untilExclusive: Long, resume: Boolean): TurnControlAccepted
     public suspend fun getActiveTurnLeaseId(agentId: AgentId): TurnLeaseId?
-    public suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult
+    public suspend fun stopAgentTurn(agentId: AgentId, request: AgentControlStopRequest): StopResult
     public suspend fun throwAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String): StopResult
     public suspend fun forkAgent(agentId: AgentId): AgentId
 
@@ -198,8 +200,6 @@ public interface CliCoreBackend {
     // --- Settings & Hooks ---
     public suspend fun getSettings(): BackendSettings
     public suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean
-    public suspend fun getFrontendSettings(): CliFrontendSettings
-    public suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings): Boolean
 
     // --- Search ---
     public suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands): SearchResponse

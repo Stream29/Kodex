@@ -51,6 +51,7 @@ private class DefaultNewSessionViewModel(
     override val environmentId = draft.environmentId
     override val environments = draft.environments
     override val composer = draft.composer
+    override val localOverrides = draft.localOverrides
     override val daemonRegistrationCommand = daemonRegistrationCommand(arguments.backendUrl)
 
     private val clients = MutableStateFlow<List<AcpClientConfig>?>(null)
@@ -234,6 +235,9 @@ private class DefaultNewSessionViewModel(
         submit(expectedRevision) { id -> sessions.acquire(id, activate = true) }
 
     override fun detachFirstSubmit(rootAgentId: AgentId) = draft.detachFirstSubmit(rootAgentId)
+
+    override fun restoreLocalOverrides(overrides: NewSessionLocalOverrides, onlyIfUntouched: Boolean) =
+        draft.restoreLocalOverrides(overrides, onlyIfUntouched)
 
     override suspend fun submit(
         expectedRevision: Long,

@@ -123,7 +123,7 @@ internal class XaOracleModel {
                     is Continuation -> cursor = item.takeUnless { it is Continuation.Invalid }
                     is IndexEvent.Steer, is Work.Event -> phase = AgentState.UserMessage
                     is AssistantMessage.Commentary, is StableReasoning -> phase = AgentState.AssistantCommentary
-                    is AssistantMessage.Final, is CompactionPoint -> phase = AgentState.Completed.Success
+                    is AssistantMessage.Final, is CompactionPoint.Native, is CompactionPoint.Summary -> phase = AgentState.Completed.Success
                     is AgentCommit.CompletedTool -> phase = AgentState.ToolCompleted
                     else -> Unit
                 }

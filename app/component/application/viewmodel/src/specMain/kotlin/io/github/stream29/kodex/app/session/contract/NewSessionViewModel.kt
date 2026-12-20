@@ -10,7 +10,24 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationVie
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+
+private val emptyNewSessionLocalOverridesState: StateFlow<NewSessionLocalOverrides?> = MutableStateFlow(null)
+
+/**
+ * Explicit client-local override delta for the New Session draft.
+ *
+ * Only explicit user overrides are represented here; `null` fields continue inheriting live cloud
+ * `BackendSettings.newSession` defaults. Pending first-submission state is never included.
+ */
+public data class NewSessionLocalOverrides(
+    public val explicitLocation: AgentCwd? = null,
+    public val providerOverride: AgentProviderSelection? = null,
+) {
+    public val isEmpty: Boolean
+        get() = explicitLocation == null && providerOverride == null
+}
 
 /** Editable creation inputs, not a committed Agent settings snapshot. */
 public data class NewSessionDraftSettings(
@@ -68,6 +85,24 @@ public interface NewSessionViewModel : ExecutionSettingsEditor, AutoCloseable {
 
     /** Drop the retry target for a closed root without discarding the text. */
     public fun detachFirstSubmit(rootAgentId: AgentId): Unit = Unit
+
+    /**
+     * Latest explicit local override delta for host-local persistence, or `null` until the user
+     * explicitly edits workspace location or overrides the provider. Never emits for cloud default
+     * updates, automatic home resolution on an unedited workspace, or [restoreLocalOverrides].
+     */
+    public val localOverrides: StateFlow<NewSessionLocalOverrides?>
+        get() = emptyNewSessionLocalOverridesState
+
+    /**
+     * Applies host-local restored overrides without freezing unspecified fields against cloud
+     * defaults. When [onlyIfUntouched] is `true`, ignores late restoration after the user has
+     * explicitly edited the workspace location, provider override, or Responses settings.
+     */
+    public fun restoreLocalOverrides(
+        overrides: NewSessionLocalOverrides,
+        onlyIfUntouched: Boolean = false,
+    ): Unit = Unit
 
     /**
      * Creates or reuses the pending root and submits the trimmed text. Blank, stale and duplicate

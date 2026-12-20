@@ -7,9 +7,24 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRowActions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Instant
+
+private val EmptySchedulesCatalogManualFolds: StateFlow<SchedulesCatalogManualFolds?> = MutableStateFlow(null)
+
+/**
+ * Host-local persisted manual session fold overrides for the Schedules sidebar.
+ * Sessions default to expanded; [collapsedSessions] records the root sessions explicitly collapsed
+ * by the user.
+ */
+public data class SchedulesCatalogManualFolds(
+    public val collapsedSessions: Set<AgentId> = emptySet(),
+) {
+    public val isEmpty: Boolean
+        get() = collapsedSessions.isEmpty()
+}
 
 public data class ScheduleItem(
     public val scheduleId: Long,
@@ -68,9 +83,24 @@ public class SchedulesCatalogPort(
 /** Session commands use the parent rootAgentId; schedule mutations use only the child ID. */
 public interface SchedulesCatalogViewModel : SessionRowActions, AutoCloseable {
     public val state: StateFlow<SchedulesCatalogState>
+    /**
+     * Latest user-toggled session fold state for host-local persistence, or `null` until the user
+     * explicitly calls [toggleSession]. Observing this flow never subscribes to [state] or starts
+     * a schedule listing RPC. Never emits for [restoreManualFolds].
+     */
+    public val localFoldsPersistence: StateFlow<SchedulesCatalogManualFolds?>
+        get() = EmptySchedulesCatalogManualFolds
     /** Requests a fresh read, keeping the last snapshot until a new one arrives. */
     public fun refresh()
     public fun toggleSession(rootAgentId: AgentId)
+    /**
+     * Applies host-local restored session fold overrides. When [onlyIfUntouched] is `true`,
+     * ignores late restoration after the user has already called [toggleSession].
+     */
+    public fun restoreManualFolds(
+        folds: SchedulesCatalogManualFolds,
+        onlyIfUntouched: Boolean = false,
+    ): Unit = Unit
     /** Clears the most recent sidebar command diagnostic, without refreshing or changing rows. */
     public fun clearActionError()
     /**
@@ -85,4 +115,5 @@ public expect fun createSchedulesCatalogViewModel(
     scope: CoroutineScope,
     port: SchedulesCatalogPort,
     actions: SessionGroupActions,
+    initialFolds: SchedulesCatalogManualFolds? = null,
 ): SchedulesCatalogViewModel

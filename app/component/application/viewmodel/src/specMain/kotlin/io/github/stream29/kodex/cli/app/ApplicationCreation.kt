@@ -2,12 +2,18 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
+import io.github.stream29.kodex.app.application.contract.EnvironmentFilesRootKey
+import io.github.stream29.kodex.app.application.contract.SubagentsSidebarManualFolds
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogManualFolds
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummaryStore
+import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogManualFolds
 import io.github.stream29.kodex.app.application.contract.FrontendToastHost
 import io.github.stream29.kodex.app.application.contract.SubagentReads
 import io.github.stream29.kodex.app.application.contract.EnvironmentFilesPort
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
+import io.github.stream29.kodex.app.pathpicker.contract.RecentDirectoriesRegistry
+import io.github.stream29.kodex.app.schedules.SchedulesCatalogManualFolds
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
@@ -17,6 +23,20 @@ import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+
+/**
+ * Optional host-local workspace continuity seeds preloaded before constructing the application
+ * ViewModels so initial catalog queries (notably `CatalogReadQuery.View`) include restored manual
+ * fold overrides on their first RPC without duplicate fetches.
+ */
+public data class WorkspaceLocalSeed(
+    public val sessionCatalogFolds: SessionCatalogManualFolds? = null,
+    public val tasksCatalogFolds: TasksCatalogManualFolds? = null,
+    public val schedulesCatalogFolds: SchedulesCatalogManualFolds? = null,
+    public val subagentsFolds: SubagentsSidebarManualFolds? = null,
+    public val recentDirectories: Map<String, List<String>>? = null,
+    public val environmentFileFolds: Map<EnvironmentFilesRootKey, List<String>>? = null,
+)
 
 /**
  * Creates the navigation/popup owner using the same typed ports as the CLI host.
@@ -44,4 +64,6 @@ public expect fun createApplicationViewModel(
     turnErrors: Flow<AgentTurnError> = emptyFlow(),
     toastHost: FrontendToastHost? = null,
     environmentFilesPort: EnvironmentFilesPort? = null,
+    recentDirectories: RecentDirectoriesRegistry? = null,
+    initialWorkspaceSeed: WorkspaceLocalSeed? = null,
 ): ApplicationViewModel

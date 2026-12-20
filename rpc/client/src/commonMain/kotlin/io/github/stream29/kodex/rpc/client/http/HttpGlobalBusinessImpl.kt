@@ -50,9 +50,6 @@ private class HttpGlobalBusiness(
     override suspend fun openEnvironmentFileLocally(environmentId: String, query: EnvironmentFileQuery) =
         http.unary(G.openEnvironmentFileLocally, P.Environment(EnvironmentId(environmentId)), query)
 
-    override fun getFrontendSettingsFlow() = watch(G.getFrontendSettingsFlow)
-    override suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings) =
-        call(G.compareAndSetFrontendSettings, B.CompareAndSet(expect, update))
     override fun getSettingsFlow() = watch(G.getSettingsFlow)
     override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings) =
         call(G.compareAndSetSettings, B.CompareAndSet(expect, update))

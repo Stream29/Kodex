@@ -256,6 +256,34 @@ public class InMemoryTurnStore(
         TurnLease(leaseId, deadline, leaseTtlMs)
     }
 
+    override suspend fun acquireParkedStopLease(agentId: AgentId, leaseId: TurnLeaseId): TurnLease? {
+        require(leaseId.isParkedStopLease()) {
+            "Parked stop leaseId must start with '$ParkedStopLeasePrefix', got '${leaseId.value}'."
+        }
+        return access {
+            val now = nowMs()
+            if (liveState(agentId, now) != null) return@access null
+            val existing = agents[agentId]
+            if (existing != null &&
+                (existing.active != null || existing.retainedState != null ||
+                    existing.claim != null || existing.controls.isNotEmpty())
+            ) {
+                return@access null
+            }
+            val slot = existing ?: slotFor(agentId)
+            val state = TurnState.Active(leaseId = leaseId, turnClock = null, phase = TurnPhase.Running)
+            val deadline = now + leaseTtlMs
+            slot.active = state
+            slot.retainedState = state
+            slot.claim = null
+            slot.wakeupUntil = null
+            watchdog[agentId] = deadline
+            slot.states.publish(state)
+            activeAgentChanges.publish(Unit)
+            TurnLease(leaseId, deadline, leaseTtlMs)
+        }
+    }
+
     override suspend fun heartbeatTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease = access {
         val now = nowMs()
         requireLease(agentId, leaseId, now)
@@ -346,7 +374,9 @@ public class InMemoryTurnStore(
         reason: TurnStopReason,
     ): StopResult = access {
         val state = liveState(agentId, nowMs()) ?: return@access StopResult.NoActiveLease
-        if (state.leaseId != expectedLeaseId) return@access StopResult.LeaseChanged
+        if (state.leaseId.isParkedStopLease() || state.leaseId != expectedLeaseId) {
+            return@access StopResult.LeaseChanged
+        }
         if (state.phase is TurnPhase.Cancelling) return@access StopResult.AlreadyRequested
         val slot = agents.getValue(agentId)
         val cancelling = state.copy(phase = TurnPhase.Cancelling(reason))

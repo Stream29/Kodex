@@ -31,13 +31,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlin.time.AbstractLongTimeSource
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
-import kotlin.time.DurationUnit
 import kotlin.time.TimeSource
-
-private val DefaultRegistryMonotonicTimeMs: () -> Long = { System.nanoTime() / 1_000_000L }
 
 /** Process ownership is shared by cloud workers; protocol state stays on the worker that opened it. */
 public interface AcpBridgeDirectory {
@@ -58,7 +54,7 @@ public class DefaultAcpBridgeRegistry(
     private val injectKodexSystemPrompt: Boolean = true,
     private val loadAgentPath: suspend (AgentId) -> List<Int> = { listOf(it.value) },
     private val idleTtl: Duration = 5.minutes,
-    private val monotonicTimeMs: () -> Long = DefaultRegistryMonotonicTimeMs,
+    internal val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
     private val nextAttachmentGeneration: () -> Long = DefaultAttachmentGenerationSequence,
 ) : AcpBridgeRegistry {
     private class Entry(val generation: Long?, val handle: AcpBridgeHandle) {
@@ -83,20 +79,6 @@ public class DefaultAcpBridgeRegistry(
     private var closed = false
     private val deletionSubscription = configService.onClientDeleted(::retireClient)
     private val ownerCompletion = scope.coroutineContext[Job]?.invokeOnCompletion { shutdown() }
-
-    internal val timeSource: TimeSource.WithComparableMarks =
-        if (monotonicTimeMs === DefaultRegistryMonotonicTimeMs) {
-            TimeSource.Monotonic
-        } else {
-            object : AbstractLongTimeSource(DurationUnit.MILLISECONDS) {
-                override fun read(): Long = monotonicTimeMs()
-            }
-        }
-
-    internal suspend fun <T> withBridge(
-        key: AcpBridgeKey,
-        block: suspend (AcpBridgeHandle, AcpClientConfig) -> T,
-    ): T = withBridgeChecked(key) { handle, client, _ -> block(handle, client) }
 
     internal suspend fun <T> withBridgeChecked(
         key: AcpBridgeKey,
@@ -356,7 +338,7 @@ public class DefaultAcpBridgeRegistry(
                     AcpBridgeHandle(
                         scope, key.agentId, configService, envProvider, injectKodexSystemPrompt,
                         loadAgentPath = { loadAgentPath(key.agentId) }, expectedGeneration = generation,
-                        monotonicTimeMs = monotonicTimeMs,
+                        timeSource = timeSource,
                         nextAttachmentGeneration = nextAttachmentGeneration,
                     ),
                 )

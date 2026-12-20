@@ -9,7 +9,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 
-/** Binds local frontend persistence to the shared application queue, never a component-owned job. */
+/** Binds hook edits (backend or frontend error scope) to the shared application queue and BackendSettings CAS. */
 internal class RpcHookSettingsDependencies(
     private val global: RpcGlobalSettings,
     override val hooks: StateFlow<List<NotificationHook>>,
@@ -21,16 +21,19 @@ internal class RpcHookSettingsDependencies(
         if (backend) NotificationHookType.entries.toSet() else setOf(NotificationHookType.StopUnhandledError)
 
     private suspend fun change(transform: (List<NotificationHook>) -> List<NotificationHook>) {
-        if (!backend) {
-            global.frontend.update { it.copy(hooks = transform(it.hooks)) }
-            return
-        }
         while (true) {
             currentCoroutineContext().ensureActive()
+            global.ensureActive()
             val old = global.settings.value
-            val updated = transform(old.hooks)
-            if (updated == old.hooks) return
-            if (global.settings.compareAndSet(old, old.copy(hooks = updated))) return
+            if (backend) {
+                val updated = transform(old.hooks)
+                if (updated == old.hooks) return
+                if (global.settings.compareAndSet(old, old.copy(hooks = updated))) return
+            } else {
+                val updated = transform(old.frontendErrorHooks)
+                if (updated == old.frontendErrorHooks) return
+                if (global.settings.compareAndSet(old, old.copy(frontendErrorHooks = updated))) return
+            }
             delay(50)
         }
     }

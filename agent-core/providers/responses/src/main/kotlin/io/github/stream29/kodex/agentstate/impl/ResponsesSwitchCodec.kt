@@ -120,11 +120,10 @@ internal class ResponsesSwitchCodec(
 
     override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean {
         val config = target.runner.providerConfig as? AgentProviderConfig.Responses ?: return false
-        if (window.any { it is CompactionPoint.Native || it is UnknownWork ||
-                it is StableReasoning && !it.item.encryptedContent.isNullOrEmpty() }) return false
+        if (window.hasUnreplayableRecord()) return false
         val limit = contextBudgetTokens(config, target.autoCompactionTokenLimit) ?: target.autoCompactionTokenLimit
         return try {
-            val replay = window.filterNot { it is CompactionPoint.Handoff }
+            val replay = window.withoutHandoffs()
             val items = if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) projectDeepSeekHistory(replay, config.model)
                 else ModelHistoryProjection().project(replay)
             limit == null || estimateResponsesInputTokens(items, target.instructions, tools, protocol) < limit

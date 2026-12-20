@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.pathpicker
 
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
+import io.github.stream29.kodex.app.pathpicker.contract.RecentDirectoriesRegistry
 import kotlinx.coroutines.CoroutineScope
 
 /**
@@ -15,4 +16,5 @@ public expect fun createDirectoryPickerViewModel(
     ownerScope: CoroutineScope,
     environmentId: String = "",
     environmentLabel: String? = null,
+    recentDirectories: RecentDirectoriesRegistry? = null,
 ): DirectoryPickerViewModel

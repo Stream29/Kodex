@@ -2,9 +2,20 @@ package io.github.stream29.kodex.agentstorage.inmemory
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlin.test.*
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -105,5 +116,172 @@ val inMemoryKodexAgentStorageTest by testSuite {
         assertFailsWith<RevertClockMismatchException> {
             db.getLastHistoryCommitsIn(1L..head.headIndex, HistoryProjectionScope.OuterAnchors, limit = 1, RevertClock(99))
         }
+    }
+
+    test("commitIfAt with expectedPending enforces exact head and pending snapshot equality") {
+        val db = storage()
+        val (_, f) = db.beginTurn()
+        val await = PendingAwait(
+            callId = "aw-1",
+            arguments = AwaitEventArguments("wait", 10),
+            timeoutAt = timestamp(20),
+        )
+        val pendingIdx = db.addPendingIfAt(f.revertClock, f.turnClock, await, timestamp(10))
+        val settled = StableAwait(
+            callId = await.callId,
+            arguments = await.arguments,
+            result = StableAwaitEventResult.Output(AwaitEventOutput(timestamp(15), interrupted = true)),
+        )
+        val batch = listOf(Snapshot.PendingTools(emptyList()), settled, settings("new-model"))
+
+        // Mismatched expectedPending fails without advancing head.
+        assertFailsWith<MainTrackFrontierMismatchException> {
+            db.commitIfAt(
+                f.revertClock,
+                f.turnClock,
+                pendingIdx,
+                batch,
+                timestamp(15),
+                replayThrough = pendingIdx,
+                expectedPending = emptyList(),
+            )
+        }
+        assertEquals(pendingIdx, db.latestIndex())
+
+        // Non-main-track drift past replayThrough fails without advancing head.
+        val noteIdx = db.appendMessageCommit("non-main-track", timestamp(12)).commitIndex
+        assertEquals(pendingIdx, db.currentMainTrackFrontier().mainTrackIndex)
+        assertFailsWith<MainTrackFrontierMismatchException> {
+            db.commitIfAt(
+                f.revertClock,
+                f.turnClock,
+                pendingIdx,
+                batch,
+                timestamp(15),
+                replayThrough = pendingIdx,
+                expectedPending = listOf(await),
+            )
+        }
+        assertEquals(noteIdx, db.latestIndex())
+
+        // validateCommitBatch remains strict when Snapshot.PendingTools(emptyList()) is omitted.
+        assertFailsWith<IllegalArgumentException> {
+            db.commitIfAt(
+                f.revertClock,
+                f.turnClock,
+                pendingIdx,
+                listOf(settings("new-model"), Resume()),
+                timestamp(15),
+                replayThrough = noteIdx,
+                expectedPending = listOf(await),
+            )
+        }
+        assertEquals(noteIdx, db.latestIndex())
+
+        // Matching frontier, exact replayThrough, and expectedPending commits atomically.
+        val committed = db.commitIfAt(
+            f.revertClock,
+            f.turnClock,
+            pendingIdx,
+            batch,
+            timestamp(15),
+            replayThrough = noteIdx,
+            expectedPending = listOf(await),
+        )
+        assertEquals(noteIdx + 1, committed)
+        assertEquals(emptyList(), db.getPendingToolsAtOrNull(committed))
+        assertEquals(settings("new-model").runner.providerConfig, db.getExecutionBinding().second)
+    }
+
+    test("settleParkedAwaitStopIfAt settles AwaitPending atomically without advancing turnClock and excludes pending asks and ordinary tools") {
+        val db = storage()
+        val (_, f) = db.beginTurn()
+        val awaitCall = PendingAwait(
+            callId = "aw-stop-1",
+            arguments = AwaitEventArguments("wait", 30, eventIds = listOf("agent:9:stopped:1")),
+            timeoutAt = timestamp(40),
+        )
+        val termRef = EnvironmentTerminalRef.forAgent(1, 1L)
+        val termAwait = PendingSpawnTerminalAwait(
+            callId = "term-stop-1",
+            arguments = SpawnTerminalArguments(cmd = "sleep 30", name = "slow", timeout = 30),
+            terminalId = termRef,
+            startedAt = timestamp(10),
+            timeoutAt = timestamp(40),
+        )
+        val pendingIdx = db.commitIfAt(
+            f.revertClock,
+            f.turnClock,
+            f.mainTrackIndex,
+            listOf(Snapshot.PendingTools(listOf(awaitCall, termAwait))),
+            timestamp(10),
+        )
+        assertTrue(db.stopTurn(f.turnClock))
+
+        // Mismatched epoch, pendingSnapshotIndex, expectedTurnClock, or non-positive index all return null.
+        assertNull(db.settleParkedAwaitStopIfAt(RevertClock(f.revertClock.value + 1), pendingIdx, f.turnClock))
+        assertNull(db.settleParkedAwaitStopIfAt(f.revertClock, pendingIdx - 1, f.turnClock))
+        assertNull(db.settleParkedAwaitStopIfAt(f.revertClock, 0L, f.turnClock))
+        assertNull(db.settleParkedAwaitStopIfAt(f.revertClock, pendingIdx, TurnClock(f.turnClock.value + 1)))
+        assertEquals(pendingIdx, db.latestIndex())
+
+        // Built-in SteerTurn AskUser excludes parked Stop until answered.
+        val askArgs = RequestUserInputArgs(listOf(RequestUserInputQuestion("q1", "Confirm", "Continue?")))
+        val builtinAsk = db.createAskUser(askArgs, timestamp(11), AskUserDeliveryMode.SteerTurn, f.revertClock)
+        assertNull(db.settleParkedAwaitStopIfAt(f.revertClock, pendingIdx, f.turnClock))
+        db.answerAskUser(
+            builtinAsk.askId,
+            RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes")))),
+            timestamp(12),
+            f.revertClock,
+        )
+
+        // ACP native AskUser also excludes parked Stop until answered.
+        val acpAsk = db.createAskUser(
+            askArgs,
+            timestamp(13),
+            AskUserDeliveryMode.SteerTurn,
+            f.revertClock,
+            AskUserSource.AcpNative("ext-session-1", "acp-call-1"),
+        ).entry
+        assertNull(db.settleParkedAwaitStopIfAt(f.revertClock, pendingIdx, f.turnClock))
+        db.answerAskUser(
+            acpAsk.askId,
+            RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("ok")))),
+            timestamp(14),
+            f.revertClock,
+        )
+
+        // Exact match settles atomically without advancing turnClock.
+        val settledIdx = assertNotNull(db.settleParkedAwaitStopIfAt(f.revertClock, pendingIdx, f.turnClock))
+        assertEquals(f.turnClock, db.currentMainTrackFrontier().turnClock)
+        assertEquals(f.turnClock, db.currentTurnStop().turnClock)
+        assertEquals(emptyList(), db.getPendingToolsAtOrNull(settledIdx))
+        val commits = db.getCommitExact(settledIdx).map { it.commit }
+        val failedAwait = assertIs<StableAwait>(commits.single { it is StableAwait })
+        assertIs<StableAwaitEventResult.Failure>(failedAwait.result)
+        val failedTerm = assertIs<StableSpawnTerminal>(commits.single { it is StableSpawnTerminal })
+        val termFailure = assertIs<StableSpawnTerminalResult.Failure>(failedTerm.result)
+        assertTrue(termRef.value in termFailure.message)
+        assertEquals(emptyList(), assertIs<Snapshot.PendingTools>(commits.single { it is Snapshot.PendingTools }).items)
+        val aborted = assertIs<IndexEvent.Steer.TurnAborted>(commits.single { it is IndexEvent.Steer.TurnAborted })
+        assertEquals(TurnAbortReason.Cancelled, aborted.abortReason)
+        val failure = assertIs<Completed.Failure>(commits.single { it is Completed.Failure })
+        assertTrue(failure.wasCancelled)
+
+        // Re-settling after completion returns null.
+        assertNull(db.settleParkedAwaitStopIfAt(f.revertClock, pendingIdx, f.turnClock))
+
+        // Mixed ToolPending (ordinary tool + await) is rejected.
+        val (_, f2) = db.beginTurn()
+        val mixedIdx = db.commitIfAt(
+            f2.revertClock,
+            f2.turnClock,
+            f2.mainTrackIndex,
+            listOf(Snapshot.PendingTools(listOf(PendingAcpToolCall("acp-1", "read"), awaitCall))),
+            timestamp(20),
+        )
+        assertNull(db.settleParkedAwaitStopIfAt(f2.revertClock, mixedIdx, f2.turnClock))
+        assertEquals(mixedIdx, db.latestIndex())
     }
 }

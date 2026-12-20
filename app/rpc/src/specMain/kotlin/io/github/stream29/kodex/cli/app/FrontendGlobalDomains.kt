@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
+import io.github.stream29.kodex.app.pathpicker.contract.RecentDirectoriesRegistry
 import io.github.stream29.kodex.app.settings.contract.AccessSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
@@ -28,6 +29,7 @@ public class FrontendGlobalDomains internal constructor(
     public val recentEnvironment: String,
     public val sessionGroups: SessionGroupReads,
     public val catalogChanges: SharedFlow<Long>,
+    public val recentDirectories: RecentDirectoriesRegistry,
 )
 
 public expect suspend fun FrontendApplicationContext.openFrontendGlobalDomains(

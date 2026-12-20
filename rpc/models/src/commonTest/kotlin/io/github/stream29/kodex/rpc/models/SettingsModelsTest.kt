@@ -7,13 +7,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
-import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.mcp.contract.McpOAuthClient
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -22,7 +23,33 @@ import kotlin.test.assertTrue
 val settingsModelsTest by testSuite {
     val json = Json { encodeDefaults = true }
 
-    test("backend settings round trip complete MCP credentials without frontend fields") {
+    fun minimalBackendSettings(
+        hooks: List<NotificationHook> = emptyList(),
+        newLineKey: NewLineKey = NewLineKey.ShiftEnter,
+        frontendErrorHooks: List<NotificationHook> = emptyList(),
+    ) = BackendSettings(
+        contextSources = AgentContextSourceSettings(),
+        newSession = KodexNewSessionSettings(),
+        sessionTitle = SessionTitleSettings(),
+        mcpServers = emptyMap(),
+        hooks = hooks,
+        newLineKey = newLineKey,
+        frontendErrorHooks = frontendErrorHooks,
+    )
+
+    test("backend settings round trip complete MCP credentials, newLineKey, and both hook lists") {
+        val backendHook = NotificationHook(
+            name = "notify",
+            types = setOf(NotificationHookType.StopAssistantMessage, NotificationHookType.StopUnhandledError),
+            command = "notify-backend",
+            environmentId = "env-remote",
+        )
+        val frontendHook = NotificationHook(
+            name = "notify",
+            types = setOf(NotificationHookType.StopUnhandledError),
+            command = "notify-frontend",
+            environmentId = "env-remote",
+        )
         val settings = BackendSettings(
             contextSources = AgentContextSourceSettings(
                 customSources = listOf(AgentContextCustomSource("/test/context")),
@@ -53,10 +80,22 @@ val settingsModelsTest by testSuite {
                     description = "Stdio server",
                 ),
             ),
+            hooks = listOf(backendHook),
+            newLineKey = NewLineKey.Enter,
+            frontendErrorHooks = listOf(frontendHook),
         )
         val encoded = json.encodeToJsonElement(BackendSettings.serializer(), settings)
         assertEquals(
-            setOf("toolRouting", "contextSources", "newSession", "sessionTitle", "mcpServers", "hooks"),
+            setOf(
+                "toolRouting",
+                "contextSources",
+                "newSession",
+                "sessionTitle",
+                "mcpServers",
+                "hooks",
+                "newLineKey",
+                "frontendErrorHooks",
+            ),
             encoded.jsonObject.keys,
         )
         for (secret in listOf(
@@ -77,39 +116,56 @@ val settingsModelsTest by testSuite {
         }
     }
 
-    test("CLI settings round trip content choices without widths or backend fields") {
-        val settings = CliFrontendSettings(
-            newLineKey = NewLineKey.Enter,
-            sidebars = CliSidebarSettings(
-                activeLeft = ToolWindowId.Sessions,
-                activeRight = ToolWindowId.HistoryIndex,
-            ),
-        )
-        val encoded = json.encodeToJsonElement(CliFrontendSettings.serializer(), settings).jsonObject
-        assertEquals(setOf("newLineKey", "sidebars", "hooks"), encoded.keys)
-        assertEquals(setOf("activeLeft", "activeRight"), encoded.getValue("sidebars").jsonObject.keys)
-        assertEquals(settings, json.decodeFromJsonElement(CliFrontendSettings.serializer(), encoded))
+    test("backend settings decode legacy snapshot omitting newLineKey and frontendErrorHooks with defaults") {
+        val fullObject = json.encodeToJsonElement(BackendSettings.serializer(), minimalBackendSettings()).jsonObject
+        val legacyObject = JsonObject(fullObject.filterKeys { it != "newLineKey" && it != "frontendErrorHooks" && it != "hooks" })
+        val decoded = json.decodeFromJsonElement(BackendSettings.serializer(), legacyObject)
+        assertEquals(NewLineKey.ShiftEnter, decoded.newLineKey)
+        assertTrue(decoded.hooks.isEmpty())
+        assertTrue(decoded.frontendErrorHooks.isEmpty())
     }
 
-    test("CLI defaults preserve the existing key and start with tool windows collapsed") {
-        val settings = json.decodeFromString(CliFrontendSettings.serializer(), "{}")
-        assertEquals(NewLineKey.ShiftEnter, settings.newLineKey)
-        assertEquals(null, settings.sidebars.activeLeft)
-        assertEquals(null, settings.sidebars.activeRight)
-        assertTrue(settings.hooks.isEmpty())
+    test("backend settings validate hooks and frontendErrorHooks name uniqueness independently") {
+        val backendHook = NotificationHook(
+            name = "shared-name",
+            types = setOf(NotificationHookType.StopAssistantMessage),
+            command = "echo backend",
+            environmentId = "env-1",
+        )
+        val frontendHook = NotificationHook(
+            name = "shared-name",
+            types = setOf(NotificationHookType.StopUnhandledError),
+            command = "echo frontend",
+            environmentId = "env-1",
+        )
+        val allowed = minimalBackendSettings(
+            hooks = listOf(backendHook),
+            frontendErrorHooks = listOf(frontendHook),
+        )
+        assertEquals(listOf(backendHook), allowed.hooks)
+        assertEquals(listOf(frontendHook), allowed.frontendErrorHooks)
+
+        assertFailsWith<IllegalArgumentException> {
+            minimalBackendSettings(hooks = listOf(backendHook, backendHook.copy(command = "echo other")))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            minimalBackendSettings(frontendErrorHooks = listOf(frontendHook, frontendHook.copy(command = "echo other")))
+        }
     }
 
-    test("subagents preference coexists with legacy, null, and unknown tool window values") {
-        val serializer = CliFrontendSettings.serializer()
-        fun read(right: String) = json.decodeFromString(
-            serializer, """{"newLineKey":"enter","sidebars":{"activeLeft":"acp_sessions","activeRight":$right}}""",
-        )
-        val selected = read("\"subagents\"")
-        assertEquals(CliSidebarSettings(ToolWindowId.Sessions, ToolWindowId.Subagents), selected.sidebars)
-        assertEquals(selected, json.decodeFromString(serializer, json.encodeToString(serializer, selected)))
-        assertEquals(ToolWindowId.HistoryIndex, read("\"history_index\"").sidebars.activeRight)
-        assertEquals(read("null"), read("\"future_window\""))
-        assertEquals(NewLineKey.Enter, read("\"future_window\"").newLineKey)
-        assertFailsWith<IllegalArgumentException> { read("\"tasks\"") }
+    test("backend settings reject null newLineKey and null frontendErrorHooks") {
+        val base = json.encodeToJsonElement(BackendSettings.serializer(), minimalBackendSettings()).jsonObject
+        val withNullNewLineKey = buildJsonObject {
+            for ((k, v) in base) put(k, if (k == "newLineKey") kotlinx.serialization.json.JsonNull else v)
+        }
+        val withNullFrontendHooks = buildJsonObject {
+            for ((k, v) in base) put(k, if (k == "frontendErrorHooks") kotlinx.serialization.json.JsonNull else v)
+        }
+        assertFailsWith<SerializationException> {
+            json.decodeFromJsonElement(BackendSettings.serializer(), withNullNewLineKey)
+        }
+        assertFailsWith<SerializationException> {
+            json.decodeFromJsonElement(BackendSettings.serializer(), withNullFrontendHooks)
+        }
     }
 }

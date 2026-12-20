@@ -1,8 +1,17 @@
 package io.github.stream29.kodex.rpc.models
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -19,6 +28,35 @@ val notificationHookModelsTest by testSuite {
         command = " fixture-notifier --label '通知'\nsecond fixture ",
         environmentId = "env-local",
     )
+    val frontendHook = NotificationHook(
+        name = "notify",
+        types = setOf(NotificationHookType.StopUnhandledError),
+        command = " frontend-notifier --label '前端' ",
+        environmentId = "env-local",
+    )
+
+    fun backendSettings(
+        hooks: List<NotificationHook> = emptyList(),
+        frontendErrorHooks: List<NotificationHook> = emptyList(),
+    ) = BackendSettings(
+        contextSources = AgentContextSourceSettings(),
+        newSession = KodexNewSessionSettings(),
+        sessionTitle = SessionTitleSettings(),
+        mcpServers = emptyMap(),
+        hooks = hooks,
+        newLineKey = NewLineKey.ShiftEnter,
+        frontendErrorHooks = frontendErrorHooks,
+    )
+
+    fun baseJsonWith(overrides: Map<String, JsonElement>): JsonObject {
+        val base = json.encodeToJsonElement(BackendSettings.serializer(), backendSettings()).jsonObject
+        return buildJsonObject {
+            for ((k, v) in base) {
+                if (k !in overrides) put(k, v)
+            }
+            for ((k, v) in overrides) put(k, v)
+        }
+    }
 
     test("one Hook round trips all selected notification types and the exact command") {
         val encoded = json.encodeToJsonElement(NotificationHook.serializer(), hook).jsonObject
@@ -36,48 +74,75 @@ val notificationHookModelsTest by testSuite {
         assertEquals(hook, json.decodeFromJsonElement(NotificationHook.serializer(), encoded))
     }
 
-    test("CLI Hook order is part of settings equality and overlapping commands remain separate") {
+    test("backend and frontendErrorHooks preserve order in equality and stay independent") {
         val second = hook.copy(name = "also-notify")
-        val settings = CliFrontendSettings(hooks = listOf(hook, second))
+        val secondFrontend = frontendHook.copy(name = "also-notify")
+        val settings = backendSettings(
+            hooks = listOf(hook, second),
+            frontendErrorHooks = listOf(frontendHook, secondFrontend),
+        )
         val encoded = json.encodeToString(settings)
-        val decoded = json.decodeFromString<CliFrontendSettings>(encoded)
+        val decoded = json.decodeFromString<BackendSettings>(encoded)
         assertEquals(settings, decoded)
         assertEquals(listOf("notify", "also-notify"), decoded.hooks.map { it.name })
+        assertEquals(listOf("notify", "also-notify"), decoded.frontendErrorHooks.map { it.name })
         assertNotEquals(settings, settings.copy(hooks = settings.hooks.reversed()))
+        assertNotEquals(settings, settings.copy(frontendErrorHooks = settings.frontendErrorHooks.reversed()))
         assertEquals(
             settings,
             settings.copy(hooks = listOf(hook.copy(types = hook.types.reversed().toSet()), second)),
         )
     }
 
-    test("missing and empty Hooks preserve CLI defaults while null is rejected") {
-        assertEquals(CliFrontendSettings(), json.decodeFromString<CliFrontendSettings>("{}"))
-        val empty = json.decodeFromString<CliFrontendSettings>("""{"hooks":[]}""")
-        assertTrue(empty.hooks.isEmpty())
-        assertEquals(
-            0,
-            json.encodeToJsonElement(CliFrontendSettings.serializer(), empty)
-                .jsonObject.getValue("hooks").jsonArray.size,
+    test("missing and empty Hooks preserve BackendSettings defaults while null is rejected") {
+        val base = json.encodeToJsonElement(BackendSettings.serializer(), backendSettings()).jsonObject
+        val withoutHooks = JsonObject(base.filterKeys { it != "hooks" && it != "frontendErrorHooks" })
+        assertEquals(backendSettings(), json.decodeFromJsonElement(BackendSettings.serializer(), withoutHooks))
+
+        val empty = json.decodeFromJsonElement(
+            BackendSettings.serializer(),
+            baseJsonWith(mapOf("hooks" to JsonArray(emptyList()), "frontendErrorHooks" to JsonArray(emptyList()))),
         )
+        assertTrue(empty.hooks.isEmpty())
+        assertTrue(empty.frontendErrorHooks.isEmpty())
+        val encodedEmpty = json.encodeToJsonElement(BackendSettings.serializer(), empty).jsonObject
+        assertEquals(0, encodedEmpty.getValue("hooks").jsonArray.size)
+        assertEquals(0, encodedEmpty.getValue("frontendErrorHooks").jsonArray.size)
+
         assertFailsWith<SerializationException> {
-            json.decodeFromString<CliFrontendSettings>("""{"hooks":null}""")
+            json.decodeFromJsonElement(BackendSettings.serializer(), baseJsonWith(mapOf("hooks" to JsonNull)))
+        }
+        assertFailsWith<SerializationException> {
+            json.decodeFromJsonElement(BackendSettings.serializer(), baseJsonWith(mapOf("frontendErrorHooks" to JsonNull)))
         }
     }
 
-    test("construction and copy reject blank fields empty selections and duplicate names") {
+    test("construction and copy reject blank fields empty selections and duplicate names per scope") {
         assertFailsWith<IllegalArgumentException> { hook.copy(name = " \n\t") }
         assertFailsWith<IllegalArgumentException> { hook.copy(types = emptySet()) }
         assertFailsWith<IllegalArgumentException> { hook.copy(command = " \n\t") }
         assertFailsWith<IllegalArgumentException> { hook.copy(environmentId = " \n\t") }
         assertFailsWith<IllegalArgumentException> {
-            CliFrontendSettings(hooks = listOf(hook, hook.copy(command = "other fixture")))
+            backendSettings(hooks = listOf(hook, hook.copy(command = "other fixture")))
         }
         assertFailsWith<IllegalArgumentException> {
-            CliFrontendSettings(hooks = listOf(hook)).copy(hooks = listOf(hook, hook))
+            backendSettings(hooks = listOf(hook)).copy(hooks = listOf(hook, hook))
         }
+        assertFailsWith<IllegalArgumentException> {
+            backendSettings(frontendErrorHooks = listOf(frontendHook, frontendHook.copy(command = "other fixture")))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            backendSettings(frontendErrorHooks = listOf(frontendHook)).copy(
+                frontendErrorHooks = listOf(frontendHook, frontendHook),
+            )
+        }
+        // Same name in hooks and frontendErrorHooks is allowed because namespaces are independent.
+        val both = backendSettings(hooks = listOf(hook), frontendErrorHooks = listOf(frontendHook))
+        assertEquals(1, both.hooks.size)
+        assertEquals(1, both.frontendErrorHooks.size)
     }
 
-    test("decoding enforces Hook validation and unique names") {
+    test("decoding enforces Hook validation and unique names per scope") {
         for (invalid in listOf(
             """{"name":" ","types":["stop_assistant_message"],"command":"fixture","environment_id":"env-local"}""",
             """{"name":"notify","types":[],"command":"fixture","environment_id":"env-local"}""",
@@ -88,9 +153,19 @@ val notificationHookModelsTest by testSuite {
                 json.decodeFromString<NotificationHook>(invalid)
             }
         }
-        val encoded = json.encodeToString(hook)
+        val encodedHook = json.encodeToJsonElement(NotificationHook.serializer(), hook)
+        val encodedFrontendHook = json.encodeToJsonElement(NotificationHook.serializer(), frontendHook)
         assertFailsWith<IllegalArgumentException> {
-            json.decodeFromString<CliFrontendSettings>("""{"hooks":[$encoded,$encoded]}""")
+            json.decodeFromJsonElement(
+                BackendSettings.serializer(),
+                baseJsonWith(mapOf("hooks" to JsonArray(listOf(encodedHook, encodedHook)))),
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            json.decodeFromJsonElement(
+                BackendSettings.serializer(),
+                baseJsonWith(mapOf("frontendErrorHooks" to JsonArray(listOf(encodedFrontendHook, encodedFrontendHook)))),
+            )
         }
     }
 

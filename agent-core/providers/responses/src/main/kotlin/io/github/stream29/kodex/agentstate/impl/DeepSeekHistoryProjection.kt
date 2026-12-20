@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
-
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
@@ -157,14 +157,25 @@ internal fun projectDeepSeekHistory(
 internal fun estimateResponsesSuffixTokens(
     commits: List<AgentCommit>,
     protocol: OpenAiResponsesProtocol,
+    agentId: AgentId? = null,
+    revertClock: Long = 0L,
 ): Long {
-    if (protocol != OpenAiResponsesProtocol.DeepSeekResponses) {
-        return estimateHistoryItemsTokens(ModelHistoryProjection().project(commits))
+    val prepared = if (agentId != null) {
+        commits.renderHandoffs(agentId, revertClock)
+    } else {
+        commits.withoutHandoffs()
     }
-    return commits.sumOf { commit ->
-        when (commit) {
-            is StableReasoning -> estimateHistoryItemsTokens(listOfNotNull(commit.plaintext()))
-            else -> estimateHistoryItemsTokens(commit.toResponseHistoryItems())
+    if (protocol != OpenAiResponsesProtocol.DeepSeekResponses) {
+        return estimateHistoryItemsTokens(ModelHistoryProjection(agentId, revertClock).project(prepared))
+    }
+    return prepared.sumOf { commit ->
+        if (commit.commitType !in (CommitType.IndexCommitTypes + CommitType.WorkCommitTypes) || commit is Resume) {
+            0L
+        } else {
+            when (commit) {
+                is StableReasoning -> estimateHistoryItemsTokens(listOfNotNull(commit.plaintext()))
+                else -> estimateHistoryItemsTokens(commit.toResponseHistoryItems())
+            }
         }
     }
 }

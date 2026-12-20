@@ -2,10 +2,17 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.composition.AcpProviderFactory
+import io.github.stream29.kodex.agentsession.AgentControlOperations
+import io.github.stream29.kodex.agentsession.InvocationVerifierPort
+import io.github.stream29.kodex.agentsession.StreamingContentReader
+import io.github.stream29.kodex.agentsession.asTimelineHeadBus
+import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
@@ -22,13 +29,26 @@ import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
+import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.scheduler.contract.JobRef
 import io.github.stream29.kodex.scheduler.postgres.withJobs
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import java.sql.Connection
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.*
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.emptyFlow
 
 private fun PostgresDatabase.managedCli(turns: TurnStore) = CliEngine(CliHandlers().apply {
     registerCliEventAwaitCommand(this@managedCli, turns, { true }) { _, _ -> error("Expected a managed wait") }
@@ -45,6 +65,61 @@ private suspend fun TurnStore.bindPrompt(agent: AgentId, turn: TurnClock): TurnL
 private val acpSettings = KodexAgentSettings(
     cwd = AgentCwd("test", "/"), runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("native")),
 )
+
+private fun controlOpsFor(sessions: PostgresKodexSessionRepository): AgentControlOperations =
+    AgentControlOperations(
+        sessions = sessions,
+        turnStore = sessions.turnStore,
+        controls = AgentControlSubmission(
+            object : AgentControlTargetPort {
+                override suspend fun exists(agentId: AgentId): Boolean = sessions.getAgentRecord(agentId) != null
+                override suspend fun currentRevertClock(agentId: AgentId): RevertClock? =
+                    sessions.getAgentStorage(agentId)?.currentHead()?.revertClock
+            },
+            sessions.turnStore,
+        ),
+        streaming = StreamingContentReader { _, _ -> emptyFlow() },
+        invocations = InvocationVerifierPort { _, _ -> true },
+        headBus = sessions.turnStore.asTimelineHeadBus(),
+    )
+
+private fun PostgresDatabase.outboxSteersFor(agent: AgentId): List<TurnControl.Steer> = transaction {
+    (connection.connection as Connection).prepareStatement(
+        "SELECT payload_json FROM pg_wakeup_outbox WHERE agent_id = ? ORDER BY id ASC",
+    ).use { stmt ->
+        stmt.setInt(1, agent.value)
+        stmt.executeQuery().use { rs ->
+            buildList {
+                while (rs.next()) {
+                    val cmd = TurnControlJson.decodeFromString(TurnControl.serializer(), rs.getString(1))
+                    if (cmd is TurnControl.Steer) add(cmd)
+                }
+            }
+        }
+    }
+}
+
+private class CountingFinishProvider(private val calls: AtomicInteger) : AgentLlmProvider {
+    override val switchCodec = object : SwitchCodec {
+        override fun canReuseContinuation(
+            source: KodexAgentSettings, continuation: Continuation, target: KodexAgentSettings,
+        ): Boolean = false
+        override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean = true
+    }
+
+    override suspend fun requestLlm(host: ProviderHost, turn: ProviderTurn, prefix: AgentContextPrefixSource): RequestFinish {
+        calls.incrementAndGet()
+        host.commit(host.currentFrontier(), listOf(Completed.Success))
+        return RequestFinish.Finish
+    }
+
+    override suspend fun compact(
+        host: ProviderHost, prefix: AgentContextPrefixSource, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
+    ): Long = error("Unexpected compaction")
+
+    override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Long =
+        error("Unexpected tool completion")
+}
 
 private class TimeoutProvider(private val enqueue: suspend (MainTrackFrontier, Long) -> Unit) : AgentLlmProvider {
     private var sent = false
@@ -169,5 +244,203 @@ internal val postgresAcpWaitConsumptionTest by testSuite(testConfig = integratio
             assertTrue(group.filterIsInstance<Completed.Failure>().single().wasCancelled)
             assertEquals(TurnState.NotActive, turns.getTurnState(agent))
         } }
+    }
+
+    test("end-to-end parked AwaitPending Stop settles subagent offline, preserves Owner outbox, notifies parent, and allows re-await after in-flight listener drop") {
+        val providerCalls = AtomicInteger(0)
+        withAgentTree(acp = AcpProviderFactory { _, _, _, _ -> CountingFinishProvider(providerCalls) }) { db, sessions, root, child ->
+            val ops = controlOpsFor(sessions)
+            val childStorage = PostgresAgentStorage.open(db, child)
+            val rootStorage = PostgresAgentStorage.open(db, root)
+
+            // Create a third observer event that already occurred (dead-letter / un-relayed outbox case).
+            val rootTurn = rootStorage.beginTurn().second
+            val targetEvent = DynamicEventId.Stopped(root, rootTurn.turnClock).encode()
+
+            val childTurn = childStorage.beginTurn().second
+            val termRef = EnvironmentTerminalRef.forAgent(child.value, 1L)
+            val awaitCall = PendingAwait(
+                callId = "child-aw-1",
+                arguments = AwaitEventArguments("wait root", 60, eventIds = listOf(targetEvent)),
+                timeoutAt = Clock.System.now() + 60.seconds,
+            )
+            val termAwait = PendingSpawnTerminalAwait(
+                callId = "child-term-1",
+                arguments = SpawnTerminalArguments("sleep 60", "offline-term", 60, notifyOnExit = false),
+                terminalId = termRef,
+                startedAt = Clock.System.now(),
+                timeoutAt = Clock.System.now() + 60.seconds,
+            )
+            val pendingIdx = childStorage.commitIfAt(
+                childTurn.revertClock,
+                childTurn.turnClock,
+                childTurn.mainTrackIndex,
+                listOf(Snapshot.PendingTools(listOf(awaitCall, termAwait))),
+            )
+            assertTrue(childStorage.stopTurn(childTurn.turnClock))
+
+            // Emit targetEvent so pending_events.payload IS NOT NULL and unclaimed listener row exists in outbox.
+            assertTrue(rootStorage.stopTurn(rootTurn.turnClock))
+            assertTrue(db.outboxSteersFor(child).any { it.commandId == "event:$targetEvent:$child" })
+
+            // Snapshot projects exact pendingSnapshotIndex for the parked subagent.
+            val head = childStorage.currentHead()
+            val core = assertIs<AgentSnapshotResult.Core>(ops.snapshot(child, AgentSnapshotQuery.Core(head))).core
+            assertEquals(pendingIdx, core.pendingSnapshotIndex)
+
+            // Execute parked Stop via AgentControlOperations.stop without any daemon connection.
+            assertEquals(
+                StopResult.SettledParked,
+                ops.stop(child, AgentControlStopRequest(epoch = head.revertClock, pendingSnapshotIndex = pendingIdx)),
+            )
+            assertEquals(TurnState.NotActive, sessions.turnStore.getTurnState(child))
+            assertEquals(childTurn.turnClock, childStorage.currentMainTrackFrontier().turnClock)
+            assertEquals(
+                AgentState.Completed.Failure("Turn cancelled.", cancelled = true),
+                childStorage.getStateAt(head.revertClock, childStorage.latestIndex()),
+            )
+            // Pure-listener outbox row was cleaned up in the same transaction; parent received SubagentCompleted(Failure).
+            assertTrue(db.outboxSteersFor(child).none { it.commandId == "event:$targetEvent:$child" })
+            val parentCompleted = db.outboxSteersFor(root)
+                .flatMap { it.events }
+                .filterIsInstance<StableSubagentCompletedEvent>()
+                .single { it.childAgentId == child }
+            assertEquals(AgentCompletionOutcome.Failure, parentCompleted.outcome)
+            assertEquals("Turn cancelled.", parentCompleted.errorMessage)
+
+            // Repeat Stop returns NoActiveWork.
+            assertEquals(
+                StopResult.NoActiveWork,
+                ops.stop(child, AgentControlStopRequest(epoch = head.revertClock, pendingSnapshotIndex = pendingIdx)),
+            )
+
+            // Now test in-flight pure-listener DynamicEventObserved arriving on an ACP-configured agent after Parked Stop,
+            // verifying it is silently dropped without calling provider, without advancing turn_clock, and without writing source_event_id,
+            // and that a subsequent await_event on the same event still resolves cleanly!
+            val agent = sessions.create(acpSettings.cwd, acpSettings.runner.providerConfig)
+            val agentStorage = PostgresAgentStorage.open(db, agent)
+            agentStorage.commitInitial(agentStorage.currentHead().revertClock, listOf(acpSettings), Clock.System.now())
+            val t1 = agentStorage.beginTurn().second
+            val agentPendingIdx = agentStorage.addPendingIfAt(
+                t1.revertClock,
+                t1.turnClock,
+                PendingAwait("aw-acp-1", arguments = AwaitEventArguments("wait", 60, eventIds = listOf(targetEvent)), timeoutAt = Clock.System.now() + 60.seconds),
+                Clock.System.now(),
+            )
+            assertTrue(agentStorage.stopTurn(t1.turnClock))
+            assertEquals(
+                StopResult.SettledParked,
+                ops.stop(agent, AgentControlStopRequest(epoch = t1.revertClock, pendingSnapshotIndex = agentPendingIdx)),
+            )
+            val settledIndex = agentStorage.latestIndex()
+
+            // Simulate an already-claimed in-flight pure-listener wakeup arriving in TurnStore after Parked Stop.
+            val sourceId = "event:$targetEvent:$agent"
+            sessions.turnStore.enqueueControl(
+                agent,
+                TurnControl.Steer(
+                    commandId = "$sourceId:inflight",
+                    events = listOf(Work.Event.DynamicEventObserved(targetEvent, "Agent stopped")),
+                    sourceEventId = sourceId,
+                    ownerAgentId = null,
+                ),
+            )
+            withTimeout(10.seconds) { assertNotNull(sessions.newRuntime(agent)).drainControls() }
+
+            assertEquals(0, providerCalls.get())
+            assertEquals(t1.turnClock, agentStorage.currentMainTrackFrontier().turnClock)
+            assertEquals(settledIndex, agentStorage.latestIndex())
+            assertTrue(agentStorage.findCommittedSourceEventIds(setOf(sourceId), t1.revertClock).isEmpty())
+
+            // Re-awaiting the same event later still fires and resolves with EventOutcome.Occurred!
+            val t2 = agentStorage.beginTurn().second
+            agentStorage.addPendingIfAt(
+                t2.revertClock,
+                t2.turnClock,
+                PendingAwait("aw-acp-2", arguments = AwaitEventArguments("wait again", 60, eventIds = listOf(targetEvent)), timeoutAt = Clock.System.now() + 60.seconds),
+                Clock.System.now(),
+            )
+            assertTrue(agentStorage.stopTurn(t2.turnClock))
+            val immediateOutbox = db.outboxSteersFor(agent).last { it.commandId == sourceId }
+            sessions.turnStore.enqueueControl(agent, immediateOutbox)
+            withTimeout(10.seconds) { assertNotNull(sessions.newRuntime(agent)).drainControls() }
+
+            assertEquals(1, providerCalls.get())
+            val settledAwait = agentStorage.getCommitsIn(1L..agentStorage.latestIndex(), setOf(CommitType.WorkCompletedTool))
+                .map { it.commit }
+                .filterIsInstance<StableAwait>()
+                .last { it.callId == "aw-acp-2" }
+            val output = assertIs<StableAwaitEventResult.Output>(settledAwait.result).value
+            assertEquals(targetEvent, output.eventId)
+            assertFalse(output.interrupted)
+            assertFalse(output.timedOut)
+        }
+    }
+
+    test("end-to-end built-in and ACP native AskUser are excluded from pendingSnapshotIndex and parked Stop") {
+        withAgentTree { db, sessions, root, child ->
+            val ops = controlOpsFor(sessions)
+            val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q1", "Confirm", "Continue?")))
+            val answer = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
+
+            // 1. Root agent parked in AwaitPending + built-in AskUser -> excluded until answered.
+            val rootStorage = PostgresAgentStorage.open(db, root)
+            val rt = rootStorage.beginTurn().second
+            val rootPendingIdx = rootStorage.addPendingIfAt(
+                rt.revertClock,
+                rt.turnClock,
+                PendingAwait("root-aw", arguments = AwaitEventArguments("wait", 60), timeoutAt = Clock.System.now() + 60.seconds),
+                Clock.System.now(),
+            )
+            assertTrue(rootStorage.stopTurn(rt.turnClock))
+            val rootAsk = rootStorage.createAskUser(questions, Clock.System.now(), AskUserDeliveryMode.SteerTurn, rt.revertClock)
+            assertNull(
+                assertIs<AgentSnapshotResult.Core>(ops.snapshot(root, AgentSnapshotQuery.Core(rootStorage.currentHead())))
+                    .core.pendingSnapshotIndex,
+            )
+            assertEquals(
+                StopResult.NoActiveWork,
+                ops.stop(root, AgentControlStopRequest(epoch = rt.revertClock, pendingSnapshotIndex = rootPendingIdx)),
+            )
+
+            // 2. Subagent parked in AwaitPending + ACP native AskUser -> excluded even though Core.ask is null for subagent.
+            val childStorage = PostgresAgentStorage.open(db, child)
+            val ct = childStorage.beginTurn().second
+            val childPendingIdx = childStorage.addPendingIfAt(
+                ct.revertClock,
+                ct.turnClock,
+                PendingAwait("child-aw", arguments = AwaitEventArguments("wait", 60), timeoutAt = Clock.System.now() + 60.seconds),
+                Clock.System.now(),
+            )
+            assertTrue(childStorage.stopTurn(ct.turnClock))
+            childStorage.createAskUser(
+                questions,
+                Clock.System.now(),
+                AskUserDeliveryMode.SteerTurn,
+                ct.revertClock,
+                AskUserSource.AcpNative("ext-acp-1", "native-ask-1"),
+            )
+            val childCore = assertIs<AgentSnapshotResult.Core>(
+                ops.snapshot(child, AgentSnapshotQuery.Core(childStorage.currentHead())),
+            ).core
+            assertNull(childCore.ask)
+            assertNull(childCore.pendingSnapshotIndex)
+            assertEquals(
+                StopResult.NoActiveWork,
+                ops.stop(child, AgentControlStopRequest(epoch = ct.revertClock, pendingSnapshotIndex = childPendingIdx)),
+            )
+
+            // 3. Answering root's AskUser restores pendingSnapshotIndex and allows parked Stop.
+            rootStorage.answerAskUser(rootAsk.askId, answer, Clock.System.now(), rt.revertClock)
+            assertEquals(
+                rootPendingIdx,
+                assertIs<AgentSnapshotResult.Core>(ops.snapshot(root, AgentSnapshotQuery.Core(rootStorage.currentHead())))
+                    .core.pendingSnapshotIndex,
+            )
+            assertEquals(
+                StopResult.SettledParked,
+                ops.stop(root, AgentControlStopRequest(epoch = rt.revertClock, pendingSnapshotIndex = rootPendingIdx)),
+            )
+        }
     }
 }

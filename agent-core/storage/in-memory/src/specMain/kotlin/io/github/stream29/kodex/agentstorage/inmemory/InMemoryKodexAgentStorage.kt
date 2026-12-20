@@ -92,6 +92,7 @@ public expect class InMemoryKodexAgentStorage(
         expectedLeaseId: String?,
         pendingDrafts: List<PendingToolDraft>?,
         sourceEventIds: Map<Int, String>,
+        expectedPending: List<PendingRecord>?,
     ): Long
     override suspend fun addPendingIfAt(
         revertClock: RevertClock,
@@ -119,6 +120,11 @@ public expect class InMemoryKodexAgentStorage(
         timestamp: Instant,
         expectedLeaseId: String?,
     ): Long
+    override suspend fun settleParkedAwaitStopIfAt(
+        epoch: RevertClock,
+        pendingSnapshotIndex: Long,
+        expectedTurnClock: TurnClock,
+    ): Long?
     override suspend fun patchSettingsIfAt(
         expectedRevertClock: RevertClock,
         expectedTurnClock: TurnClock?,

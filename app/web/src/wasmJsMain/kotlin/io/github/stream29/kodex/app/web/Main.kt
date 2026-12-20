@@ -28,8 +28,12 @@ import io.github.stream29.kodex.app.ui.compose.FrontendToastOverlay
 import io.github.stream29.kodex.app.ui.compose.openBrowserExternalUrl
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.FrontendToast
+import io.github.stream29.kodex.app.application.contract.FrontendToastHost
+import io.github.stream29.kodex.app.application.contract.SidebarLocalSeed
+import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.cli.app.WorkspaceLocalSeed
 import io.github.stream29.kodex.cli.app.httpFrontendServices
 import io.github.stream29.kodex.cli.app.isRetryableFrontendReadFailure
 import io.github.stream29.kodex.cli.app.withFrontendApplication
@@ -46,6 +50,7 @@ import kotlinx.browser.window
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.await
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
@@ -84,6 +89,7 @@ private class ActiveWorkspaceSession(
     val workspace: CloudWorkspace,
     val barrier: BrowserLocalPersistenceBarrier,
     val exitSignal: CompletableDeferred<WorkspaceExitReason>,
+    var signOutConfirmed: Boolean = false,
 )
 
 /** Workspace descendants opt in to client-local preferences without coupling them to auth or RPC. */
@@ -127,7 +133,12 @@ public actual fun main(args: Array<String>) {
 
 internal interface CloudBrowserHost {
     suspend fun fetchSession(): CloudSessionStatus
-    suspend fun withWorkspace(show: suspend (CloudWorkspace) -> Unit)
+    suspend fun withWorkspace(
+        initialSidebarSeed: SidebarLocalSeed? = null,
+        initialWorkspaceSeed: WorkspaceLocalSeed? = null,
+        clearLocalBrowserData: (suspend () -> Unit)? = null,
+        show: suspend (CloudWorkspace) -> Unit,
+    )
     suspend fun signOut()
     suspend fun waitForSignIn(reason: String? = null)
     val onlineWakeups: Flow<Unit> get() = browserOnlineWakeups()
@@ -157,6 +168,8 @@ internal class CloudWorkspace(
     val toasts: StateFlow<List<FrontendToast>>,
     val dismissToast: (Long) -> Unit,
     val viewModel: ApplicationViewModel? = null,
+    val sidebarSettings: SidebarSettingsViewModel? = null,
+    val toastHost: FrontendToastHost? = null,
     val content: @Composable (SettingsHostCapabilities, BrowserSessionDisplay) -> Unit,
 )
 
@@ -191,7 +204,12 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
             if (result.transientUnavailable) throw TemporaryBrowserSessionFailure(it)
             throw CloudSessionException(it)
         }
-        return CloudSessionStatus(result.authenticated, result.protocol, result.tokenLabel)
+        return CloudSessionStatus(
+            authenticated = result.authenticated,
+            businessProtocol = result.protocol,
+            tokenLabel = result.tokenLabel,
+            backendInstanceId = result.backendInstanceId,
+        )
     }
 
     override fun currentSessionGeneration(): Int = lastSessionGeneration
@@ -237,7 +255,12 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
         }
     }
 
-    override suspend fun withWorkspace(show: suspend (CloudWorkspace) -> Unit) {
+    override suspend fun withWorkspace(
+        initialSidebarSeed: SidebarLocalSeed?,
+        initialWorkspaceSeed: WorkspaceLocalSeed?,
+        clearLocalBrowserData: (suspend () -> Unit)?,
+        show: suspend (CloudWorkspace) -> Unit,
+    ) {
         withCloudBrowserBusinessClient(protocolVersion) { http ->
             // Subscriptions can reconnect without ever unwinding withWorkspace.
             val observed = http.withFailureObserver { failure ->
@@ -251,9 +274,17 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
                     })
                     BrowserEnvironmentFilesPort(global, content)
                 }),
+                initialSidebarSeed = initialSidebarSeed,
+                initialWorkspaceSeed = initialWorkspaceSeed,
+                clearLocalBrowserData = clearLocalBrowserData,
             ) { app ->
                 show(CloudWorkspace(
-                    app.authenticationExpired, app.toasts, app::dismissToast, app.viewModel,
+                    app.authenticationExpired,
+                    app.toasts,
+                    app::dismissToast,
+                    app.viewModel,
+                    app.sidebarSettings,
+                    app.toastHost,
                 ) { capabilities, session ->
                     ComposeApplicationScreen(
                         app.viewModel, app.newLineKey, app.sidebarSettings, app.reportUnhandledError,
@@ -300,6 +331,8 @@ internal fun CloudBrowserApplication(
     var retry by remember { mutableStateOf(0) }
     var tokenLabel by remember { mutableStateOf<String?>(null) }
     var signingOut by remember { mutableStateOf(false) }
+    var checkingSignOutDrafts by remember { mutableStateOf(false) }
+    var pendingSignOutConfirmation by remember { mutableStateOf<ActiveWorkspaceSession?>(null) }
     var signOutFailure by remember { mutableStateOf<String?>(null) }
     var activeWorkspace by remember { mutableStateOf<ActiveWorkspaceSession?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -374,98 +407,145 @@ internal fun CloudBrowserApplication(
                 }
 
                 signingOut = false
+                checkingSignOutDrafts = false
+                pendingSignOutConfirmation = null
                 signOutFailure = null
                 tokenLabel = status.tokenLabel
                 phase = CloudAuthPhase.Authenticated
                 var exitReason: WorkspaceExitReason? = null
+                val sessionBackendInstanceId = status.backendInstanceId
+                val sessionBackendScope = validBackendStorageScope(sessionBackendInstanceId)
                 workspaceFailure = try {
-                    host.withWorkspace { app ->
-                        if (host.isRendererUnrecoverable()) {
-                            return@withWorkspace
+                    val localStore = openLocalStore()
+                    var barrierOwnsStore = false
+                    var activeBarrier: BrowserLocalPersistenceBarrier? = null
+                    try {
+                        val (preloadedSidebarSeed, preloadedWorkspaceSeed) = withTimeoutOrNull(150L) {
+                            coroutineScope {
+                                val sidebarDeferred = async { preloadLocalSidebarSeed(localStore) }
+                                val workspaceDeferred = async {
+                                    sessionBackendScope?.let { preloadLocalWorkspaceSeed(localStore, it) }
+                                }
+                                sidebarDeferred.await() to workspaceDeferred.await()
+                            }
+                        } ?: (null to null)
+                        val clearLocalBrowserDataAction: suspend () -> Unit = {
+                            val barrier = activeBarrier
+                            if (barrier != null) {
+                                barrier.clearAllLocalBrowserData()
+                            } else {
+                                clearAllBrowserLocalStorage(localStore, sessionBackendScope)
+                            }
                         }
-                        val exitSignal = CompletableDeferred<WorkspaceExitReason>()
-                        val localStore = openLocalStore()
-                        val persistenceController = app.viewModel?.let { viewModel ->
-                            BrowserLocalPersistenceController(
-                                scope = scope,
-                                viewModel = viewModel,
+                        host.withWorkspace(
+                            initialSidebarSeed = preloadedSidebarSeed,
+                            initialWorkspaceSeed = preloadedWorkspaceSeed,
+                            clearLocalBrowserData = clearLocalBrowserDataAction,
+                        ) { app ->
+                            if (host.isRendererUnrecoverable()) {
+                                return@withWorkspace
+                            }
+                            val exitSignal = CompletableDeferred<WorkspaceExitReason>()
+                            val persistenceController = app.viewModel?.let { viewModel ->
+                                BrowserLocalPersistenceController(
+                                    scope = scope,
+                                    viewModel = viewModel,
+                                    store = localStore,
+                                    backendInstanceId = sessionBackendInstanceId,
+                                    sidebarSettings = app.sidebarSettings,
+                                    preloadedSidebarSeed = preloadedSidebarSeed,
+                                    preloadedWorkspaceSeed = preloadedWorkspaceSeed,
+                                    toastHost = app.toastHost ?: viewModel.toastHost,
+                                    registerPageFlush = registerPageFlush,
+                                )
+                            }
+                            val barrier = BrowserLocalPersistenceBarrier(
                                 store = localStore,
-                                registerPageFlush = registerPageFlush,
+                                controller = persistenceController,
+                                backendScope = sessionBackendScope,
                             )
-                        }
-                        val barrier = BrowserLocalPersistenceBarrier(localStore, persistenceController)
-                        // Start imperatively (frameless): never depend on Compose recomposition or DisposableEffect.
-                        barrier.start()
-                        val session = ActiveWorkspaceSession(
-                            workspace = app,
-                            barrier = barrier,
-                            exitSignal = exitSignal,
-                        )
-                        retryDelay = 1_000L
-                        activeWorkspace = session
-                        val flushBridge: (Boolean) -> Promise<JsString> = { forceVerify ->
-                            createFlushReceiptPromise { resolveJson ->
-                                val deferred = barrier.launchFlushForRecovery(forceVerify)
-                                if (deferred == null) {
-                                    resolveJson(
-                                        encodeFlushReceiptJson(
-                                            BrowserPersistenceFlushResult(
-                                                confirmed = false,
-                                                reason = "persistence-unregistered",
-                                            ),
-                                        ).toJsString(),
-                                    )
-                                } else {
-                                    deferred.invokeOnCompletion { error ->
-                                        val result = if (error != null || deferred.isCancelled) {
-                                            BrowserPersistenceFlushResult(confirmed = false, reason = "flush-cancelled")
-                                        } else {
-                                            try {
-                                                deferred.getCompleted()
-                                            } catch (_: Throwable) {
-                                                BrowserPersistenceFlushResult(confirmed = false, reason = "flush-failed")
+                            barrierOwnsStore = true
+                            activeBarrier = barrier
+                            // Start imperatively (frameless): never depend on Compose recomposition or DisposableEffect.
+                            barrier.start()
+                            val session = ActiveWorkspaceSession(
+                                workspace = app,
+                                barrier = barrier,
+                                exitSignal = exitSignal,
+                            )
+                            retryDelay = 1_000L
+                            activeWorkspace = session
+                            val flushBridge: (Boolean) -> Promise<JsString> = { forceVerify ->
+                                createFlushReceiptPromise { resolveJson ->
+                                    val deferred = barrier.launchFlushForRecovery(forceVerify)
+                                    if (deferred == null) {
+                                        resolveJson(
+                                            encodeFlushReceiptJson(
+                                                BrowserPersistenceFlushResult(
+                                                    confirmed = false,
+                                                    reason = "persistence-unregistered",
+                                                ),
+                                            ).toJsString(),
+                                        )
+                                    } else {
+                                        deferred.invokeOnCompletion { error ->
+                                            val result = if (error != null || deferred.isCancelled) {
+                                                BrowserPersistenceFlushResult(confirmed = false, reason = "flush-cancelled")
+                                            } else {
+                                                try {
+                                                    deferred.getCompleted()
+                                                } catch (_: Throwable) {
+                                                    BrowserPersistenceFlushResult(confirmed = false, reason = "flush-failed")
+                                                }
                                             }
+                                            resolveJson(encodeFlushReceiptJson(result).toJsString())
                                         }
-                                        resolveJson(encodeFlushReceiptJson(result).toJsString())
                                     }
                                 }
                             }
-                        }
-                        host.onWorkspaceActive(
-                            active = true,
-                            onBfCacheExpire = { diagnostic ->
-                                exitSignal.complete(WorkspaceExitReason.Expired(diagnostic))
-                            },
-                            onFlushPersistence = flushBridge,
-                        )
-                        try {
-                            exitReason = coroutineScope {
-                                val expiryWatcher = launch {
-                                    val diagnostic = app.authenticationExpired.first { it != null }
-                                    if (diagnostic != null) {
+                            host.onWorkspaceActive(
+                                active = true,
+                                onBfCacheExpire = { diagnostic ->
+                                    if (!session.signOutConfirmed) {
                                         exitSignal.complete(WorkspaceExitReason.Expired(diagnostic))
                                     }
-                                }
-                                try {
-                                    exitSignal.await()
-                                } finally {
-                                    expiryWatcher.cancel()
-                                }
-                            }
-                        } finally {
+                                },
+                                onFlushPersistence = flushBridge,
+                            )
                             try {
-                                // An upgrade cancels this scope before the outer catch sees UPGRADE_REQUIRED.
-                                // Keep the real flush bridge registered through the shell's bounded receipt wait.
-                                if (exitReason == null) {
-                                    withContext(NonCancellable) { host.saveBeforeWorkspaceExit() }
+                                exitReason = coroutineScope {
+                                    val expiryWatcher = launch {
+                                        val diagnostic = app.authenticationExpired.first { it != null }
+                                        if (diagnostic != null && !session.signOutConfirmed) {
+                                            exitSignal.complete(WorkspaceExitReason.Expired(diagnostic))
+                                        }
+                                    }
+                                    try {
+                                        exitSignal.await()
+                                    } finally {
+                                        expiryWatcher.cancel()
+                                    }
                                 }
                             } finally {
-                                host.onWorkspaceActive(false, null, null)
-                                barrier.beginAsyncClose()
-                                activeWorkspace = null
-                                tokenLabel = null
-                                barrier.closeAndAwait()
+                                try {
+                                    // An upgrade cancels this scope before the outer catch sees UPGRADE_REQUIRED.
+                                    // Keep the real flush bridge registered through the shell's bounded receipt wait.
+                                    if (exitReason == null && !session.signOutConfirmed) {
+                                        withContext(NonCancellable) { host.saveBeforeWorkspaceExit() }
+                                    }
+                                } finally {
+                                    host.onWorkspaceActive(false, null, null)
+                                    barrier.beginAsyncClose()
+                                    activeWorkspace = null
+                                    pendingSignOutConfirmation = null
+                                    tokenLabel = null
+                                    barrier.closeAndAwait()
+                                }
                             }
+                        }
+                    } finally {
+                        if (!barrierOwnsStore) {
+                            localStore.close()
                         }
                     }
                     null
@@ -487,6 +567,8 @@ internal fun CloudBrowserApplication(
                     }
                 } finally {
                     activeWorkspace = null
+                    checkingSignOutDrafts = false
+                    pendingSignOutConfirmation = null
                     tokenLabel = null
                 }
 
@@ -564,15 +646,28 @@ internal fun CloudBrowserApplication(
         }
     }
 
-    fun signOut() {
-        val target = activeWorkspace
-        if (signingOut || phase != CloudAuthPhase.Authenticated || target == null) return
+    fun performSignOut(target: ActiveWorkspaceSession) {
+        if (signingOut || phase != CloudAuthPhase.Authenticated || activeWorkspace !== target) return
+        pendingSignOutConfirmation = null
         signingOut = true
         signOutFailure = null
         tokenLabel = null
+        target.signOutConfirmed = true
         host.onSignOutStarted()
         scope.launch {
             try {
+                // Stop persistence write loops before clearing Backend(b) business namespaces; preserve Device UI preferences.
+                withContext(NonCancellable) {
+                    try {
+                        target.barrier.stopControllerAndClearBackendData()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Throwable) {
+                        logBrowserPersistenceWarning(
+                            "Failed to clear backend local storage during sign-out: ${failure.message ?: failure::class.simpleName}",
+                        )
+                    }
+                }
                 host.signOut()
                 // Discard late logout receipts if the workspace has already switched generation.
                 if (activeWorkspace === target) {
@@ -583,9 +678,38 @@ internal fun CloudBrowserApplication(
             } catch (failure: Throwable) {
                 currentCoroutineContext().ensureActive()
                 if (activeWorkspace === target) {
-                    signOutFailure = failure.browserDiagnostic()
-                    signingOut = false
+                    if (target.workspace.authenticationExpired.value != null) {
+                        target.exitSignal.complete(WorkspaceExitReason.SignedOut)
+                    } else {
+                        target.signOutConfirmed = false
+                        signOutFailure = failure.browserDiagnostic()
+                        signingOut = false
+                    }
                 }
+            }
+        }
+    }
+
+    fun requestSignOut() {
+        val target = activeWorkspace
+        if (signingOut || checkingSignOutDrafts || phase != CloudAuthPhase.Authenticated || target == null) return
+        signOutFailure = null
+        checkingSignOutDrafts = true
+        scope.launch {
+            val hasDrafts = try {
+                target.barrier.hasUnsentDrafts()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                false
+            } finally {
+                checkingSignOutDrafts = false
+            }
+            if (activeWorkspace !== target || signingOut || phase != CloudAuthPhase.Authenticated) return@launch
+            if (hasDrafts) {
+                pendingSignOutConfirmation = target
+            } else {
+                performSignOut(target)
             }
         }
     }
@@ -622,7 +746,20 @@ internal fun CloudBrowserApplication(
                                 BrowserSessionDisplay(
                                     label = tokenLabel,
                                     signOut = BrowserSignOutAction(
-                                        signingOut, signOutFailure, ::signOut,
+                                        pending = signingOut || checkingSignOutDrafts,
+                                        failure = signOutFailure,
+                                        request = ::requestSignOut,
+                                        confirmationMessage = if (pendingSignOutConfirmation === authenticatedSession) {
+                                            "You have unsent drafts. Signing out will clear your unsent drafts and open workspace tabs stored in this browser for this backend."
+                                        } else {
+                                            null
+                                        },
+                                        confirm = { performSignOut(authenticatedSession) },
+                                        dismissConfirmation = {
+                                            if (pendingSignOutConfirmation === authenticatedSession) {
+                                                pendingSignOutConfirmation = null
+                                            }
+                                        },
                                     ),
                                 ),
                             )
@@ -678,6 +815,7 @@ private external interface BrowserSessionResult : JsAny {
     val authenticated: Boolean
     val protocol: String
     val tokenLabel: String?
+    val backendInstanceId: String?
     val generation: Int
     val httpStatus: Int
     val releaseMismatch: Boolean

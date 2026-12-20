@@ -7,6 +7,10 @@ plugins {
     alias(libs.plugins.compose.multiplatform)
 }
 
+val prepareMermaidTestAssets = tasks.register<DownloadMermaidAssets>("prepareMermaidTestAssets") {
+    destination.set(layout.buildDirectory.dir("generated/wasm-test-mermaid"))
+}
+
 kotlin {
     wasmJs {
         browser {
@@ -51,6 +55,9 @@ kotlin {
             implementation(compose.foundation)
             implementation(compose.material3)
             implementation(compose.ui)
+        }
+        wasmJsTest {
+            resources.srcDir(prepareMermaidTestAssets.flatMap { it.destination })
         }
     }
 }

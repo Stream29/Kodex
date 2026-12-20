@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.acp.backend
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
@@ -20,6 +21,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import java.util.concurrent.CopyOnWriteArraySet
+
+private val AcpClientConfigLogger = KotlinLogging.logger {}
+private const val ProbeTotalTimeoutMs = 25_000L
+private const val ProbeCloseSessionTimeoutMs = 2_000L
 
 public data class AcpEnvironmentDescriptor(
     public val environmentId: String,
@@ -161,7 +166,7 @@ public class AcpClientConfigService(
         }
         val isAgy = isAgyCommand(config.command)
         val rawOptions = try {
-            withTimeoutOrNull(25_000L) {
+            withTimeoutOrNull(ProbeTotalTimeoutMs) {
                 val (_, transport) = envProvider.openTransport(config.environmentId, config.command, config.args)
                 AcpV1Bridge(scope, transport).use { bridge ->
                     val opened = bridge.newSession(cwd ?: "/tmp")
@@ -172,7 +177,16 @@ public class AcpClientConfigService(
                     }
                     if (catalogFailure != null) {
                         try {
-                            bridge.closeSession(opened.externalSessionId, timeoutMs = 2_000L)
+                            val closed = withTimeoutOrNull(ProbeCloseSessionTimeoutMs) {
+                                bridge.closeSession(opened.externalSessionId)
+                                true
+                            }
+                            if (closed == null) {
+                                AcpClientConfigLogger.debug {
+                                    "Timed out closing probe ACP session '${opened.externalSessionId}' after empty catalog."
+                                }
+                                bridge.closeWithCause(urgent = true)
+                            }
                         } catch (cancelled: CancellationException) {
                             if (!currentCoroutineContext().isActive) {
                                 cancelled.addSuppressed(catalogFailure)
@@ -184,7 +198,27 @@ public class AcpClientConfigService(
                         }
                         throw catalogFailure
                     }
-                    bridge.closeSession(opened.externalSessionId, timeoutMs = 2_000L)
+                    try {
+                        val closed = withTimeoutOrNull(ProbeCloseSessionTimeoutMs) {
+                            bridge.closeSession(opened.externalSessionId)
+                            true
+                        }
+                        if (closed == null) {
+                            AcpClientConfigLogger.warn {
+                                "Timed out closing probe ACP session '${opened.externalSessionId}' after $ProbeCloseSessionTimeoutMs ms; returning observed config options."
+                            }
+                            bridge.closeWithCause(urgent = true)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        if (!currentCoroutineContext().isActive) throw cancelled
+                        AcpClientConfigLogger.debug(cancelled) {
+                            "Probe closeSession cancelled for '${opened.externalSessionId}'; returning observed config options."
+                        }
+                    } catch (cleanup: Throwable) {
+                        AcpClientConfigLogger.debug(cleanup) {
+                            "Probe closeSession failed for '${opened.externalSessionId}'; returning observed config options."
+                        }
+                    }
                     opened.configOptions
                 }
             }

@@ -33,12 +33,12 @@ internal open class MermaidSandboxController(private val template: String) {
         } catch (_: Exception) {
             throw MermaidRenderException("INVALID_OUTPUT")
         }
-        return MermaidPng(bitmap, result.width.toFloat(), result.height.toFloat(), result.labelMode == "simple")
+        return MermaidPng(bitmap, result.width.toFloat(), result.height.toFloat(), result.simplified)
     }
 
     suspend fun renderSvg(source: String, dark: Boolean): MermaidSvg {
         val result = submit(source, dark, 1f, "svg")
-        return MermaidSvg(checkNotNull(result.svg), result.width.toFloat(), result.height.toFloat(), false)
+        return MermaidSvg(checkNotNull(result.svg), result.width.toFloat(), result.height.toFloat(), result.simplified)
     }
 
     private suspend fun submit(source: String, dark: Boolean, dpr: Float, output: String): MermaidResultJs =
@@ -68,7 +68,7 @@ private external interface MermaidResultJs : JsAny {
     val bytes: JsAny?
     val length: Int
     val svg: String?
-    val labelMode: String
+    val simplified: Boolean
 }
 
 @JsFun("(v, i) => i + 4 <= v.byteLength ? v.getUint32(i, true) | 0 : new Uint8Array(v.buffer, i).reduce((n,b,j) => n | (b << (j*8)), 0)")
@@ -121,12 +121,12 @@ private external fun closeMermaid(controller: JsAny)
     }
     function validated(data) {
         if (data.output !== active.message.output || !Number.isFinite(data.width) || !(data.width > 0) ||
-            !Number.isFinite(data.height) || !(data.height > 0)) return null;
+            !Number.isFinite(data.height) || !(data.height > 0) || typeof data.simplified !== 'boolean') return null;
         if (data.output === 'svg') {
-            if (typeof data.svg !== 'string' || !data.svg || data.bytes || data.labelMode !== 'rich') return null;
+            if (typeof data.svg !== 'string' || !data.svg || data.bytes || data.simplified !== false) return null;
             return {...data, code:null};
         }
-        if (!(data.bytes instanceof ArrayBuffer) || data.svg || !['rich','simple'].includes(data.labelMode)) return null;
+        if (!(data.bytes instanceof ArrayBuffer) || data.svg) return null;
         const v = new DataView(data.bytes);
         if (v.byteLength < 33 || v.byteLength > 33554432 || v.getUint32(0) !== 0x89504e47 ||
             v.getUint32(4) !== 0x0d0a1a0a || v.getUint32(8) !== 13 || v.getUint32(12) !== 0x49484452) return null;
@@ -155,7 +155,9 @@ private external fun closeMermaid(controller: JsAny)
                 if (generation === sandboxGen) finish({code:'INVALID_OUTPUT'}, true);
             };
             port.onmessage = async ({data}) => {
-                if (sandboxGen !== generation || !active || data?.sandboxGen !== sandboxGen) return;
+                if (sandboxGen !== generation) return;
+                if (!active) { reset(); return; }
+                if (data?.sandboxGen !== sandboxGen) return finish({code:'INVALID_OUTPUT'}, true);
                 if (phase === 'bootstrap' && data.type === 'bootstrapReady') {
                     phase = 'loading';
                     try {
@@ -174,10 +176,15 @@ private external fun closeMermaid(controller: JsAny)
                     return send();
                 }
                 if (!ready) return finish({code:'BOOT'}, true);
-                if (data.requestId !== active.message.requestId) return;
-                if (data.type === 'error') return finish({code:['SYNTAX','LIMIT','POLICY','RASTER','INVALID_OUTPUT'].includes(data.code) ? data.code : 'RENDER'});
+                if (data.requestId !== active.message.requestId) return finish({code:'INVALID_OUTPUT'}, true);
+                const clean = data.resetConfirmed === true;
+                if (data.type === 'error') {
+                    const code = ['SYNTAX','INPUT_LIMIT','RASTER_LIMIT','RASTER','INVALID_OUTPUT'].includes(data.code)
+                        ? data.code : 'RENDER';
+                    return finish({code}, !clean);
+                }
                 const result = data.type === 'result' && validated(data);
-                if (result) finish(result);
+                if (result) finish(result, !clean);
                 else finish({code:'INVALID_OUTPUT'}, true);
             };
             frame.contentWindow.postMessage({type:'attach', sandboxGen}, '*', [channel.port2]);

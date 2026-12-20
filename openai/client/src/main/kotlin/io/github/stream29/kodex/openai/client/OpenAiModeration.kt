@@ -215,7 +215,7 @@ internal fun safeFailureReason(value: String?): OpenAiFailureReason? = when (val
     "inference_hook_denied" -> OpenAiFailureReason.InferenceHookDenied
     "access_program_not_enabled" -> OpenAiFailureReason.AccessProgramNotEnabled
     "model_not_found" -> OpenAiFailureReason.ModelNotFound
-    "server_error", "Outbound.DeadlineExceeded" -> OpenAiFailureReason.ServerError
+    "server_error", "Outbound.DeadlineExceeded", "upstream_error" -> OpenAiFailureReason.ServerError
     "server_is_overloaded" -> OpenAiFailureReason.ServerOverloaded
     "policy_capacity_unavailable" -> OpenAiFailureReason.PolicyCapacityUnavailable
     "rate_limit_exceeded", "slow_down" -> OpenAiFailureReason.RateLimitExceeded

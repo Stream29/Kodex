@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.workingdirectory
 
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
+import io.github.stream29.kodex.app.pathpicker.contract.RecentDirectoriesRegistry
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryDraft
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.isEnvironmentUnavailable
@@ -17,9 +18,16 @@ public actual fun createWorkspaceDirectoryViewModel(
     environments: StateFlow<List<EnvironmentDescriptor>>,
     canChangeEnvironment: Boolean,
     createPicker: (path: String, environmentId: String) -> DirectoryPickerViewModel,
+    recentDirectories: RecentDirectoriesRegistry?,
     onSelect: suspend (environmentId: String, directory: String) -> Unit,
 ): WorkspaceDirectoryViewModel = DefaultWorkspaceDirectoryViewModel(
-    initialEnvironmentId, initialDirectory, environments, canChangeEnvironment, createPicker, onSelect,
+    initialEnvironmentId,
+    initialDirectory,
+    environments,
+    canChangeEnvironment,
+    createPicker,
+    recentDirectories,
+    onSelect,
 )
 
 private class DefaultWorkspaceDirectoryViewModel(
@@ -28,10 +36,15 @@ private class DefaultWorkspaceDirectoryViewModel(
     override val environments: StateFlow<List<EnvironmentDescriptor>>,
     override val canChangeEnvironment: Boolean,
     private val createPicker: (String, String) -> DirectoryPickerViewModel,
+    private val recentDirectories: RecentDirectoriesRegistry?,
     private val onSelect: suspend (String, String) -> Unit,
 ) : WorkspaceDirectoryViewModel {
     private val mutableDraft = MutableStateFlow(
-        WorkspaceDirectoryDraft(initialEnvironmentId, createPicker(initialDirectory, initialEnvironmentId)),
+        WorkspaceDirectoryDraft(
+            environmentId = initialEnvironmentId,
+            picker = createPicker(initialDirectory, initialEnvironmentId),
+            recentDirectories = recentDirectories?.recentFor(initialEnvironmentId).orEmpty(),
+        ),
     )
     override val draft: StateFlow<WorkspaceDirectoryDraft> = mutableDraft.asStateFlow()
     override val picker: DirectoryPickerViewModel get() = draft.value.picker
@@ -55,7 +68,11 @@ private class DefaultWorkspaceDirectoryViewModel(
             mutableDraft.value = previous.copy(error = "Could not browse environment $environmentId: ${failure.directoryDiagnostic()}")
             return
         }
-        mutableDraft.value = WorkspaceDirectoryDraft(environmentId, next)
+        mutableDraft.value = WorkspaceDirectoryDraft(
+            environmentId = environmentId,
+            picker = next,
+            recentDirectories = recentDirectories?.recentFor(environmentId).orEmpty(),
+        )
         previous.picker.close()
     }
 
@@ -75,6 +92,7 @@ private class DefaultWorkspaceDirectoryViewModel(
         try {
             onSelect(previous.environmentId, directory)
             if (!isActive) return false
+            recentDirectories?.recordConfirmed(previous.environmentId, directory)
             close()
             return true
         } catch (cancelled: CancellationException) {

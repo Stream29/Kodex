@@ -73,9 +73,22 @@ internal class TestProviderHost(
     override suspend fun <T> withStreamingOutput(block: suspend ProviderStreamSink.() -> T): T =
         error("Unexpected provider stream in a storage transition")
 
-    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>, replayThrough: Long?): Long {
+    override suspend fun commit(
+        expected: MainTrackFrontier,
+        commits: List<AgentCommit>,
+        replayThrough: Long?,
+        expectedPending: List<PendingRecord>?,
+    ): Long {
         requireActiveTurn()
-        return storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits, clock.now(), replayThrough)
+        return storage.commitIfAt(
+            expected.revertClock,
+            expected.turnClock,
+            expected.mainTrackIndex,
+            commits,
+            clock.now(),
+            replayThrough,
+            expectedPending = expectedPending,
+        )
     }
 
     override suspend fun commitModelResponse(

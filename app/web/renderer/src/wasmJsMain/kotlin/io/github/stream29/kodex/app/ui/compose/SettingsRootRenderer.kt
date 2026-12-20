@@ -212,6 +212,25 @@ private class ComposeSettingsRoot(
                                 }
                             }
                         }
+                        if (selectedPage == SettingsPage.Access) {
+                            val signOut = browserSession.value?.signOut
+                            val confirmation = signOut?.confirmationMessage
+                            if (signOut != null && confirmation != null) {
+                                val dismiss = signOut.dismissConfirmation ?: {}
+                                Modal(SettingsModalFrame.Access, "Sign out with unsent drafts?", dismiss) {
+                                    UiText(confirmation)
+                                    UiActions {
+                                        UiAction("Cancel", onClick = dismiss, enabled = !signOut.pending, autoFocus = true)
+                                        UiAction(
+                                            label = if (signOut.pending) "Signing out…" else "Sign out",
+                                            onClick = { signOut.confirm?.invoke() },
+                                            enabled = !signOut.pending && signOut.confirm != null,
+                                            role = UiActionRole.Destructive,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         if (wide) {
                             Row(Modifier.fillMaxSize()) {
                                 Column(

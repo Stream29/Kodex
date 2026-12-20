@@ -415,3 +415,54 @@ test("authentication and ordinary application errors are not update triggers", a
         assert.deepEqual(s.actions, []);
     }
 });
+
+test("valid backend_instance_id flows through handoff and workspaceSession, while missing or invalid fails closed to null", async () => {
+    const validId = "550e8400-e29b-41d4-a716-446655440000";
+    const replies = [
+        json({ authenticated: true, business_protocol: "v1", backend_instance_id: validId }, 200, A),
+        json({ authenticated: true, business_protocol: "v1", backend_instance_id: "bad/id" }, 200, A),
+        json({ authenticated: true, business_protocol: "v1", backend_instance_id: "   " }, 200, A),
+        json({ authenticated: true, business_protocol: "v1" }, 200, A),
+        json({ authenticated: true, business_protocol: "v1", backend_instance_id: 12345 }, 200, A),
+    ];
+    const s = await shell({ auth: () => replies.shift() });
+    const handoff = s.api.takeHandoffSession();
+    assert.equal(handoff.authenticated, true);
+    assert.equal(handoff.backendInstanceId, validId);
+
+    const invalidChar = await s.api.workspaceSession();
+    assert.equal(invalidChar.authenticated, true);
+    assert.equal(invalidChar.backendInstanceId, null);
+
+    const blank = await s.api.workspaceSession();
+    assert.equal(blank.authenticated, true);
+    assert.equal(blank.backendInstanceId, null);
+
+    const missing = await s.api.workspaceSession();
+    assert.equal(missing.authenticated, true);
+    assert.equal(missing.backendInstanceId, null);
+
+    const wrongType = await s.api.workspaceSession();
+    assert.equal(wrongType.authenticated, false);
+    assert.equal(wrongType.backendInstanceId, null);
+    assert.match(wrongType.failure, /backend_instance_id/);
+});
+
+test("BFCache recheck expires active workspace if backend_instance_id changes", async () => {
+    const replies = [
+        json({ authenticated: true, business_protocol: "v1", backend_instance_id: "backend-one" }, 200, A),
+        json({ authenticated: true, business_protocol: "v1", backend_instance_id: "backend-two" }, 200, A),
+    ];
+    const s = await shell({ auth: () => replies.shift() });
+    const handoff = s.api.takeHandoffSession();
+    assert.equal(handoff.backendInstanceId, "backend-one");
+    let expiredReason = null;
+    s.api.setWorkspaceLifecycle(true, {
+        onBfCacheExpire: (reason) => { expiredReason = reason; },
+        flushPersistence: () => saved,
+    });
+    s.world.fire("pagehide");
+    s.world.fire("pageshow", { persisted: true });
+    await settle();
+    assert.equal(expiredReason, "Cloud backend instance changed.");
+});

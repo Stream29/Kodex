@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentturn.redis
 
+import io.github.stream29.kodex.agentturn.contract.ParkedStopLeasePrefix
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
 
 private val CLOCK = """
@@ -170,6 +171,24 @@ internal val LUA_START_TURN = turnScript("""
     return deadline
 """)
 
+internal val LUA_ACQUIRE_PARKED_STOP_LEASE = turnScript("""
+    if liveTurn()
+        or redis.call('HEXISTS', states, member) == 1
+        or redis.call('HEXISTS', claims, member) == 1
+        or redis.call('LLEN', controls) > 0 then
+      return 0
+    end
+    local raw = ARGV[7]
+    local deadline = now + tonumber(leaseTtl)
+    redis.call('SET', turn, raw, 'PX', leaseTtl)
+    redis.call('HSET', states, member, raw)
+    redis.call('DEL', queued)
+    redis.call('ZADD', watchdog, deadline, member)
+    redis.call('PUBLISH', turnEvents, 'changed')
+    redis.call('PUBLISH', activeTurnsEvents, 'changed')
+    return deadline
+""")
+
 internal val LUA_HEARTBEAT_TURN = turnScript("""
     if not ownedTurn(ARGV[7]) then return 0 end
     local deadline = now + tonumber(leaseTtl)
@@ -210,6 +229,8 @@ internal val LUA_SIGNAL_CANCEL = turnScript("""
     local raw = liveTurn()
     if not raw then return 'NoActiveLease' end
     local state = decodeLease(raw, turn)
+    local parkedPrefix = '$ParkedStopLeasePrefix'
+    if state.leaseId:sub(1, #parkedPrefix) == parkedPrefix then return 'LeaseChanged' end
     if state.leaseId ~= ARGV[7] then return 'LeaseChanged' end
     if state.phase.type == 'cancelling' then return 'AlreadyRequested' end
     state.phase = {type = 'cancelling', reason = decodeRecord(ARGV[8], turn)}

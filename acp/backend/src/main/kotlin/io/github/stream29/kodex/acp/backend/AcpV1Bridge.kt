@@ -11,6 +11,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -20,6 +23,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -30,8 +34,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 private val AcpBridgeLogger = KotlinLogging.logger {}
-private const val InvalidParams = "-32602"
-internal const val MethodNotFound = "-32601"
+internal const val InvalidParams: String = "-32602"
+internal const val MethodNotFound: String = "-32601"
 
 private enum class AcpSystemPromptCapability {
     StandardAppend,
@@ -39,23 +43,107 @@ private enum class AcpSystemPromptCapability {
     Unsupported,
 }
 
+private data class InitializedCapabilities(
+    val resume: Boolean?,
+    val load: Boolean?,
+    val systemPrompt: AcpSystemPromptCapability,
+)
+
 private fun JsonObject.child(name: String): JsonObject? = get(name) as? JsonObject
 
-private fun JsonObject.systemPromptCapability(): AcpSystemPromptCapability {
-    val agentCapabilities = child("agentCapabilities")
-    val standard = agentCapabilities?.child("sessionCapabilities")?.child("systemPrompt")
-    if (standard?.get("append") == JsonPrimitive(true) ||
-        (standard?.get("modes") as? JsonArray)?.contains(JsonPrimitive("append")) == true
-    ) {
-        return AcpSystemPromptCapability.StandardAppend
+private fun JsonObject.selectCanonicalOrAlias(canonical: String, alias: String): Pair<String, JsonElement>? {
+    val canonicalElem = get(canonical)
+    if (canonicalElem != null && canonicalElem !is JsonNull) return canonical to canonicalElem
+    val aliasElem = get(alias)
+    if (aliasElem != null && aliasElem !is JsonNull) return alias to aliasElem
+    return null
+}
+
+private fun JsonElement.parseStrictBoolean(fieldName: String): Boolean? {
+    val value = (this as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+    if (value == null) {
+        AcpBridgeLogger.warn { "Ignoring malformed ACP initialize capability '$fieldName': expected boolean." }
     }
+    return value
+}
+
+private fun JsonElement.parseObjectOrBoolean(fieldName: String): Boolean? = when (this) {
+    is JsonObject -> true
+    is JsonPrimitive -> {
+        val value = takeUnless { isString }?.booleanOrNull
+        if (value == null) {
+            AcpBridgeLogger.warn { "Ignoring malformed ACP initialize capability '$fieldName': expected object or boolean." }
+        }
+        value
+    }
+    else -> {
+        AcpBridgeLogger.warn { "Ignoring malformed ACP initialize capability '$fieldName': expected object or boolean." }
+        null
+    }
+}
+
+private fun JsonObject.initializedCapabilities(): InitializedCapabilities {
+    val agentCapabilities = get("agentCapabilities").let { elem ->
+        when (elem) {
+            null, is JsonNull -> null
+            is JsonObject -> elem
+            else -> {
+                AcpBridgeLogger.warn { "Ignoring malformed ACP initialize field 'agentCapabilities': expected object." }
+                null
+            }
+        }
+    }
+    val sessionCapabilities = agentCapabilities?.selectCanonicalOrAlias("sessionCapabilities", "session_capabilities")
+        ?.let { (name, elem) ->
+            if (elem is JsonObject) {
+                elem
+            } else {
+                AcpBridgeLogger.warn { "Ignoring malformed ACP initialize field 'agentCapabilities.$name': expected object." }
+                null
+            }
+        }
+    val resume = sessionCapabilities?.get("resume")?.takeUnless { it is JsonNull }
+        ?.parseObjectOrBoolean("sessionCapabilities.resume")
+    val topLoad = agentCapabilities?.selectCanonicalOrAlias("loadSession", "load_session")
+        ?.let { (name, elem) -> elem.parseStrictBoolean("agentCapabilities.$name") }
+    val sessionLoad = sessionCapabilities?.get("load")?.takeUnless { it is JsonNull }
+        ?.parseObjectOrBoolean("sessionCapabilities.load")
+    val load = topLoad ?: sessionLoad
+
+    val standardSystemPrompt = sessionCapabilities?.selectCanonicalOrAlias("systemPrompt", "system_prompt")
+        ?.let { (name, elem) ->
+            if (elem is JsonObject) {
+                elem
+            } else {
+                AcpBridgeLogger.warn { "Ignoring malformed ACP initialize field 'sessionCapabilities.$name': expected object." }
+                null
+            }
+        }
+    val standardAppendFlag = standardSystemPrompt?.get("append")?.takeUnless { it is JsonNull }
+        ?.parseStrictBoolean("sessionCapabilities.systemPrompt.append") == true
+    val standardAppendMode = standardSystemPrompt?.get("modes")?.takeUnless { it is JsonNull }?.let { elem ->
+        if (elem is JsonArray) {
+            elem.contains(JsonPrimitive("append"))
+        } else {
+            AcpBridgeLogger.warn { "Ignoring malformed ACP initialize field 'sessionCapabilities.systemPrompt.modes': expected array." }
+            false
+        }
+    } == true
     fun JsonObject.hasAntigravityAppend(): Boolean =
-        child("_meta")?.child("antigravity")?.child("systemPrompt")?.get("append") == JsonPrimitive(true)
-    return if (hasAntigravityAppend() || agentCapabilities?.hasAntigravityAppend() == true) {
-        AcpSystemPromptCapability.AntigravityMetaAppend
-    } else {
-        AcpSystemPromptCapability.Unsupported
+        child("_meta")?.child("antigravity")?.child("systemPrompt")?.get("append")?.let { elem ->
+            (elem as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == true
+        } == true
+    val systemPrompt = when {
+        standardAppendFlag || standardAppendMode -> AcpSystemPromptCapability.StandardAppend
+        hasAntigravityAppend() || agentCapabilities?.hasAntigravityAppend() == true ->
+            AcpSystemPromptCapability.AntigravityMetaAppend
+        else -> AcpSystemPromptCapability.Unsupported
     }
+    return InitializedCapabilities(
+        resume = resume,
+        load = load,
+        systemPrompt = systemPrompt,
+    )
 }
 
 /** One prompt content block sent over ACP v1 `session/prompt`. */
@@ -121,7 +209,6 @@ internal sealed interface AcpFencedPromptOutcome {
 public class AcpV1Bridge(
     scope: CoroutineScope,
     private val transport: AcpTransport,
-    internal val rpcTimeoutMs: Long = 30_000L,
     private val onConfigOptions: ((String, List<AcpConfigOption>) -> Unit)? = null,
     private val onSessionUpdate: (suspend (AcpV1SessionUpdate) -> Unit)? = null,
 ) : AutoCloseable {
@@ -260,7 +347,7 @@ public class AcpV1Bridge(
     private val configOptionsBySession = HashMap<String, List<AcpConfigOption>>()
     private val observedOptionValues = HashMap<Pair<String, String>, ConfigOptionObservation>()
     private val initMutex = Mutex()
-    private var systemPromptCapability: AcpSystemPromptCapability? = null
+    private var initializedCapabilities: InitializedCapabilities? = null
 
     @Volatile
     private var activeExternalSessionId: String? = null
@@ -306,9 +393,9 @@ public class AcpV1Bridge(
         initialize()
     }
 
-    private suspend fun initialize(): AcpSystemPromptCapability =
+    private suspend fun initialize(): InitializedCapabilities =
         initMutex.withLock {
-            systemPromptCapability?.let { return@withLock it }
+            initializedCapabilities?.let { return@withLock it }
             val params = buildJsonObject {
                 put("protocolVersion", 1)
                 put(
@@ -332,15 +419,16 @@ public class AcpV1Bridge(
                     },
                 )
             }
-            rpcCall("initialize", params).value.systemPromptCapability().also { systemPromptCapability = it }
+            rpcCall("initialize", params).value.initializedCapabilities().also { initializedCapabilities = it }
         }
 
     public suspend fun newSession(cwd: String, systemPromptAppend: String? = null): AcpV1SessionOpenResult {
+        val caps = initialize()
         val params = buildJsonObject {
             put("cwd", cwd)
             put("mcpServers", buildJsonArray {})
         }
-        var request = withSystemPromptAppend(params, systemPromptAppend)
+        var request = withSystemPromptAppend(params, systemPromptAppend, caps.systemPrompt)
         suspend fun open(): JsonObject = rpcCall("session/new", request, observeResult = { result ->
             result.stringField("sessionId")?.let { recordConfigOptions(it, result) }
         }).value
@@ -351,8 +439,12 @@ public class AcpV1Bridge(
             request = params
             retryAfter(failure) { open() }
         }
-        val sid = result["sessionId"]?.jsonPrimitive?.content
-            ?: error("ACP session/new returned no sessionId")
+        val sid = result.stringField("sessionId")?.takeIf(String::isNotBlank)
+            ?: throw AcpAttachFailure(
+                retryable = false,
+                stage = "session_new",
+                message = "ACP session/new returned no sessionId.",
+            )
         val delivery = when {
             systemPromptAppend == null -> AcpSystemPromptDelivery.Disabled
             request != params -> AcpSystemPromptDelivery.Applied
@@ -368,22 +460,34 @@ public class AcpV1Bridge(
     }
 
     /**
-     * Restores an existing session without replaying history (`session/resume`),
-     * falling back to `session/load` if needed (caller discards replayed chunks).
-     * Both requests use the negotiated append field unless a restore request rejects it
-     * with Invalid Params. The retry and any subsequent fallback then use base parameters.
+     * Restores an existing session according to `initialize` capability declarations.
+     * Falls back from `session/resume` to `session/load` only when both capabilities are declared
+     * and `session/resume` fails with JSON-RPC `-32601 MethodNotFound`.
+     * Callers discard replayed `session/load` chunks before prompt delivery.
      */
     public suspend fun resumeSession(
         externalSessionId: String,
         cwd: String,
         systemPromptAppend: String? = null,
     ): AcpV1SessionOpenResult {
+        val caps = initialize()
+        val (primaryMethod, fallbackMethod) = when {
+            caps.resume == true && caps.load == true -> "session/resume" to "session/load"
+            caps.resume == true -> "session/resume" to null
+            caps.load == true -> "session/load" to null
+            caps.resume == false -> throw AcpAttachFailure(
+                retryable = false,
+                stage = "session_resume",
+                message = "ACP client does not support resuming or loading sessions (resume=false, load=${caps.load ?: "absent"}).",
+            )
+            else -> "session/resume" to null
+        }
         val params = buildJsonObject {
             put("sessionId", externalSessionId)
             put("cwd", cwd)
             put("mcpServers", buildJsonArray {})
         }
-        var request = withSystemPromptAppend(params, systemPromptAppend)
+        var request = withSystemPromptAppend(params, systemPromptAppend, caps.systemPrompt)
         suspend fun restoreRequest(method: String): JsonObject =
             rpcCall(method, request, observeResult = { recordConfigOptions(externalSessionId, it) }).value
         suspend fun restore(method: String): JsonObject = try {
@@ -396,9 +500,13 @@ public class AcpV1Bridge(
             retryAfter(failure) { restoreRequest(method) }
         }
         try {
-            restore("session/resume")
+            restore(primaryMethod)
         } catch (failure: AcpRpcException) {
-            retryAfter(failure) { restore("session/load") }
+            if (fallbackMethod != null && failure.code == MethodNotFound) {
+                retryAfter(failure) { restore(fallbackMethod) }
+            } else {
+                throw failure
+            }
         }
         val delivery = when {
             systemPromptAppend == null -> AcpSystemPromptDelivery.Disabled
@@ -414,8 +522,11 @@ public class AcpV1Bridge(
         }
     }
 
-    private suspend fun withSystemPromptAppend(params: JsonObject, append: String?): JsonObject {
-        val capability = initialize()
+    private fun withSystemPromptAppend(
+        params: JsonObject,
+        append: String?,
+        capability: AcpSystemPromptCapability,
+    ): JsonObject {
         if (append == null) return params
         return when (capability) {
             AcpSystemPromptCapability.StandardAppend -> JsonObject(params + ("systemPrompt" to buildJsonObject {
@@ -436,22 +547,16 @@ public class AcpV1Bridge(
         }
     }
 
-    public suspend fun closeSession(externalSessionId: String, timeoutMs: Long = rpcTimeoutMs) {
+    public suspend fun closeSession(externalSessionId: String) {
         val params = buildJsonObject {
             put("sessionId", externalSessionId)
         }
         try {
-            withTimeout(timeoutMs) { rpcCall("session/close", params, timeoutMs = null) }
+            rpcCall("session/close", params)
         } catch (failure: AcpRpcException) {
             if (failure.code != MethodNotFound) throw failure
         }
     }
-
-    public suspend fun setConfigOption(
-        externalSessionId: String,
-        configId: String,
-        value: String,
-    ): List<AcpConfigOption> = setConfigOptionDetailed(externalSessionId, configId, value).options
 
     internal suspend fun setConfigOptionDetailed(
         externalSessionId: String,
@@ -534,16 +639,15 @@ public class AcpV1Bridge(
      * produce no message or thought chunks for this prompt; the terminal `end_turn` result is
      * still a successful prompt result and the session remains attached.
      */
-    public suspend fun compactNative(externalSessionId: String): AcpV1PromptResult =
-        compactNative(externalSessionId) {}
-
     internal suspend fun compactNative(
         externalSessionId: String,
+        writeTimeoutMs: Long,
         beforeWireSend: suspend () -> Unit,
     ): AcpV1PromptResult {
         val outcome = promptFenced(
             externalSessionId = externalSessionId,
             parts = listOf(AcpPromptPart.Text("/compact")),
+            writeTimeoutMs = writeTimeoutMs,
             beforeWireSend = beforeWireSend,
         ) { send, _ -> send(); true }
         val completed = outcome as? AcpFencedPromptOutcome.Completed
@@ -567,6 +671,7 @@ public class AcpV1Bridge(
     internal suspend fun promptFenced(
         externalSessionId: String,
         parts: List<AcpPromptPart>,
+        writeTimeoutMs: Long,
         gateLock: Any = Any(),
         beforeWireSend: suspend () -> Unit = {},
         onSendEntered: () -> Unit = {},
@@ -600,9 +705,10 @@ public class AcpV1Bridge(
         }
         val gate = PromptRpcGate(gateLock)
         // Prompt turns can run for many minutes; no short RPC timeout on session/prompt,
-        // while the transport send itself uses the bounded rpcTimeoutMs write budget.
+        // while the transport send itself uses the caller-supplied writeTimeoutMs budget.
         val response = rpcCallPrompt(
             params = params,
+            writeTimeoutMs = writeTimeoutMs,
             gate = gate,
             beforeWireSend = beforeWireSend,
             onSendEntered = onSendEntered,
@@ -633,16 +739,10 @@ public class AcpV1Bridge(
         )
     }
 
-    internal suspend fun cancelFenced(externalSessionId: String, awaitingResponse: () -> Boolean) {
-        val line = encodeCancelNotification(externalSessionId)
-        transportFailure?.let { throw it.forCaller() }
-        if (awaitingResponse()) transport.sendLine(line)
-    }
-
     internal suspend fun sendCancelLineRaw(externalSessionId: String) {
         val line = encodeCancelNotification(externalSessionId)
         transportFailure?.let { throw it.forCaller() }
-        transport.sendLine(line)
+        sendTransportLine(line)
     }
 
     private fun encodeCancelNotification(externalSessionId: String): String {
@@ -658,12 +758,12 @@ public class AcpV1Bridge(
         closeWithCause()
     }
 
-    internal fun closeWithCause(cause: Throwable? = null) {
-        endTransport("ACP transport closed locally", cause)
+    internal fun closeWithCause(cause: Throwable? = null, urgent: Boolean = cause != null) {
+        endTransport("ACP transport closed locally", cause, urgent = urgent)
         readerJob.cancel()
     }
 
-    private fun endTransport(reason: String, cause: Throwable? = null) {
+    private fun endTransport(reason: String, cause: Throwable? = null, urgent: Boolean = false) {
         if (transportFailure != null) return
         val failure = AcpTransportClosedException(reason, transport.bridgeId, cause)
         if (!terminalFailure.compareAndSet(null, failure)) return
@@ -675,15 +775,32 @@ public class AcpV1Bridge(
             else call.response.completeExceptionally(callerFailure)
         }
         try {
-            transport.close()
+            if (urgent && transport is RemoteAcpTransport) {
+                transport.closeUrgently()
+            } else {
+                transport.close()
+            }
         } catch (cleanup: Exception) {
             if (cleanup !== cause) failure.addSuppressed(cleanup)
             AcpBridgeLogger.warn(cleanup) { "Failed to close ACP transport ${transport.bridgeId}" }
         }
     }
 
+    private suspend fun sendTransportLine(line: String) {
+        try {
+            transport.sendLine(line)
+        } catch (cancelled: CancellationException) {
+            if (cancelled !is TimeoutCancellationException && currentCoroutineContext().isActive) {
+                throw transportFailure?.forCaller()
+                    ?: AcpTransportClosedException("ACP transport closed while sending", transport.bridgeId, cancelled)
+            }
+            throw cancelled
+        }
+    }
+
     private suspend fun rpcCallPrompt(
         params: JsonObject,
+        writeTimeoutMs: Long,
         gate: PromptRpcGate,
         beforeWireSend: suspend () -> Unit,
         onSendEntered: () -> Unit,
@@ -716,8 +833,15 @@ public class AcpV1Bridge(
                 beforeWireSend()
                 call.sentAtNanos = System.nanoTime()
                 onSendEntered()
-                withTimeout(rpcTimeoutMs) {
-                    transport.sendLine(line)
+                try {
+                    withTimeout(writeTimeoutMs) {
+                        sendTransportLine(line)
+                    }
+                } catch (timeout: TimeoutCancellationException) {
+                    if (currentCoroutineContext().isActive) {
+                        throw IllegalStateException("ACP prompt write timed out after $writeTimeoutMs ms.", timeout)
+                    }
+                    throw timeout
                 }
                 gate.markPromptSendCompleted()
             }
@@ -734,7 +858,6 @@ public class AcpV1Bridge(
     private suspend fun rpcCall(
         method: String,
         params: JsonObject,
-        timeoutMs: Long? = rpcTimeoutMs,
         observeResult: (JsonObject) -> Unit = {},
     ): RpcResult {
         val id = nextId.getAndIncrement()
@@ -751,12 +874,8 @@ public class AcpV1Bridge(
             transportFailure?.let { throw it.forCaller() }
             val line = AcpContractJson.encodeToString(JsonObject.serializer(), req)
             call.sentAtNanos = System.nanoTime()
-            transport.sendLine(line)
-            return if (timeoutMs != null) {
-                withTimeout(timeoutMs) { deferred.await() }
-            } else {
-                deferred.await()
-            }
+            sendTransportLine(line)
+            return deferred.await()
         } finally {
             pending.remove(id)
         }
@@ -796,7 +915,7 @@ public class AcpV1Bridge(
                 )
             }
             try {
-                transport.sendLine(AcpContractJson.encodeToString(JsonObject.serializer(), reply))
+                sendTransportLine(AcpContractJson.encodeToString(JsonObject.serializer(), reply))
             } catch (cancelled: CancellationException) {
                 AcpBridgeLogger.debug(cancelled) { "ACP reverse RPC '$method' ($idElem) reply cancelled" }
                 throw cancelled

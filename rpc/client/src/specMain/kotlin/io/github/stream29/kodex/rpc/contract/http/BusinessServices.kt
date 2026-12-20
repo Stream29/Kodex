@@ -57,8 +57,6 @@ public interface GlobalBusiness {
      * @throws BusinessCallException if the target rejects the request or cannot be reached (UNAVAILABLE).
      */
     public suspend fun openEnvironmentFileLocally(environmentId: String, query: EnvironmentFileQuery): EnvironmentFileOpenLocalResult
-    public fun getFrontendSettingsFlow(): Flow<CliFrontendSettings>
-    public suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings): Boolean
     public fun getSettingsFlow(): Flow<BackendSettings>
     public suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean
 

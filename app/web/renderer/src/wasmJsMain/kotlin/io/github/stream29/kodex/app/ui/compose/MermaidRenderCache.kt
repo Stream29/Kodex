@@ -29,7 +29,10 @@ internal fun rememberMermaidCache(): MermaidCache {
 internal data class MermaidKey(val source: String, val dark: Boolean, val dpr: Float)
 
 internal fun isMermaidSourceError(code: String?): Boolean =
-    code == "SYNTAX" || code == "LIMIT" || code == "POLICY"
+    code == "SYNTAX" || code == "INPUT_LIMIT"
+
+internal fun isMermaidRetryableError(code: String?): Boolean =
+    code != null && !isMermaidSourceError(code) && code != "RASTER_LIMIT"
 
 /** Screen-local, on the Compose dispatcher. Only the sandbox owns the browser's render queue. */
 internal class MermaidCache(
@@ -64,7 +67,7 @@ internal class MermaidCache(
 
     inner class Subscription internal constructor(val entry: Entry, private var visible: Boolean) {
         fun retry() {
-            if (entry.error == null || isMermaidSourceError(entry.error)) return
+            if (!isMermaidRetryableError(entry.error)) return
             entry.error = null
             schedule()
         }
@@ -79,7 +82,8 @@ internal class MermaidCache(
 
         fun release() {
             if (visible) entry.visible--
-            if (--entry.readers == 0 && entry.png == null && !isMermaidSourceError(entry.error)) {
+            val retainFailure = isMermaidSourceError(entry.error) || entry.error == "RASTER_LIMIT"
+            if (--entry.readers == 0 && entry.png == null && !retainFailure) {
                 entries.remove(entry.key)
                 entry.job?.cancel()
             }

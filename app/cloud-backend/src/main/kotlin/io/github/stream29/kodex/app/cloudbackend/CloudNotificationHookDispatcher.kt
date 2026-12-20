@@ -16,6 +16,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
+import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
@@ -281,11 +282,22 @@ internal suspend fun EnvironmentConnectionHub.executeBackendHook(hook: Notificat
     }
 }
 
-internal suspend fun CloudEnvironmentRuntimeBridge.reportFrontendError(unified: PostgresUnifiedSettingsStore, message: String?) {
+internal suspend fun CloudEnvironmentRuntimeBridge.reportFrontendError(
+    unified: PostgresUnifiedSettingsStore,
+    message: String?,
+) = reportFrontendError({ unified.current.backend }, message, ::invokeEnvironmentHook)
+
+internal suspend fun reportFrontendError(
+    settingsProvider: () -> BackendSettings,
+    message: String?,
+    executeHook: suspend (NotificationHook, String) -> Unit,
+) {
     require(message == null || (message.length <= 8192 && message.encodeToByteArray().size <= 8192)) {
         "Frontend error message exceeds the permitted size"
     }
-    val selected = unified.current.frontend.hooks.filter { NotificationHookType.StopUnhandledError in it.types }
+    val selected = settingsProvider().frontendErrorHooks.filter {
+        NotificationHookType.StopUnhandledError in it.types
+    }
     if (selected.isEmpty()) return
     val payloadJson = buildJsonObject {
         put("type", JsonPrimitive("unhandled_error"))
@@ -293,7 +305,7 @@ internal suspend fun CloudEnvironmentRuntimeBridge.reportFrontendError(unified: 
     }.toString()
     for (hook in selected) {
         try {
-            invokeEnvironmentHook(hook, payloadJson)
+            executeHook(hook, payloadJson)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {

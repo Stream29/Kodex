@@ -119,7 +119,6 @@ CREATE TABLE IF NOT EXISTS cloud_providers (
 CREATE TABLE IF NOT EXISTS cloud_settings (
     singleton_key INTEGER PRIMARY KEY CONSTRAINT chk_cloud_settings_singleton CHECK (singleton_key = 1),
     backend_json TEXT NOT NULL,
-    frontend_json TEXT NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL,
     revision BIGINT NOT NULL DEFAULT 1 CHECK (revision >= 1)
 );

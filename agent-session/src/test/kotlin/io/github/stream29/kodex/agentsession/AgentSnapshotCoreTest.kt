@@ -8,36 +8,69 @@ import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.contract.InitialWindow
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.ParkedStopLeasePrefix
+import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
+import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLease
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnRecoveryStatus
+import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.contract.isParkedStopLease
 import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
 import io.github.stream29.kodex.eventbus.contract.AgentControlTargetPort
+import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import java.lang.reflect.Proxy
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 private inline fun <reified T> unusedSnapshotPort(): T = Proxy.newProxyInstance(
@@ -220,5 +253,355 @@ val agentSnapshotCoreTest by testSuite {
         assertEquals(pendingList, core.core.state.pending)
         assertTrue(core.core.state.canResume)
         assertFalse(core.core.state.canCompact)
+        assertNull(core.core.pendingSnapshotIndex)
+    }
+
+    test("Core and Open snapshots project pendingSnapshotIndex only for stoppable AwaitPending and exclude built-in and ACP native pending asks for both root and subagent") {
+        val child = AgentId(43)
+        val awaitItem = PendingAwait(
+            callId = "aw-1",
+            arguments = AwaitEventArguments("wait", 30, eventIds = listOf("agent:99:stopped:1")),
+            timeoutAt = timestamp + 30.seconds,
+        )
+        val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q1", "Next", "Proceed?")))
+        val answer = AskUserAnswer(
+            RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes")))),
+            timestamp + 5.seconds,
+            RevertClock(0),
+        )
+        val pendingBuiltinAsk = AskUserEntry(AskId(1), questions, createdAt = timestamp, deliveryMode = AskUserDeliveryMode.SteerTurn)
+        val pendingSyncAsk = AskUserEntry(AskId(2), questions, createdAt = timestamp, deliveryMode = AskUserDeliveryMode.SynchronousCli)
+        val pendingAcpAsk = AskUserEntry(
+            AskId(3),
+            questions,
+            createdAt = timestamp,
+            deliveryMode = AskUserDeliveryMode.SteerTurn,
+            source = AskUserSource.AcpNative("ext-1", "call-1"),
+        )
+        val answeredAsk = pendingBuiltinAsk.copy(answer = answer)
+
+        fun createForAgent(
+            agentId: AgentId,
+            parentId: AgentId?,
+            groups: List<List<IndexedAgentCommit>>,
+            durableState: AgentState,
+        ): AgentControlOperations {
+            val snapshotStorage = SnapshotTestStorage(groups)
+            val identity = StoredAgent(agentId, root, parentId)
+            val sessions = object : SessionApplicationService by unusedSnapshotPort<SessionApplicationService>() {
+                override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? =
+                    identity.takeIf { agentId == identity.agentId }
+
+                override suspend fun <T> withAgentReadSnapshot(
+                    agentId: AgentId,
+                    block: suspend AgentSnapshotReadScope.() -> T,
+                ): T? {
+                    if (agentId != identity.agentId) return null
+                    return object : AgentSnapshotReadScope {
+                        override val storage: KodexAgentStorage = snapshotStorage
+
+                        override suspend fun readNeighborhood(
+                            agentId: AgentId,
+                            includeChildren: Boolean,
+                            activeAgentIds: Set<AgentId>,
+                        ): AgentNeighborhood = AgentNeighborhood(
+                            children = emptyList(),
+                            parent = null,
+                            selected = StoredAgentSummary(
+                                identity = identity,
+                                name = "Agent",
+                                cwd = settings.cwd,
+                                providerConfig = settings.runner.providerConfig,
+                                updatedAt = timestamp,
+                                createdAt = timestamp,
+                                state = durableState,
+                            ),
+                            selectedSessionLifecycle = if (parentId == null) SessionLifecycle.Active else null,
+                        )
+                    }.block()
+                }
+            }
+            val turnStore = object : TurnStore by unusedSnapshotPort<TurnStore>() {
+                override suspend fun listActiveAgents(agentIds: Collection<AgentId>?): Set<AgentId> = emptySet()
+            }
+            return AgentControlOperations(
+                sessions = sessions,
+                turnStore = turnStore,
+                controls = AgentControlSubmission(unusedSnapshotPort<AgentControlTargetPort>(), turnStore),
+                streaming = StreamingContentReader { _, _ -> error("Unexpected stream read") },
+                invocations = InvocationVerifierPort { _, _ -> false },
+            )
+        }
+
+        // 1. Root & subagent in pure AwaitPending (no pending asks) -> pendingSnapshotIndex == 3L.
+        val awaitGroups = listOf(
+            listOf(IndexedAgentCommit(1L, settings, timestamp, 0)),
+            listOf(IndexedAgentCommit(2L, StableUserMessage(listOf(ContentItem.InputText("wait"))), timestamp, 0)),
+            listOf(IndexedAgentCommit(3L, Snapshot.PendingTools(listOf(awaitItem)), timestamp, 0)),
+        )
+        val rootOps = createForAgent(root, null, awaitGroups, AgentState.AwaitPending(listOf(awaitItem)))
+        assertEquals(
+            3L,
+            assertIs<AgentSnapshotResult.Core>(rootOps.snapshot(root, AgentSnapshotQuery.Core(TimelineHead(RevertClock(0), 3L))))
+                .core.pendingSnapshotIndex,
+        )
+        assertEquals(
+            3L,
+            assertIs<AgentSnapshotResult.Open>(rootOps.snapshot(root, AgentSnapshotQuery.Open(InitialWindow.Latest(16))))
+                .core.pendingSnapshotIndex,
+        )
+        val subOps = createForAgent(child, root, awaitGroups, AgentState.AwaitPending(listOf(awaitItem)))
+        val subCore = assertIs<AgentSnapshotResult.Core>(
+            subOps.snapshot(child, AgentSnapshotQuery.Core(TimelineHead(RevertClock(0), 3L))),
+        ).core
+        assertNull(subCore.ask)
+        assertEquals(3L, subCore.pendingSnapshotIndex)
+
+        // 2. Pending built-in (SteerTurn / SynchronousCli) & ACP native AskUser exclude BOTH root and subagent.
+        for (ask in listOf(pendingBuiltinAsk, pendingSyncAsk, pendingAcpAsk)) {
+            val askGroups = awaitGroups + listOf(listOf(IndexedAgentCommit(4L, Snapshot.AskUser(listOf(ask)), timestamp, 0)))
+            val rootWithAsk = createForAgent(root, null, askGroups, AgentState.AwaitPending(listOf(awaitItem)))
+            assertNull(
+                assertIs<AgentSnapshotResult.Core>(
+                    rootWithAsk.snapshot(root, AgentSnapshotQuery.Core(TimelineHead(RevertClock(0), 4L))),
+                ).core.pendingSnapshotIndex,
+            )
+            val subWithAsk = createForAgent(child, root, askGroups, AgentState.AwaitPending(listOf(awaitItem)))
+            val subAskCore = assertIs<AgentSnapshotResult.Core>(
+                subWithAsk.snapshot(child, AgentSnapshotQuery.Core(TimelineHead(RevertClock(0), 4L))),
+            ).core
+            assertNull(subAskCore.ask)
+            assertNull(subAskCore.pendingSnapshotIndex)
+        }
+
+        // 3. Answered AskUser restores stoppable pendingSnapshotIndex.
+        val answeredGroups = awaitGroups + listOf(listOf(IndexedAgentCommit(4L, Snapshot.AskUser(listOf(answeredAsk)), timestamp, 0)))
+        val rootAnswered = createForAgent(root, null, answeredGroups, AgentState.AwaitPending(listOf(awaitItem)))
+        assertEquals(
+            3L,
+            assertIs<AgentSnapshotResult.Core>(
+                rootAnswered.snapshot(root, AgentSnapshotQuery.Core(TimelineHead(RevertClock(0), 4L))),
+            ).core.pendingSnapshotIndex,
+        )
+
+        // 4. Synthetic PendingTools covered by Completed.Success at >= pendingIndex -> null.
+        val coveredGroups = awaitGroups + listOf(listOf(IndexedAgentCommit(4L, Completed.Success, timestamp, 0)))
+        val coveredOps = createForAgent(root, null, coveredGroups, AgentState.Completed.Success)
+        assertNull(
+            assertIs<AgentSnapshotResult.Core>(
+                coveredOps.snapshot(root, AgentSnapshotQuery.Core(TimelineHead(RevertClock(0), 4L))),
+            ).core.pendingSnapshotIndex,
+        )
+    }
+
+    test("AgentControlOperations.stop routes Live, legacy all-null, and Parked targets with NonCancellable release protection") {
+        val awaitItem = PendingAwait(
+            callId = "aw-stop",
+            arguments = AwaitEventArguments("wait", 30),
+            timeoutAt = timestamp + 30.seconds,
+        )
+        val awaitGroups = listOf(
+            listOf(IndexedAgentCommit(1L, settings, timestamp, 0)),
+            listOf(IndexedAgentCommit(2L, StableUserMessage(listOf(ContentItem.InputText("go"))), timestamp, 0)),
+            listOf(IndexedAgentCommit(3L, Snapshot.PendingTools(listOf(awaitItem)), timestamp, 0)),
+        )
+        val completedGroups = listOf(
+            listOf(IndexedAgentCommit(1L, settings, timestamp, 0)),
+            listOf(IndexedAgentCommit(2L, Completed.Success, timestamp, 0)),
+        )
+        val toolPendingGroups = listOf(
+            listOf(IndexedAgentCommit(1L, settings, timestamp, 0)),
+            listOf(IndexedAgentCommit(2L, Snapshot.PendingTools(listOf(PendingAcpToolCall("c1", "read"))), timestamp, 0)),
+        )
+        val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q1", "Confirm", "Continue?")))
+        val pendingAcpAsk = AskUserEntry(
+            AskId(1),
+            questions,
+            createdAt = timestamp,
+            deliveryMode = AskUserDeliveryMode.SteerTurn,
+            source = AskUserSource.AcpNative("ext-1", "call-1"),
+        )
+        val askGroups = awaitGroups + listOf(listOf(IndexedAgentCommit(4L, Snapshot.AskUser(listOf(pendingAcpAsk)), timestamp, 0)))
+
+        var currentGroups = awaitGroups
+        var currentEpoch = RevertClock(2L)
+        var currentTurnClock = TurnClock(5L)
+        var settleHandler: suspend (RevertClock, Long, TurnClock) -> Long? = { _, _, _ -> 4L }
+        var acquireHandler: suspend (AgentId, TurnLeaseId) -> TurnLease? = { _, id ->
+            assertTrue(id.isParkedStopLease())
+            assertTrue(id.value.startsWith(ParkedStopLeasePrefix))
+            TurnLease(id, deadlineEpochMs = 10_000L, ttlMs = 5_000L)
+        }
+        var releaseHandler: suspend (AgentId, TurnLeaseId) -> TurnReleasePhase = { _, _ -> TurnReleasePhase.Active }
+        val signalCancelCalls = mutableListOf<Pair<TurnLeaseId?, TurnStopReason>>()
+        var signalCancelResult = StopResult.Requested
+        var recoveryStatus = TurnRecoveryStatus(null, null, false)
+        var rawControls = RawControlsSnapshot(0L, emptyList())
+        val acquiredLeases = mutableListOf<TurnLeaseId>()
+        val releasedLeases = mutableListOf<TurnLeaseId>()
+        val publishedHeads = mutableListOf<TimelineHead>()
+
+        val backingStorage = object : MutableKodexAgentStorage by unusedSnapshotPort<MutableKodexAgentStorage>() {
+            private fun snapshotView() = SnapshotTestStorage(currentGroups, currentEpoch)
+            override suspend fun currentHead(): TimelineHead = snapshotView().currentHead()
+            override suspend fun currentMainTrackFrontier(): MainTrackFrontier =
+                MainTrackFrontier(currentEpoch, currentTurnClock, currentGroups.size.toLong())
+            override suspend fun getLastCommitsIn(
+                range: LongRange,
+                types: Set<CommitType>,
+                limit: Int,
+                expectedRevertClock: RevertClock?,
+            ): List<IndexedAgentCommit> = snapshotView().getLastCommitsIn(range, types, limit, expectedRevertClock)
+            override suspend fun settleParkedAwaitStopIfAt(
+                epoch: RevertClock,
+                pendingSnapshotIndex: Long,
+                expectedTurnClock: TurnClock,
+            ): Long? = settleHandler(epoch, pendingSnapshotIndex, expectedTurnClock)
+        }
+
+        val sessions = object : SessionApplicationService by unusedSnapshotPort<SessionApplicationService>() {
+            override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? =
+                StoredAgent(root, root, null).takeIf { agentId == root }
+            override suspend fun getAgentStorage(agentId: AgentId): KodexAgentStorage? =
+                backingStorage.takeIf { agentId == root }
+        }
+        val turnStore = object : TurnStore by unusedSnapshotPort<TurnStore>() {
+            override suspend fun signalCancel(
+                agentId: AgentId,
+                expectedLeaseId: TurnLeaseId?,
+                reason: TurnStopReason,
+            ): StopResult {
+                signalCancelCalls += expectedLeaseId to reason
+                return signalCancelResult
+            }
+            override suspend fun acquireParkedStopLease(agentId: AgentId, leaseId: TurnLeaseId): TurnLease? {
+                acquiredLeases += leaseId
+                return acquireHandler(agentId, leaseId)
+            }
+            override suspend fun releaseAndWake(
+                agentId: AgentId,
+                leaseId: TurnLeaseId,
+                stopSettled: Boolean,
+                wakeEvenIfIdle: Boolean,
+            ): TurnReleasePhase {
+                releasedLeases += leaseId
+                return releaseHandler(agentId, leaseId)
+            }
+            override suspend fun inspectTurnRecoveryState(agentId: AgentId): TurnRecoveryStatus = recoveryStatus
+            override suspend fun listRawControlsWithVersion(agentId: AgentId): RawControlsSnapshot = rawControls
+        }
+        val headBus = object : TimelineHeadBus {
+            override suspend fun publishHead(agentId: AgentId, head: TimelineHead) {
+                publishedHeads += head
+            }
+            override fun subscribeHead(agentId: AgentId): Flow<TimelineHead> = emptyFlow()
+        }
+        val controlTargets = object : AgentControlTargetPort {
+            override suspend fun exists(agentId: AgentId): Boolean = agentId == root
+            override suspend fun currentRevertClock(agentId: AgentId): RevertClock? = currentEpoch
+        }
+        val operations = AgentControlOperations(
+            sessions = sessions,
+            turnStore = turnStore,
+            controls = AgentControlSubmission(controlTargets, turnStore),
+            streaming = StreamingContentReader { _, _ -> error("Unexpected stream read") },
+            invocations = InvocationVerifierPort { _, _ -> false },
+            headBus = headBus,
+        )
+
+        // 1. Live target routes to signalCancel without acquiring parked lease.
+        val liveLease = TurnLeaseId("live-1")
+        assertEquals(StopResult.Requested, operations.stop(root, AgentControlStopRequest(expectedLeaseId = liveLease)))
+        assertEquals(listOf<Pair<TurnLeaseId?, TurnStopReason>>(liveLease to TurnStopReason.Cancelled), signalCancelCalls)
+        assertTrue(acquiredLeases.isEmpty())
+
+        // 2. Legacy all-null target routes to signalCancel(null) and NEVER auto-converts to parked stop.
+        signalCancelCalls.clear()
+        signalCancelResult = StopResult.NoActiveLease
+        assertEquals(StopResult.NoActiveLease, operations.stop(root, AgentControlStopRequest()))
+        assertEquals(listOf<Pair<TurnLeaseId?, TurnStopReason>>(null to TurnStopReason.Cancelled), signalCancelCalls)
+        assertTrue(acquiredLeases.isEmpty())
+
+        // 3. Parked happy path: acquires parked-stop lease, settles, publishes head, releases lease.
+        var settledArgs: Triple<RevertClock, Long, TurnClock>? = null
+        settleHandler = { epoch, pendingIdx, turnClock ->
+            settledArgs = Triple(epoch, pendingIdx, turnClock)
+            4L
+        }
+        assertEquals(
+            StopResult.SettledParked,
+            operations.stop(root, AgentControlStopRequest(epoch = RevertClock(2L), pendingSnapshotIndex = 3L)),
+        )
+        assertEquals(Triple(RevertClock(2L), 3L, TurnClock(5L)), settledArgs)
+        assertEquals(listOf(TimelineHead(RevertClock(2L), 4L)), publishedHeads)
+        assertEquals(acquiredLeases, releasedLeases)
+
+        // 4. Release failure after committed settlement must NOT mask SettledParked.
+        publishedHeads.clear()
+        releaseHandler = { _, _ -> error("redis hiccup") }
+        assertEquals(
+            StopResult.SettledParked,
+            operations.stop(root, AgentControlStopRequest(epoch = RevertClock(2L), pendingSnapshotIndex = 3L)),
+        )
+        assertEquals(listOf(TimelineHead(RevertClock(2L), 4L)), publishedHeads)
+        assertEquals(acquiredLeases.size, releasedLeases.size)
+
+        // 5. Settlement error still runs NonCancellable releaseAndWake and propagates original error.
+        releaseHandler = { _, _ -> TurnReleasePhase.Active }
+        settleHandler = { _, _, _ -> throw IllegalStateException("pg write failed") }
+        val thrown = assertFailsWith<IllegalStateException> {
+            operations.stop(root, AgentControlStopRequest(epoch = RevertClock(2L), pendingSnapshotIndex = 3L))
+        }
+        assertEquals("pg write failed", thrown.message)
+        assertEquals(acquiredLeases.size, releasedLeases.size)
+
+        // 6. acquireParkedStopLease == null with live turn or queued work -> TargetChanged.
+        acquireHandler = { _, _ -> null }
+        recoveryStatus = TurnRecoveryStatus(TurnState.Active(TurnLeaseId("live-2"), TurnClock(6L), TurnPhase.Running), null, false)
+        assertEquals(
+            StopResult.TargetChanged,
+            operations.stop(root, AgentControlStopRequest(epoch = RevertClock(2L), pendingSnapshotIndex = 3L)),
+        )
+        recoveryStatus = TurnRecoveryStatus(null, null, false)
+        rawControls = RawControlsSnapshot(
+            1L,
+            listOf(QueuedControlEntry.Valid("raw", 0, TurnControl.Resume("r1", RevertClock(2L)))),
+        )
+        assertEquals(
+            StopResult.TargetChanged,
+            operations.stop(root, AgentControlStopRequest(epoch = RevertClock(2L), pendingSnapshotIndex = 3L)),
+        )
+        rawControls = RawControlsSnapshot(1L, emptyList())
+
+        // 7. settleParkedAwaitStopIfAt == null classifies epoch/index/ToolPending -> TargetChanged, Completed/AskUser -> NoActiveWork.
+        acquireHandler = { _, id -> TurnLease(id, deadlineEpochMs = 10_000L, ttlMs = 5_000L) }
+        settleHandler = { _, _, _ -> null }
+
+        currentGroups = completedGroups
+        assertEquals(
+            StopResult.NoActiveWork,
+            operations.stop(root, AgentControlStopRequest(epoch = RevertClock(2L), pendingSnapshotIndex = 3L)),
+        )
+        currentGroups = askGroups
+        assertEquals(
+            StopResult.NoActiveWork,
+            operations.stop(root, AgentControlStopRequest(epoch = RevertClock(2L), pendingSnapshotIndex = 3L)),
+        )
+        currentGroups = toolPendingGroups
+        assertEquals(
+            StopResult.TargetChanged,
+            operations.stop(root, AgentControlStopRequest(epoch = RevertClock(2L), pendingSnapshotIndex = 3L)),
+        )
+        currentGroups = awaitGroups
+        assertEquals(
+            StopResult.TargetChanged,
+            operations.stop(root, AgentControlStopRequest(epoch = RevertClock(2L), pendingSnapshotIndex = 2L)),
+        )
+        currentGroups = completedGroups
+        currentEpoch = RevertClock(3L)
+        assertEquals(
+            StopResult.TargetChanged,
+            operations.stop(root, AgentControlStopRequest(epoch = RevertClock(2L), pendingSnapshotIndex = 3L)),
+        )
     }
 }

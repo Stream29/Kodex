@@ -125,6 +125,9 @@ public enum class StopResult {
     AlreadyRequested,
     NoActiveLease,
     LeaseChanged,
+    SettledParked,
+    TargetChanged,
+    NoActiveWork,
 }
 
 /** A known control failure delivered live only, never a durable queue settlement. */

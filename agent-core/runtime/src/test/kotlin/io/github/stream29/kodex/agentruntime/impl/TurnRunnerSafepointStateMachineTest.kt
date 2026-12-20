@@ -15,25 +15,44 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
+import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
+import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
+import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ManualCompactionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed.Failure
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
@@ -59,16 +78,33 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
+import io.github.stream29.kodex.openai.CompactionPhase
+import io.github.stream29.kodex.openai.CompactionReason
+import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.FreeformTool
+import io.github.stream29.kodex.openai.FreeformToolFormat
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.StepStatus
+import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
+import io.github.stream29.kodex.tool.contract.Tool
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalProcessSession
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalStart
+import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlin.time.Duration.Companion.seconds
+import kotlin.test.assertTrue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -119,12 +155,13 @@ val turnRunnerSafepointStateMachineTest by testSuite {
                     revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?,
                     commits: List<AgentCommit>, timestamp: Instant, replayThrough: Long?, expectedLeaseId: String?,
                     pendingDrafts: List<PendingToolDraft>?, sourceEventIds: Map<Int, String>,
+                    expectedPending: List<PendingRecord>?,
                 ): Long {
                     entered.complete(Unit)
                     release.await()
                     return memory.commitIfAt(
                         revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough,
-                        expectedLeaseId, pendingDrafts, sourceEventIds,
+                        expectedLeaseId, pendingDrafts, sourceEventIds, expectedPending,
                     )
                 }
             }
@@ -340,6 +377,538 @@ val turnRunnerSafepointStateMachineTest by testSuite {
         }
     }
 
+    test("ToolPending(dispatchTools=true) defers ReconfigureExecution, Compact, and Resume until batch completes while head Revert yields mid-batch") {
+        fun planTool(onHandle: suspend (String) -> Unit): Tool = object : Tool {
+            override val spec: ToolSpec = FreeformTool("update_plan", "plan", FreeformToolFormat("grammar", "lark", ""))
+            override suspend fun handle(pending: PendingToolCall): AgentCommit.CompletedTool {
+                val plan = pending as PendingPlanUpdate
+                onHandle(plan.callId)
+                return StablePlanUpdate(plan.callId, plan.itemId, plan.arguments, StablePlanUpdateResult.Success)
+            }
+            override fun close() = Unit
+        }
+
+        // 1. ReconfigureExecution, Compact, and Resume queued during t1 do not preempt t2.
+        for (mode in listOf("reconfigure", "compact", "resume")) {
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val store = InMemoryTurnStore(nowMs = { 1_000L })
+            try {
+                val executed = mutableListOf<String>()
+                var compacted = false
+                var llmCalls = 0
+                val responses = ResponsesLlmProvider(infra().client)
+                val provider = object : ScriptedProvider({ _ ->
+                    llmCalls++
+                    if (llmCalls == 1) {
+                        commit(
+                            currentFrontier(),
+                            listOf(Snapshot.PendingTools(listOf(pendingPlanForTest("t1"), pendingPlanForTest("t2")))),
+                        )
+                        RequestFinish.Continue
+                    } else {
+                        commit(
+                            currentFrontier(),
+                            listOf(AssistantMessage.Final(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer)),
+                        )
+                        RequestFinish.Finish
+                    }
+                }) {
+                    override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Long =
+                        responses.completeToolCall(host, completed)
+
+                    override suspend fun compact(
+                        host: ProviderHost, prefix: AgentContextPrefixSource,
+                        trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
+                    ): Long {
+                        compacted = true
+                        return host.commit(host.currentFrontier(), listOf(CompactionPoint.Summary("manual")))
+                    }
+                }
+                val tool = planTool { callId ->
+                    executed += callId
+                    if (callId == "t1") {
+                        when (mode) {
+                            "reconfigure" -> store.enqueueControl(
+                                testAgent,
+                                TurnControl.ReconfigureExecution("reconf-$mode", null, ResponsesPatch(model = OpenAiModelId("m-next")), resume = false),
+                            )
+                            "compact" -> store.enqueueControl(testAgent, TurnControl.Compact("cmp-$mode", null, resume = false))
+                            "resume" -> store.enqueueControl(testAgent, TurnControl.Resume("res-$mode"))
+                        }
+                    }
+                }
+                store.enqueueControl(testAgent, steer("start-$mode"))
+                runtimeForTest(storage, store, infra().catalog, infra().client, provider, tools = listOf(tool)).drainControls()
+                assertEquals(listOf("t1", "t2"), executed, "Batch must finish before $mode")
+                val head = storage.currentHead()
+                when (mode) {
+                    "reconfigure" -> {
+                        assertEquals(1, llmCalls)
+                        assertEquals(
+                            OpenAiModelId("m-next"),
+                            (storage.getSettingsAt(head.headIndex).runner as AgentRunnerSettings.Responses).providerConfig.model,
+                        )
+                        assertEquals(AgentState.ToolCompleted, storage.getStateAt(head.revertClock, head.headIndex))
+                    }
+                    "compact" -> {
+                        assertTrue(compacted)
+                        assertEquals(1, llmCalls)
+                        assertEquals(AgentState.Completed.Success, storage.getStateAt(head.revertClock, head.headIndex))
+                    }
+                    "resume" -> {
+                        assertEquals(2, llmCalls)
+                        assertEquals(AgentState.Completed.Success, storage.getStateAt(head.revertClock, head.headIndex))
+                    }
+                }
+            } finally {
+                store.close()
+            }
+        }
+
+        // 2. Revert at head yields before t2; [Steer, Revert] does not bypass head Steer.
+        for (prependSteer in listOf(false, true)) {
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val store = InMemoryTurnStore(nowMs = { 1_000L })
+            try {
+                val executed = mutableListOf<String>()
+                var llmCalls = 0
+                val responses = ResponsesLlmProvider(infra().client)
+                val provider = object : ScriptedProvider({ _ ->
+                    llmCalls++
+                    if (llmCalls == 1) {
+                        commit(
+                            currentFrontier(),
+                            listOf(Snapshot.PendingTools(listOf(pendingPlanForTest("t1"), pendingPlanForTest("t2")))),
+                        )
+                        RequestFinish.Continue
+                    } else {
+                        commit(
+                            currentFrontier(),
+                            listOf(AssistantMessage.Final(listOf(ContentItem.OutputText("ok")), phase = MessagePhase.FinalAnswer)),
+                        )
+                        RequestFinish.Finish
+                    }
+                }) {
+                    override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Long =
+                        responses.completeToolCall(host, completed)
+                }
+                val tool = planTool { callId ->
+                    executed += callId
+                    if (callId == "t1") {
+                        val epoch = storage.currentHead().revertClock
+                        if (prependSteer) store.enqueueControl(testAgent, steer("head-steer"))
+                        store.enqueueControl(testAgent, TurnControl.Revert("rev-$prependSteer", epoch, untilExclusive = 2L, resume = false))
+                    }
+                }
+                store.enqueueControl(testAgent, steer("init"))
+                runtimeForTest(storage, store, infra().catalog, infra().client, provider, tools = listOf(tool)).drainControls()
+                if (prependSteer) {
+                    assertEquals(listOf("t1", "t2"), executed)
+                } else {
+                    assertEquals(listOf("t1"), executed)
+                }
+                assertEquals(1L, storage.currentHead().revertClock.value)
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    test("ToolPending(dispatchTools=false) settles interrupted tools before ReconfigureExecution, Compact, and strict FIFO Resume") {
+        // 1. Compact under ToolPending(dispatchTools=false) settles interrupted ordinary tool then compacts.
+        run {
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val store = InMemoryTurnStore(nowMs = { 1_000L })
+            try {
+                storage.append(Snapshot.PendingTools(listOf(pendingPlanForTest("legacy-1"))))
+                var compacted = false
+                val provider = object : ScriptedProvider() {
+                    override suspend fun compact(
+                        host: ProviderHost, prefix: AgentContextPrefixSource,
+                        trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
+                    ): Long {
+                        compacted = true
+                        return host.commit(host.currentFrontier(), listOf(CompactionPoint.Summary("compacted")))
+                    }
+                }
+                store.enqueueControl(testAgent, TurnControl.Compact("cmp-1", null, resume = false))
+                runtimeForTest(storage, store, infra().catalog, infra().client, provider).drainControls()
+                assertTrue(compacted)
+                val head = storage.currentHead()
+                assertEquals(AgentState.Completed.Success, storage.getStateAt(head.revertClock, head.headIndex))
+            } finally {
+                store.close()
+            }
+        }
+
+        // 2. [Steer, Resume] under ToolPending(dispatchTools=false) settles tool first then runs strict FIFO (no bypass).
+        run {
+            val sut = createTurnRunnerSut(infra())
+            try {
+                sut.apply(TurnRunnerAction.InjectPendingTool("legacy-2"))
+                sut.apply(TurnRunnerAction.EnqueueSteer("s1"))
+                sut.apply(TurnRunnerAction.EnqueueResume("r1"))
+                sut.apply(TurnRunnerAction.Drain())
+                assertEquals(listOf("s1", "r1"), sut.store.consumed)
+                assertEquals(listOf(listOf("s1")), sut.observe().sampleInputs)
+            } finally {
+                sut.close()
+            }
+        }
+    }
+
+    test("mixed PendingAcpToolCall + PendingAwait does not arm dispatchTools and Compact in AwaitPending writes Rejected") {
+        // 1. {PendingAcpToolCall, PendingAwait} returned by LLM must not arm dispatchTools; settles ACP tool then reconfigures AwaitPending.
+        run {
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val store = InMemoryTurnStore(nowMs = { 1_000L })
+            try {
+                var llmCalls = 0
+                val provider = ScriptedProvider { _ ->
+                    llmCalls++
+                    commit(
+                        currentFrontier(),
+                        listOf(
+                            Snapshot.PendingTools(
+                                listOf(PendingAcpToolCall("acp-1", "read"), pendingAwait("aw-mixed")),
+                            ),
+                        ),
+                    )
+                    store.enqueueControl(
+                        testAgent,
+                        TurnControl.ReconfigureExecution("reconf-mixed", null, ResponsesPatch(model = OpenAiModelId("m-mixed")), resume = false),
+                    )
+                    RequestFinish.Continue
+                }
+                store.enqueueControl(testAgent, steer("go"))
+                runtimeForTest(storage, store, infra().catalog, infra().client, provider).drainControls()
+                assertEquals(1, llmCalls)
+                val head = storage.currentHead()
+                assertEquals(AgentState.ToolCompleted, storage.getStateAt(head.revertClock, head.headIndex))
+                val lastGroup = storage.getCommitExact(head.headIndex).map { it.commit }
+                assertEquals(Snapshot.PendingTools(emptyList()), lastGroup[0])
+                val settledAwait = assertIs<StableAwait>(lastGroup[1])
+                val out = assertIs<StableAwaitEventResult.Output>(settledAwait.result)
+                assertTrue(out.value.interrupted)
+                assertEquals(
+                    OpenAiModelId("m-mixed"),
+                    (assertIs<KodexAgentSettings>(lastGroup[2]).runner as AgentRunnerSettings.Responses).providerConfig.model,
+                )
+            } finally {
+                store.close()
+            }
+        }
+
+        // 2. {PendingPlanUpdate, PendingAwait} with Compact -> settles ordinary tool -> AwaitPending -> Compact rejected + CompactionRejected recorded.
+        run {
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val rawStore = InMemoryTurnStore(nowMs = { 1_000L })
+            val store = HookedTurnStore(rawStore)
+            try {
+                val await = pendingAwait("aw-compact")
+                storage.append(Snapshot.PendingTools(listOf(pendingPlanForTest("t-compact"), await)))
+                rawStore.enqueueControl(testAgent, TurnControl.Compact("cmp-await", null, resume = false))
+                runtimeForTest(storage, store, infra().catalog, infra().client, ScriptedProvider()).drainControls()
+                val head = storage.currentHead()
+                assertEquals(AgentState.AwaitPending(listOf(await)), storage.getStateAt(head.revertClock, head.headIndex))
+                val rejected = storage.getCommitsIn(1L..head.headIndex, setOf(CommitType.IndexEventNoSteer))
+                    .map { it.commit }
+                    .filterIsInstance<IndexEvent.NoSteer.CompactionRejected>()
+                    .single()
+                assertEquals("cmp-await", rejected.compaction.commandId)
+                assertEquals(ManualCompactionResult.Status.Rejected, rejected.compaction.status)
+                assertEquals(listOf("cmp-await" to "PRECONDITION_FAILED"), store.recordedErrors)
+            } finally {
+                rawStore.close()
+            }
+        }
+    }
+
+    test("AwaitPending single-tx reconfigure handles terminal snapshots, offline daemon, cancellation, beforeCommit rejection, and drift compensation") {
+        val ref = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val spawnArgs = SpawnTerminalArguments(cmd = "sleep 30", name = "bg", timeout = 30, notifyOnExit = false)
+        val spawnAwait = PendingSpawnTerminalAwait(
+            callId = "spawn-1",
+            arguments = spawnArgs,
+            terminalId = ref,
+            startedAt = testNow,
+            timeoutAt = testNow + 30.seconds,
+        )
+
+        fun terminalClient(
+            onSnapshot: suspend () -> SpawnTerminalOutput?,
+            onDisable: (EnvironmentTerminalRef) -> Unit = {},
+        ): SpawnTerminalClient = object : SpawnTerminalClient {
+            override val activeSessions = MutableStateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>>(emptyMap())
+            override suspend fun spawnTerminal(
+                arguments: SpawnTerminalArguments,
+                terminalId: EnvironmentTerminalRef,
+                dispatchTicket: String,
+            ): SpawnTerminalStart = error("Unexpected spawn")
+            override suspend fun snapshotTerminal(
+                terminalId: EnvironmentTerminalRef,
+                maxOutputTokens: Long,
+                startedAt: Instant,
+                timedOut: Boolean,
+            ): SpawnTerminalOutput? = onSnapshot()
+            override suspend fun disableExitNotification(terminalId: EnvironmentTerminalRef) = onDisable(terminalId)
+            override fun close() = Unit
+        }
+
+        // 1. Running snapshot + notifyOnExit=false commits Output(Running, timedOut=false) and disables notifications after commit.
+        run {
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val store = InMemoryTurnStore(nowMs = { 1_000L })
+            val disabled = mutableListOf<EnvironmentTerminalRef>()
+            try {
+                storage.append(Snapshot.PendingTools(listOf(spawnAwait)))
+                store.enqueueControl(
+                    testAgent,
+                    TurnControl.ReconfigureExecution("rc-running", null, ResponsesPatch(model = OpenAiModelId("m-run")), resume = false),
+                )
+                val client = terminalClient(
+                    onSnapshot = {
+                        SpawnTerminalOutput(
+                            chunkId = "c1", wallTimeSeconds = 1.0, originalTokenCount = 5,
+                            output = "still running", terminalId = ref, status = TerminalExecutionStatus.Running, timedOut = false,
+                        )
+                    },
+                    onDisable = { disabled += it },
+                )
+                runtimeForTest(storage, store, infra().catalog, infra().client, ScriptedProvider(), spawnTerminalClient = client).drainControls()
+                val head = storage.currentHead()
+                val group = storage.getCommitExact(head.headIndex).map { it.commit }
+                assertEquals(Snapshot.PendingTools(emptyList()), group[0])
+                val settled = assertIs<StableSpawnTerminal>(group[1])
+                val out = assertIs<StableSpawnTerminalResult.Output>(settled.result)
+                assertEquals(TerminalExecutionStatus.Running, out.value.status)
+                assertFalse(out.value.timedOut)
+                assertEquals(listOf(ref), disabled)
+            } finally {
+                store.close()
+            }
+        }
+
+        // 2. Null snapshot and daemon-offline exception both commit "等待已中断，终端状态未知" Failure.
+        for (throwOffline in listOf(false, true)) {
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val store = InMemoryTurnStore(nowMs = { 1_000L })
+            try {
+                storage.append(Snapshot.PendingTools(listOf(spawnAwait)))
+                store.enqueueControl(
+                    testAgent,
+                    TurnControl.ReconfigureExecution("rc-unk-$throwOffline", null, ResponsesPatch(model = OpenAiModelId("m-unk")), resume = false),
+                )
+                val client = terminalClient(onSnapshot = {
+                    if (throwOffline) throw IllegalStateException("daemon offline") else null
+                })
+                runtimeForTest(storage, store, infra().catalog, infra().client, ScriptedProvider(), spawnTerminalClient = client).drainControls()
+                val head = storage.currentHead()
+                val settled = assertIs<StableSpawnTerminal>(storage.getCommitExact(head.headIndex)[1].commit)
+                val fail = assertIs<StableSpawnTerminalResult.Failure>(settled.result)
+                assertEquals("等待已中断，终端状态未知", fail.message)
+            } finally {
+                store.close()
+            }
+        }
+
+        // 3. CancellationException from snapshotTerminal propagates without committing unknown-state failure.
+        run {
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val store = InMemoryTurnStore(nowMs = { 1_000L })
+            try {
+                storage.append(Snapshot.PendingTools(listOf(spawnAwait)))
+                val beforeHead = storage.currentHead()
+                store.enqueueControl(
+                    testAgent,
+                    TurnControl.ReconfigureExecution("rc-cancel", null, ResponsesPatch(model = OpenAiModelId("m-cancel")), resume = false),
+                )
+                val client = terminalClient(onSnapshot = { throw CancellationException("cancelled") })
+                assertFailsWith<CancellationException> {
+                    runtimeForTest(storage, store, infra().catalog, infra().client, ScriptedProvider(), spawnTerminalClient = client).drainControls()
+                }
+                assertEquals(beforeHead, storage.currentHead())
+            } finally {
+                store.close()
+            }
+        }
+
+        // 4. beforeCommit rejection leaves storage completely untouched and skips disableExitNotification.
+        run {
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val rawStore = InMemoryTurnStore(nowMs = { 1_000L })
+            val store = HookedTurnStore(rawStore)
+            val disabled = mutableListOf<EnvironmentTerminalRef>()
+            try {
+                storage.append(Snapshot.PendingTools(listOf(spawnAwait)))
+                val beforeHead = storage.currentHead()
+                rawStore.enqueueControl(
+                    testAgent,
+                    TurnControl.ReconfigureExecution("rc-reject", null, ResponsesPatch(model = OpenAiModelId("m-rej")), resume = false),
+                )
+                val hooks = object : ExecutionReconfigureHooks {
+                    override suspend fun validateAndNormalize(
+                        agentId: AgentId, previous: KodexAgentSettings, targetCwd: AgentCwd,
+                        targetConfig: AgentProviderConfig, continuation: Continuation?,
+                        explicit: ResponsesExplicitFields, responsesOptions: AgentRunnerSettings.Responses?,
+                    ) = ExecutionReconfigureHooks.Validation.Accepted(targetCwd, targetConfig, responsesOptions)
+
+                    override suspend fun reconcileBeforeCommit(
+                        agentId: AgentId, previous: KodexAgentSettings, target: KodexAgentSettings,
+                        continuation: Continuation?, continuationReused: Boolean,
+                    ) = ExecutionReconfigureHooks.ReconcileResult.Rejected(SwitchLlmRejection.MigrationFailed, "acp option failed")
+                }
+                val client = terminalClient(onSnapshot = { null }, onDisable = { disabled += it })
+                runtimeForTest(
+                    storage, store, infra().catalog, infra().client, ScriptedProvider(),
+                    executionReconfigureHooks = hooks, spawnTerminalClient = client,
+                ).drainControls()
+                assertEquals(beforeHead, storage.currentHead())
+                assertEquals(emptyList(), disabled)
+                assertEquals(listOf("rc-reject" to "MigrationFailed"), store.recordedErrors)
+            } finally {
+                rawStore.close()
+            }
+        }
+
+        // 5. Concurrent head drift before commit triggers MainTrackFrontierMismatchException and invokes ACP compensation.
+        run {
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val rawStore = InMemoryTurnStore(nowMs = { 1_000L })
+            val store = HookedTurnStore(rawStore)
+            val compensations = mutableListOf<Boolean>()
+            try {
+                val await = pendingAwait("aw-drift")
+                storage.append(Snapshot.PendingTools(listOf(await)))
+                rawStore.enqueueControl(
+                    testAgent,
+                    TurnControl.ReconfigureExecution("rc-drift", null, ResponsesPatch(model = OpenAiModelId("m-drift")), resume = false),
+                )
+                val hooks = object : ExecutionReconfigureHooks {
+                    override suspend fun validateAndNormalize(
+                        agentId: AgentId, previous: KodexAgentSettings, targetCwd: AgentCwd,
+                        targetConfig: AgentProviderConfig, continuation: Continuation?,
+                        explicit: ResponsesExplicitFields, responsesOptions: AgentRunnerSettings.Responses?,
+                    ) = ExecutionReconfigureHooks.Validation.Accepted(targetCwd, targetConfig, responsesOptions)
+
+                    override suspend fun reconcileBeforeCommit(
+                        agentId: AgentId, previous: KodexAgentSettings, target: KodexAgentSettings,
+                        continuation: Continuation?, continuationReused: Boolean,
+                    ): ExecutionReconfigureHooks.ReconcileResult {
+                        storage.appendMessageCommit("drifted head")
+                        return ExecutionReconfigureHooks.ReconcileResult.Ready { unknown -> compensations += unknown }
+                    }
+                }
+                runtimeForTest(
+                    storage, store, infra().catalog, infra().client, ScriptedProvider(),
+                    executionReconfigureHooks = hooks,
+                ).drainControls()
+                assertEquals(listOf(false), compensations)
+                assertEquals(listOf("rc-drift" to "FrontierChanged"), store.recordedErrors)
+                val head = storage.currentHead()
+                assertEquals(AgentState.AwaitPending(listOf(await)), storage.getStateAt(head.revertClock, head.headIndex))
+            } finally {
+                rawStore.close()
+            }
+        }
+    }
+
+    test("ReconfigureExecution(resume=false) parks without LLM request and wakes remaining queue, while resume=true continues immediately") {
+        // 1. resume=false on UserMessage with empty queue: preserves UserMessage, zero LLM samples, no watchdog entry.
+        run {
+            val now = AtomicLong(1_000L)
+            val wakeups = mutableListOf<AgentId>()
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val store = InMemoryTurnStore(nowMs = now::get, onWakeup = { wakeups += it })
+            try {
+                storage.append(StableUserMessage(listOf(ContentItem.InputText("pending user"))))
+                var llmCalls = 0
+                val provider = ScriptedProvider { _ -> llmCalls++; RequestFinish.Finish }
+                store.enqueueControl(
+                    testAgent,
+                    TurnControl.ReconfigureExecution("rc-park", null, ResponsesPatch(model = OpenAiModelId("m-parked")), resume = false),
+                )
+                wakeups.clear()
+                runtimeForTest(storage, store, infra().catalog, infra().client, provider).drainControls()
+                assertEquals(0, llmCalls)
+                assertEquals(emptyList(), wakeups)
+                val head = storage.currentHead()
+                assertEquals(AgentState.UserMessage, storage.getStateAt(head.revertClock, head.headIndex))
+                now.addAndGet(30_000L)
+                assertEquals(emptyList(), store.claimExpiredWatchdog())
+            } finally {
+                store.close()
+            }
+        }
+
+        // 2. resume=false with remaining queue behind it: parks after reconfigure, wakes remaining Steer, next drain runs with new model.
+        run {
+            val now = AtomicLong(1_000L)
+            val wakeups = mutableListOf<AgentId>()
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val store = InMemoryTurnStore(nowMs = now::get, onWakeup = { wakeups += it })
+            try {
+                storage.append(Snapshot.PendingTools(listOf(pendingAwait("aw-q"))))
+                val sampledModels = mutableListOf<OpenAiModelId>()
+                val provider = ScriptedProvider { _ ->
+                    val settings = storage.getSettingsAt(currentFrontier().mainTrackIndex)
+                    sampledModels += (settings.runner as AgentRunnerSettings.Responses).providerConfig.model
+                    commit(
+                        currentFrontier(),
+                        listOf(AssistantMessage.Final(listOf(ContentItem.OutputText("ok")), phase = MessagePhase.FinalAnswer)),
+                    )
+                    RequestFinish.Finish
+                }
+                store.enqueueControl(
+                    testAgent,
+                    TurnControl.ReconfigureExecution("rc-first", null, ResponsesPatch(model = OpenAiModelId("m-q")), resume = false),
+                )
+                store.enqueueControl(testAgent, steer("after-reconf"))
+                wakeups.clear()
+                val runtime = runtimeForTest(storage, store, infra().catalog, infra().client, provider)
+                runtime.drainControls()
+                assertEquals(emptyList(), sampledModels)
+                assertEquals(listOf(testAgent), wakeups)
+                assertEquals(listOf("after-reconf"), store.listControlsWithVersion(testAgent).commands.map { it.commandId })
+
+                runtime.drainControls()
+                assertEquals(listOf(OpenAiModelId("m-q")), sampledModels)
+                assertEquals(emptyList(), store.listControlsWithVersion(testAgent).commands)
+            } finally {
+                store.close()
+            }
+        }
+
+        // 3. resume=true on AwaitPending atomically settles await + commits Resume and requests LLM immediately.
+        run {
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val store = InMemoryTurnStore(nowMs = { 1_000L })
+            try {
+                storage.append(Snapshot.PendingTools(listOf(pendingAwait("aw-res"))))
+                val sampledModels = mutableListOf<OpenAiModelId>()
+                val provider = ScriptedProvider { _ ->
+                    val settings = storage.getSettingsAt(currentFrontier().mainTrackIndex)
+                    sampledModels += (settings.runner as AgentRunnerSettings.Responses).providerConfig.model
+                    commit(
+                        currentFrontier(),
+                        listOf(AssistantMessage.Final(listOf(ContentItem.OutputText("resumed")), phase = MessagePhase.FinalAnswer)),
+                    )
+                    RequestFinish.Finish
+                }
+                store.enqueueControl(
+                    testAgent,
+                    TurnControl.ReconfigureExecution("rc-res", null, ResponsesPatch(model = OpenAiModelId("m-res")), resume = true),
+                )
+                runtimeForTest(storage, store, infra().catalog, infra().client, provider).drainControls()
+                assertEquals(listOf(OpenAiModelId("m-res")), sampledModels)
+                val head = storage.currentHead()
+                assertEquals(AgentState.Completed.Success, storage.getStateAt(head.revertClock, head.headIndex))
+            } finally {
+                store.close()
+            }
+        }
+    }
+
     stateMachineSuite(
         name = "TurnRunner safepoint priority and AwaitPending lease release",
         modelFactory = { SafepointOracleModel() },
@@ -449,8 +1018,8 @@ private sealed interface QueuedCmd {
 /**
  * Independent pure-Kotlin reference state machine for TurnRunner's safepoint priority:
  *   1. Cancelling preemption (leaves untouched queue in FIFO and releases the lease)
- *   2. ToolPending bypass (Resume may bypass a prefix of Steer and AwaitTimeout)
- *   3. Strict FIFO otherwise
+ *   2. ToolPending defers non-Revert controls until ordinary tools are settled
+ *   3. Strict FIFO otherwise; ReconfigureExecution(resume=false) settles AwaitPending atomically and parks
  * AwaitPending parks without a lease or watchdog entry and wakes via the mailbox.
  */
 private class SafepointOracleModel {
@@ -562,23 +1131,18 @@ private class SafepointOracleModel {
 
         while (true) {
             val phase = effectivePhase()
-            val prefixLength = queue.takeWhile { it is QueuedCmd.Steer || it is QueuedCmd.AwaitTimeout }.size
-            val candidateIndex: Int = if (phase == ObservedPhase.ToolPending && prefixLength > 0) {
-                val next = queue.getOrNull(prefixLength)
-                when {
-                    next is QueuedCmd.Resume -> prefixLength
-                    else -> -1
-                }
-            } else {
-                if (queue.isEmpty()) -1 else 0
+            if (cancelBeforeDequeueArmed && queue.isNotEmpty()) {
+                // Step 0 peeks ControlSelection.Head before selectionFor; Cancelling preempts here.
+                cancelActiveTurn()
+                return
+            }
+            val candidateIndex: Int = when {
+                phase == ObservedPhase.ToolPending -> -1
+                queue.isEmpty() -> -1
+                else -> 0
             }
 
             if (candidateIndex >= 0) {
-                if (cancelBeforeDequeueArmed) {
-                    // Priority 1: Cancelling preempts before dequeue; queue stays untouched.
-                    cancelActiveTurn()
-                    return
-                }
                 val cmd = queue.removeAt(candidateIndex)
                 consumed += cmd.id
                 when (cmd) {
@@ -598,10 +1162,6 @@ private class SafepointOracleModel {
                         continue
                     }
                     is QueuedCmd.Resume -> {
-                        if (phase == ObservedPhase.ToolPending) {
-                            pendingTools.clear()
-                            basePhase = ObservedPhase.ToolCompleted
-                        }
                         val postPhase = effectivePhase()
                         if (canRequestLlm(postPhase) || postPhase == ObservedPhase.AssistantFinal || postPhase == ObservedPhase.Error) {
                             basePhase = ObservedPhase.Resuming
@@ -609,13 +1169,16 @@ private class SafepointOracleModel {
                         continue
                     }
                     is QueuedCmd.Reconfigure -> {
-                        if (pendingTools.isNotEmpty() || pendingAwait != null) {
-                            errorCodes += cmd.id to "InvalidState"
-                        } else {
-                            activeModel = cmd.model
-                            basePhase = ObservedPhase.AssistantFinal
+                        if (pendingAwait != null) {
+                            pendingAwait = null
+                            basePhase = ObservedPhase.ToolCompleted
                         }
-                        continue
+                        activeModel = cmd.model
+                        // ReconfigureExecution(resume=false) explicitly parks and releases the lease.
+                        leaseHeld = false
+                        watchdogState = if (queue.isNotEmpty()) WatchdogState.QueuedWork else WatchdogState.None
+                        lastOutcome = StepOutcome.Finished
+                        return
                     }
                 }
             }
@@ -1004,17 +1567,21 @@ private fun safepointEdgeCases(): Map<String, List<TurnRunnerAction>> = linkedMa
         TurnRunnerAction.EnqueueSteer("s1"),
         TurnRunnerAction.EnqueueReconfigure("cfg2", "m-applied"),
         TurnRunnerAction.Drain(),
+        TurnRunnerAction.Drain(),
+        TurnRunnerAction.Drain(),
     ),
-    "awaitpending-reconfigure-settles-and-resumes-strict-fifo" to listOf(
+    "awaitpending-reconfigure-settles-and-parks-strict-fifo" to listOf(
         TurnRunnerAction.InjectPendingAwait("aw-reconf"),
         TurnRunnerAction.EnqueueReconfigure("cfg-aw", "m-after-aw"),
         TurnRunnerAction.Drain(),
+        TurnRunnerAction.WatchdogEvict,
     ),
-    "mixed-legacy-tool-and-await-reconfigure-restores-continuation" to listOf(
+    "mixed-legacy-tool-and-await-reconfigure-settles-both-and-parks" to listOf(
         TurnRunnerAction.InjectPendingTool("legacy-t"),
         TurnRunnerAction.InjectPendingAwait("legacy-aw"),
         TurnRunnerAction.EnqueueReconfigure("cfg-mixed", "m-mixed"),
         TurnRunnerAction.Drain(),
+        TurnRunnerAction.WatchdogEvict,
     ),
     "reconfigure-steer-and-steer-reconfigure-and-consecutive-reconfigure" to listOf(
         TurnRunnerAction.InjectPendingAwait("aw-seq"),
@@ -1023,6 +1590,10 @@ private fun safepointEdgeCases(): Map<String, List<TurnRunnerAction>> = linkedMa
         TurnRunnerAction.EnqueueReconfigure("cfg-b", "m-b"),
         TurnRunnerAction.EnqueueReconfigure("cfg-b-noop", "m-b"),
         TurnRunnerAction.Drain(),
+        TurnRunnerAction.WatchdogEvict,
+        TurnRunnerAction.Drain(),
+        TurnRunnerAction.Drain(),
+        TurnRunnerAction.WatchdogEvict,
     ),
     "toolpending-mixed-await-resume-transitions-to-awaitpending-and-releases-lease" to listOf(
         TurnRunnerAction.InjectPendingAwait("aw1"),

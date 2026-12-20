@@ -241,6 +241,64 @@ val responsesLlmProviderRetryTest by testSuite {
             }
         }
     }
+
+    test("HTTP 400 upstream_error records Log.Other.Retry and recovers on the next 200 response") {
+        val client = SamplingClient { attempt ->
+            if (attempt == 1) throw http400UpstreamErrorFailure()
+            emit(completionWithTool())
+        }
+        withRetryHost(client) {
+            assertEquals(RequestFinish.Continue, request())
+            assertEquals(listOf(false, false), client.stores)
+            assertEquals(1, delays.size)
+            assertEquals(listOf("Rejected"), duringBackoff)
+            assertEquals(1, modelCommits)
+            val history = commits()
+            val retryCommit = history.filterIsInstance<StableRetry>().single()
+            assertEquals(1, retryCommit.attempt)
+            assertContains(retryCommit.message, "HTTP 400")
+            assertContains(retryCommit.message, "upstream_error")
+            assertEquals(
+                listOf(ContentItem.OutputText("final")),
+                history.filterIsInstance<AssistantMessage>().single().content,
+            )
+            val calls = history.filterIsInstance<Snapshot.PendingTools>().flatMap { it.items }
+            assertEquals("accepted", assertIs<PendingReadMedia>(calls.single()).callId)
+            val observations = history.mapNotNull { commit ->
+                when (commit) {
+                    is StableResponsesObservation -> commit.diagnostics.responses
+                    is LlmRequestMeta.Response -> commit.diagnostics?.responses
+                    else -> null
+                }
+            }
+            assertEquals(1, observations.map { it.logicalRequestId }.distinct().size)
+            assertEquals("Success", observations.last().outcome)
+            assertTrue(observations.any { it.outcome == "Rejected" })
+        }
+    }
+
+    test("repeated HTTP 400 upstream_error exhausts MAX_RETRIES and fails with ResponsesRetriesExhausted") {
+        val client = SamplingClient { throw http400UpstreamErrorFailure() }
+        withRetryHost(client) {
+            val failure = assertFailsWith<IllegalStateException> { request() }
+            assertEquals("ResponsesRetriesExhausted", failure::class.simpleName)
+            assertContains(failure.message.orEmpty(), "Responses retries exhausted after $MAX_RETRIES retries.")
+            val carrier = assertIs<OpenAiFailureDiagnosticCarrier>(failure)
+            assertEquals(MAX_RETRIES, carrier.retries)
+            val diagnostic = assertNotNull(carrier.failureDiagnostic)
+            assertEquals(OpenAiFailureTermination.HttpError, diagnostic.termination)
+            assertEquals(400, diagnostic.httpStatus)
+            assertEquals(OpenAiFailureReason.ServerError, diagnostic.reason)
+            assertEquals("upstream_error", diagnostic.errorCode)
+            assertEquals("upstream_error", diagnostic.errorType)
+            assertEquals(MAX_RETRIES + 1, client.stores.size)
+            assertEquals(MAX_RETRIES, delays.size)
+            assertEquals(List(MAX_RETRIES) { "Rejected" }, duringBackoff)
+            assertEquals((1..MAX_RETRIES).toList(), commits().filterIsInstance<StableRetry>().map { it.attempt })
+            assertEquals("Rejected", lastOutcome())
+            assertEquals(0, modelCommits)
+        }
+    }
 }
 
 private fun transportFailure(reason: String, status: Int? = null) = OpenAiRetryableStreamException(
@@ -255,6 +313,18 @@ private fun httpFailure(status: Int) = OpenAiRetryableStreamException(
     OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, status),
     cause = OpenAiHttpStreamException(status),
     retryAfter = if (status == 429) OpenAiRetryAfter.Delay(7.seconds) else null,
+)
+
+private fun http400UpstreamErrorFailure() = OpenAiRetryableStreamException(
+    OpenAiFailureDiagnostic(
+        termination = OpenAiFailureTermination.HttpError,
+        httpStatus = 400,
+        reason = OpenAiFailureReason.ServerError,
+        errorCode = "upstream_error",
+        errorType = "upstream_error",
+        errorMessage = "upstream_error",
+    ),
+    cause = OpenAiHttpStreamException(400),
 )
 
 private fun failedEvent(code: String) = ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = code)))

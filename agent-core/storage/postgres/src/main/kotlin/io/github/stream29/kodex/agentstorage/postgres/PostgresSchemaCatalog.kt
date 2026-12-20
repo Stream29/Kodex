@@ -87,6 +87,9 @@ public class PostgresSchemaCatalog(
 
     public fun hasRelation(name: String): Boolean = name in relations
 
+    public fun hasColumn(table: String, column: String): Boolean =
+        columns[table].orEmpty().any { it.name == column }
+
     internal fun relationOid(name: String): Long? = relations[name]?.oid
 
     internal fun sequenceOids(): List<Pair<String, Long>> =

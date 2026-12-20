@@ -16,7 +16,6 @@ import io.github.stream29.kodex.mcp.contract.validateMcpConfigurationUpdate
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.rpc.models.BackendSettings
-import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
@@ -95,6 +94,10 @@ internal class CloudSettingsEdits(
             val expect = snapshot.backend
             val unavailableMcp = unavailableStdioEnvironments(expect, update)
             val unavailableHooks = unavailableHookEnvironments(expect.hooks, update.hooks)
+            val unavailableFrontendErrorHooks = unavailableHookEnvironments(
+                expect.frontendErrorHooks,
+                update.frontendErrorHooks,
+            )
             unified.compareAndSetBackend(snapshot, update) { current, proposed ->
                 try {
                     validateMcpConfigurationUpdate(current.mcpServers, proposed.mcpServers) { id ->
@@ -103,6 +106,11 @@ internal class CloudSettingsEdits(
                         )
                     }
                     validateHookEnvironmentsUpdate(current.hooks, proposed.hooks, unavailableHooks)
+                    validateHookEnvironmentsUpdate(
+                        current.frontendErrorHooks,
+                        proposed.frontendErrorHooks,
+                        unavailableFrontendErrorHooks,
+                    )
                 } catch (failure: IllegalArgumentException) {
                     if (failure.cause is GlobalOperationRejected) throw failure
                     // This block is only the pure validator, not a store write or MCP reconnect.
@@ -112,15 +120,6 @@ internal class CloudSettingsEdits(
                 }
             }
         }
-
-    suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings): Boolean {
-        val snapshot = unified.current
-        if (snapshot.frontend != expect) return false
-        val unavailableHooks = unavailableHookEnvironments(expect.hooks, update.hooks)
-        return unified.compareAndSetFrontend(snapshot, update) { current, proposed ->
-            validateHookEnvironmentsUpdate(current.hooks, proposed.hooks, unavailableHooks)
-        }
-    }
 
     /**
      * Resolve durable inventory without holding the settings mutex across database IO.

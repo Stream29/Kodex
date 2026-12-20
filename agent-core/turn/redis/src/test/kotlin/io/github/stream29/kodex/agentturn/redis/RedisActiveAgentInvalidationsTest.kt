@@ -10,6 +10,8 @@ import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
+import io.lettuce.core.Limit
+import io.lettuce.core.Range
 import io.lettuce.core.RedisURI
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
@@ -45,11 +47,54 @@ private suspend fun withRedisTurns(block: suspend (RedisTurnStoreHandle, (Long) 
     }
 }
 
+private suspend fun withRedisTurnsAndWakeups(
+    block: suspend (RedisTurnStoreHandle, (Long) -> Unit, suspend () -> List<AgentId>) -> Unit,
+) {
+    val prefix = "test:active-turns:${UUID.randomUUID()}"
+    val wakeupStreamKey = "$prefix:wakeups"
+    var now = 1_000_000L
+    var seenWakeups = 0
+    SharedRedisClient.open(RedisConnectionConfig(checkNotNull(redisUrl))).use { client ->
+        val commands = client.connectStrings().async()
+        try {
+            RedisTurnStore(client, prefix, wakeupStreamKey, nowMs = { now }).use { store ->
+                block(store, { now += it }) {
+                    val all = commands.xrange(wakeupStreamKey, Range.unbounded(), Limit.from(128)).awaitRedisCancellable()
+                    val fresh = all.drop(seenWakeups).map { AgentId(it.body.getValue("agent_id").toInt()) }
+                    seenWakeups = all.size
+                    fresh
+                }
+            }
+        } finally {
+            val keys = commands.keys("$prefix:*").awaitRedisCancellable()
+            if (keys.isNotEmpty()) commands.del(*keys.toTypedArray()).awaitRedisCancellable()
+        }
+    }
+}
+
 val redisActiveAgentInvalidationsTest by testSuite(
     testConfig = if (redisUrl == null) TestConfig.disable() else TestConfig.testScope(isEnabled = false),
 ) {
     test("cancellation survives expiry and worker takeover") {
         withRedisTurns { store, advance, _ -> TurnStoreContractTests.testStoppedWatchdogAndReadmission(store, advance) }
+    }
+
+    test("parked stop lease validates prefix and rejects contention from active lease, queue, retained state or claim") {
+        withRedisTurns { store, advance, _ ->
+            TurnStoreContractTests.testParkedStopLeaseAcquisitionAndContention(store, advance)
+        }
+    }
+
+    test("parked stop lease rejects concurrent signalCancel and wakes queued controls on release") {
+        withRedisTurnsAndWakeups { store, advance, consumeWakeups ->
+            TurnStoreContractTests.testParkedStopLeaseRejectsSignalCancelAndReleases(store, advance, consumeWakeups)
+        }
+    }
+
+    test("expired parked stop lease disarms when idle and wakes queued work without Cancelling") {
+        withRedisTurnsAndWakeups { store, advance, consumeWakeups ->
+            TurnStoreContractTests.testParkedStopLeaseExpiryWatchdogCleanup(store, advance, consumeWakeups)
+        }
     }
 
     test("head ordering preserves adjacent Long values") {

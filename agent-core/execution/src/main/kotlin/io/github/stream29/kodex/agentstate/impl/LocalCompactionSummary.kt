@@ -1,18 +1,16 @@
 package io.github.stream29.kodex.agentstate.impl
 
-import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
-
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toResponseHistoryItems
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
@@ -55,10 +53,8 @@ internal fun estimateLocalSummaryTokens(items: List<ResponseItem.HistoryItem>): 
 private val summaryOverhead = estimateLocalSummaryTokens(emptyList())
 
 /**
- * Reads plaintext commits suitable for cross-provider / cross-runner handoff summarization.
- *
- * Native checkpoints and history-read instructions are not plaintext summaries. Backtrack
- * to a readable checkpoint and include the suffix after its logical boundary exactly once.
+ * Reads commits from the current active model window (starting from the latest [CompactionPoint])
+ * for local compaction summarization and handoff projection.
  */
 public suspend fun readPlaintextCommitsForHandoff(
     storage: KodexAgentStorage,
@@ -74,13 +70,7 @@ internal suspend fun readPlaintextCommitsForHandoff(
     expectedRevertClock: RevertClock,
 ): List<AgentCommit> {
     if (atIndex <= 0L) return emptyList()
-    val window = storage.modelWindowAt(atIndex, expectedRevertClock)
-    if (window.firstOrNull()?.commit !is CompactionPoint.Native && window.firstOrNull()?.commit !is CompactionPoint.Handoff) {
-        return window.map { it.commit }
-    }
-    val rows = storage.getCommitsIn(1L..atIndex, CommitType.IndexCommitTypes + CommitType.WorkCommitTypes, expectedRevertClock)
-    val start = rows.indexOfLast { it.commit is CompactionPoint.Summary }.coerceAtLeast(0)
-    return rows.drop(start).map { it.commit }.filterNot { it is CompactionPoint.Native || it is CompactionPoint.Handoff }
+    return storage.modelWindowAt(atIndex, expectedRevertClock).map { it.commit }
 }
 
 /**
@@ -89,8 +79,12 @@ internal suspend fun readPlaintextCommitsForHandoff(
  */
 public fun projectPlaintextHistoryForCompaction(
     commits: List<AgentCommit>,
+    agentId: AgentId? = null,
+    revertClock: Long = 0L,
 ): List<ResponseItem.HistoryItem> =
     ModelHistoryProjection(
+        agentId = agentId,
+        revertClock = revertClock,
         includeEncryptedReasoning = false,
         includeNativeCompaction = false,
     ).project(commits.withoutStructuredProgress())
@@ -105,6 +99,11 @@ internal fun List<AgentCommit>.withoutStructuredProgress(): List<AgentCommit> = 
         is CompactionPoint.Native -> commit.copy(retainedItems = commit.retainedItems.filterNot {
             it is IndexEvent.NoSteer.ProgressNote || it is IndexEvent.NoSteer.PlanUpdate
         })
+        is CompactionPoint.Handoff -> commit.copy(retainedItems = commit.retainedItems.filterNot {
+            it is IndexEvent.NoSteer.ProgressNote || it is IndexEvent.NoSteer.PlanUpdate
+        })
+        is CompactionPoint.Pruned -> commit.copy(items = commit.items.withoutStructuredProgress())
+        is CompactionPoint.Repaired -> commit.copy(items = commit.items.withoutStructuredProgress())
         else -> commit
     }
 }

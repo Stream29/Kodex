@@ -1,3 +1,5 @@
+@file:OptIn(org.jetbrains.kotlin.gradle.ExperimentalWasmDsl::class)
+
 plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
@@ -7,9 +9,20 @@ plugins {
 }
 
 kotlin {
+    wasmJs {
+        browser {
+            testTask {
+                useKarma {
+                    useChromeHeadless()
+                    useConfigDirectory(projectDir.resolve("src/wasmJsTest/karma.config.d"))
+                }
+            }
+        }
+    }
     sourceSets {
         commonMain.dependencies { implementation(libs.kotlinx.coroutines.core) }
         wasmJsMain.dependencies { implementation(libs.kotlinx.serialization.json) }
+        commonTest.dependencies { implementation(libs.kotlinx.coroutines.test) }
     }
 }
 
@@ -36,4 +49,8 @@ configurations.create("sqliteWebAssetsElements") {
     isCanBeConsumed = true
     isCanBeResolved = false
     outgoing.artifact(layout.buildDirectory.dir("sqlite/web")) { builtBy(webAssets) }
+}
+
+tasks.named("wasmJsBrowserTest") {
+    inputs.files(webAssets)
 }

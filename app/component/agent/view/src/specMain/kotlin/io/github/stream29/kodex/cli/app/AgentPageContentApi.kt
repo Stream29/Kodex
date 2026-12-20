@@ -30,6 +30,7 @@ public data class AgentPageMeasureInputs(
     public val coreSync: AgentCoreSyncState = AgentCoreSyncState.Ready,
     public val providerSelectionRequired: Boolean = false,
     public val timelineCommandInProgress: Boolean = false,
+    public val canStopParked: Boolean = false,
 ) {
     init {
         require(pendingToolPanelCount >= 0)

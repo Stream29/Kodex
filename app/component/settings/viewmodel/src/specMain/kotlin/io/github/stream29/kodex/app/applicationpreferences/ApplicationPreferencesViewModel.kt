@@ -32,7 +32,15 @@ public interface ApplicationPreferencesDependencies {
      * @throws Exception Unexpected queue admission failure.
      */
     public fun setNewLineKey(newLineKey: NewLineKey)
+    /**
+     * Optional host-injected action to clear all local browser storage (Device + Backend).
+     * Null on hosts without browser-local storage (such as TUI).
+     */
+    public val clearLocalBrowserData: (suspend () -> Unit)?
+        get() = null
     public fun reportFailure(failure: Throwable): Unit
+    /** Clears all local browser storage via the optional host callback; no-op when unsupported, busy, or closed. */
+    public fun clearLocalBrowserData(): Unit = Unit
     public fun dismissFailure(): Unit
 }
 
@@ -49,6 +57,10 @@ public data class ApplicationPreferencesState(
     public val rightWidth: Int,
     public val newLineKey: NewLineKey,
     public val closed: Boolean = false,
+    public val canClearLocalBrowserData: Boolean = false,
+    public val clearingLocalBrowserData: Boolean = false,
+    public val clearLocalBrowserDataError: String? = null,
+    public val clearLocalBrowserDataCompleted: Boolean = false,
 ) {
     public val submitKey: SubmitKey get() = newLineKey.submitKey
 }
@@ -80,6 +92,8 @@ public interface ApplicationPreferencesViewModel : AutoCloseable {
      * @throws kotlinx.coroutines.CancellationException Admission was cancelled.
      */
     public fun setSubmitKey(submitKey: SubmitKey): Unit
+    /** Clears all local browser storage via the optional host callback; no-op when unsupported, busy, or closed. */
+    public fun clearLocalBrowserData(): Unit = Unit
     public fun dismissFailure(): Unit
     public override fun close(): Unit
 }

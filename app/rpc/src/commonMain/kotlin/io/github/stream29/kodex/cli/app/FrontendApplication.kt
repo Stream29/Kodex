@@ -35,8 +35,20 @@ public actual suspend fun <R> withFrontendApplication(
     workingDirectory: String,
     applicationWidth: Int?,
     backendUrl: String?,
+    initialSidebarSeed: SidebarLocalSeed?,
+    initialWorkspaceSeed: WorkspaceLocalSeed?,
+    clearLocalBrowserData: (suspend () -> Unit)?,
     render: suspend CoroutineScope.(KodexApplication) -> R,
-): R = assembleFrontendApplication(services, workingDirectory, applicationWidth, backendUrl, render)
+): R = assembleFrontendApplication(
+    services,
+    workingDirectory,
+    applicationWidth,
+    backendUrl,
+    initialSidebarSeed,
+    initialWorkspaceSeed,
+    clearLocalBrowserData,
+    render,
+)
 
 @OptIn(ExperimentalCoroutinesApi::class)
 public actual fun httpFrontendServices(
@@ -130,6 +142,7 @@ public actual fun httpFrontendServices(
             },
             turnErrors = liveErrors,
             environmentFilesPort = environmentFiles?.invoke(global, observer),
+            recentDirectories = domains.recentDirectories,
         )
     }
 
@@ -203,6 +216,9 @@ private suspend fun <R> assembleFrontendApplication(
     cwd: String,
     applicationWidth: Int?,
     backendUrl: String?,
+    initialSidebarSeed: SidebarLocalSeed?,
+    initialWorkspaceSeed: WorkspaceLocalSeed?,
+    clearLocalBrowserData: (suspend () -> Unit)?,
     render: suspend CoroutineScope.(KodexApplication) -> R,
 ): R = coroutineScope {
     val owner = SupervisorJob(coroutineContext[Job])
@@ -236,8 +252,16 @@ private suspend fun <R> assembleFrontendApplication(
     })
     try {
         val binding = services.open(FrontendApplicationContext(
-            supervisedScope, cwd, applicationWidth, backendUrl, reportUnhandledError,
-            authenticationExpired.asStateFlow(), onAuthExpired,
+            scope = supervisedScope,
+            workingDirectory = cwd,
+            applicationWidth = applicationWidth,
+            backendUrl = backendUrl,
+            initialSidebarSeed = initialSidebarSeed,
+            initialWorkspaceSeed = initialWorkspaceSeed,
+            clearLocalBrowserData = clearLocalBrowserData,
+            reportUnhandledError = reportUnhandledError,
+            authenticationExpired = authenticationExpired.asStateFlow(),
+            onAuthExpired = onAuthExpired,
             onSubscriptionFailure = { name, error ->
                 ApplicationLogger.warn(error) { "$name updates interrupted; reconnecting." }
             },
@@ -256,6 +280,8 @@ private suspend fun <R> assembleFrontendApplication(
             turnErrors = binding.turnErrors,
             toastHost = toasts,
             environmentFilesPort = binding.environmentFilesPort,
+            recentDirectories = binding.recentDirectories,
+            initialWorkspaceSeed = initialWorkspaceSeed,
         )
         application = root
         supervisedScope.launch(start = CoroutineStart.UNDISPATCHED) {

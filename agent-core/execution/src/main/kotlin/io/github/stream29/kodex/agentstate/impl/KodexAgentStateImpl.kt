@@ -15,6 +15,7 @@ import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstate.contract.canCompact
+import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -25,6 +26,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -86,7 +89,55 @@ public suspend fun ProviderHost.switchLlm(
     targetCodec: SwitchCodec,
     commitPreparation: SwitchCommitPreparation? = null,
 ): SwitchLlmResult = try {
-    switchAt(ownedFrontier(), request, targetCodec, commitPreparation)
+    switchAt(
+        frontier = ownedFrontier(),
+        request = request,
+        targetCodec = targetCodec,
+        commitPreparation = commitPreparation,
+        frozenPending = emptyList(),
+        settled = emptyList(),
+    )
+} catch (failure: RevertClockMismatchException) {
+    SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged, openAiFailureSummary(failure))
+} catch (failure: MainTrackFrontierMismatchException) {
+    if (failure.isProviderWriteOwnershipLost()) throw failure
+    SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged, openAiFailureSummary(failure))
+} catch (failure: ProviderUnavailableException) {
+    SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable, openAiFailureSummary(failure))
+}
+
+/**
+ * Validates replay at a caller-frozen [frozenFrontier], optionally atomically settling
+ * [frozenPending] (which must consist solely of [PendingAwaitRecord]s) with [settled]
+ * in the same commit group as the settings switch.
+ */
+public suspend fun ProviderHost.switchLlm(
+    frozenFrontier: MainTrackFrontier,
+    request: SwitchLlmRequest,
+    targetCodec: SwitchCodec,
+    commitPreparation: SwitchCommitPreparation? = null,
+    frozenPending: List<PendingRecord> = emptyList(),
+    settled: List<AgentCommit.CompletedTool> = emptyList(),
+): SwitchLlmResult = try {
+    val actual = ownedFrontier()
+    if (actual != frozenFrontier) {
+        if (actual.turnClock != frozenFrontier.turnClock) {
+            throw MainTrackFrontierMismatchException(frozenFrontier.turnClock, frozenFrontier.mainTrackIndex, actual)
+        }
+        SwitchLlmResult.Rejected(
+            SwitchLlmRejection.FrontierChanged,
+            "Main-track frontier mismatch: expected $frozenFrontier, actual $actual.",
+        )
+    } else {
+        switchAt(
+            frontier = frozenFrontier,
+            request = request,
+            targetCodec = targetCodec,
+            commitPreparation = commitPreparation,
+            frozenPending = frozenPending,
+            settled = settled,
+        )
+    }
 } catch (failure: RevertClockMismatchException) {
     SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged, openAiFailureSummary(failure))
 } catch (failure: MainTrackFrontierMismatchException) {
@@ -101,6 +152,8 @@ private suspend fun ProviderHost.switchAt(
     request: SwitchLlmRequest,
     targetCodec: SwitchCodec,
     commitPreparation: SwitchCommitPreparation?,
+    frozenPending: List<PendingRecord>,
+    settled: List<AgentCommit.CompletedTool>,
 ): SwitchLlmResult {
     val index = frontier.mainTrackIndex
     val revertClock = frontier.revertClock
@@ -123,15 +176,29 @@ private suspend fun ProviderHost.switchAt(
     if (replayThrough < index) {
         throw MainTrackFrontierMismatchException(frontier.turnClock, index, frontier)
     }
-    val pending: List<PendingRecord> = when (val phase = storage.getStateAt(revertClock, index)) {
-        is AgentState.ToolPending -> phase.events
-        is AgentState.AwaitPending -> phase.events
-        else -> emptyList()
-    }
-    if (pending.isNotEmpty()) {
-        return SwitchLlmResult.Rejected(
-            SwitchLlmRejection.InvalidState, "Cannot change execution configuration while tools or awaits are pending.",
-        )
+    val currentPending = storage.getStateAndPendingAt(revertClock, index).pending
+    if (frozenPending.isEmpty()) {
+        require(settled.isEmpty()) { "Settled commits require non-empty frozenPending." }
+        if (currentPending.isNotEmpty()) {
+            return SwitchLlmResult.Rejected(
+                SwitchLlmRejection.InvalidState, "Cannot change execution configuration while tools or awaits are pending.",
+            )
+        }
+    } else {
+        if (frozenPending.any { it !is PendingAwaitRecord }) {
+            return SwitchLlmResult.Rejected(
+                SwitchLlmRejection.InvalidState, "Cannot change execution configuration while ordinary tools are pending.",
+            )
+        }
+        require(settled.size == frozenPending.size) {
+            "Expected ${frozenPending.size} settled await commits, got ${settled.size}."
+        }
+        if (currentPending != frozenPending) {
+            return SwitchLlmResult.Rejected(
+                SwitchLlmRejection.FrontierChanged,
+                "Pending awaits changed before execution switch commit.",
+            )
+        }
     }
     val target = source.copy(
         cwd = request.cwd,
@@ -146,11 +213,21 @@ private suspend fun ProviderHost.switchAt(
     val through = storage.getLastCommitsIn(replayThrough..replayThrough, limit = 1, expectedRevertClock = revertClock).last().position
     val window = if (target.runner is AgentRunnerSettings.Acp) emptyList() else
         storage.modelWindowAt(replayThrough, revertClock).map { it.commit }.flatMap { it.expandWindow() }
-    val selected = targetCodec.switchCommits(source, target, window, through, active, request.resume)
+    val prospectiveWindow = if (settled.isEmpty() || target.runner is AgentRunnerSettings.Acp) {
+        window
+    } else {
+        window + settled
+    }
+    val selected = targetCodec.switchCommits(source, target, prospectiveWindow, through, active, request.resume)
     val selectedReuse = selected.none { it is Continuation.Invalid }
     val compacted = selected.any { it is CompactionPoint }
     val next = if (compacted) target.nextContextWindow() else target
-    val commits = listOf(next) + selected.drop(1)
+    val switchCommits = listOf(next) + selected.drop(1)
+    val commits = if (frozenPending.isNotEmpty()) {
+        listOf(Snapshot.PendingTools(emptyList())) + settled + switchCommits
+    } else {
+        switchCommits
+    }
     var onCommitFailed: (suspend (Boolean) -> Unit)? = null
     if (commitPreparation != null) {
         when (val prep = commitPreparation.beforeCommit(source, next, active, selectedReuse)) {
@@ -160,8 +237,9 @@ private suspend fun ProviderHost.switchAt(
         }
     }
 
+    val expectedPendingForCommit = frozenPending.takeIf { it.isNotEmpty() }
     val commitIndex = try {
-        commit(frontier, commits, replayThrough = replayThrough)
+        commit(frontier, commits, replayThrough = replayThrough, expectedPending = expectedPendingForCommit)
     } catch (failure: Throwable) {
         val outcomeUnknown = failure !is RevertClockMismatchException &&
             failure !is MainTrackFrontierMismatchException

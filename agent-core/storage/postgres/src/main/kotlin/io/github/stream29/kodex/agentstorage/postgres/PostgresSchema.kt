@@ -3,6 +3,10 @@ package io.github.stream29.kodex.agentstorage.postgres
 import io.github.stream29.kodex.eventbus.postgres.quotePostgresIdentifier
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.scheduler.postgres.scheduledJobsDdl
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import java.sql.Connection
 // The same catalog contract drives fresh-schema detection, validation and private-table grants.
 private val CloudColumns = mapOf(
@@ -40,7 +44,7 @@ private val CloudColumns = mapOf(
         "generation:int8!", "created_at:timestamptz!", "updated_at:timestamptz!",
     ),
     "cloud_settings" to arrayOf(
-        "singleton_key:int4!", "backend_json:text!", "frontend_json:text!", "updated_at:timestamptz!", "revision:int8!",
+        "singleton_key:int4!", "backend_json:text!", "updated_at:timestamptz!", "revision:int8!",
     ),
     "cloud_oauth_attempts" to arrayOf(
         "attempt_id:text!", "state:text", "target_json:text!", "context_json:text!", "status:text!", "result_json:text",
@@ -232,8 +236,93 @@ public fun initializeKodexPostgresSchema(database: PostgresDatabase) {
     }
 }
 
-/** Initializes a fresh core schema or validates the existing layout without migrating it. */
+/**
+ * Folds legacy `cloud_settings.frontend_json` (`newLineKey` and `hooks` -> `frontendErrorHooks`,
+ * discarding `sidebars`) into `backend_json` without overwriting fields already explicitly present
+ * in `backend_json`. Returns the updated `backend_json` string, or `null` when no field changed.
+ */
+public fun foldLegacyFrontendSettingsJson(backendRaw: String, frontendRaw: String): String? {
+    val backendObj = Json.parseToJsonElement(backendRaw) as? JsonObject
+        ?: throw IllegalArgumentException("Invalid cloud_settings.backend_json: expected JSON object.")
+    val frontendObj = Json.parseToJsonElement(frontendRaw) as? JsonObject
+        ?: throw IllegalArgumentException("Invalid cloud_settings.frontend_json: expected JSON object.")
+    val legacyNewLineKey = frontendObj["newLineKey"]?.takeUnless { it is JsonNull }
+    val legacyHooks = frontendObj["hooks"]?.takeUnless { it is JsonNull }
+    var changed = false
+    val merged = buildJsonObject {
+        for ((key, value) in backendObj) {
+            put(key, value)
+        }
+        if ("newLineKey" !in backendObj && legacyNewLineKey != null) {
+            put("newLineKey", legacyNewLineKey)
+            changed = true
+        }
+        if ("frontendErrorHooks" !in backendObj && legacyHooks != null) {
+            put("frontendErrorHooks", legacyHooks)
+            changed = true
+        }
+    }
+    return if (changed) merged.toString() else null
+}
+
+/**
+ * Idempotently migrates legacy `cloud_settings.frontend_json` into `cloud_settings.backend_json`:
+ * reads and folds the singleton row inside one transaction, commits, and then drops the legacy
+ * `frontend_json` column. Returns `true` when the column was present and migrated, or `false`
+ * when already absent.
+ */
+public fun migrateCloudSettingsFrontendColumn(database: PostgresDatabase): Boolean {
+    val migrated = database.transaction {
+        foldLegacyFrontendColumnInTransaction(connection.connection as Connection, database.config.schema)
+    }
+    if (!migrated) return false
+    database.transaction {
+        val jdbc = connection.connection as Connection
+        val catalog = PostgresSchemaCatalog(jdbc, database.config.schema)
+        if (catalog.hasColumn("cloud_settings", "frontend_json")) {
+            val s = quotePostgresIdentifier(catalog.schema)
+            jdbc.createStatement().use { stmt ->
+                stmt.execute("ALTER TABLE $s.cloud_settings DROP COLUMN IF EXISTS frontend_json")
+            }
+        }
+    }
+    return true
+}
+
+private fun foldLegacyFrontendColumnInTransaction(connection: Connection, targetSchema: String?): Boolean {
+    val initialCatalog = PostgresSchemaCatalog(connection, targetSchema)
+    if (!initialCatalog.hasColumn("cloud_settings", "frontend_json")) return false
+    val s = quotePostgresIdentifier(initialCatalog.schema)
+    connection.createStatement().use { stmt ->
+        stmt.execute("LOCK TABLE $s.cloud_settings IN SHARE ROW EXCLUSIVE MODE")
+    }
+    val lockedCatalog = PostgresSchemaCatalog(connection, initialCatalog.schema)
+    if (!lockedCatalog.hasColumn("cloud_settings", "frontend_json")) return false
+    var mergedBackend: String? = null
+    connection.createStatement().use { stmt ->
+        stmt.executeQuery(
+            "SELECT backend_json, frontend_json FROM $s.cloud_settings WHERE singleton_key = 1 FOR UPDATE",
+        ).use { rs ->
+            if (rs.next()) {
+                mergedBackend = foldLegacyFrontendSettingsJson(rs.getString(1), rs.getString(2))
+            }
+        }
+    }
+    val updated = mergedBackend
+    if (updated != null) {
+        connection.prepareStatement(
+            "UPDATE $s.cloud_settings SET backend_json = ?, updated_at = now() WHERE singleton_key = 1",
+        ).use { stmt ->
+            stmt.setString(1, updated)
+            stmt.executeUpdate()
+        }
+    }
+    return true
+}
+
+/** Initializes a fresh core schema or validates the existing layout, folding legacy `frontend_json` if present. */
 public fun ensureKodexPostgresSchema(database: PostgresDatabase) {
+    migrateCloudSettingsFrontendColumn(database)
     database.transaction {
         ensureCoreSchema(connection.connection as Connection, database.config.schema, initializeOnly = false)
     }
@@ -265,6 +354,14 @@ private fun ensureCoreSchema(connection: Connection, targetSchema: String?, init
         val ddl = coreDdlForSchema(catalog.schema)
         connection.createStatement().use { stmt -> ddl.forEach { stmt.execute(it) } }
         catalog = PostgresSchemaCatalog(connection, catalog.schema)
+    } else if (!initializeOnly && catalog.hasColumn("cloud_settings", "frontend_json")) {
+        if (foldLegacyFrontendColumnInTransaction(connection, catalog.schema)) {
+            val s = quotePostgresIdentifier(catalog.schema)
+            connection.createStatement().use { stmt ->
+                stmt.execute("ALTER TABLE $s.cloud_settings DROP COLUMN IF EXISTS frontend_json")
+            }
+            catalog = PostgresSchemaCatalog(connection, catalog.schema)
+        }
     }
     requireCoreSchema(connection, catalog)
 }

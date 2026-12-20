@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -25,6 +26,7 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
+import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentTurnError
@@ -57,7 +59,7 @@ import kotlin.time.Instant
 
 internal interface SessionBindingActions {
     suspend fun resume()
-    suspend fun stop()
+    suspend fun stop(request: AgentControlStopRequest): StopResult
     fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame>
     suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef)
     suspend fun forkHistory(untilExclusive: Long, selectedCacheNonce: Long): AgentId
@@ -140,7 +142,12 @@ internal class RpcSessionBinding private constructor(
     suspend fun submit(content: List<ContentItem>): Unit =
         command { agent.submit(content) }
     suspend fun resume(): Unit = command { actions.resume() }
-    suspend fun stop(): Unit = command { actions.stop() }
+    fun captureStopTarget(): AgentControlStopRequest? = agent.captureStopTarget()
+    suspend fun stop(request: AgentControlStopRequest): StopResult = command { actions.stop(request) }
+    suspend fun stop(): StopResult = command {
+        val request = captureStopTarget() ?: return@command StopResult.NoActiveWork
+        actions.stop(request)
+    }
     fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> = flow {
         command(requiresCore = false) { actions.followEnvironmentTerminalOutput(ref, offset).collect { emit(it) } }
     }
@@ -241,7 +248,7 @@ internal class RpcSessionBinding private constructor(
             }
             val actions = object : SessionBindingActions {
                 override suspend fun resume() = httpBinding.resume()
-                override suspend fun stop() = httpBinding.stop()
+                override suspend fun stop(request: AgentControlStopRequest): StopResult = httpBinding.stop(request)
                 override fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong) =
                     global.followEnvironmentTerminalOutput(ref, offset)
                 override suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef) =

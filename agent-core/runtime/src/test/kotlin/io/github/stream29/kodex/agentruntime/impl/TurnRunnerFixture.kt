@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
+import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
@@ -72,6 +73,9 @@ internal fun runtimeForTest(
     client: OpenAiClient,
     provider: AgentLlmProvider,
     bridges: AcpBridgeRegistry? = null,
+    executionReconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
+    tools: List<Tool> = emptyList(),
+    spawnTerminalClient: SpawnTerminalClient = NoopSpawnTerminalClient,
 ) = buildMasterAgentRuntime(
     storage = storage,
     dependencies = KodexAgentDependencies(
@@ -79,10 +83,11 @@ internal fun runtimeForTest(
         client = client,
         modelCatalog = catalog,
         contextSettings = TestAgentContextSettings,
-        toolSetFactory = { _, _, _ -> emptyList<Tool>() to NoopSpawnTerminalClient },
+        toolSetFactory = { _, _, _ -> tools to spawnTerminalClient },
     ),
     turnStore = store,
     acpBridgeRegistry = bridges,
+    executionReconfigureHooks = executionReconfigureHooks,
     responsesProvider = provider,
 )
 

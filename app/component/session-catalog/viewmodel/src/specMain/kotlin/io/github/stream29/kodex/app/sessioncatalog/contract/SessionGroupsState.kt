@@ -54,6 +54,30 @@ public data class SessionGroupFocus(public val key: SessionGroupKey?, public val
 
 public data class SessionGroupRows(public val entries: List<SessionCatalogRow>, public val hiddenCount: Int)
 
+/**
+ * Host-local persisted manual fold overrides for the Sessions sidebar.
+ * Intentionally excludes auto-expansion results, `showArchived`, `showScheduled`, search terms,
+ * and `pageLimits`.
+ */
+public data class SessionCatalogManualFolds(
+    public val manualEnvironmentExpansion: Map<String, Boolean> = emptyMap(),
+    public val manualExpansion: Map<SessionGroupKey, Boolean> = emptyMap(),
+) {
+    public val isEmpty: Boolean
+        get() = manualEnvironmentExpansion.isEmpty() && manualExpansion.isEmpty()
+}
+
+/**
+ * Host-local persisted manual environment fold overrides for the Tasks sidebar.
+ * Intentionally excludes `showArchived`, `showScheduled`, `idleLimit`, and `hiddenIdleCount`.
+ */
+public data class TasksCatalogManualFolds(
+    public val manualEnvironmentExpansion: Map<TaskEnvironmentKey, Boolean> = emptyMap(),
+) {
+    public val isEmpty: Boolean
+        get() = manualEnvironmentExpansion.isEmpty()
+}
+
 /** Null groups means initial loading. Local choices survive panel unmount. */
 public data class SessionGroupsState(
     public val groups: List<UnifiedSessionGroupSummary>? = null,

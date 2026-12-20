@@ -3,7 +3,6 @@ package io.github.stream29.kodex.app.backend.persistence
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.provider.ToolRoutingConfigPort
 import io.github.stream29.kodex.rpc.models.BackendSettings
-import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import kotlin.time.Duration.Companion.seconds
@@ -43,9 +42,7 @@ public class PostgresUnifiedSettingsStore private constructor(
     private var snapshot = initial
     public val current: UnifiedSettings get() = snapshot
     private val backendProjection = MutableStateFlow(initial.backend)
-    private val frontendProjection = MutableStateFlow(initial.frontend)
     override val settings: StateFlow<BackendSettings> = backendProjection.asStateFlow()
-    public val frontendSettings: StateFlow<CliFrontendSettings> = frontendProjection.asStateFlow()
 
     public suspend fun observeRevisions() {
         persistence.revisions.collect { revision ->
@@ -73,10 +70,9 @@ public class PostgresUnifiedSettingsStore private constructor(
     }
 
     private fun publish(value: UnifiedSettings) {
-        validateFrontend(value.frontend)
+        validateFrontendErrorHooks(value.backend)
         snapshot = value
         backendProjection.value = value.backend
-        frontendProjection.value = value.frontend
     }
 
     private suspend fun synchronize() {
@@ -90,6 +86,7 @@ public class PostgresUnifiedSettingsStore private constructor(
         synchronize()
         repeat(3) {
             val next = transform(snapshot.backend)
+            validateFrontendErrorHooks(next)
             if (next == snapshot.backend || persist(snapshot.copy(backend = next))) return@withLock next
         }
         error("Settings changed during all three merge attempts.")
@@ -111,26 +108,8 @@ public class PostgresUnifiedSettingsStore private constructor(
         update: BackendSettings,
         validate: (BackendSettings, BackendSettings) -> Unit = { _, _ -> },
     ): Boolean = compareAndSet(expect, expect.copy(backend = update)) {
+        validateFrontendErrorHooks(update)
         validate(expect.backend, update)
-    }
-
-    public suspend fun compareAndSetFrontend(
-        expect: CliFrontendSettings,
-        update: CliFrontendSettings,
-        validate: (CliFrontendSettings, CliFrontendSettings) -> Unit = { _, _ -> },
-    ): Boolean {
-        val old = snapshot
-        if (old.frontend != expect) return false
-        return compareAndSetFrontend(old, update, validate)
-    }
-
-    public suspend fun compareAndSetFrontend(
-        expect: UnifiedSettings,
-        update: CliFrontendSettings,
-        validate: (CliFrontendSettings, CliFrontendSettings) -> Unit = { _, _ -> },
-    ): Boolean = compareAndSet(expect, expect.copy(frontend = update)) {
-        validateFrontend(update)
-        validate(expect.frontend, update)
     }
 
     private suspend fun compareAndSet(
@@ -163,31 +142,45 @@ public class PostgresUnifiedSettingsStore private constructor(
             redis: SharedRedisClient,
             namespace: String,
             defaults: BackendSettings,
-        ): PostgresUnifiedSettingsStore = open(SettingsRows(database, redis, namespace), defaults)
+        ): PostgresUnifiedSettingsStore = open(database, defaults, redis, namespace)
+
+        internal suspend fun open(
+            database: PostgresDatabase,
+            defaults: BackendSettings,
+            redis: SharedRedisClient? = null,
+            namespace: String = "",
+        ): PostgresUnifiedSettingsStore {
+            val rows = SettingsRows(database, redis, namespace)
+            rows.migrateLegacyFrontendColumnIfNeeded()
+            return open(rows, defaults)
+        }
 
         internal suspend fun open(
             persistence: UnifiedSettingsPersistence,
             defaults: BackendSettings,
         ): PostgresUnifiedSettingsStore {
-            val initialDefaults = UnifiedSettings(defaults, CliFrontendSettings())
+            validateFrontendErrorHooks(defaults)
+            val initialDefaults = UnifiedSettings(defaults)
             val loaded = persistence.load(initialDefaults)
-            validateFrontend(loaded.frontend)
+            validateFrontendErrorHooks(loaded.backend)
             return PostgresUnifiedSettingsStore(initialDefaults, loaded, persistence)
         }
     }
 }
 
-private fun validateFrontend(value: CliFrontendSettings) {
-    if (value.hooks.any { it.types != setOf(NotificationHookType.StopUnhandledError) }) {
-        throw IllegalArgumentException("Frontend Hooks may only select local errors.", InvalidFrontendSettings())
+private fun validateFrontendErrorHooks(value: BackendSettings) {
+    if (value.frontendErrorHooks.any { it.types != setOf(NotificationHookType.StopUnhandledError) }) {
+        throw IllegalArgumentException(
+            "Frontend Hooks may only select local errors.",
+            InvalidFrontendErrorHooks(),
+        )
     }
 }
 
-public class InvalidFrontendSettings internal constructor() : Exception()
+public class InvalidFrontendErrorHooks internal constructor() : Exception()
 
 /** Revision zero is reserved for defaults before the first durable write. */
 public data class UnifiedSettings(
     public val backend: BackendSettings,
-    public val frontend: CliFrontendSettings,
     public val revision: Long = 0L,
 )

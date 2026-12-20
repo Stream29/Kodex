@@ -5,9 +5,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
 import io.github.stream29.kodex.app.agent.contract.ComposerState
 import io.github.stream29.kodex.cli.agent.ActiveComposerMaximumRows
+import io.github.stream29.kodex.cli.components.buttonWidth
 import io.github.stream29.kodex.openai.OpenAiModelId
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -85,5 +87,13 @@ val agentPendingPanelBudgetTest by testSuite {
         val compact = measureAgentPage(inputs, columns = 100, rows = 8)
         assertTrue(compact.composerRows <= ActiveComposerMaximumRows, "compact=$compact")
         assertTrue(compact.historyRows >= 1, "History must remain visible on compact height: $compact")
+    }
+
+    test("parked stoppable AwaitPending reserves Stop button width in the status bar") {
+        assertEquals(emptyList(), agentStatusActionWidths(TurnState.NotActive, emptyList(), canStopParked = false))
+        assertEquals(
+            listOf(buttonWidth("Stop")),
+            agentStatusActionWidths(TurnState.NotActive, emptyList(), canStopParked = true),
+        )
     }
 }

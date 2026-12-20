@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.openai.client
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.openai.OpenAiFailureReason
 import io.github.stream29.kodex.openai.OpenAiFailureTermination
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
@@ -147,6 +148,124 @@ val openAiStreamingIdleAndFailureChannelTest by testSuite {
         }
     }
 
+    test("SSE HTTP 400 upstream_error wraps into OpenAiRetryableStreamException when retryServerErrors is enabled") {
+        for (body in listOf(
+            """{"error":{"code":"upstream_error","type":"upstream_error","message":"upstream_error"}}""",
+            """{"error":{"code":"upstream_error","message":"gateway failed"}}""",
+            """{"error":{"type":"upstream_error","message":"gateway failed"}}""",
+        )) {
+            val calls = AtomicInteger()
+            OpenAiClient(
+                config = OpenAiClientConfig(retry = OpenAiClientRetryConfig(retryServerErrors = true)),
+                transportObserver = null,
+                zstdSupport = ProcessOpenAiZstdSupport,
+                configureOkHttp = {
+                    addInterceptor { chain ->
+                        calls.incrementAndGet()
+                        testResponse(chain.request(), 400, body)
+                    }
+                },
+            ).use { client ->
+                val failure = assertFailsWith<OpenAiRetryableStreamException>(body) {
+                    withContext(Dispatchers.Default) {
+                        client.createResponse(
+                            streamModel, emptyList(), target = streamTarget,
+                            onResponseHeaders = { error("Rejected requests have no accepted headers") },
+                        ).collect()
+                    }
+                }
+                assertEquals(OpenAiFailureTermination.HttpError, failure.diagnostic.termination, body)
+                assertEquals(400, failure.diagnostic.httpStatus, body)
+                assertEquals(OpenAiFailureReason.ServerError, failure.diagnostic.reason, body)
+                assertTrue(
+                    failure.diagnostic.errorCode == "upstream_error" || failure.diagnostic.errorType == "upstream_error",
+                    body,
+                )
+                assertEquals(OpenAiRetryAfter.Delay(7.seconds), failure.retryAfter, body)
+                assertIs<OpenAiHttpStreamException>(failure.cause, body)
+                assertEquals(1, calls.get(), body)
+            }
+        }
+    }
+
+    test("SSE HTTP 400 upstream_error stays non-retryable when retryServerErrors is disabled") {
+        val calls = AtomicInteger()
+        OpenAiClient(
+            config = OpenAiClientConfig(retry = OpenAiClientRetryConfig(retryServerErrors = false)),
+            transportObserver = null,
+            zstdSupport = ProcessOpenAiZstdSupport,
+            configureOkHttp = {
+                addInterceptor { chain ->
+                    calls.incrementAndGet()
+                    testResponse(
+                        chain.request(),
+                        400,
+                        """{"error":{"code":"upstream_error","type":"upstream_error","message":"upstream_error"}}""",
+                    )
+                }
+            },
+        ).use { client ->
+            val failure = assertFailsWith<OpenAiHttpStreamException> {
+                withContext(Dispatchers.Default) {
+                    client.createResponse(
+                        streamModel, emptyList(), target = streamTarget,
+                        onResponseHeaders = { error("Rejected requests have no accepted headers") },
+                    ).collect()
+                }
+            }
+            assertEquals(400, failure.status)
+            assertEquals(OpenAiFailureReason.ServerError, failure.failureDiagnostic?.reason)
+            assertEquals("upstream_error", failure.failureDiagnostic?.errorCode)
+            assertEquals("upstream_error", failure.failureDiagnostic?.errorType)
+            assertEquals(1, calls.get())
+        }
+    }
+
+    test("SSE HTTP 400 non-upstream errors and bodyLimitExceeded stay non-retryable") {
+        val oversizedUpstreamBody =
+            """{"error":{"code":"upstream_error","type":"upstream_error","message":"${"a".repeat(MaxOpenAiErrorBodyBytes.toInt() + 64)}"}}"""
+        for ((label, body, expectBodyLimitExceeded) in listOf(
+            Triple(
+                "invalid_request_error",
+                """{"error":{"code":"invalid_request_error","type":"invalid_request_error","message":"bad request"}}""",
+                false,
+            ),
+            Triple(
+                "unknown_error",
+                """{"error":{"code":"unknown_error","type":"unknown_error","message":"unknown"}}""",
+                false,
+            ),
+            Triple("empty_body", "", false),
+            Triple("body_limit_exceeded", oversizedUpstreamBody, true),
+            Triple("message_only_upstream_error", """{"error":{"message":"upstream_error"}}""", false),
+        )) {
+            val calls = AtomicInteger()
+            OpenAiClient(
+                config = OpenAiClientConfig(retry = OpenAiClientRetryConfig(retryServerErrors = true)),
+                transportObserver = null,
+                zstdSupport = ProcessOpenAiZstdSupport,
+                configureOkHttp = {
+                    addInterceptor { chain ->
+                        calls.incrementAndGet()
+                        testResponse(chain.request(), 400, body)
+                    }
+                },
+            ).use { client ->
+                val failure = assertFailsWith<OpenAiHttpStreamException>(label) {
+                    withContext(Dispatchers.Default) {
+                        client.createResponse(
+                            streamModel, emptyList(), target = streamTarget,
+                            onResponseHeaders = { error("Rejected requests have no accepted headers") },
+                        ).collect()
+                    }
+                }
+                assertEquals(400, failure.status, label)
+                assertEquals(expectBodyLimitExceeded, failure.bodyLimitExceeded, label)
+                assertEquals(1, calls.get(), label)
+            }
+        }
+    }
+
     for (reason in listOf(
         "429", "closed_before_terminal", "transport_failure_after_send", "idle_timeout",
         "malformed_json", "unexpected_binary_frame",
@@ -203,7 +322,11 @@ val openAiStreamingIdleAndFailureChannelTest by testSuite {
     }
 }
 
-private fun testResponse(request: Request, code: Int): okhttp3.Response = okhttp3.Response.Builder()
+private fun testResponse(
+    request: Request,
+    code: Int,
+    body: String = """{"error":{"message":"busy"}}""",
+): okhttp3.Response = okhttp3.Response.Builder()
     .request(request)
     .protocol(Protocol.HTTP_1_1)
     .code(code)
@@ -212,7 +335,7 @@ private fun testResponse(request: Request, code: Int): okhttp3.Response = okhttp
     .header("Retry-After", "7")
     .header("x-oai-request-id", "oai-test")
     .header("cf-ray", "ray-test")
-    .body("""{"error":{"message":"busy"}}""".toResponseBody())
+    .body(body.toResponseBody())
     .build()
 
 private class ScriptedSocketFactory(private val reason: String) : WebSocket.Factory {

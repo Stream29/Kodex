@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
+import io.github.stream29.kodex.app.pathpicker.contract.createRecentDirectoriesRegistry
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
@@ -63,6 +64,9 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
             group.partitions.values.mapNotNull { it.latestUpdatedAt }.maxOrNull()?.toEpochMilliseconds()
                 ?: Long.MIN_VALUE
         }?.environmentId
+    val recentDirectories = createRecentDirectoriesRegistry(
+        initialByEnvironment = initialWorkspaceSeed?.recentDirectories.orEmpty(),
+    )
     return FrontendGlobalDomains(
         global = global,
         settings = settings,
@@ -74,17 +78,23 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
             val deps = object : DirectoryPickerDependencies {
                 override val browser = RpcDirectoryPickerBrowser(global, path, normalized)
             }
-            createDirectoryPickerViewModel(path, deps, scope, normalized, label)
+            createDirectoryPickerViewModel(path, deps, scope, normalized, label, recentDirectories)
         },
-        editSettings = { RpcGlobalEditor(settings, global, scope, startLogin) },
+        editSettings = { RpcGlobalEditor(settings, global, scope, startLogin, clearLocalBrowserData) },
         editAccess = { createAccessSettingsViewModel(RpcAccessSettingsDataSource { global }, scope, accessBackendUrl) },
         login = OpenAiLoginViewModelFactory { target ->
             createOpenAiLoginViewModel(OpenAiLoginDependencies { startLogin(OAuthTarget.OpenAi(target), scope) }, scope)
         },
-        newLineKey = settings.frontend.settings.projectState { it.newLineKey },
-        sidebarSettings = createSidebarSettingsViewModel(settings, scope, applicationWidth != null),
+        newLineKey = settings.settings.projectState { it.newLineKey },
+        sidebarSettings = createSidebarSettingsViewModel(
+            settings,
+            scope,
+            applicationWidth != null,
+            initialSidebarSeed,
+        ),
         recentEnvironment = recent.orEmpty(),
         catalogChanges = reads.unifiedSessionCatalogNonce(),
         sessionGroups = reads,
+        recentDirectories = recentDirectories,
     )
 }

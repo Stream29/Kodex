@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.workingdirectory
 
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
+import io.github.stream29.kodex.app.pathpicker.contract.RecentDirectoriesRegistry
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryDependencies
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
@@ -19,5 +20,6 @@ public expect fun createWorkspaceDirectoryViewModel(
     environments: StateFlow<List<EnvironmentDescriptor>>,
     canChangeEnvironment: Boolean,
     createPicker: (path: String, environmentId: String) -> DirectoryPickerViewModel,
+    recentDirectories: RecentDirectoriesRegistry? = null,
     onSelect: suspend (environmentId: String, directory: String) -> Unit,
 ): WorkspaceDirectoryViewModel

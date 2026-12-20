@@ -5,15 +5,10 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import kotlinx.serialization.json.JsonNull
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
 
-internal const val AgyColdAttachBudgetMs: Long = 45_000L
-internal val AgyColdAttachBudget: Duration = AgyColdAttachBudgetMs.milliseconds
-internal const val AgySessionNewRetryBackoffMs: Long = 100L
-internal val AgySessionNewRetryBackoff: Duration = AgySessionNewRetryBackoffMs.milliseconds
-internal const val AgySessionNewInternalErrorCode: String = "-32603"
-internal const val AgySessionNewInternalErrorMessage: String = "Failed to start Antigravity conversation"
+internal const val AcpAttachStageEmptyCatalog: String = "inspect_catalog"
+private const val AgySessionNewInternalErrorCode: String = "-32603"
+private const val AgySessionNewInternalErrorMessage: String = "Failed to start Antigravity conversation"
 private const val MaxDiagnosticDataChars = 512
 private const val MaxDiagnosticChoiceCount = 24
 
@@ -31,9 +26,6 @@ internal data class AgyModelCatalogSnapshot(
 ) {
     val isEmptyCatalog: Boolean
         get() = !rawOptionsPresent || !modelOptionPresent || availableModelIds.isEmpty()
-
-    val hasValidActiveModel: Boolean
-        get() = !isEmptyCatalog && activeModelId != null && activeModelId in availableModelIds
 
     val emptyReason: String
         get() = when {
@@ -72,7 +64,7 @@ internal fun inspectAgyModelCatalog(observedOptions: List<AcpConfigOption>?): Ag
 }
 
 internal fun isAgyModelParamRejection(failure: AcpRpcException): Boolean {
-    if (failure.code == "-32602") return true
+    if (failure.code == InvalidParams) return true
     val raw = failure.rpcMessage
     return raw.contains("unknown model", ignoreCase = true) ||
         raw.contains("invalid model", ignoreCase = true) ||
@@ -106,72 +98,15 @@ internal fun Throwable.addSuppressedIfSafe(candidate: Throwable) {
 }
 
 /**
- * Base type for classified online ACP attach/config/catalog/timeout failures that must NOT be
- * treated as transport disconnects, external-session missing, Ask cleanup triggers, or
- * recoverable Watchdog interruptions.
+ * Single two-state online attach/config failure type. Must NEVER be treated as a transport
+ * disconnect, external-session missing, or recoverable Watchdog interruption.
  */
-internal sealed class AcpNonRecoverableAttachException(
+internal class AcpAttachFailure(
+    val retryable: Boolean,
+    val stage: String,
     message: String,
     cause: Throwable? = null,
 ) : IllegalStateException(redactMcpDiagnostic(message).withoutNul(), cause)
-
-internal class AcpEmptyModelCatalogException(
-    val operation: String,
-    val clientId: String,
-    val environmentId: String,
-    val externalSessionId: String?,
-    val catalogReason: String,
-    val attempts: Int,
-    val elapsedMs: Long,
-    message: String,
-    cause: Throwable? = null,
-) : AcpNonRecoverableAttachException(message, cause)
-
-internal class AcpConfigOptionRejectedException(
-    val operation: String,
-    val clientId: String,
-    val environmentId: String,
-    val optionSource: AcpConfigOptionSource?,
-    val optionKey: String,
-    val targetValue: String?,
-    val observedValue: String?,
-    val availableValues: List<String>,
-    message: String,
-    cause: Throwable? = null,
-) : AcpNonRecoverableAttachException(message, cause)
-
-internal class AcpColdAttachTimeoutException(
-    val operation: String,
-    val stage: String,
-    val clientId: String,
-    val environmentId: String,
-    val attempts: Int,
-    val elapsedMs: Long,
-    val budgetMs: Long?,
-    message: String,
-    cause: Throwable? = null,
-) : AcpNonRecoverableAttachException(message, cause)
-
-internal class AcpInitializeRejectedException(
-    val operation: String,
-    val clientId: String,
-    val environmentId: String,
-    val attempts: Int,
-    val elapsedMs: Long,
-    val rpcCause: AcpRpcException,
-    message: String,
-) : AcpNonRecoverableAttachException(message, rpcCause)
-
-internal class AcpSessionNewRejectedException(
-    val clientId: String,
-    val environmentId: String,
-    val attempts: Int,
-    val elapsedMs: Long,
-    val retryableAgyInternalError: Boolean,
-    val rpcCause: AcpRpcException,
-    message: String,
-    cause: Throwable = rpcCause,
-) : AcpNonRecoverableAttachException(message, cause)
 
 internal fun formatAvailableChoices(values: List<String>, maxCount: Int = MaxDiagnosticChoiceCount): String {
     if (values.isEmpty()) return "[]"
@@ -206,193 +141,62 @@ internal fun formatRpcDiagnosticSummary(rpc: AcpRpcException): String {
     return if (nested.isEmpty()) base else "$base; ${nested.joinToString("; ")}"
 }
 
-internal fun buildEmptyModelCatalogException(
+internal fun buildAttachFailure(
+    operation: String,
+    stage: String,
+    client: AcpClientConfig,
+    detail: String,
+    retryable: Boolean = false,
+    cause: Throwable? = null,
+    rpcCause: AcpRpcException? = null,
+): AcpAttachFailure {
+    val message = buildString {
+        append("ACP ")
+        append(operation)
+        append(" failed at stage '")
+        append(stage)
+        append("' for client '")
+        append(client.id)
+        append("' on environment '")
+        append(client.environmentId)
+        append("': ")
+        append(detail)
+        if (rpcCause != null) {
+            append("; ")
+            append(formatRpcDiagnosticSummary(rpcCause))
+        } else if (cause != null) {
+            append(": ")
+            append(formatMcpDiagnostic(cause).withoutNul())
+        }
+    }
+    return AcpAttachFailure(
+        retryable = retryable,
+        stage = stage,
+        message = message,
+        cause = cause ?: rpcCause,
+    )
+}
+
+internal fun buildEmptyModelCatalogFailure(
     operation: String,
     client: AcpClientConfig,
     externalSessionId: String?,
     catalog: AgyModelCatalogSnapshot,
-    attempts: Int,
-    elapsedMs: Long,
+    retryable: Boolean,
     rpcCause: AcpRpcException? = null,
-): AcpEmptyModelCatalogException {
-    val message = buildString {
-        append("ACP agy ")
-        append(operation)
-        append(" observed an empty model catalog (")
-        append(catalog.emptyReason)
-        append(") for client '")
-        append(client.id)
-        append("' on environment '")
-        append(client.environmentId)
-        append("'")
-        if (attempts > 0) {
-            append(" [attempt=")
-            append(attempts)
-            if (elapsedMs > 0L) {
-                append(", elapsedMs=")
-                append(elapsedMs)
-            }
-            append("]")
-        }
-        if (rpcCause != null) {
-            append(": ")
-            append(formatRpcDiagnosticSummary(rpcCause))
-        }
-        append('.')
-    }
-    return AcpEmptyModelCatalogException(
+): AcpAttachFailure {
+    val sessionPart = externalSessionId?.let { " for session '$it'" } ?: ""
+    return buildAttachFailure(
         operation = operation,
-        clientId = client.id,
-        environmentId = client.environmentId,
-        externalSessionId = externalSessionId,
-        catalogReason = catalog.emptyReason,
-        attempts = attempts,
-        elapsedMs = elapsedMs,
-        message = message,
-        cause = rpcCause,
-    )
-}
-
-internal fun buildExhaustedEmptyModelCatalogException(
-    first: AcpNonRecoverableAttachException,
-    last: AcpEmptyModelCatalogException,
-    attempts: Int,
-    elapsedMs: Long,
-): AcpEmptyModelCatalogException {
-    val firstSummary = first.message?.takeIf(String::isNotBlank) ?: formatMcpDiagnostic(first).withoutNul()
-    val lastSummary = last.message?.takeIf(String::isNotBlank) ?: formatMcpDiagnostic(last).withoutNul()
-    val message = buildString {
-        append("ACP agy ")
-        append(last.operation)
-        append(" still observed an empty model catalog after ")
-        append(attempts)
-        append(" attempts (")
-        append(elapsedMs)
-        append(" ms) for client '")
-        append(last.clientId)
-        append("' on environment '")
-        append(last.environmentId)
-        append("'. First failure: ")
-        append(firstSummary)
-        append(" Final failure: ")
-        append(lastSummary)
-    }
-    return AcpEmptyModelCatalogException(
-        operation = last.operation,
-        clientId = last.clientId,
-        environmentId = last.environmentId,
-        externalSessionId = last.externalSessionId,
-        catalogReason = last.catalogReason,
-        attempts = attempts,
-        elapsedMs = elapsedMs,
-        message = message,
-        cause = last,
-    ).also { exhausted ->
-        exhausted.addSuppressedIfSafe(first)
-    }
-}
-
-internal fun buildInitializeRejectedException(
-    operation: String,
-    client: AcpClientConfig,
-    attempts: Int,
-    elapsedMs: Long,
-    rpcCause: AcpRpcException,
-): AcpInitializeRejectedException {
-    val message = buildString {
-        append("ACP ")
-        append(operation)
-        append(" failed at stage 'initialize' for client '")
-        append(client.id)
-        append("' on environment '")
-        append(client.environmentId)
-        append("' (attempts=")
-        append(attempts)
-        append(", elapsedMs=")
-        append(elapsedMs)
-        append("): ")
-        append(formatRpcDiagnosticSummary(rpcCause))
-        append('.')
-    }
-    return AcpInitializeRejectedException(
-        operation = operation,
-        clientId = client.id,
-        environmentId = client.environmentId,
-        attempts = attempts,
-        elapsedMs = elapsedMs,
+        stage = AcpAttachStageEmptyCatalog,
+        client = client,
+        detail = "agy observed an empty model catalog (${catalog.emptyReason})$sessionPart",
+        retryable = retryable,
         rpcCause = rpcCause,
-        message = message,
     )
 }
 
-internal fun buildSessionNewRejectedException(
-    client: AcpClientConfig,
-    attempts: Int,
-    elapsedMs: Long,
-    rpcCause: AcpRpcException,
-    retryableAgyInternalError: Boolean,
-): AcpSessionNewRejectedException {
-    val message = buildString {
-        append("ACP newSession failed at stage 'session_new' for client '")
-        append(client.id)
-        append("' on environment '")
-        append(client.environmentId)
-        append("' (attempts=")
-        append(attempts)
-        append(", elapsedMs=")
-        append(elapsedMs)
-        append("): ")
-        append(formatRpcDiagnosticSummary(rpcCause))
-        append('.')
-    }
-    return AcpSessionNewRejectedException(
-        clientId = client.id,
-        environmentId = client.environmentId,
-        attempts = attempts,
-        elapsedMs = elapsedMs,
-        retryableAgyInternalError = retryableAgyInternalError,
-        rpcCause = rpcCause,
-        message = message,
-    )
-}
-
-internal fun buildExhaustedSessionNewRejectedException(
-    first: AcpNonRecoverableAttachException,
-    last: AcpSessionNewRejectedException,
-    attempts: Int,
-    elapsedMs: Long,
-): AcpSessionNewRejectedException {
-    val firstSummary = first.message?.takeIf(String::isNotBlank) ?: formatMcpDiagnostic(first).withoutNul()
-    val lastSummary = last.message?.takeIf(String::isNotBlank) ?: formatMcpDiagnostic(last).withoutNul()
-    val message = buildString {
-        append("ACP newSession failed at stage 'session_new' after ")
-        append(attempts)
-        append(" attempts (")
-        append(elapsedMs)
-        append(" ms) for client '")
-        append(last.clientId)
-        append("' on environment '")
-        append(last.environmentId)
-        append("'. First failure: ")
-        append(firstSummary)
-        append(" Final failure: ")
-        append(lastSummary)
-    }
-    return AcpSessionNewRejectedException(
-        clientId = last.clientId,
-        environmentId = last.environmentId,
-        attempts = attempts,
-        elapsedMs = elapsedMs,
-        retryableAgyInternalError = last.retryableAgyInternalError,
-        rpcCause = last.rpcCause,
-        message = message,
-        cause = last,
-    ).also { exhausted ->
-        exhausted.addSuppressedIfSafe(first)
-    }
-}
-
-internal fun buildConfigOptionRejectedException(
+internal fun buildConfigOptionRejection(
     operation: String,
     client: AcpClientConfig,
     source: AcpConfigOptionSource?,
@@ -402,19 +206,13 @@ internal fun buildConfigOptionRejectedException(
     availableValues: List<String>,
     detail: String,
     rpcCause: AcpRpcException? = null,
-): AcpConfigOptionRejectedException {
-    val message = buildString {
-        append("ACP ")
-        append(operation)
-        append(" rejected config option '")
+): AcpAttachFailure {
+    val fullDetail = buildString {
+        append("rejected config option '")
         append(optionKey)
         append("' (source=")
         append(source?.label ?: "active session model")
-        append(", client='")
-        append(client.id)
-        append("', environment='")
-        append(client.environmentId)
-        append("'): ")
+        append("): ")
         append(detail)
         if (targetValue != null) {
             append(" target='")
@@ -428,45 +226,29 @@ internal fun buildConfigOptionRejectedException(
             append(" available=")
             append(formatAvailableChoices(availableValues))
         }
-        if (rpcCause != null) {
-            append("; ")
-            append(formatRpcDiagnosticSummary(rpcCause))
-        }
     }
-    return AcpConfigOptionRejectedException(
+    return buildAttachFailure(
         operation = operation,
-        clientId = client.id,
-        environmentId = client.environmentId,
-        optionSource = source,
-        optionKey = optionKey,
-        targetValue = targetValue,
-        observedValue = observedValue,
-        availableValues = availableValues,
-        message = message,
-        cause = rpcCause,
+        stage = "config_option:$optionKey",
+        client = client,
+        detail = fullDetail,
+        retryable = false,
+        rpcCause = rpcCause,
     )
 }
 
-internal fun buildColdAttachTimeoutException(
-    operation: String,
-    stage: String,
+internal fun buildActivityAttachFailure(
     client: AcpClientConfig,
     attempts: Int,
     elapsedMs: Long,
     budgetMs: Long?,
-    cause: Throwable? = null,
-    priorFailure: AcpNonRecoverableAttachException? = null,
-): AcpColdAttachTimeoutException {
-    val message = buildString {
-        append("ACP ")
-        append(operation)
-        append(" timed out at stage '")
-        append(stage)
-        append("' for client '")
-        append(client.id)
-        append("' on environment '")
-        append(client.environmentId)
-        append("' (attempts=")
+    finalFailure: AcpAttachFailure,
+    firstFailure: AcpAttachFailure? = null,
+): AcpAttachFailure {
+    val finalSummary = finalFailure.message?.takeIf(String::isNotBlank)
+        ?: formatMcpDiagnostic(finalFailure).withoutNul()
+    val stats = buildString {
+        append("attempts=")
         append(attempts)
         append(", elapsedMs=")
         append(elapsedMs)
@@ -474,30 +256,25 @@ internal fun buildColdAttachTimeoutException(
             append(", budgetMs=")
             append(budgetMs)
         }
-        append(')')
-        if (cause != null) {
-            append(": ")
-            append(formatMcpDiagnostic(cause).withoutNul())
-        }
-        if (priorFailure != null && priorFailure !== cause) {
-            append(". Prior attempt failure: ")
-            append(priorFailure.message?.takeIf(String::isNotBlank) ?: formatMcpDiagnostic(priorFailure).withoutNul())
-        }
     }
-    return AcpColdAttachTimeoutException(
-        operation = operation,
-        stage = stage,
-        clientId = client.id,
-        environmentId = client.environmentId,
-        attempts = attempts,
-        elapsedMs = elapsedMs,
-        budgetMs = budgetMs,
+    val hasPrior = firstFailure != null && firstFailure !== finalFailure
+    val message = if (hasPrior) {
+        val firstSummary = firstFailure.message?.takeIf(String::isNotBlank)
+            ?: formatMcpDiagnostic(firstFailure).withoutNul()
+        "ACP attach failed at stage '${finalFailure.stage}' for client '${client.id}' " +
+            "on environment '${client.environmentId}' ($stats). " +
+            "First failure: $firstSummary Final failure: $finalSummary"
+    } else {
+        "$finalSummary ($stats)"
+    }
+    val cause = if (hasPrior) finalFailure else (finalFailure.cause ?: finalFailure)
+    return AcpAttachFailure(
+        retryable = false,
+        stage = finalFailure.stage,
         message = message,
         cause = cause,
-    ).also { timeoutEx ->
-        if (priorFailure != null) {
-            timeoutEx.addSuppressedIfSafe(priorFailure)
-        }
+    ).also { terminal ->
+        if (hasPrior) terminal.addSuppressedIfSafe(firstFailure)
     }
 }
 
@@ -505,16 +282,15 @@ internal fun checkAgyCatalogForProbe(
     client: AcpClientConfig,
     externalSessionId: String,
     observedOptions: List<AcpConfigOption>?,
-): AcpEmptyModelCatalogException? {
+): AcpAttachFailure? {
     val catalog = inspectAgyModelCatalog(observedOptions)
     if (!catalog.isEmptyCatalog) return null
-    return buildEmptyModelCatalogException(
+    return buildEmptyModelCatalogFailure(
         operation = "probe",
         client = client,
         externalSessionId = externalSessionId,
         catalog = catalog,
-        attempts = 1,
-        elapsedMs = 0L,
+        retryable = false,
     )
 }
 
@@ -528,15 +304,12 @@ internal fun requireAgyActiveModelReady(
 ) {
     val catalog = inspectAgyModelCatalog(observedOptions)
     if (catalog.isEmptyCatalog) {
-        throw buildConfigOptionRejectedException(
+        throw buildEmptyModelCatalogFailure(
             operation = operation,
             client = client,
-            source = expectedModelSource,
-            optionKey = "model",
-            targetValue = expectedModelTarget,
-            observedValue = catalog.activeModelId,
-            availableValues = catalog.availableModelIds,
-            detail = "agy model catalog for session '$externalSessionId' is no longer available (${catalog.emptyReason}); refusing to send.",
+            externalSessionId = externalSessionId,
+            catalog = catalog,
+            retryable = false,
         )
     }
     val active = catalog.activeModelId
@@ -549,7 +322,7 @@ internal fun requireAgyActiveModelReady(
             else ->
                 "agy session '$externalSessionId' has no active model selected; explicitly select a model before sending."
         }
-        throw buildConfigOptionRejectedException(
+        throw buildConfigOptionRejection(
             operation = operation,
             client = client,
             source = expectedModelSource,
@@ -566,7 +339,7 @@ internal fun requireAgyActiveModelReady(
         } else {
             "agy active model '$active' is not in this bridge's available model choices; refusing to send."
         }
-        throw buildConfigOptionRejectedException(
+        throw buildConfigOptionRejection(
             operation = operation,
             client = client,
             source = expectedModelSource,
@@ -583,7 +356,7 @@ internal fun requireAgyActiveModelReady(
         } else {
             "agy active model '$active' does not match expected model '$expectedModelTarget'; refusing to send."
         }
-        throw buildConfigOptionRejectedException(
+        throw buildConfigOptionRejection(
             operation = operation,
             client = client,
             source = expectedModelSource,

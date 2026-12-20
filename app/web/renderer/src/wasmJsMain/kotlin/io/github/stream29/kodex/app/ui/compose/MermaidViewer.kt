@@ -112,7 +112,7 @@ internal fun MermaidViewer(viewer: EnlargedMermaid, enabled: Boolean, onClose: (
         if (failure != null) {
             Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(mermaidErrorMessage(failure), color = MaterialTheme.colorScheme.error)
-                if (!isMermaidSourceError(failure)) {
+                if (isMermaidRetryableError(failure)) {
                     CompactTextButton({
                         viewer.sourceMode = false
                         viewer.error = null
@@ -148,14 +148,18 @@ internal fun MermaidViewerFrame(viewer: EnlargedMermaid, origin: Offset, uncover
     val latestClose by rememberUpdatedState(onClose)
     val visible by rememberUpdatedState(bounds != null)
     key(viewer, viewer.retry) {
+        val active = remember { BooleanArray(1) { true } }
         val port = remember {
             createMermaidViewerPort(MermaidViewerDocument, background, {
-                if (visible && viewer.diagramVisible && viewer.placement.bounds() != null) latestClose()
-            }, viewer::rendered)
+                if (active[0] && visible && viewer.diagramVisible && viewer.placement.bounds() != null) latestClose()
+            }, { code ->
+                if (active[0]) viewer.rendered(code)
+            })
         }
         DisposableEffect(port) {
             viewer.bridge = port
             onDispose {
+                active[0] = false
                 if (viewer.bridge === port) viewer.bridge = null
                 port.close()
             }
@@ -169,7 +173,7 @@ internal fun MermaidViewerFrame(viewer: EnlargedMermaid, origin: Offset, uncover
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                viewer.rendered((failure as? MermaidRenderException)?.code ?: "RENDER")
+                if (active[0]) viewer.rendered((failure as? MermaidRenderException)?.code ?: "RENDER")
             }
         }
         HtmlElementView(

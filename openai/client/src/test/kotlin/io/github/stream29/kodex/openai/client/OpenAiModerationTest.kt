@@ -214,6 +214,55 @@ val openAiModerationTest by testSuite {
         }
     }
 
+    test("upstream_error maps to ServerError only from structured code or type") {
+        val full = """{"error":{"code":"upstream_error","type":"upstream_error","message":"upstream_error"}}"""
+            .httpFailureDiagnostic()
+        assertEquals(OpenAiFailureReason.ServerError, full.reason)
+        assertEquals("upstream_error", full.errorCode)
+        assertEquals("upstream_error", full.errorType)
+        assertEquals("upstream_error", full.errorMessage)
+        assertTrue(requireNotNull(full.reason).isRetryableProtocolReason())
+
+        val codeOnly = """{"error":{"code":"upstream_error","message":"gateway failed"}}""".httpFailureDiagnostic()
+        assertEquals(OpenAiFailureReason.ServerError, codeOnly.reason)
+        assertEquals("upstream_error", codeOnly.errorCode)
+        assertEquals(null, codeOnly.errorType)
+
+        val typeOnly = """{"error":{"type":"upstream_error","message":"gateway failed"}}""".httpFailureDiagnostic()
+        assertEquals(OpenAiFailureReason.ServerError, typeOnly.reason)
+        assertEquals(null, typeOnly.errorCode)
+        assertEquals("upstream_error", typeOnly.errorType)
+
+        assertEquals(
+            OpenAiFailureReason.ServerError,
+            ResponsesStreamEvent.Failed(
+                FailedResponse(ResponseError(code = "upstream_error", type = "upstream_error", message = "upstream_error")),
+            ).toFailureDiagnostic()?.reason,
+        )
+
+        for (body in listOf(
+            """{"error":{"message":"upstream_error"}}""",
+            """{"error":{"message":"proxy returned upstream_error"}}""",
+            """{"error":{"code":"upstream_error detail"}}""",
+            """{"error":{"type":true}}""",
+            "upstream_error",
+        )) {
+            assertEquals(null, body.httpFailureDiagnostic().reason, body)
+        }
+        assertEquals(
+            OpenAiFailureReason.InvalidRequest,
+            """{"error":{"code":"invalid_request_error","message":"upstream_error"}}""".httpFailureDiagnostic().reason,
+        )
+        assertEquals(
+            OpenAiFailureReason.ContentPolicyViolation,
+            """{"error":{"code":"upstream_error","type":"content_policy_violation"}}""".httpFailureDiagnostic().reason,
+        )
+        assertEquals(
+            OpenAiFailureReason.InsufficientQuota,
+            """{"error":{"code":"upstream_error","type":"insufficient_quota"}}""".httpFailureDiagnostic().reason,
+        )
+    }
+
     test("terminal stream failures stop remote compaction without retries while capacity errors retry") {
         val terminalCodes = listOf(
             "api_key_spend_limit_exceeded" to OpenAiFailureReason.SpendLimitExceeded,

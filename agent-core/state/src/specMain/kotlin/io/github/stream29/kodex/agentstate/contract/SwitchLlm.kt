@@ -4,6 +4,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -90,6 +92,31 @@ public interface SwitchCodec {
     public fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean
 }
 
+/** Strips opaque reasoning ciphertext from [window], expanding nested [CompactionPoint.Repaired] and [CompactionPoint.Pruned] records. */
+public expect fun repairWindowForLocalFallback(
+    window: List<AgentCommit>,
+): List<AgentCommit>
+
+/**
+ * Builds a `Pruned + Handoff` checkpoint by repairing [window], removing completed tools, opaque
+ * checkpoints, and prior [CompactionPoint.Handoff] pointers, and appending a fresh
+ * [CompactionPoint.Handoff] pointing at [through]. Returns `null` when nothing was pruned or no
+ * readable commits remain.
+ */
+public expect fun pruneWindowWithHandoff(
+    window: List<AgentCommit>,
+    through: HistoryPosition,
+): CompactionPoint.Pruned?
+
+/** Builds a pure [CompactionPoint.Handoff] checkpoint pointing at [through] with optional [retainedItems]. */
+public expect fun pureHandoffCheckpoint(
+    through: HistoryPosition,
+    retainedItems: List<CompactionRetainedItem> = emptyList(),
+): CompactionPoint.Handoff
+
+/** Keeps only non-system progress notes and plan/todo updates for pure-handoff local fallback. */
+public expect fun List<CompactionRetainedItem>.essentialHandoffRetainedItems(): List<CompactionRetainedItem>
+
 /** Frozen no-pending window. Returns one group ready for an atomic settings switch. */
 public expect fun SwitchCodec.switchCommits(
     source: KodexAgentSettings,
@@ -98,4 +125,5 @@ public expect fun SwitchCodec.switchCommits(
     through: HistoryPosition,
     continuation: Continuation?,
     resume: Boolean,
+    retainedItems: List<CompactionRetainedItem> = emptyList(),
 ): List<AgentCommit>

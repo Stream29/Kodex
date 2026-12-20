@@ -9,7 +9,7 @@ import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentturn.contract.AgentTurnError
-import io.github.stream29.kodex.app.backend.persistence.InvalidFrontendSettings
+import io.github.stream29.kodex.app.backend.persistence.InvalidFrontendErrorHooks
 import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSessionCatalog
 import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
@@ -117,10 +117,6 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
         } }
     }
 
-    stream(G.getFrontendSettingsFlow) { _, _ -> admission.read { unified.frontendSettings } }
-    unary(G.compareAndSetFrontendSettings) { _, b ->
-        globalOutcome { admission.run { edits.compareAndSetFrontendSettings(b.expect, b.update) } }
-    }
     stream(G.getSettingsFlow) { _, _ -> admission.read { unified.settings } }
     unary(G.compareAndSetSettings) { _, b -> globalOutcome { admission.run { edits.updateBackend(b.expect, b.update, providers, acp) } } }
     unary(G.reportFrontendError) { _, b -> admission.run { reportFrontendError(b.message) } }
@@ -317,7 +313,7 @@ internal suspend inline fun <T> globalMarkerOutcome(call: () -> T): T = try {
 internal fun classifyGlobalIllegalArgument(failure: IllegalArgumentException): Throwable {
     val original = generateSequence(failure) { it.cause as? IllegalArgumentException }.last()
     return when (val classified = original.cause) {
-        is InvalidFrontendSettings -> BusinessRejected(
+        is InvalidFrontendErrorHooks -> BusinessRejected(
             BusinessErrorCode.INVALID_SETTINGS,
             BusinessEffect.NotApplied,
             message = failure.message,

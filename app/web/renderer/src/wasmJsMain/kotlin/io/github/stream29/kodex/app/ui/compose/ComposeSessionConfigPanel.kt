@@ -40,6 +40,7 @@ import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.cli.agent.AgentIdleControl
+import io.github.stream29.kodex.cli.agent.canStopParkedAwait
 import io.github.stream29.kodex.cli.agent.idleControls
 import io.github.stream29.kodex.cli.agent.isCancelling
 import io.github.stream29.kodex.cli.agent.label
@@ -106,17 +107,26 @@ internal fun ComposeBuiltInSessionConfigBody(
             .semantics { contentDescription = "Session config panel" },
     ) {
         ConfigSection("Execution") {
+            val awaitingReply = askState is RequestUserInputState.Pending
+            val canStopParked = canStopParkedAwait(turnState, agentState, hasPendingAsk = awaitingReply)
             SessionExecutionRuntimeField(
                 turnState = turnState,
                 agentState = agentState,
-                awaitingReply = askState is RequestUserInputState.Pending,
+                awaitingReply = awaitingReply,
+                canStopParked = canStopParked,
                 runner = settings.runner,
                 coreReady = coreReady,
                 timelineCommandInProgress = timelineCommandInProgress,
                 onStop = {
                     val liveTurn = agent.turnState.value
+                    val liveCanStopLive = liveTurn is TurnState.Active && !liveTurn.isCancelling()
+                    val liveCanStopParked = canStopParkedAwait(
+                        turnState = liveTurn,
+                        state = agent.state.value,
+                        hasPendingAsk = agent.requestUserInput.state.value is RequestUserInputState.Pending,
+                    )
                     if (isCurrent() && agent.coreSync.value == AgentCoreSyncState.Ready &&
-                        liveTurn is TurnState.Active && !liveTurn.isCancelling()
+                        (liveCanStopLive || liveCanStopParked)
                     ) agent.cancel()
                 },
                 onIdleControl = { control ->
@@ -207,6 +217,7 @@ private fun SessionExecutionRuntimeField(
     turnState: TurnState,
     agentState: AgentStateSnapshot,
     awaitingReply: Boolean,
+    canStopParked: Boolean,
     runner: AgentRunnerSettings,
     coreReady: Boolean,
     timelineCommandInProgress: Boolean,
@@ -216,7 +227,8 @@ private fun SessionExecutionRuntimeField(
     val colors = MaterialTheme.colorScheme
     val cancelling = turnState.isCancelling()
     val active = turnState is TurnState.Active
-    val idleControls = if (active) emptyList() else agentState.idleControls()
+    val canStop = active || canStopParked
+    val idleControls = if (canStop) emptyList() else agentState.idleControls()
     ConfigField(label = "Status") {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             FlowRow(
@@ -242,13 +254,13 @@ private fun SessionExecutionRuntimeField(
                     else -> Unit
                 }
             }
-            if (active || idleControls.isNotEmpty()) {
+            if (canStop || idleControls.isNotEmpty()) {
                 FlowRow(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    if (active) {
+                    if (canStop) {
                         CompactTextButton(
                             onClick = onStop,
                             enabled = coreReady && !cancelling,

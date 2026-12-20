@@ -80,5 +80,23 @@ val sharedKodexCliInstructionsTest by testSuite {
         assertTrue("kodex <server> <tool> [--json <JSON> | --file <path>]" in text)
         assertTrue("The Backend reads reference images from the Daemon and saves the returned image on the target Daemon environment." in text)
         assertFalse("The CLI uploads those local files" in text)
+        assertFalse("Stop targets a live lease" in text)
+        assertTrue("cancels an active turn (live lease) or settles a parked `AwaitPending` wait" in text)
+    }
+
+    test("shared CLI instructions document self config set preemption and --resume semantics without native tool names") {
+        val text = renderSharedKodexCliInstructions()
+        assertTrue("Targeting the calling Agent preempts and interrupts its active turn at the next safepoint" in text)
+        assertTrue("Pass `--resume true` whenever the current turn still needs to continue working or reply to the user" in text)
+        assertTrue("pass `--resume false` only when the turn should stop immediately without further inference" in text)
+        assertTrue("When authorized to switch `--cwd` or runner, run it early in the turn before long work." in text)
+        assertFalse("await_event" in text)
+    }
+
+    test("missing working directory hint recommends --resume true instead of --resume false as default example") {
+        val rendered = AgentContextPrefix(cwd = "/missing", workingDirectoryMissing = true).render()
+        assertTrue("kodex agent config set --cwd &lt;env_name&gt;:&lt;path&gt; --resume true" in rendered)
+        assertTrue("use `--resume false` only if the turn should stop immediately" in rendered)
+        assertFalse("use `kodex agent config set --cwd &lt;env_name&gt;:&lt;path&gt; --resume false`" in rendered)
     }
 }

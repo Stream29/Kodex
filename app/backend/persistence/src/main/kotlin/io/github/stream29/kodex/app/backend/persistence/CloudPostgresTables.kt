@@ -121,7 +121,6 @@ internal object CloudProvidersTable : Table("cloud_providers") {
 internal object CloudSettingsTable : Table("cloud_settings") {
     val singletonKey = integer("singleton_key")
     val backendJson = text("backend_json")
-    val frontendJson = text("frontend_json")
     val updatedAt = instantWithTimeZone("updated_at")
     val revision = long("revision").default(1L)
 

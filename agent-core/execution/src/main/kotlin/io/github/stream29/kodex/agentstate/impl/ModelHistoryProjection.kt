@@ -1,16 +1,23 @@
 package io.github.stream29.kodex.agentstate.impl
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.render
-
+import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnknownWork
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.render
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toCompactionRetainedResponseHistoryItems
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toResponseHistoryItems
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.TurnErrorAlreadyCommittedException
+import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
+import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
+import io.github.stream29.kodex.agentturn.contract.TurnStoreException
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.FunctionCallOutputBody
 import io.github.stream29.kodex.openai.FunctionCallOutputContentItem
@@ -21,6 +28,7 @@ import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.contract.encodeResponsesTools
+import kotlinx.coroutines.CancellationException
 
 /**
  * Projects the semantic state track into Responses history. Continuation, pending
@@ -39,16 +47,31 @@ internal class ModelHistoryProjection(
         for (commit in commits) appendCommit(commit)
     }
 
-    private fun MutableList<ResponseItem.HistoryItem>.appendCommit(commit: AgentCommit) {
+    private fun MutableList<ResponseItem.HistoryItem>.appendCommit(
+        commit: AgentCommit,
+        retained: Boolean = false,
+    ) {
+        if (retained && commit is CompactionRetainedItem) {
+            addAll(commit.toCompactionRetainedResponseHistoryItems())
+            return
+        }
         if (commit.commitType !in (CommitType.IndexCommitTypes + CommitType.WorkCommitTypes) || commit is Resume) return
         when (commit) {
             is CompactionPoint.Native -> {
-                for (retained in commit.retainedItems) addAll(retained.toCompactionRetainedResponseHistoryItems())
+                for (item in commit.retainedItems) addAll(item.toCompactionRetainedResponseHistoryItems())
                 if (includeNativeCompaction) {
                     add(ResponseItem.Compaction(id = commit.id, encryptedContent = commit.encryptedContent))
                 }
             }
             is CompactionPoint.Summary -> addAll(commit.toResponseHistoryItems())
+            is CompactionPoint.Pruned -> {
+                for (item in commit.retainedItems) addAll(item.toCompactionRetainedResponseHistoryItems())
+                for (item in commit.items) appendCommit(item, retained = true)
+            }
+            is CompactionPoint.Repaired -> {
+                for (item in commit.retainedItems) addAll(item.toCompactionRetainedResponseHistoryItems())
+                for (item in commit.items) appendCommit(item, retained = true)
+            }
             is StableReasoning -> {
                 // Filter out reasoning items without encrypted content (e.g., ACP thoughts or cross-provider reasoning).
                 if (includeEncryptedReasoning && !commit.item.encryptedContent.isNullOrBlank()) {
@@ -120,9 +143,48 @@ internal fun estimateResponsesInputTokens(
 
 internal fun List<AgentCommit>.renderHandoffs(agentId: AgentId?, revertClock: Long): List<AgentCommit> = map { commit ->
     when (commit) {
-        is CompactionPoint.Handoff -> CompactionPoint.Summary(commit.render(checkNotNull(agentId), revertClock))
+        is CompactionPoint.Handoff -> CompactionPoint.Summary(
+            commit.render(checkNotNull(agentId), revertClock),
+            commit.retainedItems,
+        )
         is CompactionPoint.Repaired -> commit.copy(items = commit.items.renderHandoffs(agentId, revertClock))
         is CompactionPoint.Pruned -> commit.copy(items = commit.items.renderHandoffs(agentId, revertClock))
         else -> commit
     }
 }
+
+internal fun List<AgentCommit>.withoutHandoffs(): List<AgentCommit> = mapNotNull { commit ->
+    when (commit) {
+        is CompactionPoint.Handoff -> commit.retainedItems.takeIf { it.isNotEmpty() }
+            ?.let { CompactionPoint.Summary("", it) }
+        is CompactionPoint.Repaired -> commit.copy(items = commit.items.withoutHandoffs())
+        is CompactionPoint.Pruned -> commit.copy(items = commit.items.withoutHandoffs())
+        else -> commit
+    }
+}
+
+internal fun List<AgentCommit>.hasUnreplayableRecord(): Boolean = any { commit ->
+    when (commit) {
+        is CompactionPoint.Native, is UnknownWork -> true
+        is StableReasoning -> !commit.item.encryptedContent.isNullOrEmpty()
+        is CompactionPoint.Repaired -> commit.items.hasUnreplayableRecord()
+        is CompactionPoint.Pruned -> commit.items.hasUnreplayableRecord()
+        else -> false
+    }
+}
+
+internal enum class LocalCompactionFallbackStage {
+    None,
+    PrunedWithHandoff,
+    PureHandoff,
+}
+
+internal fun Throwable.isNonSwallowableCompactionControlFailure(): Boolean =
+    this is CancellationException ||
+        isProviderWriteOwnershipLost() ||
+        this is MainTrackFrontierMismatchException ||
+        this is RevertClockMismatchException ||
+        this is TurnInvalidException ||
+        this is TurnCancellingException ||
+        this is TurnStoreException ||
+        this is TurnErrorAlreadyCommittedException

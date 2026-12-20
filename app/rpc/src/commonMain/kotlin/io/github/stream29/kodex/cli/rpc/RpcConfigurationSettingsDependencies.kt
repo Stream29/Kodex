@@ -105,12 +105,23 @@ internal class RpcApplicationPreferencesDependencies(
     private val global: RpcGlobalSettings,
     override val newLineKey: StateFlow<NewLineKey>,
     private val accept: (suspend () -> Unit) -> Unit,
+    override val clearLocalBrowserData: (suspend () -> Unit)? = null,
 ) : ApplicationPreferencesDependencies {
     override val widths: StateFlow<Pair<Int, Int>> = global.sidebarWidths
     override fun setLeftWidth(columns: Int) { global.resizeSidebar(ToolWindowSide.Left, columns.toDouble()) }
     override fun setRightWidth(columns: Int) { global.resizeSidebar(ToolWindowSide.Right, columns.toDouble()) }
-    override fun setNewLineKey(newLineKey: NewLineKey) =
-        accept { global.frontend.update { it.copy(newLineKey = newLineKey) } }
+    override fun setNewLineKey(newLineKey: NewLineKey) = accept {
+        val baseline = global.settings.value.newLineKey
+        if (baseline == newLineKey) return@accept
+        check(
+            global.settings.editField(
+                baseline,
+                { it.newLineKey },
+                { it.copy(newLineKey = newLineKey) },
+                global::ensureActive,
+            ),
+        ) { "Frontend preference changed." }
+    }
     override fun reportFailure(failure: Throwable) { global.reportOperationFailure("Preferences operation failed", failure) }
     override fun dismissFailure() { global.dismissOperationFailure() }
 }

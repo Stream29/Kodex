@@ -3,7 +3,13 @@ package io.github.stream29.kodex.app.application.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.rpc.models.EnvironmentFileOpenLocalResult
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+
+private val defaultDocumentPreviewModeFlow: StateFlow<DocumentPreviewMode> =
+    MutableStateFlow(DocumentPreviewMode.Render)
+private val defaultDocumentPreviewModePersistenceFlow: StateFlow<DocumentPreviewMode?> =
+    MutableStateFlow(null)
 
 public data class EnvironmentFileTarget(
     val environmentId: String,
@@ -163,7 +169,35 @@ public interface EnvironmentPreviewViewModel {
     /** Ignores an out-of-range index or a slot that no longer holds a Review. */
     public fun selectReviewPatch(index: Int)
 
-    /** Applies only to a loaded Markdown/HTML document; persists by device and canonical path. */
+    /**
+     * Device-level default preview mode applied to Markdown/HTML documents (defaults to
+     * [DocumentPreviewMode.Render]).
+     */
+    public val defaultDocumentMode: StateFlow<DocumentPreviewMode>
+        get() = defaultDocumentPreviewModeFlow
+
+    /**
+     * Emits the latest user-committed [DocumentPreviewMode] for host-local persistence, or `null`
+     * until the user explicitly changes the mode. Never emits for [restoreDefaultDocumentMode].
+     */
+    public val localDocumentModePersistence: StateFlow<DocumentPreviewMode?>
+        get() = defaultDocumentPreviewModePersistenceFlow
+
+    /**
+     * Applies a host-local restored default [DocumentPreviewMode].
+     * When [onlyIfUntouched] is `true`, ignores late restoration after the user has explicitly
+     * called [setMode]. When a Markdown/HTML document is currently loaded outside edit mode,
+     * updates its displayed mode to match.
+     */
+    public fun restoreDefaultDocumentMode(
+        mode: DocumentPreviewMode,
+        onlyIfUntouched: Boolean = false,
+    ): Unit = Unit
+
+    /**
+     * Updates the device-level default document preview mode ([DocumentPreviewMode.Render] or
+     * [DocumentPreviewMode.Raw]) and applies it to the currently loaded Markdown/HTML document.
+     */
     public fun setMode(mode: DocumentPreviewMode)
 
     /** Changes only the layout of a rendered, bundled HTML document. */

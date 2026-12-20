@@ -55,11 +55,32 @@ public object TurnControlRequests {
     )
 }
 
-/** Lease identity supplied to Stop; null is an explicit idle observation, never "stop current". */
+/**
+ * Target identity supplied to Stop:
+ * - Active turn: `expectedLeaseId != null`, `epoch == null`, `pendingSnapshotIndex == null`
+ * - Parked AwaitPending: `expectedLeaseId == null`, `epoch != null`, `pendingSnapshotIndex > 0L`
+ * - Legacy idle observation: all fields `null` (never auto-converted to parked Stop)
+ */
 @Serializable
 public data class AgentControlStopRequest(
-    public val expectedLeaseId: TurnLeaseId?,
-)
+    public val expectedLeaseId: TurnLeaseId? = null,
+    public val epoch: RevertClock? = null,
+    public val pendingSnapshotIndex: Long? = null,
+) {
+    init {
+        require((epoch == null) == (pendingSnapshotIndex == null)) {
+            "Parked Stop target requires both epoch and pendingSnapshotIndex."
+        }
+        require(expectedLeaseId == null || epoch == null) {
+            "Stop request cannot specify both expectedLeaseId and parked target (epoch, pendingSnapshotIndex)."
+        }
+        if (pendingSnapshotIndex != null) {
+            require(pendingSnapshotIndex > 0L) {
+                "pendingSnapshotIndex must be positive: $pendingSnapshotIndex."
+            }
+        }
+    }
+}
 
 /** Current execution lease exposed to clients so Stop can be fenced to the observed turn. */
 @Serializable
@@ -75,4 +96,7 @@ public enum class AgentControlStopResult {
     AlreadyRequested,
     NoActiveLease,
     LeaseChanged,
+    SettledParked,
+    TargetChanged,
+    NoActiveWork,
 }

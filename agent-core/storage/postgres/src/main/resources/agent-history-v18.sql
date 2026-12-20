@@ -17,10 +17,26 @@ RETURNS TABLE (
         SELECT c.id, c.commit_index, c.created_at, c.commit_type, c.payload
         FROM agent_commits c
         WHERE c.agent_id = target AND c.commit_type IN (SELECT t FROM state_types)
+          AND NOT (
+              c.commit_type = 'CompactionPoint'
+              AND COALESCE(c.payload->>'type', '') IN (
+                  'CompactionPoint.Repaired',
+                  'CompactionPoint.Pruned',
+                  'CompactionPoint.Handoff'
+              )
+          )
           AND c.commit_index = (
               SELECT x.commit_index FROM agent_commits x
               WHERE x.agent_id = target AND x.commit_index <= through_index
                 AND x.commit_type IN (SELECT t FROM state_types)
+                AND NOT (
+                    x.commit_type = 'CompactionPoint'
+                    AND COALESCE(x.payload->>'type', '') IN (
+                        'CompactionPoint.Repaired',
+                        'CompactionPoint.Pruned',
+                        'CompactionPoint.Handoff'
+                    )
+                )
               ORDER BY x.commit_index DESC LIMIT 1
           )
         ORDER BY (c.commit_type IN ('Completed.Success', 'Completed.Failure', 'Resume')) DESC,

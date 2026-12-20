@@ -25,6 +25,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
@@ -40,7 +43,10 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TerminalAwaitTransition
 import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationWithIndex
+import io.github.stream29.kodex.agentstorage.contract.getPendingToolsAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
+import io.github.stream29.kodex.eventbus.contract.DynamicEventId
+import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
@@ -147,6 +153,20 @@ internal class ControlsMirror(
 internal fun AwaitTimeoutAnchor.Acp.matches(frontier: MainTrackFrontier, currentPrompt: Long): Boolean =
     revertClock == frontier.revertClock.value && turnClock == frontier.turnClock.value && promptSeq == currentPrompt
 
+private fun PendingAwaitRecord.targetEventIds(): List<String> = when (this) {
+    is PendingAwait -> arguments.eventIds.orEmpty()
+    is PendingSpawnTerminalAwait -> listOf(DynamicEventId.Exited(terminalId).encode())
+}
+
+internal fun List<PendingRecord>.hasActiveBuiltinAwaitFor(eventId: String): Boolean =
+    any { record -> record is PendingAwaitRecord && eventId in record.targetEventIds() }
+
+internal fun TurnControl.Steer.pureListenerObservedEventIdOrNull(self: AgentId): String? {
+    if (ownerAgentId == self) return null
+    val observed = events.singleOrNull() as? Work.Event.DynamicEventObserved ?: return null
+    return observed.eventId
+}
+
 internal suspend fun KodexAgentStorage.hasValidPreemptingHead(
     commands: List<TurnControl>, frontier: MainTrackFrontier, promptSeq: Long = 0L,
 ): Boolean {
@@ -158,6 +178,15 @@ internal suspend fun KodexAgentStorage.hasValidPreemptingHead(
             is TurnControl.AwaitTimeout -> if ((command.anchor as? AwaitTimeoutAnchor.Acp)?.matches(frontier, promptSeq) == true) return true
             is TurnControl.Steer -> {
                 if (command.sourceEventId in committed) continue
+                val self = agentId
+                if (self != null && promptSeq == 0L) {
+                    val observedEventId = command.pureListenerObservedEventIdOrNull(self)
+                    if (observedEventId != null &&
+                        !getPendingToolsAtOrNull(frontier.mainTrackIndex).orEmpty().hasActiveBuiltinAwaitFor(observedEventId)
+                    ) {
+                        continue
+                    }
+                }
                 val events = liveSubagentAskSteer(command).events
                 val refs = events.terminalExitCandidateRefs()
                 val absorbed = findAbsorbedTerminalRefs(frontier.revertClock, frontier.mainTrackIndex, refs)
@@ -299,7 +328,15 @@ internal class RuntimeProviderHost(
             expected: MainTrackFrontier,
             commits: List<AgentCommit>,
             replayThrough: Long?,
-        ): Long = commitStrict(expected, commits, replayThrough, cleanup = true, writeLeaseId = writeLeaseId)
+            expectedPending: List<PendingRecord>?,
+        ): Long = commitStrict(
+            expected,
+            commits,
+            replayThrough,
+            cleanup = true,
+            writeLeaseId = writeLeaseId,
+            expectedPending = expectedPending,
+        )
 
         override suspend fun append(
             commits: List<AgentCommit>,
@@ -506,7 +543,8 @@ internal class RuntimeProviderHost(
         expected: MainTrackFrontier,
         commits: List<AgentCommit>,
         replayThrough: Long?,
-    ): Long = commitStrict(expected, commits, replayThrough, cleanup = false)
+        expectedPending: List<PendingRecord>?,
+    ): Long = commitStrict(expected, commits, replayThrough, cleanup = false, expectedPending = expectedPending)
 
     override suspend fun commitModelResponse(
         expected: MainTrackFrontier,
@@ -523,9 +561,10 @@ internal class RuntimeProviderHost(
         pendingDrafts: List<PendingToolDraft>? = null,
         protectCommit: Boolean = false,
         writeLeaseId: String? = leaseId.value,
+        expectedPending: List<PendingRecord>? = null,
     ): Long {
-        require(replayThrough == null || !cleanup) {
-            "Cleanup host does not permit replay-fenced commits."
+        require((replayThrough == null && expectedPending == null) || !cleanup) {
+            "Cleanup host does not permit replay-fenced or pending-fenced commits."
         }
         return writes.withLock {
             val actual = ownedFrontier(cleanup)
@@ -550,6 +589,7 @@ internal class RuntimeProviderHost(
                 expectedLeaseId = writeLeaseId,
                 pendingDrafts = pendingDrafts,
                 sourceEventIds = sourceEventIds,
+                expectedPending = expectedPending,
             )
             // Only a validated model result protects the write itself. Publication is always protected.
             val committed = if (protectCommit) null else persist()

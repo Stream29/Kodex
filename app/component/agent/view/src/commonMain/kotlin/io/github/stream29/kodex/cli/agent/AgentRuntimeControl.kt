@@ -1,12 +1,15 @@
 package io.github.stream29.kodex.cli.agent
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerState
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
+import io.github.stream29.kodex.rpc.models.AgentCoreView
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 
 public actual fun AgentIdleControl.label(): String = when (this) {
     AgentIdleControl.Resume -> "Resume"
@@ -25,16 +28,48 @@ public actual fun AgentStateSnapshot.idleControls(): List<AgentIdleControl> = bu
 public actual fun TurnState.isCancelling(): Boolean =
     (this as? TurnState.Active)?.phase is TurnPhase.Cancelling
 
+public actual fun canStopParkedAwait(
+    turnState: TurnState,
+    core: AgentCoreView?,
+): Boolean = core != null && canStopParkedAwait(
+    turnState = turnState,
+    state = core.state.value,
+    pendingSnapshotIndex = core.pendingSnapshotIndex,
+    hasPendingAsk = core.ask?.entries?.any(AskUserEntry::isPending) == true,
+)
+
+public actual fun canStopParkedAwait(
+    turnState: TurnState,
+    state: AgentStateValue,
+    pendingSnapshotIndex: Long?,
+    hasPendingAsk: Boolean,
+): Boolean =
+    turnState == TurnState.NotActive &&
+        state.durablePosition is AgentStateValue.AwaitPending &&
+        pendingSnapshotIndex != null &&
+        pendingSnapshotIndex > 0L &&
+        !hasPendingAsk
+
+public actual fun canStopParkedAwait(
+    turnState: TurnState,
+    state: AgentStateSnapshot,
+    hasPendingAsk: Boolean,
+): Boolean =
+    turnState == TurnState.NotActive &&
+        state.value.durablePosition is AgentStateValue.AwaitPending &&
+        !hasPendingAsk
+
 public actual fun composerPrimaryAction(
     turnState: TurnState,
     composer: ComposerState,
     coreSync: AgentCoreSyncState,
     providerSelectionRequired: Boolean,
+    canStopParked: Boolean,
 ): ComposerPrimaryAction {
     val coreReady = coreSync == AgentCoreSyncState.Ready
     val cancelling = turnState.isCancelling()
     val hasDraft = composer.text.isNotBlank()
-    return if (turnState is TurnState.Active && !hasDraft) {
+    return if ((turnState is TurnState.Active || canStopParked) && !hasDraft) {
         ComposerPrimaryAction.Stop(enabled = coreReady && !cancelling, cancelling = cancelling)
     } else {
         ComposerPrimaryAction.Send(

@@ -34,6 +34,7 @@ public actual class RpcGlobalEditor actual constructor(
     private val rpc: GlobalBusiness,
     applicationScope: CoroutineScope,
     startLogin: (suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt)?,
+    clearLocalBrowserData: (suspend () -> Unit)?,
 ) : GlobalSettingsViewModel {
     private val loginStarter: suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt =
         startLogin ?: { target, scope -> startHttpOAuth(rpc, target, scope) }
@@ -95,7 +96,12 @@ public actual class RpcGlobalEditor actual constructor(
         scope,
     )
     actual override val applicationPreferences: ApplicationPreferencesViewModel = createApplicationPreferencesViewModel(
-        RpcApplicationPreferencesDependencies(global, global.frontend.settings.projectState { it.newLineKey }, ::acceptWrite),
+        RpcApplicationPreferencesDependencies(
+            global,
+            global.settings.projectState { it.newLineKey },
+            ::acceptWrite,
+            clearLocalBrowserData,
+        ),
         scope,
     )
     actual override val providersSettings: ProvidersSettingsViewModel = createProvidersSettingsViewModel(
@@ -182,7 +188,7 @@ public actual class RpcGlobalEditor actual constructor(
         RpcHookSettingsDependencies(global, global.settings.projectState { it.hooks }, backend = true, write = ::write), scope,
     )
     actual override val frontendErrorHooks: HookSettingsViewModel = createHookSettingsViewModel(
-        RpcHookSettingsDependencies(global, global.frontend.settings.projectState { it.hooks }, backend = false, write = ::write), scope,
+        RpcHookSettingsDependencies(global, global.settings.projectState { it.frontendErrorHooks }, backend = false, write = ::write), scope,
     )
 
     /** Admission only. Frozen closures drain after child close and preserve original queue order. */

@@ -120,7 +120,7 @@ a client in the Agent's environment. Replace the example IDs with your own.
 ```sh
 kodex agent config get --agent 12
 kodex acp client list
-kodex agent config set --agent 12 --acp-client "$CLIENT_ID"
+kodex agent config set --agent 12 --acp-client "$CLIENT_ID" --resume false
 ```
 
 For Responses, use `kodex provider list` and `kodex agent config set --help`

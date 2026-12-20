@@ -57,11 +57,7 @@ private suspend fun KodexAgentStorage.selectRetention(
     val checkpoint = point?.commit as? CompactionPoint
     val through = point?.position
     val lower = through?.commitIndex ?: 1L
-    val previous = when (checkpoint) {
-        is CompactionPoint.Pruned -> checkpoint.items.filterIsInstance<CompactionRetainedItem>()
-        is CompactionPoint.Repaired -> checkpoint.items.filterIsInstance<CompactionRetainedItem>()
-        else -> checkpoint?.retainedItems.orEmpty()
-    }
+    val previous = checkpoint?.collectRetainedItems().orEmpty()
     val budget = RemoteCompactionV2RetainedItemTokenBudget.toLong()
     val requiredCost = required.sumOf { it.approximateTokenCount().coerceAtLeast(1L) }
     var requiredSlot = required.lastIndex
@@ -242,6 +238,34 @@ private fun Long.decimalDigitCount(): Long {
 
 private const val PlanUpdatedOutput: String = "Plan updated"
 
+private fun CompactionPoint.collectRetainedItems(): List<CompactionRetainedItem> = when (this) {
+    is CompactionPoint.Pruned -> items.flatMap {
+        when (it) {
+            is CompactionRetainedItem -> listOf(it)
+            is CompactionPoint -> it.collectRetainedItems()
+            else -> emptyList()
+        }
+    }
+    is CompactionPoint.Repaired -> items.flatMap {
+        when (it) {
+            is CompactionRetainedItem -> listOf(it)
+            is CompactionPoint -> it.collectRetainedItems()
+            else -> emptyList()
+        }
+    }
+    else -> retainedItems
+}
+
+private fun List<CompactionRetainedItem>.essentialHandoffRetention(): List<CompactionRetainedItem> =
+    filter { item ->
+        when (item) {
+            is IndexEvent.NoSteer.ProgressNote -> !item.systemNotice
+            is IndexEvent.NoSteer.PlanUpdate -> true
+            is StablePlanUpdate -> item.result == StablePlanUpdateResult.Success
+            else -> false
+        }
+    }
+
 public actual suspend fun KodexAgentStorage.commitRetainedView(
     commits: List<AgentCommit>,
     through: Long,
@@ -256,7 +280,13 @@ public actual suspend fun KodexAgentStorage.commitRetainedView(
             return write(batch, head)
         } catch (failure: MainTrackFrontierMismatchException) {
             if (!failure.progressDrift || failure.expectedReplayThrough != head || failure.actual.revertClock != epoch) throw failure
-            if (commits.any { it is CompactionPoint && it !is CompactionPoint.Native && it !is CompactionPoint.Summary }) throw failure
+            if (commits.any {
+                    it is CompactionPoint &&
+                        it !is CompactionPoint.Native &&
+                        it !is CompactionPoint.Summary &&
+                        it !is CompactionPoint.Handoff
+                }
+            ) throw failure
             head = failure.actualHeadIndex?.takeIf { it > head } ?: throw failure
         }
         batch = commits.map { item ->
@@ -267,6 +297,15 @@ public actual suspend fun KodexAgentStorage.commitRetainedView(
                     when (item) {
                         is CompactionPoint.Summary -> item.copy(retainedItems = retained)
                         is CompactionPoint.Native -> item.copy(retainedItems = retained)
+                        is CompactionPoint.Handoff -> {
+                            val throughPosition = getLastCommitsIn(head..head, limit = 1, expectedRevertClock = epoch)
+                                .lastOrNull()?.position
+                            item.copy(
+                                throughCommitIndex = throughPosition?.commitIndex ?: item.throughCommitIndex,
+                                throughPartIndex = throughPosition?.partIndex ?: item.throughPartIndex,
+                                retainedItems = retained.essentialHandoffRetention(),
+                            )
+                        }
                         else -> item
                     }
                 }

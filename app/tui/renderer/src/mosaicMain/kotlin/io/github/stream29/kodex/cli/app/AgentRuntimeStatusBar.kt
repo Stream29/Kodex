@@ -105,8 +105,12 @@ internal class MosaicAgentStatusRenderer(
     override fun Settings(onOpen: () -> Unit) { SettingsStatusButton(onOpen) }
 }
 
-internal fun agentStatusActionWidths(turnState: TurnState, idleControls: List<AgentIdleControl>): List<Int> =
-    if (turnState is TurnState.Active) listOf(buttonWidth("Stop")) else idleControls.map { buttonWidth(it.label()) }
+internal fun agentStatusActionWidths(
+    turnState: TurnState,
+    idleControls: List<AgentIdleControl>,
+    canStopParked: Boolean = false,
+): List<Int> =
+    if (turnState is TurnState.Active || canStopParked) listOf(buttonWidth("Stop")) else idleControls.map { buttonWidth(it.label()) }
 
 /** Preserve space for the actions and Settings before selecting the longest fitting metrics label. */
 internal fun terminalStatusMetricsLabel(
@@ -140,10 +144,11 @@ internal fun agentRuntimeStatusBarRows(
     runtimeState: RuntimeConfigurationState? = null,
     executionUnavailable: ExecutionUnavailableReason? = null,
     pendingWorkspace: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd? = null,
+    canStopParked: Boolean = false,
 ): Int = agentRuntimeStatusBarRows(
     columns = columns,
     turnState = turnState,
-    idleControls = if (turnState == TurnState.NotActive) state.idleControls() else emptyList(),
+    idleControls = if (turnState == TurnState.NotActive && !canStopParked) state.idleControls() else emptyList(),
     settings = settings,
     metrics = metrics,
     environmentId = environmentId,
@@ -152,6 +157,7 @@ internal fun agentRuntimeStatusBarRows(
     runtimeState = runtimeState,
     executionUnavailable = executionUnavailable,
     pendingWorkspace = pendingWorkspace,
+    canStopParked = canStopParked,
 )
 
 internal fun agentRuntimeStatusBarRows(
@@ -166,6 +172,7 @@ internal fun agentRuntimeStatusBarRows(
     runtimeState: RuntimeConfigurationState? = null,
     executionUnavailable: ExecutionUnavailableReason? = null,
     pendingWorkspace: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd? = null,
+    canStopParked: Boolean = false,
 ): Int {
     val resolvedEnvironmentId = (pendingWorkspace ?: settings.cwd).environmentId
     val width = statusBarWidth(columns)
@@ -176,7 +183,7 @@ internal fun agentRuntimeStatusBarRows(
     } else {
         runtimeConfigurationButtonWidths(settings)
     }
-    val actionWidths = agentStatusActionWidths(turnState, idleControls)
+    val actionWidths = agentStatusActionWidths(turnState, idleControls, canStopParked)
     val widths = buildList {
         if (coreSync == AgentCoreSyncState.Ready) {
             metrics?.let {
