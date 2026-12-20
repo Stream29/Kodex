@@ -25,24 +25,28 @@ val awaitEventToolsTest by testSuite {
         assertEquals(id, args.eventIds?.single())
     }
 
-    test("serialized await_event schema requires message and exposes optional timeout and event_ids") {
+    test("serialized await_event schema requires message and timeout and exposes optional event_ids") {
         val spec = AwaitEventTools.spec
         assertEquals("await_event", AwaitEventTools.Name)
         assertEquals(AwaitEventTools.Name, spec.name)
         assertEquals(AwaitEventTools.Description, spec.description)
         assertContains(AwaitEventTools.Description, "`await_event(message, timeout, event_ids?)`")
         assertContains(AwaitEventTools.Description, "mailbox notification")
-        assertContains(AwaitEventTools.Description, "pure timeout waits—need no `event_ids`")
+        assertContains(AwaitEventTools.Description, "Always pass `event_ids` for known wait targets")
+        assertContains(AwaitEventTools.Description, "do not block mailbox notifications")
+        assertContains(AwaitEventTools.Description, "do not cause duplicate delivery")
+        assertContains(AwaitEventTools.Description, "Omit `event_ids` only for a pure timed delay/recheck")
         assertContains(AwaitEventTools.Description, "or `kodex schedule` for waiting or delayed triggers during an active turn")
         assertFalse("schedule notifications" in AwaitEventTools.Description)
+        assertFalse("omit it only with explicit `event_ids`" in AwaitEventTools.Description)
         assertContains(AwaitEventTools.Description, "cross-session events")
-        assertContains(AwaitEventTools.Description, "omit it only with explicit `event_ids`")
+        assertContains(AwaitEventTools.Description, "are always required")
         assertContains(AwaitEventTools.Description, "Never use `kodex event await` in a shell")
         assertContains(AwaitEventTools.Description, "end your response without calling `await_event`")
         assertFalse(spec.strict)
         val schema = Json.encodeToJsonElement(ObjectPropertyDefinition.serializer(), spec.parameters).jsonObject
         assertEquals(JsonPrimitive(false), schema["additionalProperties"])
-        assertEquals(setOf(JsonPrimitive("message")), assertIs<JsonArray>(schema["required"]).toSet())
+        assertEquals(setOf(JsonPrimitive("message"), JsonPrimitive("timeout")), assertIs<JsonArray>(schema["required"]).toSet())
         val properties = schema.getValue("properties").jsonObject
         assertEquals(setOf("message", "timeout", "event_ids"), properties.keys)
         val ids = properties.getValue("event_ids").jsonObject
@@ -55,7 +59,7 @@ val awaitEventToolsTest by testSuite {
         val timeout = properties.getValue("timeout").jsonObject
         assertEquals(JsonPrimitive("integer"), timeout["type"])
         assertEquals(JsonPrimitive(1.0), timeout["minimum"])
-        assertContains(assertIs<JsonPrimitive>(timeout["description"]).content, "seconds")
+        assertContains(assertIs<JsonPrimitive>(timeout["description"]).content, "Always required")
     }
 
     test("new arguments encode only message and numeric timeout even when defaults are enabled") {
@@ -160,14 +164,21 @@ val awaitEventToolsTest by testSuite {
         }
     }
 
-    test("event_ids preserve order with or without a timeout") {
-        for (timeout in listOf(null, 3L)) {
-            val input = """{"message":"Wait"${if (timeout == null) "" else ",\"timeout\":3"},"event_ids":["b","a"]}"""
-            val args = decodeAwaitEventArguments(input)
-            assertEquals(AwaitEventArguments("Wait", timeout, eventIds = listOf("b", "a")), args)
-            assertEquals(timeout?.seconds, args.timeoutDelay)
-            assertEquals(input, OpenAiJsonCodec.encodeToString(AwaitEventArguments.serializer(), args))
-        }
+    test("new model calls require timeout even with event_ids, while serializer preserves historical no-timeout event_ids") {
+        val withTimeout = """{"message":"Wait","timeout":3,"event_ids":["b","a"]}"""
+        val decoded = decodeAwaitEventArguments(withTimeout)
+        assertEquals(AwaitEventArguments("Wait", 3L, eventIds = listOf("b", "a")), decoded)
+        assertEquals(3.seconds, decoded.timeoutDelay)
+        assertEquals(withTimeout, OpenAiJsonCodec.encodeToString(AwaitEventArguments.serializer(), decoded))
+
+        val withoutTimeout = """{"message":"Wait","event_ids":["b","a"]}"""
+        val error = assertFailsWith<IllegalArgumentException> { decodeAwaitEventArguments(withoutTimeout) }
+        assertContains(error.message.orEmpty(), "`timeout` is required.")
+        val historical = OpenAiJsonCodec.decodeFromString(AwaitEventArguments.serializer(), withoutTimeout)
+        assertEquals(AwaitEventArguments("Wait", null, eventIds = listOf("b", "a")), historical)
+        assertNull(historical.timeoutSeconds)
+        assertNull(historical.timeoutDelay)
+        assertEquals(withoutTimeout, OpenAiJsonCodec.encodeToString(AwaitEventArguments.serializer(), historical))
     }
 
     test("event_ids reject empty, blank, non-string and duplicate targets even with a timeout") {

@@ -76,6 +76,7 @@ val pendingToolEventProjectionTest by testSuite(compartment = { TestCompartment.
         val message = """"message":"Wait for work""""
         for (args in listOf(
             "[]", "{}", "{$message}", """{"timeout":3}""",
+            """{$message,"event_ids":["agent:1:completed"]}""",
             """{"name":"Wait for work","events":[{"type":"user_message"}]}""",
             """{$message,"timeout":3,"events":[]}""", """{$message,"timeout":3,"other":false}""",
             """{$message,"timeout":0}""", """{$message,"timeout":-1}""", """{$message,"timeout":"3"}""",

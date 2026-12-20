@@ -17,18 +17,26 @@ val sharedKodexCliInstructionsTest by testSuite {
     test("shared CLI separates waits from user schedules without naming native tools") {
         val shared = renderSharedKodexCliInstructions()
         assertTrue("Wait for any one event (ANY) or a timeout" in shared)
-        assertTrue("timed delay/recheck when `--event` is omitted" in shared)
+        assertTrue("always requires `--timeout <sec>`" in shared)
+        assertTrue("Pass `--event <id>` for known targets" in shared)
+        assertTrue("Omit `--event` only for a pure timed delay/recheck" in shared)
+        assertTrue("External CLI waits only: a `Retired` result" in shared)
+        assertTrue("`kodex terminal read --follow` and OAuth login" in shared)
         assertTrue("do not create a `kodex schedule` to wait or delay a follow-up check" in shared)
         assertTrue("Use only when the user wants a scheduled task or timed reminder" in shared)
         assertTrue("not for waiting, retry backoff, or agent-initiated delayed triggers" in shared)
         assertFalse("await_event" in shared)
     }
 
-    test("built-in waits allow timed rechecks without scheduling") {
+    test("built-in waits require timeout, pass known event_ids, and document actual inherited env vars") {
         val runtime = renderBuiltInSessionRuntimeInstructions()
-        assertTrue("Omit `event_ids`" in runtime)
-        assertTrue("or for a pure timed wait/recheck" in runtime)
+        assertTrue("both `message` and `timeout` are always required" in runtime)
+        assertTrue("Always pass `event_ids` for known targets" in runtime)
+        assertTrue("do not block mailbox notifications" in runtime)
+        assertTrue("Omit `event_ids` only for a pure timed delay/recheck" in runtime)
         assertTrue("do not use `kodex schedule` or `sleep` for waiting or delayed follow-up checks" in runtime)
+        assertTrue("`KODEX_AGENT_ID`, `KODEX_INVOCATION_ID`, `KODEX_BACKEND_URL`, `KODEX_BACKEND_ID`, and `KODEX_BACKEND_TOKEN`" in runtime)
+        assertFalse("KODEX_HOME" in runtime)
         assertFalse("or schedule trigger" in runtime)
     }
 

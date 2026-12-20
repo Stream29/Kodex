@@ -10,17 +10,21 @@ import kotlin.time.Duration.Companion.seconds
 
 private val timeoutSeconds = Regex("^[1-9][0-9]*$")
 private const val eventAwaitExamples =
-    "Managed ACP: kodex event await --timeout 60 --message 'Waiting for a child'\n\n" +
+    "Managed ACP (known target): kodex event await --timeout 60 --event agent:43:completed --message 'Waiting for a child'\n\n" +
+        "Managed ACP (pure timed delay/recheck): kodex event await --timeout 60 --message 'Wait before rechecking status'\n\n" +
         "External script (replace the sample ID with yours):\n\n" +
         "kodex event await --event agent:43:completed"
 
 private const val eventAwaitHelp =
-    "Managed ACP requires --timeout. Omit --event to wait for your own notifications or a pure timed delay/recheck; " +
-        "add --event for other targets, " +
-        "including across Sessions. The host can interrupt the wait and deliver the event in the next prompt.\n\n" +
+    "Managed ACP always requires --timeout. Pass --event for known targets (direct subagent completion_event_id, " +
+        "background terminal exited_event_id, asynchronous ask resolved_event_id, and cross-session events); " +
+        "explicit --event targets do not block mailbox notifications and do not cause duplicate delivery. " +
+        "Omit --event only for a pure timed delay/recheck or when waiting for unknown mailbox notifications. " +
+        "The host can interrupt the wait and deliver the event in the next prompt.\n\n" +
         "External scripts and spawned terminals require at least one --event. Omit --timeout to wait indefinitely. " +
         "Read the single JSON result even on exit 0: occurred, timed_out, retired or delivery_failed. " +
-        "Retired means the target can no longer occur; inspect event_id and reason.\n\n" +
+        "Retired is returned only for external CLI waits and means the target can no longer occur; inspect event_id and reason " +
+        "(managed waits bound liveness via the required --timeout instead).\n\n" +
         "Copy IDs from command output:\n\n" +
         "terminal spawn/list/details: exited_event_id\n\n" +
         "agent spawn/status: completion_event_id\n\n" +

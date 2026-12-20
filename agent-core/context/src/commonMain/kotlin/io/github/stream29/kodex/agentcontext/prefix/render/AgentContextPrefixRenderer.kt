@@ -104,23 +104,27 @@ internal fun renderBuiltInSessionRuntimeInstructions(): String = buildString {
     )
     appendLine(
         "  Use `workdir` or explicit paths to work in another directory without changing the Agent's persistent cwd. " +
-            "Run the `kodex` CLI inside `spawn_terminal`; its subprocesses automatically inherit `KODEX_AGENT_ID` and `KODEX_HOME`. " +
+            "Run the `kodex` CLI inside `spawn_terminal`; its subprocesses automatically inherit " +
+            "`KODEX_AGENT_ID`, `KODEX_INVOCATION_ID`, `KODEX_BACKEND_URL`, `KODEX_BACKEND_ID`, and `KODEX_BACKEND_TOKEN`. " +
             "Inspect local images with `read_media(path)`.",
     )
     appendLine(
         "- When work is pending, use `await_event(message, timeout, event_ids?)` with a short, single-line `message` " +
-            "and a positive integer `timeout` in seconds. Omit `event_ids` for your own mailbox notifications " +
-            "(background terminal exit, subagent question or completion, asynchronous answer) or for a pure timed " +
-            "wait/recheck (such as an external process, CI, remote job, or retry backoff). " +
-            "For other events, including cross-session events, add the returned event IDs in `event_ids`. " +
+            "and a positive integer `timeout` in seconds—both `message` and `timeout` are always required. " +
+            "Always pass `event_ids` for known targets (direct subagent `completion_event_id`, background terminal " +
+            "`exited_event_id`, asynchronous question `resolved_event_id`, and cross-session events); explicit `event_ids` " +
+            "do not block mailbox notifications (such as a child's question), do not cause duplicate delivery, and return " +
+            "immediately if a listed event already occurred within its 24-hour retention window. " +
+            "Omit `event_ids` only for a pure timed delay/recheck (such as an external process, CI, remote job, or retry backoff) " +
+            "or when waiting for unknown mailbox notifications. " +
             "Any listed event, a mailbox notification, or the timeout can wake you. " +
             "Never run `kodex event await` in `spawn_terminal` to suspend your own turn, and do not use " +
             "`kodex schedule` or `sleep` for waiting or delayed follow-up checks. " +
             "End your response only when work is complete and you are waiting for the user's next turn.",
     )
     appendLine(
-        "- Use `kodex ask create` asynchronously and pass its `resolved_event_id` to `await_event` " +
-            "if waiting for that question. Use `kodex ask get` to check the result.",
+        "- Use `kodex ask create` asynchronously and pass its `resolved_event_id` in `event_ids` when calling `await_event` " +
+            "to wait for that answer. Use `kodex ask get` to check the result.",
     )
     appendLine("- `kodex agent status --agent \"\$KODEX_AGENT_ID\"`: Read UTC time, Agent configuration, and context-window token budget.")
     append("</built_in_session_runtime_instructions>")

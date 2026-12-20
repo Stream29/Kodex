@@ -133,6 +133,7 @@ public fun decodeAwaitEventArguments(input: String): AwaitEventArguments {
     }
     val message = fields["message"] as? JsonPrimitive
     require(message?.isString == true) { "`message` must be nonblank, single-line text." }
+    val timeoutElement = fields["timeout"] ?: throw IllegalArgumentException("`timeout` is required.")
     val eventIds = fields["event_ids"]?.let { ids ->
         require(ids is JsonArray) { "`event_ids` must be an array." }
         ids.map { id ->
@@ -140,7 +141,7 @@ public fun decodeAwaitEventArguments(input: String): AwaitEventArguments {
             id.content
         }
     }
-    return AwaitEventArguments(message.content, fields["timeout"]?.let(::parseTimeoutSeconds), eventIds = eventIds)
+    return AwaitEventArguments(message.content, parseTimeoutSeconds(timeoutElement), eventIds = eventIds)
 }
 
 private fun checkedAwaitDuration(millis: Long): Duration {

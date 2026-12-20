@@ -183,11 +183,14 @@ already has a current result, the wait returns it. Otherwise it waits for the
 next result. A turn can stop while waiting for an external
 event, so a stop event alone does not mean that the work succeeded.
 
-Inspect the JSON result even on exit code `0`: a timeout or retired event is not
-a successful occurrence. Reconnecting does not reset the deadline. Managed ACP
-can wait for its own notifications with `--timeout` and no explicit target.
-Built-in Agents should use the `await_event` model tool to release their running
-turn while waiting.
+Inspect the JSON result even on exit code `0`: for external CLI waits, a
+`timed_out` or `retired` event is not a successful occurrence (`retired` applies
+only to external CLI waits; managed waits bound liveness via the required
+timeout). Reconnecting does not reset the deadline. Managed ACP always requires
+`--timeout` and should pass `--event` for known targets (omitting `--event` only
+for a pure timed delay/recheck or waiting for unknown mailbox notifications).
+Built-in Agents should use the `await_event` model tool (where `message` and
+`timeout` are always required) to release their running turn while waiting.
 
 ### Read-only SQL
 

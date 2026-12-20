@@ -17,15 +17,18 @@ public val AwaitEventParametersSchema: ObjectPropertyDefinition =
         property("event_ids") {
             required = false
             array {
-                description = "Wait for any of these distinct event IDs. Required if timeout is omitted."
+                description = "Distinct event IDs to wait for (any one wakes you). Pass known targets (such as a " +
+                    "child's completion_event_id, background terminal exited_event_id, asynchronous ask " +
+                    "resolved_event_id, or cross-session event IDs). Omit only for a pure timed delay/recheck " +
+                    "or when waiting for unknown mailbox notifications."
                 minItems = 1
                 ofString { }
             }
         }
         property("timeout") {
-            required = false
+            required = true
             integer {
-                description = "Maximum wait in seconds. Required if event_ids is omitted."
+                description = "Maximum wait in positive whole seconds. Always required."
                 minimum = 1.0
             }
         }
