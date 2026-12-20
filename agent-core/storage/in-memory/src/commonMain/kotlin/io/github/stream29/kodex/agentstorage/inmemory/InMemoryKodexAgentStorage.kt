@@ -231,7 +231,6 @@ private class InMemoryTimeline(
                     } else null
                 }
                 is StableTerminalExitedEvent -> commit.terminalId?.let { terminalSource(DynamicEventId.Exited(it).encode()) to false }
-                is StableSubagentCompletedEvent -> commit.completionEventId?.let { it to false }
                 else -> null
             }
             val eventId = explicitSourceEventIds[partIndex] ?: inferred?.first ?: continue

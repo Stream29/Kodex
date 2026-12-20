@@ -5,7 +5,7 @@ package io.github.stream29.kodex.app.ui.compose
 import androidx.compose.ui.focus.FocusRequester
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.application.contract.DocumentPreviewMode
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileTarget
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileLocation
 import io.github.stream29.kodex.app.application.contract.EnvironmentPreviewState
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -35,11 +35,11 @@ private external fun restoreCachedPage()
 
 val mermaidViewerTest by testSuite {
     test("preview return excludes replacement files, new activations and raw mode") {
-        val target = EnvironmentFileTarget("local", null, "/project", "notes.md")
-        val origin = MermaidPreviewOrigin(target, 1L)
-        val file = EnvironmentPreviewState.File(target)
+        val location = EnvironmentFileLocation("local", "/project/notes.md")
+        val origin = MermaidPreviewOrigin(location, 1L)
+        val file = EnvironmentPreviewState.File(location)
         assertTrue(origin.isCurrent(file, 1L))
-        assertFalse(origin.isCurrent(file.copy(target = target.copy(path = "other.md")), 1L))
+        assertFalse(origin.isCurrent(file.copy(location = location.copy(path = "/project/other.md")), 1L))
         assertFalse(origin.isCurrent(file, 2L))
         assertFalse(origin.isCurrent(file.copy(documentMode = DocumentPreviewMode.Raw), 1L))
         assertFalse(origin.isCurrent(null, 1L))

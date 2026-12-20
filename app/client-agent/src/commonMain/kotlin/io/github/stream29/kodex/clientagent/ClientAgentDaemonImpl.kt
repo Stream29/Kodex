@@ -332,11 +332,13 @@ public actual class ClientAgentDaemon internal constructor(
                 DaemonLogger.warn { failure.safeClientAgentCause(listOf(config.token)) }
                 sendFailure.compareAndSet(null, failure)
                 socket.cancel(CancellationException("ACP binary frame send failed", failure))
+                throw failure
             } catch (failure: Exception) {
                 val wrapped = IllegalStateException("Could not send ACP binary frame (${wireBytes.size} bytes)", failure)
                 DaemonLogger.warn { wrapped.safeClientAgentCause(listOf(config.token)) }
                 sendFailure.compareAndSet(null, wrapped)
                 socket.cancel(CancellationException("ACP binary frame send failed", wrapped))
+                throw wrapped
             }
         }
 
@@ -576,6 +578,7 @@ public actual class ClientAgentDaemon internal constructor(
                         is EnvironmentControlFrame.McpStdioConfigSync -> mcpHost?.apply(decoded)
                         is EnvironmentControlFrame.AcpBridgeOpen -> currentAcpHost?.handleOpen(decoded)
                         is EnvironmentControlFrame.AcpBridgeClose -> currentAcpHost?.handleClose(decoded)
+                        is EnvironmentControlFrame.AcpBridgeAck -> currentAcpHost?.handleAck(decoded)
                         is EnvironmentControlFrame.AgentDraining -> {
                             if (decoded.generation == welcome.connectionGeneration) {
                                 val reason = decoded.reason?.redactClientAgentCredentials(listOf(config.token))
@@ -885,6 +888,7 @@ private fun EnvironmentControlFrame.diagnosticContext(): String = when (this) {
     is EnvironmentControlFrame.CancelCall -> "CancelCall (callId=$callId, generation=$generation)"
     is EnvironmentControlFrame.McpStdioStatePush -> "McpStdioStatePush (generation=$generation, revision=$revision)"
     is EnvironmentControlFrame.McpStdioConfigSync -> "McpStdioConfigSync (generation=$generation, revision=$revision)"
+    is EnvironmentControlFrame.AcpBridgeAck -> "AcpBridgeAck (bridgeId=$bridgeId, generation=$generation, ackedChunks=$ackedChunks)"
     is EnvironmentControlFrame.Heartbeat -> "Heartbeat (generation=$generation)"
     else -> this::class.simpleName ?: "control frame"
 }

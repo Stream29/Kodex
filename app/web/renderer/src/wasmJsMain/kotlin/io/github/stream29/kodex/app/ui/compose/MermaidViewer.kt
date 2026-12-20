@@ -19,7 +19,7 @@ import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.HtmlElementView
 import io.github.stream29.kodex.app.application.contract.DocumentPreviewMode
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileTarget
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileLocation
 import io.github.stream29.kodex.app.application.contract.EnvironmentPreviewState
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import kotlin.js.JsAny
@@ -33,9 +33,9 @@ import org.w3c.dom.events.KeyboardEvent
 internal sealed interface EnlargedPreview
 internal object EnlargedHtml : EnlargedPreview
 
-internal class MermaidPreviewOrigin(private val target: EnvironmentFileTarget, private val activation: Long) {
+internal class MermaidPreviewOrigin(private val location: EnvironmentFileLocation, private val activation: Long) {
     fun isCurrent(file: EnvironmentPreviewState.File?, currentActivation: Long?): Boolean =
-        file != null && file.target == target && file.documentMode == DocumentPreviewMode.Render &&
+        file != null && file.location == location && file.documentMode == DocumentPreviewMode.Render &&
             currentActivation == activation
 }
 

@@ -88,6 +88,8 @@ public interface ApplicationViewModel : AutoCloseable {
     /** Stable application children, available when the host supplies a environment-files port. */
     public val environmentFiles: EnvironmentFilesViewModel? get() = null
     public val environmentPreview: EnvironmentPreviewViewModel? get() = null
+    /** Read-only environment file reader, available when the host supplies an environment-files port. */
+    public val environmentFileReader: EnvironmentFileReader? get() = null
     /** Bounded per-environment registry of recently confirmed canonical directories. */
     public val recentDirectories: RecentDirectoriesRegistry? get() = null
     /** Live control rejection notices. The host may supply its existing notification host. */

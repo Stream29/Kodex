@@ -66,16 +66,22 @@ public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String
     }
 
     override fun emit(eventId: String, payload: DynamicEventRecordPayload, now: Instant): Boolean {
+        val encoded = DynamicEventJson.encodeToJsonElement(DynamicEventRecordPayload.serializer(), payload).cleanText()
+        val stored = DynamicEventJson.decodeFromJsonElement(DynamicEventRecordPayload.serializer(), encoded)
+        val completionSourceId = (stored.body as? DynamicEventBody.SubagentCompleted)?.sourceEventId?.takeIf(String::isNotBlank)
         // The upsert locks both a pre-existing subscription and a newly created address through commit.
         val pending = jdbc.prepareStatement(
             """INSERT INTO pending_events AS p(event_id) VALUES (?)
-               ON CONFLICT (event_id) DO UPDATE SET updated_at = now() WHERE p.payload IS NULL
+               ON CONFLICT (event_id) DO UPDATE SET updated_at = now()
+               WHERE p.payload IS NULL
+                  OR (?::text IS NOT NULL AND p.payload->'body'->>'source_event_id' IS DISTINCT FROM ?::text)
                RETURNING listeners, payload, deadline""",
         ).use { stmt ->
             stmt.setString(1, eventId)
+            stmt.setString(2, completionSourceId)
+            stmt.setString(3, completionSourceId)
             stmt.executeQuery().use { if (!it.next()) return false else it.event(eventId) }
         }
-        val encoded = DynamicEventJson.encodeToJsonElement(DynamicEventRecordPayload.serializer(), payload).cleanText()
         jdbc.prepareStatement(
             """UPDATE pending_events SET payload = ?::jsonb, listeners = '{}',
                deadline = ?::timestamptz + interval '24 hours', updated_at = now() WHERE event_id = ?""",
@@ -85,11 +91,10 @@ public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String
             it.setString(3, eventId)
             check(it.executeUpdate() == 1)
         }
-        val stored = DynamicEventJson.decodeFromJsonElement(DynamicEventRecordPayload.serializer(), encoded)
         val recipients = pending.listeners.toMutableSet()
         payload.ownerAgentId?.let { recipients.add(it) }
         for (agent in recipients.sorted()) {
-            val id = "event:$eventId:$agent"
+            val id = stored.deliveryCommandId(eventId, agent)
             val owner = if (agent == payload.ownerAgentId) stored.toOwnerSteerableOrNull() else null
             val steer = TurnControl.Steer(
                 commandId = id, targetEpoch = (stored.body as? DynamicEventBody.AskAnswered)?.epoch?.takeIf { agent == stored.ownerAgentId },

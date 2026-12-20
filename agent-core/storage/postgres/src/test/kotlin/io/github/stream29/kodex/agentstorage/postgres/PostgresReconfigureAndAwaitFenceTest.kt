@@ -7,11 +7,13 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
@@ -26,6 +28,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getPendingToolsAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -47,6 +50,7 @@ import java.time.ZoneOffset
 import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -377,6 +381,7 @@ internal val postgresReconfigureAndAwaitFenceTest by testSuite(
             val evMultiEvent = "agent:5:stopped:1"
             val evClaimed = "agent:6:stopped:1"
             val evOtherTarget = "agent:7:stopped:1"
+            val evOtherCompletedTarget = "agent:8:completed"
 
             db.transaction {
                 // 1. Unclaimed pure listener (ownerAgentId = null) -> DELETE
@@ -391,7 +396,7 @@ internal val postgresReconfigureAndAwaitFenceTest by testSuite(
                     ),
                     reconfTs(1),
                 )
-                // 2. Unclaimed pure listener (ownerAgentId = other != agent) -> DELETE
+                // 2. Unclaimed legacy pure listener (ownerAgentId = other != agent) -> DELETE
                 insertOutboxRow(
                     agent,
                     "event:$evListenerOtherOwner:$agent",
@@ -468,8 +473,71 @@ internal val postgresReconfigureAndAwaitFenceTest by testSuite(
                     ),
                     reconfTs(7),
                 )
+                // 8. Unclaimed per-commit pure listener for evListenerOtherOwner -> DELETE
+                insertOutboxRow(
+                    agent,
+                    "event:completion-commit:101:$agent",
+                    TurnControl.Steer(
+                        commandId = "event:completion-commit:101:$agent",
+                        events = listOf(Work.Event.DynamicEventObserved(evListenerOtherOwner, "completed commit 101")),
+                        sourceEventId = "event:completion-commit:101:$agent",
+                        ownerAgentId = other,
+                    ),
+                    reconfTs(8),
+                )
+                // 9. Unclaimed per-commit Owner notification (StableSubagentCompletedEvent) -> KEEP
+                insertOutboxRow(
+                    agent,
+                    "event:completion-commit:102:$agent",
+                    TurnControl.Steer(
+                        commandId = "event:completion-commit:102:$agent",
+                        events = listOf(StableSubagentCompletedEvent(AgentId(3), AgentCompletionOutcome.Success, completionEventId = evOwnerSameAgent)),
+                        sourceEventId = "event:completion-commit:102:$agent",
+                        ownerAgentId = agent,
+                    ),
+                    reconfTs(9),
+                )
+                // 10. Unclaimed per-commit Owner notification (DynamicEventObserved with ownerAgentId == agent) -> KEEP
+                insertOutboxRow(
+                    agent,
+                    "event:completion-commit:103:$agent",
+                    TurnControl.Steer(
+                        commandId = "event:completion-commit:103:$agent",
+                        events = listOf(Work.Event.DynamicEventObserved(evOwnerSameAgent, "owner observed")),
+                        sourceEventId = "event:completion-commit:103:$agent",
+                        ownerAgentId = agent,
+                    ),
+                    reconfTs(10),
+                )
+                // 11. Claimed per-commit pure listener -> KEEP
+                insertOutboxRow(
+                    agent,
+                    "event:completion-commit:104:$agent",
+                    TurnControl.Steer(
+                        commandId = "event:completion-commit:104:$agent",
+                        events = listOf(Work.Event.DynamicEventObserved(evListenerOtherOwner, "claimed commit 104")),
+                        sourceEventId = "event:completion-commit:104:$agent",
+                        ownerAgentId = other,
+                    ),
+                    reconfTs(11),
+                    claimToken = "claim-2",
+                    claimUntil = reconfTs(60),
+                )
+                // 12. Unclaimed per-commit pure listener for another non-removed Completed target -> KEEP
+                insertOutboxRow(
+                    agent,
+                    "event:completion-commit:105:$agent",
+                    TurnControl.Steer(
+                        commandId = "event:completion-commit:105:$agent",
+                        events = listOf(Work.Event.DynamicEventObserved(evOtherCompletedTarget, "other completed")),
+                        sourceEventId = "event:completion-commit:105:$agent",
+                        ownerAgentId = other,
+                    ),
+                    reconfTs(12),
+                )
 
                 assertEquals(0, deleteUnclaimedListenerWakeups(agent, emptySet()))
+                assertEquals(0, deleteUnclaimedListenerWakeups(agent, setOf("agent:99:stopped:1")))
                 val deleted = deleteUnclaimedListenerWakeups(
                     agent,
                     setOf(
@@ -481,7 +549,7 @@ internal val postgresReconfigureAndAwaitFenceTest by testSuite(
                         evClaimed,
                     ),
                 )
-                assertEquals(2, deleted)
+                assertEquals(3, deleted)
                 assertEquals(
                     listOf(
                         "event:$evOwnerSameAgent:$agent",
@@ -489,6 +557,10 @@ internal val postgresReconfigureAndAwaitFenceTest by testSuite(
                         "event:$evMultiEvent:$agent",
                         "event:$evClaimed:$agent",
                         "event:$evOtherTarget:$agent",
+                        "event:completion-commit:102:$agent",
+                        "event:completion-commit:103:$agent",
+                        "event:completion-commit:104:$agent",
+                        "event:completion-commit:105:$agent",
                     ),
                     outboxCommandIds(agent),
                 )
@@ -563,8 +635,137 @@ internal val postgresReconfigureAndAwaitFenceTest by testSuite(
                 val payload = assertNotNull(PostgresEventLedger(this, schema).read(completedEventId)?.payload)
                 val body = payload.body as DynamicEventBody.SubagentCompleted
                 assertEquals(AgentCompletionOutcome.Success, body.outcome)
-                assertEquals(listOf("event:$completedEventId:$root"), outboxCommandIds(root))
+                val sourceEventId = assertNotNull(body.sourceEventId)
+                assertTrue(sourceEventId.startsWith("completion-commit:"))
+                assertEquals(listOf("event:$sourceEventId:$root"), outboxCommandIds(root))
             }
+        }
+    }
+
+    test("settleBuiltinAwaitsBatchIfAt deduplicates SubagentCompleted per commit and neither Postgres nor InMemory falls back to completionEventId as source_event_id") {
+        withReconfTestDb { db, schema ->
+            val root = AgentId(1)
+            val child = AgentId(2)
+            val initial = reconfSettings("m0")
+            db.transaction {
+                insertAgentRow(root, initial)
+                insertAgentRow(child, initial, parent = root)
+            }
+            val rootPg = PostgresAgentStorage.open(db, root)
+            val childPg = PostgresAgentStorage.open(db, child)
+            val rootMem = InMemoryKodexAgentStorage.empty(root)
+            rootPg.commitInitial(rootPg.currentHead().revertClock, listOf(initial), reconfTs(0))
+            childPg.commitInitial(childPg.currentHead().revertClock, listOf(initial), reconfTs(0))
+            rootMem.commitInitial(rootMem.currentHead().revertClock, listOf(initial), reconfTs(0))
+
+            val completedEventId = DynamicEventId.Completed(child).encode()
+
+            // 1. Neither Postgres nor InMemory derives source_event_id from StableSubagentCompletedEvent.completionEventId.
+            for (store in listOf<MutableKodexAgentStorage>(rootPg, rootMem)) {
+                val (_, f) = store.beginTurn()
+                val idx1 = store.commitIfAt(
+                    f.revertClock,
+                    f.turnClock,
+                    f.mainTrackIndex,
+                    listOf(StableSubagentCompletedEvent(child, AgentCompletionOutcome.Failure, "r0", completedEventId)),
+                    reconfTs(1),
+                )
+                store.commitIfAt(
+                    f.revertClock,
+                    f.turnClock,
+                    idx1,
+                    listOf(StableSubagentCompletedEvent(child, AgentCompletionOutcome.Success, null, completedEventId)),
+                    reconfTs(2),
+                )
+                assertTrue(store.findCommittedSourceEventIds(setOf(completedEventId, "event:$completedEventId:$root")).isEmpty())
+            }
+
+            // 2. Builtin await settlement deduplicates concurrent emit trailing commit using event:completion-commit:<id>:<root>.
+            val (_, rf1) = rootPg.beginTurn()
+            val aw1 = PendingAwait(
+                callId = "aw-c1",
+                arguments = AwaitEventArguments("wait child 1", 60, eventIds = listOf(completedEventId)),
+                timeoutAt = reconfTs(100),
+            )
+            rootPg.addPendingIfAt(rf1.revertClock, rf1.turnClock, aw1, reconfTs(10))
+
+            val (_, cf1) = childPg.beginTurn()
+            childPg.commitIfAt(cf1.revertClock, cf1.turnClock, cf1.mainTrackIndex, listOf(Completed.Failure("f1")), reconfTs(11))
+            val source1 = db.transaction {
+                val body = assertNotNull(PostgresEventLedger(this, schema).read(completedEventId)?.payload?.body as? DynamicEventBody.SubagentCompleted)
+                assertNotNull(body.sourceEventId)
+            }
+            val key1 = "event:$source1:$root"
+
+            val res1 = rootPg.settleBuiltinAwaitsBatchIfAt(
+                revertClock = rf1.revertClock,
+                turnClock = rf1.turnClock,
+                expectedLeaseId = null,
+                targets = listOf(aw1),
+                trailingCommits = listOf(StableSubagentCompletedEvent(child, AgentCompletionOutcome.Failure, "f1", completedEventId)),
+                trailingSourceEventIds = mapOf(0 to key1),
+                buildCompletedCommit = { record, outcome, pgNow ->
+                    val wait = record as PendingAwait
+                    val occurred = outcome as? EventOutcome.Occurred
+                    StableAwait(
+                        wait.callId,
+                        wait.itemId,
+                        wait.arguments,
+                        StableAwaitEventResult.Output(AwaitEventOutput(pgNow, eventId = occurred?.eventId)),
+                    )
+                },
+                timestamp = reconfTs(12),
+            )
+            assertTrue(res1.resolvedOutcomes[aw1.callId] is EventOutcome.Occurred)
+            val afterFirst = rootPg.getCommitsIn(1L..rootPg.latestIndex(), setOf(CommitType.IndexEventSteer))
+                .map { it.commit }
+                .filterIsInstance<StableSubagentCompletedEvent>()
+            // 2 from step 1 + exactly 1 (deduplicated) from res1.
+            assertEquals(3, afterFirst.size)
+            assertEquals(setOf(key1), rootPg.findCommittedSourceEventIds(setOf(key1, completedEventId, "event:$completedEventId:$root")))
+
+            // 3. Subsequent completion supplements a new StableSubagentCompletedEvent via per-commit key when trailingCommits is empty.
+            val (_, cf2) = childPg.beginTurn()
+            childPg.commitIfAt(cf2.revertClock, cf2.turnClock, cf2.mainTrackIndex, listOf(Completed.Success), reconfTs(20))
+            val source2 = db.transaction {
+                val body = assertNotNull(PostgresEventLedger(this, schema).read(completedEventId)?.payload?.body as? DynamicEventBody.SubagentCompleted)
+                assertNotNull(body.sourceEventId)
+            }
+            assertNotEquals(source1, source2)
+            val key2 = "event:$source2:$root"
+
+            val aw2 = PendingAwait(
+                callId = "aw-c2",
+                arguments = AwaitEventArguments("wait child 2", 60, eventIds = listOf(completedEventId)),
+                timeoutAt = reconfTs(120),
+            )
+            rootPg.addPendingIfAt(rf1.revertClock, rf1.turnClock, aw2, reconfTs(21))
+            val res2 = rootPg.settleBuiltinAwaitsBatchIfAt(
+                revertClock = rf1.revertClock,
+                turnClock = rf1.turnClock,
+                expectedLeaseId = null,
+                targets = listOf(aw2),
+                trailingCommits = emptyList(),
+                trailingSourceEventIds = emptyMap(),
+                buildCompletedCommit = { record, outcome, pgNow ->
+                    val wait = record as PendingAwait
+                    val occurred = outcome as? EventOutcome.Occurred
+                    StableAwait(
+                        wait.callId,
+                        wait.itemId,
+                        wait.arguments,
+                        StableAwaitEventResult.Output(AwaitEventOutput(pgNow, eventId = occurred?.eventId)),
+                    )
+                },
+                timestamp = reconfTs(22),
+            )
+            assertTrue(res2.resolvedOutcomes[aw2.callId] is EventOutcome.Occurred)
+            val afterSecond = rootPg.getCommitsIn(1L..rootPg.latestIndex(), setOf(CommitType.IndexEventSteer))
+                .map { it.commit }
+                .filterIsInstance<StableSubagentCompletedEvent>()
+            assertEquals(4, afterSecond.size)
+            assertEquals(AgentCompletionOutcome.Success, afterSecond.last().outcome)
+            assertEquals(setOf(key1, key2), rootPg.findCommittedSourceEventIds(setOf(key1, key2, completedEventId, "event:$completedEventId:$root")))
         }
     }
 }

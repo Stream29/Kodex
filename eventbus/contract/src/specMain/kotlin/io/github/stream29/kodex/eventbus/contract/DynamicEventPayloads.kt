@@ -53,6 +53,17 @@ public data class DynamicEventRecordPayload(
     @SerialName("auth_scope") public val authScope: DynamicEventAuthScope,
     public val body: DynamicEventBody,
 ) {
+    /**
+     * Per-occurrence delivery identity: uses [DynamicEventBody.SubagentCompleted.sourceEventId]
+     * when present and non-blank so distinct completion commits never collide on the wait address.
+     */
+    public fun deliveryEventKey(eventId: String): String =
+        (body as? DynamicEventBody.SubagentCompleted)?.sourceEventId?.takeIf(String::isNotBlank) ?: eventId
+
+    /** Command and `source_event_id` key for delivering this event to [recipient]. */
+    public fun deliveryCommandId(eventId: String, recipient: AgentId): String =
+        "event:${deliveryEventKey(eventId)}:$recipient"
+
     /** Non-owner and stopped-turn delivery. Keep authorization metadata out of listener history. */
     public fun toObservedSteerable(eventId: String): Work.Event.DynamicEventObserved {
         val detail = when (val event = body) {
@@ -146,5 +157,5 @@ public sealed interface DynamicEventBody {
 
 public fun io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome.Occurred.ownerSourceEventId(): String {
     val payload = DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), payloadJson)
-    return (payload.body as? DynamicEventBody.SubagentCompleted)?.sourceEventId ?: eventId
+    return payload.deliveryEventKey(eventId)
 }

@@ -1,9 +1,10 @@
 package io.github.stream29.kodex.app.web
 
-import io.github.stream29.kodex.app.application.contract.EnvironmentFilePayload
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileLocation
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileRead
 import io.github.stream29.kodex.app.application.contract.EnvironmentFileWriteResult
 import io.github.stream29.kodex.app.application.contract.EnvironmentFilesPort
-import io.github.stream29.kodex.app.application.contract.EnvironmentInlineImage
+import io.github.stream29.kodex.app.application.contract.FileReadCondition
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentDirectoryPage
@@ -28,21 +29,11 @@ internal class BrowserEnvironmentFilesPort(
         }
     }
 
-    override suspend fun readFile(
-        environmentId: String,
-        path: String,
-        workingDirectory: String?,
+    override suspend fun read(
+        location: EnvironmentFileLocation,
         maxBytes: Long?,
-    ): EnvironmentFilePayload {
-        return content.read(environmentId, path, workingDirectory, maxBytes)
-    }
-
-    override suspend fun readInlineImage(
-        environmentId: String,
-        path: String,
-        acceptsCanonicalPath: (String) -> Boolean,
-        ifVersion: String?,
-    ): EnvironmentInlineImage? = content.readVersioned(environmentId, path, null, null, acceptsCanonicalPath, ifVersion)
+        condition: FileReadCondition,
+    ): EnvironmentFileRead = content.read(location, maxBytes, condition)
 
     override suspend fun writeText(
         environmentId: String,

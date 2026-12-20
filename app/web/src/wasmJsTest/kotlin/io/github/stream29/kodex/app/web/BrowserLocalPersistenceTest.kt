@@ -34,11 +34,10 @@ import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ChildNavigationOrigin
 import io.github.stream29.kodex.app.application.contract.DocumentPreviewMode
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileTarget
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileLocation
 import io.github.stream29.kodex.app.application.contract.EnvironmentFilesRootKey
 import io.github.stream29.kodex.app.application.contract.EnvironmentFilesState
 import io.github.stream29.kodex.app.application.contract.EnvironmentFilesViewModel
-import io.github.stream29.kodex.app.application.contract.EnvironmentInlineImage
 import io.github.stream29.kodex.app.application.contract.EnvironmentPreviewState
 import io.github.stream29.kodex.app.application.contract.EnvironmentPreviewViewModel
 import io.github.stream29.kodex.app.application.contract.EnvironmentReviewPatch
@@ -1321,10 +1320,9 @@ private class FakeEnvironmentPreviewViewModel : EnvironmentPreviewViewModel {
     var openFileCalls: Int = 0
         private set
 
-    override fun openFile(environmentId: String, environmentName: String?, rootDirectory: String, path: String) {
+    override fun openFile(location: EnvironmentFileLocation, htmlBundleRoot: String?) {
         openFileCalls++
     }
-    override suspend fun readInlineImage(target: EnvironmentFileTarget, ifVersion: String?): EnvironmentInlineImage? = null
     override fun openReview(
         sourceAgentId: AgentId,
         sourceTitle: String,

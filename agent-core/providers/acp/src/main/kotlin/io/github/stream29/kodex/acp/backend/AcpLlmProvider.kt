@@ -44,6 +44,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationWithIndex
@@ -608,6 +609,7 @@ public class AcpLlmProvider internal constructor(
                         val priorAlert = resumeAfterAlert
                         executionResult = host.withStreamingOutput {
                             PromptOutput(
+                                agentId = agentId,
                                 host = host,
                                 handle = handle,
                                 client = client,
@@ -677,6 +679,7 @@ public class AcpLlmProvider internal constructor(
     )
 
     private class PromptOutput(
+        private val agentId: AgentId,
         private val host: ProviderHost,
         private val handle: AcpBridgeHandle,
         private val client: AcpClientConfig,
@@ -782,7 +785,31 @@ public class AcpLlmProvider internal constructor(
                                     host.advancePromptSeq()
                                     if (host.hasValidPreemptingControl()) throw PromptPreempted()
                                     val frontier = if (resumeAfterAlert == null) frozenFrontier else host.currentFrontier()
-                                    host.commit(frontier, listOf(cursor))
+                                    try {
+                                        host.commit(frontier, listOf(cursor))
+                                    } catch (mismatch: MainTrackFrontierMismatchException) {
+                                        if (mismatch.isProviderWriteOwnershipLost()) {
+                                            AcpProviderLogger.warn(mismatch) {
+                                                "ACP prompt cursor commit lost write ownership before wire send: " +
+                                                    "agentId=${agentId.value}, externalSessionId=${cursor.externalSessionId}, " +
+                                                    "expectedTurnClock=${mismatch.expectedTurnClock.value}, " +
+                                                    "expectedMainTrackIndex=${mismatch.expectedMainTrackIndex}, " +
+                                                    "actual=${mismatch.actual}, stopped=${mismatch.stopped}, " +
+                                                    "resumeAfterAlert=${resumeAfterAlert != null}"
+                                            }
+                                            throw mismatch
+                                        }
+                                        host.requireActiveTurn()
+                                        AcpProviderLogger.warn(mismatch) {
+                                            "ACP prompt cursor commit observed same-clock main-track frontier drift before wire send; deferring to safepoint: " +
+                                                "agentId=${agentId.value}, externalSessionId=${cursor.externalSessionId}, " +
+                                                "expectedTurnClock=${mismatch.expectedTurnClock.value}, " +
+                                                "expectedMainTrackIndex=${mismatch.expectedMainTrackIndex}, " +
+                                                "actual=${mismatch.actual}, stopped=${mismatch.stopped}, " +
+                                                "resumeAfterAlert=${resumeAfterAlert != null}"
+                                        }
+                                        throw PromptFrontierDrifted()
+                                    }
                                 },
                                 onSendEntered = {
                                     sendEntered = true
@@ -884,6 +911,18 @@ public class AcpLlmProvider internal constructor(
                         failure is RecoverableTurnInterruptionException ||
                             (!failure.isProviderWriteOwnershipLost() && AcpBridgeHandle.isDisconnectError(failure))
                         )
+                val shouldCloseBridge = if (sendEntered) {
+                    missing || disconnected
+                } else {
+                    !created && (
+                        missing || (
+                            disconnected && (
+                                failure is AcpEnvironmentOfflineException ||
+                                    AcpBridgeHandle.isDisconnectError(failure)
+                                )
+                            )
+                        )
+                }
                 withContext(NonCancellable) {
                     try {
                         if (sendEntered) {
@@ -904,7 +943,7 @@ public class AcpLlmProvider internal constructor(
                             )
                         }
                     } finally {
-                        if ((missing || disconnected) && (sendEntered || !created)) {
+                        if (shouldCloseBridge) {
                             failure.suppressCleanup { handle.closeAttachmentIfMatches(attachedIdentity, planned = false) }
                         }
                     }
@@ -1427,7 +1466,11 @@ public class AcpLlmProvider internal constructor(
     }
 }
 
-internal class PromptPreempted : IllegalStateException()
+internal sealed class PromptPreSendYield : IllegalStateException()
+
+internal class PromptPreempted : PromptPreSendYield()
+
+internal class PromptFrontierDrifted : PromptPreSendYield()
 
 internal suspend fun KodexAgentStorage.acpHistoryUpperBound(frontier: MainTrackFrontier): Long {
     val range = 1L..frontier.mainTrackIndex

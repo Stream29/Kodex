@@ -1,28 +1,30 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
-import io.github.stream29.kodex.auth.CallerIdentity
-import io.github.stream29.kodex.cli.server.core.*
-
 import io.github.oshai.kotlinlogging.KotlinLogging
-
-
-import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.BusinessSlowWriter
 import io.github.stream29.kodex.app.cloudbackend.CloudBusinessAuthentication
 import io.github.stream29.kodex.app.cloudbackend.RpcProtocolVersionPlugin
 import io.github.stream29.kodex.app.cloudbackend.businessDiagnostic
 import io.github.stream29.kodex.app.cloudbackend.forDiagnosticLog
+import io.github.stream29.kodex.app.cloudbackend.isClosedBusinessTransport
 import io.github.stream29.kodex.app.cloudbackend.isDisconnectedWrite
 import io.github.stream29.kodex.app.cloudbackend.observeJettyWriteFailure
-import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.app.cloudbackend.peerClosed
 import io.github.stream29.kodex.app.cloudbackend.trackBusinessDisconnect
 import io.github.stream29.kodex.app.cloudbackend.withClientDisconnectCancellation
+import io.github.stream29.kodex.auth.CallerIdentity
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
 import io.github.stream29.kodex.backend.http.BusinessSseKeepaliveInterval
 import io.github.stream29.kodex.backend.http.BusinessSseWriteTimeout
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
+import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.cli.server.core.CliContext
+import io.github.stream29.kodex.cli.server.core.CliEngine
+import io.github.stream29.kodex.cli.server.core.CliResult
+import io.github.stream29.kodex.cli.server.core.cliBusinessFailure
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -38,7 +40,16 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.RoutingCall
 import io.ktor.server.routing.post
+import io.ktor.util.AttributeKey
 import io.ktor.utils.io.readAvailable
+import java.io.ByteArrayOutputStream
+import java.io.InterruptedIOException
+import java.io.OutputStream
+import java.nio.channels.ClosedByInterruptException
+import java.nio.charset.CharacterCodingException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.time.Duration
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
@@ -48,7 +59,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.produce
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runInterruptible
@@ -56,17 +67,64 @@ import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.ByteArrayOutputStream
-import java.io.OutputStream
-import java.nio.charset.CharacterCodingException
 
 private val cliRouteLogger = KotlinLogging.logger {}
 
+private val CliWriteDisconnectObserverKey = AttributeKey<CliWriteDisconnectObserver>("CliWriteDisconnectObserver")
+
+private class CliWriteDisconnectObserver(
+    private val call: RoutingCall,
+) {
+    private val installed = AtomicBoolean(false)
+    private val writeDisconnect = AtomicReference<Throwable?>(null)
+    private val activeWriter = AtomicReference<Job?>(null)
+
+    fun install() {
+        if (!installed.compareAndSet(false, true)) return
+        call.observeJettyWriteFailure { failure ->
+            if (failure.isClosedBusinessTransport() || call.isDisconnectedWrite(failure)) {
+                writeDisconnect.compareAndSet(null, failure)
+                activeWriter.get()?.cancel(CancellationException("Client disconnected", failure))
+            }
+        }
+    }
+
+    fun isWriteDisconnect(failure: Throwable): Boolean =
+        failure.isClosedBusinessTransport() ||
+            call.isDisconnectedWrite(failure) ||
+            writeDisconnect.get() != null
+
+    private fun throwIfDisconnected() {
+        writeDisconnect.get()?.let { throw CancellationException("Client disconnected", it) }
+        if (call.peerClosed()) throw CancellationException("Client disconnected")
+    }
+
+    suspend fun <T> withActiveWriter(block: suspend () -> T): T = coroutineScope {
+        install()
+        throwIfDisconnected()
+        val writer = coroutineContext.job
+        val previous = activeWriter.getAndSet(writer)
+        try {
+            throwIfDisconnected()
+            block()
+        } finally {
+            activeWriter.compareAndSet(writer, previous)
+        }
+    }
+}
+
+private fun RoutingCall.cliWriteDisconnectObserver(): CliWriteDisconnectObserver =
+    attributes.computeIfAbsent(CliWriteDisconnectObserverKey) { CliWriteDisconnectObserver(this) }
+
 /** Admission covers command execution too: a ticket may already exist before the first frame. */
-internal class CliDrain {
+internal class CliDrain(
+    private val drainTimeout: Duration = BusinessSseWriteTimeout,
+) {
     private val stop = CompletableDeferred<Unit>()
     val draining: Deferred<Unit> get() = stop
     private val active = mutableSetOf<Job>()
+
+    fun activeCount(): Int = synchronized(active) { active.size }
 
     suspend fun serve(call: RoutingCall, block: suspend () -> Unit) = coroutineScope {
         val request = coroutineContext.job
@@ -83,7 +141,7 @@ internal class CliDrain {
     suspend fun drain() {
         stop.complete(Unit)
         val pending = synchronized(active) { active.toList() }
-        if (withTimeoutOrNull(BusinessSseWriteTimeout) { pending.joinAll() } == null) {
+        if (withTimeoutOrNull(drainTimeout) { pending.joinAll() } == null) {
             cliRouteLogger.warn { "CLI drain timed out; cancelling unfinished requests." }
             pending.forEach { it.cancel() }
             pending.joinAll()
@@ -96,28 +154,33 @@ internal fun Route.installCloudCliRoute(
     engine: CliEngine,
     protocolVersion: String,
     drain: CliDrain = CliDrain(),
+) = installCloudCliRoute(
+    authentication = authentication,
+    protocolVersion = protocolVersion,
+    drain = drain,
+    execute = engine::execute,
+)
+
+internal fun Route.installCloudCliRoute(
+    authentication: CloudBusinessAuthentication,
+    protocolVersion: String,
+    drain: CliDrain = CliDrain(),
+    sseWriteTimeout: Duration = BusinessSseWriteTimeout,
+    sseKeepaliveInterval: Duration = BusinessSseKeepaliveInterval,
+    execute: suspend (CliContext) -> CliResult,
 ) {
     post(CliWireProtocol.Path) {
         if (call.isHandled) return@post
         call.trackBusinessDisconnect()
+        call.cliWriteDisconnectObserver().install()
         val result = try {
             val identity = authentication.authenticateCli(call)
             if (!call.request.contentType().withoutParameters().match(ContentType.Application.Json)) {
                 CliResult.Text("Expected application/json.\n", 2, HttpStatusCode.UnsupportedMediaType)
             } else {
-                val channel = call.receiveChannel()
-                val bytes = ByteArrayOutputStream()
-                val buffer = ByteArray(8192)
-                while (true) {
-                    val count = channel.readAvailable(buffer, 0, buffer.size)
-                    if (count < 0) break
-                    if (count > CliWireProtocol.MaxRequestBytes - bytes.size()) {
-                        rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
-                    }
-                    bytes.write(buffer, 0, count)
-                }
+                val body = call.readCliRequestBody()
                 val request = try {
-                    CliWireProtocol.decodeRequest(bytes.toByteArray())
+                    CliWireProtocol.decodeRequest(body)
                 } catch (_: IllegalArgumentException) {
                     rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
                 } catch (_: CharacterCodingException) {
@@ -136,7 +199,9 @@ internal fun Route.installCloudCliRoute(
                         Throwable::businessDiagnostic, Throwable::forDiagnosticLog,
                     )
                 }
-                return@post drain.serve(call) { call.executeCli(context, engine, drain.draining) }
+                return@post drain.serve(call) {
+                    call.executeCli(context, execute, drain.draining, sseWriteTimeout, sseKeepaliveInterval)
+                }
             }
         } catch (failure: BusinessRejected) {
             if (call.response.isCommitted) throw failure
@@ -161,31 +226,96 @@ internal fun Route.installCloudCliRoute(
     }
 }
 
-private suspend fun RoutingCall.respondCliText(result: CliResult.Text) {
-    response.header(HttpHeaders.CacheControl, "no-store")
-    response.header(CliWireProtocol.ExitCodeHeader, result.exitCode.toString())
-    respondText(result.body, ContentType.parse(CliWireProtocol.TextContentType), result.status)
+private suspend fun RoutingCall.readCliRequestBody(): ByteArray {
+    val bytes = ByteArrayOutputStream()
+    val buffer = ByteArray(8192)
+    try {
+        val channel = receiveChannel()
+        while (true) {
+            val count = channel.readAvailable(buffer, 0, buffer.size)
+            if (count < 0) break
+            if (count > CliWireProtocol.MaxRequestBytes - bytes.size()) {
+                rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
+            }
+            bytes.write(buffer, 0, count)
+        }
+    } catch (failure: CancellationException) {
+        throw failure
+    } catch (failure: BusinessRejected) {
+        throw failure
+    } catch (failure: Exception) {
+        if (failure.isClosedBusinessTransport() || peerClosed()) {
+            throw CancellationException("Client disconnected", failure)
+        }
+        throw failure
+    }
+    return bytes.toByteArray()
 }
 
-private suspend fun RoutingCall.executeCli(context: CliContext, engine: CliEngine, draining: Deferred<Unit>) {
+private suspend fun RoutingCall.respondCliText(result: CliResult.Text) {
+    val observer = cliWriteDisconnectObserver()
+    try {
+        observer.withActiveWriter {
+            response.header(HttpHeaders.CacheControl, "no-store")
+            response.header(CliWireProtocol.ExitCodeHeader, result.exitCode.toString())
+            respondText(result.body, ContentType.parse(CliWireProtocol.TextContentType), result.status)
+        }
+    } catch (failure: CancellationException) {
+        throw failure
+    } catch (failure: Exception) {
+        if (observer.isWriteDisconnect(failure)) {
+            throw CancellationException("Client disconnected", failure)
+        }
+        throw failure
+    }
+}
+
+private suspend fun RoutingCall.executeCli(
+    context: CliContext,
+    execute: suspend (CliContext) -> CliResult,
+    draining: Deferred<Unit>,
+    sseWriteTimeout: Duration,
+    sseKeepaliveInterval: Duration,
+) {
+    val observer = cliWriteDisconnectObserver()
     var pending: CliResult.Stream? = null
     var terminal = false
     try {
         withClientDisconnectCancellation {
-            when (val result = engine.execute(context)) {
+            when (val result = execute(context)) {
                 is CliResult.Text -> respondCliText(result)
                 is CliResult.Stream -> {
                     pending = result
-                    response.header(HttpHeaders.CacheControl, "no-store")
-                    response.header("X-Accel-Buffering", "no")
-                    val writer = currentCoroutineContext().job
-                    observeJettyWriteFailure { failure ->
-                        if (isDisconnectedWrite(failure)) writer.cancel(CancellationException("Client disconnected", failure))
-                    }
-                    // Jetty closes OutputStreamContent synchronously. A successful frame flush alone
-                    // does not establish that the final socket write completed.
-                    respondOutputStream(ContentType.parse(CliWireProtocol.SseContentType)) {
-                        terminal = writeCliStream(context, result, draining)
+                    var streamBodyEntered = false
+                    var streamBodyReturnedNormally = false
+                    try {
+                        observer.withActiveWriter {
+                            response.header(HttpHeaders.CacheControl, "no-store")
+                            response.header("X-Accel-Buffering", "no")
+                            // Jetty closes OutputStreamContent synchronously. A successful frame flush alone
+                            // does not establish that the final socket write completed.
+                            respondOutputStream(ContentType.parse(CliWireProtocol.SseContentType)) {
+                                streamBodyEntered = true
+                                terminal = writeCliStream(
+                                    context = context,
+                                    stream = result,
+                                    draining = draining,
+                                    observer = observer,
+                                    writeTimeout = sseWriteTimeout,
+                                    keepaliveInterval = sseKeepaliveInterval,
+                                )
+                                streamBodyReturnedNormally = true
+                            }
+                        }
+                    } catch (failure: CancellationException) {
+                        throw failure
+                    } catch (failure: BusinessSlowWriter) {
+                        throw failure
+                    } catch (failure: Exception) {
+                        if ((!streamBodyEntered || streamBodyReturnedNormally) && observer.isWriteDisconnect(failure)) {
+                            throw CancellationException("Client disconnected", failure)
+                        }
+                        throw failure
                     }
                 }
             }
@@ -201,17 +331,41 @@ private suspend fun OutputStream.writeCliStream(
     context: CliContext,
     stream: CliResult.Stream,
     draining: Deferred<Unit>,
+    observer: CliWriteDisconnectObserver,
+    writeTimeout: Duration,
+    keepaliveInterval: Duration,
 ): Boolean = coroutineScope {
     val frames = produce<CliStreamFrame> {
         context.withVerifiedCaller { stream.frames.collect { send(it) } }
     }
     suspend fun sendFrame(text: String) {
-        withTimeoutOrNull(BusinessSseWriteTimeout) {
-            runInterruptible(Dispatchers.IO) {
-                write(text.encodeToByteArray())
-                flush()
+        val bytes = text.encodeToByteArray()
+        try {
+            withTimeoutOrNull(writeTimeout) {
+                try {
+                    runInterruptible(Dispatchers.IO) {
+                        write(bytes)
+                        flush()
+                    }
+                } catch (failure: InterruptedIOException) {
+                    coroutineContext.ensureActive()
+                    throw failure
+                } catch (failure: ClosedByInterruptException) {
+                    coroutineContext.ensureActive()
+                    throw failure
+                }
+                true
+            } ?: throw BusinessSlowWriter(writeTimeout)
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: BusinessSlowWriter) {
+            throw failure
+        } catch (failure: Exception) {
+            if (observer.isWriteDisconnect(failure)) {
+                throw CancellationException("Client disconnected", failure)
             }
-        } ?: throw BusinessSlowWriter(BusinessSseWriteTimeout)
+            throw failure
+        }
     }
     var resumable = false
     var terminal = false
@@ -230,7 +384,7 @@ private suspend fun OutputStream.writeCliStream(
                     terminal = frame is CliStreamFrame.Exit || frame is CliStreamFrame.TerminalResult
                     true
                 }
-                onTimeout(BusinessSseKeepaliveInterval) {
+                onTimeout(keepaliveInterval) {
                     sendFrame(BusinessSseKeepalive)
                     true
                 }

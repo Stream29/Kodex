@@ -229,6 +229,7 @@ public class AcpV1Bridge(
      */
     internal class PromptRpcGate(private val lock: Any) {
         val response: CompletableDeferred<RpcResult> = CompletableDeferred()
+        private var wireSendEntered: Boolean = false
         private var promptSendCompleted: Boolean = false
         private var sealed: Boolean = false
         private var cancelWritesEntered: Int = 0
@@ -252,6 +253,12 @@ public class AcpV1Bridge(
         }
 
         fun isSealed(): Boolean = synchronized(lock) { sealed || response.isCompleted }
+
+        fun isWireSendEntered(): Boolean = synchronized(lock) { wireSendEntered }
+
+        fun markWireSendEntered() {
+            synchronized(lock) { wireSendEntered = true }
+        }
 
         fun isPromptSendCompleted(): Boolean = synchronized(lock) { promptSendCompleted }
 
@@ -832,6 +839,7 @@ public class AcpV1Bridge(
                 }
                 beforeWireSend()
                 call.sentAtNanos = System.nanoTime()
+                gate.markWireSendEntered()
                 onSendEntered()
                 try {
                     withTimeout(writeTimeoutMs) {

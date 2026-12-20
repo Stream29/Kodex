@@ -124,7 +124,7 @@ val environmentFilesFoldsPersistenceTest by testSuite {
             assertTrue("/repo/d1" in files.state.value.expanded)
 
             // Unsaved file edit draftText remains purely in memory and never enters file-tree persistence.
-            preview.openFile("env-1", "Local", "/repo", "/repo/note.txt")
+            preview.openFile(EnvironmentFileLocation("env-1", "/repo/note.txt"), htmlBundleRoot = "/repo")
             val loadedFile = assertIs<EnvironmentPreviewState.File>(
                 preview.state.first { it is EnvironmentPreviewState.File && it.loadState is EnvironmentFileLoadState.Loaded },
             )
@@ -174,21 +174,22 @@ private class FakeTreePort(
         return pages[directory] ?: error("Directory not found: $directory")
     }
 
-    override suspend fun readFile(
-        environmentId: String,
-        path: String,
-        workingDirectory: String?,
+    override suspend fun read(
+        location: EnvironmentFileLocation,
         maxBytes: Long?,
-    ): EnvironmentFilePayload {
+        condition: FileReadCondition,
+    ): EnvironmentFileRead {
         readFileCalls++
         val content = "initial content"
-        return EnvironmentFilePayload(
-            canonicalPath = path,
-            mimeType = "text/plain",
-            kind = EnvironmentFileKind.Text,
-            sizeBytes = content.encodeToByteArray().size.toLong(),
-            textContent = content,
-            contentSha256 = content.encodeToByteArray().environmentSha256(),
+        return EnvironmentFileRead.Content(
+            EnvironmentFilePayload(
+                canonicalPath = location.path,
+                mimeType = "text/plain",
+                kind = EnvironmentFileKind.Text,
+                sizeBytes = content.encodeToByteArray().size.toLong(),
+                textContent = content,
+                contentSha256 = content.encodeToByteArray().environmentSha256(),
+            ),
         )
     }
 

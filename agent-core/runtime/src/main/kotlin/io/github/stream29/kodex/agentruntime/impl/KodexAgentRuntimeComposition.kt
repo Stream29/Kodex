@@ -1876,7 +1876,7 @@ internal fun EventLedger.resolveAcpEvents(agentId: AgentId, eventIds: List<Strin
         for (id in ids) {
             val payload = read(id)?.payload ?: continue
             val owner = if (payload.ownerAgentId == agentId) payload.toOwnerSteerableOrNull() else null
-            put("event:$id:$agentId", owner ?: payload.toObservedSteerable(id))
+            put(payload.deliveryCommandId(id, agentId), owner ?: payload.toObservedSteerable(id))
         }
     }
     val first = occurred()

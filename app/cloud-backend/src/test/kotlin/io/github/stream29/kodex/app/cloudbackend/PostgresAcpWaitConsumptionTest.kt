@@ -443,4 +443,85 @@ internal val postgresAcpWaitConsumptionTest by testSuite(testConfig = integratio
             )
         }
     }
+
+    test("ACP timeout reconciliation uses per-commit completion key, deduplicates with emit in both orders, and delivers subsequent completions") {
+        lateinit var activeProvider: AgentLlmProvider
+        withAgentTree(acp = AcpProviderFactory { _, _, _, _ -> activeProvider }) { db, sessions, _, _ ->
+            val turns = sessions.turnStore
+            val parent = sessions.create(acpSettings.cwd, acpSettings.runner.providerConfig)
+            val parentStorage = PostgresAgentStorage.open(db, parent)
+            parentStorage.commitInitial(parentStorage.currentHead().revertClock, listOf(acpSettings), Clock.System.now())
+            val child = sessions.spawnSubagent(
+                parent,
+                acpSettings.copy(name = "child"),
+                StableUserMessage(listOf(ContentItem.InputText("acp child task"))),
+            ).agentId
+            val childStorage = PostgresAgentStorage.open(db, child)
+            val completedId = DynamicEventId.Completed(child).encode()
+
+            // Phase 1: consumeAcpTimeout reconciles source1 before emit's outbox steer reaches TurnStore.
+            lateinit var source1: String
+            activeProvider = TimeoutProvider { frontier, seq ->
+                val c1 = childStorage.beginTurn().second
+                childStorage.commitIfAt(c1.revertClock, c1.turnClock, c1.mainTrackIndex, listOf(Completed.Failure("acp-r1")))
+                assertTrue(childStorage.stopTurn(c1.turnClock))
+                source1 = assertNotNull(assertIs<DynamicEventBody.SubagentCompleted>(db.event(completedId)?.payload?.body).sourceEventId)
+                val anchor = AwaitTimeoutAnchor.Acp(frontier.revertClock.value, frontier.turnClock.value, seq, listOf(completedId))
+                turns.enqueueControl(parent, TurnControl.AwaitTimeout("acp-to-1", frontier.revertClock, anchor))
+            }
+            turns.enqueueControl(
+                parent,
+                TurnControl.Steer("acp-start-1", parentStorage.currentHead().revertClock, listOf(StableUserMessage(listOf(ContentItem.InputText("start-1"))))),
+            )
+            withTimeout(10.seconds) { assertNotNull(sessions.newRuntime(parent)).drainControls() }
+
+            val key1 = "event:$source1:$parent"
+            val afterPhase1 = parentStorage.getCommitsIn(1L..parentStorage.latestIndex(), setOf(CommitType.IndexEventSteer))
+                .map { it.commit }
+                .filterIsInstance<StableSubagentCompletedEvent>()
+            assertEquals(1, afterPhase1.size)
+            assertEquals(AgentCompletionOutcome.Failure, afterPhase1.single().outcome)
+            assertEquals("acp-r1", afterPhase1.single().errorMessage)
+            assertEquals(completedId, afterPhase1.single().completionEventId)
+            assertEquals(setOf(key1), parentStorage.findCommittedSourceEventIds(setOf(key1)))
+
+            // Replaying emit's outbox steer for source1 after consumeAcpTimeout already committed key1 must not duplicate or re-invoke provider.
+            val steer1 = db.outboxSteersFor(parent).single { it.commandId == key1 }
+            val replayCalls = AtomicInteger(0)
+            activeProvider = CountingFinishProvider(replayCalls)
+            turns.enqueueControl(parent, steer1, ControlDeduplicationScope.System)
+            withTimeout(10.seconds) { assertNotNull(sessions.newRuntime(parent)).drainControls() }
+            assertEquals(0, replayCalls.get())
+            assertEquals(
+                1,
+                parentStorage.getCommitsIn(1L..parentStorage.latestIndex(), setOf(CommitType.IndexEventSteer))
+                    .map { it.commit }
+                    .filterIsInstance<StableSubagentCompletedEvent>().size,
+            )
+
+            // Phase 2: child completes again with source2; emit arrives first, then consumeAcpTimeout fires for the same completedId.
+            val c2 = childStorage.beginTurn().second
+            childStorage.commitIfAt(c2.revertClock, c2.turnClock, c2.mainTrackIndex, listOf(Completed.Success))
+            assertTrue(childStorage.stopTurn(c2.turnClock))
+            val source2 = assertNotNull(assertIs<DynamicEventBody.SubagentCompleted>(db.event(completedId)?.payload?.body).sourceEventId)
+            assertNotEquals(source1, source2)
+            val key2 = "event:$source2:$parent"
+            val steer2 = db.outboxSteersFor(parent).single { it.commandId == key2 }
+
+            activeProvider = TimeoutProvider { frontier, seq ->
+                val anchor = AwaitTimeoutAnchor.Acp(frontier.revertClock.value, frontier.turnClock.value, seq, listOf(completedId))
+                turns.enqueueControl(parent, TurnControl.AwaitTimeout("acp-to-2", frontier.revertClock, anchor))
+            }
+            turns.enqueueControl(parent, steer2, ControlDeduplicationScope.System)
+            withTimeout(10.seconds) { assertNotNull(sessions.newRuntime(parent)).drainControls() }
+
+            val afterPhase2 = parentStorage.getCommitsIn(1L..parentStorage.latestIndex(), setOf(CommitType.IndexEventSteer))
+                .map { it.commit }
+                .filterIsInstance<StableSubagentCompletedEvent>()
+            assertEquals(2, afterPhase2.size)
+            assertEquals(listOf(AgentCompletionOutcome.Failure, AgentCompletionOutcome.Success), afterPhase2.map { it.outcome })
+            assertEquals(setOf(key1, key2), parentStorage.findCommittedSourceEventIds(setOf(key1, key2)))
+            assertTrue(parentStorage.findCommittedSourceEventIds(setOf(completedId, "event:$completedId:$parent")).isEmpty())
+        }
+    }
 }

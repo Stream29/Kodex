@@ -154,6 +154,33 @@ public class RedisBoundedByteStream(
             throw IOException("Byte stream closed.")
         }
 
+        public suspend fun observeAcked(onAcked: suspend (Long) -> Unit) {
+            var seen = 0L
+            bus.withSubscription(channel("space"), capacity = 1) { events ->
+                while (true) {
+                    val result = invoke(id, token, generation, "acked", seen.toString().bytes())
+                    when (result.status) {
+                        "ok" -> {
+                            val acked = result[1].decodeToString().toLong()
+                            if (acked > seen) {
+                                seen = acked
+                                onAcked(acked)
+                            }
+                        }
+                        "wait" -> events.awaitChange(result)
+                        "closed", "gone" -> return@withSubscription
+                        else -> throw IOException("Byte stream rejected acked: ${result.status}.")
+                    }
+                }
+            }
+        }
+
+        internal suspend fun rawCommandForTest(
+            op: String,
+            vararg args: ByteArray,
+            generationOverride: Long? = generation,
+        ): List<ByteArray> = invoke(id, token, generationOverride, op, *args)
+
         private fun channel(signal: String) = "$namespace:bytes:$id:$signal"
 
         private suspend fun command(op: String, vararg args: ByteArray): List<ByteArray> {
@@ -215,7 +242,7 @@ public class RedisBoundedByteStream(
                 if redis.call('EXISTS', m) == 1 then return {'busy'} end
                 redis.call('DEL', q)
                 redis.call('HSET', m, 'creator', token, 'gen', gen, 'owner', ARGV[4], 'dir', ARGV[5],
-                    'writer', ARGV[6], 'meta', ARGV[8], 'bytes', '0', 'seq', '0')
+                    'writer', ARGV[6], 'meta', ARGV[8], 'bytes', '0', 'seq', '0', 'acked', '0')
                 redis.call('PEXPIRE', m, ARGV[7])
                 return {'ok'}
             end
@@ -256,11 +283,21 @@ public class RedisBoundedByteStream(
                     local receipt = get('receipt')
                     return receipt and {'ok', receipt} or wait
                 end
+                if op == 'acked' then
+                    local raw = get('acked') or '0'
+                    local acked = tonumber(raw)
+                    local after = tonumber(ARGV[4])
+                    if not after or after < 0 then return {'invalid'} end
+                    if acked > after then return {'ok', raw} end
+                    if ending then return {'closed'} end
+                    return wait
+                end
                 if ending then return {'closed'} end
                 if op == 'eof' or op == 'err' then
                     -- One out-of-credit terminal marker. It becomes visible only after the last XDEL.
                     redis.call('HSET', m, 'end', op, 'result', ARGV[4])
                     signal('data')
+                    signal('space')
                     return {'ok'}
                 end
                 if op ~= 'push' then return {'wrong-role'} end
@@ -285,6 +322,7 @@ public class RedisBoundedByteStream(
             local head = redis.call('XRANGE', q, '-', '+', 'COUNT', 1)[1]
             if head and head[1] == ARGV[4] and redis.call('XDEL', q, head[1]) == 1 then
                 redis.call('HINCRBY', m, 'bytes', -#head[2][2])
+                redis.call('HINCRBY', m, 'acked', 1)
                 signal('space')
                 head = redis.call('XRANGE', q, '-', '+', 'COUNT', 1)[1]
             end

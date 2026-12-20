@@ -3,6 +3,9 @@ package io.github.stream29.kodex.env.protocol
 /** Single-source maximum uncompressed or wire payload size per ACP stream chunk (64 KiB). */
 public const val AcpStreamMaxChunkBytes: Int = 64 * 1024
 
+/** Single-source per-bridge d2c credit window in chunks (64 chunks, up to 4 MiB). */
+public const val AcpStreamCreditWindowChunks: Int = 64
+
 /** Single-source maximum assembled ACP NDJSON-RPC line length in UTF-8 bytes (32 MiB). */
 public const val AcpStreamMaxLineBytes: Int = 32 * 1024 * 1024
 

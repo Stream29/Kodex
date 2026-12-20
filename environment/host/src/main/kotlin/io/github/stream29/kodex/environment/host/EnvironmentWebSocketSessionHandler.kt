@@ -92,6 +92,12 @@ internal class AgentSessionOutgoing(
     acpDataMaxFrames: Int = DefaultAcpDataOutgoingMaxFrames,
     acpDataMaxBytes: Long = DefaultAcpDataOutgoingMaxBytes,
 ) {
+    private enum class OutboundLane {
+        Control,
+        AcpAck,
+        AcpData,
+    }
+
     private sealed interface AcpLaneEntry {
         val bridgeId: String
 
@@ -158,14 +164,44 @@ internal class AgentSessionOutgoing(
     private val writerWakeup = Channel<Unit>(Channel.CONFLATED)
     private val control = BoundedLane<EnvironmentControlFrame>(Int.MAX_VALUE, controlMaxBytes)
     private val acpData = BoundedLane<AcpLaneEntry>(acpDataMaxFrames, acpDataMaxBytes)
+    private val pendingAcpAcks = LinkedHashMap<String, Long>()
     private val sealedAcpBridges = mutableSetOf<String>()
     private var consecutiveControlWrites: Int = 0
+    private var consecutiveAcpAckWrites: Int = 0
     private var closed: Boolean = false
 
     fun requestHeartbeat(timestampEpochMillis: Long) {
         heartbeatTimestampEpochMillis.set(timestampEpochMillis)
         heartbeatPending.set(true)
         writerWakeup.trySend(Unit)
+    }
+
+    fun enqueueAcpAck(bridgeId: String, ackedChunks: Long): Boolean {
+        require(bridgeId.isNotBlank()) { "ACP bridge ack bridgeId must not be blank." }
+        require(ackedChunks > 0L) { "ACP bridge ackedChunks must be positive, got $ackedChunks." }
+        val updated = synchronized(lock) {
+            if (closed || bridgeId in sealedAcpBridges) return false
+            val current = pendingAcpAcks[bridgeId]
+            if (current == null || ackedChunks > current) {
+                pendingAcpAcks[bridgeId] = ackedChunks
+                true
+            } else {
+                false
+            }
+        }
+        if (updated) writerWakeup.trySend(Unit)
+        return true
+    }
+
+    fun sealAcpBridge(bridgeId: String) {
+        val waiters = synchronized(lock) {
+            if (closed) return
+            sealedAcpBridges += bridgeId
+            pendingAcpAcks.remove(bridgeId)
+            acpData.removeMatching { it is AcpLaneEntry.Data && it.bridgeId == bridgeId }
+            acpData.drainWaiters()
+        }
+        waiters.forEach { it.complete(Unit) }
     }
 
     suspend fun awaitControlCapacity(frameBytes: Long): Boolean = awaitLaneCapacity(control, frameBytes)
@@ -227,6 +263,7 @@ internal class AgentSessionOutgoing(
         val waiters = synchronized(lock) {
             if (closed) return false
             sealedAcpBridges += frame.bridgeId
+            pendingAcpAcks.remove(frame.bridgeId)
             acpData.removeMatching { it is AcpLaneEntry.Data && it.bridgeId == frame.bridgeId }
             control.push(frame, frameBytes)
             acpData.drainWaiters()
@@ -249,6 +286,7 @@ internal class AgentSessionOutgoing(
         val waiters = synchronized(lock) {
             if (closed) return false
             sealedAcpBridges += frame.bridgeId
+            pendingAcpAcks.remove(frame.bridgeId)
             acpData.push(barrier, frameBytes)
             acpData.drainWaiters()
         }
@@ -308,23 +346,49 @@ internal class AgentSessionOutgoing(
                 if (closed) {
                     true
                 } else {
-                    val takeAcp = acpData.queue.isNotEmpty() && (
-                        control.queue.isEmpty() || consecutiveControlWrites >= MaxConsecutiveControlBeforeAcpTurn
-                    )
-                    when {
-                        takeAcp -> {
+                    val hasControl = control.queue.isNotEmpty()
+                    val hasAck = pendingAcpAcks.isNotEmpty()
+                    val hasAcpData = acpData.queue.isNotEmpty()
+                    val hasOtherThanAck = hasControl || hasAcpData
+                    val lane = when {
+                        !hasControl && !hasAck && !hasAcpData -> null
+                        hasAck && (!hasOtherThanAck || consecutiveAcpAckWrites == 0) -> OutboundLane.AcpAck
+                        hasAcpData && (!hasControl || consecutiveControlWrites >= MaxConsecutiveControlBeforeAcpTurn) ->
+                            OutboundLane.AcpData
+                        hasControl -> OutboundLane.Control
+                        hasAck -> OutboundLane.AcpAck
+                        else -> OutboundLane.AcpData
+                    }
+                    when (lane) {
+                        OutboundLane.AcpAck -> {
+                            val iterator = pendingAcpAcks.entries.iterator()
+                            val entry = iterator.next()
+                            iterator.remove()
+                            popped = OutboundWsItem.Control(
+                                EnvironmentControlFrame.AcpBridgeAck(
+                                    generation = generation,
+                                    bridgeId = entry.key,
+                                    ackedChunks = entry.value,
+                                ),
+                            )
+                            consecutiveAcpAckWrites = if (hasOtherThanAck) consecutiveAcpAckWrites + 1 else 0
+                        }
+                        OutboundLane.AcpData -> {
                             popped = when (val entry = acpData.pop()) {
                                 is AcpLaneEntry.Data -> OutboundWsItem.AcpData(entry.bridgeId, entry.frame)
                                 is AcpLaneEntry.CloseBarrier -> OutboundWsItem.AcpCloseBarrier(entry.frame, entry.controlFrame)
                             }
                             consecutiveControlWrites = 0
+                            consecutiveAcpAckWrites = 0
                             waiters = acpData.drainWaiters()
                         }
-                        control.queue.isNotEmpty() -> {
+                        OutboundLane.Control -> {
                             popped = OutboundWsItem.Control(control.pop())
-                            consecutiveControlWrites = if (acpData.queue.isNotEmpty()) consecutiveControlWrites + 1 else 0
+                            consecutiveControlWrites = if (hasAcpData) consecutiveControlWrites + 1 else 0
+                            consecutiveAcpAckWrites = 0
                             waiters = control.drainWaiters()
                         }
+                        null -> Unit
                     }
                     false
                 }
@@ -342,6 +406,9 @@ internal class AgentSessionOutgoing(
             closed = true
             heartbeatPending.set(false)
             sealedAcpBridges.clear()
+            pendingAcpAcks.clear()
+            consecutiveControlWrites = 0
+            consecutiveAcpAckWrites = 0
             for (item in control.queue) {
                 (item.value as? EnvironmentControlFrame.DispatchCall)?.let { unsentCallIds += it.callId }
             }
@@ -368,6 +435,8 @@ internal class AgentSessionOutgoing(
     internal fun acpDataQueuedBytesForTest(): Long = synchronized(lock) { acpData.bytes }
 
     internal fun acpDataQueuedFramesForTest(): Int = synchronized(lock) { acpData.queue.size }
+
+    internal fun pendingAcpAckCountForTest(): Int = synchronized(lock) { pendingAcpAcks.size }
 
     private suspend fun <T> awaitLaneCapacity(lane: BoundedLane<T>, frameBytes: Long): Boolean {
         while (true) {
@@ -974,6 +1043,7 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
                 is EnvironmentControlFrame.McpStdioConfigSync,
                 is EnvironmentControlFrame.AcpBridgeOpen,
                 is EnvironmentControlFrame.AcpBridgeClose,
+                is EnvironmentControlFrame.AcpBridgeAck,
                 -> wsSessionLogger.warn {
                     "Ignoring unexpected control frame ${controlFrame::class.simpleName} " +
                         "from '${receivingSession.environmentId}' generation=${receivingSession.generation}"

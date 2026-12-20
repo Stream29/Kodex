@@ -13,6 +13,10 @@ public enum class RequestFinish {
     /** The provider returned without attempting sampling because there is nothing to sample. */
     Skipped,
 
-    /** A preempting control arrived before sampling was attempted; obligations stay intact. */
+    /**
+     * Sampling was not attempted because a preempting control arrived or the frozen main-track
+     * frontier drifted before dispatch; continuation obligations stay intact so the runtime can
+     * re-read at the next safepoint under its bounded no-progress guard.
+     */
     Deferred,
 }

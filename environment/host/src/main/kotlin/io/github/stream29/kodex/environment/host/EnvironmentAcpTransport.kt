@@ -33,6 +33,12 @@ public class EnvironmentAcpTransport internal constructor(
     internal fun markReady() { ready.complete(Unit) }
     public suspend fun awaitReady() { ready.await() }
 
+    public fun notifyAcked(ackedChunks: Long) {
+        require(ackedChunks > 0L) { "ACP ackedChunks must be positive, got $ackedChunks." }
+        if (!isOpen) return
+        live.outgoing.enqueueAcpAck(bridgeId, ackedChunks)
+    }
+
     internal fun acceptChunk(chunk: ByteArray): AcpBridgeCloseCause? {
         if (!isOpen) return null
         if (chunk.isEmpty()) return AcpBridgeCloseCause.EmptyChunk
@@ -70,10 +76,14 @@ public class EnvironmentAcpTransport internal constructor(
         if (cleanExit) bytes.close() else bytes.cancel(CancellationException(diagnostic))
         ready.completeExceptionally(IllegalStateException(diagnostic))
         acpTransportLogger.info { diagnostic.singleLineDiagnostic() }
-        if (cause.notifyDaemon && !live.closed) {
-            val frame = EnvironmentControlFrame.AcpBridgeClose(live.generation, bridgeId)
-            if (cause.urgentClose) live.outgoing.enqueueUrgentAcpClose(frame)
-            else live.outgoing.enqueueAcpCloseBarrier(frame)
+        if (!live.closed) {
+            if (cause.notifyDaemon) {
+                val frame = EnvironmentControlFrame.AcpBridgeClose(live.generation, bridgeId)
+                if (cause.urgentClose) live.outgoing.enqueueUrgentAcpClose(frame)
+                else live.outgoing.enqueueAcpCloseBarrier(frame)
+            } else {
+                live.outgoing.sealAcpBridge(bridgeId)
+            }
         }
         closed.complete(cause)
         return true

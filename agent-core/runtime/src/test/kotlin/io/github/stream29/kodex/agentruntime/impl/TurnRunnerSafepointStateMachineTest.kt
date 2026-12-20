@@ -26,6 +26,7 @@ import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
@@ -44,9 +45,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
@@ -64,6 +67,7 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getPendingToolsAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.PeekedControlEntry
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
@@ -224,6 +228,130 @@ val turnRunnerSafepointStateMachineTest by testSuite {
         operations.clear()
         assertEquals(emptyMap(), ledger.resolveAcpEvents(testAgent, ids))
         assertEquals(listOf("read:a", "read:b", "remove:a", "remove:b", "read:a", "read:b"), operations)
+    }
+
+    test("resolveAcpEvents uses deliveryCommandId for SubagentCompleted while preserving public wait addresses") {
+        val child = AgentId(42)
+        val observer = AgentId(202)
+        val completedId = DynamicEventId.Completed(child).encode()
+        val withSource = DynamicEventRecordPayload(
+            ownerAgentId = testAgent,
+            authScope = DynamicEventAuthScope(rootAgentId = testAgent, agentId = child, parentAgentId = testAgent),
+            body = DynamicEventBody.SubagentCompleted(
+                childAgentId = child,
+                parentAgentId = testAgent,
+                outcome = AgentCompletionOutcome.Success,
+                sourceEventId = "completion-commit:77",
+            ),
+        )
+        val withoutSource = withSource.copy(
+            body = (withSource.body as DynamicEventBody.SubagentCompleted).copy(sourceEventId = null),
+        )
+        var currentPayload = withSource
+        val ledger = object : EventLedger {
+            override fun read(eventId: String): PendingEvent? =
+                if (eventId == completedId) PendingEvent(eventId, payload = currentPayload, deadline = Instant.DISTANT_FUTURE) else null
+            override fun unlisten(eventId: String, agentId: AgentId) = error("Unexpected unlisten")
+            override fun listen(eventId: String, agentId: AgentId): DynamicEventRecordPayload? = error("Unexpected listen")
+            override fun emit(eventId: String, payload: DynamicEventRecordPayload, now: Instant): Boolean = error("Unexpected emit")
+            override fun resetCompletion(agentId: AgentId) = error("Unexpected reset")
+            override fun gc(now: Instant): Int = error("Unexpected GC")
+            override fun enqueueDirectWakeup(agentId: AgentId, command: TurnControl, createdAt: Instant?) = error("Unexpected wakeup")
+        }
+
+        val ownerResult = ledger.resolveAcpEvents(testAgent, listOf(completedId))
+        val ownerCommit = assertIs<StableSubagentCompletedEvent>(ownerResult["event:completion-commit:77:$testAgent"])
+        assertEquals(completedId, ownerCommit.completionEventId)
+        assertEquals(1, ownerResult.size)
+
+        val observerResult = ledger.resolveAcpEvents(observer, listOf(completedId))
+        val observed = assertIs<Work.Event.DynamicEventObserved>(observerResult["event:completion-commit:77:$observer"])
+        assertEquals(completedId, observed.eventId)
+        assertEquals(1, observerResult.size)
+
+        currentPayload = withoutSource
+        val fallbackResult = ledger.resolveAcpEvents(testAgent, listOf(completedId))
+        assertIs<StableSubagentCompletedEvent>(fallbackResult["event:$completedId:$testAgent"])
+        assertEquals(1, fallbackResult.size)
+    }
+
+    test("TurnStore keeps PayloadConflict for same key with different payload while accepting distinct per-commit completion keys") {
+        val child = AgentId(42)
+        val completedId = DynamicEventId.Completed(child).encode()
+        InMemoryTurnStore(nowMs = { 1_000L }).use { store ->
+            val failureSteer = TurnControl.Steer(
+                commandId = "event:$completedId:$testAgent",
+                events = listOf(StableSubagentCompletedEvent(child, AgentCompletionOutcome.Failure, "err", completedId)),
+                sourceEventId = "event:$completedId:$testAgent",
+                ownerAgentId = testAgent,
+            )
+            val conflictingSuccessSteer = TurnControl.Steer(
+                commandId = "event:$completedId:$testAgent",
+                events = listOf(StableSubagentCompletedEvent(child, AgentCompletionOutcome.Success, null, completedId)),
+                sourceEventId = "event:$completedId:$testAgent",
+                ownerAgentId = testAgent,
+            )
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(testAgent, failureSteer, ControlDeduplicationScope.System))
+            assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(testAgent, failureSteer, ControlDeduplicationScope.System))
+            assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(testAgent, conflictingSuccessSteer, ControlDeduplicationScope.System))
+
+            val commit1 = failureSteer.copy(commandId = "event:completion-commit:101:$testAgent", sourceEventId = "event:completion-commit:101:$testAgent")
+            val commit2 = conflictingSuccessSteer.copy(commandId = "event:completion-commit:102:$testAgent", sourceEventId = "event:completion-commit:102:$testAgent")
+            val commit3 = conflictingSuccessSteer.copy(commandId = "event:completion-commit:103:$testAgent", sourceEventId = "event:completion-commit:103:$testAgent")
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(testAgent, commit1, ControlDeduplicationScope.System))
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(testAgent, commit2, ControlDeduplicationScope.System))
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(testAgent, commit3, ControlDeduplicationScope.System))
+        }
+    }
+
+    test("unacked completion steer whose source_event_id is already committed only republishes head and acks without duplicating body") {
+        val child = AgentId(42)
+        val completedId = DynamicEventId.Completed(child).encode()
+        val sourceId = "event:completion-commit:55:$testAgent"
+        val completionEvent = StableSubagentCompletedEvent(child, AgentCompletionOutcome.Success, null, completedId)
+        val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+        val (_, frontier) = storage.beginTurn()
+        storage.commitIfAt(
+            frontier.revertClock,
+            frontier.turnClock,
+            frontier.mainTrackIndex,
+            listOf(completionEvent, Completed.Success),
+            sourceEventIds = mapOf(0 to sourceId),
+        )
+        assertTrue(storage.stopTurn(frontier.turnClock))
+        val committedHead = storage.currentHead()
+
+        val publishedHeads = mutableListOf<TimelineHead>()
+        var providerCalls = 0
+        InMemoryTurnStore(nowMs = { 1_000L }).use { raw ->
+            val store = object : TurnStore by raw {
+                override suspend fun publishHead(agentId: AgentId, head: TimelineHead) {
+                    publishedHeads += head
+                    raw.publishHead(agentId, head)
+                }
+            }
+            val unackedSteer = TurnControl.Steer(
+                commandId = sourceId,
+                events = listOf(completionEvent),
+                sourceEventId = sourceId,
+                ownerAgentId = testAgent,
+            )
+            assertEquals(ControlAdmission.Accepted, raw.enqueueControl(testAgent, unackedSteer, ControlDeduplicationScope.System))
+            val provider = ScriptedProvider {
+                providerCalls++
+                RequestFinish.Finish
+            }
+            runtimeForTest(storage, store, infra().catalog, infra().client, provider).drainControls()
+
+            assertEquals(committedHead, storage.currentHead())
+            assertEquals(listOf(committedHead), publishedHeads)
+            assertEquals(0, providerCalls)
+            assertTrue(raw.listControlsWithVersion(testAgent).commands.isEmpty())
+            val commits = storage.getCommitsIn(1L..committedHead.headIndex, setOf(CommitType.IndexEventSteer))
+                .map { it.commit }
+                .filterIsInstance<StableSubagentCompletedEvent>()
+            assertEquals(listOf(completionEvent), commits)
+        }
     }
 
     test("Revert and recovered Revert each publish once after bridge retirement") {

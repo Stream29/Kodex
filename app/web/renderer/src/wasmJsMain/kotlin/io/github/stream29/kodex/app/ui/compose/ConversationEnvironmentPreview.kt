@@ -12,46 +12,71 @@ import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileLocation
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileRead
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileReader
 import io.github.stream29.kodex.app.application.contract.EnvironmentPreviewState
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileTarget
-import io.github.stream29.kodex.app.application.contract.EnvironmentInlineImage
 import io.github.stream29.kodex.app.application.contract.EnvironmentReviewPatch
 import io.github.stream29.kodex.app.application.contract.EnvironmentSaveState
+import io.github.stream29.kodex.app.application.contract.FileReadCondition
 import io.github.stream29.kodex.app.application.contract.resolveEnvironmentFileReference
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemTarget
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
-import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+@Immutable
+internal data class ReferenceEnvironment(
+    val environmentId: String,
+    val displayName: String,
+    val osPlatform: OsPlatform,
+)
+
+internal fun List<ReferenceEnvironment>.resolveReference(
+    defaultEnvironmentId: String,
+    baseDirectory: String,
+    reference: String,
+): EnvironmentFileLocation? = resolveEnvironmentFileReference(
+    environments = this,
+    defaultEnvironmentId = defaultEnvironmentId,
+    baseDirectory = baseDirectory,
+    reference = reference,
+    environmentId = ReferenceEnvironment::environmentId,
+    displayName = ReferenceEnvironment::displayName,
+    osPlatform = ReferenceEnvironment::osPlatform,
+)
+
 internal val LocalEnvironmentConversationPreview = staticCompositionLocalOf<ConversationEnvironmentPreview?> { null }
 internal val LocalEnvironmentHistoryGeneration = compositionLocalOf<Long?> { null }
+internal val LocalMarkdownLinkOpener = compositionLocalOf<((String) -> Boolean)?> { null }
 internal val LocalMarkdownImageEnvironment = compositionLocalOf<MarkdownImageEnvironment?> { null }
 internal val LocalMarkdownRecordedImages = compositionLocalOf<MarkdownRecordedImages?> { null }
 
 internal class MarkdownImageEnvironment(
-    val owner: Any,
-    val resolve: (String) -> EnvironmentFileTarget?,
-    val read: suspend (EnvironmentFileTarget, String?) -> EnvironmentInlineImage?,
-    val open: (EnvironmentFileTarget) -> Unit,
+    val readerOwner: Any,
+    val resolve: (String) -> EnvironmentFileLocation?,
+    val read: suspend (EnvironmentFileLocation, FileReadCondition) -> EnvironmentFileRead,
+    val open: (EnvironmentFileLocation) -> Unit,
     val refreshVisibleImages: Boolean,
 )
 
 internal fun markdownImageEnvironment(
-    owner: Any,
-    target: EnvironmentFileTarget,
-    read: suspend (EnvironmentFileTarget, String?) -> EnvironmentInlineImage?,
-    open: (EnvironmentFileTarget) -> Unit,
+    reader: EnvironmentFileReader,
+    environments: List<ReferenceEnvironment>,
+    defaultEnvironmentId: String,
+    baseDirectory: String,
+    open: (EnvironmentFileLocation) -> Unit,
     refreshVisibleImages: Boolean = false,
 ): MarkdownImageEnvironment = MarkdownImageEnvironment(
-    owner,
-    { reference -> resolveEnvironmentFileReference(target.rootDirectory, reference)?.let { target.copy(path = it) } },
-    read,
-    open,
-    refreshVisibleImages,
+    readerOwner = reader,
+    resolve = { reference -> environments.resolveReference(defaultEnvironmentId, baseDirectory, reference) },
+    read = { location, condition -> reader.read(location, condition = condition) },
+    open = open,
+    refreshVisibleImages = refreshVisibleImages,
 )
 
 internal data class MarkdownRecordedImages(
@@ -73,7 +98,7 @@ internal fun WithEnvironmentConversationPreview(
     viewModel: ApplicationViewModel,
     tab: AgentTabViewModel,
     agent: AgentViewModel,
-    environments: List<EnvironmentDescriptor>,
+    environments: List<ReferenceEnvironment>,
     content: @Composable () -> Unit,
 ) {
     val preview = viewModel.environmentPreview
@@ -81,8 +106,10 @@ internal fun WithEnvironmentConversationPreview(
         content()
         return
     }
+    val reader = viewModel.environmentFileReader
     val title = readSummary(tab.agentId)?.displayTitle() ?: "Agent #${tab.agentId}"
     val settings by agent.settings.collectAsState()
+    val latestEnvironments by rememberUpdatedState(environments)
     val scope = rememberCoroutineScope()
     var request by remember(agent) { mutableStateOf<Job?>(null) }
     var pending by remember(agent) { mutableStateOf<Pair<Long, Any>?>(null) }
@@ -91,20 +118,26 @@ internal fun WithEnvironmentConversationPreview(
     fun EnvironmentPreviewState.isSaving() =
         this is EnvironmentPreviewState.File && editSession?.saveState is EnvironmentSaveState.Saving
     fun committedEnvironmentName(id: String): String? =
-        environments.firstOrNull { it.environmentId.value == id }?.displayName
+        latestEnvironments.firstOrNull { it.environmentId == id }?.displayName
             ?: agent.environment.value?.takeIf { it.environmentId.value == id }?.displayName
-    val actions = ConversationEnvironmentPreview(
-        openReference = open@{ reference ->
+    fun openFromWorkspace(location: EnvironmentFileLocation, workspaceEnvironmentId: String, workspacePath: String) {
+        val htmlBundleRoot = workspacePath.takeIf { location.environmentId == workspaceEnvironmentId }
+        preview.openFile(location, htmlBundleRoot = htmlBundleRoot)
+    }
+    val openReference: (String) -> Boolean = remember(agent, preview) {
+        open@{ reference ->
             val captured = agent.settings.value.cwd
-            val path = resolveEnvironmentFileReference(captured.path, reference) ?: return@open false
-            preview.openFile(
-                captured.environmentId,
-                committedEnvironmentName(captured.environmentId),
-                captured.path,
-                path,
-            )
+            val location = latestEnvironments.resolveReference(
+                defaultEnvironmentId = captured.environmentId,
+                baseDirectory = captured.path,
+                reference = reference,
+            ) ?: return@open false
+            openFromWorkspace(location, captured.environmentId, captured.path)
             true
-        },
+        }
+    }
+    val actions = ConversationEnvironmentPreview(
+        openReference = openReference,
         review = review@{ generation, item ->
             if (preview.state.value.isSaving()) return@review
             val patchIndex = item.index
@@ -160,12 +193,21 @@ internal fun WithEnvironmentConversationPreview(
         saving = previewState.isSaving(),
     )
     val cwd = settings.cwd
-    val imageTarget = EnvironmentFileTarget(cwd.environmentId, committedEnvironmentName(cwd.environmentId), cwd.path, "")
-    val images = remember(agent, preview, imageTarget) {
-        markdownImageEnvironment(agent, imageTarget, preview::readInlineImage, preview::openFile, refreshVisibleImages = true)
+    val images = remember(reader, preview, environments, cwd) {
+        reader?.let {
+            markdownImageEnvironment(
+                reader = it,
+                environments = environments,
+                defaultEnvironmentId = cwd.environmentId,
+                baseDirectory = cwd.path,
+                open = { location -> openFromWorkspace(location, cwd.environmentId, cwd.path) },
+                refreshVisibleImages = true,
+            )
+        }
     }
     CompositionLocalProvider(
         LocalEnvironmentConversationPreview provides actions,
+        LocalMarkdownLinkOpener provides openReference,
         LocalMarkdownImageEnvironment provides images,
         content = content,
     )

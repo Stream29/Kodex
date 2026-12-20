@@ -229,8 +229,29 @@ internal val postgresParkedAwaitStopTest by testSuite(
                     ),
                     parkedStopTs(13),
                 )
+                insertParkedStopOutboxRow(
+                    root,
+                    "event:completion-commit:901:$root",
+                    TurnControl.Steer(
+                        commandId = "event:completion-commit:901:$root",
+                        events = listOf(
+                            StableSubagentCompletedEvent(
+                                childOfRoot,
+                                AgentCompletionOutcome.Success,
+                                completionEventId = ownerChildCompletedEvent,
+                            ),
+                        ),
+                        sourceEventId = "event:completion-commit:901:$root",
+                        ownerAgentId = root,
+                    ),
+                    parkedStopTs(14),
+                )
                 assertEquals(
-                    listOf("event:$otherStoppedEvent:$root", "event:$ownerChildCompletedEvent:$root"),
+                    listOf(
+                        "event:$otherStoppedEvent:$root",
+                        "event:$ownerChildCompletedEvent:$root",
+                        "event:completion-commit:901:$root",
+                    ),
                     parkedStopOutboxCommandIds(root),
                 )
             }
@@ -268,8 +289,11 @@ internal val postgresParkedAwaitStopTest by testSuite(
                 assertEquals(emptyList(), ledger.read(termExitedEvent)?.listeners)
                 assertEquals(emptyList(), ledger.read(ownerChildCompletedEvent)?.listeners)
                 assertEquals(0, parkedStopScheduledJobCount())
-                // Pure-listener outbox row deleted, Owner outbox row preserved.
-                assertEquals(listOf("event:$ownerChildCompletedEvent:$root"), parkedStopOutboxCommandIds(root))
+                // Pure-listener outbox row deleted, Owner outbox rows preserved.
+                assertEquals(
+                    listOf("event:$ownerChildCompletedEvent:$root", "event:completion-commit:901:$root"),
+                    parkedStopOutboxCommandIds(root),
+                )
             }
 
             // Second settle on the already-completed position returns null.
@@ -311,7 +335,9 @@ internal val postgresParkedAwaitStopTest by testSuite(
                 assertEquals(root, body.parentAgentId)
                 assertEquals(AgentCompletionOutcome.Failure, body.outcome)
                 assertEquals("Turn cancelled.", body.reason)
-                assertEquals(listOf("event:$completedEventId:$root"), parkedStopOutboxCommandIds(root))
+                val sourceEventId = assertNotNull(body.sourceEventId)
+                assertTrue(sourceEventId.startsWith("completion-commit:"))
+                assertEquals(listOf("event:$sourceEventId:$root"), parkedStopOutboxCommandIds(root))
             }
         }
     }

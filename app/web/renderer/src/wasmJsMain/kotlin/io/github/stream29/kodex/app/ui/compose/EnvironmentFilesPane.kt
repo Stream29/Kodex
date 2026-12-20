@@ -28,13 +28,13 @@ import io.github.stream29.kodex.rpc.models.EnvironmentEntryKind
 @Composable
 internal fun EnvironmentFilesPane(
     state: EnvironmentFilesState,
-    selectedFile: EnvironmentFileTarget?,
+    selectedFile: EnvironmentPreviewState.File?,
     environmentStatus: EnvironmentStatus?,
     onBrowse: () -> Unit,
     onCollapse: () -> Unit,
     onToggleDirectory: (String) -> Unit,
     onRefreshDirectory: (String) -> Unit,
-    onOpenFile: (EnvironmentFileTarget) -> Unit,
+    onOpenFile: (EnvironmentFileLocation, String?) -> Unit,
     controlInset: Dp,
 ) {
     val location = state.location
@@ -83,15 +83,14 @@ internal fun EnvironmentFilesPane(
                             )
                             is EnvironmentTreeRow.Entry -> {
                                 val entry = row.entry
-                                val selected = selectedFile?.let {
-                                    it.environmentId == location.environmentId && it.path == entry.path
+                                val selected = selectedFile?.let { file ->
+                                    file.location.environmentId == location.environmentId &&
+                                        (file.location.path == entry.path || file.identity?.canonicalPath == entry.path)
                                 } == true
                                 val directory = entry.kind == EnvironmentEntryKind.Directory
                                 EnvironmentEntryRow(row, selected, entry.path in state.expanded) {
                                     if (directory) onToggleDirectory(entry.path)
-                                    else onOpenFile(EnvironmentFileTarget(
-                                        location.environmentId, location.environmentName, previewRoot, entry.path,
-                                    ))
+                                    else onOpenFile(EnvironmentFileLocation(location.environmentId, entry.path), previewRoot)
                                 }
                             }
                         }

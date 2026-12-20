@@ -13,15 +13,15 @@ internal object HtmlPreviewBundler {
 
     suspend fun bundle(
         environmentId: String,
-        rootDirectory: String,
+        htmlBundleRoot: String?,
         htmlPath: String,
         htmlText: String,
-        port: EnvironmentFilesPort,
+        port: EnvironmentFileReader,
         maxAssets: Int = 64,
         maxBytes: Long = 8L * 1024 * 1024,
     ): HtmlPreviewBundle {
         require(maxAssets >= 0 && maxBytes in 0..Int.MAX_VALUE.toLong())
-        val context = BundleContext(environmentId, rootDirectory, port, maxAssets, maxBytes)
+        val context = BundleContext(environmentId, htmlBundleRoot, port, maxAssets, maxBytes)
         val processed = context.rewriteHtml(htmlPath, htmlText)
         // A doctype must be first to preserve standards mode. Placing the meta before all
         // author content makes it active even for documents without a well-formed <head>.
@@ -31,12 +31,12 @@ internal object HtmlPreviewBundler {
 
     private class BundleContext(
         private val environmentId: String,
-        rootDirectory: String,
-        private val port: EnvironmentFilesPort,
+        htmlBundleRoot: String?,
+        private val port: EnvironmentFileReader,
         private val maxAssets: Int,
         private var bytesLeft: Long,
     ) {
-        private val root = EnvironmentPath.parse(rootDirectory)
+        private val root = htmlBundleRoot?.let(EnvironmentPath::parse)
         private val assets = mutableMapOf<String, EnvironmentFilePayload?>()
         private val warnings = linkedSetOf<String>()
         // Each use is charged separately, so repeated imports/URLs cannot expand without limit
@@ -73,7 +73,7 @@ internal object HtmlPreviewBundler {
             }
             val requestedBytes = bytesLeft
             val payload = try {
-                port.readFile(environmentId, path, maxBytes = requestedBytes)
+                port.readFile(EnvironmentFileLocation(environmentId, path), maxBytes = requestedBytes)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {

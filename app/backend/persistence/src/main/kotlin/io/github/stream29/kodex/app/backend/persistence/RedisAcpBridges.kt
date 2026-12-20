@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.auth.AgentCliCredentialRegistry
 import io.github.stream29.kodex.env.protocol.AcpBridgeCloseCause
+import io.github.stream29.kodex.env.protocol.AcpStreamCreditWindowChunks
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.environment.host.AcpOpenRequest
@@ -71,6 +72,11 @@ public class RedisAcpBridges(
 ) : RemoteAcpBridgeTransport {
     private val prefix = "${namespace.trimEnd(':')}:acp"
     private val streams = RedisBoundedByteStream(redis, bus, namespace, replicaId)
+    private val creditWindowChunks: Int = AcpStreamCreditWindowChunks.also { window ->
+        check(window == RedisBoundedByteStream.MaxChunks) {
+            "ACP credit window ($window) must match RedisBoundedByteStream.MaxChunks (${RedisBoundedByteStream.MaxChunks})."
+        }
+    }
 
     private inner class Route(request: AcpOpenRequest, val environment: EnvironmentOwner) {
         val id = request.bridgeId
@@ -213,7 +219,7 @@ public class RedisAcpBridges(
                 val c2d = route.claim("c2d")
                 claimed = true
                 val d2c = route.claim("d2c")
-                val bridge = channel().attachAcpBridge(live, route.id, RedisBoundedByteStream.MaxChunks)
+                val bridge = channel().attachAcpBridge(live, route.id, creditWindowChunks)
                 attached = bridge
                 val environment = request.agentId?.let { id ->
                     val credential = request.invocationId?.let { invocation ->
@@ -240,6 +246,7 @@ public class RedisAcpBridges(
                 check(route.update("ready") == "ready" && (bridge.isOpen || bridge.cleanExit))
                 coroutineScope {
                     val inbound = launch { bridge.relayFromDaemon(d2c::send) }
+                    val ackObserver = launch { d2c.observeAcked(bridge::notifyAcked) }
                     val outbound = launch {
                         val receipt = c2d.consume(bridge::relayToDaemon)
                         val cause = if (receipt == "consumer-stopped") {
@@ -264,6 +271,7 @@ public class RedisAcpBridges(
                         }
                     }
                     val cause = bridge.closed.await()
+                    ackObserver.cancel()
                     if (cause.urgentClose || !cause.notifyDaemon) outbound.cancel()
                     if (bridge.cleanExit) {
                         // Drain the WS handoff before EOF. The reader returns credit per chunk

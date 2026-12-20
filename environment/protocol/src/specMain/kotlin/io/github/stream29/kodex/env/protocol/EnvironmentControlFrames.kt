@@ -216,6 +216,20 @@ public sealed interface EnvironmentControlFrame {
         public val bridgeId: String,
         public val state: AcpBridgeState,
     ) : EnvironmentControlFrame
+
+    /** Monotonic cumulative d2c chunk acknowledgement sent by the Backend for one ACP bridge. */
+    @Serializable
+    @SerialName("acp_bridge_ack")
+    public data class AcpBridgeAck(
+        public val generation: ConnectionGeneration,
+        public val bridgeId: String,
+        public val ackedChunks: Long,
+    ) : EnvironmentControlFrame {
+        init {
+            require(bridgeId.isNotBlank()) { "ACP bridge ack bridgeId must not be blank." }
+            require(ackedChunks > 0L) { "ACP bridge ackedChunks must be positive, got $ackedChunks." }
+        }
+    }
 }
 
 /** Lifecycle state reported by an Environment Agent for one hosted ACP stdio bridge. */

@@ -106,6 +106,7 @@ internal class ApplicationViewModelImpl(
     }
     override val environmentPreview: EnvironmentPreviewViewModel? =
         environmentFilesPort?.let { EnvironmentPreviewViewModelImpl(commands, it) }
+    override val environmentFileReader: EnvironmentFileReader? = environmentFilesPort
     override fun subscribeSummaries(observer: (Map<AgentId, AgentSummary>) -> Unit) = summaryStore.subscribe(observer)
     override val summaries = summaryStore.summaries
     private val AgentTabViewModel.role get() = summaries.value[agentId]?.role ?: AgentTabRole.Resolving

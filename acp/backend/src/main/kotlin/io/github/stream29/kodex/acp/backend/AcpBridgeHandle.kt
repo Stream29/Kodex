@@ -15,6 +15,7 @@ import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
@@ -1173,6 +1174,7 @@ public class AcpBridgeHandle(
         var observerJob: Job? = null
         var cancelWriterJob: Job? = null
         var budgetTimerJob: Job? = null
+        val wireSendEnteredSignal = CompletableDeferred<Unit>()
         val promptSendCompletedSignal = CompletableDeferred<Unit>()
         val triggerChannel = Channel<Unit>(Channel.CONFLATED)
 
@@ -1200,7 +1202,15 @@ public class AcpBridgeHandle(
                 writeTimeoutMs = PromptWriteTimeoutMs,
                 gateLock = attachmentStateLock,
                 beforeWireSend = beforeWireSend,
-                onSendEntered = onSendEntered,
+                onSendEntered = {
+                    val gate = activeGate
+                    if (onUpdate != null && gate != null) {
+                        registerPromptUpdateHandler(expectedIdentity, gate, onUpdate)
+                    }
+                    promptState.tPrompt = timeSource.markNow()
+                    wireSendEnteredSignal.complete(Unit)
+                    onSendEntered()
+                },
             ) { send, gate ->
                 activeGate = gate
                 synchronized(attachmentStateLock) {
@@ -1209,9 +1219,6 @@ public class AcpBridgeHandle(
                 }
                 if (!beforePrompt()) {
                     return@promptFenced false
-                }
-                if (onUpdate != null) {
-                    registerPromptUpdateHandler(expectedIdentity, gate, onUpdate)
                 }
                 if (!beforeSendFinalCheck()) {
                     return@promptFenced false
@@ -1243,15 +1250,17 @@ public class AcpBridgeHandle(
                 }
                 if (!currentRequest()) return@promptFenced false
 
-                // Pre-arm replayable observer and single cancel writer before entering send().
-                // Preemption winning during a slow sendLine records t0 and arms the 8 s budget,
-                // while never injecting a cancel frame mid-line.
-                observerJob = launch {
+                // Pre-arm replayable observer before entering send(), and gate the single cancel
+                // writer behind wireSendEnteredSignal so pre-send checks stay synchronous while no
+                // hot-flow preemption event is dropped across beforeWireSend().
+                observerJob = launch(start = CoroutineStart.UNDISPATCHED) {
                     preemptingControlChanges.collect {
                         triggerChannel.trySend(Unit)
                     }
                 }
                 cancelWriterJob = launch {
+                    wireSendEnteredSignal.await()
+                    if (gate.isSealed()) return@launch
                     while (!gate.isSealed()) {
                         triggerChannel.receiveCatching().getOrNull() ?: break
                         if (gate.isSealed()) break
@@ -1417,13 +1426,16 @@ public class AcpBridgeHandle(
                     }
                 }
 
-                promptState.tPrompt = timeSource.markNow()
                 try {
                     send()
-                } catch (_: PromptPreempted) {
+                } catch (_: PromptPreSendYield) {
                     return@promptFenced false
                 } catch (failure: Throwable) {
-                    // Partial/unknown write unless AcpPromptNotAttemptedException or pre-send rejection proved zero bytes sent.
+                    if (!gate.isWireSendEntered()) {
+                        gate.sealNotSent()
+                        throw failure
+                    }
+                    // Partial/unknown write after wire send entered unless explicitly proved not attempted.
                     if (failure !is AcpPromptNotAttemptedException && failure !is AcpAttachFailure) {
                         active.bridge.closeWithCause(failure, urgent = true)
                         closeAttachmentLocked(
@@ -1472,40 +1484,44 @@ public class AcpBridgeHandle(
                 triggerChannel.close()
                 cancelWriterJob?.cancelAndJoin()
                 val gate = activeGate
-                // Explicit Stop (A34): only if original lease still held, prompt send completed,
-                // R is still undecided, and no prior cancel write was entered (n == 0).
-                val shouldSendStopCancel = gate != null &&
-                    !gate.isSealed() &&
-                    gate.isPromptSendCompleted() &&
-                    gate.cancelWritesEnteredSnapshot() == 0 &&
-                    try {
-                        canSendStopCancel()
-                    } catch (_: Exception) {
-                        false
-                    }
-                if (shouldSendStopCancel) {
-                    val entered = gate.tryEnterCancelWrite {
-                        attachment === active && active.identity === expectedIdentity && active.bridge.isOpen
-                    }
-                    if (entered != null) {
+                if (gate != null && !gate.isWireSendEntered()) {
+                    gate.sealNotSent()
+                } else {
+                    // Explicit Stop (A34): only if original lease still held, prompt send completed,
+                    // R is still undecided, and no prior cancel write was entered (n == 0).
+                    val shouldSendStopCancel = gate != null &&
+                        !gate.isSealed() &&
+                        gate.isPromptSendCompleted() &&
+                        gate.cancelWritesEnteredSnapshot() == 0 &&
                         try {
-                            withTimeoutOrNull(CancelWriteTimeoutMs) {
-                                active.bridge.sendCancelLineRaw(externalSessionId)
+                            canSendStopCancel()
+                        } catch (_: Exception) {
+                            false
+                        }
+                    if (shouldSendStopCancel) {
+                        val entered = gate.tryEnterCancelWrite {
+                            attachment === active && active.identity === expectedIdentity && active.bridge.isOpen
+                        }
+                        if (entered != null) {
+                            try {
+                                withTimeoutOrNull(CancelWriteTimeoutMs) {
+                                    active.bridge.sendCancelLineRaw(externalSessionId)
+                                }
+                            } catch (failure: Exception) {
+                                AcpHandleLogger.debug(failure) {
+                                    "Could not send ACP Stop cancel for $externalSessionId; closing bridge."
+                                }
+                            } finally {
+                                gate.finishCancelWrite(succeeded = false)
                             }
-                        } catch (failure: Exception) {
-                            AcpHandleLogger.debug(failure) {
-                                "Could not send ACP Stop cancel for $externalSessionId; closing bridge."
-                            }
-                        } finally {
-                            gate.finishCancelWrite(succeeded = false)
                         }
                     }
-                }
-                if (attachment === active && active.identity === expectedIdentity && (gate == null || !gate.isSealed())) {
-                    closeAttachmentLocked(
-                        expectedIdentity = expectedIdentity,
-                        expectedProcess = expectedProcess,
-                    )
+                    if (attachment === active && active.identity === expectedIdentity && (gate == null || !gate.isSealed())) {
+                        closeAttachmentLocked(
+                            expectedIdentity = expectedIdentity,
+                            expectedProcess = expectedProcess,
+                        )
+                    }
                 }
             }
             throw cancelled
@@ -1516,6 +1532,7 @@ public class AcpBridgeHandle(
                 triggerChannel.close()
                 cancelWriterJob?.cancelAndJoin()
                 activeGate?.let { gate ->
+                    if (!gate.isWireSendEntered()) gate.sealNotSent()
                     clearPromptUpdateHandler(gate)
                     synchronized(attachmentStateLock) {
                         if (active.activePromptGate === gate) active.activePromptGate = null

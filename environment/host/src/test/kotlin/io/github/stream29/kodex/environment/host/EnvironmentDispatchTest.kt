@@ -2,6 +2,7 @@ package io.github.stream29.kodex.environment.host
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.env.protocol.AcpBinaryEncoding
+import io.github.stream29.kodex.env.protocol.AcpBridgeCloseCause
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
@@ -244,5 +245,175 @@ val environmentDispatchTest by testSuite {
         assertEquals(setOf(unsentCall.callId), unsent)
         assertEquals(0L, outgoing.acpDataQueuedBytesForTest())
         assertNull(outgoing.nextItemOrNull())
+    }
+
+    test("AgentSessionOutgoing merges monotonic AcpBridgeAck per bridge, bypasses saturated controlOutgoing, cleans up on close, and prevents starvation") {
+        val gen = ConnectionGeneration(9L)
+        val outgoing = AgentSessionOutgoing(
+            generation = gen,
+            controlMaxBytes = 512L,
+            acpDataMaxFrames = 8,
+            acpDataMaxBytes = 4096L,
+        )
+
+        // 1. Monotonic per-bridge merge preserves max watermark and FIFO bridge order.
+        assertTrue(outgoing.enqueueAcpAck("b-1", 5L))
+        assertTrue(outgoing.enqueueAcpAck("b-2", 2L))
+        assertTrue(outgoing.enqueueAcpAck("b-1", 3L)) // lower watermark ignored
+        assertTrue(outgoing.enqueueAcpAck("b-1", 12L)) // raises watermark in place
+        assertEquals(2, outgoing.pendingAcpAckCountForTest())
+        assertEquals(
+            OutboundWsItem.Control(EnvironmentControlFrame.AcpBridgeAck(gen, "b-1", 12L)),
+            outgoing.nextItemOrNull(),
+        )
+        assertEquals(
+            OutboundWsItem.Control(EnvironmentControlFrame.AcpBridgeAck(gen, "b-2", 2L)),
+            outgoing.nextItemOrNull(),
+        )
+        assertEquals(0, outgoing.pendingAcpAckCountForTest())
+
+        // 2. Saturated controlOutgoing does NOT block AcpBridgeAck and ack does not wait behind full control queue.
+        val largeControl = EnvironmentControlFrame.DispatchCall(
+            callId = ExecutionCallId("c-sat-1"),
+            generation = gen,
+            operation = EnvironmentOperation.ApplyPatch("/work", "x".repeat(600)),
+        )
+        val overflowControl = EnvironmentControlFrame.DispatchCall(
+            callId = ExecutionCallId("c-sat-2"),
+            generation = gen,
+            operation = EnvironmentOperation.StatFile("/work"),
+        )
+        assertEquals(ControlEnqueueResult.Enqueued, outgoing.tryEnqueueControl(largeControl))
+        assertEquals(ControlEnqueueResult.NeedSpace, outgoing.tryEnqueueControl(overflowControl))
+        assertTrue(outgoing.enqueueAcpAck("b-sat", 7L))
+        assertEquals(
+            OutboundWsItem.Control(EnvironmentControlFrame.AcpBridgeAck(gen, "b-sat", 7L)),
+            outgoing.nextItemOrNull(),
+        )
+        assertEquals(OutboundWsItem.Control(largeControl), outgoing.nextItemOrNull())
+
+        // 3. Heartbeat stays highest priority and continuous acks cannot starve control or acpData.
+        val controls = List(10) { idx ->
+            EnvironmentControlFrame.DispatchCall(
+                callId = ExecutionCallId("fair-$idx"),
+                generation = gen,
+                operation = EnvironmentOperation.StatFile("/work/$idx"),
+            )
+        }
+        controls.forEach { assertTrue(outgoing.enqueuePriorityControl(it)) }
+        repeat(3) { idx ->
+            val wire = encodeAcpBinaryFrame(gen, "b-data", AcpBinaryEncoding.Identity, "d$idx".encodeToByteArray())
+            assertTrue(outgoing.sendAcpBinaryFrame("b-data", wire))
+        }
+        assertTrue(outgoing.enqueueAcpAck("b-a", 1L))
+        assertTrue(outgoing.enqueueAcpAck("b-b", 1L))
+        outgoing.requestHeartbeat(999L)
+
+        assertEquals(OutboundWsItem.Control(EnvironmentControlFrame.Heartbeat(gen, 999L)), outgoing.nextItemOrNull())
+
+        var ackCount = 0
+        var controlCount = 0
+        var acpDataCount = 0
+        var nextWatermark = 2L
+        repeat(20) {
+            when (val item = checkNotNull(outgoing.nextItemOrNull())) {
+                is OutboundWsItem.Control -> when (item.frame) {
+                    is EnvironmentControlFrame.AcpBridgeAck -> {
+                        ackCount++
+                        // Continuously refill acks to try to starve control and acpData.
+                        assertTrue(outgoing.enqueueAcpAck(item.frame.bridgeId, nextWatermark++))
+                    }
+                    else -> controlCount++
+                }
+                is OutboundWsItem.AcpData -> acpDataCount++
+                is OutboundWsItem.AcpCloseBarrier -> error("Unexpected close barrier")
+            }
+        }
+        assertTrue(ackCount > 0, "Expected acks to make progress")
+        assertTrue(controlCount >= 8, "Expected control frames not to starve under continuous acks, got $controlCount")
+        assertTrue(acpDataCount >= 1, "Expected acpData frames not to starve under continuous acks, got $acpDataCount")
+
+        // Drain leftover controls and acpData, then verify barrier/urgent/close cleanup of pendingAcpAcks.
+        assertTrue(outgoing.enqueueAcpAck("b-barrier", 4L))
+        assertTrue(outgoing.enqueueAcpAck("b-urgent", 5L))
+        assertTrue(outgoing.enqueueAcpAck("b-keep", 6L))
+        assertTrue(outgoing.enqueueAcpCloseBarrier(EnvironmentControlFrame.AcpBridgeClose(gen, "b-barrier")))
+        assertFalse(outgoing.enqueueAcpAck("b-barrier", 8L))
+        assertTrue(outgoing.enqueueUrgentAcpClose(EnvironmentControlFrame.AcpBridgeClose(gen, "b-urgent")))
+        assertFalse(outgoing.enqueueAcpAck("b-urgent", 9L))
+
+        val seenAckBridges = mutableSetOf<String>()
+        while (outgoing.pendingAcpAckCountForTest() > 0) {
+            val item = checkNotNull(outgoing.nextItemOrNull())
+            val ack = (item as? OutboundWsItem.Control)?.frame as? EnvironmentControlFrame.AcpBridgeAck
+            if (ack != null) seenAckBridges += ack.bridgeId
+        }
+        assertFalse("b-barrier" in seenAckBridges)
+        assertFalse("b-urgent" in seenAckBridges)
+        assertTrue("b-keep" in seenAckBridges)
+
+        assertTrue(outgoing.enqueueAcpAck("b-close", 10L))
+        assertEquals(1, outgoing.pendingAcpAckCountForTest())
+        outgoing.closeAndCollectUnsentCallIds()
+        assertEquals(0, outgoing.pendingAcpAckCountForTest())
+        assertFalse(outgoing.enqueueAcpAck("b-close", 11L))
+    }
+
+    test("EnvironmentAcpTransport forwards monotonic notifyAcked while open and keeps HandoffFull as over-window safety fuse") {
+        val gen = ConnectionGeneration(11L)
+        val outgoing = AgentSessionOutgoing(gen)
+        val dummySession = object : EnvironmentFrameSession {
+            override suspend fun receive(): EnvironmentFrame? = null
+            override suspend fun send(frame: EnvironmentFrame) = Unit
+            override suspend fun sendControl(frame: EnvironmentControlFrame) = Unit
+            override suspend fun awaitClose(): EnvironmentClose? = null
+            override suspend fun close(reason: EnvironmentClose) = Unit
+        }
+        val live = LiveAgentSession(
+            environmentId = EnvironmentId("env-acp-unit"),
+            tokenId = "tok-1",
+            generation = gen,
+            kodexHome = "/tmp/kodex",
+            wsSession = dummySession,
+            outgoing = outgoing,
+            lastActivityEpochMillis = 0L,
+        )
+        var released = false
+        val transport = EnvironmentAcpTransport(
+            maxChunks = 2,
+            bridgeId = "b-fuse",
+            live = live,
+            release = { released = true },
+        )
+
+        assertFailsWith<IllegalArgumentException> { transport.notifyAcked(0L) }
+        transport.notifyAcked(2L)
+        transport.notifyAcked(1L)
+        transport.notifyAcked(5L)
+        assertEquals(
+            OutboundWsItem.Control(EnvironmentControlFrame.AcpBridgeAck(gen, "b-fuse", 5L)),
+            outgoing.nextItemOrNull(),
+        )
+
+        // Two chunks fit the bounded channel; the 3rd triggers HandoffFull without suspending.
+        assertNull(transport.acceptChunk("c1".encodeToByteArray()))
+        assertNull(transport.acceptChunk("c2".encodeToByteArray()))
+        assertEquals(AcpBridgeCloseCause.HandoffFull, transport.acceptChunk("c3".encodeToByteArray()))
+
+        transport.notifyAcked(6L)
+        assertEquals(1, outgoing.pendingAcpAckCountForTest())
+        assertTrue(transport.end(AcpBridgeCloseCause.HandoffFull))
+        assertTrue(released)
+        assertFalse(transport.isOpen)
+        assertEquals(AcpBridgeCloseCause.HandoffFull, transport.closed.await())
+        assertEquals(0, outgoing.pendingAcpAckCountForTest())
+        assertEquals(
+            OutboundWsItem.Control(EnvironmentControlFrame.AcpBridgeClose(gen, "b-fuse")),
+            outgoing.nextItemOrNull(),
+        )
+
+        // Post-close notifyAcked is silently ignored.
+        transport.notifyAcked(7L)
+        assertEquals(0, outgoing.pendingAcpAckCountForTest())
     }
 }

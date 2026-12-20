@@ -59,6 +59,9 @@ import io.ktor.server.sessions.Sessions
 import io.ktor.server.sessions.cookie
 import io.ktor.server.sessions.get
 import io.ktor.server.sessions.sessions
+import io.ktor.util.cio.ChannelIOException
+import io.ktor.util.cio.ChannelWriteException
+import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
@@ -154,6 +157,19 @@ internal val RpcProtocolVersionPlugin = createRouteScopedPlugin("RpcProtocolVers
     }
 }
 
+/** Marker nested inside a [ChannelWriteException] to identify disconnects caught at a pure response write boundary. */
+internal class PureResponseWriteDisconnectMarker(cause: Throwable? = null) :
+    IOException("Response write interrupted by client disconnect", cause)
+
+internal fun pureResponseWriteDisconnect(cause: Throwable? = null): ChannelWriteException =
+    ChannelWriteException(
+        "Response write interrupted by client disconnect",
+        PureResponseWriteDisconnectMarker(cause),
+    )
+
+internal fun Throwable.isPureResponseWriteDisconnect(): Boolean =
+    businessFailureCauses().any { it is PureResponseWriteDisconnectMarker }
+
 private fun Throwable.hasPayloadTooLargeCause(): Boolean =
     generateSequence(this) { current -> current.cause?.takeIf { it !== current } }
         .any { it is PayloadTooLargeException }
@@ -181,6 +197,10 @@ internal fun Application.installCloudJsonAndStatusPages() {
         exception<Throwable> { call, cause ->
             if (cause is CancellationException) throw cause
             if (call.response.isCommitted && call.isDisconnectedWrite(cause)) return@exception
+            if (!call.response.isCommitted && cause.isPureResponseWriteDisconnect() && call.isDisconnectedWrite(cause)) {
+                throw (cause as? ChannelIOException
+                    ?: ChannelWriteException("Response write interrupted by client disconnect", cause))
+            }
             if (cause.hasPayloadTooLargeCause()) {
                 call.respondNoStore(HttpStatusCode.PayloadTooLarge, CloudErrorResponse("Request body exceeds $MaxJsonBodyBytes bytes."))
             } else {

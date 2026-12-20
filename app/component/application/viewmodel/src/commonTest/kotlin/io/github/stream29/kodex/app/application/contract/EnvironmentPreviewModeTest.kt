@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.first
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 val environmentPreviewModeTest by testSuite {
     test("setMode updates device-level global default DocumentPreviewMode across documents") {
@@ -21,7 +22,7 @@ val environmentPreviewModeTest by testSuite {
             assertEquals(DocumentPreviewMode.Render, vm.defaultDocumentMode.value)
             assertNull(vm.localDocumentModePersistence.value)
 
-            vm.openFile("env-1", "Local", "/repo", "/repo/a.md")
+            vm.openFile(EnvironmentFileLocation("env-1", "/repo/a.md"), htmlBundleRoot = "/repo")
             val loadedA = vm.state.first {
                 it is EnvironmentPreviewState.File && it.loadState is EnvironmentFileLoadState.Loaded
             } as EnvironmentPreviewState.File
@@ -33,19 +34,19 @@ val environmentPreviewModeTest by testSuite {
             assertEquals(DocumentPreviewMode.Raw, assertIs<EnvironmentPreviewState.File>(vm.state.value).documentMode)
 
             // Opening a completely different Markdown document inherits the global default Raw mode.
-            vm.openFile("env-2", "Remote", "/other", "/other/b.md")
+            vm.openFile(EnvironmentFileLocation("env-2", "/other/b.md"), htmlBundleRoot = "/other")
             val loadedB = vm.state.first {
                 it is EnvironmentPreviewState.File &&
-                    it.target.path == "/other/b.md" &&
+                    it.location.path == "/other/b.md" &&
                     it.loadState is EnvironmentFileLoadState.Loaded
             } as EnvironmentPreviewState.File
             assertEquals(DocumentPreviewMode.Raw, loadedB.documentMode)
 
             // Non-document text files still report Render without changing the stored global default.
-            vm.openFile("env-2", "Remote", "/other", "/other/code.kt")
+            vm.openFile(EnvironmentFileLocation("env-2", "/other/code.kt"), htmlBundleRoot = "/other")
             val loadedCode = vm.state.first {
                 it is EnvironmentPreviewState.File &&
-                    it.target.path == "/other/code.kt" &&
+                    it.location.path == "/other/code.kt" &&
                     it.loadState is EnvironmentFileLoadState.Loaded
             } as EnvironmentPreviewState.File
             assertEquals(DocumentPreviewMode.Render, loadedCode.documentMode)
@@ -61,7 +62,7 @@ val environmentPreviewModeTest by testSuite {
         try {
             val port = fakeDocumentPort()
             val vm = EnvironmentPreviewViewModelImpl(scope, port)
-            vm.openFile("env-1", "Local", "/repo", "/repo/doc.md")
+            vm.openFile(EnvironmentFileLocation("env-1", "/repo/doc.md"), htmlBundleRoot = "/repo")
             vm.state.first {
                 it is EnvironmentPreviewState.File && it.loadState is EnvironmentFileLoadState.Loaded
             }
@@ -82,6 +83,107 @@ val environmentPreviewModeTest by testSuite {
             scope.cancel()
         }
     }
+
+    test("duplicate open deduplicates by location or canonicalPath, except when an HTML target changes htmlBundleRoot") {
+        val job = SupervisorJob()
+        val scope = CoroutineScope(coroutineContext + job)
+        try {
+            var readCount = 0
+            val port = object : EnvironmentFilesPort {
+                override suspend fun listEntries(
+                    environmentId: String,
+                    directory: String,
+                    workingDirectory: String?,
+                    maxEntries: Int,
+                ): EnvironmentDirectoryPage = error("Unused")
+
+                override suspend fun read(
+                    location: EnvironmentFileLocation,
+                    maxBytes: Long?,
+                    condition: FileReadCondition,
+                ): EnvironmentFileRead {
+                    readCount++
+                    return when (location.path) {
+                        "~/doc.md", "/home/me/doc.md" -> EnvironmentFileRead.Content(
+                            EnvironmentFilePayload(
+                                canonicalPath = "/home/me/doc.md",
+                                mimeType = "text/markdown",
+                                kind = EnvironmentFileKind.Markdown,
+                                sizeBytes = 4L,
+                                textContent = "# hi",
+                                contentSha256 = "0".repeat(64),
+                            ),
+                        )
+                        "/repo/index.html" -> EnvironmentFileRead.Content(
+                            EnvironmentFilePayload(
+                                canonicalPath = "/repo/index.html",
+                                mimeType = "text/html",
+                                kind = EnvironmentFileKind.Html,
+                                sizeBytes = 32L,
+                                textContent = """<link rel="stylesheet" href="a.css">""",
+                            ),
+                        )
+                        "/repo/a.css" -> EnvironmentFileRead.Content(
+                            EnvironmentFilePayload(
+                                canonicalPath = "/repo/a.css",
+                                mimeType = "text/css",
+                                kind = EnvironmentFileKind.Text,
+                                sizeBytes = 10L,
+                                textContent = "body{margin:0}",
+                            ),
+                        )
+                        else -> error("Unexpected path: ${location.path}")
+                    }
+                }
+
+                override suspend fun writeText(
+                    environmentId: String,
+                    canonicalPath: String,
+                    expectedSha256: String,
+                    bytes: ByteArray,
+                    submittedSha256: String,
+                ): EnvironmentFileWriteResult = error("Unused")
+
+                override suspend fun openLocally(
+                    environmentId: String,
+                    path: String,
+                    workingDirectory: String?,
+                ): EnvironmentFileOpenLocalResult = error("Unused")
+            }
+            val vm = EnvironmentPreviewViewModelImpl(scope, port)
+
+            // Markdown opened via ~/doc.md deduplicates against canonical /home/me/doc.md even if htmlBundleRoot differs.
+            vm.openFile(EnvironmentFileLocation("env-1", "~/doc.md"), htmlBundleRoot = null)
+            vm.state.first { it is EnvironmentPreviewState.File && it.loadState is EnvironmentFileLoadState.Loaded }
+            assertEquals(1, readCount)
+            val beforeActivations = vm.activationRequests.value
+            vm.openFile(EnvironmentFileLocation("env-1", "/home/me/doc.md"), htmlBundleRoot = "/home/me")
+            assertEquals(beforeActivations + 1, vm.activationRequests.value)
+            assertEquals(1, readCount)
+
+            // HTML opened with null htmlBundleRoot warns on relative assets, then reopening with "/repo" is NOT swallowed.
+            vm.openFile(EnvironmentFileLocation("env-1", "/repo/index.html"), htmlBundleRoot = null)
+            val unrooted = vm.state.first {
+                it is EnvironmentPreviewState.File &&
+                    it.location.path == "/repo/index.html" &&
+                    it.htmlBundleState is EnvironmentHtmlBundleState.Loaded
+            } as EnvironmentPreviewState.File
+            assertTrue((unrooted.htmlBundleState as EnvironmentHtmlBundleState.Loaded).bundle.warnings.isNotEmpty())
+
+            vm.openFile(EnvironmentFileLocation("env-1", "/repo/index.html"), htmlBundleRoot = "/repo")
+            val rooted = vm.state.first {
+                it is EnvironmentPreviewState.File &&
+                    it.location.path == "/repo/index.html" &&
+                    it.htmlBundleRoot == "/repo" &&
+                    it.htmlBundleState is EnvironmentHtmlBundleState.Loaded
+            } as EnvironmentPreviewState.File
+            val bundle = (rooted.htmlBundleState as EnvironmentHtmlBundleState.Loaded).bundle
+            assertTrue(bundle.warnings.isEmpty())
+            assertTrue(bundle.srcdoc.contains("body{margin:0}"))
+        } finally {
+            scope.cancel()
+        }
+    }
 }
 
 private fun fakeDocumentPort(): EnvironmentFilesPort = object : EnvironmentFilesPort {
@@ -92,20 +194,21 @@ private fun fakeDocumentPort(): EnvironmentFilesPort = object : EnvironmentFiles
         maxEntries: Int,
     ): EnvironmentDirectoryPage = error("Unused in preview mode test")
 
-    override suspend fun readFile(
-        environmentId: String,
-        path: String,
-        workingDirectory: String?,
+    override suspend fun read(
+        location: EnvironmentFileLocation,
         maxBytes: Long?,
-    ): EnvironmentFilePayload {
-        val kind = if (path.endsWith(".md")) EnvironmentFileKind.Markdown else EnvironmentFileKind.Text
-        return EnvironmentFilePayload(
-            canonicalPath = path,
-            mimeType = if (kind == EnvironmentFileKind.Markdown) "text/markdown" else "text/plain",
-            kind = kind,
-            sizeBytes = 12L,
-            textContent = "# Sample\nbody",
-            contentSha256 = "0".repeat(64),
+        condition: FileReadCondition,
+    ): EnvironmentFileRead {
+        val kind = if (location.path.endsWith(".md")) EnvironmentFileKind.Markdown else EnvironmentFileKind.Text
+        return EnvironmentFileRead.Content(
+            EnvironmentFilePayload(
+                canonicalPath = location.path,
+                mimeType = if (kind == EnvironmentFileKind.Markdown) "text/markdown" else "text/plain",
+                kind = kind,
+                sizeBytes = 12L,
+                textContent = "# Sample\nbody",
+                contentSha256 = "0".repeat(64),
+            ),
         )
     }
 

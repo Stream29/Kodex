@@ -195,6 +195,10 @@ internal fun ApplicationCall.isDisconnectedWrite(failure: Throwable): Boolean =
     peerClosed() && (failure.isClosedBusinessTransport() ||
         failure.businessFailureCauses().any { it is io.ktor.util.cio.ChannelWriteException })
 
+internal fun ApplicationCall.isDisconnectedRead(failure: Throwable): Boolean =
+    peerClosed() && (failure.isClosedBusinessTransport() ||
+        failure.businessFailureCauses().any { it is io.ktor.util.cio.ChannelReadException })
+
 internal fun ApplicationCall.observeJettyWriteFailure(observe: (Throwable) -> Unit) {
     jettyRequestOrNull()?.addHttpStreamWrapper { stream ->
         object : HttpStream.Wrapper(stream) {
@@ -212,7 +216,7 @@ internal fun ApplicationCall.observeJettyWriteFailure(observe: (Throwable) -> Un
                 content: ByteBuffer?, callback: Callback,
             ) = super.send(request, response, last, content, observeFailure(callback))
 
-            override fun cancelSend(cause: Throwable, appCallback: Callback): Runnable =
+            override fun cancelSend(cause: Throwable, appCallback: Callback): Runnable? =
                 super.cancelSend(cause, observeFailure(appCallback))
         }
     }
@@ -301,9 +305,9 @@ internal fun ApplicationCall.abortBusinessTransport(cause: Throwable? = null) {
         }
         (Response.getOriginalResponse(response) as? Callback)?.failed(failure)
     } else {
+        originalRequest.connectionMetaData.connection.endPoint.close()
         originalRequest.fail(failure)
         (Response.getOriginalResponse(response) as? Callback)?.failed(failure)
-        originalRequest.connectionMetaData.connection.endPoint.close()
     }
     @Suppress("UNCHECKED_CAST")
     val bodyJobLazy = JettyResponseBodyJobField.get(engineCall.response) as? Lazy<ReaderJob>

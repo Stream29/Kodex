@@ -51,6 +51,7 @@ import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
 import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.browser.window
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collect
@@ -102,6 +103,7 @@ private fun GraphicalApplication(
     val actions = rememberApplicationRootActions(viewModel, onOperationFailure)
     val files = viewModel.environmentFiles
     val preview = viewModel.environmentPreview
+    val fileReader = viewModel.environmentFileReader
     val workspaceAvailable = files != null && preview != null
     val filesState = files?.state?.collectAsState()?.value
     val previewState = preview?.state?.collectAsState()?.value ?: EnvironmentPreviewState.Empty
@@ -111,8 +113,18 @@ private fun GraphicalApplication(
     val htmlPlacement = remember { EnvironmentHtmlPlacement() }
     val mermaidCache = rememberMermaidCache()
     val environments = if (workspaceAvailable) viewModel.newSession.environments.collectAsState().value else emptyList()
+    val referenceEnvironmentsHolder = remember { arrayOf<List<ReferenceEnvironment>>(emptyList()) }
+    val projectedReferenceEnvironments = environments.mapNotNull { env ->
+        if (env.status == EnvironmentStatus.Revoked) null
+        else ReferenceEnvironment(env.environmentId.value, env.displayName, env.osPlatform)
+    }
+    val referenceEnvironments = if (referenceEnvironmentsHolder[0] == projectedReferenceEnvironments) {
+        referenceEnvironmentsHolder[0]
+    } else {
+        projectedReferenceEnvironments.also { referenceEnvironmentsHolder[0] = it }
+    }
     val filesEnvironment = environments.firstOrNull { it.environmentId.value == filesState?.location?.environmentId }
-    val previewEnvironment = environments.firstOrNull { it.environmentId.value == previewFile?.target?.environmentId }
+    val previewEnvironment = environments.firstOrNull { it.environmentId.value == previewFile?.location?.environmentId }
     val leftExpanded = configuration.activeLeft != null
     val rightTool = configuration.activeRight
     val rightContent = when (rightTool) {
@@ -286,7 +298,7 @@ private fun GraphicalApplication(
                     val workspaceFocused = remember { mutableStateOf(false) }
                     val pageFocused = remember { mutableStateOf(false) }
                     // The button is remounted at a different call site when the preview moves.
-                    val previewFocusPending = remember(preview, previewFile?.target, htmlPreviewShown) {
+                    val previewFocusPending = remember(preview, previewFile?.location, htmlPreviewShown) {
                         mutableStateOf(false)
                     }
                     val drawerSide = narrowSide.takeIf { canShowPanel && !dockSingle }
@@ -350,7 +362,7 @@ private fun GraphicalApplication(
                         if (mermaid != null) return
                         val model = preview ?: return
                         val current = model.state.value as? EnvironmentPreviewState.File ?: return
-                        if (current.target != previewFile?.target || current.expandedInApp != enlargedHtml ||
+                        if (current.location != previewFile?.location || current.expandedInApp != enlargedHtml ||
                             current.documentMode != DocumentPreviewMode.Render || current.htmlBundleState !is EnvironmentHtmlBundleState.Loaded
                         ) return
                         model.toggleExpanded()
@@ -371,9 +383,9 @@ private fun GraphicalApplication(
                         ) return
                         val previewOrigin = if (fromPreview) {
                             if (!previewShown || previewFile == null || preview == null || file == null) return
-                            if (file.target != previewFile.target || file.documentMode != DocumentPreviewMode.Render ||
+                            if (file.location != previewFile.location || file.documentMode != DocumentPreviewMode.Render ||
                                 file.loadState !== previewFile.loadState) return
-                            MermaidPreviewOrigin(previewFile.target, preview.activationRequests.value)
+                            MermaidPreviewOrigin(previewFile.location, preview.activationRequests.value)
                         } else null
                         restore = null
                         mermaid = EnlargedMermaid(source, requester, previewOrigin)
@@ -411,7 +423,8 @@ private fun GraphicalApplication(
                                 enlarge(source, requester, true)
                             }) {
                                 EnvironmentPreviewPane(
-                                    previewState, preview, htmlPlacement, previewEnvironment?.displayName,
+                                    previewState, preview, fileReader, referenceEnvironments, htmlPlacement,
+                                    previewEnvironment?.displayName,
                                     onCollapse = {
                                         if (enlargedHtml) togglePreviewExpansion()
                                         else collapsePanel(ToolWindowSide.Right)
@@ -433,13 +446,13 @@ private fun GraphicalApplication(
                                 if (files != null && filesState != null && preview != null) {
                                     EnvironmentFilesPane(
                                         state = filesState,
-                                        selectedFile = previewFile?.target,
+                                        selectedFile = previewFile,
                                         environmentStatus = filesEnvironment?.status,
                                         onBrowse = { command { viewModel.openWorkingDirectory(WorkingDirectoryTarget.EnvironmentFiles) } },
                                         onCollapse = { collapsePanel(ToolWindowSide.Left) },
                                         onToggleDirectory = files::toggleDirectory,
                                         onRefreshDirectory = files::refreshDirectory,
-                                        onOpenFile = { preview.openFile(it) },
+                                        onOpenFile = { location, htmlBundleRoot -> preview.openFile(location, htmlBundleRoot) },
                                         controlInset = leftControlInset,
                                     )
                                 } else {
@@ -649,7 +662,7 @@ private fun GraphicalApplication(
                                         CompositionLocalProvider(LocalEnlargeMermaid provides { source, requester ->
                                             enlarge(source, requester, false)
                                         }) {
-                                            WithEnvironmentConversationPreview(viewModel, selected, agent, environments) {
+                                            WithEnvironmentConversationPreview(viewModel, selected, agent, referenceEnvironments) {
                                                 AgentPageContent(
                                                     agent, currentNewLineKey, renderer,
                                                     {
@@ -792,10 +805,10 @@ private fun GraphicalApplication(
                         }
                     }
                     if (htmlBundle != null) {
-                        key(previewFile.target) {
+                        key(previewFile.location, previewFile.htmlBundleRoot) {
                             EnvironmentHtmlOverlay(
                                 srcdoc = htmlBundle.srcdoc,
-                                title = environmentFileName(previewFile.target.path),
+                                title = environmentFileName(previewFile.location.path),
                                 placement = htmlPlacement,
                                 visible = rightShown && rightTool == ToolWindowId.Preview &&
                                     activeEnlarged !is EnlargedMermaid &&

@@ -39,38 +39,30 @@ internal class EnvironmentPreviewViewModelImpl(
     private var localOpenJob: Job? = null
 
     private sealed interface Replacement {
-        data class OpenFile(val target: EnvironmentFileTarget) : Replacement
+        data class OpenFile(val location: EnvironmentFileLocation, val htmlBundleRoot: String?) : Replacement
         data class OpenReview(val review: EnvironmentPreviewState.Review) : Replacement
         data object ExitEdit : Replacement
     }
 
-    override fun openFile(environmentId: String, environmentName: String?, rootDirectory: String, path: String) {
+    override fun openFile(location: EnvironmentFileLocation, htmlBundleRoot: String?) {
         if (!scope.isActive || replacement != null) return
         val current = currentFile()
-        if (current != null && current.target.environmentId == environmentId &&
-            (current.target.path == path || current.identity?.canonicalPath == path)
+        if (current != null &&
+            current.location.environmentId == location.environmentId &&
+            (current.location.path == location.path || current.identity?.canonicalPath == location.path) &&
+            (current.htmlBundleRoot == htmlBundleRoot || !current.isPotentialHtmlTarget(location.path))
         ) {
             mutableActivationRequests.value++
             return
         }
         if (editIsBusy()) return
-        requestReplacement(Replacement.OpenFile(EnvironmentFileTarget(environmentId, environmentName, rootDirectory, path)))
+        requestReplacement(Replacement.OpenFile(location, htmlBundleRoot))
     }
 
     override fun retryFile() {
         if (!acceptsInteraction()) return
         val file = currentFile() ?: return
-        if (file.editSession == null) readFile(file.target)
-    }
-
-    override suspend fun readInlineImage(target: EnvironmentFileTarget, ifVersion: String?): EnvironmentInlineImage? {
-        val root = EnvironmentPath.parse(target.rootDirectory)
-        fun isWithinRoot(path: String): Boolean {
-            val file = EnvironmentPath.parse(path) ?: return false
-            return root != null && file in root && file.segments.size > root.segments.size
-        }
-        require(isWithinRoot(target.path)) { "The image is outside the selected directory." }
-        return port.readInlineImage(target.environmentId, target.path, ::isWithinRoot, ifVersion)
+        if (file.editSession == null) readFile(file.location, file.htmlBundleRoot)
     }
 
     override fun beginEdit() {
@@ -310,12 +302,12 @@ internal class EnvironmentPreviewViewModelImpl(
         if (!acceptsInteraction()) return
         val file = currentFile() ?: return
         if (file.payload()?.kind != EnvironmentFileKind.Html || file.openLocalState == EnvironmentOpenLocalState.Opening) return
-        val target = file.target
+        val location = file.location
         val request = generation
         mutableState.value = file.copy(openLocalState = EnvironmentOpenLocalState.Opening)
         localOpenJob = scope.launch(start = CoroutineStart.LAZY) {
             val opened = try {
-                EnvironmentOpenLocalState.Finished(port.openLocally(target.environmentId, target.path))
+                EnvironmentOpenLocalState.Finished(port.openLocally(location.environmentId, location.path))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -345,7 +337,7 @@ internal class EnvironmentPreviewViewModelImpl(
 
     private fun applyReplacement(requested: Replacement) {
         when (requested) {
-            is Replacement.OpenFile -> readFile(requested.target)
+            is Replacement.OpenFile -> readFile(requested.location, requested.htmlBundleRoot)
             is Replacement.OpenReview -> {
                 replaceContent()
                 mutableState.value = requested.review
@@ -414,7 +406,7 @@ internal class EnvironmentPreviewViewModelImpl(
             val read = withTimeoutOrNull(FileOperationDeadline) {
                 try {
                     // A normal full preview carries the verified digest; no alias/root projection is sent.
-                    val payload = port.readFile(identity.environmentId, identity.canonicalPath)
+                    val payload = port.readFile(EnvironmentFileLocation(identity.environmentId, identity.canonicalPath))
                     if (payload.canonicalPath == identity.canonicalPath) {
                         DiskRead.Loaded(payload, payload.textAdmission(identity.environmentId))
                     } else {
@@ -456,12 +448,12 @@ internal class EnvironmentPreviewViewModelImpl(
 
     private fun EnvironmentFilePayload.asFileStat() = EnvironmentFileStat(true, EnvironmentEntryKind.File, sizeBytes, contentSha256)
 
-    private fun readFile(target: EnvironmentFileTarget) {
+    private fun readFile(location: EnvironmentFileLocation, htmlBundleRoot: String?) {
         val request = replaceContent()
-        mutableState.value = EnvironmentPreviewState.File(target)
+        mutableState.value = EnvironmentPreviewState.File(location, htmlBundleRoot)
         loadJob = scope.launch(start = CoroutineStart.LAZY) {
             val loaded = try {
-                EnvironmentFileLoadState.Loaded(port.readFile(target.environmentId, target.path))
+                EnvironmentFileLoadState.Loaded(port.readFile(location))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -471,7 +463,7 @@ internal class EnvironmentPreviewViewModelImpl(
             val file = currentFile(request) ?: return@launch
             val payload = (loaded as? EnvironmentFileLoadState.Loaded)?.payload
             val updated = if (payload == null) file.copy(loadState = loaded)
-            else installPayload(file, payload, payload.textAdmission(target.environmentId))
+            else installPayload(file, payload, payload.textAdmission(location.environmentId))
             mutableState.value = updated
             if (payload != null) bundleIfNeeded(updated, payload, request)
         }
@@ -503,12 +495,13 @@ internal class EnvironmentPreviewViewModelImpl(
             mutableState.value = file.copy(htmlBundleState = EnvironmentHtmlBundleState.Failed("HTML source is unavailable."))
             return
         }
-        val target = file.target
+        val location = file.location
+        val htmlBundleRoot = file.htmlBundleRoot
         mutableState.value = file.copy(htmlBundleState = EnvironmentHtmlBundleState.Loading)
         bundleJob = scope.launch(start = CoroutineStart.LAZY) {
             val bundled = try {
                 EnvironmentHtmlBundleState.Loaded(
-                    HtmlPreviewBundler.bundle(target.environmentId, target.rootDirectory, payload.canonicalPath, text, port),
+                    HtmlPreviewBundler.bundle(location.environmentId, htmlBundleRoot, payload.canonicalPath, text, port),
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -536,6 +529,16 @@ internal class EnvironmentPreviewViewModelImpl(
     private fun currentFile(request: Long) = if (request == generation) currentFile() else null
     private fun EnvironmentPreviewState.File.payload() = (loadState as? EnvironmentFileLoadState.Loaded)?.payload
     private fun EnvironmentFileKind.isDocument() = this == EnvironmentFileKind.Html || this == EnvironmentFileKind.Markdown
+    private fun EnvironmentPreviewState.File.isPotentialHtmlTarget(path: String): Boolean {
+        val kind = payload()?.kind
+        if (kind != null) return kind == EnvironmentFileKind.Html
+        return location.path.isHtmlExtension() || path.isHtmlExtension()
+    }
+
+    private fun String.isHtmlExtension(): Boolean {
+        val ext = substringAfterLast('/').substringAfterLast('\\').substringAfterLast('.', "").lowercase()
+        return ext == "html" || ext == "htm"
+    }
 
     private companion object {
         // Bound local waiting independently of the receiver; timeout is not proof of non-application.

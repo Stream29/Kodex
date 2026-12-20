@@ -11,16 +11,8 @@ private val defaultDocumentPreviewModeFlow: StateFlow<DocumentPreviewMode> =
 private val defaultDocumentPreviewModePersistenceFlow: StateFlow<DocumentPreviewMode?> =
     MutableStateFlow(null)
 
-public data class EnvironmentFileTarget(
-    val environmentId: String,
-    val environmentName: String?,
-    /** Local base for resolving HTML preview assets; not sent with file requests. */
-    val rootDirectory: String,
-    val path: String,
-)
-
 /** A loaded file's identity and conditional-write address, independent of its display context. */
-public data class FileIdentity(val environmentId: String, val canonicalPath: String)
+public data class FileIdentity(public val environmentId: String, public val canonicalPath: String)
 
 public enum class DocumentPreviewMode { Render, Raw }
 
@@ -90,19 +82,20 @@ public sealed interface EnvironmentPreviewState {
     public data object Empty : EnvironmentPreviewState
 
     public data class File(
-        val target: EnvironmentFileTarget,
-        val documentMode: DocumentPreviewMode = DocumentPreviewMode.Render,
-        val loadState: EnvironmentFileLoadState = EnvironmentFileLoadState.Loading,
-        val htmlBundleState: EnvironmentHtmlBundleState = EnvironmentHtmlBundleState.Idle,
-        val expandedInApp: Boolean = false,
-        val openLocalState: EnvironmentOpenLocalState = EnvironmentOpenLocalState.Idle,
-        val editSession: EnvironmentEditSession? = null,
-        val canEdit: Boolean = false,
-        val readOnlyReason: String? = null,
+        public val location: EnvironmentFileLocation,
+        public val htmlBundleRoot: String? = null,
+        public val documentMode: DocumentPreviewMode = DocumentPreviewMode.Render,
+        public val loadState: EnvironmentFileLoadState = EnvironmentFileLoadState.Loading,
+        public val htmlBundleState: EnvironmentHtmlBundleState = EnvironmentHtmlBundleState.Idle,
+        public val expandedInApp: Boolean = false,
+        public val openLocalState: EnvironmentOpenLocalState = EnvironmentOpenLocalState.Idle,
+        public val editSession: EnvironmentEditSession? = null,
+        public val canEdit: Boolean = false,
+        public val readOnlyReason: String? = null,
     ) : EnvironmentPreviewState {
         public val identity: FileIdentity?
             get() = (loadState as? EnvironmentFileLoadState.Loaded)?.payload?.let {
-                FileIdentity(target.environmentId, it.canonicalPath)
+                FileIdentity(location.environmentId, it.canonicalPath)
             }
     }
 
@@ -136,13 +129,7 @@ public interface EnvironmentPreviewViewModel {
     /** Observed at the application surface, even when the Preview pane is not mounted. */
     public val pendingReplacement: StateFlow<Boolean>
 
-    public fun openFile(environmentId: String, environmentName: String?, rootDirectory: String, path: String)
-
-    public fun openFile(target: EnvironmentFileTarget): Unit =
-        openFile(target.environmentId, target.environmentName, target.rootDirectory, target.path)
-
-    /** Reads a current environment image without replacing the preview slot or its draft. */
-    public suspend fun readInlineImage(target: EnvironmentFileTarget, ifVersion: String?): EnvironmentInlineImage?
+    public fun openFile(location: EnvironmentFileLocation, htmlBundleRoot: String? = null)
 
     /** Replaces the slot with the supplied recorded turn, not the currently selected session. */
     public fun openReview(

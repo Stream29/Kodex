@@ -5,11 +5,12 @@ package io.github.stream29.kodex.app.web
 import io.github.stream29.kodex.rpc.models.EnvironmentEntryKind
 import io.github.stream29.kodex.app.application.contract.EnvironmentFileConflictReason
 import io.github.stream29.kodex.app.application.contract.EnvironmentFileKind
-import io.github.stream29.kodex.app.application.contract.EnvironmentFilePayload
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileLocation
+import io.github.stream29.kodex.app.application.contract.EnvironmentFileRead
 import io.github.stream29.kodex.app.application.contract.EnvironmentFileStat
 import io.github.stream29.kodex.app.application.contract.EnvironmentFileUnavailableException
 import io.github.stream29.kodex.app.application.contract.EnvironmentFileWriteResult
-import io.github.stream29.kodex.app.application.contract.EnvironmentInlineImage
+import io.github.stream29.kodex.app.application.contract.FileReadCondition
 import io.github.stream29.kodex.backend.http.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.await
@@ -22,45 +23,64 @@ import kotlin.js.Promise
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
+internal class EnvironmentFileProtocolException(
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
+private inline fun protocolCheck(condition: Boolean, message: () -> String) {
+    if (!condition) throw EnvironmentFileProtocolException(message())
+}
+
 internal class BrowserEnvironmentFileContent(
     private val protocol: String,
     private val observer: (BusinessCallException) -> Unit,
     private val fetch: (JsAny) -> Promise<JsAny> = ::fetchFile,
 ) {
     suspend fun read(
-        environmentId: String,
-        path: String,
-        workingDirectory: String?,
-        maxBytes: Long?,
-    ): EnvironmentFilePayload = checkNotNull(readVersioned(environmentId, path, workingDirectory, maxBytes)).payload
-
-    suspend fun readVersioned(
-        environmentId: String,
-        path: String,
-        workingDirectory: String?,
-        maxBytes: Long?,
-        acceptsCanonicalPath: ((String) -> Boolean)? = null,
-        ifVersion: String? = null,
-    ): EnvironmentInlineImage? {
+        location: EnvironmentFileLocation,
+        maxBytes: Long? = null,
+        condition: FileReadCondition = FileReadCondition.Once,
+    ): EnvironmentFileRead {
         val limit = minOf(maxBytes ?: EnvironmentPreviewMaxBytes, EnvironmentPreviewMaxBytes)
         require(limit > 0)
-        val url = contentUrl(environmentId, path, workingDirectory) + "&maxBytes=$limit" +
+        val ifVersion = when (condition) {
+            FileReadCondition.Once -> null
+            FileReadCondition.Observe -> ""
+            is FileReadCondition.IfChanged -> {
+                protocolCheck(condition.version.isSha256()) {
+                    "Expected a lowercase SHA-256 environment file version."
+                }
+                condition.version
+            }
+        }
+        val url = contentUrl(location.environmentId, location.path) + "&maxBytes=$limit" +
             (ifVersion?.let { "&$EnvironmentFileIfVersionParameter=${encodeParam(it)}" } ?: "")
         return exchange(url, null) { response ->
             val status = status(response)
             val size = header(response, EnvironmentFileSizeHeader)?.toLongOrNull()
-            val name = header(response, EnvironmentFilePathHeader)?.let(::decodePath)?.takeIf { it.isNotBlank() }
-            require(name == null || acceptsCanonicalPath?.invoke(name) != false) {
-                "The image resolves outside the selected directory."
+            val rawPathHeader = header(response, EnvironmentFilePathHeader)
+            val name = rawPathHeader?.let { encoded ->
+                try {
+                    decodePath(encoded).takeIf { it.isNotBlank() }
+                } catch (failure: Throwable) {
+                    if (failure is CancellationException) throw failure
+                    throw EnvironmentFileProtocolException("Invalid environment file path header.", failure)
+                }
             }
             val version = header(response, EnvironmentFileVersionHeader)
             if (status == 204) {
-                check(ifVersion?.isSha256() == true && version == ifVersion &&
-                    name != null && size != null && size in 0..limit) { "Invalid unchanged environment file response." }
-                return@exchange null
+                protocolCheck(
+                    condition is FileReadCondition.IfChanged &&
+                        version == condition.version &&
+                        name != null &&
+                        size != null &&
+                        size in 0..limit,
+                ) { "Invalid unchanged environment file response." }
+                return@exchange EnvironmentFileRead.Unchanged
             }
             if (status == 413 && name != null && size != null && size > limit) {
-                return@exchange EnvironmentInlineImage(environmentFileTooLarge(name, size, limit), version = null)
+                return@exchange EnvironmentFileRead.Content(environmentFileTooLarge(name, size, limit), version = null)
             }
             if (status != 200) {
                 val error = readBusinessError(response)
@@ -74,19 +94,28 @@ internal class BrowserEnvironmentFileContent(
                 if (reason != null) throw EnvironmentFileUnavailableException(reason, error.asCallException().message.orEmpty())
                 throw error.asCallException()
             }
-            check(name != null && size != null && size in 0..limit &&
+            val verifiedName = name ?: throw EnvironmentFileProtocolException("Invalid environment file response.")
+            val verifiedSize = size?.takeIf { it in 0..limit }
+                ?: throw EnvironmentFileProtocolException("Invalid environment file response.")
+            protocolCheck(
                 header(response, "Content-Type")?.substringBefore(';') == BinaryType &&
-                header(response, "Content-Length") == null
+                    header(response, "Content-Length") == null,
             ) { "Invalid environment file response." }
+            val validatedVersion = when {
+                version == null -> null
+                !version.isSha256() -> throw EnvironmentFileProtocolException("Invalid environment file version header.")
+                condition == FileReadCondition.Once -> null
+                else -> version
+            }
             // A matching byte count is not EOF. The backend can still reset the stream on digest mismatch.
-            val raw = readBytes(response, size.toInt()).await()
-            val bytes = ByteArray(size.toInt()) { byteAt(raw, it).toByte() }
-            val preview = environmentFilePreview(name, bytes, limit).let {
-                if (acceptsCanonicalPath == null && (it.kind == EnvironmentFileKind.Text || it.kind == EnvironmentFileKind.Markdown)) {
+            val raw = readBytes(response, verifiedSize.toInt()).await()
+            val bytes = ByteArray(verifiedSize.toInt()) { byteAt(raw, it).toByte() }
+            val preview = environmentFilePreview(verifiedName, bytes, limit).let {
+                if (it.kind == EnvironmentFileKind.Text || it.kind == EnvironmentFileKind.Markdown) {
                     it.copy(contentSha256 = SHA256().digest(bytes).toHexString())
                 } else it
             }
-            EnvironmentInlineImage(preview, version?.takeIf { ifVersion != null && it.isSha256() })
+            EnvironmentFileRead.Content(preview, validatedVersion)
         }
     }
 
@@ -110,26 +139,33 @@ internal class BrowserEnvironmentFileContent(
         if (kind != EnvironmentFileKind.Text && kind != EnvironmentFileKind.Markdown) {
             return EnvironmentFileWriteResult.NotApplied("Only plain UTF-8 and Markdown files can be saved.")
         }
-        val url = contentUrl(environmentId, path, null) + "&expectedSha256=$expectedSha256"
+        val url = contentUrl(environmentId, path) + "&expectedSha256=$expectedSha256"
         val body = newBytes(bytes.size)
         for (i in bytes.indices) putByte(body, i, bytes[i].toInt() and 0xff)
         return try {
             exchange(url, body) { response ->
                 if (status(response) == 200) {
                     val written = decodeJson(response, EnvironmentFileWrittenWire.serializer())
-                    check(written.canonicalPath == path && written.bytesWritten == bytes.size.toLong() &&
-                        written.contentSha256 == submittedSha256) { "Incorrect environment file save receipt." }
+                    protocolCheck(
+                        written.canonicalPath == path &&
+                            written.bytesWritten == bytes.size.toLong() &&
+                            written.contentSha256 == submittedSha256,
+                    ) { "Incorrect environment file save receipt." }
                     EnvironmentFileWriteResult.Written(written.canonicalPath, written.bytesWritten, written.contentSha256)
                 } else {
                     val error = readBusinessError(response)
                     if (error.code == BusinessErrorCode.ENVIRONMENT_FILE_CONFLICT && error.effect == BusinessEffect.NotApplied) {
-                        val conflict = BusinessJson.decode(EnvironmentFileConflictWire.serializer(), checkNotNull(error.details).toString())
+                        val details = error.details
+                            ?: throw EnvironmentFileProtocolException("Missing environment file conflict details.")
+                        val conflict = BusinessJson.decode(EnvironmentFileConflictWire.serializer(), details.toString())
                         EnvironmentFileWriteResult.Conflict(conflict.reason.toPort(), conflict.actualStat?.toPort())
                     } else {
                         throw error.asCallException(writing = true)
                     }
                 }
             }
+        } catch (violation: EnvironmentFileProtocolException) {
+            EnvironmentFileWriteResult.OutcomeUnknown(violation.message.orEmpty())
         } catch (failure: BusinessCallException) {
             val message = failure.message.orEmpty()
             val error = failure.reportedError
@@ -142,9 +178,8 @@ internal class BrowserEnvironmentFileContent(
         }
     }
 
-    private fun contentUrl(environmentId: String, path: String, workingDirectory: String?): String =
-        "$EnvironmentFileContentPath?environmentId=${encodeParam(environmentId)}&path=${encodeParam(path)}" +
-            (workingDirectory?.let { "&workingDirectory=${encodeParam(it)}" } ?: "")
+    private fun contentUrl(environmentId: String, path: String): String =
+        "$EnvironmentFileContentPath?environmentId=${encodeParam(environmentId)}&path=${encodeParam(path)}"
 
     private suspend fun <T> exchange(
         url: String,
@@ -165,6 +200,10 @@ internal class BrowserEnvironmentFileContent(
             throw cancelled
         } catch (unavailable: EnvironmentFileUnavailableException) {
             throw unavailable
+        } catch (violation: EnvironmentFileProtocolException) {
+            throw violation
+        } catch (invalid: IllegalArgumentException) {
+            throw invalid
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
             val error = failure as? BusinessCallException ?: BusinessCallException(
@@ -184,7 +223,9 @@ internal class BrowserEnvironmentFileContent(
 
     private suspend fun readBusinessError(response: JsAny): BusinessError {
         val error = decodeJson(response, BusinessError.serializer())
-        check(error.code.status == status(response))
+        protocolCheck(error.code.status == status(response)) {
+            "Environment file error status ${status(response)} does not match ${error.code}."
+        }
         return error
     }
 }
@@ -218,7 +259,9 @@ private fun EnvironmentFileConflictReasonWire.toPort() = when (this) {
 private fun EnvironmentFileStatWire.toPort(): EnvironmentFileStat {
     val sizeBytes = this.sizeBytes
     val sha256 = this.sha256
-    check((sizeBytes == null || sizeBytes >= 0) && (sha256 == null || sha256.isSha256()))
+    protocolCheck((sizeBytes == null || sizeBytes >= 0) && (sha256 == null || sha256.isSha256())) {
+        "Invalid environment file stat."
+    }
     return EnvironmentFileStat(exists, when (kind) {
         EnvironmentFileKindWire.File -> EnvironmentEntryKind.File
         EnvironmentFileKindWire.Directory -> EnvironmentEntryKind.Directory

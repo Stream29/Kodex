@@ -4,39 +4,71 @@ import io.github.stream29.kodex.rpc.models.EnvironmentDirectoryPage
 import io.github.stream29.kodex.rpc.models.EnvironmentEntryKind
 import io.github.stream29.kodex.rpc.models.EnvironmentFileOpenLocalResult
 
+/** Request address of a file on a specific execution environment. */
+public data class EnvironmentFileLocation(
+    public val environmentId: String,
+    public val path: String,
+)
+
+/** Validation condition for reading an environment file. */
+public sealed interface FileReadCondition {
+    /** One-off read without metadata versioning. */
+    public data object Once : FileReadCondition
+
+    /** Read full content and request a metadata validator when the environment supplies one. */
+    public data object Observe : FileReadCondition
+
+    /** Read only if the environment's current metadata validator differs from [version]. */
+    public data class IfChanged(public val version: String) : FileReadCondition {
+        init {
+            require(version.isNotEmpty()) { "File version must not be empty." }
+        }
+    }
+}
+
+/** Result of reading an environment file through [EnvironmentFileReader]. */
+public sealed interface EnvironmentFileRead {
+    public data class Content(
+        public val payload: EnvironmentFilePayload,
+        public val version: String? = null,
+    ) : EnvironmentFileRead
+
+    public data object Unchanged : EnvironmentFileRead
+}
+
+/** Read-only file access scoped to an authenticated user's registered environments. */
+public interface EnvironmentFileReader {
+    /**
+     * Reads one file at [location]. Null [maxBytes] selects the receiver's normal preview budget;
+     * an explicit budget cannot raise its limits.
+     */
+    public suspend fun read(
+        location: EnvironmentFileLocation,
+        maxBytes: Long? = null,
+        condition: FileReadCondition = FileReadCondition.Once,
+    ): EnvironmentFileRead
+}
+
+/** Convenience one-off file read using [FileReadCondition.Once]. */
+public suspend fun EnvironmentFileReader.readFile(
+    location: EnvironmentFileLocation,
+    maxBytes: Long? = null,
+): EnvironmentFilePayload = when (val result = read(location, maxBytes = maxBytes, condition = FileReadCondition.Once)) {
+    is EnvironmentFileRead.Content -> result.payload
+    EnvironmentFileRead.Unchanged -> error("Unconditional file read returned Unchanged for ${location.path}.")
+}
+
 /**
  * Environment file previews, conditional text saves and explicit opens on the original device.
- * The specified environment resolves relative targets against the supplied working directory,
- * or its own default when omitted. Requests must not fall back to a different environment.
+ * Requests must not fall back to a different environment.
  */
-public interface EnvironmentFilesPort {
+public interface EnvironmentFilesPort : EnvironmentFileReader {
     public suspend fun listEntries(
         environmentId: String,
         directory: String,
         workingDirectory: String? = null,
         maxEntries: Int = 500,
     ): EnvironmentDirectoryPage
-
-    /** Null selects the receiver's normal preview budget. An explicit budget cannot raise its limits. */
-    public suspend fun readFile(
-        environmentId: String,
-        path: String,
-        workingDirectory: String? = null,
-        maxBytes: Long? = null,
-    ): EnvironmentFilePayload
-
-    /**
-     * Reads an accepted image target. An empty [ifVersion] requests a version; null is a one-off read.
-     * A null result means a previously supplied version still matches.
-     */
-    public suspend fun readInlineImage(
-        environmentId: String,
-        path: String,
-        acceptsCanonicalPath: (String) -> Boolean,
-        ifVersion: String?,
-    ): EnvironmentInlineImage? = EnvironmentInlineImage(readFile(environmentId, path).also {
-        require(acceptsCanonicalPath(it.canonicalPath)) { "The image resolves outside the selected directory." }
-    }, version = null)
 
     /** Replace the exact file read, only if its original bytes still match [expectedSha256]. */
     public suspend fun writeText(
@@ -54,8 +86,6 @@ public interface EnvironmentFilesPort {
         workingDirectory: String? = null,
     ): EnvironmentFileOpenLocalResult
 }
-
-public data class EnvironmentInlineImage(val payload: EnvironmentFilePayload, val version: String?)
 
 public sealed interface EnvironmentFileWriteResult {
     public data class Written(

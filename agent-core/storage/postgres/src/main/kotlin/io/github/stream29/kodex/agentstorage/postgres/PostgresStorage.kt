@@ -102,6 +102,7 @@ internal fun JdbcTransaction.deleteUnclaimedListenerWakeups(
     if (targets.isEmpty()) return 0
     val jdbc = connection.connection as Connection
     val commandIds = targets.map { "event:$it:$agent" }.toTypedArray()
+    val hasCompletedTarget = targets.any { parseDynamicEventIdOrNull(it) is DynamicEventId.Completed }
     val commandArray = jdbc.createArrayOf("text", commandIds)
     val toDelete = try {
         jdbc.prepareStatement(
@@ -109,14 +110,15 @@ internal fun JdbcTransaction.deleteUnclaimedListenerWakeups(
             SELECT id, payload_json
             FROM pg_wakeup_outbox
             WHERE agent_id = ?
-              AND command_id = ANY(?)
               AND claim_token IS NULL
+              AND (command_id = ANY(?) OR (? AND command_id LIKE 'event:completion-commit:%'))
             ORDER BY id ASC
             FOR UPDATE
             """.trimIndent(),
         ).use { stmt ->
             stmt.setInt(1, agent.value)
             stmt.setArray(2, commandArray)
+            stmt.setBoolean(3, hasCompletedTarget)
             stmt.executeQuery().use { rs ->
                 buildList {
                     while (rs.next()) {
@@ -178,7 +180,7 @@ private fun JdbcTransaction.syncAwaits(
         deleteUnclaimedListenerWakeups(agent, removedTargets)
     }
     for ((id, payload) in immediateWakeups) {
-        val source = "event:$id:$agent"
+        val source = payload.deliveryCommandId(id, agent)
         val owner = if (payload.ownerAgentId == agent) payload.toOwnerSteerableOrNull() else null
         ledger.enqueueDirectWakeup(agent, TurnControl.Steer(
             source, events = listOf(owner ?: payload.toObservedSteerable(id)),
@@ -294,7 +296,6 @@ private fun JdbcTransaction.resolveBatchSourceEventIds(
                 } else null
             }
             is StableTerminalExitedEvent -> commit.terminalId?.let { "event:${DynamicEventId.Exited(it).encode()}:$sqlAgentId" to false }
-            is StableSubagentCompletedEvent -> commit.completionEventId?.let { it to false }
             else -> null
         }
         val eventId = explicitSourceEventIds[partIndex] ?: inferred?.first ?: continue
@@ -871,10 +872,16 @@ public class PostgresAgentStorage private constructor(
                 else -> Unit
             }
         }
-        for (outcome in resolvedOutcomes.values) {
-            if (outcome is EventOutcome.Occurred && outcome.ownerAgentId == agentId) {
-                candidateSourceIds += "event:${outcome.eventId}:$agentId"
-            }
+        val ownerOutcomes = resolvedOutcomes.values.mapNotNull { outcome ->
+            if (outcome !is EventOutcome.Occurred || outcome.ownerAgentId != agentId) return@mapNotNull null
+            val decoded = runCatching {
+                DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), outcome.payloadJson)
+            }.getOrNull()
+            val sourceId = decoded?.deliveryCommandId(outcome.eventId, agentId) ?: "event:${outcome.eventId}:$agentId"
+            Triple(outcome, decoded, sourceId)
+        }
+        for ((_, _, sourceId) in ownerOutcomes) {
+            candidateSourceIds += sourceId
         }
         val alreadyCommitted = queryCommittedSourceEventIds(sqlAgentId, candidateSourceIds)
         val emittedSourceIds = LinkedHashSet<String>(alreadyCommitted.size + absorbedEventIds.size).apply {
@@ -897,14 +904,9 @@ public class PostgresAgentStorage private constructor(
         }
         // 2. Supplement any Owner steerable body for directly-resolved Occurred outcomes where currentAgent == ownerAgentId
         //    and the body was neither already committed nor absorbed by a tool result / trailing commit (§五.1 item 5).
-        for (outcome in resolvedOutcomes.values) {
-            if (outcome !is EventOutcome.Occurred || outcome.ownerAgentId != agentId) continue
-            val sourceId = "event:${outcome.eventId}:$agentId"
+        for ((_, decoded, sourceId) in ownerOutcomes) {
             if (sourceId in emittedSourceIds) continue
-            val decoded = runCatching {
-                DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), outcome.payloadJson)
-            }.getOrNull() ?: continue
-            val steerable = decoded.toOwnerSteerableOrNull() ?: continue
+            val steerable = decoded?.toOwnerSteerableOrNull() ?: continue
             emittedSourceIds += sourceId
             val outIdx = effectiveTrailing.size
             effectiveTrailing += steerable

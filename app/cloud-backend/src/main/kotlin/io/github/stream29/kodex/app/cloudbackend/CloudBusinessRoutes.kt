@@ -54,6 +54,7 @@ import io.ktor.server.routing.route
 import io.ktor.util.cio.ChannelWriteException
 import io.ktor.util.toMap
 import io.ktor.utils.io.ByteWriteChannel
+import io.ktor.utils.io.ClosedByteChannelException
 import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeFully
 import io.opentelemetry.api.trace.SpanKind
@@ -61,6 +62,7 @@ import io.opentelemetry.api.trace.StatusCode
 import io.opentelemetry.context.Context
 import io.opentelemetry.extension.kotlin.asContextElement
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
@@ -75,6 +77,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 private class BusinessResponseInterrupted(cause: Throwable) : Exception(cause)
+private class BusinessRequestReadInterrupted(cause: Throwable) : Exception(cause)
 
 internal fun interface BusinessAuthenticator {
     suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity
@@ -221,6 +224,16 @@ internal class CloudBusinessRoutes(
                     if (observation.isWriteInterrupted(call, failure)) observation.finishInterrupted(call)
                     else observation.finish(BusinessOutcome.Cancelled, call.response.status()?.value)
                     throw failure
+                } catch (interrupted: BusinessRequestReadInterrupted) {
+                    val cause = interrupted.cause ?: interrupted
+                    observation.recordReadInterruption(cause)
+                    runCatching { call.abortBusinessTransport(cause) }.onFailure {
+                        businessFailureLogger.debug(it.forDiagnosticLog()) {
+                            "$id could not abort the request transport (requestId=$requestId)"
+                        }
+                    }
+                    observation.finish(BusinessOutcome.Cancelled, status = null)
+                    throw CancellationException("Client disconnected", cause)
                 } catch (failure: Exception) {
                     if (observation.isWriteInterrupted(call, failure)) {
                         observation.finishInterrupted(call)
@@ -299,14 +312,37 @@ private inline fun <T> decodeRequest(block: () -> T): T = try {
     rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Request validation failed.", failure)
 }
 
+private inline fun <T> RoutingCall.readRequestTransport(block: () -> T): T = try {
+    block()
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (failure: Exception) {
+    if (failure.isClosedBusinessTransport() || isDisconnectedRead(failure)) {
+        throw BusinessRequestReadInterrupted(failure)
+    }
+    throw failure
+}
+
 private suspend fun <B> RoutingCall.readBody(serializer: KSerializer<B>?, requestBytes: Int): B {
     val length = request.headers.getAll(HttpHeaders.ContentLength)?.let {
         it.singleOrNull()?.toLongOrNull()?.takeIf { value -> value >= 0 }
             ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected one non-negative Content-Length header.")
     }
     if (serializer == null) {
-        if ((length ?: 0) > 0 || receiveChannel().readAvailable(ByteArray(1), 0, 1) != -1) {
+        if ((length ?: 0) > 0) {
             rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "This operation does not accept a request body.")
+        }
+        val probeChannel = readRequestTransport { receiveChannel() }
+        val probed = readRequestTransport { probeChannel.readAvailable(ByteArray(1), 0, 1) }
+        if (probed != -1) {
+            rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "This operation does not accept a request body.")
+        }
+        probeChannel.closedCause?.let { cause ->
+            if (cause is CancellationException) throw cause
+            if (cause.isClosedBusinessTransport() || isDisconnectedRead(cause)) {
+                throw BusinessRequestReadInterrupted(cause)
+            }
+            throw cause
         }
         @Suppress("UNCHECKED_CAST")
         return Unit as B
@@ -323,12 +359,30 @@ private suspend fun <B> RoutingCall.readBody(serializer: KSerializer<B>?, reques
         contentType.parameters.any { it.name.equals("charset", true) && !it.value.equals("utf-8", true) }
     ) rejectBusiness(BusinessErrorCode.UNSUPPORTED_MEDIA_TYPE, "Expected application/json with UTF-8 encoding.")
 
-    val channel = receiveChannel()
+    val channel = readRequestTransport { receiveChannel() }
     val output = ByteArrayOutputStream()
     val buffer = ByteArray(8192)
     while (true) {
-        val read = channel.readAvailable(buffer, 0, minOf(buffer.size, requestBytes - output.size() + 1))
-        if (read == -1) break
+        val read = readRequestTransport {
+            channel.readAvailable(buffer, 0, minOf(buffer.size, requestBytes - output.size() + 1))
+        }
+        if (read == -1) {
+            channel.closedCause?.let { cause ->
+                if (cause is CancellationException) throw cause
+                if (cause.isClosedBusinessTransport() || isDisconnectedRead(cause)) {
+                    throw BusinessRequestReadInterrupted(cause)
+                }
+                throw cause
+            }
+            if (length != null && output.size().toLong() < length) {
+                throw BusinessRequestReadInterrupted(
+                    ClosedByteChannelException(
+                        EOFException("Truncated request body: expected $length bytes, got ${output.size()}"),
+                    ),
+                )
+            }
+            break
+        }
         if (read > requestBytes - output.size()) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "Request body exceeds $requestBytes bytes.")
         output.write(buffer, 0, read)
     }
@@ -386,7 +440,7 @@ internal data class BusinessIoTiming(
     val write: Duration = BusinessSseWriteTimeout,
 )
 
-internal enum class BusinessStage { Auth, Admission, Handler, Daemon, FirstSse, SseTerminalWrite, ResponseWrite, End }
+internal enum class BusinessStage { Auth, RequestRead, Admission, Handler, Daemon, FirstSse, SseTerminalWrite, ResponseWrite, End }
 internal enum class BusinessOutcome { Ok, Error, Timeout, Revoked, Expired, SlowWriter, Eof, Cancelled }
 
 internal data class BusinessObservationEvent(
@@ -409,6 +463,7 @@ internal data class BusinessObservationEvent(
     val respondMs: Long? = null,
     val writeFailure: String? = null,
     val effect: BusinessEffect? = null,
+    val readFailure: String? = null,
 )
 
 private val businessLogger = KotlinLogging.logger {}
@@ -419,6 +474,7 @@ private fun formatBusinessObservation(event: BusinessObservationEvent, slow: Boo
         (event.sseLimit?.let { " sseLimit=$it" } ?: "") +
         (event.effect?.let { " effect=${it.wireName()}" } ?: "") +
         when {
+            event.stage == BusinessStage.RequestRead -> " readFailure=${event.readFailure}"
             event.stage == BusinessStage.ResponseWrite -> " writeFailure=${event.writeFailure}"
             event.stage == BusinessStage.End && event.proto != null &&
                 (event.outcome != BusinessOutcome.Ok || slow) ->
@@ -446,6 +502,7 @@ internal fun logBusinessObservation(event: BusinessObservationEvent) {
         BusinessStage.Handler,
         BusinessStage.Daemon,
         BusinessStage.FirstSse -> businessLogger.debug { formatBusinessObservation(event, slow) }
+        BusinessStage.RequestRead,
         BusinessStage.ResponseWrite -> businessLogger.info { formatBusinessObservation(event, slow) }
         BusinessStage.End -> when {
             event.outcome != BusinessOutcome.Ok &&
@@ -488,6 +545,7 @@ internal class BusinessObservation(
     private var writeDurationMs: Long? = null
     private var responseDurationMs: Long? = null
     private val writerFailure = AtomicReference<Throwable?>(null)
+    private val readInterrupted = AtomicReference<Throwable?>(null)
     private val writeInterrupted = AtomicReference<Throwable?>(null)
     private var successfulResponseStatus: Int? = null
     private var observingJettyWrite = false
@@ -521,6 +579,12 @@ internal class BusinessObservation(
             recordWriteInterruption(failure)
         } else if (writerFailure.compareAndSet(null, failure)) {
             businessFailureLogger.debug(failure.forDiagnosticLog()) { "$operation response write failed (requestId=$requestId)" }
+        }
+    }
+
+    fun recordReadInterruption(failure: Throwable) {
+        if (readInterrupted.compareAndSet(null, failure)) {
+            record(BusinessStage.RequestRead, BusinessOutcome.Cancelled, start, readFailure = failure)
         }
     }
 
@@ -690,6 +754,7 @@ internal class BusinessObservation(
         stage: BusinessStage, outcome: BusinessOutcome, since: TimeMark,
         status: Int? = null, code: BusinessErrorCode? = null, sseLimit: BusinessSseLimitReason? = null,
         effect: BusinessEffect? = null,
+        readFailure: Throwable? = null,
         writeFailure: Throwable? = null,
     ) {
         if (serverSpan?.isRecording == true) {
@@ -723,6 +788,7 @@ internal class BusinessObservation(
                     writeInterrupted.get() ?: writerFailure.get()
                 } else null)?.businessDiagnostic()?.singleLineDiagnostic(),
                 effect = effect,
+                readFailure = readFailure?.businessDiagnostic()?.singleLineDiagnostic(),
         )
         if (telemetry != null && spanContext != null) {
             telemetry.observe(event, spanContext, handshake?.elapsedNow()?.inWholeNanoseconds?.div(1e9))

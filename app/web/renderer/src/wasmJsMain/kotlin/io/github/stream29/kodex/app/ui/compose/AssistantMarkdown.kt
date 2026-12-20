@@ -174,10 +174,10 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
     }
     val delegate = LocalUriHandler.current
     val conversationPreview = LocalEnvironmentConversationPreview.current
+    val linkOpener = LocalMarkdownLinkOpener.current ?: conversationPreview?.openReference
     val imageEnvironment = LocalMarkdownImageEnvironment.current
     val recordedImages = LocalMarkdownRecordedImages.current
-    val environmentReference = conversationPreview?.openReference
-    val guarded = remember(delegate, environmentReference) { AssistantMarkdownUriHandler(delegate, environmentReference) }
+    val guarded = remember(delegate, linkOpener) { AssistantMarkdownUriHandler(delegate, linkOpener) }
     val colors = MaterialTheme.colorScheme
     CompositionLocalProvider(LocalUriHandler provides guarded) {
         val selection = if (frame == null) null else remember { MarkdownSelectionFocus() }

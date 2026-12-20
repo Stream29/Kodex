@@ -178,6 +178,11 @@ class EnvironmentControlFramesTest {
                 bridgeId = "bridge-1",
                 state = AcpBridgeState.Exited(exitCode = 1, message = "agy exited"),
             ),
+            EnvironmentControlFrame.AcpBridgeAck(
+                generation = gen,
+                bridgeId = "bridge-1",
+                ackedChunks = 64L,
+            ),
         )
 
         for (frame in frames) {
@@ -451,6 +456,56 @@ class EnvironmentControlFramesTest {
         assertEquals("X-Kodex-Terminal-Exit-Code", TerminalReportExitCodeHeader)
         assertEquals(262_144, MaxTerminalReportWireBodyBytes)
         assertEquals(131_072, MaxTerminalReportDecodedBytes)
+    }
+
+    @Test
+    fun acpBridgeAckRoundTripsAndEnforcesPositiveCreditsAndBridgeId() {
+        assertEquals(64, AcpStreamCreditWindowChunks)
+        val ack = EnvironmentControlFrame.AcpBridgeAck(
+            generation = ConnectionGeneration(2L),
+            bridgeId = "bridge-credit-1",
+            ackedChunks = 17L,
+        )
+        val wire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(ack)
+        assertTrue("\"frame_type\":\"acp_bridge_ack\"" in wire)
+        assertTrue("\"generation\":2" in wire)
+        assertTrue("\"bridgeId\":\"bridge-credit-1\"" in wire)
+        assertTrue("\"ackedChunks\":17" in wire)
+        assertEquals(ack, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(wire))
+
+        for (blankId in listOf("", " ", "\t\n")) {
+            assertFailsWith<IllegalArgumentException> {
+                EnvironmentControlFrame.AcpBridgeAck(ConnectionGeneration(1L), blankId, 1L)
+            }
+            val encodedId = EnvironmentControlJson.encodeToString(blankId)
+            assertFailsWith<IllegalArgumentException> {
+                EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(
+                    """{"frame_type":"acp_bridge_ack","generation":1,"bridgeId":$encodedId,"ackedChunks":1}""",
+                )
+            }
+        }
+
+        for (invalidAcked in listOf(0L, -1L, Long.MIN_VALUE)) {
+            assertFailsWith<IllegalArgumentException> {
+                EnvironmentControlFrame.AcpBridgeAck(ConnectionGeneration(1L), "bridge-1", invalidAcked)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(
+                    """{"frame_type":"acp_bridge_ack","generation":1,"bridgeId":"bridge-1","ackedChunks":$invalidAcked}""",
+                )
+            }
+        }
+
+        for (payload in listOf(
+            """{"frame_type":"acp_bridge_ack","generation":1,"bridgeId":"bridge-1"}""",
+            """{"frame_type":"acp_bridge_ack","generation":1,"ackedChunks":1}""",
+            """{"frame_type":"acp_bridge_ack","generation":1,"bridgeId":null,"ackedChunks":1}""",
+            """{"frame_type":"acp_bridge_ack","generation":1,"bridgeId":"bridge-1","ackedChunks":null}""",
+        )) {
+            assertFailsWith<SerializationException> {
+                EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(payload)
+            }
+        }
     }
 
     @Test
