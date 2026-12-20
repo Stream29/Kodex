@@ -21,13 +21,19 @@ private fun JsonObject.text(key: String) = get(key)?.jsonPrimitive?.contentOrNul
 private fun JsonObject.obj(key: String) = get(key)?.takeUnless { it == JsonNull }?.jsonObject
 private fun JsonObject.flag(key: String) = get(key)?.jsonPrimitive?.booleanOrNull == true
 
+internal val CachedAgentCommitSerializer = AgentCommit.serializer()
+
 private fun JsonObject.asCommit(type: String): AgentCommit =
-    OpenAiJsonCodec.decodeFromJsonElement(AgentCommit.serializer(), JsonObject(this + ("type" to JsonPrimitive(type))))
+    OpenAiJsonCodec.decodeFromJsonElement(CachedAgentCommitSerializer, JsonObject(this + ("type" to JsonPrimitive(type))))
 
 // v17 column discriminators are not necessarily the polymorphic payload discriminators.
 private fun leaf(type: String, data: JsonObject): AgentCommit = when (type) {
     "user_message" -> data.asCommit("IndexEvent.Steer.UserMessage")
-    "agent_message" -> data.asCommit("IndexEvent.Steer.AgentMessage")
+    "agent_message" -> JsonObject(
+        data +
+            (if (data.text("author") == null) mapOf("author" to JsonPrimitive("agent")) else emptyMap()) +
+            (if (data.text("recipient") == null) mapOf("recipient" to JsonPrimitive("parent")) else emptyMap()),
+    ).asCommit("IndexEvent.Steer.AgentMessage")
     "event_ask_user" -> data.asCommit("IndexEvent.Steer.AskUserAnswered")
     "event_schedule" -> data.asCommit("IndexEvent.Steer.Schedule")
     "event_subagent_completed" -> data.asCommit("IndexEvent.Steer.SubagentCompleted")

@@ -126,6 +126,11 @@ internal val v17HistoryTest by testSuite {
         val rejected = old("message_commit", """{"message":"no","compaction":{"command_id":"cmd","status":"rejected"}}""")
         assertIs<IndexEvent.NoSteer.CompactionRejected>(h.convert(6, listOf(rejected)).single().commit)
         assertIs<ArchivedLog.LegacyToolArchive>(h.convert(7, listOf(old("fallback_json_tool", """{"name":"lost"}"""))).single().commit)
+        val legacyAgentMsg = assertIs<StableAgentMessage>(
+            h.convert(8, listOf(old("agent_message", """{"type":"agent_message","content":[{"type":"input_text","text":"legacy notice"}]}"""))).single().commit,
+        )
+        assertEquals("agent", legacyAgentMsg.author)
+        assertEquals("parent", legacyAgentMsg.recipient)
     }
 
     test("only changed settings plans emit a note; failed or stale cursor is explicitly invalid") {
