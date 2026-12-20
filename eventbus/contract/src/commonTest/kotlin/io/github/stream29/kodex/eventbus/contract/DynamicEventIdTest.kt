@@ -2,27 +2,15 @@ package io.github.stream29.kodex.eventbus.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
-import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellation
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitIntent
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -41,7 +29,6 @@ val dynamicEventIdTest by testSuite {
             DynamicEventId.Completed(AgentId(43)) to "agent:43:completed",
             DynamicEventId.Stopped(AgentId(42), TurnClock(1L)) to "agent:42:stopped:1",
             DynamicEventId.Stopped(AgentId(42), TurnClock(Long.MAX_VALUE)) to "agent:42:stopped:${Long.MAX_VALUE}",
-            DynamicEventId.Timeout(AwaitId(901L)) to "await:901:timeout",
         )
         for ((id, canonical) in cases) {
             assertEquals(canonical, id.encode())
@@ -83,94 +70,42 @@ val dynamicEventIdTest by testSuite {
         }
     }
 
-    test("DynamicEventId and AwaitId constructors enforce range invariants") {
-        assertFailsWith<IllegalArgumentException> { AwaitId(0L) }
-        assertFailsWith<IllegalArgumentException> { AwaitId(-1L) }
-        assertFailsWith<IllegalArgumentException> { DynamicEventId.Resolved(AgentId(1), RevertClock(-1L), AskId(1)) }
-        assertFailsWith<IllegalArgumentException> { DynamicEventId.Stopped(AgentId(1), TurnClock(0L)) }
+    test("every body can be observed without sharing the owner's authorization scope") {
+        val agent = AgentId(7)
+        val ref = EnvironmentTerminalRef.fromSequence(42L)
+        val events = listOf(
+            DynamicEventId.Exited(ref) to DynamicEventBody.TerminalExited(
+                ref, "Build", "make", StableTerminalExitedEvent.Status.Exited, 0,
+            ),
+            DynamicEventId.Resolved(agent, RevertClock(0), AskId(2)) to DynamicEventBody.AskAnswered(
+                agent, RevertClock(0), AskId(2), RequestUserInputArgs(emptyList()),
+                RequestUserInputResponse(emptyMap()), Instant.fromEpochMilliseconds(0),
+            ),
+            DynamicEventId.Completed(agent) to DynamicEventBody.SubagentCompleted(agent, AgentId(3), AgentCompletionOutcome.Success),
+            DynamicEventId.Stopped(agent, TurnClock(4)) to DynamicEventBody.AgentStopped(agent, TurnClock(4)),
+        )
+        for ((id, body) in events) {
+            val record = DynamicEventRecordPayload(agent, DynamicEventAuthScope(creatorPrincipal = "internal"), body)
+            val observed = record.toObservedSteerable(id.encode())
+            assertEquals(id.encode(), observed.eventId)
+            assertTrue(id.encode() in observed.notice)
+            assertEquals(CommitType.WorkEvent, observed.commitType)
+            assertEquals(DynamicEventJson.encodeToJsonElement(DynamicEventBody.serializer(), body), observed.payload)
+            assertEquals(observed, record.copy(ownerAgentId = null).toObservedSteerable(id.encode()))
+            assertEquals(body is DynamicEventBody.AgentStopped, record.toOwnerSteerableOrNull() == null)
+            assertNull(record.copy(ownerAgentId = null).toOwnerSteerableOrNull())
+        }
     }
 
-    test("v10 clean-model extensions round-trip cleanly and omit null defaults for v9 wire compatibility") {
-        val now = Instant.fromEpochSeconds(1_700_000_000L)
-        val plainErrorJson = OpenAiJsonCodec.encodeToString(AgentCommit.serializer(), StableError("boom"))
-        assertFalse("stop_command_id" in plainErrorJson)
-        val stopError = StableError("stopped", stopCommandId = "stop-recovery:lease-1", abortReason = TurnAbortReason.Cancelled)
-        assertEquals(
-            stopError,
-            OpenAiJsonCodec.decodeFromString(
-                AgentCommit.serializer(),
-                OpenAiJsonCodec.encodeToString(AgentCommit.serializer(), stopError),
-            ),
-        )
-
-        val completed = StableSubagentCompletedEvent(
-            childAgentId = AgentId(5),
-            outcome = AgentCompletionOutcome.Success,
-            completionEventId = "agent:5:completed",
-        )
-        assertEquals(
-            completed,
-            OpenAiJsonCodec.decodeFromString(
-                AgentCommit.serializer(),
-                OpenAiJsonCodec.encodeToString(AgentCommit.serializer(), completed),
-            ),
-        )
-
-        val reverted = AskUserCancellation(
-            reason = AskUserCancellationReason.Reverted,
-            cancelledAt = now,
-            resolvedEpoch = RevertClock(3L),
-        )
-        val revertedJson = OpenAiJsonCodec.encodeToString(AskUserCancellation.serializer(), reverted)
-        assertTrue("\"reverted\"" in revertedJson)
-        assertTrue("\"resolved_epoch\":3" in revertedJson)
-        assertEquals(reverted, OpenAiJsonCodec.decodeFromString(AskUserCancellation.serializer(), revertedJson))
-
-        val answer = AskUserAnswer(
-            response = RequestUserInputResponse(emptyMap()),
-            answeredAt = now,
-            resolvedEpoch = RevertClock(2L),
-        )
-        assertEquals(
-            answer,
-            OpenAiJsonCodec.decodeFromString(
-                AskUserAnswer.serializer(),
-                OpenAiJsonCodec.encodeToString(AskUserAnswer.serializer(), answer),
-            ),
-        )
-
-        val ref = EnvironmentTerminalRef.fromSequence(9L)
-        val spawnArgs = SpawnTerminalArguments(cmd = "echo hi", name = "Echo", timeout = 5L)
-        assertFailsWith<IllegalArgumentException> {
-            PendingSpawnTerminal("c1", null, spawnArgs, terminalId = ref, dispatchTicket = null)
-        }
-        assertFailsWith<IllegalArgumentException> {
-            PendingSpawnTerminal("c1", null, spawnArgs, terminalId = null, dispatchTicket = "t1")
-        }
-        val boundSpawn = PendingSpawnTerminal("c1", null, spawnArgs, terminalId = ref, dispatchTicket = "ticket-9")
-        assertEquals(
-            boundSpawn,
-            OpenAiJsonCodec.decodeFromString(
-                PendingSpawnTerminal.serializer(),
-                OpenAiJsonCodec.encodeToString(PendingSpawnTerminal.serializer(), boundSpawn),
-            ),
-        )
-
-        val intent = PendingAwaitIntent("c2", null, AwaitEventArguments(message = "wait", timeoutSeconds = 30L))
-        val anchored = intent.anchor(now, AwaitId(77L))
-        assertEquals(AwaitId(77L), anchored.awaitId)
-        assertNull(anchored.armedForAgentId)
-        val anchoredJson = OpenAiJsonCodec.encodeToString(PendingAwait.serializer(), anchored)
-        assertFalse("armed_for_agent_id" in anchoredJson)
-        assertEquals(anchored, OpenAiJsonCodec.decodeFromString(PendingAwait.serializer(), anchoredJson))
-
-        val spawnAwait = PendingSpawnTerminalAwait("c3", null, spawnArgs, ref, now, now, awaitId = AwaitId(88L))
-        assertEquals(
-            spawnAwait,
-            OpenAiJsonCodec.decodeFromString(
-                PendingSpawnTerminalAwait.serializer(),
-                OpenAiJsonCodec.encodeToString(PendingSpawnTerminalAwait.serializer(), spawnAwait),
-            ),
-        )
+    test("a pending event has listeners or an expiring payload") {
+        val id = DynamicEventId.Completed(AgentId(7)).encode()
+        val pending = PendingEvent(id, listOf(AgentId(0)))
+        val payload = DynamicEventRecordPayload(authScope = DynamicEventAuthScope(),
+            body = DynamicEventBody.AgentStopped(AgentId(7), TurnClock(1)))
+        val deadline = Instant.fromEpochMilliseconds(0) + DefaultOccurredEventRetention
+        assertFailsWith<IllegalArgumentException> { pending.copy(payload = payload) }
+        assertFailsWith<IllegalArgumentException> { pending.copy(payload = payload, deadline = deadline) }
+        assertEquals(payload, PendingEvent(id, payload = payload, deadline = deadline).payload)
+        assertFailsWith<IllegalArgumentException> { parseDynamicEventId("await:901:timeout") }
     }
 }

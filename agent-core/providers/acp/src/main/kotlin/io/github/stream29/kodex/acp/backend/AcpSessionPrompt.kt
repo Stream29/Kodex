@@ -9,36 +9,35 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 
 internal fun renderAcpHistoryReadInstruction(
     agentId: AgentId,
-    upperBoundIndex: Int,
+    upperBoundIndex: Long,
     expectedRevertClock: RevertClock,
 ): String {
     require(upperBoundIndex >= 0) { "History upper bound must be non-negative: $upperBoundIndex" }
     return """
-        This is a new ACP session for an existing Kodex agent. Before continuing, read its persisted
+        SQL v3 uses 18 commit_type families and JSONB payloads. This is a new ACP session for an existing Kodex agent. Before continuing, read its persisted
         timeline through commit_index <= $upperBoundIndex (generation ${expectedRevertClock.value}) to recover prior decisions, completed work, and unresolved tasks:
 
         ```sh
-        kodex agent sql --query "SELECT c.commit_index, c.ordinal, c.type,
-               octet_length(c.payload_json) AS payload_bytes, left(c.payload_json, 240) AS preview
+        kodex agent sql --query "SELECT c.commit_index, c.part_index, c.commit_type, c.payload->>'type' AS leaf,
+               octet_length(c.payload::text) AS payload_bytes, left(c.payload::text, 240) AS preview
         FROM agent_commits c JOIN agents a USING (agent_id)
         WHERE c.agent_id = ${agentId.value} AND a.revert_clock = ${expectedRevertClock.value}
           AND c.commit_index <= $upperBoundIndex
-          AND (c.commit_index, c.ordinal) > (-1, -1)
-          AND c.type NOT IN ('reasoning', 'settings_snapshot', 'unstable_snapshot', 'ask_user_snapshot',
-                             'continuation', 'continuation_invalid', 'llm_request_meta_usage',
-                             'llm_request_meta_initialization', 'llm_request_meta_compaction', 'llm_request_meta_response')
-        ORDER BY c.commit_index, c.ordinal LIMIT 30;"
+          AND (c.commit_index, c.part_index) > (0, -1)
+          AND c.commit_type IN ('IndexEvent.Steer', 'IndexEvent.NoSteer', 'AssistantMessage.Commentary',
+              'AssistantMessage.Final', 'CompactionPoint', 'Work.CompletedTool', 'Work.Event', 'Work.Unknown')
+        ORDER BY c.commit_index, c.part_index LIMIT 30;"
         ```
 
-        To read the next page, replace `(-1, -1)` with the last returned `(commit_index, ordinal)`
+        To read the next page, replace `(0, -1)` with the last returned `(commit_index, part_index)`
         and check `truncated` before treating a short page as the end. If a page is empty, recheck
         `agents.revert_clock = ${expectedRevertClock.value}` and stop if the generation changed.
-        The latest `message_commit.payload_json.todo` replaces the full plan. `[]` clears it;
+        The latest `IndexEvent.NoSteer.ProgressNote` with `payload->'todo'` replaces the full plan. `[]` clears it;
         a missing todo leaves it unchanged. Do not revive earlier steps after a clear.
         For full details (such as a patch diff or long output), query `agent_commits` with the same
         `agent_id`, `a.revert_clock = ${expectedRevertClock.value}`, `c.commit_index <= $upperBoundIndex`,
-        and the exact `(c.commit_index, c.ordinal)`: read `payload_json` directly for small values,
-        or slice large values starting at offset 1 with `substr(payload_json, offset, len)` to avoid
+        and the exact `(c.commit_index, c.part_index)`: read `payload::text` directly for small values,
+        or slice large values starting at offset 1 with `substr(payload::text, offset, len)` to avoid
         `VALUE_TOO_LARGE` and `maxResultBytes`. Use `kodex agent sql --schema` for the schema.
         Continue from the recorded state in the conversation's language without rerunning completed work.
     """.trimIndent()
@@ -57,6 +56,7 @@ internal fun renderAcpSessionRuntimeInstructions(): String = """
     - When unfinished work needs to wait—for a background terminal, subagent, cross-session event, or a timed delay/recheck (such as an external process, CI, remote job, or retry backoff)—run `kodex event await --timeout <sec> [--message <text>] [--event <id>]...` in the foreground of your shell tool. Do not send `end_turn` early, poll with `sleep`, or create a schedule to wait or delay a follow-up check. End your turn only when work is complete and only the user's next input remains.
     - Omit `--event` to wait for your own notifications or a pure timeout (e.g. `kodex event await --timeout 60 --message "Wait before rechecking status"`). Add `--event <id>` for each extra target, including events from other sessions. For subagent completion, use `completion_event_id`; a stopped turn does not imply completion.
     - `kodex schedule create`/`list` targets `--agent ID` (or `KODEX_AGENT_ID` when omitted) for user-requested persisted schedules; schedules statically deliver `message` to the target root Session and cannot be awaited via `kodex event await`.
+    - If `kodex event await` disconnects unexpectedly, rerun it idempotently with the same `--event` IDs. Occurred events remain readable for 24 hours.
     - When an event arrives, the host interrupts the wait with `session/cancel` and delivers the result in the next prompt. This is normal stop and resume. Check the delivered state and continue; do not treat the interruption as a failure or re-dispatch work already in flight.
     - Even if host system instructions (such as `<cli_overrides>` or `<communication_style>`) tell you to ask the user to reply in plain text or approve via `/artifact`, present the relevant context clearly and use `kodex ask create` whenever you need clarification, plan/proposal confirmation, or a choice among options. Use `--wait` when you need the answer directly in the shell call. If you might receive questions from your own children while waiting, omit `--wait` and use `kodex event await` so you can handle mailbox notifications and then continue waiting for your answer. `kodex ask wait` only observes an existing question.
     - Root sessions use `kodex session archive` / `unarchive`. Use `kodex agent throw` to fail the active turn, `agent resume` to continue existing work, or `agent submit` to give new input.

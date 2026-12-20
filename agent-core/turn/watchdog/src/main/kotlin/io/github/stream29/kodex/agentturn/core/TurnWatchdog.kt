@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.agentturn.core
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 
 /** Durable Agent state as seen by Watchdog recovery. */
@@ -23,7 +22,6 @@ public data class TurnAgentSnapshot(
     public val frontier: MainTrackFrontier,
     public val phase: WatchdogAgentPhase,
     public val isError: Boolean = false,
-    public val stateError: StableError? = null,
 )
 
 /**
@@ -33,7 +31,7 @@ public data class TurnAgentSnapshot(
 public interface TurnWatchdog {
     /**
      * Claims up to [limit] expired Watchdog entries. Wakes queued controls and adds a recovery
-     * `Resume` for interrupted work or a `FailTurn` for an unfinished explicit Stop.
+     * `Resume` for interrupted work. A replacement lease inherits an unfinished Stop.
      *
      * @return Number of expired entries reconciled (removed or woken).
      */

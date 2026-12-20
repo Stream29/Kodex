@@ -57,7 +57,11 @@ class AcpStaticContextProjectionTest {
         assertFalse("--stdin" in instruction)
         assertTrue("c.agent_id = 42 AND a.revert_clock = 3" in instruction)
         assertTrue("c.commit_index <= 9" in instruction)
-        assertTrue("message_commit.payload_json.todo" in instruction)
+        assertTrue("IndexEvent.NoSteer.ProgressNote" in instruction)
+        assertTrue("payload->'todo'" in instruction)
+        assertTrue("c.commit_type" in instruction && "(c.commit_index, c.part_index) > (0, -1)" in instruction)
+        assertTrue("SQL v3" in instruction && "Work.Event" in instruction)
+        assertTrue("same `--event`" in renderAcpSessionRuntimeInstructions())
         assertTrue("`[]` clears it" in instruction)
     }
 

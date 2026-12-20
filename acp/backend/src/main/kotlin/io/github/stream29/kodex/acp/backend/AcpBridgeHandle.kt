@@ -1,10 +1,6 @@
 package io.github.stream29.kodex.acp.backend
 
 import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
-import io.github.stream29.kodex.agentstate.contract.AcpPreemptDecision
-import io.github.stream29.kodex.agentstate.contract.ProviderHost
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
-import io.github.stream29.kodex.agentturn.contract.AcpPromptScope
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
@@ -13,7 +9,7 @@ import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import kotlinx.coroutines.CancellationException
@@ -52,7 +48,7 @@ private val SteadyCancelBackoffMs = longArrayOf(0L, 1_200L, 3_500L)
  * after durable quarantine and bridge retirement, and no ordinary control remains to drain.
  *
  * Deliberately NOT a [RecoverableTurnInterruptionException] and NOT matched by
- * [AcpBridgeHandle.isDisconnectError], so the turn runner settles a durable `StableError`
+ * [AcpBridgeHandle.isDisconnectError], so the turn runner settles a durable `Completed.Failure`
  * without triggering offline Watchdog recovery or launching a phantom follow-up prompt.
  */
 public class AcpCancelTimeoutException(
@@ -115,7 +111,7 @@ public data class AcpSessionConfigSnapshot(
     public val options: List<AcpConfigOption>,
 ) {
     /** Compare with a durable cursor already resolved for the current execution settings. */
-    public fun matchesContinuation(cursor: ContinuationCursor.Acp?): Boolean =
+    public fun matchesContinuation(cursor: Continuation.Acp?): Boolean =
         cursor != null && clientConfigId == cursor.clientConfigId && cwd == cursor.cwd.path &&
             externalSessionId == cursor.externalSessionId
 }
@@ -174,12 +170,6 @@ internal data class AcpPromptPrefixPlan(
 
 internal val DefaultAttachmentGenerationSequence: () -> Long = java.util.concurrent.atomic.AtomicLong()::incrementAndGet
 
-internal class AcpPromptAttempt(val host: ProviderHost, val epoch: io.github.stream29.kodex.agentstorage.contract.RevertClock) {
-    var opened: AcpPromptScope? = null
-    var winner: Pair<AwaitId, String>? = null
-    var cancelWriteAttempted = false
-    var cancelFailed = false
-}
 
 /** A single reusable ACP binding; the registry owns its lifetime independently of Agent residency. */
 public class AcpBridgeHandle(
@@ -1120,12 +1110,11 @@ public class AcpBridgeHandle(
         preemptingControlChanges: Flow<Unit>,
         beforePrompt: suspend () -> Boolean = { true },
         beforeSendFinalCheck: suspend () -> Boolean = { true },
-        beforeWireSend: () -> Unit = {},
+        beforeWireSend: suspend () -> Unit = {},
         onSendEntered: () -> Unit = {},
         onUpdate: (suspend (AcpV1SessionUpdate) -> Unit)? = null,
         onQuarantineRequired: suspend () -> Unit = {},
         canSendStopCancel: suspend () -> Boolean = { true },
-        attempt: AcpPromptAttempt? = null,
         canPreempt: suspend () -> Boolean = { false },
     ): AcpPromptOutcome = coroutineScope {
         val (active, expectedProcess) = mutex.withLock {
@@ -1184,43 +1173,20 @@ public class AcpBridgeHandle(
                 if (!beforeSendFinalCheck()) {
                     return@promptFenced false
                 }
-                val invocation = synchronized(attachmentStateLock) {
-                    requireCurrentAttachment()
-                    active.invocationId
-                }
-                if (attempt != null) {
-                    withContext(NonCancellable) {
-                        attempt.opened = attempt.host.openAcpPromptScope(
-                            invocation, active.attachmentGeneration, attempt.epoch,
-                        )
-                    }
-                    if (attempt.opened == null) return@promptFenced false
-                    currentCoroutineContext().ensureActive()
-                }
                 fun currentRequest() = synchronized(attachmentStateLock) {
                     !retired && process === expectedProcess && active.activePromptGate === gate &&
                         !gate.isSealed() && isAttachmentCurrent(active)
                 }
                 suspend fun evaluatePreemption(): Boolean {
                     if (!currentRequest()) return false
-                    if (attempt == null) return canPreempt()
-                    val decision = attempt.host.evaluateAcpPreemption(checkNotNull(attempt.opened), attempt.winner)
-                    if (!currentRequest()) return false
-                    return when (decision) {
-                        is AcpPreemptDecision.AcpAwaitWon -> {
-                            attempt.winner = decision.awaitId to decision.commandId
-                            true
-                        }
-                        AcpPreemptDecision.NormalPreempt -> true
-                        AcpPreemptDecision.None -> false
-                    }
+                    return canPreempt() && currentRequest()
                 }
                 suspend fun checkPreemption(): Boolean? = try {
                     evaluatePreemption()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
-                    if (attempt?.opened != null && gate.tryFailOrTimeout(failure) {
+                    if (gate.tryFailOrTimeout(failure) {
                             if (attachment === active && active.activePromptGate === gate) {
                                 active.plannedRetirement = true
                                 attachment = null
@@ -1351,7 +1317,6 @@ public class AcpBridgeHandle(
                             } ?: break
 
                             lastWriteMs = monotonicTimeMs()
-                            if (attempt?.winner != null) attempt.cancelWriteAttempted = true
                             var writeSucceeded = false
                             try {
                                 withTimeout(writeTimeoutMs) {
@@ -1360,7 +1325,6 @@ public class AcpBridgeHandle(
                                 writeSucceeded = true
                             } catch (failure: Throwable) {
                                 if (failure !is CancellationException || failure is TimeoutCancellationException) {
-                                    attempt?.cancelFailed = true
                                 }
                                 gate.finishCancelWrite(succeeded = false)
                                 if (failure !is AcpCancelBudgetExpiredInternal) {
@@ -1408,6 +1372,8 @@ public class AcpBridgeHandle(
                 promptState.tPromptMs = monotonicTimeMs()
                 try {
                     send()
+                } catch (_: PromptPreempted) {
+                    return@promptFenced false
                 } catch (failure: Throwable) {
                     // Partial/unknown write unless AcpPromptNotAttemptedException or pre-send rejection proved zero bytes sent.
                     if (failure !is AcpPromptNotAttemptedException && failure !is AcpNonRecoverableAttachException) {

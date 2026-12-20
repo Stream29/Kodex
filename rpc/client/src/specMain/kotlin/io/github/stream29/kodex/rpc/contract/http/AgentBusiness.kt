@@ -55,7 +55,6 @@ public interface AgentBusiness {
     public suspend fun compact(agentId: AgentId, request: TurnControlRequests.Compact): TurnControlAccepted
     public suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted
     public suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo): TurnControlAccepted
-    public suspend fun clearPending(agentId: AgentId, request: TurnControlRequests.ClearPending): TurnControlAccepted
 
     /** Bypasses the queue, signals only the observed lease and never clears queued commands. */
     public suspend fun stop(agentId: AgentId, request: AgentControlStopRequest): StopResult

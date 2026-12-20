@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -18,39 +20,39 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
         val storage = InMemoryKodexAgentStorage(testResponsesSettings())
         val host = TestProviderHost(storage).also { it.acquire() }
         val obsolete = StableUserMessage(listOf(ContentItem.InputText("preceded the plaintext summary")))
-        val summary = StableSummaryCompaction("existing summary")
+        val summary = CompactionPoint.Summary("existing summary")
         val after = StableUserMessage(listOf(ContentItem.InputText("new followup")))
-        host.commit(host.currentFrontier(), listOf(obsolete, summary, StableResume()))
-        host.commit(host.currentFrontier(), listOf(StableContextCompaction(encryptedContent = "discard"), StableResume()))
-        val atIndex = host.commit(host.currentFrontier(), listOf(StableContinuationInvalid(), after, StableRetry(1, "excluded")))
+        host.commit(host.currentFrontier(), listOf(obsolete, summary, Resume()))
+        host.commit(host.currentFrontier(), listOf(CompactionPoint.Native(encryptedContent = "discard"), Resume()))
+        val atIndex = host.commit(host.currentFrontier(), listOf(Continuation.Invalid(), after, StableRetry(1, "excluded")))
         val frontier = host.currentFrontier()
-        assertEquals(listOf(summary, StableResume(), StableResume(), after), readPlaintextCommitsForHandoff(storage, atIndex, frontier.revertClock))
-        storage.revertTo(frontier.revertClock, frontier.turnClock, atIndex)
+        assertEquals(listOf(summary, after), readPlaintextCommitsForHandoff(storage, atIndex, frontier.revertClock))
+        storage.revertTo(frontier.revertClock, frontier.turnClock, atIndex, resume = false)
         assertFailsWith<RevertClockMismatchException> { readPlaintextCommitsForHandoff(storage, atIndex, frontier.revertClock) }
     }
 
     test("projectPlaintextHistoryForCompaction keeps ACP tools separate from plans and summary compactions while stripping encrypted blobs") {
         val retainedUser = StableUserMessage(listOf(ContentItem.InputText("Retained requirement")))
-        val summaryCompaction = StableSummaryCompaction(summary = "Completed S1 migration", retainedItems = listOf(retainedUser))
+        val summaryCompaction = CompactionPoint.Summary(summary = "Completed S1 migration", retainedItems = listOf(retainedUser))
         val acpToolCall = StableAcpToolCall(
             toolCallId = "secret-acp-id", title = "Read build.gradle.kts", kind = "read", status = "completed", summary = "Loaded project modules",
             rawInput = buildJsonObject { put("secret_raw", "never-leak-input") },
             rawOutput = buildJsonObject { put("secret_out", "never-leak-output") },
         )
-        val acpPlanUpdate = StableAcpPlanUpdate(UpdatePlanArgs(
+        val acpPlanUpdate = IndexEvent.NoSteer.PlanUpdate(UpdatePlanArgs(
             explanation = "Verify core test suite",
             plan = listOf(PlanItemArg("Update tests", StepStatus.Completed), PlanItemArg("Run Gradle", StepStatus.InProgress)),
         ))
         val nativeRetained = StableUserMessage(listOf(ContentItem.InputText("Retained by native checkpoint")))
         val commits: List<AgentCommit> = listOf(
             summaryCompaction,
-            StableContextCompaction(encryptedContent = "encrypted-compaction-blob", retainedItems = listOf(nativeRetained)),
+            CompactionPoint.Native(encryptedContent = "encrypted-compaction-blob", retainedItems = listOf(nativeRetained)),
             StableReasoning(ResponseItem.Reasoning(encryptedContent = "encrypted-reasoning-blob")),
-            StableContinuationInvalid("private-cursor-invalidation"),
-            StableError("private-observation"),
+            Continuation.Invalid("private-cursor-invalidation"),
+            Completed.Failure("private-observation"),
             acpToolCall,
             acpPlanUpdate,
-            StableAssistantMessage(listOf(ContentItem.OutputText("All checks lined up."))),
+            AssistantMessage.Final(listOf(ContentItem.OutputText("All checks lined up."))),
         )
         val projected = projectPlaintextHistoryForCompaction(commits)
         assertTrue(projected.none { it is ResponseItem.Compaction || it is ResponseItem.Reasoning })

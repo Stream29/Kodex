@@ -203,7 +203,7 @@ private fun DirectoryQueryFailure.toSpawnRejection(): Rejection = when (this) {
 
 internal suspend fun readCreationSource(agents: AgentReadService, agentId: AgentId): KodexAgentSettings? {
     agents.getAgentRecord(agentId) ?: return null
-    return agents.getAgentStorage(agentId)?.getSettingsAtOrNull(Int.MAX_VALUE)
+    return agents.getAgentStorage(agentId)?.getSettingsAtOrNull(Long.MAX_VALUE)
 }
 
 internal data class CreationFacts(

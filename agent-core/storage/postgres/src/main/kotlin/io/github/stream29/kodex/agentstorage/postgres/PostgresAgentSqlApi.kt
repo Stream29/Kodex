@@ -11,7 +11,7 @@ import kotlinx.serialization.json.JsonElement
 public val PostgresAgentSqlResultJson: Json = Json { encodeDefaults = true; explicitNulls = false }
 
 /** Result encoding version, independent of the database schema version. */
-public const val PostgresAgentSqlQueryModelVersion: Int = 2
+public const val PostgresAgentSqlQueryModelVersion: Int = 3
 public const val PostgresAgentSqlInputBytes: Int = 64 * 1024
 public const val PostgresAgentSqlResultBytes: Int = 1024 * 1024
 public const val PostgresAgentSqlCellBytes: Int = PostgresAgentSqlResultBytes
@@ -91,7 +91,7 @@ public data class PostgresAgentSqlExample(
 
 /**
  * Discoverable relations and examples for the dedicated read-only role, not the full storage schema.
- * In v7, use `(commit_index, ordinal)` as the per-Agent cursor in `agent_commits`.
+ * In v18, use `(commit_index, part_index)` as the per-Agent cursor in `agent_commits`.
  * `agents.turn_clock` counts turns; `agents.revert_clock` identifies the current history revision.
  */
 @Serializable

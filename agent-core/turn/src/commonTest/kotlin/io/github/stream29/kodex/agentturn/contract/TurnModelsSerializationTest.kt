@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentturn.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -31,7 +32,7 @@ val turnModelsSerializationTest by testSuite {
         val patch = ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch(
             providerId = "gateway", reasoningEffort = ReasoningEffort.Custom("ultra"),
         )
-        val command = TurnControl.ReconfigureExecution("select", RevertClock(2), patch)
+        val command = TurnControl.ReconfigureExecution("select", RevertClock(2), patch, resume = false)
         val wire = TurnControlJson.encodeToString(TurnControl.serializer(), command)
         assertEquals(command, TurnControlJson.decodeFromString(TurnControl.serializer(), wire))
         assertNotEquals(command.canonicalIdentity(), command.copy(intent = patch.copy(serviceTier = ServiceTier.Default)).canonicalIdentity())
@@ -65,6 +66,7 @@ val turnModelsSerializationTest by testSuite {
         )
 
         val controls: List<TurnControl> = listOf(
+            TurnControl.Revert("revert", RevertClock(0), Int.MAX_VALUE + 9L, resume = false),
             TurnControl.Steer(
                 commandId = "cmd-steer",
                 targetEpoch = RevertClock(9_007_199_254_740_993L),
@@ -87,26 +89,6 @@ val turnModelsSerializationTest by testSuite {
         }
     }
 
-    test("ClearPending defaults to including awaits on the legacy wire and can explicitly exclude them") {
-        val serializer = TurnControl.serializer()
-        val legacy = """{"type":"clear_pending","commandId":"clear","targetEpoch":2}"""
-        val default = TurnControl.ClearPending("clear", RevertClock(2))
-        val decoded = assertIs<TurnControl.ClearPending>(TurnControlJson.decodeFromString(serializer, legacy))
-        assertEquals(default, decoded)
-        assertTrue(decoded.includeAwaits)
-        assertEquals(
-            TurnControlJson.parseToJsonElement(legacy),
-            TurnControlJson.encodeToJsonElement(serializer, decoded),
-        )
-        assertEquals("""{"commandId":"clear","targetEpoch":2,"type":"clear_pending"}""", decoded.canonicalIdentity())
-
-        val toolsOnly = default.copy(includeAwaits = false)
-        val encoded = TurnControlJson.encodeToJsonElement(serializer, toolsOnly)
-        assertEquals(JsonPrimitive(false), encoded.jsonObject["include_awaits"])
-        assertEquals(toolsOnly, TurnControlJson.decodeFromJsonElement(serializer, encoded))
-        assertNotEquals(default.canonicalIdentity(), toolsOnly.canonicalIdentity())
-    }
-
     test("traceparent queue compatibility, identity, and wakeups") {
         val legacy = "{\"type\":\"resume\",\"commandId\":\"legacy\",\"targetEpoch\":2}"
         val legacyDecoded = TurnControlJson.decodeFromString(TurnControl.serializer(), legacy)
@@ -117,48 +99,21 @@ val turnModelsSerializationTest by testSuite {
         val encoded = TurnControlJson.encodeToString(TurnControl.serializer(), command)
         assertEquals(command, TurnControlJson.decodeFromString(TurnControl.serializer(), encoded))
         assertTrue(encoded.contains("\"traceparent\":\"$parent\""))
-        val oldReader = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-        assertEquals(LegacyResume("new", 2L), oldReader.decodeFromString(LegacyResume.serializer(), encoded))
         assertEquals(command.copy(traceparent = null, enqueuedAtEpochMs = null).canonicalIdentity(), command.canonicalIdentity())
 
         val wakeupJson = TurnControlJson.encodeToString(TurnWakeupEvent.serializer(), TurnWakeupEvent(AgentId(1)))
         assertFalse(wakeupJson.contains("traceparent"))
     }
 
-    test("AwaitTimeout serializes its call and epoch and preserves identity when observed") {
-        val timeout = TurnControl.AwaitTimeout(
-            commandId = "cmd-timeout",
-            targetEpoch = RevertClock(9_007_199_254_740_993L),
-            callId = "call-42",
-        )
-        val parent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
-        val observed = timeout.withQueueObservation(parent, 123L)
-        assertEquals(timeout.copy(traceparent = parent, enqueuedAtEpochMs = 123L), observed)
-        assertEquals(timeout, observed.withQueueObservation(null, null))
-        assertEquals(timeout.canonicalIdentity(), observed.canonicalIdentity())
-        assertNotEquals(timeout.canonicalIdentity(), timeout.copy(callId = "call-43").canonicalIdentity())
-        assertNotEquals(timeout.canonicalIdentity(), timeout.copy(targetEpoch = RevertClock(1L)).canonicalIdentity())
-
-        val serializer = TurnControl.serializer()
-        val encoded = TurnControlJson.encodeToString(serializer, observed)
-        val fields = TurnControlJson.parseToJsonElement(encoded).jsonObject
-        assertEquals(JsonPrimitive("await_timeout"), fields["type"])
-        assertEquals(JsonPrimitive("call-42"), fields["call_id"])
-        assertEquals(JsonPrimitive(timeout.targetEpoch.value), fields["targetEpoch"])
-        assertEquals(JsonPrimitive(parent), fields["traceparent"])
-        assertEquals(JsonPrimitive(123L), fields["enqueuedAtEpochMs"])
-        assertEquals(observed, TurnControlJson.decodeFromString(serializer, encoded))
-    }
-
-    test("ExecutionReconfigured and SubagentCompletionRequired have distinct resume reason wire values") {
-        val serializer = ResumeReason.serializer()
-        for ((reason, wire) in listOf(
-            ResumeReason.ExecutionReconfigured to "\"execution_reconfigured\"",
-            ResumeReason.SubagentCompletionRequired to "\"subagent_completion_required\"",
-        )) {
-            assertEquals(wire, TurnControlJson.encodeToString(serializer, reason))
-            assertEquals(reason, TurnControlJson.decodeFromString(serializer, wire))
+    test("timeout controls require a matching anchor and accept the initial epoch") {
+        for (anchor in listOf(AwaitTimeoutAnchor.Builtin(0, "call"), AwaitTimeoutAnchor.Acp(0, 3, 4))) {
+            val control = TurnControl.AwaitTimeout("timeout", RevertClock(0), anchor)
+            val encoded = TurnControlJson.encodeToString(TurnControl.serializer(), control)
+            assertEquals(control, TurnControlJson.decodeFromString(TurnControl.serializer(), encoded))
+            assertEquals(control.canonicalIdentity(), control.withQueueObservation("trace", 1L).canonicalIdentity())
+            assertFailsWith<IllegalArgumentException> { control.copy(targetEpoch = RevertClock(1)) }
         }
+        assertEquals(listOf(ResumeReason.UserRequest, ResumeReason.Recovery, ResumeReason.Handoff), ResumeReason.entries)
     }
 
     test("Workspace round-trips as an execution configuration intent") {
@@ -200,19 +155,6 @@ val turnModelsSerializationTest by testSuite {
             fields.getValue("overrides").jsonObject,
         )
         assertEquals(patch, TurnControlJson.decodeFromString(serializer, encoded))
-    }
-
-    test("AutoCompactionTokenLimit round-trips set and clear and rejects non-positive values") {
-        val serializer = ExecutionConfigurationIntent.serializer()
-        for (limit in listOf(120_000L, null)) {
-            val intent = ExecutionConfigurationIntent.AutoCompactionTokenLimit(limit)
-            val encoded = TurnControlJson.encodeToString(serializer, intent)
-            val fields = TurnControlJson.parseToJsonElement(encoded).jsonObject
-            assertEquals(JsonPrimitive("auto_compaction_token_limit"), fields["type"])
-            assertEquals(intent, TurnControlJson.decodeFromString(serializer, encoded))
-        }
-        assertFailsWith<IllegalArgumentException> { ExecutionConfigurationIntent.AutoCompactionTokenLimit(0L) }
-        assertFailsWith<IllegalArgumentException> { ExecutionConfigurationIntent.AutoCompactionTokenLimit(-1L) }
     }
 
     test("The former environment-only patch is no longer accepted") {
@@ -276,18 +218,5 @@ val turnModelsSerializationTest by testSuite {
         }
         assertFailsWith<IllegalArgumentException> { ControlDeduplicationScope.fromWireName("other") }
 
-        val failTurn = TurnControl.FailTurn("fail-1", RevertClock(3L), "Turn cancelled.")
-        val observed = failTurn.withQueueObservation("00-0123456789abcdef0123456789abcdef-0123456789abcdef-01", 42L)
-        assertEquals(failTurn.canonicalIdentity(), observed.canonicalIdentity())
-        assertEquals(
-            observed,
-            TurnControlJson.decodeFromString(
-                TurnControl.serializer(),
-                TurnControlJson.encodeToString(TurnControl.serializer(), observed),
-            ),
-        )
     }
 }
-
-@kotlinx.serialization.Serializable
-private data class LegacyResume(val commandId: String, val targetEpoch: Long?)

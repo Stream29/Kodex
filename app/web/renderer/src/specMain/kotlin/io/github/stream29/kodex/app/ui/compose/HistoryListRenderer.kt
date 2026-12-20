@@ -14,7 +14,7 @@ public expect class ComposeHistoryViewState()
 @Composable
 public expect fun rememberComposeHistoryListRenderer(
     state: ComposeHistoryViewState,
-    onOpenContextMenu: ((generation: Long, storageIndex: Int, item: HistoryItemViewModel, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
+    onOpenContextMenu: ((generation: Long, storageIndex: Long, item: HistoryItemViewModel, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
     canEditHistory: Boolean = true,
     onOpenStreamingMenu: ((generation: Long, item: HistoryStreamingItem.Output, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
 ): HistoryListRenderer

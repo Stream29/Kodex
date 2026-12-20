@@ -48,6 +48,14 @@ private suspend fun withRedisTurns(block: suspend (RedisTurnStoreHandle, (Long) 
 val redisActiveAgentInvalidationsTest by testSuite(
     testConfig = if (redisUrl == null) TestConfig.disable() else TestConfig.testScope(isEnabled = false),
 ) {
+    test("cancellation survives expiry and worker takeover") {
+        withRedisTurns { store, advance, _ -> TurnStoreContractTests.testStoppedWatchdogAndReadmission(store, advance) }
+    }
+
+    test("head ordering preserves adjacent Long values") {
+        withRedisTurns { store, _, _ -> TurnStoreContractTests.testHeadMerge(store) }
+    }
+
     test("active set invalidates on acquisition and release, not phase changes") {
         withRedisTurns { store, _, _ -> TurnStoreContractTests.testActiveAgentInvalidations(store) }
     }

@@ -11,12 +11,12 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent.NoSteer.ProgressNote
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
@@ -69,14 +69,18 @@ internal fun CliCoreBackend.engine(files: Map<String, String> = emptyMap()) = Cl
     CliHandlers().apply { registerCoreSessionAndAgentCommands(this@engine) }, testMedia(files),
 )
 
-internal suspend fun CliEngine.runCliText(
-    vararg args: String, caller: AgentId? = null, exit: Int = 0,
-): String {
+internal fun cliTestContext(vararg args: String, caller: AgentId? = null): CliContext {
     val credential = BusinessCredential(BusinessCredentialKey.Device("test"), null, null) { true }
     val identity = if (caller == null) CallerIdentity.OperatorBearer(credential)
     else CallerIdentity.AgentCli(AgentCliHostKey(caller, "invocation", EnvironmentId("test")), credential)
     val request = CliInvocation.Command(args.toList(), cwd = "/work")
-    val result = assertIs<CliResult.Text>(execute(CliContext(identity, request)))
+    return CliContext(identity, request)
+}
+
+internal suspend fun CliEngine.runCliText(
+    vararg args: String, caller: AgentId? = null, exit: Int = 0,
+): String {
+    val result = assertIs<CliResult.Text>(execute(cliTestContext(*args, caller = caller)))
     assertEquals(exit, result.exitCode, result.body)
     return result.body
 }
@@ -94,15 +98,15 @@ private suspend fun CliEngine.runCommand(
 val agentCliCommitTest by testSuite {
     test("commit takes one atomic progress snapshot and rejects invalid input before calling the backend") {
         val caller = AgentId(7)
-        val notes = mutableListOf<StableMessageCommit>()
+        val notes = mutableListOf<ProgressNote>()
         val snapshot = """[{"step":"Review","status":"in_progress"}]"""
         val large = "界".repeat(22_000)
         val engine = object : CliCoreBackend by unusedPorts {
             override suspend fun appendMessageCommit(agentId: AgentId, message: String, todo: List<PlanItemArg>?): IndexedAgentCommit {
                 assertEquals(caller, agentId)
-                val note = StableMessageCommit(message, todo = todo)
+                val note = ProgressNote(message, todo = todo)
                 notes += note
-                return IndexedAgentCommit(notes.size, note, Instant.fromEpochSeconds(0))
+                return IndexedAgentCommit(notes.size.toLong(), note, Instant.fromEpochSeconds(0))
             }
         }.engine(mapOf("todo" to snapshot, "empty" to "", "blank" to " ", "nul" to "[]\u0000", "large" to large))
         suspend fun commit(vararg args: String, exit: Int = 0) =
@@ -115,8 +119,8 @@ val agentCliCommitTest by testSuite {
         engine.runCommand("agent", "commit", "--agent=7", "-m", "clear", "--todo=[]")
         val todo = listOf(PlanItemArg("Review", StepStatus.InProgress))
         val expected = listOf(
-            StableMessageCommit("--file"), StableMessageCommit("inline", todo = todo),
-            StableMessageCommit("file", todo = todo), StableMessageCommit("clear", todo = emptyList()),
+            ProgressNote("--file"), ProgressNote("inline", todo = todo),
+            ProgressNote("file", todo = todo), ProgressNote("clear", todo = emptyList()),
         )
         assertEquals(expected, notes)
         engine.runCommand("agent", "commit", "-m", "missing target", exit = 2)
@@ -205,7 +209,7 @@ private fun PostgresKodexSessionRepository.cli(): CliEngine {
         override suspend fun renameAgent(agentId: AgentId, name: String) = sessions.renameAgent(agentId, name)
         override suspend fun renameSession(rootAgentId: AgentId, name: String) = sessions.renameSession(rootAgentId, name)
         override suspend fun readAgentCommits(
-            agentId: AgentId, types: Set<AgentCommitType>, from: Int, to: Int?,
+            agentId: AgentId, types: Set<CommitType>, from: Long, to: Long?,
             first: Int?, last: Int?, expectedEpoch: RevertClock?,
         ) = sessions.readAgentCommits(agentId, types, from, to, first, last, expectedEpoch)
 
@@ -229,7 +233,7 @@ val postgresAgentCliTest by testSuite(
     test("directory filters before pagination and sorts by activity, then descending ID, nulls last") {
         withAgentTree { db, sessions, root, child ->
             val engine = sessions.cli()
-            val settings = PostgresAgentStorage.open(db, root).getSettingsAt(0)
+            val settings = PostgresAgentStorage.open(db, root).getSettingsAt(1L)
             suspend fun create(name: String) = sessions.create(settings.cwd, settings.runner.providerConfig, name)
             val scheduled = create("scheduled")
             val archived = create("archived")
@@ -285,39 +289,40 @@ val postgresAgentCliTest by testSuite(
         }
     }
 
-    test("read preserves groups, payloads and ordinals, clips the selected end and fences empty reads") {
+    test("read preserves groups, payloads and parts, clips the selected end and fences empty reads") {
         withAgentTree { db, sessions, _, child ->
             val engine = sessions.cli()
             val storage = PostgresAgentStorage.open(db, child)
             val turn = storage.beginTurn().second
             val middle = storage.commitIfAt(
                 turn.revertClock, turn.turnClock, turn.mainTrackIndex,
-                listOf(StableMessageCommit("one"), StableMessageCommit("two")),
+                listOf(ProgressNote("one"), ProgressNote("two")),
             )
             assertTrue(storage.stopTurn(turn.turnClock))
-            val end = storage.appendMessageCommit("end").index
+            val end = storage.appendMessageCommit("end").commitIndex
             suspend fun read(vararg args: String, exit: Int = 0) =
                 engine.runCommand("agent", "read", "--agent=$child", *args, exit = exit)
             fun JsonObject.indices() = getValue("groups").jsonArray.map { it.jsonObject["commit_index"] }
             val first = read("--first=2", "--expected-epoch=${turn.revertClock.value}")
-            assertEquals(listOf(JsonPrimitive(0), JsonPrimitive(middle)), first.indices())
+            assertEquals(listOf(JsonPrimitive(1), JsonPrimitive(middle)), first.indices())
             assertEquals(JsonPrimitive(true), first["has_more"])
             val last = read("--last=2")
             assertEquals(listOf(JsonPrimitive(middle), JsonPrimitive(end)), last.indices())
             assertEquals(JsonPrimitive(true), last["has_more"])
             val group = read("--from=$middle", "--to=$middle").getValue("groups").jsonArray.single().jsonObject
             val rows = group.getValue("commits").jsonArray.map { it.jsonObject }
-            assertEquals(listOf(JsonPrimitive(0), JsonPrimitive(1)), rows.map { it["ordinal"] })
+            assertEquals(listOf(JsonPrimitive(0), JsonPrimitive(1)), rows.map { it["part_index"] })
+            assertTrue(rows.all { it["commit_type"] == JsonPrimitive("IndexEvent.NoSteer") })
             assertEquals(listOf("one", "two"), rows.map { it.getValue("payload").jsonObject.getValue("message").jsonPrimitive.content })
-            val filtered = read("--types=message_commit", "--first=1", "--to=999")
+            val filtered = read("--types=IndexEvent.NoSteer", "--first=1", "--to=999")
             assertEquals(listOf(JsonPrimitive(middle)), filtered.indices())
             assertEquals(JsonPrimitive(end), filtered["to"])
             assertEquals(JsonPrimitive(true), filtered["has_more"])
             assertEquals(JsonPrimitive(false), read("--from=999")["has_more"])
-            val reverted = storage.revertTo(turn.revertClock, turn.turnClock, -1)
+            val reverted = storage.revertTo(turn.revertClock, turn.turnClock, 0L, resume = false)
             val empty = read("--expected-epoch=${reverted.revertClock.value}")
             assertTrue(empty.indices().isEmpty())
-            assertEquals(JsonPrimitive(-1), empty["head_index"])
+            assertEquals(JsonPrimitive(0), empty["head_index"])
             assertEquals(JsonPrimitive(false), empty["has_more"])
             val error = read("--expected-epoch=${turn.revertClock.value}", exit = 1)
             assertEquals(JsonPrimitive("revert_clock_mismatch"), error["code"])

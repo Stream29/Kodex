@@ -1,8 +1,8 @@
 package io.github.stream29.kodex.agentturn.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -10,11 +10,6 @@ import kotlinx.coroutines.flow.onStart
 
 import kotlin.time.Clock
 
-private fun unsupportedAcpAwait(): Nothing = throw UnsupportedOperationException(
-    "ACP prompt scope operations require a TurnStore implementation that supports L2 ACP awaits.",
-)
-
-/** Atomic runtime lease, single FIFO, and notifications. Durable business effects live in storage. */
 public interface TurnStore : AutoCloseable {
     /** Authoritative deduplication window TTL (ms) configured on this store for Relay fence validation. */
     public val deduplicationTtlMs: Long
@@ -45,17 +40,6 @@ public interface TurnStore : AutoCloseable {
      */
     public suspend fun finishTurnIfIdle(agentId: AgentId, leaseId: TurnLeaseId): Boolean
 
-    /**
-     * Releases the exact lease and returns the phase observed atomically before release.
-     * When cancelling, [stopSettled] must be `true` (proving the same lease's durable Stop error
-     * has already been committed); otherwise throws [TurnCancellingException] without releasing or
-     * disarming so Watchdog preserves Stop recovery. Never pops leading `FailTurn` commands.
-     * If work remains queued, re-arms Watchdog and requests a coalesced wakeup. When a non-cancelling
-     * owner has committed a continuation for the next Turn, [wakeEvenIfIdle] also wakes an empty
-     * FIFO. Otherwise disarms Watchdog. Unexpected worker loss instead lets the lease expire.
-     * @throws TurnInvalidException if the lease no longer owns the slot.
-     * @throws TurnCancellingException if the lease is cancelling and [stopSettled] is `false`.
-     */
     public suspend fun releaseAndWake(
         agentId: AgentId,
         leaseId: TurnLeaseId,
@@ -105,113 +89,14 @@ public interface TurnStore : AutoCloseable {
         reason: TurnStopReason = TurnStopReason.Cancelled,
     ): StopResult
 
-    /** Verify RequestLlm state, FIFO version and previous seal, then advance promptSeq and open the scope. */
-    public suspend fun openAcpPromptScope(
-        agentId: AgentId,
-        expectedState: TurnState.Active,
-        expectedControlsVersion: Long,
-        invocationId: String,
-        attachmentGeneration: Long,
-        epoch: RevertClock,
-    ): AcpPromptScope? = unsupportedAcpAwait()
-
-    public suspend fun inspectCurrentAcpPromptScope(agentId: AgentId): Pair<AcpPromptScope, AcpScopeStatus>? =
-        unsupportedAcpAwait()
-
-    /** Wake queue observers whenever the wait becomes live, even if the FIFO version did not change. */
-    public suspend fun armOrResumeAcpWait(
-        agentId: AgentId,
-        scope: AcpPromptScope,
-        awaitId: AwaitId,
-        ticket: AcpWaitTicket,
-        remainingActiveMs: Long,
-    ): AcpWaitArmResult = unsupportedAcpAwait()
-
-    /** Renew only the exact live ticket; never revive a paused or revoked attachment. */
-    public suspend fun heartbeatAcpWait(
-        agentId: AgentId,
-        scope: AcpPromptScope,
-        awaitId: AwaitId,
-        ticket: AcpWaitTicket,
-        remainingActiveMs: Long,
-    ): AcpWaitHeartbeatResult = unsupportedAcpAwait()
-
-    /** Pause the exact attachment before handoff or disconnect unless it already won. */
-    public suspend fun pauseAcpWait(
-        agentId: AgentId,
-        scope: AcpPromptScope,
-        awaitId: AwaitId,
-        ticket: AcpWaitTicket,
-    ): AcpWaitPauseResult = unsupportedAcpAwait()
-
-    /** Revoke a matching wait without disturbing a winner, sealed or otherwise. */
-    public suspend fun revokeAcpWait(
-        agentId: AgentId,
-        scope: AcpPromptScope,
-        awaitId: AwaitId,
-        expectedAttachVersion: Long? = null,
-        expectedAttachSeq: Long? = null,
-    ): AcpWaitRevokeResult = unsupportedAcpAwait()
-
-    /** Admit new deliveries only for the active, non-cancelling scope and an unexpired live wait. */
-    public suspend fun enqueueAcpAwaitControl(
-        agentId: AgentId,
-        control: TurnControl.AcpAwaitEvent,
-        deduplicationScope: ControlDeduplicationScope = ControlDeduplicationScope.System,
-        notAfterMs: Long? = null,
-    ): AcpControlAdmission = unsupportedAcpAwait()
-
-    public suspend fun inspectControlsAndAcpScope(
-        agentId: AgentId,
-        scope: AcpPromptScope,
-    ): AcpPreemptionInspection = unsupportedAcpAwait()
-
-    /** Recheck skipped waits alongside candidate liveness: resume does not change the FIFO version. */
-    public suspend fun tryClaimAcpAwaitWinner(
-        agentId: AgentId,
-        scope: AcpPromptScope,
-        expectedControlsVersion: Long,
-        candidateIndex: Int,
-        candidateRawToken: String,
-        candidateAwaitId: AwaitId,
-        candidateCommandId: String,
-        skippedPrecedingAwaitIds: Set<AwaitId> = emptySet(),
-    ): AcpWinnerClaimResult = unsupportedAcpAwait()
-
-    /** Recheck lease, Stop and winner identity without requiring the winner to be live again. */
-    public suspend fun checkAcpWinnerStillValid(
-        agentId: AgentId,
-        scope: AcpPromptScope,
-        winnerAwaitId: AwaitId,
-    ): Boolean = unsupportedAcpAwait()
-
-    /** Single atomic decision for normal sealing, stale-scope recovery and explicit termination. */
-    public suspend fun arbitrateAcpPromptScope(
-        agentId: AgentId,
-        mode: AcpScopeArbitrationMode,
-    ): AcpScopeArbitrationResult = unsupportedAcpAwait()
-
-    /** After durable closure, remove matching tickets and unsealed queue items only. */
-    public suspend fun pruneClosedAcpWaits(
-        agentId: AgentId,
-        closedWaits: Collection<AcpClosableWait>,
-    ): Int = unsupportedAcpAwait()
-
-    /** Acknowledge matching items, including sealed winners, after durable Revert, FailTurn or Stop. */
-    public suspend fun ackTerminatedAcpControls(
+    /** Advance the active turn's prompt sequence only while its lease and queue version match. */
+    public suspend fun advancePromptSeq(
         agentId: AgentId,
         leaseId: TurnLeaseId,
-        terminatedAwaitIds: Set<AwaitId>,
-    ): Int = unsupportedAcpAwait()
+        turnClock: TurnClock,
+        expectedVersion: Long,
+    ): Long?
 
-    /**
-     * In one atomic operation, check/record the fingerprint ([canonicalIdentity]) in a bounded TTL
-     * deduplication window scoped by [deduplicationScope], append new work, increment the FIFO
-     * version, publish the mutation, and request an Agent-coalesced wakeup/arm Watchdog if idle
-     * and no expired turn recovery is pending.
-     * When [notAfterMs] is supplied and the command was not already admitted, rejects packets whose
-     * store clock exceeds [notAfterMs] with [ControlAdmission.WindowExpired] without mutating state.
-     */
     public suspend fun enqueueControl(
         agentId: AgentId,
         control: TurnControl,
@@ -241,19 +126,10 @@ public interface TurnStore : AutoCloseable {
      */
     public suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean
 
-    /**
-     * Non-destructively peeks the eligible FIFO entry under [leaseId], preserving its exact raw
-     * wire representation for conditional ACK via [ackControl] and isolating permanently corrupted
-     * entries as [QueuedControlEntry.Corrupted].
-     *
-     * When [allowCancellingForFailTurn] is `true`, a cancelling lease may still inspect the head
-     * entry to consume or ACK an existing [TurnControl.FailTurn].
-     */
     public suspend fun peekHeadEntry(
         agentId: AgentId,
         leaseId: TurnLeaseId,
         selection: ControlSelection = ControlSelection.Head,
-        allowCancellingForFailTurn: Boolean = false,
     ): PeekedControlEntry?
 
     /**
@@ -271,15 +147,6 @@ public interface TurnStore : AutoCloseable {
         expectedVersion: Long? = null,
         expectedIndex: Int? = null,
     ): Boolean = false
-
-    /**
-     * Non-destructive verification of a validated head [TurnControl.FailTurn] under [leaseId]
-     * (active or cancelling). Does not pop the element and does not mutate the lease phase;
-     * callers commit durable error storage first and then remove the exact head via [ackControl].
-     *
-     * @throws TurnInvalidException if the lease no longer owns the slot.
-     */
-    public suspend fun dequeueFailTurn(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean
 
     public suspend fun listControlsWithVersion(agentId: AgentId): ControlsSnapshot
 
@@ -340,7 +207,7 @@ public interface TurnStore : AutoCloseable {
         subscribeHead(agentId).map { Unit }.onStart { emit(Unit) }
 
     /** Clear the coalescing marker before checking work at the wakeup consumer. */
-    public suspend fun clearPendingWakeup(agentId: AgentId) {}
+    public suspend fun clearWakeup(agentId: AgentId) {}
 
     /**
      * Atomically reserve up to [limit] due Watchdog entries by changing the claim ID and moving
@@ -351,17 +218,9 @@ public interface TurnStore : AutoCloseable {
      */
     public suspend fun claimExpiredWatchdog(limit: Int = 64): List<WatchdogEntry>
 
-    /**
-     * Under this exact unexpired claim and with no active lease, atomically request a coalesced
-     * wakeup for queued work. [recovery] may be a `Resume`, `ClearPending`, or `FailTurn`, admitted
-     * under System deduplication; `FailTurn` goes to the front, the others to the tail.
-     * Only `FailTurn` may be added after explicit Stop; never remove queued items from Watchdog.
-     * [wakeEvenIfIdle] wakes a durable continuation without adding a control, except after Stop.
-     * Returns `false` when recovery is disallowed, there is no work, or the claim is no longer current.
-     */
     public suspend fun wakeWatchdogWorkIfClaimed(
         entry: WatchdogEntry,
-        recovery: TurnControl? = null,
+        recovery: TurnControl.Resume? = null,
         wakeEvenIfIdle: Boolean = false,
     ): Boolean
 

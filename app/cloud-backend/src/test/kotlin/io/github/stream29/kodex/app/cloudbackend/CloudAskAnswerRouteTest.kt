@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -33,6 +34,12 @@ import kotlin.test.assertNotNull
 import kotlin.time.Instant
 
 val cloudAskAnswerRouteTest by testSuite {
+    test("A63 is absent and A58 reports a withdrawn question as unavailable") {
+        assertEquals(listOf("A57", "A59", "A60", "A61", "A62"), StatelessAgentRoutes.controls.map { it.id })
+        val failure = AskUserUnavailable(AskId(1)).toAgentBusinessFailure(StatelessAgentRoutes.submitAskUserAnswer.domainErrors)
+        assertEquals(BusinessErrorCode.ASK_UNAVAILABLE, assertIs<BusinessRejected>(failure).code)
+    }
+
     test("A58 decodes the client path and answer body and returns the answered entry") {
         val route = StatelessAgentRoutes.submitAskUserAnswer
         val agentId = AgentId(3556)

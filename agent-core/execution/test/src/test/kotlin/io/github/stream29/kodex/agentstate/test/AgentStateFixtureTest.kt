@@ -1,18 +1,18 @@
 package io.github.stream29.kodex.agentstate.test
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
@@ -56,25 +56,25 @@ val agentStateFixtureTest by testSuite {
         val user = fixture.append(StableUserMessage(listOf(ContentItem.InputText("start"))))
         assertEquals(AgentState.UserMessage, fixture.stateAt(user))
         val commentary = fixture.append(
-            StableAssistantMessage(listOf(ContentItem.OutputText("working")), phase = MessagePhase.Commentary),
-            StableContinuationInvalid(),
+            AssistantMessage.Commentary(listOf(ContentItem.OutputText("working"))),
+            Continuation.Invalid(),
         )
         assertEquals(AgentState.AssistantCommentary, fixture.stateAt(commentary))
-        fixture.append(UnstableSnapshot(listOf(ordinary, await)))
+        fixture.append(Snapshot.PendingTools(listOf(ordinary, await)))
         assertEquals(AgentState.ToolPending(listOf(ordinary, await)), fixture.currentState())
-        fixture.append(UnstableSnapshot(listOf(spawnAwait, await)))
+        fixture.append(Snapshot.PendingTools(listOf(spawnAwait, await)))
         assertEquals(AgentState.AwaitPending(listOf(spawnAwait, await)), fixture.currentState())
-        fixture.append(UnstableSnapshot(emptyList()), StableWebSearchCall(ResponseItem.WebSearchCall(status = "completed")))
+        fixture.append(Snapshot.PendingTools(emptyList()), StableWebSearchCall(ResponseItem.WebSearchCall(status = "completed")))
         assertEquals(AgentState.ToolCompleted, fixture.currentState())
-        fixture.append(StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer))
+        fixture.append(AssistantMessage.Final(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer))
         assertEquals(AgentState.Completed.Success, fixture.currentState())
-        fixture.append(StableContextCompaction(encryptedContent = "fixture"), StableResume())
+        fixture.append(CompactionPoint.Native(encryptedContent = "fixture"), Resume())
         assertEquals(AgentState.Resuming, fixture.currentState())
         assertEquals(AgentState.UserMessage, fixture.stateAt(user))
 
         val frontier = fixture.storage.currentMainTrackFrontier()
-        fixture.storage.revertTo(frontier.revertClock, frontier.turnClock, user.headIndex)
+        fixture.storage.revertTo(frontier.revertClock, frontier.turnClock, user.headIndex, resume = false)
         assertFailsWith<RevertClockMismatchException> { fixture.stateAt(user) }
-        assertEquals(AgentState.UserMessage, fixture.currentState())
+        assertEquals(AgentState.Completed.Success, fixture.currentState())
     }
 }

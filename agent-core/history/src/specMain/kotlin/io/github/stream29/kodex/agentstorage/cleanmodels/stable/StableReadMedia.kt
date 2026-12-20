@@ -19,7 +19,7 @@ import kotlinx.serialization.Serializable
  * @property result Media inspection outcome.
  */
 @Serializable
-@SerialName("read_media_tool_event")
+@SerialName("Work.CompletedTool.ReadMedia")
 public data class StableReadMedia(
     @SerialName("call_id")
     public val callId: String,
@@ -27,7 +27,7 @@ public data class StableReadMedia(
     public val itemId: ResponseItemId? = null,
     public val arguments: ReadMediaToolArguments,
     public val result: StableReadMediaResult,
-) : WorkCommit, AgentCommit.CompletedTool, ExpandableToolCommit {
+) : AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(
             stableFunctionCall(

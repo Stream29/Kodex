@@ -2,7 +2,6 @@ package io.github.stream29.kodex.agentstate.tool
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
@@ -71,10 +70,8 @@ val pendingToolEventProjectionTest by testSuite(compartment = { TestCompartment.
                 ItemId,
                 AwaitEventArguments("Wait for terminal results", 3),
                 timeoutAt = CallTimestamp + 3.seconds,
-                armedForAgentId = null,
-                awaitId = AwaitId(42L),
             ),
-            draft.intent.anchor(CallTimestamp, AwaitId(42L)),
+            draft.intent.anchor(CallTimestamp),
         )
         val message = """"message":"Wait for work""""
         for (args in listOf(

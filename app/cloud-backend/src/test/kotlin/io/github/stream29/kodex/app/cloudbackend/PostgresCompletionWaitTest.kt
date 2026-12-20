@@ -1,398 +1,223 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentTransactions
-import io.github.stream29.kodex.app.backend.persistence.handleCloudTurnWakeup
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
+import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
-import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
-import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
-import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
-import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
-import io.github.stream29.kodex.agentstate.contract.AgentState
-import io.github.stream29.kodex.agentstate.contract.ProviderHost
-import io.github.stream29.kodex.agentstate.contract.ProviderTurn
-import io.github.stream29.kodex.agentstate.contract.RequestFinish
-import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
-import io.github.stream29.kodex.agentstate.test.OfflineModelClient
-import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
+import io.github.stream29.kodex.agentsession.AskOperations
+import io.github.stream29.kodex.agentsession.InvocationVerifierPort
+import io.github.stream29.kodex.agentsession.asTimelineHeadBus
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
-import io.github.stream29.kodex.eventbus.contract.encode
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitIntent
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
-import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
-import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
-import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
-import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
-import io.github.stream29.kodex.eventbus.contract.DynamicEventAuthorizer
-import io.github.stream29.kodex.eventbus.contract.DynamicEventBody
-import io.github.stream29.kodex.eventbus.contract.DynamicEventJson
-import io.github.stream29.kodex.eventbus.contract.DynamicEventRecordPayload
-import io.github.stream29.kodex.eventbus.postgres.EventAwaitAttachmentStore
-import io.github.stream29.kodex.eventbus.contract.RegisterExternalWaitResult
-import io.github.stream29.kodex.eventbus.postgres.WakeupOutboxWorker
-import io.github.stream29.kodex.eventbus.postgres.collectExpiredEventsAndAwaitsInTx
-import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
-import io.github.stream29.kodex.eventbus.postgres.pgClockTimestamp
-import io.github.stream29.kodex.agentstorage.postgres.readAgentState
-import io.github.stream29.kodex.agentstorage.postgres.settleAgentStop
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.postgres.*
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
-import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.MessagePhase
-import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.ProviderTarget
-import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
-import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import io.github.stream29.kodex.agentturn.contract.TurnControlJson
+import io.github.stream29.kodex.app.backend.persistence.*
+import io.github.stream29.kodex.backend.http.CliStreamFrame
+import io.github.stream29.kodex.cli.server.core.*
+import io.github.stream29.kodex.cli.server.streaming.*
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.eventbus.contract.*
+import io.github.stream29.kodex.eventbus.postgres.*
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
+import io.github.stream29.kodex.terminal.TerminalHttpReportResult
+import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import java.sql.Connection
 import java.util.UUID
-import kotlin.test.assertEquals
-import kotlin.test.assertFalse
-import kotlin.test.assertIs
-import kotlin.test.assertNotEquals
-import kotlin.test.assertNotNull
-import kotlin.test.assertNull
-import kotlin.test.assertTrue
-import kotlin.time.Clock
+import kotlin.test.*
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.single
 
-private val child = AgentId(2)
-private val initialSettings = KodexAgentSettings(
-    cwd = AgentCwd("test", "/"),
-    name = "child",
-    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("test", OpenAiModelId("gpt-test"))),
-)
-private val completed = DynamicEventId.Completed(child).encode()
-private val firstResult = StableAgentCompleted(AgentCompletionOutcome.Failure, "R1")
-private val nextResult = StableAgentCompleted(AgentCompletionOutcome.Success)
+internal val integrationConfig = if (System.getenv("KODEX_TEST_PG_DATABASE") == null) TestConfig.disable()
+    else TestConfig.testScope(isEnabled = false)
 
-private fun EventOutcome?.completion(expected: StableAgentCompleted): String {
-    val event = assertIs<EventOutcome.Occurred>(this)
-    assertEquals(completed, event.eventId)
-    val payload = DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), event.payloadJson)
-    val body = assertIs<DynamicEventBody.SubagentCompleted>(payload.body)
-    assertEquals(child, body.childAgentId)
-    assertEquals(expected.outcome, body.outcome)
-    assertEquals(expected.reason, body.reason)
-    return assertNotNull(body.sourceEventId)
-}
+internal fun PostgresDatabase.event(id: String): PendingEvent? = transaction { PostgresEventLedger(this, schema).read(id) }
 
-private class CompletionFixture(val db: PostgresDatabase, val storage: PostgresAgentStorage) {
-    private val waits = EventAwaitAttachmentStore(db)
-
-    suspend fun register() = waits.awaitExternal(
-        principal = "observer", rawEventIds = listOf(completed), timeoutDuration = null,
-        authorizer = DynamicEventAuthorizer { _, _, _, agent -> agent == child },
-        attachHandle = UUID.randomUUID().toString(),
-    )
-
-    suspend fun inspect(wait: RegisterExternalWaitResult.Attached) =
-        waits.inspectAndResolveExternalOrAskWait(wait.record.awaitId, wait.ticket)
-
-    fun count(query: String): Int = db.transaction {
-        (connection.connection as Connection).createStatement().use { stmt ->
-            stmt.executeQuery(query).use { rows -> check(rows.next()); rows.getInt(1) }
-        }
-    }
-
-    fun seedLegacyOccurrence() = db.transaction {
-        exec(
-            """
-            INSERT INTO dynamic_events (event_id, payload_json, occurred_at, deadline)
-            SELECT '$completed', payload_json, occurred_at, deadline
-            FROM dynamic_events WHERE event_id LIKE 'completion-commit:%'
-            """.trimIndent(),
-        )
-    }
-}
-
-// Opt in with a local database where the test role can create an isolated schema.
-private val testDatabase = System.getenv("KODEX_TEST_PG_DATABASE")
-
-private suspend fun withCompletedChild(
-    initialResult: StableAgentCompleted = firstResult,
-    block: suspend CompletionFixture.() -> Unit,
-) {
-    val schema = "completion_${UUID.randomUUID().toString().replace("-", "")}"
-    val config = PostgresConfig(
-        host = "127.0.0.1", port = System.getenv("KODEX_TEST_PG_PORT")?.toInt() ?: 5432,
-        database = checkNotNull(testDatabase), schema = schema, sslMode = PostgresSslMode.Disable,
-        appPool = PostgresPoolConfig(maximumPoolSize = 1),
-    )
-    val credentials = PostgresCredentials(
-        System.getenv("KODEX_TEST_PG_USER") ?: System.getProperty("user.name"),
-        System.getenv("KODEX_TEST_PG_PASSWORD").orEmpty(),
-    )
-    PostgresDatabase.open(config, credentials).use { db ->
-        db.transaction { exec("CREATE SCHEMA $schema") }
-        try {
-            initializeKodexPostgresSchema(db)
-            db.transaction {
-                exec(
-                    """
-                    INSERT INTO agents (agent_id, parent_agent_id, session_type, cwd_environment, cwd_path, provider_config)
-                    VALUES (1, NULL, 'Root.Active', 'test', '/', '{"type":"responses","providerId":"test"}'),
-                           (2, 1, 'Subagent', 'test', '/', '{"type":"responses","providerId":"test"}')
-                    """.trimIndent(),
-                )
-            }
-            val storage = PostgresAgentStorage.open(db, child)
-            storage.commitInitial(RevertClock(1L), listOf(initialSettings), Clock.System.now())
-            val first = storage.beginTurn().second
-            storage.commitIfAt(first.revertClock, first.turnClock, first.mainTrackIndex, listOf(initialResult))
-            assertTrue(storage.stopTurn(first.turnClock))
-            CompletionFixture(db, storage).block()
-        } finally {
-            db.transaction { exec("DROP SCHEMA $schema CASCADE") }
-        }
-    }
-}
-
-private val root = AgentId(1)
-private val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Next", "What next?")))
-private val answer = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("continue"))))
-
-private suspend fun CompletionFixture.withSessions(
-    block: suspend (PostgresKodexSessionRepository, KodexAgentDependencies) -> Unit,
-) = withContext(Dispatchers.Default) {
-    val config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))
-    ownedProviderModelCatalog(OfflineModelClient, config).use { catalog ->
-        InMemoryTurnStore().use { store ->
-            val dependencies = KodexAgentDependencies(OfflineModelClient, catalog, TestAgentContextSettings, turnStore = store)
-            val sessions = PostgresKodexSessionRepository(db, dependencies)
-            try {
-                block(sessions, dependencies)
-            } finally {
-                sessions.closeAndJoin()
-            }
-        }
-    }
-}
-
-private suspend fun CompletionFixture.consumeChildInput(dependencies: KodexAgentDependencies) {
-    val provider = object : AgentLlmProvider by ResponsesLlmProvider(OfflineModelClient) {
-        override suspend fun requestLlm(
-            host: ProviderHost, turn: ProviderTurn, prefix: AgentContextPrefixSource,
-        ): RequestFinish {
-            assertEquals(AgentState.UserMessage, db.transaction { (connection.connection as Connection).readAgentState(child) })
-            val reply = StableAssistantMessage(listOf(ContentItem.OutputText("R2")), phase = MessagePhase.FinalAnswer)
-            host.commit(host.currentFrontier(), listOf(reply))
-            return RequestFinish.Finish
-        }
-    }
-    buildMasterAgentRuntime(storage, dependencies, isSubagent = true, responsesProvider = provider).drainControls()
-    assertEquals(AgentState.Completed.Success, db.transaction { (connection.connection as Connection).readAgentState(child) })
-    assertEquals(0, count("SELECT count(*) FROM agent_commits WHERE agent_id = 2 AND type = 'resume'"))
-}
-
-val postgresInteractiveAdmissionTest by testSuite(
-    testConfig = if (testDatabase == null) TestConfig.disable() else TestConfig,
-) {
-    for (previous in listOf(firstResult, nextResult)) {
-        test("submit preserves ${previous.outcome} until the worker consumes the queued input") {
-            withCompletedChild(previous) {
-                withSessions { sessions, dependencies ->
-                    val before = storage.currentHead()
-                    val message = StableUserMessage(listOf(ContentItem.InputText("try again")))
-                    val command = TurnControl.Steer("submit", before.revertClock, listOf(message))
-                    val original = assertIs<RegisterExternalWaitResult.ImmediateResult>(register()).outcome.completion(previous)
-                    val result = assertNotNull(sessions.admitInteractiveControl(child, command) {
-                        sessions.turnStore.enqueueControl(child, command)
-                    })
-                    assertTrue(result.firstAdmission)
-                    assertFalse(result.unarchivedSession)
-                    assertEquals(before, storage.currentHead())
-                    assertEquals(original, assertIs<RegisterExternalWaitResult.ImmediateResult>(register()).outcome.completion(previous))
-                    consumeChildInput(dependencies)
-                    val updated = assertIs<RegisterExternalWaitResult.ImmediateResult>(register()).outcome.completion(nextResult)
-                    assertNotEquals(original, updated)
-                    assertEquals(1, count("SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id = 1 AND event_id = '$updated'"))
-                    assertEquals(2, count("SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id = 1"))
+private fun PostgresDatabase.deliveries(agent: AgentId): List<TurnControl.Steer> = transaction {
+    (connection.connection as Connection).prepareStatement(
+        "SELECT payload_json FROM pg_wakeup_outbox WHERE agent_id = ? ORDER BY id",
+    ).use { stmt ->
+        stmt.setInt(1, agent.value)
+        stmt.executeQuery().use { rows ->
+            buildList {
+                while (rows.next()) {
+                    val command = TurnControlJson.decodeFromString(TurnControl.serializer(), rows.getString(1))
+                    if (command is TurnControl.Steer) add(command)
                 }
             }
         }
     }
+}
 
-    for (mode in listOf(AskUserDeliveryMode.SteerTurn, AskUserDeliveryMode.SynchronousCli)) {
-        test("answering a completed child's $mode Ask only advances execution on delivery") {
-            withCompletedChild {
-                withSessions { sessions, dependencies ->
-                    val store = sessions.turnStore
-                    val ask = storage.createAskUser(questions, deliveryMode = mode)
-                    val before = storage.currentHead()
-                    val answered = storage.answerAskUser(ask.askId, answer, expectedRevertClock = before.revertClock)
-                    val resolved = DynamicEventId.Resolved(child, before.revertClock, ask.askId).encode()
-                    val appended = storage.getCommitsIn((before.headIndex + 1)..storage.latestIndex())
-                    assertEquals(AskUserSnapshot(listOf(answered)), appended.single().commit)
-                    assertEquals(1, count("SELECT count(*) FROM dynamic_events WHERE event_id = '$resolved' AND occurred_at IS NOT NULL"))
-                    val steer = mode == AskUserDeliveryMode.SteerTurn
-                    assertEquals(if (steer) 1 else 0, count("SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id = 2 AND event_id = '$resolved'"))
-                    val frontier = storage.currentMainTrackFrontier()
-                    coroutineScope { handleCloudTurnWakeup(child, store, sessions, this) }
-                    assertEquals(frontier, storage.currentMainTrackFrontier())
-                    assertEquals(AgentState.Completed.Failure("R1", false), sessions.readAgentState(child))
-                    if (steer) {
-                        val delivery = coroutineScope {
-                            val worker = WakeupOutboxWorker(db, this, store)
-                            try {
-                                withTimeout(5.seconds) { store.subscribeControls(child).first { it.commands.isNotEmpty() } }
-                            } finally {
-                                worker.closeAndJoin()
+internal suspend fun CliEngine.waitResult(vararg args: String, caller: AgentId? = null): CliStreamFrame.TerminalResult {
+    val context = cliTestContext(*args, caller = caller)
+    val stream = assertIs<CliResult.Stream>(execute(context))
+    return context.withVerifiedCaller { assertIs<CliStreamFrame.TerminalResult>(stream.frames.single()) }
+}
+
+internal val postgresCompletionWaitTest by testSuite(testConfig = integrationConfig) {
+    test("completion and stopped wake another session; owner delivery is unique and beginTurn resets completion") {
+        withAgentTree { db, sessions, root, child ->
+            val storage = PostgresAgentStorage.open(db, child)
+            val settings = storage.getSettingsAt(storage.latestIndex())
+            val observer = sessions.create(settings.cwd, settings.runner.providerConfig)
+            val frontier = storage.beginTurn().second
+            val completed = DynamicEventId.Completed(child).encode()
+            val stopped = DynamicEventId.Stopped(child, frontier.turnClock).encode()
+            db.transaction {
+                val ledger = PostgresEventLedger(this, db.schema)
+                assertNull(ledger.listen(completed, root))
+                assertNull(ledger.listen(completed, observer))
+                assertNull(ledger.listen(stopped, observer))
+            }
+            storage.commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(Completed.Failure("R1")))
+            assertTrue(storage.stopTurn(frontier.turnClock))
+            assertFalse(storage.stopTurn(frontier.turnClock))
+            assertEquals("R1", assertIs<DynamicEventBody.SubagentCompleted>(db.event(completed)?.payload?.body).reason)
+            assertTrue(assertNotNull(db.event(completed)).listeners.isEmpty())
+            assertEquals(1, db.deliveries(root).count { it.events.single() is StableSubagentCompletedEvent })
+            val facts = db.deliveries(observer).map { assertIs<Work.Event.DynamicEventObserved>(it.events.single()) }
+            assertEquals(listOf(completed, stopped), facts.map { it.eventId })
+            assertIs<DynamicEventBody.AgentStopped>(db.event(stopped)?.payload?.body)
+            val next = storage.beginTurn().second
+            assertNull(db.event(completed))
+            assertEquals(1, reconcileUnclosedTurnsOnce(db, sessions.turnStore))
+            assertFalse(storage.stopTurn(next.turnClock))
+        }
+    }
+
+    test("external CLI listens before the read, leaves no subscription and recognizes a collected stop") {
+        withAgentTree { db, sessions, _, child -> coroutineScope {
+            val storage = PostgresAgentStorage.open(db, child)
+            val frontier = storage.beginTurn().second
+            val stopped = DynamicEventId.Stopped(child, frontier.turnClock)
+            val hub = PostgresListenHub(db, this)
+            try {
+                val waits = PostgresEventWaits(db, hub) { false }
+                val engine = CliEngine(CliHandlers().apply {
+                    registerCliEventAwaitCommand(db, sessions.turnStore, { false }, waits::await)
+                })
+                val result = async { engine.waitResult("event", "await", "--event", stopped.encode(), "--timeout", "5") }
+                withTimeout(5.seconds) { hub.status.first { it == PostgresListenStatus.Listening } }
+                assertTrue(assertNotNull(db.event(stopped.encode())).listeners.isEmpty())
+                assertTrue(storage.stopTurn(frontier.turnClock))
+                assertTrue(result.await().stdout.contains("agent_stopped"))
+                db.transaction { PostgresEventLedger(this, db.schema).gc(pgClockTimestamp() + 2.days) }
+                assertNull(db.event(stopped.encode()))
+                assertIs<EventOutcome.Occurred>(waits.await(listOf(stopped), 1.seconds))
+                assertIs<EventOutcome.Retired>(waits.await(listOf(DynamicEventId.Completed(AgentId(Int.MAX_VALUE))), 1.seconds))
+            } finally {
+                hub.closeAndJoin()
+            }
+        } }
+    }
+
+    test("disconnect withdraws a synchronous ask and wakes observers without an answer event") {
+        withAgentTree { db, sessions, root, _ -> coroutineScope {
+            val storage = PostgresAgentStorage.open(db, root)
+            val created = CompletableDeferred<Unit>()
+            val asks = AskOperations(sessions, sessions.turnStore.asTimelineHeadBus(), InvocationVerifierPort { _, _ -> true }) {
+                created.complete(Unit)
+            }
+            val engine = CliEngine(CliHandlers().apply {
+                registerCoreSessionAndAgentCommands(unusedPorts)
+                registerCliAskWaitCommands(asks)
+            })
+            val creator = launch {
+                engine.waitResult("ask", "create", "--agent=$root", "--wait", "--json",
+                    """{"questions":[{"id":"q","header":"Next","question":"What next?"}]}""")
+            }
+            withTimeout(5.seconds) { created.await() }
+            val entry = storage.getAskUsersAt(storage.latestIndex()).single()
+            val observer = async { engine.waitResult("ask", "wait", "$root:${entry.askId}") }
+            creator.cancelAndJoin()
+            assertTrue(storage.getAskUsersAt(storage.latestIndex()).isEmpty())
+            val unavailable = withTimeout(5.seconds) { observer.await() }
+            assertNotEquals(0, unavailable.exitCode)
+            assertTrue("ASK_UNAVAILABLE" in unavailable.stderr)
+            assertNull(db.event(DynamicEventId.Resolved(root, storage.currentHead().revertClock, entry.askId).encode()))
+        } }
+    }
+}
+
+private val redisUrl = System.getenv("KODEX_TEST_REDIS_URL")?.takeIf { it.isNotBlank() }
+
+internal val postgresTerminalBridgeTest by testSuite(testConfig = if (redisUrl == null) TestConfig.disable() else integrationConfig) {
+    test("early exit survives rollback and bridge restart; no notification still produces a waitable fact") {
+        withAgentTree { db, _, root, _ -> coroutineScope {
+            val hub = PostgresListenHub(db, this)
+            val prefix = "test:exit:${UUID.randomUUID()}"
+            try {
+                SharedRedisClient.open(RedisConnectionConfig(checkNotNull(redisUrl))).use { redis ->
+                    val store = RedisEnvironmentTerminalStore(redis, redis.bus, prefix)
+                    val events = PostgresTerminalEvents(db, PostgresEventWaits(db, hub, store::hasPendingExit))
+                    val env = EnvironmentId("test")
+                    try {
+                        val ref = events.allocateRef(root).ref
+                        store.reserveTerminalTicket(ref, "ticket", env, root, root, false, "test", "true", "/")
+                        assertTrue(store.claimDispatchTicket(ref, "ticket"))
+                        assertFalse(store.claimDispatchTicket(ref, "ticket"))
+                        assertEquals(TerminalLifecycle.Running, events.awaitExit(ref, 0))
+                        assertIs<TerminalHttpReportResult.Accepted>(store.acceptHttpReport(ref, env, 0uL, byteArrayOf(), 7))
+                        store.rollbackSpawn(ref, env, root, "ticket")
+                        val bridge = store.startLeaseReaper(this, events) { _, _ -> error("Unexpected kill") }
+                        try {
+                            assertEquals(TerminalLifecycle.Exited(7), events.awaitExit(ref, 5))
+                            withTimeout(5.seconds) { while (store.hasPendingExit(ref)) delay(10) }
+                            assertFailsWith<IllegalStateException> {
+                                store.reserveTerminalTicket(ref, "ticket", env, root, root, false, "test", "true", "/")
                             }
+                            val fact = assertNotNull(db.event(DynamicEventId.Exited(ref).encode())?.payload)
+                            assertNull(fact.ownerAgentId)
+                            assertEquals(7, assertIs<DynamicEventBody.TerminalExited>(fact.body).exitCode)
+                            assertTrue(db.deliveries(root).none { it.events.single() is StableTerminalExitedEvent })
+                        } finally {
+                            bridge.cancelAndJoin()
                         }
-                        val command = assertIs<TurnControl.Steer>(delivery.commands.single())
-                        assertEquals(resolved, command.sourceEventId)
-                        assertEquals(StableAskUserEvent(ask.askId, questions, answer), command.events.single())
-                        consumeChildInput(dependencies)
-                        assertEquals(setOf(resolved), storage.findCommittedSourceEventIds(setOf(resolved)))
+                    } finally {
+                        store.close()
+                        val commands = redis.connectStrings().async()
+                        val keys = commands.keys("$prefix:*").awaitRedisCancellable()
+                        if (keys.isNotEmpty()) commands.del(*keys.toTypedArray()).awaitRedisCancellable()
                     }
                 }
+            } finally {
+                hub.closeAndJoin()
             }
-        }
-    }
-
-    test("an archived root is unarchived by its answer or the first current-epoch submit or resume") {
-        withCompletedChild {
-            withSessions { sessions, _ ->
-                val rootStorage = PostgresAgentStorage.open(db, root)
-                val epoch = rootStorage.currentHead().revertClock
-                val ask = rootStorage.createAskUser(questions)
-                fun assertActive() {
-                    assertEquals(1, count("SELECT count(*) FROM agents WHERE agent_id = 1 AND session_type = 'Root.Active' AND archived_at IS NULL"))
-                }
-                fun assertArchived() {
-                    assertEquals(1, count("SELECT count(*) FROM agents WHERE agent_id = 1 AND session_type = 'Root.Archived' AND archived_at IS NOT NULL"))
-                }
-                assertTrue(assertNotNull(sessions.archiveSession(root)).changed)
-                rootStorage.answerAskUser(ask.askId, answer, expectedRevertClock = epoch)
-                assertActive()
-
-                suspend fun admit(command: TurnControl) = assertNotNull(sessions.admitInteractiveControl(root, command) {
-                    sessions.turnStore.enqueueControl(root, command)
-                })
-                for (kind in listOf("submit", "resume")) {
-                    fun command(id: String, target: RevertClock) = if (kind == "resume") TurnControl.Resume(id, target)
-                        else TurnControl.Steer(id, target, listOf(StableUserMessage(listOf(ContentItem.InputText(id)))))
-                    sessions.archiveSession(root)
-                    val stale = admit(command("stale-$kind", RevertClock(epoch.value - 1)))
-                    assertTrue(stale.firstAdmission)
-                    assertFalse(stale.unarchivedSession)
-                    assertArchived()
-                    val current = command(kind, epoch)
-                    assertTrue(admit(current).unarchivedSession)
-                    assertActive()
-                    assertTrue(assertNotNull(sessions.archiveSession(root)).changed)
-                    val duplicate = admit(current)
-                    assertEquals(ControlAdmission.AlreadyAccepted, duplicate.admission)
-                    assertFalse(duplicate.unarchivedSession)
-                    assertArchived()
-                }
-            }
-        }
+        } }
     }
 }
 
-val postgresCompletionWaitTest by testSuite(
-    testConfig = if (testDatabase == null) TestConfig.disable() else TestConfig,
-) {
-    test("stopped result is immediate; a running turn waits for the new commit despite legacy rows") {
-        withCompletedChild {
-            val original = assertIs<RegisterExternalWaitResult.ImmediateResult>(register()).outcome.completion(firstResult)
-            seedLegacyOccurrence()
-            val run = storage.beginTurn().second
-            assertEquals(0, count("SELECT count(*) FROM dynamic_events WHERE event_id = '$completed'"))
-            seedLegacyOccurrence()
-            val wait = assertIs<RegisterExternalWaitResult.Attached>(register())
-            assertNull(inspect(wait))
-            storage.commitIfAt(run.revertClock, run.turnClock, run.mainTrackIndex, listOf(StableResume()))
-            storage.commitIfAt(run.revertClock, run.turnClock, null, listOf(nextResult))
-            assertNotEquals(original, inspect(wait).completion(nextResult))
-            assertTrue(storage.stopTurn(run.turnClock))
-        }
-    }
+private val readOnlyUser = System.getenv("KODEX_TEST_PG_RO_USER")
 
-    test("only the current stop settles an unchanged completion and never repeats parent delivery") {
-        withCompletedChild {
-            val run = storage.beginTurn().second
-            val wait = assertIs<RegisterExternalWaitResult.Attached>(register())
-            val replacement = storage.beginTurn().second
-            assertFalse(db.settleAgentStop(child, run.turnClock))
-            assertNull(inspect(wait))
-            assertTrue(storage.stopTurn(replacement.turnClock))
-            assertFalse(storage.stopTurn(replacement.turnClock))
-            inspect(wait).completion(firstResult)
-            assertEquals(1, count("SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id = 1"))
-        }
-    }
-
-    test("watchdog recovers the original commit after GC without reviving the owner") {
-        withCompletedChild {
-            val original = assertIs<RegisterExternalWaitResult.ImmediateResult>(register()).outcome.completion(firstResult)
-            db.transaction {
-                exec("DELETE FROM pg_wakeup_outbox WHERE agent_id = 1")
-                collectExpiredEventsAndAwaitsInTx(PostgresAgentTransactions, pgClockTimestamp() + 2.days)
-            }
-            assertEquals(0, count("SELECT count(*) FROM dynamic_events WHERE event_id = '$original'"))
-            val run = storage.beginTurn().second
-            val wait = assertIs<RegisterExternalWaitResult.Attached>(register())
-            assertTrue(db.settleAgentStop(child, run.turnClock))
-            val event = assertIs<EventOutcome.Occurred>(inspect(wait))
-            assertEquals(original, event.completion(firstResult))
-            assertNull(event.ownerAgentId)
-            assertEquals(0, count("SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id = 1"))
-            assertEquals(0, count("SELECT count(*) FROM event_interests WHERE owner_agent_id = 1"))
-        }
-    }
-
-    test("parking on an await keeps completion pending until a later turn actually completes") {
-        withCompletedChild {
-            val run = storage.beginTurn().second
-            val wait = assertIs<RegisterExternalWaitResult.Attached>(register())
-            storage.commitIfAt(run.revertClock, run.turnClock, run.mainTrackIndex, listOf(StableResume()))
-            val intent = PendingAwaitIntent("park", arguments = AwaitEventArguments("Wait for input", 60))
-            storage.commitIfAt(
-                run.revertClock, run.turnClock, null, emptyList(), pendingDrafts = listOf(PendingToolDraft.Await(intent)),
+internal val postgresAgentSqlRoleTest by testSuite(testConfig = if (readOnlyUser == null) TestConfig.disable() else integrationConfig) {
+    test("SQL v3 role can execute all three public functions and cannot read private data or write") {
+        val role = checkNotNull(readOnlyUser)
+        val credentials = PostgresCredentials(role, System.getenv("KODEX_TEST_PG_RO_PASSWORD").orEmpty())
+        withAgentTree(readOnly = credentials) { db, _, root, _ ->
+            grantReadOnlySqlRole(db, role, enforceReadOnlyRole = false)
+            verifyReadOnlySqlRole(db, role)
+            val sql = PostgresBackendAgentSqlService(db, db.ioDispatcher)
+            assertEquals(3, sql.schema().queryModelVersion)
+            val result = sql.query(
+                """SELECT c.commit_type, c.part_index, c.payload->>'type', agent_history_frontier(c.agent_id),
+                    is_public_agent_commit(c.commit_type, c.payload), h.state_index
+                   FROM agent_commits c CROSS JOIN LATERAL agent_history_position(c.agent_id, c.commit_index) h
+                   WHERE c.agent_id = $root""",
             )
-            assertIs<AgentState.AwaitPending>(db.transaction { (connection.connection as Connection).readAgentState(child) })
-            assertTrue(storage.stopTurn(run.turnClock))
-            assertNull(inspect(wait))
-            val next = storage.beginTurn().second
-            storage.commitIfAt(next.revertClock, next.turnClock, next.mainTrackIndex, listOf(UnstableSnapshot(emptyList())))
-            storage.commitIfAt(next.revertClock, next.turnClock, null, listOf(nextResult))
-            inspect(wait).completion(nextResult)
-            assertTrue(storage.stopTurn(next.turnClock))
+            assertNull(result.error)
+            assertTrue(assertNotNull(result.rows).isNotEmpty())
+            assertNull(sql.query("SELECT * FROM agent_timeline_preview_view LIMIT 1").error)
+            assertNotNull(sql.query("SELECT * FROM pending_events").error)
+            assertNotNull(sql.query("DELETE FROM agents WHERE false").error)
         }
     }
 }

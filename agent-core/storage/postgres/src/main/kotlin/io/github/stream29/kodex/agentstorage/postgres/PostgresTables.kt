@@ -32,7 +32,7 @@ public object AgentsTable : Table("agents") {
     public val archivedAt: Column<Instant?> = instantWithTimeZone("archived_at").nullable()
     public val parentAgentId: Column<Int?> =
         integer("parent_agent_id").references(agentId, onDelete = ReferenceOption.CASCADE).nullable()
-    public val revertClock: Column<Long> = long("revert_clock").default(1L)
+    public val revertClock: Column<Long> = long("revert_clock").default(0L)
     public val askClock: Column<Long> = long("ask_clock").default(0L)
     public val terminalSessionClock: Column<Long> = long("terminal_session_clock").default(0L)
     public val turnClock: Column<Long> = long("turn_clock").default(0L)
@@ -48,11 +48,11 @@ public object AgentCommitsTable : Table("agent_commits") {
     public val id: Column<Long> = long("id").autoIncrement()
     public val agentId: Column<Int> =
         integer("agent_id").references(AgentsTable.agentId, onDelete = ReferenceOption.CASCADE)
-    public val commitIndex: Column<Int> = integer("commit_index")
-    public val ordinal: Column<Int> = integer("ordinal").default(0)
-    public val type: Column<String> = text("type")
+    public val commitIndex: Column<Long> = long("commit_index")
+    public val partIndex: Column<Int> = integer("part_index").default(0)
+    public val commitType: Column<String> = text("commit_type")
     public val createdAt: Column<Instant> = instantWithTimeZone("created_at")
-    public val payloadJson: Column<String> = text("payload_json").withDefinition("COMPRESSION lz4")
+    public val payload: Column<String> = registerColumn("payload", io.github.stream29.kodex.eventbus.postgres.RawJsonbColumnType())
     public val sourceEventId: Column<String?> = text("source_event_id").nullable()
 
     override val primaryKey: PrimaryKey = PrimaryKey(id)

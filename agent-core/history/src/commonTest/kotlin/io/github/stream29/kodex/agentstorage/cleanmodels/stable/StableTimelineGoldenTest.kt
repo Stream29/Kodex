@@ -7,13 +7,13 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlin.test.assertEquals
 
 private val indexGoldenInputs = listOf(
-    """{"type":"event_ask_user","ask_id":1,"arguments":{"questions":[{"id":"q1","header":"Scope","question":"Continue?","isOther":false,"isSecret":false,"isMultiSelect":false}]},"response":{"answers":{"q1":{"answers":["yes"]}}}}""",
-    """{"type":"plan_update","call_id":"plan","arguments":{"explanation":"Current","plan":[{"step":"Verify","status":"in_progress"}]},"result":{"type":"success"}}""",
-    """{"type":"acp_plan_update","arguments":{"explanation":"Current","plan":[{"step":"Verify","status":"in_progress"}]}}""",
-    """{"type":"user_message","content":[{"type":"input_text","text":"Synthetic"}]}""",
-    """{"type":"context_compaction","encrypted_content":"synthetic","retained_items":[]}""",
-    """{"type":"summary_compaction","summary":"Compacted summary","retained_items":[]}""",
-    """{"type":"error","abort_reason":"cancelled","model_visible":true,"message":"User cancelled"}""",
+    """{"type":"IndexEvent.Steer.AskUserAnswered","ask_id":1,"arguments":{"questions":[{"id":"q1","header":"Scope","question":"Continue?","isOther":false,"isSecret":false,"isMultiSelect":false}]},"response":{"answers":{"q1":{"answers":["yes"]}}}}""",
+    """{"type":"Work.CompletedTool.LegacyPlanUpdate","call_id":"plan","arguments":{"explanation":"Current","plan":[{"step":"Verify","status":"in_progress"}]},"result":{"type":"success"}}""",
+    """{"type":"IndexEvent.NoSteer.PlanUpdate","arguments":{"explanation":"Current","plan":[{"step":"Verify","status":"in_progress"}]}}""",
+    """{"type":"IndexEvent.Steer.UserMessage","content":[{"type":"input_text","text":"Synthetic"}]}""",
+    """{"type":"CompactionPoint.Native","encrypted_content":"synthetic","retained_items":[]}""",
+    """{"type":"CompactionPoint.Summary","summary":"Compacted summary","retained_items":[]}""",
+    """{"type":"IndexEvent.Steer.TurnAborted","abort_reason":"cancelled","message":"User cancelled"}""",
 )
 
 private val retainedProjectionGoldens = listOf(
@@ -27,10 +27,10 @@ val stableTimelineGoldenTest by testSuite {
     test("index and retained serializers agree") {
         var retainedIndex = 0
         for (source in indexGoldenInputs) {
-            val event = OpenAiJsonCodec.decodeFromString(IndexCommit.serializer(), source)
-            val canonical = OpenAiJsonCodec.encodeToJsonElement(IndexCommit.serializer(), event)
+            val event = OpenAiJsonCodec.decodeFromString(AgentCommit.serializer(), source)
+            val canonical = OpenAiJsonCodec.encodeToJsonElement(AgentCommit.serializer(), event)
             assertEquals(OpenAiJsonCodec.parseToJsonElement(source), canonical)
-            assertEquals(event, OpenAiJsonCodec.decodeFromJsonElement(IndexCommit.serializer(), canonical))
+            assertEquals(event, OpenAiJsonCodec.decodeFromJsonElement(AgentCommit.serializer(), canonical))
             if (event is CompactionRetainedItem) {
                 assertEquals(canonical, OpenAiJsonCodec.encodeToJsonElement(CompactionRetainedItem.serializer(), event))
                 val projection = OpenAiJsonCodec.encodeToString(
@@ -47,11 +47,11 @@ val stableTimelineGoldenTest by testSuite {
 
     test("work timeline serialization") {
         for (source in listOf(
-            """{"type":"fallback_json_tool","call_id":"tool","name":"fixture","arguments":{},"result":"OK","success":true}""",
-            """{"type":"acp_tool_call","tool_call_id":"acp_1","title":"Read file","kind":"read","status":"completed","summary":"Read README"}""",
-            """{"type":"read_media_tool_event","call_id":"media","arguments":{"path":"/tmp/image.png","detail":"original"},"result":{"type":"success","output":{"image_url":"data:image/png;base64,aW1hZ2U=","detail":"original"}}}""",
-            """{"type":"spawn_terminal_tool_event","call_id":"command","arguments":{"cmd":"echo synthetic","name":"Check synthetic output","timeout":10,"notify_on_exit":true,"max_output_tokens":10000},"result":{"type":"failure","message":"Synthetic failure"}}""",
-            """{"type":"spawn_terminal_tool_event","call_id":"command","arguments":{"cmd":"echo ok","name":"Run synthetic command","timeout":0,"notify_on_exit":false,"max_output_tokens":10000},"result":{"type":"output","value":{"chunk_id":"chunk","wall_time_seconds":0.5,"exit_code":0,"original_token_count":1,"output":"OK"}}}""",
+            """{"type":"Work.CompletedTool.FallbackJsonTool","call_id":"tool","name":"fixture","arguments":{},"result":"OK","success":true}""",
+            """{"type":"Work.CompletedTool.AcpToolCall","tool_call_id":"acp_1","title":"Read file","kind":"read","status":"completed","summary":"Read README"}""",
+            """{"type":"Work.CompletedTool.ReadMedia","call_id":"media","arguments":{"path":"/tmp/image.png","detail":"original"},"result":{"type":"success","output":{"image_url":"data:image/png;base64,aW1hZ2U=","detail":"original"}}}""",
+            """{"type":"Work.CompletedTool.SpawnTerminal","call_id":"command","arguments":{"cmd":"echo synthetic","name":"Check synthetic output","timeout":10,"notify_on_exit":true,"max_output_tokens":10000},"result":{"type":"failure","message":"Synthetic failure"}}""",
+            """{"type":"Work.CompletedTool.SpawnTerminal","call_id":"command","arguments":{"cmd":"echo ok","name":"Run synthetic command","timeout":0,"notify_on_exit":false,"max_output_tokens":10000},"result":{"type":"output","value":{"chunk_id":"chunk","wall_time_seconds":0.5,"exit_code":0,"original_token_count":1,"output":"OK"}}}""",
         )) {
             val event = OpenAiJsonCodec.decodeFromString(WorkCommit.serializer(), source)
             val canonical = OpenAiJsonCodec.encodeToJsonElement(WorkCommit.serializer(), event)

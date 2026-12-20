@@ -6,8 +6,7 @@ import io.github.stream29.kodex.provider.AgentProviderFailed
 
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
-import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
-import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
+import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
 import io.github.stream29.kodex.agentstorage.contract.InvalidHistoryBoundaryException
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
@@ -26,7 +25,6 @@ import io.github.stream29.kodex.agentsession.SessionOperations
 import io.github.stream29.kodex.agentsession.AskOperations
 import io.github.stream29.kodex.agentsession.AgentHistoryBoundaryInvalid
 import io.github.stream29.kodex.agentsession.AgentOperationRejected
-import io.github.stream29.kodex.agentsession.AgentPendingClearPartiallyCommitted
 import io.github.stream29.kodex.agentsession.AgentProviderUnavailable
 import io.github.stream29.kodex.agentsession.AgentTurnBusy
 import io.github.stream29.kodex.agentsession.AgentWorkingDirectoryInvalid
@@ -63,7 +61,6 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     agentUnary(S.compact) { p, b -> agent.compact(p.agentId, b) }
     agentUnary(S.switchLlm) { p, b -> agent.switchLlm(p.agentId, b) }
     agentUnary(S.revertTo) { p, b -> agent.revertTo(p.agentId, b) }
-    agentUnary(S.clearPending) { p, b -> agent.clearPending(p.agentId, b) }
     agentUnary(S.stop) { p, b -> agent.stop(p.agentId, b) }
 
     agentUnary(A.renameAgent) { p, b -> sessions.renameAgent(p.agentId, b.name) }
@@ -113,12 +110,10 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): 
         is AgentOperationRejected -> this.code to BusinessEffect.NotApplied
         is AskAnswerRejected -> when {
             alreadyAnswered -> ASK_ALREADY_ANSWERED
-            alreadyCancelled -> ASK_ALREADY_CANCELLED
-            else -> ASK_NOT_FOUND
+            else -> ASK_UNAVAILABLE
         } to BusinessEffect.NotApplied
-        is AskUserEntryNotFound -> ASK_NOT_FOUND to BusinessEffect.NotApplied
+        is AskUserUnavailable -> ASK_UNAVAILABLE to BusinessEffect.NotApplied
         is AskUserAlreadyAnswered -> ASK_ALREADY_ANSWERED to BusinessEffect.NotApplied
-        is AskUserAlreadyCancelled -> ASK_ALREADY_CANCELLED to BusinessEffect.NotApplied
         is DynamicEventException -> if (this.code == DynamicEventErrorCode.GenerationExhausted) {
             GENERATION_EXHAUSTED to BusinessEffect.NotApplied
         } else {
@@ -135,7 +130,6 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): 
         is AgentProviderUnavailable -> PROVIDER_UNAVAILABLE to null
         is AgentProviderFailed, is OpenAiResponseResultException -> PROVIDER_FAILED to null
         is AgentRunFailureReported -> AGENT_RUN_FAILURE_REPORTED to BusinessEffect.Accepted
-        is AgentPendingClearPartiallyCommitted -> return BusinessRejected(INTERNAL, BusinessEffect.Partial, cause = this)
         else -> return this
     }
     return if (code in allowed || code == INVALID_REQUEST || code == UNAVAILABLE || code == GENERATION_EXHAUSTED) {

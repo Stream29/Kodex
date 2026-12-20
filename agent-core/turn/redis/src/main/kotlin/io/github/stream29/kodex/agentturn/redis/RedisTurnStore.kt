@@ -9,15 +9,9 @@ import io.github.stream29.kodex.utils.redis.RedisTlsConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.redactRedisUri
+import kotlinx.coroutines.flow.Flow
 
 private const val DEFAULT_DEDUP_TTL_MS: Long = 86_400_000L
-
-/** Summary of retired v8 completion-cleanup `ClearPending` entries drained during v8 -> v9 cutover. */
-public data class LegacyCompletionClearPendingDrainResult(
-    public val scannedControlsKeys: Int,
-    public val modifiedControlsKeys: Int,
-    public val removedCommands: Int,
-)
 
 /** Explicit result algebra for an atomic, lease-fenced batch append to a Redis display stream. */
 public sealed interface RedisTurnStreamAppendResult {
@@ -41,19 +35,10 @@ public sealed interface RedisTurnStreamAppendResult {
  * Redis-backed [TurnStore]. The lease and FIFO format requires a drained old namespace at cutover.
  */
 public interface RedisTurnStoreHandle : TurnStore, TimelineHeadBus {
+    public override fun headInvalidations(agentId: AgentId): Flow<Unit>
+
     /** Best-effort cleanup only after durable deletion. Watchdog remains the crash fallback. */
     public suspend fun clearDeletedAgentWork(agentId: AgentId)
-
-    /**
-     * Drains retired v8 completion-cleanup `ClearPending` entries (`type == "clear_pending"` and JSON
-     * boolean `from_completion == true`) from `<prefix>:{*}:controls` lists during v8 -> v9 cutover.
-     * Increments `<prefix>:{<agentId>}:controls_ver` and publishes a controls invalidation only for
-     * keys where at least one entry was removed. Preserves user `ClearPending` entries, remaining queue
-     * order, legacy unscoped `admission:*` keys, and Watchdog keys.
-     */
-    public suspend fun drainLegacyCompletionClearPending(
-        batchSize: Long = 200L,
-    ): LegacyCompletionClearPendingDrainResult
 
     /**
      * Atomically verifies lease ownership (`ownedTurn`, non-cancelling, `request_llm` phase, matching
@@ -180,20 +165,4 @@ public fun RedisTurnStore(
         dedupTtlMs = dedupTtlMs,
         nowMs = nowMs,
     )
-}
-
-/**
- * Standalone v8 -> v9 maintenance primitive that drains retired completion-cleanup `ClearPending`
- * entries (`type == "clear_pending"` and JSON boolean `from_completion == true`) from all
- * `<keyPrefix>:{<agentId>}:controls` lists without requiring a live [RedisTurnStoreHandle].
- */
-public suspend fun drainLegacyCompletionClearPending(
-    client: SharedRedisClient,
-    keyPrefix: String = "kodex:turn",
-    batchSize: Long = 200L,
-): LegacyCompletionClearPendingDrainResult {
-    require(keyPrefix.trimEnd(':').isNotBlank()) { "Redis keyPrefix must not be blank." }
-    require(batchSize > 0L) { "batchSize must be positive, got $batchSize." }
-    val keys = RedisTurnKeys(keyPrefix)
-    return drainLegacyCompletionClearPendingOnConnection(client.connectStrings(), keys, batchSize)
 }

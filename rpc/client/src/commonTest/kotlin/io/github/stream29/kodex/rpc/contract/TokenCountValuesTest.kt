@@ -43,19 +43,18 @@ val tokenCountValuesTest by testSuite {
             ),
         )
         val entries = listOf(
-            0 to LlmRequestMeta.Usage(0),
-            2 to LlmRequestMeta.Initialization(0),
-            7 to LlmRequestMeta.Compaction(10),
-            11 to response,
+            1L to LlmRequestMeta.Usage(10),
+            9_007_199_254_740_993L to response,
         )
-        val serializer = ListSerializer(PairSerializer(Int.serializer(), LlmRequestMeta.serializer()))
+        val serializer = ListSerializer(PairSerializer(Long.serializer(), LlmRequestMeta.serializer()))
         assertEquals(entries, Json.decodeFromString(serializer, Json.encodeToString(serializer, entries)))
     }
 
     test("missing details remain distinct from reported zero and false") {
         val missing = assertIs<LlmRequestMeta.Response>(
-            Json.decodeFromString<LlmRequestMeta>(
-                """{"type":"llm_request_meta_response","total_tokens":0,"elapsed_ns":1000000,"output_tokens":0}""",
+            Json.decodeFromString(
+                LlmRequestMeta.serializer(),
+                """{"type":"Log.ProviderRequest.Response","total_tokens":0,"elapsed_ns":1000000,"output_tokens":0}""",
             ),
         )
         val reported = missing.copy(
@@ -66,7 +65,7 @@ val tokenCountValuesTest by testSuite {
         assertNotEquals<LlmRequestMeta>(missing, reported)
         assertEquals<LlmRequestMeta>(
             reported,
-            Json.decodeFromString<LlmRequestMeta>(Json.encodeToString<LlmRequestMeta>(reported)),
+            Json.decodeFromString(LlmRequestMeta.serializer(), Json.encodeToString(LlmRequestMeta.serializer(), reported)),
         )
     }
 }

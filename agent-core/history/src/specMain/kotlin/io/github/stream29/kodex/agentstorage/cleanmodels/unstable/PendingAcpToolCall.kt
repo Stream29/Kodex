@@ -6,7 +6,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 
 /**
- * In-flight external ACP tool call tracked in [io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot].
+ * In-flight external ACP tool call tracked in [io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot.PendingTools].
  *
  * Intentionally implements [PendingRecord] directly rather than [PendingToolCall],
  * because ACP tool calls are executed remotely by the ACP bridge rather than locally

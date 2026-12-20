@@ -12,10 +12,9 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.utils.shellclient.LoweredShellLaunch
 
-public data class PreparedTerminalSpawn(
+public data class AllocatedTerminalRef(
     public val ref: EnvironmentTerminalRef,
     public val rootAgentId: AgentId?,
-    public val prepareDeadlineEpochMs: Long,
 )
 
 public fun interface TerminalShellPort {
@@ -41,16 +40,7 @@ public interface TerminalEnvironmentPort {
 }
 
 public interface TerminalEventPort {
-    /** Allocate the reference, prepare Exited and register owner interest atomically. */
-    public suspend fun prepare(
-        environmentId: EnvironmentId,
-        owner: AgentId?,
-        notifyOnExit: Boolean,
-        ticket: String,
-    ): PreparedTerminalSpawn
-    public suspend fun confirm(ref: EnvironmentTerminalRef, ticket: String): Boolean
-    public suspend fun retire(ref: EnvironmentTerminalRef, ticket: String, reason: String): Boolean
+    public suspend fun allocateRef(owner: AgentId?): AllocatedTerminalRef
     public suspend fun awaitExit(ref: EnvironmentTerminalRef, timeoutSeconds: Long): TerminalLifecycle
-    /** False means the ticket mismatched; never clear provenance in that case. */
     public suspend fun publish(event: TerminalOutboxEvent): Boolean
 }

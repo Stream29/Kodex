@@ -1,31 +1,34 @@
 package io.github.stream29.kodex.agentsession
 
+import kotlinx.coroutines.flow.*
+
 import io.github.stream29.kodex.agentsession.contract.AskUserApplicationService
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
-import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
-import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
+import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
+import io.github.stream29.kodex.agentstorage.contract.DynamicEventAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
-import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 public data class BackendAskReceipt(
     public val agentId: AgentId,
@@ -33,7 +36,16 @@ public data class BackendAskReceipt(
     public val epoch: RevertClock,
 )
 
-/** Concrete parallel-track AskUser service; persists answers and publishes head updates via [TimelineHeadBus]. */
+/** The transactional event store enqueues its own heads. Local stores have no repository callback. */
+internal suspend fun TimelineHeadBus.notifyLocalWrite(
+    agentId: AgentId,
+    storage: MutableKodexAgentStorage,
+    previous: TimelineHead? = null,
+) {
+    if (storage is DynamicEventAgentStorage) return
+    if (previous == null || storage.currentHead() != previous) publishDurableHead(agentId, storage)
+}
+
 public class AskOperations(
     private val sessions: SessionApplicationService,
     private val headBus: TimelineHeadBus,
@@ -67,6 +79,7 @@ public class AskOperations(
         val storage = access.mutableStorage(agentId)
         val head = storage.currentHead()
         val (entry, result) = create(storage, head.revertClock)
+        headBus.notifyLocalWrite(agentId, storage, head)
         if (record.parentAgentId == null && entry.isPending) {
             try {
                 onNotification(Notification.AskUserCreated(record.rootAgentId, entry, agentId))
@@ -95,15 +108,27 @@ public class AskOperations(
         }
 
     /** A settled question can survive a revert; observe the epoch in which it actually resolved. */
-    public suspend fun <T> awaitAskUserAnswer(
+    public suspend fun awaitAskUserAnswer(
         agentId: AgentId,
         askId: AskId,
-        awaitResolution: suspend (RevertClock) -> T,
-    ): T {
-        val (entry, epoch) = readAskUserAtCurrentEpoch(agentId, askId)
-            ?: throw AgentOperationRejected(BusinessErrorCode.ASK_NOT_FOUND, "Question not found.")
-        return awaitResolution(entry.answer?.resolvedEpoch ?: entry.cancelled?.resolvedEpoch ?: epoch)
+        epoch: RevertClock,
+        reconcileInterval: Duration = 30.seconds,
+    ): AskUserEntry {
+        suspend fun current(): AskUserEntry? {
+            val (entries, clock) = readEntries(agentId)
+            if (clock != epoch) unavailable()
+            return (entries.firstOrNull { it.askId == askId } ?: unavailable()).takeUnless { it.isPending }
+        }
+        val (_, currentEpoch) = readAskUserAtCurrentEpoch(agentId, askId) ?: unavailable()
+        if (currentEpoch != epoch) unavailable()
+        return headBus.headInvalidations(agentId)
+            .withPeriodicReconcile(reconcileInterval)
+            .mapNotNull { current() }
+            .first()
     }
+
+    private fun unavailable(): Nothing =
+        throw AgentOperationRejected(BusinessErrorCode.ASK_UNAVAILABLE, "Question unavailable.")
 
     public suspend fun listAskUsers(agentId: AgentId?): List<BackendAskReceipt> = mapRevertMismatch {
         val caller = verifiedCaller()
@@ -146,14 +171,12 @@ public class AskOperations(
         val storage = access.mutableStorage(agentId)
         val answered = try {
             storage.answerAskUser(askId, response, clock.now(), expectedRevertClock = expectedRevertClock)
-        } catch (_: AskUserEntryNotFound) {
-            throw AskAnswerRejected(alreadyAnswered = false)
+        } catch (_: AskUserUnavailable) {
+            unavailable()
         } catch (_: AskUserAlreadyAnswered) {
-            throw AskAnswerRejected(alreadyAnswered = true)
-        } catch (cancelled: AskUserAlreadyCancelled) {
-            throw AskAnswerRejected(alreadyAnswered = false, alreadyCancelled = true).apply { initCause(cancelled) }
+            throw AgentOperationRejected(BusinessErrorCode.ASK_ALREADY_ANSWERED, "Question already answered.")
         }
-        headBus.publishDurableHead(agentId, storage)
+        headBus.notifyLocalWrite(agentId, storage)
         answered
     }
 
@@ -164,17 +187,14 @@ public class AskOperations(
         response: RequestUserInputResponse,
     ): AskUserEntry = answer(agentId, askId, response, expectedEpoch)
 
-    public suspend fun cancelAskUser(
-        agentId: AgentId,
-        askId: AskId,
-        reason: AskUserCancellationReason,
-        expectedRevertClock: RevertClock,
-    ): AskUserEntry? {
-        val storage = access.mutableStorage(agentId)
-        return withContext(NonCancellable) {
-            mapRevertMismatch {
-                storage.cancelAskUser(askId, reason, expectedRevertClock = expectedRevertClock)
-                    ?.also { headBus.publishDurableHead(agentId, storage) }
+    public suspend fun disconnectSynchronousAsk(agentId: AgentId, askId: AskId, epoch: RevertClock) {
+        withContext(NonCancellable) {
+            val storage = access.mutableStorage(agentId)
+            val snapshot = storage.currentHead()
+            if (snapshot.revertClock == epoch && storage.readEntriesThrough(snapshot.headIndex, epoch).any {
+                    it.askId == askId && it.deliveryMode == AskUserDeliveryMode.SynchronousCli && it.isPending
+                } && storage.removePendingAskUser(askId, epoch, clock.now())) {
+                headBus.notifyLocalWrite(agentId, storage)
             }
         }
     }
@@ -185,10 +205,10 @@ public class AskOperations(
             storage.readEntriesThrough(head.headIndex, head.revertClock) to head.revertClock
         } ?: throw AgentNotFound()
 
-    private suspend fun KodexAgentStorage.readEntriesThrough(headIndex: Int, epoch: RevertClock): List<AskUserEntry> {
+    private suspend fun KodexAgentStorage.readEntriesThrough(headIndex: Long, epoch: RevertClock): List<AskUserEntry> {
         val snapshot = getLastCommitsIn(
-            0..headIndex,
-            AgentCommitType.AskUserTypes,
+            1L..headIndex,
+            setOf(CommitType.SnapshotAskUser),
             limit = 1,
             expectedRevertClock = epoch,
         ).lastOrNull()?.commit as? AskUserSnapshot

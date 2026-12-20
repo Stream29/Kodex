@@ -1,20 +1,20 @@
 package io.github.stream29.kodex.acp.backend
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstate.contract.switchCommits
+import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
-import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
-import io.github.stream29.kodex.agentstate.contract.SwitchReplaySelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.openai.MessagePhase
-import io.github.stream29.kodex.openai.OpenAiModelId
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -22,8 +22,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.test.assertNull
 import kotlin.test.assertIs
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpPlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
@@ -40,11 +39,10 @@ class AcpSwitchCodecTest {
             {"content":"one","status":"running"},{"step":"two","status":"in_progress"},
             {"title":"three","status":"SKIPPED"},{"content":"four","status":"failed"}
         ]}""").toNativeTodoCommitOrNull())
-        assertTrue(note.acpNative)
         assertEquals("Update todo\nthree: skipped\nfour: failed", note.message)
         assertEquals(listOf(StepStatus.InProgress, StepStatus.InProgress, StepStatus.Completed, StepStatus.Completed),
             note.todo?.map { it.status })
-        assertEquals(StableMessageCommit("reset", todo = emptyList(), acpNative = true),
+        assertEquals(IndexEvent.NoSteer.ProgressNote("reset", todo = emptyList()),
             frame("""{"explanation":"reset","steps":[]}""").toNativeTodoCommitOrNull())
         for (bad in listOf("null", "{}", """{"step":" "}""", """{"step":"bad","status":42}""",
             """{"step":"bad","status":"unknown"}""")) {
@@ -71,7 +69,7 @@ class AcpSwitchCodecTest {
 
     @Test
     fun nativeToolFramesCacheUntilSuccessAndNeverApplyFailedOrMalformedUpdates() = runTest {
-        val outputs = mutableListOf<StableMessageCommit>()
+        val outputs = mutableListOf<IndexEvent.NoSteer.ProgressNote>()
         var cached: JsonObject? = null
         suspend fun receive(frame: JsonObject, status: String): Boolean {
             val merged = JsonObject(cached.orEmpty() + frame)
@@ -113,47 +111,37 @@ class AcpSwitchCodecTest {
 
     @Test
     fun summaryKeepsClearSeparateFromOldPlans() {
-        val old = StableAcpPlanUpdate(UpdatePlanArgs(plan = listOf(PlanItemArg("obsolete", StepStatus.Pending))))
-        val clear = StableMessageCommit("clear", todo = emptyList(), acpNative = true)
+        val old = IndexEvent.NoSteer.PlanUpdate(UpdatePlanArgs(plan = listOf(PlanItemArg("obsolete", StepStatus.Pending))))
+        val clear = IndexEvent.NoSteer.ProgressNote("clear", todo = emptyList())
         val summary = AcpSwitchCodec.summaryCheckpoint(listOf(
-            StableContextCompaction(encryptedContent = "native", retainedItems = listOf(old)), old, clear, user("keep"),
+            CompactionPoint.Native(encryptedContent = "native", retainedItems = listOf(old)), old, clear, user("keep"),
         ), listOf(clear))
         assertEquals("User: keep", summary.summary)
         assertEquals(listOf(clear), summary.retainedItems)
     }
 
     @Test
-    fun switchCodecOnlyReusesAnAcpCursorMatchingTheTargetBinding() = runTest {
+    fun switchCodecOnlyReusesAnAcpCursorMatchingTheTargetBinding() {
         val source = acpSettings()
-        val cursor = ContinuationCursor.Acp("acp", source.cwd, "ext-current")
-        val target = SwitchLlmRequest(source.cwd, AgentProviderConfig.Acp("acp", mapOf("model" to "new")))
-        assertTrue(AcpSwitchCodec.canReuseContinuation(source, cursor, target))
-        assertFalse(AcpSwitchCodec.canReuseContinuation(source.copy(cwd = source.cwd.copy(path = "/unrelated")), cursor, target))
-        assertFalse(AcpSwitchCodec.canReuseContinuation(source, cursor, target.copy(providerConfig = AgentProviderConfig.Acp("different"))))
-        assertFalse(AcpSwitchCodec.canReuseContinuation(source, cursor, target.copy(cwd = source.cwd.copy(path = "/different"))))
-        assertFalse(AcpSwitchCodec.canReuseContinuation(source, cursor, target.copy(cwd = source.cwd.copy(environmentId = "different"))))
-
-        val responses = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("other"))
-        assertFalse(AcpSwitchCodec.canReuseContinuation(source, cursor, target.copy(providerConfig = responses)))
-        assertFalse(AcpSwitchCodec.canReuseContinuation(
-            source.copy(runner = AgentRunnerSettings.fresh(responses)),
-            ContinuationCursor.Responses("test-provider", OpenAiModelId("other"), source.cwd, previousResponseId = "resp-old"),
-            target,
-        ))
+        val id = (source.runner as AgentRunnerSettings.Acp).providerConfig.clientConfigId
+        val cursor = Continuation.Acp(id, source.cwd, "external", 8L)
+        assertTrue(AcpSwitchCodec.canReuseContinuation(source, cursor, source))
+        val target = source.copy(cwd = source.cwd.copy(path = "/elsewhere"))
+        assertFalse(AcpSwitchCodec.canReuseContinuation(source, cursor, target))
+        val batch = AcpSwitchCodec.switchCommits(source, target, emptyList(), HistoryPosition(10L, 1), cursor, true)
+        assertEquals(listOf(target, Continuation.Invalid("switch_llm", 8L), Resume()), batch)
     }
 
     @Test
-    fun switchCodecAcceptsOpaqueAndLongHistoryWithoutCompaction() = runTest {
-        val source = acpSettings()
-        val target = SwitchLlmRequest(source.cwd.copy(path = "/new-target"), AgentProviderConfig.Acp("acp"))
-        val user = user("Keep the requirements")
-        val opaque = StableContextCompaction(encryptedContent = "source-only", retainedItems = listOf(user))
-        val observedTool = StableAcpToolCall("remote", "Check status", status = "completed")
-        val window = listOf(opaque, observedTool)
-        val targetSettings = KodexAgentSettings(cwd = target.cwd, runner = AgentRunnerSettings.fresh(target.providerConfig))
-        for (history in listOf(listOf(user, assistant("Plain reply")), window, listOf(user("x".repeat(20_000))))) {
-            assertEquals(false, (AcpSwitchCodec.validateReplay(SwitchReplayInput(history), target, targetSettings, nativeCheckpointProviderId = "source") as SwitchReplaySelection).continuationReused)
-        }
+    fun coldStartIsBoundedAndIncludesAllWorkEvents() = runTest {
+        val storage = InMemoryKodexAgentStorage(acpSettings())
+        val (_, start) = storage.beginTurn()
+        val index = storage.commitIfAt(start.revertClock, start.turnClock, start.mainTrackIndex,
+            listOf(assistant("answer"), Continuation.Invalid("switch_llm", 1L)))
+        val inbound = listOf(Work.Event.DynamicEventObserved("signal", "observed"), Work.Event.AwaitTimedOut())
+        storage.commitIfAt(start.revertClock, start.turnClock, index, inbound)
+        assertEquals(index, storage.acpHistoryUpperBound(storage.currentMainTrackFrontier()))
+        assertEquals(2, formatSteerAsPromptParts(inbound).size)
     }
 }
 
@@ -163,4 +151,4 @@ private fun acpSettings() = KodexAgentSettings(
 )
 private fun user(text: String) = StableUserMessage(listOf(ContentItem.InputText(text)))
 
-private fun assistant(text: String) = StableAssistantMessage(listOf(ContentItem.OutputText(text)), phase = MessagePhase.FinalAnswer)
+private fun assistant(text: String) = AssistantMessage.Final(listOf(ContentItem.OutputText(text)), phase = MessagePhase.FinalAnswer)

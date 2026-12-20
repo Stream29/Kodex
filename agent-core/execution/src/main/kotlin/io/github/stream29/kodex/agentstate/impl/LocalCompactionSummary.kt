@@ -1,20 +1,17 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.position
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
@@ -65,38 +62,25 @@ private val summaryOverhead = estimateLocalSummaryTokens(emptyList())
  */
 public suspend fun readPlaintextCommitsForHandoff(
     storage: KodexAgentStorage,
-    atIndex: Int,
+    atIndex: Long,
 ): List<AgentCommit> {
-    if (atIndex < 0) return emptyList()
+    if (atIndex <= 0L) return emptyList()
     return readPlaintextCommitsForHandoff(storage, atIndex, storage.currentHead().revertClock)
 }
 
 internal suspend fun readPlaintextCommitsForHandoff(
     storage: KodexAgentStorage,
-    atIndex: Int,
+    atIndex: Long,
     expectedRevertClock: RevertClock,
 ): List<AgentCommit> {
-    if (atIndex < 0) return emptyList()
-    val activeWindow = storage.activeMessageWindowAt(atIndex, expectedRevertClock)
-    if (activeWindow.none { it is StableContextCompaction ||
-            it is StableSummaryCompaction && it.handoff?.readHistory == true }) return activeWindow
-    var end = atIndex
-    while (end >= 0) {
-        val point = storage.getLastCommitsIn(
-            0..end, setOf(AgentCommitType.SummaryCompaction), 1, expectedRevertClock,
-        ).lastOrNull() ?: break
-        val summary = point.commit as StableSummaryCompaction
-        if (summary.handoff?.readHistory != true) {
-            val through = summary.handoff?.through ?: point.position
-            val suffix = storage.getCommitsIn(through.index..atIndex, AgentCommitType.CleanEventTypes, expectedRevertClock)
-            return listOf(summary) + suffix.mapNotNull { row ->
-                row.commit.takeIf { row.position > through && it !is CompactionCheckpoint }
-            }
-        }
-        end = point.index - 1
+    if (atIndex <= 0L) return emptyList()
+    val window = storage.modelWindowAt(atIndex, expectedRevertClock)
+    if (window.firstOrNull()?.commit !is CompactionPoint.Native && window.firstOrNull()?.commit !is CompactionPoint.Handoff) {
+        return window.map { it.commit }
     }
-    return storage.getCommitsIn(0..atIndex, AgentCommitType.CleanEventTypes, expectedRevertClock)
-        .mapNotNull { it.commit.takeUnless { item -> item is CompactionCheckpoint } }
+    val rows = storage.getCommitsIn(1L..atIndex, CommitType.IndexCommitTypes + CommitType.WorkCommitTypes, expectedRevertClock)
+    val start = rows.indexOfLast { it.commit is CompactionPoint.Summary }.coerceAtLeast(0)
+    return rows.drop(start).map { it.commit }.filterNot { it is CompactionPoint.Native || it is CompactionPoint.Handoff }
 }
 
 /**
@@ -114,12 +98,12 @@ public fun projectPlaintextHistoryForCompaction(
 /** The selector carries progress separately; do not let a summary model restate stale snapshots. */
 internal fun List<AgentCommit>.withoutStructuredProgress(): List<AgentCommit> = mapNotNull { commit ->
     when (commit) {
-        is PlanCommit, is StableMessageCommit, is StableSwitchHandoff -> null
-        is StableSummaryCompaction -> commit.copy(retainedItems = commit.retainedItems.filterNot {
-            it is StableMessageCommit || it is PlanCommit
+        is IndexEvent.NoSteer.PlanUpdate, is IndexEvent.NoSteer.ProgressNote -> null
+        is CompactionPoint.Summary -> commit.copy(retainedItems = commit.retainedItems.filterNot {
+            it is IndexEvent.NoSteer.ProgressNote || it is IndexEvent.NoSteer.PlanUpdate
         })
-        is StableContextCompaction -> commit.copy(retainedItems = commit.retainedItems.filterNot {
-            it is StableMessageCommit || it is PlanCommit
+        is CompactionPoint.Native -> commit.copy(retainedItems = commit.retainedItems.filterNot {
+            it is IndexEvent.NoSteer.ProgressNote || it is IndexEvent.NoSteer.PlanUpdate
         })
         else -> commit
     }
@@ -133,11 +117,11 @@ public fun buildDeterministicPlaintextSummary(commits: List<AgentCommit>): Strin
     if (commits.isEmpty()) return "Previous conversation history was compacted."
     val lines = mutableListOf<String>()
     for (commit in commits.filter {
-        it is StableSummaryCompaction || it is StableUserMessage || it is StableAssistantMessage ||
+        it is CompactionPoint.Summary || it is StableUserMessage || it is AssistantMessage ||
             it is StableAcpToolCall
     }.takeLast(40)) {
         when (commit) {
-            is StableSummaryCompaction -> {
+            is CompactionPoint.Summary -> {
                 if (commit.summary.isNotBlank()) lines += "Prior summary:\n${commit.summary.take(1500)}"
             }
             is StableUserMessage -> {
@@ -145,7 +129,7 @@ public fun buildDeterministicPlaintextSummary(commits: List<AgentCommit>): Strin
                     .joinToString("\n") { it.text }.trim()
                 if (text.isNotEmpty()) lines += "User: ${text.take(600)}"
             }
-            is StableAssistantMessage -> {
+            is AssistantMessage -> {
                 val text = commit.content.filterIsInstance<ContentItem.OutputText>()
                     .joinToString("\n") { it.text }.trim()
                 if (text.isNotEmpty()) lines += "Assistant: ${text.take(800)}"
@@ -165,7 +149,7 @@ public fun buildDeterministicPlaintextSummary(commits: List<AgentCommit>): Strin
 }
 
 /**
- * Generates a plaintext [io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction]
+ * Generates a plaintext [io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint.Summary]
  * summary against [target] using [model] (used by `LocalSummary` compaction and cross-provider
  * `reconfigureAgentExecution` handoffs). [budget] includes the summary instructions and prompt.
  * Each rejection lowers the request ceiling; each merge pass must reduce total history cost.
@@ -231,7 +215,7 @@ public suspend fun requestLocalCompactionSummary(
                 continue
             }
             if (start == 0 && end == groups.size) return summary
-            val reduced = SummaryGroup(StableSummaryCompaction(summary).toResponseHistoryItems(), processed = true)
+            val reduced = SummaryGroup(CompactionPoint.Summary(summary).toResponseHistoryItems(), processed = true)
             // Keep a short segment verbatim when a wrapped summary would expand it.
             next += if (reduced.tokens < size) reduced else SummaryGroup(input, processed = true)
             start = end

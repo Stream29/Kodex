@@ -60,42 +60,16 @@ val sessionLifecycleAndHistoryTest by testSuite {
         }
     }
 
-    test("AgentCommitType exposes exact StateHistoryTypes and InboundSteerTypes") {
-        assertFalse(AgentCommitType.EventSubagentCreated in AgentCommitType.StateHistoryTypes)
-        assertTrue(AgentCommitType.Error in AgentCommitType.StateHistoryTypes)
-        assertTrue(AgentCommitType.AssistantMessageFinal in AgentCommitType.StateHistoryTypes)
-        assertTrue(AgentCommitType.ToolPatch in AgentCommitType.StateHistoryTypes)
-        assertFalse(AgentCommitType.SettingsSnapshot in AgentCommitType.StateHistoryTypes)
-        assertFalse(AgentCommitType.UnstableSnapshot in AgentCommitType.StateHistoryTypes)
-        assertFalse(AgentCommitType.AskUserSnapshot in AgentCommitType.StateHistoryTypes)
-
-        assertEquals(
-            setOf(
-                AgentCommitType.UserMessage,
-                AgentCommitType.AgentMessage,
-                AgentCommitType.EventAskUser,
-                AgentCommitType.EventSchedule,
-                AgentCommitType.EventTerminalExited,
-                AgentCommitType.EventSubagentCompleted,
-                AgentCommitType.EventSubagentAsk,
-            ),
-            AgentCommitType.InboundSteerTypes,
-        )
-        assertFalse(AgentCommitType.AssistantMessageCommentary in AgentCommitType.InboundSteerTypes)
-        assertFalse(AgentCommitType.AssistantMessageFinal in AgentCommitType.InboundSteerTypes)
-        assertFalse(AgentCommitType.DeveloperMessage in AgentCommitType.InboundSteerTypes)
-    }
-
-    test("ContinuationCursor.Acp defaults legacy watermark to null and round-trips non-null watermark") {
-        val legacyJson = """{"type":"acp","clientConfigId":"acp-1","cwd":{"environmentId":"env-1","path":"/repo"},"externalSessionId":"ext-1"}"""
-        val decodedLegacy = assertIs<ContinuationCursor.Acp>(
-            OpenAiJsonCodec.decodeFromString(ContinuationCursor.serializer(), legacyJson),
+    test("Continuation.Acp defaults legacy watermark to null and round-trips non-null watermark") {
+        val legacyJson = """{"type":"Continuation.Acp","clientConfigId":"acp-1","cwd":{"environmentId":"env-1","path":"/repo"},"externalSessionId":"ext-1"}"""
+        val decodedLegacy = assertIs<Continuation.Acp>(
+            OpenAiJsonCodec.decodeFromString(Continuation.serializer(), legacyJson),
         )
         assertNull(decodedLegacy.lastDispatchedCommitIndex)
 
         val withWatermark = decodedLegacy.copy(lastDispatchedCommitIndex = 42)
-        val encoded = OpenAiJsonCodec.encodeToString(ContinuationCursor.serializer(), withWatermark)
-        assertEquals(withWatermark, OpenAiJsonCodec.decodeFromString(ContinuationCursor.serializer(), encoded))
+        val encoded = OpenAiJsonCodec.encodeToString(Continuation.serializer(), withWatermark)
+        assertEquals(withWatermark, OpenAiJsonCodec.decodeFromString(Continuation.serializer(), encoded))
 
         assertFailsWith<IllegalArgumentException> {
             decodedLegacy.copy(lastDispatchedCommitIndex = -1)

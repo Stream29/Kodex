@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.tool.spawnterminal
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+
 import de.infix.testBalloon.framework.core.testSuite
 import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.serialization.json.Json
@@ -29,6 +31,14 @@ private fun spawnCallJson(vararg overrides: Pair<String, String?>): String =
 private val jsonWithDefaults = Json { encodeDefaults = true }
 
 val spawnTerminalContractTest by testSuite {
+    test("completed terminal calls are paired Work.CompletedTool rows") {
+        val call = StableSpawnTerminal("spawn", arguments = SpawnTerminalArguments(cmd = Command, name = Intent, timeout = 0),
+            result = StableSpawnTerminalResult.Failure("not started"))
+        assertEquals(CommitType.WorkCompletedTool, call.commitType)
+        assertEquals(call, call.commitType.decodePayloadJson(call.encodePayloadJson()))
+        assertEquals(2, call.toResponseHistoryItems().size)
+    }
+
     test("constructor defaults to notification with no directory or shell override") {
         val arguments = SpawnTerminalArguments(cmd = Command, name = Intent, timeout = 0L)
 

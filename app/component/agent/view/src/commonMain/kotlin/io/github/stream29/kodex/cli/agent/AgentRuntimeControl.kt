@@ -7,11 +7,8 @@ import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerState
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.rpc.models.AgentStateValue
 
 public actual fun AgentIdleControl.label(): String = when (this) {
-    AgentIdleControl.ClearPending -> "Clear pending"
-    AgentIdleControl.ClearPendingAndResume -> "Clear pending and resume"
     AgentIdleControl.Resume -> "Resume"
     AgentIdleControl.Compact -> "Compact"
     AgentIdleControl.CompactAndResume -> "Compact and resume"
@@ -22,10 +19,6 @@ public actual fun AgentStateSnapshot.idleControls(): List<AgentIdleControl> = bu
     if (canCompact) {
         add(AgentIdleControl.Compact)
         add(AgentIdleControl.CompactAndResume)
-    }
-    if (value is AgentStateValue.ToolPending || value is AgentStateValue.AwaitPending) {
-        add(AgentIdleControl.ClearPending)
-        add(AgentIdleControl.ClearPendingAndResume)
     }
 }
 

@@ -8,9 +8,9 @@ import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -22,7 +22,7 @@ import io.github.stream29.kodex.rpc.models.StreamingDelta
 import java.util.concurrent.ConcurrentHashMap
 
 private val streamingLogger = KotlinLogging.logger {}
-private val TerminalErrorKinds: Set<String> = setOf("turn", "stop", "fail_turn")
+private val TerminalErrorKinds: Set<String> = setOf("turn", "stop")
 private const val MaxCompletionDedupEntries: Int = 4096
 
 /**
@@ -155,38 +155,17 @@ public class CloudTurnStreaming(
         agentId: AgentId,
         leaseId: TurnLeaseId,
         revertClock: RevertClock,
-        commitIndex: Int,
+        commitIndex: Long,
         commits: List<AgentCommit>,
     ) {
         val key = agentId to leaseId
-        var lastFinalOrdinal = -1
-        var lastFinalMessage: StableAssistantMessage? = null
-        var clearsFinal = false
-        for (ordinal in commits.indices) {
-            val commit = commits[ordinal]
-            when (commit.commitType) {
-                AgentCommitType.Error, AgentCommitType.UserMessage -> {
-                    clearsFinal = true
-                    lastFinalOrdinal = -1
-                    lastFinalMessage = null
-                }
-                AgentCommitType.AssistantMessageFinal -> {
-                    clearsFinal = false
-                    lastFinalOrdinal = ordinal
-                    lastFinalMessage = commit as? StableAssistantMessage
-                }
-                else -> Unit
-            }
-        }
-        if (lastFinalOrdinal >= 0) {
-            finalMessages[key] = PendingCompletion(
-                revertClock = revertClock,
-                commitIndex = commitIndex,
-                ordinal = lastFinalOrdinal,
-                message = lastFinalMessage,
-            )
-        } else if (clearsFinal) {
+        val part = commits.indexOfLast { it is AssistantMessage.Final || it is AgentCommit.Steerable || it is Completed.Failure }
+        if (part < 0) return
+        val message = commits[part] as? AssistantMessage.Final
+        if (message == null) {
             finalMessages.remove(key)
+        } else {
+            finalMessages[key] = PendingCompletion(revertClock, commitIndex, part, message)
         }
     }
 
@@ -226,7 +205,7 @@ public class CloudTurnStreaming(
                 agentId = agentId,
                 revertClock = pending.revertClock,
                 commitIndex = pending.commitIndex,
-                ordinal = pending.ordinal,
+                partIndex = pending.partIndex,
                 message = pending.message,
             ),
         )
@@ -257,16 +236,16 @@ public class CloudTurnStreaming(
 
     private data class PendingCompletion(
         val revertClock: RevertClock,
-        val commitIndex: Int,
-        val ordinal: Int,
-        val message: StableAssistantMessage?,
+        val commitIndex: Long,
+        val partIndex: Int,
+        val message: AssistantMessage.Final,
     )
 
     private data class CompletionDedupKey(
         val agentId: AgentId,
         val leaseId: TurnLeaseId,
         val revertClock: RevertClock,
-        val headIndex: Int,
+        val headIndex: Long,
     )
 
     private data class FrozenBatch(
@@ -359,9 +338,9 @@ public sealed interface CloudNotificationHookEvent {
     public data class TurnCompleted(
         override val agentId: AgentId,
         override val revertClock: RevertClock,
-        public val commitIndex: Int,
-        public val ordinal: Int,
-        public val message: StableAssistantMessage? = null,
+        public val commitIndex: Long,
+        public val partIndex: Int,
+        public val message: AssistantMessage.Final? = null,
     ) : CloudNotificationHookEvent {
         override val isTerminal: Boolean get() = true
     }

@@ -5,7 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.ChildKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.openai.MessagePhase
@@ -19,18 +19,8 @@ import kotlin.time.Duration
 /** Default revert/fork capability flow used by callers and fakes that do not gate on runner kind. */
 public expect fun defaultHistoryCanRevertAndForkState(): StateFlow<Boolean>
 
-/** Stable committed-row identity within a history generation. Ordinal -1 denotes a virtual Work Group. */
-public data class HistoryRowKey(public val commitIndex: Int, public val ordinal: Int)
-
-/** Ownership and disclosure of live rows at the newest edge of the history window. */
-public enum class OpenMessageCommitTailState {
-    /** No open commit owns the live tail. */
-    None,
-    /** An open commit owns the live tail and displays it nested. */
-    Expanded,
-    /** An open commit owns the live tail and hides it. */
-    Collapsed,
-}
+/** Stable committed-row identity within a history generation. Part -1 denotes a virtual Work Group. */
+public data class HistoryRowKey(public val commitIndex: Long, public val partIndex: Int)
 
 /**
  * One immutable newest-first snapshot of the materialized history-item window.
@@ -66,10 +56,6 @@ public interface HistoryItemWindow {
 
     /** Structural nesting depth of the top-level row at [index]. */
     public fun nestingDepthAt(index: Int): Int = 0
-
-    /** Ownership and disclosure of the live tail at this window's newest edge. */
-    public val openMessageCommitTailState: OpenMessageCommitTailState
-        get() = OpenMessageCommitTailState.None
 
     /**
      * Returns that same child and submits an access hint for two-sided prefetch.
@@ -152,9 +138,6 @@ public sealed interface HistoryStreamingItem {
     /** Render the transient compaction indicator. */
     public data object Compacting : HistoryStreamingItem
 }
-
-/** Whether this stream belongs under the open note rather than to a top-level final reply. */
-public expect fun HistoryStreamingItem.belongsToOpenMessageCommit(): Boolean
 
 /** Complete accumulated parts of one flow, in part-index order. */
 public data class HistoryStreamingOutput(public val stream: TurnStream, public val parts: List<HistoryStreamingPart>)
@@ -294,7 +277,7 @@ public interface AgentHistoryViewModel : AutoCloseable {
     public fun acknowledgeScrollEffect(effect: HistoryScrollEffect)
 
     /** Validates a generation-scoped stable storage target; false after close; no throws. */
-    public fun contains(generation: Long, storageIndex: Int): Boolean
+    public fun contains(generation: Long, storageIndex: Long): Boolean
 
     /** Validates a generation-scoped main-history subagent row (created or completed) for [childAgentId]. */
     public fun containsSubagent(generation: Long, rowKey: HistoryRowKey, childAgentId: AgentId): Boolean {
@@ -305,7 +288,7 @@ public interface AgentHistoryViewModel : AutoCloseable {
             if (item.rowKey != rowKey) continue
             val event = (item.state.value as? MessageHistoryItemState.Ready)?.event ?: continue
             val matches = when (event) {
-                is StableSubagentCreatedEvent -> event.childAgentId == childAgentId
+                is IndexEvent.NoSteer.SubagentCreated -> event.childAgentId == childAgentId
                 is StableSubagentCompletedEvent -> event.childAgentId == childAgentId
                 else -> false
             }
@@ -321,10 +304,10 @@ public interface AgentHistoryViewModel : AutoCloseable {
      * without a recorded history source return none.
      * @throws IllegalStateException if the captured row or history generation is no longer current.
      */
-    public suspend fun readTurnPatches(generation: Long, patchIndex: Int): List<StablePatch> = emptyList()
+    public suspend fun readTurnPatches(generation: Long, patchIndex: Long): List<StablePatch> = emptyList()
 
     /** Resolves an explicit media reference to one recorded commit, never to a device file. */
-    public suspend fun readRecordedImage(generation: Long, commitIndex: Int, attachmentIndex: Int?): String? = null
+    public suspend fun readRecordedImage(generation: Long, commitIndex: Long, attachmentIndex: Int?): String? = null
 
     /**
      * Restores follow intent and loads the latest bounded window before publishing a Latest
@@ -344,13 +327,13 @@ public interface AgentHistoryViewModel : AutoCloseable {
      * pending/in-flight navigation, including under bounded-buffer pressure.
      * A missing target falls back to the latest window; unreadable targets publish Failed. No-op after close; no synchronous throws.
      */
-    public fun requestScrollToStorageIndex(storageIndex: Int)
+    public fun requestScrollToStorageIndex(storageIndex: Long)
 
-    /** Navigate to the exact ordinal within an index group. */
+    /** Navigate to the exact partIndex within an index group. */
     public fun requestScrollToRow(key: HistoryRowKey): Unit = requestScrollToStorageIndex(key.commitIndex)
 
     /** A borrowed cross-page anchor must never seek in a replacement generation or after leaving its selection. */
-    public fun requestScrollToAnchor(storageIndex: Int, generation: Long, isCurrent: () -> Boolean) {
+    public fun requestScrollToAnchor(storageIndex: Long, generation: Long, isCurrent: () -> Boolean) {
         if (historyItems.value.generation == generation && isCurrent()) requestScrollToStorageIndex(storageIndex)
     }
 
@@ -362,7 +345,7 @@ public interface AgentHistoryViewModel : AutoCloseable {
             val message = window.peek(position) as? MessageHistoryItemViewModel ?: continue
             val commit = (message.state.value as? MessageHistoryItemState.Ready)?.event ?: continue
             val matches = when (event) {
-                ChildKind.Creation -> commit is StableSubagentCreatedEvent && commit.childAgentId == childId
+                ChildKind.Creation -> commit is IndexEvent.NoSteer.SubagentCreated && commit.childAgentId == childId
                 ChildKind.Completion -> commit is StableSubagentCompletedEvent && commit.childAgentId == childId
             }
             if (matches) return requestScrollToRow(message.rowKey)

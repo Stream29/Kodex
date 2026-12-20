@@ -1,9 +1,9 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
@@ -17,7 +17,7 @@ import kotlin.time.Instant
 
 val awaitEventCompatibilityTest by testSuite {
     test("historical integer and new opaque terminal identifiers decode in pending and stable history") {
-        val stableType = AgentCommitType.ToolAwaitEvent
+        val stableType = CommitType.WorkCompletedTool
         val ref = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
         for ((id, legacy) in listOf("\"session_id\":7" to true, "\"terminal_id\":\"${ref.value}\"" to false)) {
             val args = """{"name":"Wait for terminal","events":[{"type":"terminal_exited",$id}]}"""
@@ -25,7 +25,7 @@ val awaitEventCompatibilityTest by testSuite {
                 PendingAwait.serializer(), """{"call_id":"fixture","arguments":$args}""",
             )
             val stable = assertIs<StableAwait>(stableType.decodePayloadJson(
-                """{"type":"await_event_tool_event","call_id":"fixture","arguments":$args,"result":{"type":"output","value":{"timestamp":"2026-12-06T00:00:00Z"}}}""",
+                """{"type":"Work.CompletedTool.AwaitEvent","call_id":"fixture","arguments":$args,"result":{"type":"output","value":{"timestamp":"2026-12-06T00:00:00Z"}}}""",
             ))
             assertEquals(pending.arguments, stable.arguments)
             val target = assertIs<AwaitEventInput.TerminalExited>(pending.arguments.events.single())
@@ -48,15 +48,15 @@ val awaitEventCompatibilityTest by testSuite {
             ]}
         """.trimIndent()
         val pendingFields =
-            """"call_id":"fixture","arguments":$args,"timeout_at":"2026-12-06T00:00:00.250Z","armed_for_agent_id":4"""
+            """"call_id":"fixture","arguments":$args,"timeout_at":"2026-12-06T00:00:00.250Z""""
         val pending = OpenAiJsonCodec.decodeFromString(PendingAwait.serializer(), "{$pendingFields}")
-        val stableType = AgentCommitType.ToolAwaitEvent
+        val stableType = CommitType.WorkCompletedTool
         val stable = assertIs<StableAwait>(stableType.decodePayloadJson(
-            """{"type":"await_event_tool_event","call_id":"fixture","arguments":$args,"result":{"type":"failure","message":"fixture"}}""",
+            """{"type":"Work.CompletedTool.AwaitEvent","call_id":"fixture","arguments":$args,"result":{"type":"failure","message":"fixture"}}""",
         ))
-        val snapshotType = AgentCommitType.UnstableSnapshot
-        val snapshot = assertIs<UnstableSnapshot>(snapshotType.decodePayloadJson(
-            """[{"type":"await_event",$pendingFields}]""",
+        val snapshotType = CommitType.SnapshotPendingTools
+        val snapshot = assertIs<Snapshot.PendingTools>(snapshotType.decodePayloadJson(
+            """{"type":"Snapshot.PendingTools","items":[{"type":"await_event",$pendingFields}]}""",
         ))
 
         val exit = AwaitEventInput.TerminalExited(EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"))
@@ -67,7 +67,7 @@ val awaitEventCompatibilityTest by testSuite {
         assertEquals(Instant.parse("2026-12-06T00:00:00.250Z"), pending.timeoutAt)
         assertEquals(pending.timeoutAt, pending.arguments.timeoutAt(Instant.parse("2026-12-06T00:00:00Z")))
         assertEquals(pending.arguments, stable.arguments)
-        assertEquals(pending, snapshot.events.single())
+        assertEquals(pending, snapshot.items.single())
         assertEquals(pending, OpenAiJsonCodec.decodeFromString(
             PendingAwait.serializer(), OpenAiJsonCodec.encodeToString(PendingAwait.serializer(), pending),
         ))
@@ -85,8 +85,8 @@ val awaitEventCompatibilityTest by testSuite {
         )
         for (args in legacy) {
             assertFailsWith<IllegalArgumentException> {
-                AgentCommitType.ToolAwaitEvent.decodePayloadJson(
-                    """{"type":"await_event_tool_event","call_id":"fixture","arguments":$args,"result":{"type":"failure","message":"fixture"}}""",
+                CommitType.WorkCompletedTool.decodePayloadJson(
+                    """{"type":"Work.CompletedTool.AwaitEvent","call_id":"fixture","arguments":$args,"result":{"type":"failure","message":"fixture"}}""",
                 )
             }
             assertFailsWith<IllegalArgumentException> {
@@ -94,21 +94,20 @@ val awaitEventCompatibilityTest by testSuite {
             }
         }
         val compatible = """{"name":"Wait for input","events":[{"type":"user_message"}]}"""
-        val stable = assertIs<StableAwait>(AgentCommitType.ToolAwaitEvent.decodePayloadJson(
-            """{"type":"await_event_tool_event","call_id":"fixture","arguments":$compatible,"result":{"type":"failure","message":"fixture"}}""",
+        val stable = assertIs<StableAwait>(CommitType.WorkCompletedTool.decodePayloadJson(
+            """{"type":"Work.CompletedTool.AwaitEvent","call_id":"fixture","arguments":$compatible,"result":{"type":"failure","message":"fixture"}}""",
         ))
         assertEquals("Wait for input", stable.arguments.name)
     }
 
-    test("persisted deadline and arming round-trip cleanly") {
-        val encoded = """[{"type":"await_event","call_id":"fixture","arguments":{"name":"Wait for deadline","events":[{"type":"timeout","duration_ms":1000}]},"timeout_at":"2026-11-17T00:00:01Z","armed_for_agent_id":4}]"""
-        val snapshot = assertIs<UnstableSnapshot>(AgentCommitType.UnstableSnapshot.decodePayloadJson(encoded))
-        val pending = assertIs<PendingAwait>(snapshot.events.single())
+    test("persisted deadline round-trip cleanly") {
+        val encoded = """{"type":"Snapshot.PendingTools","items":[{"type":"await_event","call_id":"fixture","arguments":{"name":"Wait for deadline","events":[{"type":"timeout","duration_ms":1000}]},"timeout_at":"2026-11-17T00:00:01Z"}]}"""
+        val snapshot = assertIs<Snapshot.PendingTools>(CommitType.SnapshotPendingTools.decodePayloadJson(encoded))
+        val pending = assertIs<PendingAwait>(snapshot.items.single())
         assertEquals(Instant.parse("2026-11-17T00:00:01Z"), pending.timeoutAt)
-        assertEquals(AgentId(4), pending.armedForAgentId)
-        assertEquals(snapshot, AgentCommitType.UnstableSnapshot.decodePayloadJson(snapshot.encodePayloadJson()))
+        assertEquals(snapshot, CommitType.SnapshotPendingTools.decodePayloadJson(snapshot.encodePayloadJson()))
         assertFailsWith<IllegalArgumentException> {
-            AgentCommitType.UnstableSnapshot.decodePayloadJson(encoded.replace(""","timeout_at":"2026-11-17T00:00:01Z","armed_for_agent_id":4""", ""))
+            CommitType.SnapshotPendingTools.decodePayloadJson(encoded.replace(""","timeout_at":"2026-11-17T00:00:01Z"""", ""))
         }
     }
 }

@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.ui.compose
 
+import io.github.stream29.kodex.app.history.contract.item.WorkEventHistoryItemViewModel
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
@@ -17,7 +18,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -29,7 +29,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -45,7 +44,6 @@ import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -57,8 +55,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.app.history.contract.item.ContextCompactionHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
-import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemState
-import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ReasoningHistoryItemViewModel
@@ -142,7 +138,7 @@ internal fun HistoryDisclosureButton(
 
 @Composable
 internal fun rememberComposeHistoryItemRenderer(
-    onOpenContextMenu: ((HistoryItemViewModel, storageIndex: Int, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
+    onOpenContextMenu: ((HistoryItemViewModel, storageIndex: Long, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
 ): HistoryItemRenderer {
     val base = rememberComposeHistoryContentRenderer()
     val callback = rememberUpdatedState(onOpenContextMenu)
@@ -150,7 +146,7 @@ internal fun rememberComposeHistoryItemRenderer(
 }
 
 private class ComposeHistoryItemRenderer(
-    base: HistoryContentRenderer, private val contextMenu: State<((HistoryItemViewModel, Int, ApplicationHistoryMenuPlacement) -> Unit)?>,
+    base: HistoryContentRenderer, private val contextMenu: State<((HistoryItemViewModel, Long, ApplicationHistoryMenuPlacement) -> Unit)?>,
 ) : HistoryItemRenderer, HistoryContentRenderer by base {
     @Composable override fun Error(value: String) { RecordedError(value, HistoryTextStyle.Normal) }
     @Composable override fun Error(value: String, onRetry: (() -> Unit)?) {
@@ -207,7 +203,7 @@ private class ComposeHistoryItemRenderer(
             dividerTag = "history-turn-divider",
         )
     }
-    @Composable override fun Entry(item: HistoryItemViewModel, storageIndex: Int, content: @Composable () -> Unit) {
+    @Composable override fun Entry(item: HistoryItemViewModel, storageIndex: Long, content: @Composable () -> Unit) {
         val origin = remember(HistoryOriginKey(item)) { ComposeMenuOrigin() }
         val disclosure = remember(HistoryOriginKey(item)) { DisclosureFocusOwner(item) }
         LaunchedEffect(disclosure, item) {
@@ -239,9 +235,7 @@ private class ComposeHistoryItemRenderer(
             is PatchHistoryItemViewModel -> patchState !is PatchHistoryItemState.Failed
             is ReasoningHistoryItemViewModel -> item.summary.isNotBlank()
             is ContextCompactionHistoryItemViewModel -> !item.summary.isNullOrBlank()
-            is MessageCommitHistoryItemViewModel -> item.state.collectAsState().value != MessageCommitHistoryItemState.Leaf
-            is MessageHistoryItemViewModel ->
-                (msgState as? MessageHistoryItemState.Ready)?.event is StableTerminalExitedEvent
+            is WorkEventHistoryItemViewModel -> item.event is StableTerminalExitedEvent
             else -> false
         }
         val patchReviewAction: (@Composable () -> Unit)? =
@@ -339,72 +333,6 @@ private class ComposeHistoryItemRenderer(
             HistoryDisclosureIndicator(disclosure, colors.onSurfaceVariant)
             CompositionLocalProvider(LocalInsideGroupHeading provides true) {
                 Box(Modifier.weight(1f).padding(start = 4.dp)) { ItemHeading(value, elapsed, HistoryTextStyle.Dim) }
-            }
-        }
-    }
-    @Composable override fun MessageCommitHeading(
-        item: MessageCommitHistoryItemViewModel, disclosure: HistoryDisclosureState?, onToggle: () -> Unit,
-    ) {
-        val colors = MaterialTheme.colorScheme
-        val messageStyle = MaterialTheme.typography.bodyLarge
-        val firstLineHeight = with(LocalDensity.current) { messageStyle.lineHeight.toDp() }
-        if (disclosure == null) {
-            Box(
-                Modifier.fillMaxWidth().defaultMinSize(minHeight = 32.dp).padding(horizontal = 8.dp, vertical = 4.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
-                    Box(
-                        Modifier.width(12.dp).height(firstLineHeight).testTag("history-message-commit-leaf-marker"),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(Modifier.size(6.dp).background(colors.outline, CircleShape))
-                    }
-                    KodexSelectionContainer(Modifier.weight(1f).padding(start = 4.dp, end = 8.dp)) {
-                        Text(item.message, color = colors.onSurface, fontWeight = FontWeight.Bold, style = messageStyle)
-                    }
-                }
-            }
-            return
-        }
-        val expanded = disclosure == HistoryDisclosureState.Expanded
-        val metadata = messageCommitMetadata(item, Duration::formatWebElapsedSuffix)
-        val primaryFocus = LocalPrimaryEntryFocus.current
-        CompactTextButton(
-            onToggle,
-            Modifier.fillMaxWidth()
-                .then(if (primaryFocus != null) Modifier.focusRequester(primaryFocus) else Modifier)
-                .semantics {
-                    contentDescription = "History commit: ${item.message}"
-                    stateDescription = disclosure.name
-                },
-            colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurfaceVariant),
-        ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
-                Box(
-                    Modifier.height(firstLineHeight).testTag("history-message-commit-disclosure"),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    HistoryDisclosureIndicator(disclosure, colors.onSurfaceVariant)
-                }
-                HistoryCollapsedPreviewText(
-                    text = item.message,
-                    expanded = expanded,
-                    modifier = Modifier.weight(1f).padding(start = 4.dp, end = 8.dp),
-                    color = colors.onSurface,
-                    fontWeight = FontWeight.Bold,
-                    style = messageStyle,
-                )
-                if (metadata.isNotEmpty()) Box(Modifier.height(firstLineHeight), contentAlignment = Alignment.CenterEnd) {
-                    Text(
-                        text = metadata,
-                        modifier = Modifier.avoidSkikoTightTextOverflow(),
-                        color = colors.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
             }
         }
     }

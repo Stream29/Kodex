@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.agentstate.contract.canResume
+import io.github.stream29.kodex.agentstate.contract.canCompact
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
@@ -8,11 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMed
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstate.contract.AgentState
-import io.github.stream29.kodex.agentstate.contract.canCompactFromErrorPredecessor
-import io.github.stream29.kodex.agentstate.contract.canResumeFromErrorPredecessor
-import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
 import io.github.stream29.kodex.agentstate.contract.getStateAt
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.*
@@ -24,36 +23,22 @@ import kotlin.test.*
 import kotlin.time.Instant
 
 val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurrent }) {
-    test("checkpoints bound replay but only explicit decisions change the execution position") {
+    test("checkpoints bound replay but explicit decisions override their default success") {
         val storage = testStateStorage()
         val clock = storage.currentHead().revertClock
-        val decision = StableAgentCompleted(AgentCompletionOutcome.Success)
-        val native = StableContextCompaction(encryptedContent = "native")
-        val summary = StableSummaryCompaction("summary")
+        val decision = Completed.Success
+        val native = CompactionPoint.Native(encryptedContent = "native")
+        val summary = CompactionPoint.Summary("summary")
         for (point in listOf(native, summary)) {
             storage.appendTestCommits(testUserMessage("before ${point.commitType}"))
-            val before = storage.currentHead()
-            assertFailsWith<IllegalArgumentException> { storage.appendTestCommits(point) }
-            assertEquals(before, storage.currentHead())
-            val resumed = storage.appendTestCommits(point, StableResume())
+            val checkpoint = storage.appendTestCommits(point)
+            assertEquals(AgentState.Completed.Success, storage.getStateAt(clock, checkpoint))
+            val resumed = storage.appendTestCommits(point, Resume())
             val completed = storage.appendTestCommits(point, decision)
             assertEquals(AgentState.Resuming, storage.getStateAt(clock, resumed))
             assertEquals(AgentState.Completed.Success, storage.getStateAt(clock, completed))
-            assertEquals(listOf(point, StableResume()), storage.activeMessageWindowAt(resumed))
-            assertEquals(listOf(point, decision), storage.activeMessageWindowAt(completed))
-        }
-        for (boundary in listOf(native.copy(handoff = SwitchBoundary()), summary.copy(handoff = SwitchBoundary()))) {
-            assertEquals(AgentCommitType.SwitchBoundary, boundary.commitType)
-            val completed = storage.appendTestCommits(boundary)
-            assertEquals(AgentState.Completed.Success, storage.getStateAt(clock, completed))
-            storage.appendTestCommits(testUserMessage("new turn"))
-            val switched = storage.appendTestCommits(boundary)
-            assertEquals(AgentState.UserMessage, storage.getStateAt(clock, switched))
-            assertEquals(listOf(boundary), storage.activeMessageWindowAt(switched))
-            val resumed = storage.appendTestCommits(boundary, StableResume())
-            assertEquals(AgentState.Resuming, storage.getStateAt(clock, resumed))
-            storage.appendTestCommits(boundary, decision)
-            assertEquals(AgentState.Completed.Success, storage.testState())
+            assertEquals(listOf(point), storage.activeMessageWindowAt(resumed))
+            assertEquals(listOf(point), storage.activeMessageWindowAt(completed))
         }
     }
 
@@ -62,8 +47,8 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         for (event in listOf(testUserMessage("follow-up"), ask)) {
             val child = testStateStorage()
             val clock = child.currentHead().revertClock
-            val failed = child.appendTestCommits(StableAgentCompleted(AgentCompletionOutcome.Failure, "prior failure"))
-            val resumed = child.appendTestCommits(StableResume())
+            val failed = child.appendTestCommits(Completed.Failure("prior failure"))
+            val resumed = child.appendTestCommits(Resume())
             if (event is StableAskUserEvent) {
                 val answered = AskUserEntry(
                     event.askId, event.arguments, AskUserAnswer(event.response, OracleTimestamp, clock), OracleTimestamp,
@@ -76,75 +61,31 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
             assertEquals(AgentState.Completed.Failure("prior failure", false), child.getStateAt(clock, failed))
             assertEquals(AgentState.Resuming, child.getStateAt(clock, beforeDelivery))
             assertEquals(AgentState.UserMessage, child.getStateAt(clock, delivered))
-            assertEquals(listOf(StableResume()), child.activeMessageWindowAt(delivered).filterIsInstance<StableResume>())
+            assertEquals(emptyList<Resume>(), child.activeMessageWindowAt(delivered).filterIsInstance<Resume>())
         }
     }
 
-    test("sparse history and failure predecessor are bounded by the requested position") {
+    test("sparse history and failure state are bounded by the requested position") {
         val source = testStateStorage()
         val userAt = source.appendTestCommits(testUserMessage("Question"))
         source.appendTestCommits(StableRetry(1, "retry"), LlmRequestMeta.Usage(42))
         assertEquals(AgentState.UserMessage, source.testState())
-        val compactedAt = source.appendTestCommits(StableContextCompaction(encryptedContent = "compact"), StableResume())
+        val compactedAt = source.appendTestCommits(CompactionPoint.Native(encryptedContent = "compact"), Resume())
         source.appendTestCommits(StableRetry(2, "observation"))
         assertEquals(AgentState.Resuming, source.testState())
-        source.appendTestCommits(StableError("terminal failure"))
+        source.appendTestCommits(Completed.Failure("terminal failure"))
         assertTrue(source.testState() is AgentState.Completed.Failure)
         val clock = source.currentHead().revertClock
         assertEquals(AgentState.UserMessage, source.getStateAt(clock, userAt))
         assertEquals(AgentState.Resuming, source.getStateAt(clock, compactedAt))
 
-        val emptyError = testStateStorage()
-        val emptyClock = emptyError.currentHead().revertClock
-        assertEquals(AgentState.Empty, emptyError.errorPredecessorAt(emptyClock, -1))
-        val emptyErrorAt = emptyError.appendTestCommits(StableError("empty error"))
-        emptyError.appendTestCommits(StableSubagentCreatedEvent(AgentId(77), "child", "work"))
-        val emptyPred = emptyError.errorPredecessorAt(emptyClock, emptyErrorAt)
-        assertEquals(AgentState.Empty, emptyPred)
-        assertFalse(emptyPred.canResumeFromErrorPredecessor)
-        assertFalse(emptyPred.canCompactFromErrorPredecessor)
-
-        val timeline = testStateStorage()
-        suspend fun failNextTurn(message: String): Int {
-            timeline.beginTurn()
-            return timeline.appendTestCommits(StableError(message))
-        }
-        val tClock = timeline.currentHead().revertClock
-        timeline.appendTestCommits(testUserMessage("q1"))
-        val finalAt = timeline.appendTestCommits(testAssistantMessage("final"))
-        val finalErr1 = failNextTurn("after final 1")
-        val finalErr2 = failNextTurn("after final 2")
-        val positions = listOf(
-            timeline.appendTestCommits(testUserMessage("q2")) to AgentState.UserMessage,
-            failNextTurn("after q2") to AgentState.UserMessage,
-            timeline.appendTestCommits(StableAssistantMessage(listOf(ContentItem.OutputText("c")), phase = MessagePhase.Commentary)) to AgentState.AssistantCommentary,
-            failNextTurn("after commentary") to AgentState.AssistantCommentary,
-            timeline.appendTestCommits(StablePlanUpdate("plan-err", arguments = UpdatePlanArgs(plan = emptyList()))) to AgentState.ToolCompleted,
-            failNextTurn("after tool") to AgentState.ToolCompleted,
-            timeline.appendTestCommits(StableSummaryCompaction("summary"), StableResume()) to AgentState.Resuming,
-            failNextTurn("after summary") to AgentState.Resuming,
-            timeline.appendTestCommits(StableContextCompaction(encryptedContent = "opaque"), StableResume()) to AgentState.Resuming,
-            failNextTurn("after native") to AgentState.Resuming,
-        )
-        timeline.appendTestCommits(StableRetry(1, "obs"))
-
-        for (pos in listOf(finalAt, finalErr1, finalErr2)) {
-            val pred = timeline.errorPredecessorAt(tClock, pos)
-            assertEquals(AgentState.Completed.Success, pred)
-            assertFalse(pred.canResumeFromErrorPredecessor)
-            assertTrue(pred.canCompactFromErrorPredecessor)
-        }
-        for ((pos, expected) in positions) {
-            val pred = timeline.errorPredecessorAt(tClock, pos)
-            assertEquals(expected, pred, "at pos=$pos")
-            assertTrue(pred.canResumeFromErrorPredecessor && pred.canCompactFromErrorPredecessor)
-        }
-        assertFailsWith<RevertClockMismatchException> { timeline.errorPredecessorAt(RevertClock(tClock.value + 1L), finalErr2) }
+        assertTrue(source.testState().canResume && source.testState().canCompact)
+        assertFailsWith<RevertClockMismatchException> { source.getStateAt(RevertClock(clock.value + 1L), compactedAt) }
     }
 
     test("storage batch atomicity, ordinal ties, sparse fork import, and reopened hosted tool phases") {
         val storage = InMemoryKodexAgentStorage.empty()
-        assertEquals(-1, storage.currentHead().headIndex)
+        assertEquals(0L, storage.currentHead().headIndex)
         storage.initialize(testResponsesSettings())
         val saved = testUserMessage("persisted")
         val at = storage.appendTestCommits(saved)
@@ -154,9 +95,9 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         assertEquals(listOf(saved), storage.groupAt(at))
 
         val tool = testCompletedTool(testFunctionCall("lookup", "call-1"), "done")
-        val toolAt = storage.appendTestCommits(StableDeveloperMessage(listOf(ContentItem.InputText("Context"))), tool)
-        val compactAt = storage.appendTestCommits(StableContextCompaction(encryptedContent = "c1"), StableRetry(1, "obs"), StableResume())
-        val errorAt = storage.appendTestCommits(StableContextCompaction(encryptedContent = "c2"), StableError("fail"))
+        val toolAt = storage.appendTestCommits(IndexEvent.NoSteer.LegacyDeveloperMessage(listOf(ContentItem.InputText("Context"))), tool)
+        val compactAt = storage.appendTestCommits(CompactionPoint.Native(encryptedContent = "c1"), StableRetry(1, "obs"), Resume())
+        val errorAt = storage.appendTestCommits(CompactionPoint.Native(encryptedContent = "c2"), Completed.Failure("fail"))
         val clock = storage.currentHead().revertClock
         assertEquals(AgentState.ToolCompleted, storage.getStateAt(clock, toolAt))
         assertEquals(AgentState.Resuming, storage.getStateAt(clock, compactAt))
@@ -166,11 +107,11 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         val a = testAssistantMessage("Answer")
         val fork = InMemoryKodexAgentStorage.importCommits(
             null,
-            testStateStorage().getCommitExact(0) + listOf(IndexedAgentCommit(2, q, Instant.DISTANT_PAST), IndexedAgentCommit(3, a, Instant.DISTANT_PAST)),
+            testStateStorage().getCommitExact(1L) + listOf(IndexedAgentCommit(2, q, Instant.DISTANT_PAST), IndexedAgentCommit(3, a, Instant.DISTANT_PAST)),
         )
         assertEquals(AgentState.Completed.Success, fork.testState())
-        val rows = fork.getCommitsIn(0..3, AgentCommitType.IndexTypes)
-        assertEquals(listOf(2, 3), rows.map { it.index })
+        val rows = fork.getCommitsIn(1L..3L, CommitType.IndexCommitTypes)
+        assertEquals(listOf(2L, 3L), rows.map { it.commitIndex })
         assertEquals(listOf(q, a), rows.map { it.commit })
 
         for (event in listOf<AgentCommit>(
@@ -184,22 +125,22 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         }
     }
 
-    test("pending overlays a sealed error only at a later history index") {
-        val error = StableError("failed")
+    test("pending is independent of the latest state-bearing group") {
+        val error = Completed.Failure("failed")
         val failure = AgentState.Completed.Failure(error.message, cancelled = false)
-        suspend fun phase(type: AgentCommitType?, stateIndex: Int, pendingIndex: Int, pending: List<PendingRecord>): AgentState {
+        suspend fun phase(type: CommitType?, stateIndex: Long, pendingIndex: Long, pending: List<PendingRecord>): AgentState {
             val stateCommit = when (type) {
                 null -> null
-                AgentCommitType.Error -> error
-                AgentCommitType.ToolPatch -> testCompletedTool(testFunctionCall("lookup", "call-1"), "done")
-                AgentCommitType.AssistantMessageCommentary ->
-                    StableAssistantMessage(listOf(ContentItem.OutputText("c")), phase = MessagePhase.Commentary)
+                CommitType.CompletedFailure -> error
+                CommitType.WorkCompletedTool -> testCompletedTool(testFunctionCall("lookup", "call-1"), "done")
+                CommitType.AssistantMessageCommentary ->
+                    AssistantMessage.Commentary(listOf(ContentItem.OutputText("c")))
                 else -> error("Unsupported fixture type: $type")
             }
             val rows = listOfNotNull(
-                stateCommit?.let { IndexedAgentCommit(stateIndex, it, ordinal = 0) },
-                UnstableSnapshot(pending).takeIf { pendingIndex >= 0 }
-                    ?.let { IndexedAgentCommit(pendingIndex, it, ordinal = 1) },
+                stateCommit?.let { IndexedAgentCommit(stateIndex, it, partIndex = 0) },
+                Snapshot.PendingTools(pending).takeIf { pendingIndex >= 0 }
+                    ?.let { IndexedAgentCommit(pendingIndex, it, partIndex = 1) },
             )
             val storage = InMemoryKodexAgentStorage.importCommits(null, rows)
             val head = storage.currentHead()
@@ -214,13 +155,13 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         )
 
         assertEquals(AgentState.Empty, phase(null, -1, -1, emptyList()))
-        assertEquals(failure, phase(AgentCommitType.Error, 10, 9, listOf(ordinary)))
-        assertEquals(failure, phase(AgentCommitType.Error, 10, 10, listOf(await)))
-        assertEquals(AgentState.ToolPending(listOf(ordinary)), phase(AgentCommitType.Error, 10, 11, listOf(ordinary)))
-        assertEquals(AgentState.AwaitPending(listOf(await)), phase(AgentCommitType.Error, 10, 11, listOf(await)))
-        assertEquals(AgentState.ToolPending(listOf(await, ordinary)), phase(AgentCommitType.Error, 10, 11, listOf(await, ordinary)))
-        assertEquals(failure, phase(AgentCommitType.Error, 10, 12, emptyList()))
-        assertEquals(AgentState.ToolPending(listOf(ordinary)), phase(AgentCommitType.ToolPatch, 12, 11, listOf(ordinary)))
-        assertEquals(AgentState.AwaitPending(listOf(await)), phase(AgentCommitType.AssistantMessageCommentary, 12, 11, listOf(await)))
+        assertEquals(AgentState.ToolPending(listOf(ordinary)), phase(CommitType.CompletedFailure, 10, 9, listOf(ordinary)))
+        assertEquals(AgentState.AwaitPending(listOf(await)), phase(CommitType.CompletedFailure, 10, 10, listOf(await)))
+        assertEquals(AgentState.ToolPending(listOf(ordinary)), phase(CommitType.CompletedFailure, 10, 11, listOf(ordinary)))
+        assertEquals(AgentState.AwaitPending(listOf(await)), phase(CommitType.CompletedFailure, 10, 11, listOf(await)))
+        assertEquals(AgentState.ToolPending(listOf(await, ordinary)), phase(CommitType.CompletedFailure, 10, 11, listOf(await, ordinary)))
+        assertEquals(failure, phase(CommitType.CompletedFailure, 10, 12, emptyList()))
+        assertEquals(AgentState.ToolPending(listOf(ordinary)), phase(CommitType.WorkCompletedTool, 12, 11, listOf(ordinary)))
+        assertEquals(AgentState.AwaitPending(listOf(await)), phase(CommitType.AssistantMessageCommentary, 12, 11, listOf(await)))
     }
 }

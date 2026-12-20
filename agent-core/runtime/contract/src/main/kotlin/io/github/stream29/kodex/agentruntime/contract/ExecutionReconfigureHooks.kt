@@ -6,7 +6,7 @@ import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 
@@ -32,7 +32,7 @@ public interface ExecutionReconfigureHooks {
         previous: KodexAgentSettings,
         targetCwd: AgentCwd,
         targetConfig: AgentProviderConfig,
-        continuation: ContinuationCursor?,
+        continuation: Continuation?,
         explicit: ResponsesExplicitFields,
         responsesOptions: AgentRunnerSettings.Responses?,
     ): Validation
@@ -47,7 +47,7 @@ public interface ExecutionReconfigureHooks {
         agentId: AgentId,
         previous: KodexAgentSettings,
         target: KodexAgentSettings,
-        continuation: ContinuationCursor?,
+        continuation: Continuation?,
         continuationReused: Boolean,
     ): ReconcileResult = ReconcileResult.Ready()
 
@@ -99,7 +99,7 @@ public interface ExecutionReconfigureHooks {
             previous: KodexAgentSettings,
             targetCwd: AgentCwd,
             targetConfig: AgentProviderConfig,
-            continuation: ContinuationCursor?,
+            continuation: Continuation?,
             explicit: ResponsesExplicitFields,
             responsesOptions: AgentRunnerSettings.Responses?,
         ): Validation = Validation.Accepted(targetCwd, targetConfig, responsesOptions)

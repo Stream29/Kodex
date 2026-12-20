@@ -6,7 +6,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage.Final
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -21,7 +21,7 @@ import kotlin.test.assertIs
 import kotlin.time.Instant
 
 val notificationModelsTest by testSuite {
-    val message = StableAssistantMessage(
+    val message = Final(
         content = listOf(ContentItem.OutputText("完成。\nSecond line")),
     )
     val askEntry = AskUserEntry(

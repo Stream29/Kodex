@@ -2,7 +2,6 @@ package io.github.stream29.kodex.eventbus.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
@@ -12,7 +11,6 @@ public actual fun DynamicEventId.encode(): String = when (this) {
     is DynamicEventId.Resolved -> "agent:${agent.value}:ask:${epoch.value}:${ask.value}:resolved"
     is DynamicEventId.Completed -> "agent:${agent.value}:completed"
     is DynamicEventId.Stopped -> "agent:${agent.value}:stopped:${turn.value}"
-    is DynamicEventId.Timeout -> "await:${awaitId.value}:timeout"
 }
 
 public actual fun parseDynamicEventId(text: String): DynamicEventId =
@@ -48,11 +46,6 @@ public actual fun parseDynamicEventIdOrNull(text: String): DynamicEventId? {
                 else -> null
             }
             else -> null
-        }
-        "await" -> {
-            if (parts.size != 3 || parts[2] != "timeout") return null
-            val awaitId = parsePosLong(parts[1]) ?: return null
-            DynamicEventId.Timeout(AwaitId(awaitId))
         }
         else -> null
     }

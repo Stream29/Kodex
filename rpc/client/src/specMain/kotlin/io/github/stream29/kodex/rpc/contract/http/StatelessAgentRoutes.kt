@@ -52,9 +52,8 @@ public object StatelessAgentRoutes {
             "/asks/{askId}/answer",
             BusinessScope.Ask,
             FORBIDDEN,
-            ASK_NOT_FOUND,
+            ASK_UNAVAILABLE,
             ASK_ALREADY_ANSWERED,
-            ASK_ALREADY_CANCELLED,
             REVERT_CLOCK_MISMATCH,
             GENERATION_EXHAUSTED,
         ).post(askUrl, BusinessRequests.SubmitAnswer.serializer(), AskUserEntry.serializer(), BusinessBudget.WX)
@@ -72,12 +71,9 @@ public object StatelessAgentRoutes {
     public val revertTo: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.RevertTo, TurnControlAccepted> =
         turnControl("A62", AgentBusiness::revertTo, "/history/revert").accept(agentUrl, TurnControlRequests.RevertTo.serializer())
 
-    public val clearPending: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.ClearPending, TurnControlAccepted> =
-        turnControl("A63", AgentBusiness::clearPending, "/pending-tools/clear")
-            .accept(agentUrl, TurnControlRequests.ClearPending.serializer())
 
     public val controls: List<BusinessHttpRoute<*, *, TurnControlAccepted>> =
-        listOf(submit, resume, compact, switchLlm, revertTo, clearPending)
+        listOf(submit, resume, compact, switchLlm, revertTo)
 
     public val stop: BusinessHttpRoute<BusinessParameters.Agent, AgentControlStopRequest, StopResult> =
         agent("A65", AgentBusiness::stop, "/controls/stop", BusinessScope.CurrentTurn)

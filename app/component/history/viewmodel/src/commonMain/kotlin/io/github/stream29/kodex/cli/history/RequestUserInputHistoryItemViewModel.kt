@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 internal class RequestUserInputHistoryItemViewModelImpl(
-    override val index: Int,
+    override val index: Long,
     private val descriptor: HistoryItemDescriptor,
     private val context: HistoryItemLoadContext,
 ) : RequestUserInputHistoryItemViewModel, ReleasableHistoryItem {

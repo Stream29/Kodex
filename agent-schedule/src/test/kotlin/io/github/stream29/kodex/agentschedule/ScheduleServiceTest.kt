@@ -14,7 +14,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.GlobalOperationRejected
 import io.github.stream29.kodex.eventbus.contract.CatalogRefreshBus
-import io.github.stream29.kodex.eventbus.contract.ownerEventCommandId
 import io.github.stream29.kodex.scheduler.contract.CronExpression
 import io.github.stream29.kodex.scheduler.contract.Guard
 import io.github.stream29.kodex.scheduler.contract.JobSnapshot
@@ -53,7 +52,7 @@ private data class FakeAgentState(
     val rootAgentId: AgentId,
     val parentAgentId: AgentId?,
     val lifecycle: SessionLifecycle,
-    val revertClock: RevertClock = RevertClock(1L),
+    val revertClock: RevertClock = RevertClock(0L),
 )
 
 private data class FakeScheduleEntity(
@@ -103,7 +102,7 @@ private class ScheduleTestHarness(
     fun addRoot(
         id: Int,
         lifecycle: SessionLifecycle = SessionLifecycle.Active,
-        revertClock: Long = 1L,
+        revertClock: Long = 0L,
     ): AgentId {
         val agentId = AgentId(id)
         agents[agentId] = FakeAgentState(
@@ -543,7 +542,7 @@ val scheduleServiceTest by testSuite {
         assertEquals(root, delivery.agentId)
         assertEquals(harness.now, delivery.createdAt)
         assertEquals("schedule:$id:fire:1", delivery.command.sourceEventId)
-        assertEquals(ownerEventCommandId("schedule:$id:fire:1", root), delivery.command.commandId)
+        assertEquals("schedule:$id:fire:1", delivery.command.commandId)
         assertEquals(RevertClock(4L), delivery.command.targetEpoch)
         assertEquals(root, delivery.command.ownerAgentId)
         assertEquals(listOf(StableScheduleEvent(id, "updated", "run now")), delivery.command.events)

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.agent
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -7,8 +8,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
@@ -111,8 +111,8 @@ public actual fun pendingSteerPreviewContent(
 
 private fun AgentCommit.Steerable.previewText(): String = when (this) {
     is StableUserMessage -> content.previewContentText()
-    is StableAssistantMessage -> "Assistant: ${content.previewContentText()}"
-    is StableDeveloperMessage -> "Developer: ${content.previewContentText()}"
+    is IndexEvent.Steer.TurnAborted -> message ?: abortReason.name
+    is Work.Event -> notice
     is StableAgentMessage -> "$author → $recipient: ${content.previewAgentMessageText()}"
     is StableAskUserEvent -> "Answer for ask #$askId"
     is StableScheduleEvent -> "Schedule #$scheduleId: ${description.singleLine()}"

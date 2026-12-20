@@ -3,9 +3,10 @@ package io.github.stream29.kodex.agentstorage.postgres
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.atSafePoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.contract.executionPositionInGroup
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -53,91 +54,39 @@ private fun completionPayload(
     body = DynamicEventBody.SubagentCompleted(source.agentId, source.parentAgentId, outcome, reason, sourceEventId = eventId),
 )
 
-private fun Connection.rebindCompletionWaiters(publicId: String, eventId: String) {
-    prepareStatement(
-        "UPDATE event_interests SET event_id = ? WHERE event_id = ? AND await_id IS NOT NULL",
-    ).use { stmt ->
-        stmt.setString(1, eventId)
-        stmt.setString(2, publicId)
-        stmt.executeUpdate()
-    }
-}
-
-/** First stop only, under the source Agent and stable-address locks. A GC'd result has no new Owner. */
-internal fun JdbcTransaction.settleCompletionWaitersInTx(
-    schema: String,
-    source: LockedAgentMetadata,
-    publicId: String,
-) {
-    val jdbc = connection.connection as Connection
-    val current = jdbc.readEffectiveCompletion(source.agentId) ?: return
-    // Pin a retained fact against GC before deciding whether to recreate it.
-    if (lockDynamicEventsAscending(listOf(current.eventId))[current.eventId]?.isOccurred != true) {
-        emitDynamicEventInTx(PostgresAgentTransactions, schema, current.eventId, current.waitPayload(source), current.createdAt)
-    }
-    jdbc.rebindCompletionWaiters(publicId, current.eventId)
-}
-
-/** The caller owns the source Agent row; observers register under the same lock. */
-internal fun JdbcTransaction.publishCompletionInTx(
-    schema: String,
-    source: LockedAgentMetadata,
-    commitId: Long,
-    outcome: AgentCompletionOutcome,
-    reason: String?,
-    now: Instant,
-) {
-    val jdbc = connection.connection as Connection
-    val eventId = "completion-commit:$commitId"
-    val publicId = DynamicEventId.Completed(source.agentId).encode()
-    lockDynamicEventsAscending(listOf(publicId))
-    ensurePendingDynamicEventInTx(eventId)
-    val event = lockDynamicEventsAscending(listOf(eventId))[eventId]
-    if (event?.isOccurred == true) return
-    val parent = source.parentAgentId
-    val ledger: EventLedger = PostgresEventLedger(this, schema, PostgresAgentTransactions)
-    if (parent != null) ledger.registerOwnerInterest(eventId, ownerAgentId = parent, ownerEpoch = null)
-    // Detach this cohort from the stable address before publishing. Future registrations
-    // remain on the stable address and cannot be matched by delivery of this occurrence.
-    jdbc.rebindCompletionWaiters(publicId, eventId)
-    ledger.emit(
-        eventId = eventId,
-        payload = completionPayload(source, eventId, outcome, reason, owner = parent),
-        now = now,
-        allowInsertOnEmit = false,
-    )
-}
-
 internal fun JdbcTransaction.publishBatchCompletionInTx(
     schema: String,
     source: LockedAgentMetadata,
-    index: Int,
+    index: Long,
     commits: List<AgentCommit>,
 ) {
     val selected = commits.executionPositionInGroup { it.commitType } ?: return
     if (!selected.commitType.isExecutionResult()) return
     val jdbc = connection.connection as Connection
     val result = jdbc.readAgentStateRow(source.agentId, index) {
-        if (getInt("state_index") != index || getString("state_type") != selected.commitType.wireName) {
+        if (getLong("state_index") != index || getString("state_type") != selected.commitType.wireName) {
             return@readAgentStateRow null
         }
         val completed = agentState() as? AgentState.Completed ?: return@readAgentStateRow null
         EffectiveCompletion(completed, getLong("state_id"), getObject("state_at", OffsetDateTime::class.java).toInstant().toKotlinInstant())
     } ?: return
-    publishCompletionInTx(schema, source, result.commitId, result.outcome, result.reason, result.createdAt)
+    PostgresEventLedger(this, schema).emit(
+        DynamicEventId.Completed(source.agentId).encode(),
+        completionPayload(source, result.eventId, result.outcome, result.reason, source.parentAgentId),
+        pgClockTimestamp(),
+    )
 }
 
-internal fun AgentCommitType.isExecutionResult(): Boolean =
-    this in AgentCommitType.ExecutionResultTypes
+internal fun CommitType.isExecutionResult(): Boolean =
+    atSafePoint() == CommitType.CompletedSuccess || this == CommitType.CompletedFailure
 
 public fun JdbcTransaction.enqueueAgentTurnWakeup(
     agent: AgentId,
     command: TurnControl,
-    eventId: String? = null,
 ) {
     val jdbc = connection.connection as Connection
     val schema = checkNotNull(jdbc.schema?.takeIf(String::isNotBlank)) {
         "Active JDBC schema is required for enqueueAgentTurnWakeup."
     }
-    insertWakeupOutboxInTx(schema = schema, agentId = agent, command = command, eventId = eventId)
+    PostgresEventLedger(this, schema).enqueueDirectWakeup(agent, command)
 }

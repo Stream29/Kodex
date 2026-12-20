@@ -2,9 +2,9 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.contract.AgentReadService
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
@@ -41,7 +41,7 @@ internal suspend fun Notification.toCloudAskHookEvent(agents: AgentReadService):
     if (this !is Notification.AskUserCreated) return null
     val storage = agents.getAgentStorage(agentId) ?: return null
     val head = storage.currentHead()
-    if (head.headIndex < 0 || storage.getAskUsersAt(head.headIndex).none { it == entry }) return null
+    if (head.headIndex == 0L || storage.getAskUsersAt(head.headIndex).none { it == entry }) return null
     return CloudNotificationHookEvent.AskUserCreated(agentId, head.revertClock, entry.askId, entry)
 }
 
@@ -232,14 +232,14 @@ internal class CloudNotificationHookDispatcher(
                     cachedMessage
                 } else {
                     storage.getCommitExact(event.commitIndex, expectedRevertClock = event.revertClock)
-                        .firstOrNull { it.ordinal == event.ordinal }?.commit as? StableAssistantMessage ?: return null
+                        .firstOrNull { it.partIndex == event.partIndex }?.commit as? AssistantMessage.Final ?: return null
                 }
                 Notification.Stop.AssistantMessage(rootId, message, agentId)
             }
             is CloudNotificationHookEvent.AskUserCreated -> {
                 val snapshot = storage.getLastCommitsIn(
-                    0..Int.MAX_VALUE,
-                    AgentCommitType.AskUserTypes,
+                    1L..Long.MAX_VALUE,
+                    setOf(CommitType.SnapshotAskUser),
                     limit = 1,
                     expectedRevertClock = event.revertClock,
                 ).lastOrNull()?.commit as? AskUserSnapshot ?: return null

@@ -2,7 +2,6 @@ package io.github.stream29.kodex.eventbus.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
@@ -31,7 +30,6 @@ public sealed interface DynamicEventId {
         }
     }
 
-    public data class Timeout(public val awaitId: AwaitId) : DynamicEventId
 }
 
 /** Encodes this identity into its unique canonical ASCII wire representation. */

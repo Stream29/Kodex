@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentturn.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -64,7 +63,6 @@ public sealed interface QueuedControlEntry {
         override val index: Int,
         public val control: TurnControl,
         /** Proof from the outer sealed_winner envelope, never from the control payload. */
-        public val sealedScope: AcpPromptScope? = null,
         /** Store-assigned identity of this admission, not the caller's deduplication key. Null on legacy items. */
         public val deliveryId: String? = null,
     ) : QueuedControlEntry
@@ -74,7 +72,6 @@ public sealed interface QueuedControlEntry {
         override val index: Int,
         public val errorMessage: String,
         public val commandId: String? = null,
-        public val awaitId: AwaitId? = null,
     ) : QueuedControlEntry
 }
 
@@ -101,7 +98,7 @@ public data class TurnRecoveryStatus(
 public enum class ControlSelection {
     Head,
 
-    /** Select Resume or ClearPending immediately after a nonempty Steer/AwaitTimeout/BuiltinAwaitEvent prefix when tools are pending. */
+    /** Select Resume immediately after a nonempty Steer/AwaitTimeout prefix when tools are pending. */
     ResumeBehindSteers,
 }
 
@@ -109,8 +106,8 @@ public enum class ControlSelection {
 public fun List<TurnControl>.candidateIndex(selection: ControlSelection): Int = when (selection) {
     ControlSelection.Head -> if (isEmpty()) -1 else 0
     ControlSelection.ResumeBehindSteers -> indexOfFirst {
-        it !is TurnControl.Steer && it !is TurnControl.AwaitTimeout && it !is TurnControl.BuiltinAwaitEvent
-    }.takeIf { it > 0 && (this[it] is TurnControl.Resume || this[it] is TurnControl.ClearPending) } ?: -1
+        it !is TurnControl.Steer && it !is TurnControl.AwaitTimeout
+    }.takeIf { it > 0 && this[it] is TurnControl.Resume } ?: -1
 }
 
 /** A candidate, not permission to execute. [TurnStore.dequeueHead] must still win its atomic CAS. */
@@ -120,7 +117,6 @@ public data class ControlClaim(
     public val selection: ControlSelection,
     public val rawToken: String = "",
     public val index: Int = 0,
-    public val sealedScope: AcpPromptScope? = null,
 )
 
 @Serializable
@@ -144,6 +140,3 @@ public data class TurnError(
 /** Command IDs are scoped to the agent that accepted the control. */
 @Serializable
 public data class AgentTurnError(public val agentId: AgentId, public val error: TurnError)
-
-/** ClearPending committed at least one interruption before a later interruption failed. */
-public const val PendingClearPartiallyCommittedCode: String = "PENDING_CLEAR_PARTIALLY_COMMITTED"

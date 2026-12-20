@@ -13,7 +13,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.GlobalOperationRejected
 import io.github.stream29.kodex.backend.http.globalRejection
 import io.github.stream29.kodex.eventbus.contract.CatalogRefreshBus
-import io.github.stream29.kodex.eventbus.contract.ownerEventCommandId
 import io.github.stream29.kodex.scheduler.contract.CronExpression
 import io.github.stream29.kodex.scheduler.contract.Guard
 import io.github.stream29.kodex.scheduler.contract.JobStatus
@@ -235,7 +234,7 @@ public class ScheduleService(
         val source = "schedule:$scheduleId:fire:$seq"
         val event = StableScheduleEvent(scheduleId, row.description, row.message)
         val command = TurnControl.Steer(
-            commandId = ownerEventCommandId(source, root),
+            commandId = source,
             targetEpoch = lockedRoot.revertClock,
             events = listOf(event),
             sourceEventId = source,

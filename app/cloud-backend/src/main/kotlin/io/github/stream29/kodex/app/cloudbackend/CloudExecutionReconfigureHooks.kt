@@ -14,7 +14,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -127,7 +127,7 @@ internal class CloudExecutionReconfigureHooks(
         previous: KodexAgentSettings,
         targetCwd: AgentCwd,
         targetConfig: AgentProviderConfig,
-        continuation: ContinuationCursor?,
+        continuation: Continuation?,
         explicit: ResponsesExplicitFields,
         responsesOptions: AgentRunnerSettings.Responses?,
     ): Validation = validator.validate(previous, targetCwd, targetConfig, explicit, responsesOptions)
@@ -136,13 +136,13 @@ internal class CloudExecutionReconfigureHooks(
         agentId: AgentId,
         previous: KodexAgentSettings,
         target: KodexAgentSettings,
-        continuation: ContinuationCursor?,
+        continuation: Continuation?,
         continuationReused: Boolean,
     ): ReconcileResult {
         if (!continuationReused) return ReconcileResult.Ready()
         val old = previous.runner.providerConfig as? AgentProviderConfig.Acp ?: return ReconcileResult.Ready()
         val next = target.runner.providerConfig as? AgentProviderConfig.Acp ?: return ReconcileResult.Ready()
-        val cursor = continuation as? ContinuationCursor.Acp ?: return ReconcileResult.Ready()
+        val cursor = continuation as? Continuation.Acp ?: return ReconcileResult.Ready()
         if (old.clientConfigId != next.clientConfigId ||
             previous.cwd != target.cwd ||
             cursor.clientConfigId != next.clientConfigId ||

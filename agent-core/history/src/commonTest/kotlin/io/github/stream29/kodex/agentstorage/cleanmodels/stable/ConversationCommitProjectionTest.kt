@@ -41,12 +41,12 @@ val stableCleanEventProjectionTest by testSuite {
 
         val events = listOf(
             StableUserMessage(user.content),
-            StableAssistantMessage(
+            AssistantMessage.Final(
                 content = assistant.content,
                 id = assistant.id,
                 phase = assistant.phase,
             ),
-            StableDeveloperMessage(developer.content),
+            IndexEvent.NoSteer.LegacyDeveloperMessage(developer.content),
             StableAgentMessage(
                 author = agent.author,
                 recipient = agent.recipient,
@@ -59,7 +59,7 @@ val stableCleanEventProjectionTest by testSuite {
             listOf(user, assistant, developer, agent, reasoning),
             events.flatMap(AgentCommit::toResponseHistoryItems),
         )
-        assertEquals("Done.", (events[1] as StableAssistantMessage).text)
+        assertEquals("Done.", (events[1] as AssistantMessage).text)
     }
 
     test("hosted completed tools retain their concrete item types") {
@@ -96,7 +96,7 @@ val stableCleanEventProjectionTest by testSuite {
 
     test("context compaction is a provider-facing index event") {
         val compaction = ResponseItem.Compaction(encryptedContent = "compact")
-        val contextCompaction: IndexCommit = StableContextCompaction(
+        val contextCompaction: IndexCommit = CompactionPoint.Native(
             id = compaction.id,
             encryptedContent = compaction.encryptedContent,
         )

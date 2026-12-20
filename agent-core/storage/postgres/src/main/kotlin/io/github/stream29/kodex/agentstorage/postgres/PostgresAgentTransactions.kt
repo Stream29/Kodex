@@ -21,11 +21,9 @@ public object PostgresAgentTransactions : AgentTxLockPort {
     override fun lockSingleAgentInTree(tx: JdbcTransaction, agent: AgentId): LockedAgentMetadata? = tx.lockSingleAgentInTree(agent)
     override fun latestAsks(tx: JdbcTransaction, agent: AgentId): List<AskUserEntry> = latestAskUserEntries(agent.value)
     override fun completion(tx: JdbcTransaction, agent: LockedAgentMetadata): Pair<Instant, DynamicEventRecordPayload>? =
-        tx.waitConnection.readEffectiveCompletion(agent.agentId)?.let { it.createdAt to it.waitPayload(agent) }
+        (tx.connection.connection as Connection).readEffectiveCompletion(agent.agentId)?.let { it.createdAt to it.waitPayload(agent) }
     override fun isPendingSubagentAsk(tx: JdbcTransaction, parent: AgentId, event: StableSubagentAskEvent): Boolean =
-        tx.waitConnection.isPendingSubagentAsk(parent, event)
-    override fun cancelDisconnectedAsk(tx: JdbcTransaction, schema: String, agent: LockedAgentMetadata, ask: AskId): TimelineHead? =
-        tx.cancelDisconnectedAsk(schema, agent, ask)
+        (tx.connection.connection as Connection).isPendingSubagentAsk(parent, event)
 
     override fun allocateTerminalSequence(tx: JdbcTransaction, creator: AgentId): Long {
         val jdbc = tx.connection.connection as Connection
@@ -47,7 +45,7 @@ public object PostgresAgentTransactions : AgentTxLockPort {
     }
 
     override fun currentEpoch(tx: JdbcTransaction, agent: AgentId): RevertClock? =
-        tx.waitConnection.prepareStatement("SELECT revert_clock FROM agents WHERE agent_id = ?").use { stmt ->
+        (tx.connection.connection as Connection).prepareStatement("SELECT revert_clock FROM agents WHERE agent_id = ?").use { stmt ->
             stmt.setInt(1, agent.value)
             stmt.executeQuery().use { rs ->
                 if (rs.next()) RevertClock(rs.getLong(1)) else null
@@ -55,7 +53,7 @@ public object PostgresAgentTransactions : AgentTxLockPort {
         }
 
     override fun requireHostTurn(tx: JdbcTransaction, agentId: AgentId, epoch: RevertClock, turnClock: TurnClock) {
-        tx.waitConnection.prepareStatement(
+        (tx.connection.connection as Connection).prepareStatement(
             "SELECT 1 FROM agents WHERE agent_id = ? AND revert_clock = ? AND turn_clock = ?",
         ).use {
             it.setInt(1, agentId.value)
@@ -67,9 +65,4 @@ public object PostgresAgentTransactions : AgentTxLockPort {
         }
     }
 
-    override val currentStopQuery: String = """
-        SELECT 1 FROM agents a
-        WHERE a.agent_id::text = split_part(d.event_id, ':', 2)
-          AND d.event_id = format('agent:%s:stopped:%s', a.agent_id, a.turn_clock)
-    """.trimIndent()
 }

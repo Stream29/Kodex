@@ -3,24 +3,24 @@ package io.github.stream29.kodex.agentstorage.postgres
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.projectAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import java.sql.Connection
 import java.sql.ResultSet
 
 /** Select `agent_state.*` alongside the caller's columns, then read with [agentState]. */
-public fun agentStateJoinSql(agentIdSql: String, throughIndexSql: String = "2147483647"): String =
+public fun agentStateJoinSql(agentIdSql: String, throughIndexSql: String = "9223372036854775807"): String =
     "LEFT JOIN LATERAL agent_history_position($agentIdSql, ($throughIndexSql)) agent_state ON TRUE"
 
 internal fun ResultSet.effectivePending(): List<PendingRecord> =
     getString("pending_payload")?.let {
-        (AgentCommitType.UnstableSnapshot.decodePayloadJson(it) as UnstableSnapshot).events
+        (CommitType.SnapshotPendingTools.decodePayloadJson(it) as Snapshot.PendingTools).items
     }.orEmpty()
 
 public fun ResultSet.agentState(): AgentState {
-    val type = getString("state_type")?.let(AgentCommitType::fromWireName)
+    val type = getString("state_type")?.let(CommitType::fromWireName)
     return projectAgentState(type, effectivePending()) {
         checkNotNull(type).decodePayloadJson(getString("state_payload"))
     }
@@ -45,12 +45,12 @@ public fun Connection.readAgentStates(agentIds: Collection<AgentId>): Map<AgentI
 }
 
 internal inline fun <T> Connection.readAgentStateRow(
-    agentId: AgentId, throughIndex: Int = Int.MAX_VALUE, read: ResultSet.() -> T,
+    agentId: AgentId, throughIndex: Long = Long.MAX_VALUE, read: ResultSet.() -> T,
 ): T? =
     prepareStatement(
         "SELECT agent_state.* FROM agents a ${agentStateJoinSql("a.agent_id", "?")} WHERE a.agent_id = ?",
     ).use { stmt ->
-        stmt.setInt(1, throughIndex)
+        stmt.setLong(1, throughIndex)
         stmt.setInt(2, agentId.value)
         stmt.executeQuery().use { rows -> if (rows.next()) rows.read() else null }
     }

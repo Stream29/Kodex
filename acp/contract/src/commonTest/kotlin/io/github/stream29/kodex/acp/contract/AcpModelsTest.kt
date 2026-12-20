@@ -38,6 +38,7 @@ class AcpModelsTest {
 
     @Test
     fun `context usage distinguishes unknown capacity and rejects negative counts`() {
+        assertEquals(4_294_967_296L, AcpContextUsage(42, 4_294_967_296L).normalizedContextWindowTokens())
         assertNull(AcpContextUsage(42, 0).normalizedContextWindowTokens())
         val usage = AcpContextUsage(42, 100)
         assertEquals(100L, usage.normalizedContextWindowTokens())

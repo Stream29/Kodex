@@ -9,14 +9,10 @@ package io.github.stream29.kodex.app.backend.persistence
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentTransactions
-import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.eventbus.contract.*
-import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.rpc.models.ActiveTextMaxChunkBytes
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalActiveLease
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalDetails
@@ -48,7 +44,6 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -68,6 +63,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 private val terminalStoreLogger = KotlinLogging.logger {}
 private val TerminalKeepalive: Duration = 20.seconds
@@ -157,7 +154,7 @@ public class RedisEnvironmentTerminalStore(
 
     /**
      * Reserves a terminal preparing ticket (`ticket_state = "reserved"`) and immutable exit
-     * provenance in Redis WITHOUT adding it to the active lease ZSET or emitting any exit fact.
+     * provenance in Redis. An abandoned reservation expires without emitting an exit fact.
      *
      * Rejects late reservations if the ticket was already frozen or claimed/terminated.
      */
@@ -194,6 +191,7 @@ public class RedisEnvironmentTerminalStore(
                 sessionKey,
                 provenanceKey(),
                 frozenTicketKey(ref),
+                leasesKey(),
             ),
             arrayOf(
                 ref.value.encodeToByteArray(),
@@ -270,7 +268,7 @@ public class RedisEnvironmentTerminalStore(
 
     /**
      * Atomically freezes an un-dispatched preparing ticket (`absent | reserved -> frozen`) so
-     * concurrent or late callers cannot reserve or dispatch it before PG deletes the preparing row.
+     * concurrent or late callers cannot reserve or dispatch it.
      * Returns `false` if [claimDispatchTicket] already transitioned the ticket to `dispatching`
      * or if a different ticket owns [ref].
      */
@@ -302,8 +300,7 @@ public class RedisEnvironmentTerminalStore(
 
     /**
      * Convenience wrapper for non-PG unit/buffer tests: reserves a random ticket and immediately
-     * claims it into `dispatching` with a 60s rolling lease. Production paths use the two-step PG
-     * preparing ledger + [reserveTerminalTicket] + [claimDispatchTicket].
+     * claims it into `dispatching` with a rolling lease.
      */
     override suspend fun createPendingRunning(
         ref: EnvironmentTerminalRef,
@@ -455,7 +452,7 @@ public class RedisEnvironmentTerminalStore(
 
     /** Only the replica winning the Redis transition dispatches KillTerminal. */
     public fun startLeaseReaper(
-        scope: CoroutineScope, events: TerminalEventPort, database: PostgresDatabase,
+        scope: CoroutineScope, events: TerminalEventPort,
         kill: suspend (EnvironmentId, EnvironmentTerminalRef) -> Unit,
     ): Job = scope.launch(CoroutineName("cloud-env-terminal-lease-reaper")) {
         val requests = Channel<Unit>(Channel.CONFLATED)
@@ -477,7 +474,6 @@ public class RedisEnvironmentTerminalStore(
                     val due = reapHardDeadlines(clock.now())
                     coroutineScope { for ((ref, env) in due) launch { kill(env, ref) } }
                     reapExpiredTerminals(events, kill)
-                    scanExpiredPreparingTickets(database)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
@@ -525,10 +521,7 @@ public class RedisEnvironmentTerminalStore(
         }
     }
 
-    /**
-     * Disables future Owner steer notifications for a running terminal (while keeping `Exited`
-     * fact emission intact for any waiting `event_awaits`).
-     */
+    /** Suppress Owner notification without suppressing the exit fact or explicit listeners. */
     override suspend fun disableExitNotification(ref: EnvironmentTerminalRef) {
         conn().evalLuaScript<ByteArray, ByteArray, Long>(
             LUA_DISABLE_NOTIFY,
@@ -561,16 +554,18 @@ public class RedisEnvironmentTerminalStore(
         return true
     }
 
-    /**
-     * Sole terminal-to-PG exit bridge (§四.4): drains Redis `terminal-event-outbox` into
-     * PostgreSQL `dynamic_events` via [emitDynamicEventInTx] in strict §四.1 lock order
-     * (Owner Tree Shared -> Owner Agent KeyShare -> `dynamic_events`), then atomically ACKs the
-     * outbox entry, `HDEL`s provenance, and removes any residual lease entries.
-     *
-     * Emits for ALL terminal final states (`Exited`, `Killed`, `Disconnected`), setting
-     * `ownerAgentId = null` when `notifyOnExit = false` or when no live owner exists. Never
-     * resurrects retired or GC'd rows (`allowInsertOnEmit = false`).
-     */
+    public suspend fun hasPendingExit(ref: EnvironmentTerminalRef): Boolean =
+        conn().async().hexists(provenanceKey(), ref.value.encodeToByteArray()).awaitRedisCancellable() == true
+
+    /** A terminated ticket stays bound while the exit bridge is committing its frozen fact. */
+    public suspend fun dispatchTicket(ref: EnvironmentTerminalRef): Pair<String, Boolean>? {
+        val raw = conn().async().hget(provenanceKey(), ref.value.encodeToByteArray()).awaitRedisCancellable() ?: return null
+        val ticket = TerminalOutboxJson.parseToJsonElement(raw.decodeToString()).jsonObject
+        return ticket.getValue("dispatchTicket").jsonPrimitive.content to
+            (ticket.getValue("ticketState").jsonPrimitive.content == "reserved")
+    }
+
+    /** Verify the frozen bytes and ticket before delivery, ACK only after PG commits. */
     private suspend fun drainTerminalExitOutbox(
         events: TerminalEventPort,
     ): Int = deliveryLock.withLock {
@@ -611,10 +606,10 @@ public class RedisEnvironmentTerminalStore(
                         }
                         continue
                     }
-                    val clearProvenance = events.publish(event)
-                    if (!clearProvenance) terminalStoreLogger.error { "Dispatch ticket mismatch for $rawRef; isolating exit." }
-                    ackTerminalOutbox(refBytes, payloadBytes, event.takeIf { clearProvenance })
-                    if (clearProvenance) drained++
+                    if (events.publish(event)) {
+                        ackTerminalOutbox(refBytes, payloadBytes, event)
+                        drained++
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -664,6 +659,7 @@ public class RedisEnvironmentTerminalStore(
                         hardDeadlinesKey(),
                         provenanceKey(),
                         pendingEventsKey(),
+                        frozenTicketKey(ref),
                     ),
                     arrayOf(
                         ref.value.encodeToByteArray(),
@@ -672,6 +668,7 @@ public class RedisEnvironmentTerminalStore(
                         changesPrefix().encodeToByteArray(),
                         envZsetPrefix().encodeToByteArray(),
                         sessionZsetPrefix().encodeToByteArray(),
+                        FrozenTicketRetentionMillis.toString().encodeToByteArray(),
                     ),
                 )
                 if (environment != null) {
@@ -687,54 +684,6 @@ public class RedisEnvironmentTerminalStore(
         return totalReaped
     }
 
-    /**
-     * Scans expired terminal preparing rows in PostgreSQL (`idx_terminal_preparing`), atomically
-     * CAS-freezes each ticket in Redis via [freezePreparingTicket] FIRST, and only upon confirmed
-     * freeze retires the PG row via [retireEventsInStrictOrder] with `allowDeleteTerminalPreparing = true`.
-     * Tickets that already won [claimDispatchTicket] (`dispatching`) are skipped untouched.
-     */
-    private suspend fun scanExpiredPreparingTickets(
-        database: PostgresDatabase,
-        dispatcher: CoroutineDispatcher = database.ioDispatcher,
-    ): Int {
-        val cutoff = database.suspendTransaction(dispatcher) { pgClockTimestamp() }
-        var afterDeadline: Instant? = null
-        var afterEventId: String? = null
-        var retired = 0
-        do {
-            val expired = database.suspendTransaction(dispatcher) {
-                scanExpiredTerminalPreparingTickets(cutoff, ReapBatchSize.toInt(), afterDeadline, afterEventId)
-            }
-            if (expired.isEmpty()) break
-            afterDeadline = expired.last().deadline
-            afterEventId = expired.last().eventId
-            for (ticket in expired) {
-                val parsed = parseDynamicEventIdOrNull(ticket.eventId) as? DynamicEventId.Exited ?: continue
-                try {
-                    if (!freezePreparingTicket(parsed.ref, ticket.payload.dispatchTicket)) continue
-                    val didRetire = database.suspendTransactionRetryingDrift(dispatcher) {
-                        retireEventsInStrictOrder(
-                            agents = PostgresAgentTransactions,
-                            schema = database.config.schema,
-                            retiringEventIds = setOf(ticket.eventId),
-                            reason = "TERMINAL_PREPARING_EXPIRED",
-                            now = pgClockTimestamp(),
-                            allowDeleteTerminalPreparing = true,
-                        )
-                    }
-                    if (didRetire) retired++
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    terminalStoreLogger.warn(failure) {
-                        "Failed to freeze or retire expired preparing ticket ${ticket.eventId}; will retry."
-                    }
-                }
-            }
-        } while (expired.size == ReapBatchSize.toInt())
-        return retired
-    }
-
     private suspend fun ackTerminalOutbox(
         ref: ByteArray,
         rawPayload: ByteArray,
@@ -748,12 +697,14 @@ public class RedisEnvironmentTerminalStore(
                 provenanceKey(),
                 leasesKey(),
                 hardDeadlinesKey(),
+                verified?.let { frozenTicketKey(it.ref) } ?: byteArrayOf(),
             ),
             arrayOf(
                 ref,
                 rawPayload,
                 verified?.dispatchTicket.orEmpty().encodeToByteArray(),
                 verified?.version?.toString().orEmpty().encodeToByteArray(),
+                FrozenTicketRetentionMillis.toString().encodeToByteArray(),
             ),
         )
     }
@@ -1118,6 +1069,7 @@ public class RedisEnvironmentTerminalStore(
                 hardDeadlineMs = hardDeadline or cjson.null,
             })
             redis.call('HSET', KEYS[5], ARGV[1], prov)
+            redis.call('ZADD', KEYS[7], leaseExpireAt, ARGV[1])
             redis.call('HSET', KEYS[1],
                 'ref', ARGV[1], 'dispatchTicket', ARGV[2],
                 'environmentId', ARGV[3],
@@ -1219,6 +1171,8 @@ public class RedisEnvironmentTerminalStore(
             LUA_PUBLISH_CHANGES + "\n" + """
             if redis.call('HEXISTS', KEYS[10], ARGV[1]) == 1 then return 0 end
             if ARGV[6] ~= '' then
+                local raw = redis.call('HGET', KEYS[8], ARGV[1])
+                if not raw or cjson.decode(raw).dispatchTicket ~= ARGV[6] then return 0 end
                 redis.call('SET', KEYS[9], ARGV[6], 'PX', math.floor(tonumber(ARGV[7])))
             end
             redis.call('HDEL', KEYS[8], ARGV[1])
@@ -1247,6 +1201,8 @@ public class RedisEnvironmentTerminalStore(
             if status == 'exited' then
                 if ARGV[5] ~= '' then return {200, total, 0} else return {410, total, 0} end
             end
+            local raw = redis.call('HGET', KEYS[8], ARGV[1])
+            if not raw or cjson.decode(raw).ticketState ~= 'dispatching' then return {410, total, 0} end
             local nowMs = tonumber(ARGV[6])
             local activeLeaseMs = math.floor(tonumber(ARGV[7]))
             local retentionMs = math.floor(tonumber(ARGV[8]))
@@ -1339,7 +1295,9 @@ public class RedisEnvironmentTerminalStore(
                 local meta = prefix .. ':meta:' .. ref
                 local row = redis.call('HMGET', meta, 'status', 'environmentId', 'agentId', 'hardDeadlineMs')
                 local envId, agentId, deadline = row[2], row[3] or '', tonumber(row[4])
-                if row[1] ~= 'running' or not envId or (ARGV[1] == '' and not deadline) then
+                local raw = redis.call('HGET', KEYS[5], ref)
+                if row[1] ~= 'running' or not envId or not raw or cjson.decode(raw).ticketState ~= 'dispatching'
+                    or (ARGV[1] == '' and not deadline) then
                     redis.call('ZREM', KEYS[3], ref)
                 elseif ARGV[1] == '' and deadline > nowMs then
                     redis.call('ZADD', KEYS[3], deadline, ref)
@@ -1404,6 +1362,17 @@ public class RedisEnvironmentTerminalStore(
             end
             local p = cjson.decode(rawProv)
             if p.ticketState ~= 'dispatching' then
+                if p.ticketState == 'reserved' then
+                    redis.call('SET', KEYS[8], p.dispatchTicket, 'PX', ARGV[7])
+                    redis.call('HDEL', KEYS[6], ARGV[1])
+                    redis.call('DEL', KEYS[1], KEYS[2])
+                    redis.call('ZREM', KEYS[3], ARGV[1])
+                    redis.call('ZREM', ARGV[5] .. p.environmentId .. ':terminals', ARGV[1])
+                    local agentId = intStringOrEmpty(p.ownerAgentId)
+                    if agentId ~= '' then redis.call('ZREM', ARGV[6] .. agentId .. ':terminals', ARGV[1]) end
+                    redis.call('PUBLISH', ARGV[3], 'removed')
+                    publishChanges(ARGV[4], p.environmentId, agentId)
+                end
                 redis.call('ZREM', KEYS[4], ARGV[1])
                 redis.call('ZREM', KEYS[5], ARGV[1])
                 return nil
@@ -1450,6 +1419,7 @@ public class RedisEnvironmentTerminalStore(
             if current ~= ARGV[2] then return 0 end
             redis.call('HDEL', KEYS[1], ARGV[1])
             if ARGV[3] ~= '' and verified() then
+                redis.call('SET', KEYS[5], ARGV[3], 'PX', ARGV[5])
                 redis.call('HDEL', KEYS[2], ARGV[1])
                 redis.call('ZREM', KEYS[3], ARGV[1])
                 redis.call('ZREM', KEYS[4], ARGV[1])

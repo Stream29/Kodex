@@ -12,7 +12,7 @@ internal fun AgentHistoryView(
     model: AgentHistoryViewModel,
     viewState: AgentHistoryViewState = remember(model) { AgentHistoryViewState() },
     onOpenEntryContextMenu: ((
-        generation: Long, storageIndex: Int, item: HistoryItemViewModel,
+        generation: Long, storageIndex: Long, item: HistoryItemViewModel,
         anchor: TuiPopupAnchor, clickPosition: IntOffset?,
     ) -> Unit)? = null,
 ) {

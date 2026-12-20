@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.agentruntime.composition
 
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+
+import io.github.stream29.kodex.eventbus.contract.EventLedger
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
@@ -51,6 +55,8 @@ public data class KodexAgentDependencies(
     public val readAgentState: (suspend (AgentId) -> AgentState?)? = null,
     /** Reads the currently available shell names for a bound environment without triggering daemon RPCs. */
     public val availableShellsProvider: (suspend (environmentId: String) -> List<String>)? = null,
+    public val readAcpHistoryBound: (suspend (AgentId, MainTrackFrontier) -> Long)? = null,
+    public val withEventLedger: (suspend ((EventLedger) -> Unit) -> Unit)? = null,
     public val geminiProviderResolver: (suspend (providerId: String) -> GeminiExecutionTarget?)? = null,
 )
 

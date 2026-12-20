@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -50,12 +50,12 @@ public fun JdbcTransaction.queryAgentCwd(agentId: AgentId): AgentCwd? =
 /** Records the timestamp of a commit group in the same transaction as its history rows. */
 public fun JdbcTransaction.touchAgentTimestamps(
     agentId: AgentId,
-    commitIndex: Int,
+    commitIndex: Long,
     timestamp: Instant,
     clearArchivedAt: Boolean = false,
 ) {
     val updated = AgentsTable.update({ AgentsTable.agentId eq agentId.value }) {
-        if (commitIndex == 0) it[AgentsTable.createdAt] = timestamp
+        if (commitIndex == 1L) it[AgentsTable.createdAt] = timestamp
         it[AgentsTable.updatedAt] = timestamp
     }
     check(updated == 1) { "Missing Agent $agentId." }
@@ -73,7 +73,7 @@ public fun JdbcTransaction.recomputeAgentExecution(agentId: AgentId, isRoot: Boo
     fun boundaryTimestamp(order: SortOrder): Instant? = AgentCommitsTable
         .select(AgentCommitsTable.createdAt)
         .where { AgentCommitsTable.agentId eq id }
-        .orderBy(AgentCommitsTable.commitIndex to order, AgentCommitsTable.ordinal to order)
+        .orderBy(AgentCommitsTable.commitIndex to order, AgentCommitsTable.partIndex to order)
         .limit(1)
         .singleOrNull()
         ?.get(AgentCommitsTable.createdAt)
@@ -94,12 +94,12 @@ public fun JdbcTransaction.recomputeAgentExecution(agentId: AgentId, isRoot: Boo
 
 internal fun latestAgentSettings(id: Int): KodexAgentSettings? =
     AgentCommitsTable
-        .select(AgentCommitsTable.payloadJson)
+        .select(AgentCommitsTable.payload)
         .where {
             (AgentCommitsTable.agentId eq id) and
-                (AgentCommitsTable.type eq AgentCommitType.SettingsSnapshot.wireName)
+                (AgentCommitsTable.commitType eq CommitType.SnapshotLlmSettings.wireName)
         }
-        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.ordinal to SortOrder.DESC)
+        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.partIndex to SortOrder.DESC)
         .limit(1)
         .singleOrNull()
-        ?.let { AgentCommitType.SettingsSnapshot.decodePayloadJson(it[AgentCommitsTable.payloadJson]) as KodexAgentSettings }
+        ?.let { CommitType.SnapshotLlmSettings.decodePayloadJson(it[AgentCommitsTable.payload]) as KodexAgentSettings }

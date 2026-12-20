@@ -41,13 +41,13 @@ import kotlinx.serialization.json.JsonObject
 
 /** Snapshot of an Agent's current durable/live status used by `kodex agent status` and spawn inheritance. */
 public data class CliAgentSnapshot(
-    public val latestIndex: Int,
+    public val latestIndex: Long,
     public val settings: KodexAgentSettings,
     public val state: AgentStateValue,
     public val tokenMeta: LlmRequestMeta? = null,
     public val lifecycle: SessionLifecycle? = null,
     @SerialName("session_type") public val sessionType: String = AgentSessionType.fromLifecycle(lifecycle).wireName,
-    public val revertClock: RevertClock = RevertClock(1L),
+    public val revertClock: RevertClock = RevertClock(0L),
     public val turnClock: Long = 0L,
     public val currentStopEventId: String? = null,
     public val lastStopEventId: String? = null,
@@ -138,7 +138,7 @@ public interface CliCoreBackend {
     public suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage
     public suspend fun renameAgent(agentId: AgentId, name: String): Unit
     public suspend fun readAgentCommits(
-        agentId: AgentId, types: Set<AgentCommitType>, from: Int, to: Int?,
+        agentId: AgentId, types: Set<CommitType>, from: Long, to: Long?,
         first: Int?, last: Int?, expectedEpoch: RevertClock?,
     ): AgentCommitPage
     public suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot
@@ -155,8 +155,7 @@ public interface CliCoreBackend {
     public suspend fun resumeAgent(agentId: AgentId, commandId: String): TurnControlAccepted
     public suspend fun compactAgent(agentId: AgentId, commandId: String, resume: Boolean): TurnControlAccepted
     public suspend fun readCompactionStatus(agentId: AgentId, commandId: String): CliCompactionStatus
-    public suspend fun clearPendingTools(agentId: AgentId, commandId: String, includeAwaits: Boolean, resume: Boolean): TurnControlAccepted
-    public suspend fun revertAgent(agentId: AgentId, commandId: String, expectedEpoch: RevertClock, untilExclusive: Int, resume: Boolean): TurnControlAccepted
+    public suspend fun revertAgent(agentId: AgentId, commandId: String, expectedEpoch: RevertClock, untilExclusive: Long, resume: Boolean): TurnControlAccepted
     public suspend fun getActiveTurnLeaseId(agentId: AgentId): TurnLeaseId?
     public suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult
     public suspend fun throwAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String): StopResult
@@ -329,7 +328,7 @@ internal data class CliAgentStatusOutput(
     @SerialName("last_stop_event_id") val lastStopEventId: String? = null,
     @SerialName("next_stop_event_id") val nextStopEventId: String? = null,
     @SerialName("completion_event_id") val completionEventId: String? = null,
-    @SerialName("latest_index") val latestIndex: Int,
+    @SerialName("latest_index") val latestIndex: Long,
     @SerialName("revert_clock") val revertClock: Long,
     val lifecycle: SessionLifecycle? = null,
     val now: String,

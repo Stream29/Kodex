@@ -3,8 +3,7 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.BackendStopping
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
-import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
-import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
+import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.app.backend.persistence.BusinessCommandAdmission
 import io.github.stream29.kodex.backend.http.BusinessCacheControl
@@ -762,12 +761,10 @@ internal fun classifyBusinessException(
         is PostgresFailure -> BusinessErrorCode.UNAVAILABLE to null
         is AskAnswerRejected -> when {
             failure.alreadyAnswered -> BusinessErrorCode.ASK_ALREADY_ANSWERED
-            failure.alreadyCancelled -> BusinessErrorCode.ASK_ALREADY_CANCELLED
-            else -> BusinessErrorCode.ASK_NOT_FOUND
+            else -> BusinessErrorCode.ASK_UNAVAILABLE
         } to BusinessEffect.NotApplied
-        is AskUserEntryNotFound -> BusinessErrorCode.ASK_NOT_FOUND to BusinessEffect.NotApplied
+        is AskUserUnavailable -> BusinessErrorCode.ASK_UNAVAILABLE to BusinessEffect.NotApplied
         is AskUserAlreadyAnswered -> BusinessErrorCode.ASK_ALREADY_ANSWERED to BusinessEffect.NotApplied
-        is AskUserAlreadyCancelled -> BusinessErrorCode.ASK_ALREADY_CANCELLED to BusinessEffect.NotApplied
         is DynamicEventException -> if (failure.code == DynamicEventErrorCode.GenerationExhausted) {
             BusinessErrorCode.GENERATION_EXHAUSTED to BusinessEffect.NotApplied
         } else {

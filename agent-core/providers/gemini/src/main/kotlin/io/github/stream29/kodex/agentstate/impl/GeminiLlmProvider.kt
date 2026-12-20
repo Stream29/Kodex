@@ -1,15 +1,15 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
+
+import io.github.stream29.kodex.agentstorage.contract.ext.*
+
 import io.github.stream29.kodex.agentcontext.prefix.render.render
 import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstate.tool.toPendingToolDraft
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.*
-import io.github.stream29.kodex.agentstorage.contract.ext.historyReadInstruction
-import io.github.stream29.kodex.agentstorage.contract.ext.switchHandoffAt
 import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
-import io.github.stream29.kodex.agentstorage.contract.ext.withHandoffProgress
-import io.github.stream29.kodex.agentstorage.contract.ext.handoffProgressAt
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.ext.commitRetainedView
 import io.github.stream29.kodex.openai.*
@@ -36,70 +36,25 @@ public class GeminiLlmProvider(
     override val switchCodec: SwitchCodec = object : SwitchCodec {
         // Preserve an unchanged runtime binding. Ordinary sampling still verifies the complete
         // scope and history digest, including provider-catalog edits made outside this queue.
-        override suspend fun canReuseContinuation(
+        override fun canReuseContinuation(
             source: KodexAgentSettings,
-            continuation: ContinuationCursor,
-            target: SwitchLlmRequest,
-        ): Boolean = continuation is ContinuationCursor.Gemini &&
-            source.runner.providerConfig == target.providerConfig && source.cwd == target.cwd
+            continuation: Continuation,
+            target: KodexAgentSettings,
+        ): Boolean = continuation is Continuation.Gemini &&
+            source.runner.providerConfig == target.runner.providerConfig && source.cwd == target.cwd
 
-        override suspend fun validateReplay(
-            replay: SwitchReplayInput,
-            target: SwitchLlmRequest,
-            targetSettings: KodexAgentSettings,
-            nativeCheckpointProviderId: String?,
-        ): SwitchReplayDecision {
-            val source = checkNotNull(replay.source)
-            val binding = binding(targetSettings)
-            val request = requestContext(targetSettings, prefixSource.takeIf { replay.validateTurnPrefix }, binding)
-            val settlement = replay.window.drop(replay.persisted.size)
-            val delta = settlement.mapIndexed { ordinal, event ->
-                IndexedAgentCommit(source.throughIndex + 1, event, ordinal = ordinal)
-            }
-            val progress = if (replay.fromAcp) {
-                source.storage.handoffProgressAt(source.throughIndex, source.revertClock, nativeOnly = true)
-            } else emptyList()
-            val marker = StableSwitchHandoff(SwitchMode.Replay, 0, accepted = true, progress = progress)
-            fun project(rows: List<IndexedAgentCommit>, handoff: StableSwitchHandoff) = safeProjection(
-                rows.withHandoffProgress(handoff.copy(through = HistoryPosition(source.throughIndex + 1, Int.MAX_VALUE))), null,
-            )
-            fun replaySelection(rows: List<IndexedAgentCommit>) = SwitchReplaySelection(false, handoff = marker,
-                validateRetention = { batch ->
-                    check(project(rows, batch.filterIsInstance<StableSwitchHandoff>().single())?.let(request::fits) == true) {
-                        GeminiRecoveryBudgetMessage
-                    }
-                },
-            )
-            val projected = project(replay.persisted + delta, marker)
-            val needsReadTool = replay.window.any { it is StableSummaryCompaction && it.handoff?.readHistory == true }
-            if (projected != null && (!needsReadTool || canRead(source.storage)) && request.fits(projected)) {
-                return replaySelection(replay.persisted + delta)
-            }
-            // An opaque source checkpoint need not force a lossy switch if readable history still fits.
-            val readable = readPlaintextCommitsForHandoff(source.storage, source.throughIndex, source.revertClock)
-            val recovered = project(indexed(readable + settlement), marker)
-            if (!recovered.isNullOrEmpty() && request.fits(recovered)) {
-                // The ordinary target request can recover this view again; do not copy the whole
-                // original history into a checkpoint or require the source provider to run.
-                return replaySelection(indexed(readable + settlement))
-            }
-            val choice = recoveryCheckpoint(source, request, preferRead = true, settlement)
-                ?: return SwitchReplayRejection(SwitchReplayFailure.ContextBudgetExceeded, GeminiRecoveryBudgetMessage)
-            return SwitchReplaySelection(
-                continuationReused = false,
-                checkpoint = choice,
-                validateRetention = { request.validateCheckpoint(source.storage, source.revertClock, it) },
-                handoff = StableSwitchHandoff(
-                    if (choice.handoff?.readHistory == true) SwitchMode.ReadHistory else SwitchMode.Compact,
-                    0, accepted = true,
-                ),
-            )
+        override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean {
+            if (window.any { it is CompactionPoint.Native || it is UnknownWork ||
+                    it is StableReasoning && !it.item.encryptedContent.isNullOrEmpty() }) return false
+            val input = safeProjection(indexed(window.filterNot { it is CompactionPoint.Handoff }), null) ?: return false
+            return RequestContext(target.instructions, buildJsonObject {}, tools, target.autoCompactionTokenLimit).fits(input)
         }
     }
 
     override suspend fun requestLlm(host: ProviderHost, turn: ProviderTurn, prefix: AgentContextPrefixSource): RequestFinish {
         if (host.hasValidPreemptingControl()) return RequestFinish.Deferred
         var attempted = false
+        var compacted = false
         while (true) {
             host.requireActiveTurn()
             var frontier = host.currentFrontier()
@@ -115,37 +70,18 @@ public class GeminiLlmProvider(
             val context = requestContext(settings, prefix, binding)
             val rows = storage.geminiWindow(historyThrough, frontier.revertClock)
             val scope = context.scope(storage, frontier, settings, binding.target)
-            val requiresRead = rows.any { (it.commit as? StableSummaryCompaction)?.handoff?.readHistory == true }
-            val priorRecovery = storage.switchHandoffAt(historyThrough, frontier.revertClock)
-                ?.takeIf { it.reason == "gemini_context_recovery" && it.through != null }
-            val recoveredSinceInput = priorRecovery?.through?.let { boundary ->
-                rows.none { it.position > boundary && it.commit.commitType in AgentCommitType.InboundSteerTypes }
-            } == true
-            val exhausted = recoveredSinceInput && priorRecovery.mode == SwitchMode.Compact
-            val direct = if (requiresRead && !canRead(storage)) null else safeProjection(rows, scope)
-            val underlying = if (direct == null) {
-                val readable = readPlaintextCommitsForHandoff(storage, historyThrough, frontier.revertClock)
-                val marker = rows.firstOrNull { it.commit is StableSwitchHandoff }
-                val fallback = indexed(readable)
-                safeProjection(if (marker == null) fallback else fallback.withHandoffProgress(marker.commit as StableSwitchHandoff), null)
-            } else null
-            val full = direct ?: underlying
-            val source = SwitchReplaySource(storage, historyThrough, frontier.revertClock) {
-                val current = host.currentFrontier()
-                if (current != frontier) throw MainTrackFrontierMismatchException(frontier.turnClock, frontier.mainTrackIndex, current)
+            val full = safeProjection(rows, scope)
+            suspend fun compactOnce() {
+                check(!compacted) { GeminiRecoveryBudgetMessage }
+                compacted = true
+                compact(host, prefix, CompactionTrigger.Auto, CompactionReason.ContextLimit, CompactionPhase.MidTurn)
             }
             if (full == null || !context.fits(full)) {
-                if (exhausted) {
-                    error("Gemini cannot fit the remaining input and required configuration in its context window.")
-                }
-                val checkpoint = checkNotNull(recoveryCheckpoint(source, context, preferRead = !requiresRead && !recoveredSinceInput)) {
-                    GeminiRecoveryBudgetMessage
-                }
-                host.installGeminiWindow(frontier, settings, replayThrough, checkpoint) { context.validateCheckpoint(storage, frontier.revertClock, it) }
+                compactOnce()
                 continue
             }
             if (full.isEmpty()) return if (attempted) RequestFinish.Finish else RequestFinish.Skipped
-            val candidate = if (binding.target.store && direct != null)
+            val candidate = if (binding.target.store)
                 storage.geminiCursor(historyThrough, frontier.revertClock, scope, rows) else null
             var previous = candidate?.second?.interactionId
             var input = candidate?.let { (position, _) -> safeProjection(rows, scope, after = position) }
@@ -161,7 +97,7 @@ public class GeminiLlmProvider(
                 ),
             )
             if (host.hasValidPreemptingControl()) return if (attempted) RequestFinish.Continue else RequestFinish.Deferred
-            source.requireCurrent()
+            host.requireActiveTurn()
             host.commit(frontier, listOf(StableResponsesObservation(receipt("DispatchPending"))), replayThrough = replayThrough)
             attempted = true
             var exposedText = false
@@ -189,7 +125,7 @@ public class GeminiLlmProvider(
                             // The service explicitly rejected the previous ID. Retire it durably
                             // before the only ID-less retry, so a cold restart cannot reuse it.
                             val invalidated = host.commit(
-                                frontier, listOf(StableContinuationInvalid("gemini_id_rejected")), replayThrough = replayThrough,
+                                frontier, listOf(Continuation.Invalid("gemini_id_rejected")), replayThrough = replayThrough,
                             )
                             val current = host.currentFrontier()
                             val expected = frontier.copy(mainTrackIndex = invalidated)
@@ -210,13 +146,8 @@ public class GeminiLlmProvider(
             } catch (failure: GeminiInteractionsException) {
                 if (failure.kind == GeminiInteractionsErrorKind.OUTCOME_UNKNOWN || exposedText) throw failure
                 host.commit(frontier, listOf(StableResponsesObservation(receipt("Rejected"))), replayThrough = replayThrough)
-                if (failure.kind != GeminiInteractionsErrorKind.CONTEXT_WINDOW_EXCEEDED ||
-                    exhausted
-                ) throw failure
-                val checkpoint = checkNotNull(recoveryCheckpoint(source, context, preferRead = !requiresRead && !recoveredSinceInput)) {
-                    GeminiRecoveryBudgetMessage
-                }
-                host.installGeminiWindow(frontier, settings, replayThrough, checkpoint) { context.validateCheckpoint(storage, frontier.revertClock, it) }
+                if (failure.kind != GeminiInteractionsErrorKind.CONTEXT_WINDOW_EXCEEDED || compacted) throw failure
+                compactOnce()
                 continue
             }
             val requiresTools = response.status == GeminiInteractionsStatus.REQUIRES_ACTION
@@ -230,12 +161,10 @@ public class GeminiLlmProvider(
                 }) { "Gemini returned an unadvertised local tool." }
                 call.toPendingToolDraft()
             }
-            val cursor = response.id?.takeIf { binding.target.store && direct != null }?.let {
-                StableContinuation(
-                    ContinuationCursor.Gemini(it, scope, geminiHistoryDigest(rows.map { row -> row.commit } + projected.commits)),
-                    frontier.revertClock.value,
-                )
-            } ?: StableContinuationInvalid("gemini_local_replay")
+            val cursor = response.id?.takeIf { binding.target.store }?.let {
+                Continuation.Gemini(it, scope, geminiHistoryDigest(rows.map { row -> row.commit } +
+                    projected.commits.filterNot { item -> item is Completed }))
+            } ?: Continuation.Invalid("gemini_local_replay")
             val usage = response.usage
             val tokens = usage?.totalTokens ?: 0
             val meta = LlmRequestMeta.Response(
@@ -260,7 +189,7 @@ public class GeminiLlmProvider(
                 if (failure.isProviderWriteOwnershipLost() || failure is MainTrackFrontierMismatchException) throw failure
                 val observed = try {
                     storage.getCommitsIn(
-                        (replayThrough + 1)..Int.MAX_VALUE, setOf(AgentCommitType.LlmRequestMetaResponse), frontier.revertClock,
+                        (replayThrough + 1)..Long.MAX_VALUE, setOf(CommitType.LogProviderRequest), frontier.revertClock,
                     ).singleOrNull { (it.commit as? LlmRequestMeta.Response)?.diagnostics?.responses?.logicalRequestId == logicalId }
                         ?: error("No matching durable Gemini response receipt is visible.")
                 } catch (readFailure: Exception) {
@@ -272,8 +201,8 @@ public class GeminiLlmProvider(
                     )
                 }
                 val actual = host.currentFrontier()
-                if (actual != frontier.copy(mainTrackIndex = observed.index)) {
-                    throw MainTrackFrontierMismatchException(frontier.turnClock, observed.index, actual)
+                if (actual != frontier.copy(mainTrackIndex = observed.commitIndex)) {
+                    throw MainTrackFrontierMismatchException(frontier.turnClock, observed.commitIndex, actual)
                 }
             }
             return if (requiresTools) RequestFinish.Continue else RequestFinish.Finish
@@ -286,33 +215,25 @@ public class GeminiLlmProvider(
         trigger: CompactionTrigger,
         reason: CompactionReason,
         phase: CompactionPhase,
-    ): Int {
+    ): Long {
         host.requireActiveTurn()
         val frontier = host.currentFrontier()
         val settings = host.storage.geminiSettings(frontier)
         val through = host.storage.geminiContentHead(frontier)
         val context = requestContext(settings, prefix, binding(settings))
         val checkpoint = checkNotNull(recoveryCheckpoint(
-            SwitchReplaySource(host.storage, through, frontier.revertClock) { host.requireActiveTurn() },
-            context, preferRead = false,
+            host.storage, through, frontier.revertClock, context,
         )) { GeminiRecoveryBudgetMessage }
         return host.storage.commitRetainedView(listOfNotNull(
-            checkpoint, settings.nextContextWindow(), LlmRequestMeta.Compaction(0), StableContinuationInvalid("gemini_compaction"),
-            StableResume(reason = null, commandId = null).takeIf { trigger == CompactionTrigger.Auto },
-        ), through, frontier.revertClock, { context.validateCheckpoint(host.storage, frontier.revertClock, it) }) { batch, head ->
+            checkpoint, settings.nextContextWindow(), Continuation.Invalid("gemini_compaction"),
+            Resume().takeIf { trigger == CompactionTrigger.Auto },
+        ), through, frontier.revertClock, { context.validateCheckpoint(it) }) { batch, head ->
             host.commit(frontier, batch, replayThrough = head)
         }
     }
 
-    override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Int =
+    override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Long =
         localTools.completeToolCall(host, completed)
-
-    override suspend fun clearPending(
-        host: ProviderHost,
-        message: String,
-        includeAwaits: Boolean,
-        onCommitted: (Int) -> Unit,
-    ): Int = localTools.clearPending(host, message, includeAwaits, onCommitted)
 
     private suspend fun binding(settings: KodexAgentSettings): Binding {
         val config = (settings.runner as AgentRunnerSettings.Gemini).providerConfig
@@ -339,54 +260,40 @@ public class GeminiLlmProvider(
         return RequestContext(system, generation, tools, limit)
     }
 
-    private fun canRead(storage: KodexAgentStorage): Boolean = storage.agentId != null && "spawn_terminal" in toolNames
-
     private suspend fun recoveryCheckpoint(
-        source: SwitchReplaySource,
+        storage: KodexAgentStorage,
+        through: Long,
+        epoch: RevertClock,
         request: RequestContext,
-        preferRead: Boolean,
-        settlement: List<AgentCommit> = emptyList(),
-    ): StableSummaryCompaction? {
-        val storage = source.storage
+    ): CompactionPoint.Summary? {
         val lastAnswer = storage.getLastCommitsIn(
-            0..source.throughIndex, setOf(AgentCommitType.AssistantMessageFinal), 1, source.revertClock,
+            1L..through, setOf(CommitType.AssistantMessageFinal), 1, epoch,
         ).lastOrNull()?.position
         val persisted = storage.getCommitsIn(
-            (lastAnswer?.index ?: 0)..source.throughIndex, AgentCommitType.CleanEventTypes, source.revertClock,
+            (lastAnswer?.commitIndex ?: 1L)..through, (CommitType.IndexCommitTypes + CommitType.WorkCommitTypes), epoch,
         ).filter { lastAnswer == null || it.position > lastAnswer }
-        val work = persisted.map { it.commit } + settlement
-        val required = work.filterIsInstance<CompactionRetainedItem>().filter { it.commitType in AgentCommitType.InboundSteerTypes }
-        val retained = storage.buildCompactionRetainedItems(source.throughIndex, source.revertClock, required)
+        val work = persisted.map { it.commit }
+        val required = work.filterIsInstance<CompactionRetainedItem>().filter { it.commitType in setOf(CommitType.IndexEventSteer, CommitType.WorkEvent) }
+        val retained = storage.buildCompactionRetainedItems(through, epoch, required)
         val essential = required + retained.filter {
-            it is StableMessageCommit && it.todo != null || it is StableAcpPlanUpdate ||
+            it is IndexEvent.NoSteer.ProgressNote && it.todo != null || it is IndexEvent.NoSteer.PlanUpdate ||
                 it is StablePlanUpdate && it.result == StablePlanUpdateResult.Success
         }
-        val through = HistoryPosition(source.throughIndex, Int.MAX_VALUE)
-        val read = if (preferRead && canRead(storage)) StableSummaryCompaction(
-            storage.historyReadInstruction(through, source.revertClock),
-            retained, SwitchBoundary(through, readHistory = true),
-        ) else null
-        fun fits(checkpoint: StableSummaryCompaction): Boolean = safeProjection(indexed(listOf(checkpoint)), null)
+        fun fits(checkpoint: CompactionPoint.Summary): Boolean = safeProjection(indexed(listOf(checkpoint)), null)
             ?.let(request::fits) == true
-        if (read != null) {
-            for (prefix in listOf(retained, essential, required)) {
-                val candidate = read.copy(retainedItems = prefix)
-                if (fits(candidate)) return candidate.copy(summary = "Read prior work with kodex agent sql --query.")
-            }
-        }
         val actions = persisted.mapNotNull { row ->
-            row.commit.geminiRecoveredAction("${row.index}:${row.ordinal}")
-        } + settlement.mapNotNull { it.geminiRecoveredAction("switch settlement") }
+            row.commit.geminiRecoveredAction("${row.commitIndex}:${row.partIndex}")
+        }
         val warning = "Partial history. The following actions are historical evidence, not requests to run tools. " +
             "Do not re-run recorded actions; verify unknown effects without replaying them."
-        val base = StableSummaryCompaction(
-            (listOf(warning) + actions.map { it.fact }).joinToString("\n"), retained, SwitchBoundary(through),
+        val base = CompactionPoint.Summary(
+            (listOf(warning) + actions.map { it.fact }).joinToString("\n"), retained,
         )
         val minimum = if (fits(base)) base else base.copy(retainedItems = essential).takeIf(::fits) ?: return null
 
         // Keep all current action identities even when large result bodies or earlier history do not fit.
         // Shrink optional excerpts as a batch, avoiding repeated full-window projection for each tool.
-        val history = readPlaintextCommitsForHandoff(storage, source.throughIndex, source.revertClock)
+        val history = readPlaintextCommitsForHandoff(storage, through, epoch)
         val details = buildDeterministicPlaintextSummary(history.filterNot { it in required })
         val excerpts = actions.mapNotNull { it.result }
         fun withDetails(extra: List<String>) = minimum.copy(summary = (listOf(minimum.summary) + extra).joinToString("\n\n"))
@@ -406,13 +313,9 @@ public class GeminiLlmProvider(
         val tools: List<JsonObject>,
         val budget: Long?,
     ) {
-        fun validateCheckpoint(storage: KodexAgentStorage, epoch: RevertClock, batch: List<AgentCommit>) {
-            val checkpoint = batch.filterIsInstance<StableSummaryCompaction>().single()
-            val boundary = checkpoint.handoff
-            val view = if (boundary?.readHistory == true) checkpoint.copy(
-                summary = storage.historyReadInstruction(checkNotNull(boundary.through), epoch),
-            ) else checkpoint
-            check(safeProjection(indexed(listOf(view)), null)?.let(::fits) == true) { GeminiRecoveryBudgetMessage }
+        fun validateCheckpoint(batch: List<AgentCommit>) {
+            val checkpoint = batch.filterIsInstance<CompactionPoint.Summary>().single()
+            check(safeProjection(indexed(listOf(checkpoint)), null)?.let(::fits) == true) { GeminiRecoveryBudgetMessage }
         }
 
         fun fits(input: List<JsonObject>): Boolean = budget?.let { limit ->
@@ -441,14 +344,14 @@ private const val GeminiRecoveryBudgetMessage =
 private data class GeminiRecoveredAction(val fact: String, val result: String?)
 
 private fun AgentCommit.geminiRecoveredAction(position: String): GeminiRecoveredAction? {
-    if (this is PlanCommit) return null
+    if (this is IndexEvent.NoSteer.PlanUpdate) return null
     if (this is StableAcpToolCall) {
         return GeminiRecoveredAction(
             "$title [$toolCallId]: ACP status=$status; history $position.",
             summary?.takeIf(String::isNotBlank)?.take(700)?.let { "Result [$toolCallId]: $it" },
         )
     }
-    if (this !is AgentCommit.CompletedTool && this !is StableFallbackJsonTool) return null
+    if (this !is AgentCommit.CompletedTool) return null
     val items = toResponseHistoryItems()
     val invocation = items.filterIsInstance<ResponseItem.ToolCall>().firstOrNull()
     val name = when (invocation) {
@@ -457,7 +360,7 @@ private fun AgentCommit.geminiRecoveredAction(position: String): GeminiRecovered
         else -> commitType.wireName
     }
     val id = invocation?.callId?.takeIf(String::isNotBlank)
-        ?: (this as? AgentCommit.CompletedTool)?.callId?.takeIf(String::isNotBlank)
+        ?: callId?.takeIf(String::isNotBlank)
         ?: position
     val output = when (val item = items.filterIsInstance<ResponseItem.ToolCallOutput>().firstOrNull()) {
         is ResponseItem.FunctionCallOutput -> item.output
@@ -522,7 +425,7 @@ private fun geminiUser(value: String): JsonObject = buildJsonObject {
 }
 
 private fun indexed(commits: List<AgentCommit>): List<IndexedAgentCommit> =
-    commits.mapIndexed { ordinal, commit -> IndexedAgentCommit(0, commit, ordinal = ordinal) }
+    commits.mapIndexed { ordinal, commit -> IndexedAgentCommit(1L, commit, partIndex = ordinal) }
 
 private fun safeProjection(rows: List<IndexedAgentCommit>, scope: String?, after: HistoryPosition? = null): List<JsonObject>? =
     try {
@@ -532,41 +435,39 @@ private fun safeProjection(rows: List<IndexedAgentCommit>, scope: String?, after
     }
 
 private suspend fun KodexAgentStorage.geminiSettings(frontier: MainTrackFrontier): KodexAgentSettings =
-    getLastCommitsIn(0..frontier.mainTrackIndex, AgentCommitType.SettingsTypes, 1, frontier.revertClock)
+    getLastCommitsIn(1L..frontier.mainTrackIndex, setOf(CommitType.SnapshotLlmSettings), 1, frontier.revertClock)
         .last().commit as KodexAgentSettings
 
-private suspend fun KodexAgentStorage.geminiContentHead(frontier: MainTrackFrontier): Int {
+private suspend fun KodexAgentStorage.geminiContentHead(frontier: MainTrackFrontier): Long {
     val head = currentHead()
     if (head.revertClock != frontier.revertClock) throw RevertClockMismatchException(frontier.revertClock, head.revertClock)
     return head.headIndex
 }
 
-private suspend fun KodexAgentStorage.geminiWindow(through: Int, epoch: RevertClock): List<IndexedAgentCommit> {
+private suspend fun KodexAgentStorage.geminiWindow(through: Long, epoch: RevertClock): List<IndexedAgentCommit> {
     val rows = modelWindowAt(through, epoch)
     val first = rows.firstOrNull() ?: return emptyList()
-    val lowerBound = (first.commit as? CompactionCheckpoint)?.let { it.handoff?.through ?: first.position }
-    val private = getCommitsIn((lowerBound?.index ?: 0)..through, setOf(AgentCommitType.GeminiModelSteps), epoch)
-        .filter { lowerBound == null || it.position > lowerBound }
-    // A clipped result no longer represents a signed tool pair. Reproject those rounds as readable facts.
-    if (rows.any { (it.commit as? StableSwitchHandoff)?.mode == SwitchMode.Clip }) return rows
-    val all = rows + private
-    return if (first.commit is CompactionCheckpoint) listOf(first) + (all - first).sortedBy { it.position }
-    else all.sortedBy { it.position }
+    val lowerBound = first.position.takeIf { first.commit is CompactionPoint }
+    val native = getCommitsIn((lowerBound?.commitIndex ?: 1L)..through, setOf(CommitType.LogOther), epoch)
+        .filter { it.commit is StableGeminiModelSteps && (lowerBound == null || it.position > lowerBound) }
+    return (rows + native).sortedBy { it.position }.map { row ->
+        if (row.commit is CompactionPoint) row.copy(commit = listOf(row.commit).renderHandoffs(agentId, epoch.value).single())
+        else row
+    }
 }
 
 private suspend fun KodexAgentStorage.geminiCursor(
-    through: Int, epoch: RevertClock, scope: String, rows: List<IndexedAgentCommit>,
-): Pair<HistoryPosition, ContinuationCursor.Gemini>? {
-    val row = getLastCommitsIn(0..through, AgentCommitType.ContinuationTypes, 1, epoch).lastOrNull() ?: return null
-    val record = row.commit as? StableContinuation ?: return null
-    val cursor = record.cursor as? ContinuationCursor.Gemini ?: return null
-    if (record.revertClock != epoch.value || cursor.scope != scope || cursor.interactionId.isBlank()) return null
-    val covered = rows.filter { it.position <= row.position }
-    if (covered.none { it.index == row.index && it.commit is StableGeminiModelSteps } ||
+    through: Long, epoch: RevertClock, scope: String, rows: List<IndexedAgentCommit>,
+): Pair<HistoryPosition, Continuation.Gemini>? {
+    val row = latestActiveContinuationWithIndex(epoch.value, through) ?: return null
+    val cursor = row.cursor as? Continuation.Gemini ?: return null
+    if (cursor.scope != scope || cursor.interactionId.isBlank()) return null
+    val position = HistoryPosition(row.commitIndex, row.partIndex)
+    val covered = rows.filter { it.position <= position }
+    if (covered.none { it.commitIndex == row.commitIndex && it.commit is StableGeminiModelSteps } ||
         geminiHistoryDigest(covered.map { it.commit }) != cursor.historyDigest
     ) return null
-    if (rows.any { it.position > row.position && (it.commit.invalidatesContinuation || it.commit is CompactionCheckpoint) }) return null
-    return row.position to cursor
+    return position to cursor
 }
 
 private fun geminiHistoryDigest(commits: List<AgentCommit>): String = geminiDigest(commits.asSequence().map {
@@ -588,20 +489,4 @@ private fun geminiDigest(parts: Sequence<String>): String {
         digest.update(bytes)
     }
     return digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-}
-
-private suspend fun ProviderHost.installGeminiWindow(
-    frontier: MainTrackFrontier,
-    settings: KodexAgentSettings,
-    replayThrough: Int,
-    checkpoint: StableSummaryCompaction,
-    validate: suspend (List<AgentCommit>) -> Unit,
-): Int {
-    val next = settings.nextContextWindow()
-    val mode = if (checkpoint.handoff?.readHistory == true) SwitchMode.ReadHistory else SwitchMode.Compact
-    return storage.commitRetainedView(listOf(
-        checkpoint, next, LlmRequestMeta.Compaction(0), StableContinuationInvalid("gemini_context_recovery"),
-        StableSwitchHandoff(mode, 0, through = checkpoint.handoff?.through, accepted = true, reason = "gemini_context_recovery"),
-        StableResume(reason = null, commandId = null),
-    ), replayThrough, frontier.revertClock, validate) { batch, head -> commit(frontier, batch, replayThrough = head) }
 }

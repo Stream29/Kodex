@@ -21,6 +21,8 @@ val scheduleModelsTest by testSuite {
     test("schedule records keep the numeric agent_id JSON shape even when encoding defaults") {
         val record = json.decodeFromString(serializer, TimerRecord.replace("\"enabled\":true,", ""))
         assertEquals(AgentId(7), record.agentId)
+        val large = record.copy(scheduleId = Int.MAX_VALUE + 1L)
+        assertEquals(large, json.decodeFromString(serializer, json.encodeToString(serializer, large)))
         assertTrue(record.enabled)
         assertEquals(json.parseToJsonElement(TimerRecord), json.parseToJsonElement(json.encodeToString(serializer, record)))
     }

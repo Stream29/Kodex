@@ -6,15 +6,8 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 
-/**
- * Read-only historical fallback archive for retired legacy tool commits (`tool_json`,
- * `tool_text`, `tool_custom`).
- *
- * Intentionally does NOT implement [AgentCommit.CompletedTool] and has no matching
- * `Pending*` record.
- */
 @Serializable
-@SerialName("fallback_json_tool")
+@SerialName("Work.CompletedTool.FallbackJsonTool")
 public data class StableFallbackJsonTool(
     @SerialName("call_id")
     public val callId: String,
@@ -25,7 +18,7 @@ public data class StableFallbackJsonTool(
     public val arguments: JsonElement,
     public val result: JsonElement,
     public val success: Boolean? = null,
-) : WorkCommit, ExpandableToolCommit {
+) : AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(
             stableFunctionCall(

@@ -153,7 +153,7 @@ internal fun AgentViewModel.collectCanEditBoundHistory(): Boolean = key(Applicat
 }
 
 internal suspend fun ApplicationViewModel.editHistory(
-    tab: AgentTabViewModel, agent: AgentViewModel, index: Int, generation: Long,
+    tab: AgentTabViewModel, agent: AgentViewModel, index: Long, generation: Long,
     command: HistoryIndexCommand, text: String?, focus: (AgentViewModel) -> Unit,
 ) {
     when (command) {

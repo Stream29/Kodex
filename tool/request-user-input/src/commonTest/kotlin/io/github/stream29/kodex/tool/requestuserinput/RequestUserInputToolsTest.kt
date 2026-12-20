@@ -33,6 +33,7 @@ val requestUserInputToolsTest by testSuite {
             json.encodeToString(RequestUserInputArgs.serializer(), arguments),
         ).jsonObject
 
+        assertEquals(arguments, json.decodeFromJsonElement(RequestUserInputArgs.serializer(), encoded))
         assertTrue("questions" in encoded)
         assertFalse("autoResolutionMs" in encoded)
         assertEquals(

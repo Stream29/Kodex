@@ -22,12 +22,11 @@ public enum class TurnAbortReason {
     NonMessageStop,
 }
 
-internal fun StableError.stopHistoryItems(): List<ResponseItem.HistoryItem> {
-    if (!modelVisible) return emptyList()
+internal fun IndexEvent.Steer.TurnAborted.stopHistoryItems(): List<ResponseItem.HistoryItem> {
     val text = buildString {
         append("[Turn ended: ")
         append(
-            when (requireNotNull(abortReason)) {
+            when (abortReason) {
                 TurnAbortReason.Cancelled -> "cancelled"
                 TurnAbortReason.Interrupted -> "interrupted"
                 TurnAbortReason.Failed -> "failed"

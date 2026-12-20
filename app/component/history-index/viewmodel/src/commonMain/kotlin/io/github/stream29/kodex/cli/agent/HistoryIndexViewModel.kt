@@ -1,33 +1,25 @@
 package io.github.stream29.kodex.cli.agent
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentLifecycleCommit
 import io.github.stream29.kodex.app.history.contract.item.historyDetail
 import io.github.stream29.kodex.app.history.contract.item.historyTitle
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
 import io.github.stream29.kodex.agentstorage.contract.Span
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentstorage.contract.isSilentTurnSeal
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexDependencies
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntry
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryDetail
@@ -76,8 +68,8 @@ internal class HistoryIndexViewModelImpl(
     private val job = SupervisorJob(ownerScope.coroutineContext[Job])
     private val scope = CoroutineScope(ownerScope.coroutineContext + job)
     private val projection = dependencies.projection
-    private var scannedThrough = -1
-    private var oldestScannedFrom = 0
+    private var scannedThrough = 0L
+    private var oldestScannedFrom = 1L
     private var failedHead: TimelineHead? = null
     private val olderScanDemand = MutableStateFlow<OlderPageDemand?>(null)
     private val retryDemand = MutableStateFlow<HistoryIndexLoadFailure?>(null)
@@ -116,8 +108,8 @@ internal class HistoryIndexViewModelImpl(
             projection.head.map { it.revertClock }.distinctUntilChanged().collectLatest { clock ->
                 val previous = window.value
                 if (previous.generation != clock.value) {
-                    scannedThrough = -1
-                    oldestScannedFrom = 0
+                    scannedThrough = 0L
+                    oldestScannedFrom = 1L
                     failedHead = null
                     olderScanDemand.value = null
                     retryDemand.value = null
@@ -135,15 +127,15 @@ internal class HistoryIndexViewModelImpl(
         }
     }
 
-    override fun contains(generation: Long, index: Int): Boolean {
+    override fun contains(generation: Long, index: Long): Boolean {
         val current = mutableWindow.value
         return isActive && current.generation == generation && this.generation == generation &&
             current.indexes.binarySearch(index) >= 0
     }
 
-    override fun onRowVisible(generation: Long, index: Int) {
+    override fun onRowVisible(generation: Long, index: Long) {
         val current = mutableWindow.value
-        if (oldestScannedFrom > 0 && current.generation == generation && loadFailure.value == null) {
+        if (oldestScannedFrom > 1 && current.generation == generation && loadFailure.value == null) {
             val position = current.indexes.binarySearch(index)
             if (position in 0 until HistoryIndexPrefetchDistance) {
                 olderScanDemand.value = OlderPageDemand(current.generation, current.indexes.first())
@@ -151,15 +143,15 @@ internal class HistoryIndexViewModelImpl(
         }
     }
 
-    override fun checkOut(generation: Long, index: Int): Boolean {
+    override fun checkOut(generation: Long, index: Long): Boolean {
         if (!contains(generation, index)) return false
         dependencies.requestScrollToStorageIndex(index)
         return true
     }
 
-    override fun checkOut(generation: Long, index: Int, ordinal: Int): Boolean {
-        if (!contains(generation, index) || mutableWindow.value.entryAtOrNull(index, ordinal) == null) return false
-        dependencies.requestScrollToStorageRow(index, ordinal)
+    override fun checkOut(generation: Long, index: Long, partIndex: Int): Boolean {
+        if (!contains(generation, index) || mutableWindow.value.entryAtOrNull(index, partIndex) == null) return false
+        dependencies.requestScrollToStorageRow(index, partIndex)
         return true
     }
 
@@ -176,7 +168,7 @@ internal class HistoryIndexViewModelImpl(
         recoveryLoadFailure.value = value
     }
 
-    private data class OlderPageDemand(val generation: Long, val oldestIndex: Int)
+    private data class OlderPageDemand(val generation: Long, val oldestIndex: Long)
 
     private suspend fun sync(head: TimelineHead) {
         val failure = loadFailure.value
@@ -186,7 +178,7 @@ internal class HistoryIndexViewModelImpl(
         try {
             if (head.headIndex > scannedThrough && (retry || failedHead != head)) {
                 val current = window.value
-                val page = if (scannedThrough < 0) {
+                val page = if (scannedThrough == 0L) {
                     loadLatestPage(head, head.headIndex)
                 } else {
                     val commits = readPage(head, Span(scannedThrough + 1, head.headIndex), null)
@@ -201,7 +193,7 @@ internal class HistoryIndexViewModelImpl(
             }
             val current = window.value
             if (older == null || older.generation != generation || current.indexes.firstOrNull() != older.oldestIndex ||
-                oldestScannedFrom <= 0 || (loadFailure.value != null && !retry)
+                oldestScannedFrom <= 1 || (loadFailure.value != null && !retry)
             ) return
             readingOlder = true
             val page = loadLatestPage(head, oldestScannedFrom - 1)
@@ -225,28 +217,24 @@ internal class HistoryIndexViewModelImpl(
 
     private data class LoadedIndexPage(
         val entries: List<HistoryIndexEntry>,
-        val oldestScannedFrom: Int,
+        val oldestScannedFrom: Long,
     )
 
-    private suspend fun loadLatestPage(head: TimelineHead, toInclusive: Int): LoadedIndexPage {
-        var last = toInclusive
-        while (true) {
-            val commits = readPage(head, Span(0, last), HistoryIndexPageSize + 1)
-            val indexes = commits.map { it.index }.distinct()
-            val oldest = if (indexes.size <= HistoryIndexPageSize) 0 else indexes[1]
-            val entries = commits.asSequence().dropWhile { it.index < oldest }
-                .mapNotNull { it.toHistoryIndexEntryOrNull(projection.agentId) }.toList()
-            if (entries.isNotEmpty() || oldest == 0) return LoadedIndexPage(entries, oldest)
-            // No visible row can trigger prefetch when a whole page consists of silent seals.
-            last = oldest - 1
-        }
+    private suspend fun loadLatestPage(head: TimelineHead, toInclusive: Long): LoadedIndexPage {
+        val commits = readPage(head, Span(1L, toInclusive), HistoryIndexPageSize + 1)
+        val indexes = commits.map { it.commitIndex }.distinct()
+        val oldest = if (indexes.size <= HistoryIndexPageSize) 1L else indexes[1]
+        val entries = commits.asSequence().dropWhile { it.commitIndex < oldest }
+            .mapNotNull { it.toHistoryIndexEntryOrNull(projection.agentId) }.toList()
+        return LoadedIndexPage(entries, oldest)
     }
 
     private suspend fun readPage(head: TimelineHead, range: Span, limit: Int?): List<IndexedAgentCommit> =
         withContext(Dispatchers.Default) {
             val page = projection.read(AgentHistoryQuery.IndexPage(head, range, limit)) as AgentHistoryResult.IndexPage
             check(page.head == head) { "Index page returned a different history boundary." }
-            page.commits
+            val bounds = range.toLongRange()
+            page.commits.filter { it.commitIndex in bounds && it.commit is IndexCommit }.distinctBy { it.position }
         }
 }
 
@@ -268,57 +256,54 @@ private fun formatIndexReadFailure(cause: Throwable): String = buildString {
 
 private fun IndexedAgentCommit.toHistoryIndexEntryOrNull(agentId: AgentId): HistoryIndexEntry? {
     val event = commit as? IndexCommit ?: return null
-    if (event is StableAssistantMessage && event.isSilentTurnSeal()) return null
     val kind = event.toHistoryIndexEntryKind()
     val summary = event.toHistoryIndexSummary()
     val detail = HistoryIndexEntryDetail(
         kind = kind,
         content = event.toHistoryIndexDetail(),
         requestUserInput = event as? StableAskUserEvent,
-        plan = event as? PlanCommit,
+        plan = event as? IndexEvent.NoSteer.PlanUpdate,
         titleOverride = event.toHistoryIndexTitleOverride(agentId),
     )
     return HistoryIndexEntry(
-        index = index,
-        ordinal = ordinal,
+        index = commitIndex,
+        partIndex = partIndex,
         kind = kind,
         summary = summary,
         detail = detail,
         timestamp = createdAt.takeIf { it != Instant.DISTANT_PAST },
-        createdChildAgentId = (event as? StableSubagentCreatedEvent)?.childAgentId,
+        createdChildAgentId = (event as? IndexEvent.NoSteer.SubagentCreated)?.childAgentId,
         editableUserText = (event as? StableUserMessage)?.editableHistoryText(),
     )
 }
 
 private fun IndexCommit.toHistoryIndexEntryKind(): HistoryIndexEntryKind = when (this) {
-    is CompactionCheckpoint -> HistoryIndexEntryKind.CompactionPoint
+    is CompactionPoint -> HistoryIndexEntryKind.CompactionPoint
     is StableUserMessage -> HistoryIndexEntryKind.UserMessage
     is StableScheduleEvent -> HistoryIndexEntryKind.ScheduleEvent
-    is StableAssistantMessage -> when (phase) {
+    is AssistantMessage -> when (phase) {
         MessagePhase.Commentary -> HistoryIndexEntryKind.AssistantCommentary
         MessagePhase.FinalAnswer, null -> HistoryIndexEntryKind.AssistantFinal
     }
-    is StableDeveloperMessage -> HistoryIndexEntryKind.DeveloperMessage
-    is StableAgentMessage, is StableSubagentCreatedEvent, is StableSubagentCompletedEvent -> HistoryIndexEntryKind.AgentMessage
+    is IndexEvent.NoSteer.LegacyDeveloperMessage -> HistoryIndexEntryKind.DeveloperMessage
+    is StableAgentMessage, is IndexEvent.NoSteer.SubagentCreated, is StableSubagentCompletedEvent -> HistoryIndexEntryKind.AgentMessage
     is StableAskUserEvent, is StableSubagentAskEvent -> HistoryIndexEntryKind.RequestUserInput
-    is PlanCommit -> HistoryIndexEntryKind.PlanUpdate
-    is StableError -> HistoryIndexEntryKind.TurnAborted
-    is StableAgentCompleted -> if (outcome == AgentCompletionOutcome.Failure) {
-        HistoryIndexEntryKind.TurnAborted
-    } else HistoryIndexEntryKind.AgentMessage
-    is AgentLifecycleCommit -> HistoryIndexEntryKind.AgentMessage
+    is IndexEvent.NoSteer.PlanUpdate -> HistoryIndexEntryKind.PlanUpdate
+    is IndexEvent.Steer.TurnAborted -> HistoryIndexEntryKind.TurnAborted
+    is IndexEvent.NoSteer.ProgressNote -> HistoryIndexEntryKind.ProgressNote
+    is IndexEvent.NoSteer.CompactionRejected -> HistoryIndexEntryKind.CompactionRejected
+    is IndexEvent.NoSteer.FailureNotice -> HistoryIndexEntryKind.FailureNotice
 }
 
 private fun IndexCommit.toHistoryIndexTitleOverride(agentId: AgentId): String? = when (this) {
-    is StableSubagentCreatedEvent -> "Subagent created"
+    is IndexEvent.NoSteer.SubagentCreated -> "Subagent created"
     is StableSubagentCompletedEvent -> if (outcome == AgentCompletionOutcome.Failure) "Subagent failed" else "Subagent completed"
     is StableSubagentAskEvent -> "Ask ${childAgentId.value}:${askId.value} · from subagent"
     is StableAskUserEvent -> "Ask ${agentId.value}:${askId.value} · answered"
-    is AgentLifecycleCommit -> historyTitle
     is StableUserMessage -> if (authorAgentId != null || authorName != null) {
         "Subagent ${subagentIndexIdentity(authorAgentId, authorName)}"
     } else null
-    is StableError -> historyTitle()
+    is IndexEvent.Steer.TurnAborted -> historyTitle()
     else -> null
 }
 
@@ -333,24 +318,25 @@ private fun subagentIndexIdentity(id: AgentId?, name: String?): String {
 }
 
 private fun IndexCommit.toHistoryIndexSummary(): String = when (this) {
-    is CompactionCheckpoint -> "Context compacted"
+    is CompactionPoint -> "Context compacted"
     is StableUserMessage -> content.toDisplayContent().toSummary()
-    is StableAssistantMessage -> content.toDisplayContent().toSummary()
-    is StableDeveloperMessage -> content.toDisplayContent().toSummary()
+    is AssistantMessage -> content.toDisplayContent().toSummary()
+    is IndexEvent.NoSteer.LegacyDeveloperMessage -> content.toDisplayContent().toSummary()
     is StableAgentMessage -> content.toAgentDisplayContent().toSummary()
     is StableAskUserEvent ->
         arguments.questions.joinToString(separator = " ") { it.question }.toSummary()
     is StableScheduleEvent -> "Schedule #$scheduleId: $description".toSummary()
-    is StableSubagentCreatedEvent -> "Subagent ${subagentIndexIdentity(childAgentId, childName)} created".toSummary()
+    is IndexEvent.NoSteer.SubagentCreated -> "Subagent ${subagentIndexIdentity(childAgentId, childName)} created".toSummary()
     is StableSubagentCompletedEvent -> notice.toSummary()
     is StableSubagentAskEvent -> "${childAgentId.value}:${askId.value}".toSummary()
-    is StableAgentCompleted -> (reason ?: historyTitle).toSummary()
-    is AgentLifecycleCommit -> historyTitle
-    is PlanCommit -> {
+    is IndexEvent.NoSteer.ProgressNote -> message.toSummary()
+    is IndexEvent.NoSteer.CompactionRejected -> message.toSummary()
+    is IndexEvent.NoSteer.FailureNotice -> message.toSummary()
+    is IndexEvent.NoSteer.PlanUpdate -> {
         val selected = arguments.plan.lastOrNull { it.status != StepStatus.Pending } ?: arguments.plan.firstOrNull()
         selected?.step.orEmpty().toSummary()
     }
-    is StableError -> buildString {
+    is IndexEvent.Steer.TurnAborted -> buildString {
         append(historyTitle())
         historyDetail()?.let {
             append(": ")
@@ -360,11 +346,11 @@ private fun IndexCommit.toHistoryIndexSummary(): String = when (this) {
 }
 
 private fun IndexCommit.toHistoryIndexDetail(): String = when (this) {
-    is StableContextCompaction -> "Context compacted"
-    is StableSummaryCompaction -> summary.takeIf(String::isNotBlank)?.toDetail() ?: "Context compacted"
+    is CompactionPoint.Native, is CompactionPoint.Handoff, is CompactionPoint.Pruned, is CompactionPoint.Repaired -> "Context compacted"
+    is CompactionPoint.Summary -> summary.takeIf(String::isNotBlank)?.toDetail() ?: "Context compacted"
     is StableUserMessage -> content.toDisplayContent().toDetail()
-    is StableAssistantMessage -> content.toDisplayContent().toDetail()
-    is StableDeveloperMessage -> content.toDisplayContent().toDetail()
+    is AssistantMessage -> content.toDisplayContent().toDetail()
+    is IndexEvent.NoSteer.LegacyDeveloperMessage -> content.toDisplayContent().toDetail()
     is StableAgentMessage -> buildList {
         add("Author: $author")
         add("Recipient: $recipient")
@@ -375,13 +361,20 @@ private fun IndexCommit.toHistoryIndexDetail(): String = when (this) {
     is StableScheduleEvent -> listOfNotNull(
         "Schedule #$scheduleId", description, message?.takeUnless { it == description },
     ).joinToString("\n\n").toDetail()
-    is StableSubagentCreatedEvent -> "Subagent ${subagentIndexIdentity(childAgentId, childName)} created".toDetail()
+    is IndexEvent.NoSteer.SubagentCreated -> "Subagent ${subagentIndexIdentity(childAgentId, childName)} created".toDetail()
     is StableSubagentCompletedEvent -> notice
     is StableSubagentAskEvent -> notice
-    is StableAgentCompleted -> reason ?: historyTitle
-    is AgentLifecycleCommit -> historyTitle
-    is PlanCommit -> toPlanDetail()
-    is StableError -> buildList {
+    is IndexEvent.NoSteer.ProgressNote -> buildList {
+        add(message)
+        todo?.let { steps ->
+            if (steps.isEmpty()) add("Todo cleared")
+            steps.forEach { add("[${it.status}] ${it.step}") }
+        }
+    }.joinToString("\n").toDetail()
+    is IndexEvent.NoSteer.CompactionRejected -> message.toDetail()
+    is IndexEvent.NoSteer.FailureNotice -> message.toDetail()
+    is IndexEvent.NoSteer.PlanUpdate -> toPlanDetail()
+    is IndexEvent.Steer.TurnAborted -> buildList {
         add(historyTitle())
         historyDetail()?.let {
             add("")
@@ -430,7 +423,7 @@ private fun StableAskUserEvent.toRequestUserInputDetail(): String {
     return questions.joinToString("\n\n").toDetail()
 }
 
-private fun PlanCommit.toPlanDetail(): String = buildList {
+private fun IndexEvent.NoSteer.PlanUpdate.toPlanDetail(): String = buildList {
     arguments.explanation?.takeIf { it.isNotBlank() }?.let(::add)
     if (arguments.plan.isNotEmpty()) {
         if (isNotEmpty()) add("")

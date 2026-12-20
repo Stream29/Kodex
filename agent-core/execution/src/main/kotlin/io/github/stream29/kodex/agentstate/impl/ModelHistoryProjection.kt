@@ -1,12 +1,14 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.render
+
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResume
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toCompactionRetainedResponseHistoryItems
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toResponseHistoryItems
 import io.github.stream29.kodex.openai.ContentItem
@@ -28,6 +30,8 @@ import io.github.stream29.kodex.openai.client.contract.encodeResponsesTools
  * - Projects `StableAcpToolCall` as readable title + summary text only (no raw protocol payloads).
  */
 internal class ModelHistoryProjection(
+    private val agentId: AgentId? = null,
+    private val revertClock: Long = 0L,
     private val includeEncryptedReasoning: Boolean = true,
     private val includeNativeCompaction: Boolean = true,
 ) {
@@ -36,26 +40,22 @@ internal class ModelHistoryProjection(
     }
 
     private fun MutableList<ResponseItem.HistoryItem>.appendCommit(commit: AgentCommit) {
-        if (commit is StableSwitchHandoff) {
-            for (note in commit.progress) addAll(note.toCompactionRetainedResponseHistoryItems())
-            return
-        }
-        if (commit.commitType !in AgentCommitType.CleanEventTypes || commit is StableResume) return
+        if (commit.commitType !in (CommitType.IndexCommitTypes + CommitType.WorkCommitTypes) || commit is Resume) return
         when (commit) {
-            is StableContextCompaction -> {
+            is CompactionPoint.Native -> {
                 for (retained in commit.retainedItems) addAll(retained.toCompactionRetainedResponseHistoryItems())
                 if (includeNativeCompaction) {
                     add(ResponseItem.Compaction(id = commit.id, encryptedContent = commit.encryptedContent))
                 }
             }
-            is StableSummaryCompaction -> addAll(commit.toResponseHistoryItems())
+            is CompactionPoint.Summary -> addAll(commit.toResponseHistoryItems())
             is StableReasoning -> {
                 // Filter out reasoning items without encrypted content (e.g., ACP thoughts or cross-provider reasoning).
                 if (includeEncryptedReasoning && !commit.item.encryptedContent.isNullOrBlank()) {
                     add(commit.item)
                 }
             }
-            else -> addAll(commit.toResponseHistoryItems())
+            else -> addAll(if (agentId == null) commit.toResponseHistoryItems() else commit.toResponseHistoryItems(agentId, revertClock))
         }
     }
 }
@@ -116,4 +116,13 @@ internal fun estimateResponsesInputTokens(
     fun tokens(text: String): Long = (text.length.toLong() + 3L) / 4L
     return tokens(instructions) + tokens(encodeResponsesTools(protocol, tools)) +
         estimateHistoryItemsTokens(input)
+}
+
+internal fun List<AgentCommit>.renderHandoffs(agentId: AgentId?, revertClock: Long): List<AgentCommit> = map { commit ->
+    when (commit) {
+        is CompactionPoint.Handoff -> CompactionPoint.Summary(commit.render(checkNotNull(agentId), revertClock))
+        is CompactionPoint.Repaired -> commit.copy(items = commit.items.renderHandoffs(agentId, revertClock))
+        is CompactionPoint.Pruned -> commit.copy(items = commit.items.renderHandoffs(agentId, revertClock))
+        else -> commit
+    }
 }

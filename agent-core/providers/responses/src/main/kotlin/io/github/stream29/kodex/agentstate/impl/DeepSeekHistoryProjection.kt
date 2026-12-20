@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
-import io.github.stream29.kodex.agentstate.contract.SwitchReplayFailure
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
@@ -9,7 +9,7 @@ import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 internal class ReplayProjectionFailure(
     val position: Int,
     detail: String,
-    val reason: SwitchReplayFailure = SwitchReplayFailure.IncompatibleHistory,
+
 ) : IllegalArgumentException("Replay at window[$position]: $detail")
 
 internal fun ResponseItem.ToolCall.checkDeepSeekCall(position: Int) {
@@ -65,27 +65,23 @@ internal fun projectDeepSeekHistory(
     }
 
     fun append(commit: AgentCommit, position: Int, retained: Boolean = false) {
-        if (commit is StableSwitchHandoff || retained && commit is StableMessageCommit) {
-            val notes = if (commit is StableSwitchHandoff) commit.progress else listOf(commit as StableMessageCommit)
-            for (note in notes) note.formatRetainedProgressNote()?.let {
+        if (retained && commit is IndexEvent.NoSteer.ProgressNote) {
+            val note = commit
+            note.formatRetainedProgressNote()?.let {
                 if (leading || outputs.isNotEmpty()) annotations += size to userFact(it) else add(userFact(it))
             }
             return
         }
-        if (commit.commitType !in AgentCommitType.CleanEventTypes || commit is StableResume) return
+        if (commit.commitType !in (CommitType.IndexCommitTypes + CommitType.WorkCommitTypes) || commit is Resume) return
         fun reject(detail: String): Nothing = throw ReplayProjectionFailure(position, detail)
         when (commit) {
-            is StableSubagentCreatedEvent -> {
+            is IndexEvent.NoSteer.SubagentCreated -> {
                 val message = commit.toResponseHistoryItems().single() as ResponseItem.Message
                 val notice = userFact("[Event] ${(message.content.single() as ContentItem.InputText).text}")
                 if (leading || outputs.isNotEmpty()) annotations += size to notice else add(notice)
             }
-            is AgentCommit.CompletedTool, is StableFallbackJsonTool -> {
-                val id = when (commit) {
-                    is StableFallbackJsonTool -> commit.callId
-                    is AgentCommit.CompletedTool -> commit.callId ?: reject("Hosted tools cannot be replayed by DeepSeek.")
-                    else -> error("Not a tool")
-                }
+            is AgentCommit.CompletedTool -> {
+                val id = commit.callId ?: reject("Hosted tools cannot be replayed by DeepSeek.")
                 val items = commit.toResponseHistoryItems()
                 val call = items.firstOrNull() as? ResponseItem.ToolCall ?: reject("Missing local call.")
                 val output = items.getOrNull(1) as? ResponseItem.ToolCallOutput ?: reject("Missing local result.")
@@ -100,13 +96,13 @@ internal fun projectDeepSeekHistory(
                 add(call)
                 outputs += output
             }
-            is StableReasoning, is StableAssistantMessage -> {
+            is StableReasoning, is AssistantMessage -> {
                 if (outputs.isNotEmpty()) closeSegment()
                 leading = true
                 if (commit is StableReasoning) {
                     if (!summary) commit.plaintext()?.let { add(it) }
                 } else {
-                    val message = commit as StableAssistantMessage
+                    val message = commit as AssistantMessage
                     if (message.content.isNotEmpty()) {
                         add(ResponseItem.Message(role = MessageRole.Assistant, content = message.content))
                     }
@@ -115,15 +111,18 @@ internal fun projectDeepSeekHistory(
             else -> {
                 closeSegment()
                 when (commit) {
-                    is CompactionCheckpoint -> {
+                    is CompactionPoint -> {
                         for (retained in commit.retainedItems) append(retained, position, retained = true)
                         closeSegment()
                         when (commit) {
-                            is StableContextCompaction -> throw ReplayProjectionFailure(
+                            is CompactionPoint.Handoff -> error("Render Handoff with the current agent before projection")
+                            is CompactionPoint.Pruned -> commit.items.forEach { append(it, position, true) }
+                            is CompactionPoint.Repaired -> commit.items.forEach { append(it, position, true) }
+                            is CompactionPoint.Native -> throw ReplayProjectionFailure(
                                 position, "DeepSeek cannot read a native checkpoint.",
-                                SwitchReplayFailure.UnreadableNativeCheckpoint,
+
                             )
-                            is StableSummaryCompaction -> if (commit.summary.isNotBlank()) {
+                            is CompactionPoint.Summary -> if (commit.summary.isNotBlank()) {
                                 add(userFact("[Context Summary]\n${commit.summary}"))
                             }
                         }
@@ -137,7 +136,7 @@ internal fun projectDeepSeekHistory(
                     }
                     else -> {
                         if (commit is StableUserMessage) lostBoundary = null
-                        if (commit is StableDeveloperMessage && model.value != "deepseek-flash") {
+                        if (commit is IndexEvent.NoSteer.LegacyDeveloperMessage && model.value != "deepseek-flash") {
                             reject("This model does not preserve the historical developer role.")
                         }
                         addAll(commit.toResponseHistoryItems())

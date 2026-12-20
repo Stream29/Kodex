@@ -16,6 +16,7 @@ kotlin {
             }
         }
         commonTest.dependencies {
+            implementation(project(":agent-core-history"))
             implementation(project(":utils-shell-client"))
             implementation(project(":utils-test-model-dsl"))
             implementation(libs.kotlinx.serialization.json)

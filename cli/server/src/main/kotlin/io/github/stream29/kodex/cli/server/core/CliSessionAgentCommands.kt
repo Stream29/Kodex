@@ -241,7 +241,7 @@ private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
         args.operands(1)
         val (target, askId) = parseAskAddress(args.operand(0, "ask-id"))
         val (entry, epoch) = backend.readAskUserAtCurrentEpoch(target, askId)
-            ?: rejectBusiness(BusinessErrorCode.ASK_NOT_FOUND)
+            ?: rejectBusiness(BusinessErrorCode.ASK_UNAVAILABLE)
         cliJson(projectAskUserEntryJson(target, entry, epoch))
     }
 
@@ -284,9 +284,6 @@ private fun projectAskUserEntryJson(
     val resolvedEventId: String? = when {
         entry.isPending -> DynamicEventId.Resolved(agentId, currentRevertClock, entry.askId).encode()
         entry.answer != null -> entry.answer?.resolvedEpoch?.let {
-            DynamicEventId.Resolved(agentId, it, entry.askId).encode()
-        }
-        entry.cancelled != null -> entry.cancelled?.resolvedEpoch?.let {
             DynamicEventId.Resolved(agentId, it, entry.askId).encode()
         }
         else -> null
@@ -705,16 +702,13 @@ internal suspend fun CliContext.executeSessionAgentEnvelope(
     } catch (ask: AskAnswerRejected) {
         val (code, msg, status) = when {
             ask.alreadyAnswered -> Triple("already_answered", "The question has already been answered.", HttpStatusCode.Conflict)
-            ask.alreadyCancelled -> Triple("already_cancelled", "The question has already been cancelled.", HttpStatusCode.Conflict)
-            else -> Triple("ask_not_found", "The question does not exist on the target Agent.", HttpStatusCode.NotFound)
+            else -> Triple("ask_unavailable", "Question unavailable.", HttpStatusCode.NotFound)
         }
         operationFailure(code, msg, phase, CliOperationOutcome.Rejected, agentId, rootAgentId, status = status)
     } catch (_: AskUserAlreadyAnswered) {
         operationFailure("already_answered", "The question has already been answered.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId, status = HttpStatusCode.Conflict)
-    } catch (_: AskUserAlreadyCancelled) {
-        operationFailure("already_cancelled", "The question has already been cancelled.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId, status = HttpStatusCode.Conflict)
-    } catch (_: AskUserEntryNotFound) {
-        operationFailure("ask_not_found", "The question does not exist on the target Agent.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId, status = HttpStatusCode.NotFound)
+    } catch (_: AskUserUnavailable) {
+        operationFailure("ask_unavailable", "Question unavailable.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId, status = HttpStatusCode.NotFound)
     } catch (_: RevertClockMismatchException) {
         operationFailure(
             "revert_clock_mismatch",

@@ -20,8 +20,11 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.env.protocol.*
 import io.github.stream29.kodex.environment.host.*
-import io.github.stream29.kodex.eventbus.postgres.DynamicTerminalEventState
-import io.github.stream29.kodex.eventbus.postgres.readDynamicTerminalState
+import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentTerminalStore
+import io.github.stream29.kodex.eventbus.contract.DynamicEventBody
+import io.github.stream29.kodex.eventbus.contract.DynamicEventId
+import io.github.stream29.kodex.eventbus.contract.encode
+import io.github.stream29.kodex.eventbus.postgres.PostgresEventLedger
 import io.github.stream29.kodex.mcp.impl.RemoteStdioBinding
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.shell.ShellCatalogService
@@ -146,7 +149,7 @@ public class CloudEnvironmentRuntimeBridge(
         }
         val tools = listOf(createRemoteApplyPatchTool { target().first }, createRemoteReadMediaTool({ target().first }))
         return tools to RemoteSpawnTerminalClient(::target, ::currentTerminalStore, clock) {
-            currentDatabase()?.terminalRecovery()
+            currentDatabase()?.terminalRecovery(currentTerminalStore() as? RedisEnvironmentTerminalStore)
         }
     }
 
@@ -263,17 +266,18 @@ internal suspend fun EnvironmentConnectionHub.retireAgentEnvironment(agentId: Ag
     }
 }
 
-private fun PostgresDatabase.terminalRecovery(): TerminalRecovery = TerminalRecovery(
-    events = PostgresTerminalEvents(this, null),
+private fun PostgresDatabase.terminalRecovery(store: RedisEnvironmentTerminalStore?): TerminalRecovery = TerminalRecovery(
     root = { owner -> suspendTransaction { lookupRootAgentId(owner) } },
     state = { ref ->
-        when (val state = readDynamicTerminalState(ref)) {
-            null -> null
-            is DynamicTerminalEventState.Preparing -> BoundTerminalState.Preparing(state.payload.dispatchTicket, state.deadline)
-            is DynamicTerminalEventState.Running -> BoundTerminalState.Running(state.payload.dispatchTicket)
-            is DynamicTerminalEventState.Occurred -> state.payloadJson?.let { BoundTerminalState.Exited(terminalExitBody(ref, it)) }
-                ?: BoundTerminalState.Retired
-            is DynamicTerminalEventState.Retired -> BoundTerminalState.Retired
+        val binding = store?.dispatchTicket(ref)
+        val exit = suspendTransaction {
+            PostgresEventLedger(this, schema).read(DynamicEventId.Exited(ref).encode())?.payload?.body
+        }
+        when {
+            exit is DynamicEventBody.TerminalExited -> BoundTerminalState.Exited(exit)
+            binding == null -> BoundTerminalState.Retired
+            binding.second -> BoundTerminalState.Preparing(binding.first, null)
+            else -> BoundTerminalState.Running(binding.first)
         }
     },
 )

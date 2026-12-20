@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
-import io.github.stream29.kodex.agentstorage.contract.Continuation
 import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.WindowQuery
@@ -21,7 +20,7 @@ internal class HistoryTestBinding(
 }
 
 internal suspend fun KodexAgentStorage.olderWindow(
-    before: Int, size: Int = HistoryPaging.PageSize,
+    before: Long, size: Int = HistoryPaging.PageSize,
 ): WindowView {
     val port = historyProjection()
     val query = WindowQuery.Older(port.currentHead(), before, size)
@@ -29,19 +28,12 @@ internal suspend fun KodexAgentStorage.olderWindow(
 }
 
 internal suspend fun KodexAgentStorage.newerWindow(
-    after: Int, size: Int = HistoryPaging.PageSize, previousOpenMessage: Int? = null,
+    after: Long, size: Int = HistoryPaging.PageSize,
 ): WindowView {
     val port = historyProjection()
-    val query = WindowQuery.Newer(port.currentHead(), after, size, previousOpenMessage, emptyList())
+    val query = WindowQuery.Newer(port.currentHead(), after, size, emptyList())
     return (port.read(AgentHistoryQuery.Window(query)) as AgentHistoryResult.Window).window
 }
-
-internal val Continuation.resumeIndex: Int?
-    get() = when (this) {
-        Continuation.Exhausted -> null
-        is Continuation.MoreVisible -> cursor
-        is Continuation.ScanBudgetReached -> cursor
-    }
 
 internal fun createAgentHistoryViewModel(
     agentState: HistoryTestBinding,

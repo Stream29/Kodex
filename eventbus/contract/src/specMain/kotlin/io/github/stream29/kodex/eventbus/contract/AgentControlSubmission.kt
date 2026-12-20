@@ -73,13 +73,6 @@ public class AgentControlSubmission(
         command: TurnControl,
         deduplicationScope: ControlDeduplicationScope,
     ): ControlAdmission {
-        when (command) {
-            is TurnControl.Compact -> requireNotNull(command.resume) { "Compact requires an explicit resume choice." }
-            is TurnControl.ReconfigureExecution -> requireNotNull(command.resume) { "Configuration requires an explicit resume choice." }
-            is TurnControl.ClearPending -> requireNotNull(command.resume) { "Clear pending requires an explicit resume choice." }
-            is TurnControl.Revert -> requireNotNull(command.resume) { "Revert requires an explicit resume choice." }
-            else -> Unit
-        }
         // Caller-supplied propagation metadata is never trusted.
         val clean = command.withQueueObservation(null, null)
         val enqueue: suspend (TurnControl) -> ControlAdmission = {

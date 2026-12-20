@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
-import io.github.stream29.kodex.agentstate.contract.SwitchReplayFailure
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
@@ -63,9 +63,9 @@ internal fun projectGeminiResponse(
             messages.forEachIndexed { index, content ->
                 val phase = if (!requiresAction && index == messages.lastIndex) MessagePhase.FinalAnswer
                     else MessagePhase.Commentary
-                add(StableAssistantMessage(content, phase = phase))
+                add(if (phase == MessagePhase.Commentary) AssistantMessage.Commentary(content) else AssistantMessage.Final(content, phase = phase))
             }
-            if (!requiresAction && messages.isEmpty()) add(StableAgentCompleted(AgentCompletionOutcome.Success))
+            if (!requiresAction && messages.isEmpty()) add(Completed.Success)
         },
         calls = calls.values.toList(),
     )
@@ -96,14 +96,14 @@ private class GeminiHistoryProjection(
     fun project(): List<JsonObject> {
         indexNativePairs()
         var readableMessages = 0
-        var modelIndex = -1
+        var modelIndex = -1L
         var resultThrough = -1
         val sideEvents = mutableListOf<Pair<Int, AgentCommit>>()
         for ((position, row) in commits.withIndex()) {
             val commit = row.commit
             when {
                 readableMessages > 0 -> {
-                    if (commit !is StableAssistantMessage || row.index != modelIndex) {
+                    if (commit !is AssistantMessage || row.commitIndex != modelIndex) {
                         reject(position, "Gemini model steps lack their readable messages.")
                     }
                     readableMessages--
@@ -123,15 +123,15 @@ private class GeminiHistoryProjection(
                         var messagePosition = position + 1
                         for (step in commit.steps) when (step.string("type")) {
                             "model_output" -> {
-                                val messageRow = commits.getOrNull(messagePosition)?.takeIf { it.index == row.index }
-                                val assistant = messageRow?.commit as? StableAssistantMessage
+                                val messageRow = commits.getOrNull(messagePosition)?.takeIf { it.commitIndex == row.commitIndex }
+                                val assistant = messageRow?.commit as? AssistantMessage
                                     ?: reject(position, "Gemini model steps lack their readable messages.")
                                 append(messagePosition++, assistant)
                             }
                             "function_call" -> round.results[step.string("id")]?.let { emit(position, it.call) }
                         }
                     }
-                    modelIndex = row.index
+                    modelIndex = row.commitIndex
                     readableMessages = commit.readableMessageCount
                     resultThrough = round.results.values.maxOfOrNull { it.row } ?: -1
                 }
@@ -179,8 +179,8 @@ private class GeminiHistoryProjection(
                 }
                 if (openRound.results.put(pair.id, pair) != null) reject(position, "Duplicate Gemini tool result.")
                 nativeResultRows[position] = pair
-            } else if (commit is StableUserMessage || commit is StableError && commit.modelVisible ||
-                commit is StableAssistantMessage && commit.phase != MessagePhase.Commentary
+            } else if (commit is StableUserMessage || commit is IndexEvent.Steer.TurnAborted ||
+                commit is AssistantMessage && commit.phase != MessagePhase.Commentary
             ) {
                 openRound = null
             }
@@ -188,37 +188,40 @@ private class GeminiHistoryProjection(
     }
 
     private fun append(position: Int, commit: AgentCommit, retained: Boolean = false) {
-        if (commit is StableSwitchHandoff || retained && commit is StableMessageCommit) {
-            val notes = if (commit is StableSwitchHandoff) commit.progress else listOf(commit as StableMessageCommit)
-            for (note in notes) note.formatRetainedProgressNote()?.let {
+        if (retained && commit is IndexEvent.NoSteer.ProgressNote) {
+            val note = commit
+            note.formatRetainedProgressNote()?.let {
                 val step = userInput(listOf(text(it)))
                 if (legacy.isEmpty()) emit(position, step) else notices += position to step
             }
             return
         }
-        if (commit.commitType !in AgentCommitType.CleanEventTypes || commit is StableResume) return
+        if (commit.commitType !in (CommitType.IndexCommitTypes + CommitType.WorkCommitTypes) || commit is Resume) return
         val pair = toolPair(commit, position)
         if (pair != null) {
             legacy += position to pair
             return
         }
         if (commit is StableReasoning) return
-        if (commit is StableSubagentCreatedEvent && legacy.isNotEmpty()) {
+        if (commit is IndexEvent.NoSteer.SubagentCreated && legacy.isNotEmpty()) {
             val message = commit.toResponseHistoryItems().single() as ResponseItem.Message
             notices += position to message.native(position)
             return
         }
         flushLegacy()
         when (commit) {
-            is CompactionCheckpoint -> {
+            is CompactionPoint -> {
                 for (retained in commit.retainedItems) append(position, retained, retained = true)
                 flushLegacy()
                 when (commit) {
-                    is StableContextCompaction -> if (after == null || commits[position].position > after) {
+                    is CompactionPoint.Handoff -> error("Render Handoff with the current agent before projection")
+                    is CompactionPoint.Pruned -> commit.items.forEach { append(position, it, true) }
+                    is CompactionPoint.Repaired -> commit.items.forEach { append(position, it, true) }
+                    is CompactionPoint.Native -> if (after == null || commits[position].position > after) {
                         throw ReplayProjectionFailure(position, "Gemini cannot read an opaque Responses checkpoint.",
-                            SwitchReplayFailure.UnreadableNativeCheckpoint)
+)
                     }
-                    is StableSummaryCompaction -> if (commit.summary.isNotBlank()) {
+                    is CompactionPoint.Summary -> if (commit.summary.isNotBlank()) {
                         emit(position, userInput(listOf(text("[Context Summary]\n${commit.summary}"))))
                     }
                 }

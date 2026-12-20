@@ -4,22 +4,20 @@ import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
+import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
-import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
-import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
-import io.github.stream29.kodex.agentstate.contract.SwitchReplaySelection
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
@@ -51,7 +49,7 @@ internal val testSettings = KodexAgentSettings(
     runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("test-provider", OpenAiModelId("test-model"))),
 )
 
-internal suspend fun MutableKodexAgentStorage.append(vararg commits: AgentCommit): Int {
+internal suspend fun MutableKodexAgentStorage.append(vararg commits: AgentCommit): Long {
     val at = currentMainTrackFrontier()
     return commitIfAt(at.revertClock, at.turnClock, at.mainTrackIndex, commits.toList())
 }
@@ -73,6 +71,7 @@ internal fun runtimeForTest(
     catalog: OpenAiModelCatalogStore,
     client: OpenAiClient,
     provider: AgentLlmProvider,
+    bridges: AcpBridgeRegistry? = null,
 ) = buildMasterAgentRuntime(
     storage = storage,
     dependencies = KodexAgentDependencies(
@@ -83,6 +82,7 @@ internal fun runtimeForTest(
         toolSetFactory = { _, _, _ -> emptyList<Tool>() to NoopSpawnTerminalClient },
     ),
     turnStore = store,
+    acpBridgeRegistry = bridges,
     responsesProvider = provider,
 )
 
@@ -90,14 +90,11 @@ internal open class ScriptedProvider(
     private val sample: suspend ProviderHost.(ProviderTurn) -> RequestFinish = { RequestFinish.Finish },
 ) : AgentLlmProvider {
     override val switchCodec = object : SwitchCodec {
-        override suspend fun canReuseContinuation(
-            source: KodexAgentSettings, continuation: ContinuationCursor, target: SwitchLlmRequest,
+        override fun canReuseContinuation(
+            source: KodexAgentSettings, continuation: Continuation, target: KodexAgentSettings,
         ): Boolean = false
 
-        override suspend fun validateReplay(
-            replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings,
-            nativeCheckpointProviderId: String?,
-        ) = SwitchReplaySelection(replay.incremental != null)
+        override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean = true
     }
 
     override suspend fun requestLlm(
@@ -106,14 +103,11 @@ internal open class ScriptedProvider(
 
     override suspend fun compact(
         host: ProviderHost, prefix: AgentContextPrefixSource, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
-    ): Int = error("Unexpected compaction.")
+    ): Long = error("Unexpected compaction.")
 
-    override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Int =
+    override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Long =
         error("Unexpected tool completion.")
 
-    override suspend fun clearPending(
-        host: ProviderHost, message: String, includeAwaits: Boolean, onCommitted: (Int) -> Unit,
-    ): Int = error("Unexpected pending cleanup.")
 }
 
 internal object NoopSpawnTerminalClient : SpawnTerminalClient {

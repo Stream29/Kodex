@@ -11,6 +11,11 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val jobTimeTest by testSuite {
+    test("v18 job keys match scheduler registrations") {
+        assertEquals(listOf("await.timeout", "events.gc", "schedule.fire"),
+            listOf(JobKind.AwaitTimeout, JobKind.EventsGc, JobKind.ScheduleFire).map { it.value })
+    }
+
     test("rounds positive intervals and signed UTC instants upward without losing precision") {
         val zero = Instant.fromEpochSeconds(0)
         assertEquals(1L, positiveJobMicros(1.nanoseconds))

@@ -22,7 +22,7 @@ import kotlinx.serialization.Serializable
  * @property result Tool execution result after attempting to apply [diff].
  */
 @Serializable
-@SerialName("patch_tool_event")
+@SerialName("Work.CompletedTool.Patch")
 public data class StablePatch(
     @SerialName("call_id")
     public val callId: String,
@@ -30,7 +30,7 @@ public data class StablePatch(
     public val itemId: ResponseItemId? = null,
     public val diff: Patch,
     public val result: StablePatchToolExecutionResult,
-) : WorkCommit, AgentCommit.CompletedTool, ExpandableToolCommit {
+) : AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(
             ResponseItem.CustomToolCall(

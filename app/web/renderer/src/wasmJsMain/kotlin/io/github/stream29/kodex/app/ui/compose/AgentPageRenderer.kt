@@ -42,7 +42,7 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun rememberComposeAgentPageRenderer(
     historyState: ComposeHistoryViewState,
-    onOpenHistoryContextMenu: ((generation: Long, storageIndex: Int, item: HistoryItemViewModel, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
+    onOpenHistoryContextMenu: ((generation: Long, storageIndex: Long, item: HistoryItemViewModel, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
     composerFocus: UiEditorFocusHandle? = null,
     onOpenStreamingHistoryContextMenu: ((generation: Long, item: HistoryStreamingItem.Output, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
     sessionTitle: String? = null,
@@ -77,7 +77,7 @@ internal fun rememberComposeAgentPageRenderer(
 
 private class ComposeAgentPageRenderer(
     private val historyState: ComposeHistoryViewState,
-    private val onOpenHistoryContextMenu: ((Long, Int, HistoryItemViewModel, ApplicationHistoryMenuPlacement) -> Unit)?,
+    private val onOpenHistoryContextMenu: ((Long, Long, HistoryItemViewModel, ApplicationHistoryMenuPlacement) -> Unit)?,
     override val separator: AgentHistorySeparatorRenderer,
     private val composerFocus: UiEditorFocusHandle?,
     private val onOpenStreamingHistoryContextMenu: ((Long, HistoryStreamingItem.Output, ApplicationHistoryMenuPlacement) -> Unit)?,
@@ -94,18 +94,12 @@ private class ComposeAgentPageRenderer(
         val scene = LocalSceneFocusScope.current
         val obscured by rememberUpdatedState(isUiEditorObscured())
         val ready by rememberUpdatedState(inputs.coreSync == AgentCoreSyncState.Ready)
-        var mountedAsk by remember { mutableStateOf<WebAskFocus?>(null) }
-        var lastDepartedAsk by remember { mutableStateOf<WebAskFocus?>(null) }
-        if (obscured || !ready) SideEffect {
-            mountedAsk?.revoke()
-            lastDepartedAsk = null
-        }
-        LaunchedEffect(mountedAsk) {
-            if (mountedAsk != null) return@LaunchedEffect
-            val departed = lastDepartedAsk ?: return@LaunchedEffect
+        val asks = remember { WebAskFocusOwner() }
+        SideEffect { asks.update(obscured, ready) }
+        LaunchedEffect(asks.mountedAsk) {
+            val departed = asks.lastDepartedAsk ?: return@LaunchedEffect
             withFrameNanos { }
-            if (mountedAsk == null && lastDepartedAsk === departed) {
-                lastDepartedAsk = null
+            if (asks.consume(departed)) {
                 val composer = agent?.composer?.state?.value ?: inputs.composer
                 if (ready && !obscured && (agent == null || agent.coreSync.value == AgentCoreSyncState.Ready) &&
                     composer.lifecycle == ComposerLifecycle.Open && composer.submission !is ComposerSubmissionState.Submitting &&
@@ -134,16 +128,8 @@ private class ComposeAgentPageRenderer(
                     historyState = historyState,
                     onOpenHistoryContextMenu = onOpenHistoryContextMenu,
                     composerFocus = handle,
-                    mount = { ask ->
-                        mountedAsk = ask
-                        lastDepartedAsk = null
-                    },
-                    unmount = { ask ->
-                        if (mountedAsk === ask) {
-                            lastDepartedAsk = ask.takeIf { it.depart() }
-                            mountedAsk = null
-                        }
-                    },
+                    mount = asks::mount,
+                    unmount = asks::unmount,
                     onOpenStreamingHistoryContextMenu = onOpenStreamingHistoryContextMenu,
                 ),
             )
@@ -194,6 +180,35 @@ internal fun ComposeSessionPageLayout(
                 }
             }
         }
+    }
+}
+
+internal class WebAskFocusOwner {
+    var mountedAsk by mutableStateOf<WebAskFocus?>(null)
+        private set
+    var lastDepartedAsk: WebAskFocus? = null
+        private set
+
+    fun mount(ask: WebAskFocus) {
+        mountedAsk = ask
+        lastDepartedAsk = null
+    }
+
+    fun unmount(ask: WebAskFocus) {
+        if (mountedAsk !== ask) return
+        lastDepartedAsk = ask.takeIf { it.depart() }
+        mountedAsk = null
+    }
+
+    fun update(obscured: Boolean, ready: Boolean) {
+        if (obscured) mountedAsk?.revoke()
+        if (obscured || !ready) lastDepartedAsk = null
+    }
+
+    fun consume(departed: WebAskFocus): Boolean {
+        if (mountedAsk != null || lastDepartedAsk !== departed) return false
+        lastDepartedAsk = null
+        return true
     }
 }
 
@@ -264,7 +279,7 @@ private class ComposeAgentPageScope(
     private val agent: AgentViewModel?,
     private val onCancel: (() -> Unit)?,
     private val historyState: ComposeHistoryViewState,
-    private val onOpenHistoryContextMenu: ((Long, Int, HistoryItemViewModel, ApplicationHistoryMenuPlacement) -> Unit)?,
+    private val onOpenHistoryContextMenu: ((Long, Long, HistoryItemViewModel, ApplicationHistoryMenuPlacement) -> Unit)?,
     private val composerFocus: UiEditorFocusHandle?,
     private val mount: (WebAskFocus) -> Unit,
     private val unmount: (WebAskFocus) -> Unit,

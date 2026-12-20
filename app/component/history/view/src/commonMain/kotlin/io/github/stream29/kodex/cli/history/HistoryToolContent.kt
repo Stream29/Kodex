@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
@@ -14,8 +14,13 @@ import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import kotlin.time.Duration
 
 @Composable
-public actual fun HistoryPlanContent(event: PlanCommit, renderer: HistoryContentRenderer) {
-    val failureMessage = ((event as? StablePlanUpdate)?.result as? StablePlanUpdateResult.Failure)
+public actual fun HistoryPlanContent(event: IndexEvent.NoSteer.PlanUpdate, renderer: HistoryContentRenderer) {
+    PlanContent(event.arguments.explanation, event.arguments.plan, false, renderer)
+}
+
+@Composable
+internal fun LegacyToolPlanContent(event: StablePlanUpdate, renderer: HistoryContentRenderer) {
+    val failureMessage = (event.result as? StablePlanUpdateResult.Failure)
         ?.message?.takeIf(String::isNotBlank)
     PlanContent(event.arguments.explanation, event.arguments.plan, false, renderer, failureMessage)
 }

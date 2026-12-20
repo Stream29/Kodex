@@ -25,3 +25,32 @@ ALTER ROLE kodex_sql_ro SET default_transaction_read_only = on;
 -- Default privileges so tables created by kodex_app in public can be explicitly granted as needed.
 ALTER DEFAULT PRIVILEGES FOR ROLE kodex_app IN SCHEMA public
     REVOKE ALL ON TABLES FROM kodex_sql_ro;
+
+-- On an empty volume the backend creates the v18 objects and calls grantReadOnlySqlRole.
+-- On reinitialization restrict an existing schema to the same read-only surface.
+ALTER DEFAULT PRIVILEGES FOR ROLE kodex_app REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM kodex_sql_ro;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM kodex_sql_ro;
+DO $$
+DECLARE
+    signature text;
+    relation text;
+BEGIN
+    FOREACH signature IN ARRAY ARRAY[
+        'public.agent_history_position(integer,bigint)',
+        'public.agent_history_frontier(integer,bigint)',
+        'public.is_public_agent_commit(text,jsonb)'
+    ] LOOP
+        IF to_regprocedure(signature) IS NOT NULL THEN
+            EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO kodex_sql_ro', signature);
+        END IF;
+    END LOOP;
+    FOREACH relation IN ARRAY ARRAY[
+        'agents', 'agent_commits', 'session_catalog_view', 'agent_timeline_preview_view', 'acp_client_configs'
+    ] LOOP
+        IF to_regclass('public.' || relation) IS NOT NULL THEN
+            EXECUTE format('GRANT SELECT ON TABLE public.%I TO kodex_sql_ro', relation);
+        END IF;
+    END LOOP;
+END
+$$;

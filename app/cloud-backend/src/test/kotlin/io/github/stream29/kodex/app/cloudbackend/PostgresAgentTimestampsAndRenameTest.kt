@@ -4,6 +4,7 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
+import io.github.stream29.kodex.agentruntime.composition.AcpProviderFactory
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
@@ -49,26 +50,31 @@ private val settings = KodexAgentSettings(
 private val input = StableUserMessage(listOf(ContentItem.InputText("continue")))
 
 internal suspend fun withAgentTree(
+    nowMs: () -> Long = System::currentTimeMillis,
+    acp: AcpProviderFactory? = null,
+    readOnly: PostgresCredentials? = null,
     block: suspend (PostgresDatabase, PostgresKodexSessionRepository, AgentId, AgentId) -> Unit,
 ) = withContext(Dispatchers.Default) {
     val schema = "timestamps_${UUID.randomUUID().toString().replace("-", "")}"
     val config = PostgresConfig(
         host = "127.0.0.1", port = System.getenv("KODEX_TEST_PG_PORT")?.toInt() ?: 5432,
         database = checkNotNull(timestampDatabase), schema = schema, sslMode = PostgresSslMode.Disable,
-        appPool = PostgresPoolConfig(maximumPoolSize = 1),
+        appPool = PostgresPoolConfig(maximumPoolSize = 3),
     )
     val credentials = PostgresCredentials(
         System.getenv("KODEX_TEST_PG_USER") ?: System.getProperty("user.name"),
         System.getenv("KODEX_TEST_PG_PASSWORD").orEmpty(),
     )
-    PostgresDatabase.open(config, credentials).use { db ->
+    PostgresDatabase.open(config, credentials, readOnlyCredentials = readOnly).use { db ->
         db.transaction { exec("CREATE SCHEMA $schema") }
         try {
             initializeKodexPostgresSchema(db)
             val provider = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))
             ownedProviderModelCatalog(OfflineModelClient, provider).use { catalog ->
-                InMemoryTurnStore().use { store ->
-                    val dependencies = KodexAgentDependencies(OfflineModelClient, catalog, TestAgentContextSettings, turnStore = store)
+                InMemoryTurnStore(nowMs = nowMs).use { store ->
+                    val dependencies = KodexAgentDependencies(
+                        OfflineModelClient, catalog, TestAgentContextSettings, turnStore = store, acpProviderFactory = acp,
+                    )
                     val sessions = PostgresKodexSessionRepository(db, dependencies)
                     try {
                         val root = sessions.create(settings.cwd, settings.runner.providerConfig)
@@ -94,7 +100,7 @@ private fun PostgresDatabase.timestamps(id: AgentId): Pair<Instant?, Instant?> =
 }
 
 private suspend fun PostgresDatabase.checkBoundaries(id: AgentId): Instant {
-    val history = PostgresAgentStorage.open(this, id).getCommitsIn(0..Int.MAX_VALUE)
+    val history = PostgresAgentStorage.open(this, id).getCommitsIn(1L..Long.MAX_VALUE)
     assertEquals(history.first().createdAt to history.last().createdAt, timestamps(id))
     return history.last().createdAt
 }
@@ -117,10 +123,11 @@ val postgresAgentTimestampsAndRenameTest by testSuite(
             assertEquals(db.checkBoundaries(grandchild), db.checkBoundaries(child))
             storage.appendMessageCommit("discard", timestamp = created + 2.seconds)
             assertEquals(created + 2.seconds, db.checkBoundaries(child))
-            val head = storage.revertTo(turn.revertClock, turn.turnClock, retained)
-            assertEquals(retained, head.headIndex)
-            assertEquals(created + 1.seconds, db.checkBoundaries(child))
-            storage.revertTo(head.revertClock, turn.turnClock, -1)
+            val head = storage.revertTo(turn.revertClock, turn.turnClock, retained, resume = false)
+            // A retained user input is parked with Completed.Success when resume is false.
+            assertEquals(retained + 1L, head.headIndex)
+            assertEquals(storage.getCommitsIn(head.headIndex..head.headIndex).single().createdAt, db.checkBoundaries(child))
+            storage.revertTo(head.revertClock, turn.turnClock, 0L, resume = false)
             assertEquals(null to null, db.timestamps(child))
         }
     }
@@ -132,14 +139,14 @@ val postgresAgentTimestampsAndRenameTest by testSuite(
                 val turn = storage.beginTurn().second
                 val head = storage.currentHead()
                 val timestamps = db.timestamps(id)
-                val history = storage.getCommitsIn(0..head.headIndex)
+                val history = storage.getCommitsIn(1L..head.headIndex)
                 val name = "renamed-${id.value}"
                 sessions.renameAgent(id, "  $name  ")
                 assertEquals(name, sessions.getAgentName(id))
                 assertEquals(head, storage.currentHead())
                 assertEquals(turn.turnClock, storage.currentTurnStop().turnClock)
                 assertEquals(timestamps, db.timestamps(id))
-                assertEquals(history, storage.getCommitsIn(0..head.headIndex))
+                assertEquals(history, storage.getCommitsIn(1L..head.headIndex))
                 assertTrue(storage.stopTurn(turn.turnClock))
             }
             assertFailsWith<AgentNotFound> { sessions.renameAgent(AgentId(Int.MAX_VALUE), "missing") }

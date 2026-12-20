@@ -10,7 +10,7 @@ import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerationResu
 import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerator
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentCreationMode
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
@@ -250,7 +250,7 @@ public class SessionOperations(
 
     public suspend fun forkAgent(agentId: AgentId): AgentId = fork(agentId, null, null)
 
-    public suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long): AgentId =
+    public suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Long, expectedCacheNonce: Long): AgentId =
         fork(agentId, untilExclusive, RevertClock(expectedCacheNonce))
 
     public suspend fun <T> withPersistedAgent(agentId: AgentId, action: suspend (StoredAgent) -> T): T {
@@ -327,14 +327,14 @@ public class SessionOperations(
         if (hasPendingText) return null
         val historyHead = storage.currentHead()
         if (historyHead.revertClock != head.revertClock) return null
-        if (historyHead.headIndex >= 0 && storage
-                .getCommitsIn(0..historyHead.headIndex, setOf(AgentCommitType.UserMessage))
+        if (historyHead.headIndex > 0L && storage
+                .getCommitsIn(1L..historyHead.headIndex, setOf(CommitType.IndexEventSteer))
                 .any { (it.commit as? StableUserMessage)?.content?.firstNonblankInputText() != null }
         ) return null
         return PreparedSessionTitle(agentId, head.revertClock, text, currentSettings)
     }
 
-    private suspend fun fork(agentId: AgentId, boundary: Int?, epoch: RevertClock?): AgentId {
+    private suspend fun fork(agentId: AgentId, boundary: Long?, epoch: RevertClock?): AgentId {
         checkAdmission()
         return mapRevertMismatch(BusinessErrorCode.CACHE_NONCE_MISMATCH) {
             withContext(NonCancellable) {

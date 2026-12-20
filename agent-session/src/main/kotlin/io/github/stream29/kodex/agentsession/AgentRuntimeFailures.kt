@@ -39,9 +39,6 @@ public class AgentHistoryBoundaryInvalid(message: String) : IllegalArgumentExcep
 public class AgentWorkingDirectoryInvalid(message: String) : IllegalArgumentException(message)
 public class AgentProviderUnavailable(message: String) : IllegalStateException(message)
 
-/** At least one pending call was completed and committed before a later completion failed. */
-public class AgentPendingClearPartiallyCommitted(cause: Exception) : IllegalStateException(cause.message, cause)
-
 /** Release every acquired resource without replacing the operation's primary failure. */
 public suspend fun closeBackendResources(
     primary: Throwable?,

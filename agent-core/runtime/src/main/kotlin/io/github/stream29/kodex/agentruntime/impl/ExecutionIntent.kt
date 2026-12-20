@@ -62,6 +62,7 @@ internal fun KodexAgentSettings.resolveIntent(
     return SwitchLlmRequest(
         targetCwd, next.providerConfig, epoch,
         next as? AgentRunnerSettings.Responses,
+        resume = false,
         explicit = when (change) {
             is ExecutionRunnerTarget -> ResponsesExplicitFields()
             is RunnerPatch.ResponsesPatch -> ResponsesExplicitFields(

@@ -5,7 +5,6 @@ import io.github.stream29.kodex.eventbus.postgres.LockOrderDriftException
 import io.github.stream29.kodex.eventbus.postgres.TreeLockMode
 import io.github.stream29.kodex.eventbus.postgres.RowLockMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
@@ -14,7 +13,7 @@ import java.sql.Connection
 /**
  * Advisory lock tag (`'KDXS'`) partitioning Level 1 session-tree locks in the global lock order:
  * `Tree(root agent ID ↑) -> agents(agent_id ↑) -> schedules(schedule_id ↑)`
- * `-> event_awaits(await_id ↑) -> dynamic_events(event_id COLLATE "C" ↑) -> event_interests`
+ * `-> pending_events(event_id COLLATE "C" ascending)`
  * `-> pg_wakeup_outbox(agent_id, id ↑) -> scheduled_jobs(kind COLLATE "C", job_key COLLATE "C" ↑)`.
  */
 public const val SESSION_TREE_LOCK_TAG: Int = 0x4B445853
@@ -181,23 +180,4 @@ public fun JdbcTransaction.lockSingleAgentInTree(
         throw LockOrderDriftException("Agent $agentId root drifted from $preRoot to ${locked.rootAgentId}.")
     }
     return locked
-}
-
-internal fun JdbcTransaction.lockAwaitIdsAscending(awaitIds: Collection<AwaitId>): List<AwaitId> {
-    if (awaitIds.isEmpty()) return emptyList()
-    val sorted = awaitIds.mapTo(LinkedHashSet()) { it.value }.sorted()
-    val jdbc = connection.connection as Connection
-    val array = jdbc.createArrayOf("int8", sorted.toTypedArray())
-    return try {
-        jdbc.prepareStatement(
-            "SELECT await_id FROM event_awaits WHERE await_id = ANY(?) ORDER BY await_id ASC FOR UPDATE",
-        ).use { stmt ->
-            stmt.setArray(1, array)
-            stmt.executeQuery().use { rs ->
-                buildList { while (rs.next()) add(AwaitId(rs.getLong(1))) }
-            }
-        }
-    } finally {
-        array.free()
-    }
 }

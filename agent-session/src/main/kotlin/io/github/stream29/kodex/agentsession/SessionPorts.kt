@@ -63,6 +63,9 @@ public fun TurnStore.asTimelineHeadBus(): TimelineHeadBus =
 
         override fun subscribeHead(agentId: AgentId): Flow<TimelineHead> =
             this@asTimelineHeadBus.subscribeHead(agentId)
+
+        override fun headInvalidations(agentId: AgentId): Flow<Unit> =
+            this@asTimelineHeadBus.headInvalidations(agentId)
     }
 
 internal class AgentAccess(private val agents: AgentReadService, val checkAdmission: () -> Unit) {

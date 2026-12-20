@@ -2,7 +2,7 @@ package io.github.stream29.kodex.app.agent.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -14,7 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
 /** Atomic AskUser track snapshot paired with the branch [RevertClock] it was read from. */
 public data class AskUserTrackSnapshot(
     public val revertClock: RevertClock,
-    public val snapshot: AskUserSnapshot?,
+    public val snapshot: Snapshot.AskUser?,
 )
 
 /** One draft answer for a pending `ask_user` question. */
@@ -95,7 +95,7 @@ public sealed interface RequestUserInputState {
         public val askId: AskId,
         public val arguments: RequestUserInputArgs,
         public val answers: Map<String, RequestUserInputDraftAnswer> = emptyMap(),
-        public val expectedEpoch: RevertClock = RevertClock(1),
+        public val expectedEpoch: RevertClock = RevertClock(0),
         public val revision: Long = 0,
         public val submission: RequestUserInputSubmissionState =
             RequestUserInputSubmissionState.Editing,

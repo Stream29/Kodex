@@ -19,13 +19,13 @@ import kotlinx.serialization.Serializable
  * storage and enqueues this event into the Agent's `TurnStore` steer control channel.
  */
 @Serializable
-@SerialName("event_ask_user")
+@SerialName("IndexEvent.Steer.AskUserAnswered")
 public data class StableAskUserEvent(
     @SerialName("ask_id")
     public val askId: AskId,
     public val arguments: RequestUserInputArgs,
     public val response: RequestUserInputResponse,
-) : IndexCommit, CompactionRetainedItem, AgentCommit.Steerable {
+) : IndexEvent.Steer, CompactionRetainedItem {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(
             ResponseItem.Message(

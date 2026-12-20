@@ -16,6 +16,7 @@ kotlin {
         }
         jvmTest.dependencies {
             implementation(libs.kotlinx.coroutines.test)
+            runtimeOnly(libs.slf4j.simple)
         }
     }
 }

@@ -72,15 +72,11 @@ internal class HttpBoundAgent(
         core.admit {
             when (command) {
                 is TurnControl.Revert -> runtime.revertTo(agentId, TurnControlRequests.RevertTo(
-                    command.commandId, command.targetEpoch, command.untilExclusive, requireNotNull(command.resume),
+                    command.commandId, command.targetEpoch, command.untilExclusive, command.resume,
                 ))
-                is TurnControl.ClearPending ->
-                    runtime.clearPending(agentId, TurnControlRequests.ClearPending(
-                        command.commandId, command.targetEpoch, command.includeAwaits, requireNotNull(command.resume),
-                    ))
                 is TurnControl.Compact ->
                     runtime.compact(agentId, TurnControlRequests.Compact(
-                        command.commandId, command.targetEpoch, requireNotNull(command.resume),
+                        command.commandId, command.targetEpoch, command.resume,
                     ))
                 else -> error("Not a timeline command.")
             }
@@ -111,10 +107,8 @@ internal class HttpBoundAgent(
         runtime.stop(agentId, AgentControlStopRequest((subscriptions.turnState.value as? TurnState.Active)?.leaseId))
     }
 
-    suspend fun submitAskUserAnswer(askId: AskId, request: BusinessRequests.SubmitAnswer): AskUserEntry {
-        core.commandEpoch()
-        return runtime.submitAskUserAnswer(agentId, askId, request)
-    }
+    suspend fun submitAskUserAnswer(askId: AskId, request: BusinessRequests.SubmitAnswer): AskUserEntry =
+        runtime.submitAskUserAnswer(agentId, askId, request)
 
     suspend fun admitSubmit(request: TurnControlRequests.Submit): TurnControlAccepted = core.admit {
         runtime.submit(agentId, request.copy(targetEpoch = request.targetEpoch ?: subscriptions.head.value.revertClock))

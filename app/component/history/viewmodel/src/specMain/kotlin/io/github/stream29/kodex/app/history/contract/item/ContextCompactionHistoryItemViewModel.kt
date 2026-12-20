@@ -4,10 +4,10 @@ import kotlin.time.Duration
 
 /**
  * One context-compaction boundary which always breaks work folding.
- * @throws IllegalArgumentException if [index] is negative or [elapsed] is negative/infinite.
+ * @throws IllegalArgumentException if [index] is not positive or [elapsed] is negative/infinite.
  */
 public data class ContextCompactionHistoryItemViewModel(
-    public val index: Int,
+    public val index: Long,
     public val elapsed: Duration,
     public val summary: String? = null,
 ) : HistoryItemViewModel {

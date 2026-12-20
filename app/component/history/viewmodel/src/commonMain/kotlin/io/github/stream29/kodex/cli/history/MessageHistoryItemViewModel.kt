@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.cli.history
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import kotlinx.coroutines.CancellationException
@@ -13,13 +13,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlin.time.Instant
 
 internal class MessageHistoryItemViewModelImpl(
-    override val index: Int,
+    override val index: Long,
     private val descriptor: HistoryItemDescriptor,
     private val context: HistoryItemLoadContext,
 ) : MessageHistoryItemViewModel, ReleasableHistoryItem {
     private val mutableState: MutableStateFlow<MessageHistoryItemState> = MutableStateFlow(
         try {
-            val message = descriptor.event as? AgentCommit.ConversationMessage
+            val message = descriptor.event as? IndexCommit
                 ?: error("History item $index is not a conversation message.")
             MessageHistoryItemState.Ready(
                 event = message,

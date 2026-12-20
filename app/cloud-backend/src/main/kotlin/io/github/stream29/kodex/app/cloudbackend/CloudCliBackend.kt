@@ -19,12 +19,13 @@ import io.github.stream29.kodex.agentsession.toAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
@@ -202,7 +203,7 @@ internal class CloudCliBackend(
     override suspend fun listAgents(query: AgentCatalogQuery) = sessions.listAgents(query)
     override suspend fun renameAgent(agentId: AgentId, name: String) = sessions.renameAgent(agentId, name)
     override suspend fun readAgentCommits(
-        agentId: AgentId, types: Set<AgentCommitType>, from: Int, to: Int?,
+        agentId: AgentId, types: Set<CommitType>, from: Long, to: Long?,
         first: Int?, last: Int?, expectedEpoch: RevertClock?,
     ) = globalOutcome { admission.read { repository.readAgentCommits(agentId, types, from, to, first, last, expectedEpoch) } }
 
@@ -358,12 +359,19 @@ internal class CloudCliBackend(
         val storage = storage(agentId)
         val head = agent.getHead(agentId)
         var end = head.headIndex
-        while (end >= 0) {
-            val notes = storage.getLastCommitsIn(0..end, AgentCommitType.MessageCommitTypes, 64, head.revertClock)
+        val types = setOf(CommitType.CompactionPoint, CommitType.IndexEventNoSteer)
+        while (end > 0L) {
+            val notes = storage.getLastCommitsIn(1L..end, types, 64, head.revertClock)
             if (notes.isEmpty()) break
-            val receipt = notes.lastOrNull { (it.commit as? StableMessageCommit)?.compaction?.commandId == commandId }
+            val receipt = notes.lastOrNull {
+                when (val commit = it.commit) {
+                    is CompactionPoint -> commit.commandId == commandId
+                    is IndexEvent.NoSteer.CompactionRejected -> commit.compaction.commandId == commandId
+                    else -> false
+                }
+            }
             if (receipt != null) return CliCompactionStatus(receipt)
-            end = notes.first().index - 1
+            end = notes.first().commitIndex - 1L
         }
         // An absent command alone is not evidence of completion.
         return CliCompactionStatus(queued = turnStore.listRawControlsWithVersion(agentId).entries.any {
@@ -372,9 +380,7 @@ internal class CloudCliBackend(
         })
     }
 
-    override suspend fun clearPendingTools(agentId: AgentId, commandId: String, includeAwaits: Boolean, resume: Boolean) =
-        agent.clearPending(agentId, TurnControlRequests.ClearPending(commandId, targetEpoch = null, includeAwaits = includeAwaits, resume = resume))
-    override suspend fun revertAgent(agentId: AgentId, commandId: String, expectedEpoch: RevertClock, untilExclusive: Int, resume: Boolean) =
+    override suspend fun revertAgent(agentId: AgentId, commandId: String, expectedEpoch: RevertClock, untilExclusive: Long, resume: Boolean) =
         agent.revertTo(agentId, TurnControlRequests.RevertTo(commandId, expectedEpoch, untilExclusive, resume))
     override suspend fun getActiveTurnLeaseId(agentId: AgentId) =
         (turnStore.getTurnState(agentId) as? TurnState.Active)?.leaseId
@@ -476,7 +482,7 @@ internal class CloudCliBackend(
                 client.searchForCli(commands, sessionId = "global", route = route)
             } else try {
                 sessions.withPersistedAgent(agentId) { record ->
-                    val settings = repository.getAgentStorage(agentId)?.getSettingsAtOrNull(Int.MAX_VALUE) ?: throw AgentNotFound()
+                    val settings = repository.getAgentStorage(agentId)?.getSettingsAtOrNull(Long.MAX_VALUE) ?: throw AgentNotFound()
                     val route = providers.execution.resolveWebSearchClient { throw AgentProviderUnavailable(it) }
                         ?: throw AgentProviderUnavailable("No Web Search provider is configured.")
                     val id = settings.threadId.ifEmpty { settings.firstWindowId.ifEmpty { "agent:${record.rootAgentId}" } }

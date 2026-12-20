@@ -50,15 +50,7 @@ public object TurnControlRequests {
         public val commandId: String,
         public val targetEpoch: RevertClock,
         /** First commit index excluded from the resulting history. */
-        public val untilExclusive: Int,
-        public val resume: Boolean,
-    )
-
-    @Serializable
-    public data class ClearPending(
-        public val commandId: String,
-        public val targetEpoch: RevertClock?,
-        public val includeAwaits: Boolean,
+        public val untilExclusive: Long,
         public val resume: Boolean,
     )
 }

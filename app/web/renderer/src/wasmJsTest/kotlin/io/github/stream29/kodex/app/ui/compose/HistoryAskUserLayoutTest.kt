@@ -41,7 +41,7 @@ val historyAskUserLayoutTest by testSuite {
         RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("Blue")))),
     )
     val item = object : RequestUserInputHistoryItemViewModel {
-        override val index = 1
+        override val index = 1L
         override val state = MutableStateFlow<RequestUserInputHistoryItemState>(
             RequestUserInputHistoryItemState.Ready(ask, Duration.ZERO, AgentId(7)),
         )
@@ -73,14 +73,14 @@ val historyAskUserLayoutTest by testSuite {
         historyScene({
             val renderer = FrameRecorder(rememberComposeHistoryItemRenderer(), calls)
             HistoryItemContent(item, renderer)
-            HistoryEventContent(StableAgentCompleted(AgentCompletionOutcome.Success, "Done"), renderer)
-            HistoryEventContent(StableSummaryCompaction("Summary"), renderer)
-            HistoryEventContent(StableError(message = "Stopped", abortReason = TurnAbortReason.Interrupted), renderer)
+            HistoryEventContent(IndexEvent.NoSteer.ProgressNote("Done"), renderer)
+            HistoryEventContent(CompactionPoint.Summary("Summary"), renderer)
+            HistoryEventContent(IndexEvent.Steer.TurnAborted(message = "Stopped", abortReason = TurnAbortReason.Interrupted), renderer)
         }) {
             assertEquals(
                 listOf(
                     "[", "Ask 7:3", "event", "]",
-                    "[", "Agent completed", "Done", "]",
+                    "Done",
                     "[", "Context compacted", "Summary", "]",
                     "[", "Turn interrupted", "Stopped", "]",
                 ),
@@ -135,7 +135,7 @@ private class FrameRecorder(
     base: HistoryItemRenderer,
     private val calls: MutableList<String>,
 ) : HistoryItemRenderer by base {
-    @Composable override fun Entry(item: HistoryItemViewModel, storageIndex: Int, content: @Composable () -> Unit) = content()
+    @Composable override fun Entry(item: HistoryItemViewModel, storageIndex: Long, content: @Composable () -> Unit) = content()
     @Composable override fun Frame(content: @Composable () -> Unit) {
         calls += "["
         content()

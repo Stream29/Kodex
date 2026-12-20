@@ -31,7 +31,6 @@ public sealed interface BoundTerminalState {
 }
 
 public class TerminalRecovery(
-    internal val events: TerminalEventPort,
     internal val state: suspend (EnvironmentTerminalRef) -> BoundTerminalState?,
     internal val root: suspend (AgentId) -> AgentId?,
 )
@@ -64,25 +63,19 @@ public class RemoteSpawnTerminalClient(
     ): SpawnTerminalStart {
         val store = terminalStore()
         val recovery = recoveryProvider()
-        val events = recovery?.events
-        val deadlineMs = prepareDeadline?.toEpochMilliseconds() ?: when (val state = recovery?.state?.invoke(terminalId)) {
-            null -> null // Standalone clients have no PG preparation row.
-            is BoundTerminalState.Preparing -> state.deadline?.takeIf { state.ticket == dispatchTicket }
-                ?.toEpochMilliseconds() ?: throw SpawnTerminalToolException("Invalid preparing ticket for ${terminalId.value}.")
-            else -> throw SpawnTerminalToolException("Terminal ${terminalId.value} is no longer preparing.")
-        }
-        suspend fun freeze(reason: String) = TerminalService.freezeUnclaimed(store, events, terminalId, dispatchTicket, reason)
+        val deadlineMs = prepareDeadline?.toEpochMilliseconds()
+        suspend fun freeze() = TerminalService.freezeUnclaimed(store, terminalId, dispatchTicket)
         val (target, shells) = targetProvider()
         val (environmentId, baseWorkdir, targetGateway) = target
         val gateway = targetGateway ?: run {
-            freeze("TERMINAL_ENVIRONMENT_OFFLINE")
+            freeze()
             throw SpawnTerminalToolException(offlineGatewayFailureMessage(environmentId))
         }
         val cwd = resolveRemoteSubpath(baseWorkdir, arguments.workdir)
         val launch = try {
             checkNotNull(shells).lowerLaunch(environmentId, arguments.shell, arguments.cmd)
         } catch (rejected: BusinessRejected) {
-            freeze("TERMINAL_SHELL_INVALID")
+            freeze()
             throw SpawnTerminalToolException(
                 rejected.message ?: "Shell '${arguments.shell.orEmpty()}' is not registered on '${environmentId.value}'.",
                 rejected,
@@ -92,7 +85,7 @@ public class RemoteSpawnTerminalClient(
         val root = gateway.agentId?.let { owner -> runCatching { recovery?.root?.invoke(owner) }.getOrNull() }
         var stage = "reserved"
         val claimed = try {
-            TerminalService.reserveAndClaim(store, events, terminalId, dispatchTicket, deadlineMs) {
+            TerminalService.reserveAndClaim(store, terminalId, dispatchTicket, deadlineMs) {
                 store.reserveTerminalTicket(
                     terminalId, dispatchTicket, environmentId, gateway.agentId, root,
                     arguments.notifyOnExit, arguments.name, arguments.cmd, cwd, launch.displayShellName,
@@ -124,22 +117,9 @@ public class RemoteSpawnTerminalClient(
             if (result.state !is RemoteCallState.FailedDisconnectedUnknownOutcome) {
                 withContext(NonCancellable) {
                     store.rollbackSpawn(terminalId, environmentId, gateway.agentId, dispatchTicket)
-                    if (events != null) {
-                        runCatching { events.retire(terminalId, dispatchTicket, "TERMINAL_SPAWN_FAILED") }
-                    }
                 }
             }
             throw SpawnTerminalToolException(result.agentFacingMessage)
-        }
-        if (events != null) {
-            withContext(NonCancellable) {
-                runCatching { events.confirm(terminalId, dispatchTicket) }
-                    .onFailure { failure ->
-                        remoteToolLogger.warn(failure) {
-                            "Failed to confirm terminal ${terminalId.value} started in the event ledger; exit bridge remains authoritative."
-                        }
-                    }
-            }
         }
         val exitedEventId = DynamicEventId.Exited(terminalId).encode()
         val immediate = if (arguments.timeout == 0L) {
@@ -204,7 +184,6 @@ public class RemoteSpawnTerminalClient(
                 if (state.ticket == dispatchTicket &&
                     terminalStore().freezePreparingTicket(terminalId, dispatchTicket)
                 ) {
-                    recovery.events.retire(terminalId, dispatchTicket, "TERMINAL_RECOVERY_UNCLAIMED")
                 }
                 unknown
             }

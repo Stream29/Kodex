@@ -24,6 +24,7 @@ val agentSqlWireTest by testSuite {
                 JsonNull, JsonPrimitive(1.5), tagged("real", "value", "+infinity"),
             )), truncated = false)
         val wire = AgentSqlResultJson.encodeToString(AgentSqlQueryResult.serializer(), result)
+        assertTrue(wire.contains("\"query_model_version\":3"))
         assertTrue(wire.contains("\"engine\":\"postgresql\""))
         assertTrue(wire.contains("\"columns\":[\"same\",\"same\""))
         assertTrue(wire.contains("\"value\":\"9223372036854775807\""))
