@@ -45,6 +45,11 @@ public actual fun applicationTabMenuEntries(
     onArchiveAndClose: () -> Unit,
     statusLabels: List<String>,
     running: Boolean,
+    closeOthersEnabled: Boolean,
+    closeToRightEnabled: Boolean,
+    onCloseOthers: () -> Unit,
+    onCloseToRight: () -> Unit,
+    onCloseAll: () -> Unit,
 ): List<ApplicationMenuEntry> = buildList {
     val kind = when (role) {
         AgentTabRole.Resolving -> "Tab"
@@ -83,6 +88,13 @@ public actual fun applicationTabMenuEntries(
     })
     if (role == AgentTabRole.Root && openReady) add(ApplicationMenuEntry.Action("rename", "Rename", onClick = onRename))
     add(ApplicationMenuEntry.Action("close", "Close tab", onClick = onClose))
+    add(ApplicationMenuEntry.Action("close-others", "Close other tabs", enabled = closeOthersEnabled) {
+        if (closeOthersEnabled) onCloseOthers()
+    })
+    add(ApplicationMenuEntry.Action("close-right", "Close tabs to the right", enabled = closeToRightEnabled) {
+        if (closeToRightEnabled) onCloseToRight()
+    })
+    add(ApplicationMenuEntry.Action("close-all", "Close all tabs", onClick = onCloseAll))
     if (!openReady || role == AgentTabRole.Resolving) return@buildList
     if (role == AgentTabRole.Root) {
         when (sessionLifecycle) {
@@ -143,6 +155,11 @@ public actual fun ApplicationTabMenuContent(
     onCopyText: ((ApplicationTabMenuTarget, text: String, toast: String) -> Unit)?,
     onSetArchived: (ApplicationTabMenuTarget, Boolean) -> Unit,
     onArchiveAndClose: (ApplicationTabMenuTarget) -> Unit,
+    closeOthersEnabled: Boolean,
+    closeToRightEnabled: Boolean,
+    onCloseOthers: (ApplicationTabMenuTarget) -> Unit,
+    onCloseToRight: (ApplicationTabMenuTarget) -> Unit,
+    onCloseAll: (ApplicationTabMenuTarget) -> Unit,
 ): Unit {
     val current = opening ?: return
     val reader = LocalAgentSummaryReader.current
@@ -211,6 +228,11 @@ public actual fun ApplicationTabMenuContent(
         },
         statusLabels = statusLabels,
         running = running,
+        closeOthersEnabled = closeOthersEnabled,
+        closeToRightEnabled = closeToRightEnabled,
+        onCloseOthers = { if (isCurrent()) onCloseOthers(current) },
+        onCloseToRight = { if (isCurrent()) onCloseToRight(current) },
+        onCloseAll = { if (isCurrent()) onCloseAll(current) },
     )
     key(current) { renderer.Tab(current.placement, entries) { onDismiss(current) } }
 }

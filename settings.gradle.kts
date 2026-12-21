@@ -388,6 +388,7 @@ moduleTree("utils") {
     moduleTree("shell-client") {
         module("system")
     }
+    module("sqlite")
     module("terminal-text")
     module("test-model-dsl")
     module("zlib")

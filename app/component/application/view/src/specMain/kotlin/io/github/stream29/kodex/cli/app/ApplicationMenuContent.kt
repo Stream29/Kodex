@@ -90,6 +90,11 @@ public expect fun applicationTabMenuEntries(
     onArchiveAndClose: () -> Unit = {},
     statusLabels: List<String> = emptyList(),
     running: Boolean = false,
+    closeOthersEnabled: Boolean = false,
+    closeToRightEnabled: Boolean = false,
+    onCloseOthers: () -> Unit = {},
+    onCloseToRight: () -> Unit = {},
+    onCloseAll: () -> Unit = {},
 ): List<ApplicationMenuEntry>
 
 public expect fun applicationHistoryMenuEntries(
@@ -115,6 +120,11 @@ public expect fun ApplicationTabMenuContent(
     onCopyText: ((ApplicationTabMenuTarget, text: String, toast: String) -> Unit)? = null,
     onSetArchived: (ApplicationTabMenuTarget, Boolean) -> Unit = { _, _ -> },
     onArchiveAndClose: (ApplicationTabMenuTarget) -> Unit = {},
+    closeOthersEnabled: Boolean = false,
+    closeToRightEnabled: Boolean = false,
+    onCloseOthers: (ApplicationTabMenuTarget) -> Unit = {},
+    onCloseToRight: (ApplicationTabMenuTarget) -> Unit = {},
+    onCloseAll: (ApplicationTabMenuTarget) -> Unit = {},
 ): Unit
 
 @Composable

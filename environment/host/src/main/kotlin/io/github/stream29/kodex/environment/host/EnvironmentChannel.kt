@@ -4,7 +4,9 @@ package io.github.stream29.kodex.environment.host
 
 import io.github.stream29.kodex.env.protocol.StdioMcpDispatchAdmission
 import io.github.stream29.kodex.env.protocol.AcpBridgeCloseCause
+import io.github.oshai.kotlinlogging.KLogger
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.oshai.kotlinlogging.Level
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.IpAttemptLimiter
 import io.github.stream29.kodex.env.protocol.AcpBridgeState
@@ -62,6 +64,31 @@ public class EnvironmentChannel(
 
     public fun localKodexHome(id: EnvironmentId): String? = synchronized(stateLock) {
         liveSessions[id]?.takeIf { !it.closed }?.kodexHome
+    }
+
+    @Volatile
+    internal var callDiagnosticObserverForTest: ((Level, String) -> Unit)? = null
+
+    internal inline fun logCallLifecycleDebug(logger: KLogger, crossinline message: () -> String) {
+        val observer = callDiagnosticObserverForTest
+        if (observer != null) {
+            val text = message()
+            observer(Level.DEBUG, text)
+            logger.debug { text }
+        } else {
+            logger.debug { message() }
+        }
+    }
+
+    internal inline fun logCallResultDropWarn(logger: KLogger, crossinline message: () -> String) {
+        val observer = callDiagnosticObserverForTest
+        if (observer != null) {
+            val text = message()
+            observer(Level.WARN, text)
+            logger.warn { text }
+        } else {
+            logger.warn { message() }
+        }
     }
 
     @Volatile
@@ -255,7 +282,17 @@ public class EnvironmentChannel(
         // credentials (connectionGeneration == null) survive short WS disconnects until exit/kill/TTL.
         withContext(NonCancellable) {
             for ((handle, failedState) in failedHandles) {
-                handle.deferred.complete(failedState)
+                val firstCompletion = handle.deferred.complete(failedState)
+                val classification = when (failedState) {
+                    is RemoteCallState.FailedNotDispatched -> "unsent"
+                    else -> "unknown_outcome"
+                }
+                logCallLifecycleDebug(hubLogger) {
+                    "Removed pending environment call: env='${live.environmentId.safeDiagnosticId()}' " +
+                        "generation=${live.generation.value} callId=${handle.callId.safeDiagnosticId()} " +
+                        "reason=session_detached disconnectReason=${reason.name} " +
+                        "classification=$classification firstCompletion=$firstCompletion"
+                }
             }
             live.sessionJob?.cancel()
             try {

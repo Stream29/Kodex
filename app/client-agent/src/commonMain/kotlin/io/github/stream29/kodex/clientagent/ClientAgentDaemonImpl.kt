@@ -74,6 +74,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonDecodingException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlin.concurrent.Volatile
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Clock
 import kotlin.time.TimeSource
@@ -707,19 +708,19 @@ public actual class ClientAgentDaemon internal constructor(
     }
 
     @OptIn(DelicateCoroutinesApi::class)
-    private suspend fun handleDispatchCall(
+    internal suspend fun handleDispatchCall(
         frame: EnvironmentControlFrame.DispatchCall,
         activeGeneration: ConnectionGeneration,
         callsScope: CoroutineScope,
         registry: ConnectionCallRegistry,
         mcpHost: ClientAgentStdioMcpHost?,
         sendFrame: suspend (EnvironmentControlFrame) -> Unit,
-    ) {
+    ): Job? {
         if (frame.generation != activeGeneration) {
             DaemonLogger.warn {
                 "Ignoring DispatchCall ${frame.callId} for stale generation ${frame.generation} (active=$activeGeneration)"
             }
-            return
+            return null
         }
 
         val handle = ActiveCallHandle()
@@ -727,7 +728,7 @@ public actual class ClientAgentDaemon internal constructor(
             DaemonLogger.warn {
                 "Ignoring already active DispatchCall ${frame.callId} in generation $activeGeneration"
             }
-            return
+            return null
         }
 
         // Run the cancellation/registry path even if CancelCall arrives before the job is scheduled.
@@ -768,23 +769,19 @@ public actual class ClientAgentDaemon internal constructor(
                         injectedEnv = effectiveInjectedEnv,
                     )
                 }
-                val outcome = if (handle.cancelledByBackend) {
-                    EnvironmentCallOutcome.Cancelled(handle.cancelReason)
-                } else {
-                    EnvironmentCallOutcome.Succeeded(result)
+                if (!handle.cancelledByBackend) {
+                    sendFrame(
+                        EnvironmentControlFrame.CallResult(
+                            callId = frame.callId,
+                            generation = activeGeneration,
+                            outcome = EnvironmentCallOutcome.Succeeded(result),
+                        ),
+                    )
                 }
-                sendFrame(EnvironmentControlFrame.CallResult(frame.callId, activeGeneration, outcome))
             } catch (cancelled: CancellationException) {
                 if (handle.cancelledByBackend) {
                     withContext(NonCancellable) {
                         diagnoseCleanup("cancel call ${frame.callId}") { executor.cancelCall(frame.callId) }
-                        sendFrame(
-                            EnvironmentControlFrame.CallResult(
-                                callId = frame.callId,
-                                generation = activeGeneration,
-                                outcome = EnvironmentCallOutcome.Cancelled(handle.cancelReason),
-                            ),
-                        )
                     }
                 } else {
                     throw cancelled
@@ -810,9 +807,10 @@ public actual class ClientAgentDaemon internal constructor(
             }
         }
         handle.jobReady.complete(job)
+        return job
     }
 
-    private suspend fun handleCancelCall(
+    internal suspend fun handleCancelCall(
         frame: EnvironmentControlFrame.CancelCall,
         activeGeneration: ConnectionGeneration,
         registry: ConnectionCallRegistry,
@@ -821,7 +819,6 @@ public actual class ClientAgentDaemon internal constructor(
         val handle = registry.findActive(frame.callId)
         if (handle != null) {
             handle.cancelledByBackend = true
-            handle.cancelReason = frame.reason
             val job = handle.jobReady.await()
             job.cancel(CancellationException(frame.reason ?: "Cancelled by backend"))
         }
@@ -842,7 +839,7 @@ public actual fun CoroutineScope.ClientAgentDaemon(
     protocolVersion = protocolVersion,
 )
 
-private class ConnectionCallRegistry {
+internal class ConnectionCallRegistry {
     private val mutex = Mutex()
     private val activeJobs = linkedMapOf<ExecutionCallId, ActiveCallHandle>()
 
@@ -871,10 +868,11 @@ private class ConnectionCallRegistry {
     }
 }
 
-private class ActiveCallHandle {
+internal class ActiveCallHandle {
     val jobReady: CompletableDeferred<Job> = CompletableDeferred()
+
+    @Volatile
     var cancelledByBackend: Boolean = false
-    var cancelReason: String? = null
 }
 
 private class HandshakeTerminalRejection(

@@ -1447,6 +1447,9 @@ private class FakeApplicationViewModel(
         mutableNavigation.update { it.copy(selection = ApplicationTabSelection.NewSession) }
     }
     override suspend fun closeTab(target: AgentTabViewModel): Boolean = false
+    override suspend fun closeOtherTabs(target: AgentTabViewModel): Boolean = false
+    override suspend fun closeTabsToRight(target: AgentTabViewModel): Boolean = false
+    override suspend fun closeAllTabs(): Boolean = false
     override suspend fun archiveSession(target: AgentTabViewModel, closeTab: Boolean): Boolean = false
     override suspend fun unarchiveSession(target: AgentTabViewModel): Boolean = false
     override suspend fun resumeAgent(target: AgentTabViewModel): Boolean = false

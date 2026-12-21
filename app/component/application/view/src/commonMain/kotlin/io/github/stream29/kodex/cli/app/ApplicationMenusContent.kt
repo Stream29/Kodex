@@ -70,8 +70,13 @@ public actual fun ApplicationMenusContent(
         }
     }
     val reader = LocalAgentSummaryReader.current
+    val openingIndex = tabOpening?.let { opening -> navigation.tabs.indexOfFirst { it === opening.target } } ?: -1
+    val closeOthersEnabled = openingIndex >= 0 && navigation.tabs.size > 1
+    val closeToRightEnabled = openingIndex >= 0 && openingIndex < navigation.tabs.lastIndex
     ApplicationTabMenuContent(
-        tabOpening, navigation.tabs.any { it === tabOpening?.target }, renderer,
+        opening = tabOpening,
+        targetIsOpen = openingIndex >= 0,
+        renderer = renderer,
         onDismiss = { acceptTab(it) },
         onClose = { request -> if (consumeTab(request)) command { viewModel.closeTab(request.target) } },
         onResume = { request ->
@@ -110,6 +115,11 @@ public actual fun ApplicationMenusContent(
                 }
             }
         },
+        closeOthersEnabled = closeOthersEnabled,
+        closeToRightEnabled = closeToRightEnabled,
+        onCloseOthers = { request -> if (consumeTab(request)) command { viewModel.closeOtherTabs(request.target) } },
+        onCloseToRight = { request -> if (consumeTab(request)) command { viewModel.closeTabsToRight(request.target) } },
+        onCloseAll = { request -> if (consumeTab(request)) command { viewModel.closeAllTabs() } },
     )
     ApplicationHistoryMenuContent(
         historyOpening, navigation.selectedTab, selectedAgent, renderer,

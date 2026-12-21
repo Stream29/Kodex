@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.environment.host
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.env.protocol.StdioMcpDispatchAdmission
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
@@ -17,6 +18,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+
+private val dispatcherLogger = KotlinLogging.logger {}
 
 internal class PendingCallHandle(
     val ownerSession: LiveAgentSession,
@@ -162,7 +165,17 @@ internal suspend fun EnvironmentChannel.executeDispatchCall(
         }
 
         val handle = checkNotNull(registeredHandle)
+        logCallLifecycleDebug(dispatcherLogger) {
+            "Dispatched environment call: env='${environmentId.safeDiagnosticId()}' " +
+                "generation=${handle.generation.value} callId=${effectiveCallId.safeDiagnosticId()} " +
+                "operationType=${operation.diagnosticTypeName()}"
+        }
         val terminal = handle.deferred.await()
+        logCallLifecycleDebug(dispatcherLogger) {
+            "Consumed environment call result: env='${environmentId.safeDiagnosticId()}' " +
+                "generation=${handle.generation.value} callId=${effectiveCallId.safeDiagnosticId()} " +
+                "operationType=${operation.diagnosticTypeName()} state=${terminal.diagnosticTypeName()}"
+        }
         if (operation is EnvironmentOperation.SpawnTerminal && issuedCliTokenId != null) {
             // Keep terminal-scoped AgentCli credentials alive across short WS disconnects.
             // They are revoked explicitly on terminal exit, kill, spawn rollback, env revoke, or TTL.
@@ -173,12 +186,15 @@ internal suspend fun EnvironmentChannel.executeDispatchCall(
     } catch (cancel: CancellationException) {
         withContext(NonCancellable) {
             val handle = registeredHandle
+            val callerCancelled = admitRelay == null || cancel is RelayCallerCancelled
             if (handle != null) {
-                val callerCancelled = admitRelay == null || cancel is RelayCallerCancelled
+                var removedFromPending = false
+                var unsent = false
                 val shouldSendCancel = synchronized(stateLock) {
                     if (initialSession.pendingCalls[effectiveCallId] === handle && !initialSession.closed) {
                         initialSession.pendingCalls.remove(effectiveCallId)
-                        val unsent = initialSession.outgoing.removeUnsentDispatch(effectiveCallId)
+                        removedFromPending = true
+                        unsent = initialSession.outgoing.removeUnsentDispatch(effectiveCallId)
                         // The socket pump may stop before detachSession classifies in-flight calls.
                         retainCliTokenForTerminal = !unsent && !callerCancelled
                         !unsent && callerCancelled
@@ -187,7 +203,7 @@ internal suspend fun EnvironmentChannel.executeDispatchCall(
                         false
                     }
                 }
-                if (shouldSendCancel) {
+                val cancelSent = if (shouldSendCancel) {
                     initialSession.outgoing.enqueuePriorityControl(
                         EnvironmentControlFrame.CancelCall(
                             callId = effectiveCallId,
@@ -195,7 +211,23 @@ internal suspend fun EnvironmentChannel.executeDispatchCall(
                             reason = cancel.message?.protectEnvironmentDiagnostic() ?: "Cancelled by backend",
                         ),
                     )
+                } else {
+                    false
                 }
+                if (removedFromPending) {
+                    logCallLifecycleDebug(dispatcherLogger) {
+                        "Removed pending environment call: env='${environmentId.safeDiagnosticId()}' " +
+                            "generation=${handle.generation.value} callId=${effectiveCallId.safeDiagnosticId()} " +
+                            "reason=${if (callerCancelled) "caller_cancelled" else "relay_cancelled"} " +
+                            "unsent=$unsent cancelSent=$cancelSent"
+                    }
+                }
+            }
+            logCallLifecycleDebug(dispatcherLogger) {
+                "Consumed environment call cancellation: env='${environmentId.safeDiagnosticId()}' " +
+                    "generation=${initialSession.generation.value} callId=${effectiveCallId.safeDiagnosticId()} " +
+                    "operationType=${operation.diagnosticTypeName()} callerCancelled=$callerCancelled " +
+                    "dispatched=${handle != null}"
             }
         }
         throw cancel

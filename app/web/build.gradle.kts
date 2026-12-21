@@ -48,7 +48,7 @@ val sqliteWebAssets = configurations.create("sqliteWebAssets") {
     isCanBeResolved = true
 }
 dependencies {
-    add(sqliteWebAssets.name, project(path = ":utils-local-storage", configuration = "sqliteWebAssetsElements"))
+    add(sqliteWebAssets.name, project(path = ":utils-sqlite", configuration = "sqliteWebAssetsElements"))
 }
 
 val prepareMermaidAssets = tasks.register<DownloadMermaidAssets>("prepareMermaidAssets") {

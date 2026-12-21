@@ -1,5 +1,6 @@
 [versions]
 sqlite-wasm = "3.54.1-build1"
+sqlx4k = "1.19.0"
 atomicfu = "0.33.0"
 kotlin = "2.4.20"
 kotlincrypto-sha2 = "0.8.0"
@@ -42,6 +43,7 @@ shadow = "9.6.1"
 zstd-jni = "1.5.7-4"
 
 [libraries]
+sqlx4k-sqlite = { module = "io.github.smyrgeorge:sqlx4k-sqlite", version.ref = "sqlx4k" }
 atomicfu = { module = "org.jetbrains.kotlinx:atomicfu", version.ref = "atomicfu" }
 multiplatform-markdown-core = { module = "com.mikepenz:multiplatform-markdown-renderer", version.ref = "multiplatform-markdown" }
 multiplatform-markdown-m3 = { module = "com.mikepenz:multiplatform-markdown-renderer-m3", version.ref = "multiplatform-markdown" }

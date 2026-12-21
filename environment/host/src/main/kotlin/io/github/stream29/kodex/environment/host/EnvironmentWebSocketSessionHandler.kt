@@ -1001,33 +1001,7 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
                 }
 
                 is EnvironmentControlFrame.CallResult -> {
-                    val completion = synchronized(hub.stateLock) {
-                        if (receivingSession.closed ||
-                            hub.liveSessions[receivingSession.environmentId] !== receivingSession ||
-                            controlFrame.generation != receivingSession.generation
-                        ) {
-                            return@synchronized null
-                        }
-                        val handle = receivingSession.pendingCalls[controlFrame.callId]
-                        if (handle == null ||
-                            handle.ownerSession !== receivingSession ||
-                            handle.generation != controlFrame.generation
-                        ) {
-                            return@synchronized null
-                        }
-                        receivingSession.pendingCalls.remove(controlFrame.callId)
-                        val terminalState = outcomeToRemoteCallState(controlFrame.outcome)
-                        handle to terminalState
-                    }
-                    if (completion == null) {
-                        wsSessionLogger.warn {
-                            "Dropping stale, forged, or duplicate CallResult callId=${controlFrame.callId} " +
-                                "generation=${controlFrame.generation} env='${receivingSession.environmentId}'"
-                        }
-                    } else {
-                        val (handle, terminalState) = completion
-                        handle.deferred.complete(terminalState)
-                    }
+                    handleIncomingCallResult(hub, receivingSession, controlFrame)
                 }
 
                 is EnvironmentControlFrame.McpStdioStatePush -> if (controlFrame.generation == receivingSession.generation) {
@@ -1053,6 +1027,94 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
     } finally {
         acpAssembler.reset()
     }
+}
+
+internal enum class CallResultDropReason(val wireName: String) {
+    SessionInactive("session_inactive"),
+    GenerationMismatch("generation_mismatch"),
+    NoPendingCall("no_pending_call"),
+    HandleMismatch("handle_mismatch"),
+}
+
+internal sealed interface CallResultResolution {
+    data class Accepted(
+        val handle: PendingCallHandle,
+        val activeGeneration: ConnectionGeneration,
+    ) : CallResultResolution
+
+    data class Dropped(
+        val reason: CallResultDropReason,
+        val activeGeneration: ConnectionGeneration?,
+    ) : CallResultResolution
+}
+
+internal fun resolveCallResult(
+    hub: EnvironmentChannel,
+    receivingSession: LiveAgentSession,
+    controlFrame: EnvironmentControlFrame.CallResult,
+): CallResultResolution = synchronized(hub.stateLock) {
+    val liveSession = hub.liveSessions[receivingSession.environmentId]
+    val activeGeneration = liveSession?.takeIf { !it.closed }?.generation
+    if (receivingSession.closed || liveSession !== receivingSession) {
+        return@synchronized CallResultResolution.Dropped(
+            reason = CallResultDropReason.SessionInactive,
+            activeGeneration = activeGeneration,
+        )
+    }
+    if (controlFrame.generation != receivingSession.generation) {
+        return@synchronized CallResultResolution.Dropped(
+            reason = CallResultDropReason.GenerationMismatch,
+            activeGeneration = receivingSession.generation,
+        )
+    }
+    val handle = receivingSession.pendingCalls[controlFrame.callId]
+        ?: return@synchronized CallResultResolution.Dropped(
+            reason = CallResultDropReason.NoPendingCall,
+            activeGeneration = receivingSession.generation,
+        )
+    if (handle.ownerSession !== receivingSession || handle.generation != controlFrame.generation) {
+        return@synchronized CallResultResolution.Dropped(
+            reason = CallResultDropReason.HandleMismatch,
+            activeGeneration = receivingSession.generation,
+        )
+    }
+    receivingSession.pendingCalls.remove(controlFrame.callId)
+    CallResultResolution.Accepted(
+        handle = handle,
+        activeGeneration = receivingSession.generation,
+    )
+}
+
+internal fun handleIncomingCallResult(
+    hub: EnvironmentChannel,
+    receivingSession: LiveAgentSession,
+    controlFrame: EnvironmentControlFrame.CallResult,
+): CallResultResolution {
+    val resolution = resolveCallResult(hub, receivingSession, controlFrame)
+    when (resolution) {
+        is CallResultResolution.Dropped -> {
+            hub.logCallResultDropWarn(wsSessionLogger) {
+                "Dropping CallResult: reason=${resolution.reason.wireName} " +
+                    "outcomeType=${controlFrame.outcome.diagnosticTypeName()} " +
+                    "callId=${controlFrame.callId.safeDiagnosticId()} " +
+                    "frameGen=${controlFrame.generation.value} " +
+                    "activeGen=${resolution.activeGeneration?.value ?: "none"} " +
+                    "env='${receivingSession.environmentId.safeDiagnosticId()}'"
+            }
+        }
+        is CallResultResolution.Accepted -> {
+            val terminalState = outcomeToRemoteCallState(controlFrame.outcome)
+            val firstCompletion = resolution.handle.deferred.complete(terminalState)
+            hub.logCallLifecycleDebug(wsSessionLogger) {
+                "Accepted CallResult: env='${receivingSession.environmentId.safeDiagnosticId()}' " +
+                    "generation=${resolution.activeGeneration.value} " +
+                    "callId=${controlFrame.callId.safeDiagnosticId()} " +
+                    "removalReason=call_result outcomeType=${controlFrame.outcome.diagnosticTypeName()} " +
+                    "firstCompletion=$firstCompletion"
+            }
+        }
+    }
+    return resolution
 }
 
 internal fun outcomeToRemoteCallState(outcome: EnvironmentCallOutcome): RemoteCallState = when (outcome) {

@@ -1,6 +1,6 @@
 (() => {
     const path = require('path');
-    const assets = path.resolve(config.basePath, '../../../../utils/local-storage/build/sqlite/web');
+    const assets = path.resolve(config.basePath, '../../../../utils/sqlite/build/sqlite/web');
     config.files.push({pattern: `${assets}/*`, included: false, served: true, watched: false});
     config.proxies ??= {};
     config.client ??= {};

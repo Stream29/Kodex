@@ -158,6 +158,66 @@ public interface ApplicationViewModel : AutoCloseable {
      */
     public suspend fun closeTab(target: AgentTabViewModel): Boolean
 
+    /**
+     * Closes every open child handle other than the captured [target] without
+     * stopping backend work or deleting persisted Session data.
+     *
+     * Membership of [target] is checked referentially (`===`) against live
+     * [navigation] after acquiring command admission. Returns false without
+     * mutating navigation when [target] is absent or no other tabs are open.
+     * Popups owned by any removed tab, including Login's retained Settings or
+     * an Agent-bound directory popup, are closed in the same serialized command;
+     * global popups without a removed tab owner remain open. If the selected tab
+     * is removed, selection falls back to [target]; staying on New Session keeps
+     * New Session selected. Every removed handle is shut down even if an earlier
+     * release throws, attaching subsequent failures via [Throwable.addSuppressed].
+     *
+     * @throws IllegalStateException if the Application is closed.
+     * @throws Exception if local release fails.
+     * @throws kotlinx.coroutines.CancellationException if caller waiting is cancelled;
+     * navigation already updated before a release wait is not rolled back.
+     */
+    public suspend fun closeOtherTabs(target: AgentTabViewModel): Boolean
+
+    /**
+     * Closes every open child handle strictly to the right of the captured [target]
+     * in live tab order without stopping backend work or deleting persisted Session data.
+     *
+     * [target] is located referentially (`===`) in live [navigation] after acquiring
+     * command admission. Returns false without mutating navigation when [target] is
+     * absent or is already the rightmost tab. Popups owned by any removed tab,
+     * including Login's retained Settings or an Agent-bound directory popup, are
+     * closed in the same serialized command; global popups and popups owned by
+     * surviving tabs remain open. A surviving selected tab stays selected; if the
+     * selected tab is removed, selection falls back to [target]; staying on New
+     * Session keeps New Session selected. Every removed handle is shut down even if
+     * an earlier release throws, attaching subsequent failures via [Throwable.addSuppressed].
+     *
+     * @throws IllegalStateException if the Application is closed.
+     * @throws Exception if local release fails.
+     * @throws kotlinx.coroutines.CancellationException if caller waiting is cancelled;
+     * navigation already updated before a release wait is not rolled back.
+     */
+    public suspend fun closeTabsToRight(target: AgentTabViewModel): Boolean
+
+    /**
+     * Closes all currently open child handles without stopping backend work or
+     * deleting persisted Session data.
+     *
+     * Returns false without mutating navigation when no tabs are open. Popups owned
+     * by any removed tab, including Login's retained Settings or an Agent-bound
+     * directory popup, are closed in the same serialized command; global popups
+     * without a tab owner remain open. Selects the existing New Session child and
+     * clears return links. Every removed handle is shut down even if an earlier
+     * release throws, attaching subsequent failures via [Throwable.addSuppressed].
+     *
+     * @throws IllegalStateException if the Application is closed.
+     * @throws Exception if local release fails.
+     * @throws kotlinx.coroutines.CancellationException if caller waiting is cancelled;
+     * navigation already updated before a release wait is not rolled back.
+     */
+    public suspend fun closeAllTabs(): Boolean
+
     /** Archives an exact owned root Session; closes its tab only when [closeTab] is true and archiving succeeds. */
     public suspend fun archiveSession(target: AgentTabViewModel, closeTab: Boolean = false): Boolean
 

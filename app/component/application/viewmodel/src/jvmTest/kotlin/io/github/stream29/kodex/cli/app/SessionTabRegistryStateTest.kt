@@ -154,11 +154,183 @@ val sessionTabRegistryStateTest by testSuite {
             assertFailsWith<IllegalArgumentException> { app.openRename(one, root) }
         }
     }
+
+    test("closeOtherTabs closes non-anchor tabs, updates or preserves selection, and rejects missing or replaced anchors") {
+        fixture {
+            app.restoreTabs(app.navigation.value, listOf(one, two, three), one)
+            val first = handles.getValue(one)
+            val second = handles.getValue(two)
+            val third = handles.getValue(three)
+
+            assertTrue(app.closeOtherTabs(second))
+            assertEquals(listOf(second), app.navigation.value.tabs)
+            assertSame(second, app.navigation.value.selectedTab)
+            assertEquals(listOf(one, three), released)
+            assertEquals(listOf(first, third), shutdownHandles)
+            assertEquals(0, second.shutdownCalls)
+
+            val singleSnapshot = app.navigation.value
+            assertFalse(app.closeOtherTabs(second))
+            assertSame(singleSnapshot, app.navigation.value)
+
+            assertFalse(app.closeOtherTabs(first))
+            assertSame(singleSnapshot, app.navigation.value)
+
+            val freshFirst = app.openSession(one)
+            assertNotSame(first, freshFirst)
+            assertEquals(listOf(second, freshFirst), app.navigation.value.tabs)
+            val replacedSnapshot = app.navigation.value
+            assertFalse(app.closeOtherTabs(first))
+            assertSame(replacedSnapshot, app.navigation.value)
+
+            app.openNewSession()
+            assertEquals(ApplicationTabSelection.NewSession, app.navigation.value.selection)
+            assertTrue(app.closeOtherTabs(freshFirst))
+            assertEquals(listOf(freshFirst), app.navigation.value.tabs)
+            assertEquals(ApplicationTabSelection.NewSession, app.navigation.value.selection)
+        }
+    }
+
+    test("closeTabsToRight closes only strictly right tabs, preserves left or anchor selection, and rejects rightmost or stale anchors") {
+        fixture {
+            app.restoreTabs(app.navigation.value, listOf(one, two, three, four), four)
+            val first = handles.getValue(one)
+            val second = handles.getValue(two)
+            val third = handles.getValue(three)
+            val fourth = handles.getValue(four)
+
+            assertTrue(app.closeTabsToRight(second))
+            assertEquals(listOf(first, second), app.navigation.value.tabs)
+            assertSame(second, app.navigation.value.selectedTab)
+            assertEquals(listOf(three, four), released)
+            assertEquals(listOf(third, fourth), shutdownHandles)
+            assertEquals(0, first.shutdownCalls)
+            assertEquals(0, second.shutdownCalls)
+
+            val rightmostSnapshot = app.navigation.value
+            assertFalse(app.closeTabsToRight(second))
+            assertSame(rightmostSnapshot, app.navigation.value)
+
+            assertFalse(app.closeTabsToRight(third))
+            assertSame(rightmostSnapshot, app.navigation.value)
+
+            assertTrue(app.selectTab(first))
+            assertTrue(app.closeTabsToRight(first))
+            assertEquals(listOf(first), app.navigation.value.tabs)
+            assertSame(first, app.navigation.value.selectedTab)
+
+            assertTrue(app.closeTab(first))
+            app.restoreTabs(app.navigation.value, listOf(one, two), one)
+            val freshFirst = handles.getValue(one)
+            val freshSecond = handles.getValue(two)
+            assertNotSame(first, freshFirst)
+            val beforeStale = app.navigation.value
+            assertFalse(app.closeTabsToRight(first))
+            assertSame(beforeStale, app.navigation.value)
+
+            app.openNewSession()
+            assertTrue(app.closeTabsToRight(freshFirst))
+            assertEquals(listOf(freshFirst), app.navigation.value.tabs)
+            assertEquals(ApplicationTabSelection.NewSession, app.navigation.value.selection)
+            assertEquals(1, freshSecond.shutdownCalls)
+        }
+    }
+
+    test("closeAllTabs removes all tabs, returns to New Session, clears return links, and returns false when empty") {
+        fixture {
+            val emptyBefore = app.navigation.value
+            assertFalse(app.closeAllTabs())
+            assertSame(emptyBefore, app.navigation.value)
+
+            val root = app.openSession(one)
+            app.enterChild(root.page(), two, origin)
+            val child = handles.getValue(two)
+            app.enterChild(child.page(), three, origin)
+            val grandChild = handles.getValue(three)
+            assertEquals(mapOf(two to one, three to two), app.navigation.value.returnLinks)
+
+            assertTrue(app.closeAllTabs())
+            assertTrue(app.navigation.value.tabs.isEmpty())
+            assertEquals(ApplicationTabSelection.NewSession, app.navigation.value.selection)
+            assertTrue(app.navigation.value.returnLinks.isEmpty())
+            assertEquals(listOf(one, two, three), released)
+            assertEquals(listOf(root, child, grandChild), shutdownHandles)
+
+            val emptyAfter = app.navigation.value
+            assertFalse(app.closeAllTabs())
+            assertSame(emptyAfter, app.navigation.value)
+        }
+    }
+
+    test("batch close disposes popups owned by removed tabs while preserving surviving-tab and global popups") {
+        fixture {
+            app.restoreTabs(app.navigation.value, listOf(one, two, three), one)
+            val root = handles.getValue(one)
+
+            val survivingSettings = checkNotNull(app.openSettings(SettingsPopupTarget.Session(root), SettingsPage.CurrentSession))
+            assertTrue(app.closeTabsToRight(root))
+            assertSame(survivingSettings, app.popup.value)
+            assertTrue(closed.isEmpty())
+
+            app.enterChild(root.page(), two, origin)
+            val reopenedSecond = handles.getValue(two)
+            val loginOverSession = app.openLogin(survivingSettings, OpenAiOAuthTarget.CreateNew())
+            assertSame(root, loginOverSession.owner)
+            assertTrue(app.closeOtherTabs(reopenedSecond))
+            assertEquals(ApplicationPopupState.Closed, app.popup.value)
+            assertEquals(listOf("login", "settings"), closed)
+
+            val globalSettings = checkNotNull(app.openSettings(initialPage = SettingsPage.General))
+            val globalLogin = app.openLogin(globalSettings, OpenAiOAuthTarget.CreateNew())
+            assertNull(globalLogin.owner)
+            assertTrue(app.closeAllTabs())
+            assertSame(globalLogin, app.popup.value)
+            assertEquals(listOf("login", "settings"), closed)
+
+            app.close()
+            assertFailsWith<IllegalStateException> { app.closeOtherTabs(reopenedSecond) }
+            assertFailsWith<IllegalStateException> { app.closeTabsToRight(reopenedSecond) }
+            assertFailsWith<IllegalStateException> { app.closeAllTabs() }
+        }
+    }
+
+    test("batch close finishes shutting down all removed handles and aggregates shutdown failures as suppressed") {
+        fixture {
+            app.restoreTabs(app.navigation.value, listOf(one, two, three, four), one)
+            val first = handles.getValue(one)
+            val second = handles.getValue(two)
+            val third = handles.getValue(three)
+            val fourth = handles.getValue(four)
+            val firstFailure = IllegalStateException("shutdown two failed")
+            val secondFailure = IllegalArgumentException("shutdown four failed")
+            shutdownFailure = { handle ->
+                when (handle) {
+                    second -> firstFailure
+                    fourth -> secondFailure
+                    else -> null
+                }
+            }
+
+            val thrown = assertFailsWith<IllegalStateException> {
+                app.closeOtherTabs(first)
+            }
+            assertSame(firstFailure, thrown)
+            assertEquals(listOf<Throwable>(secondFailure), thrown.suppressedExceptions)
+            assertEquals(listOf(first), app.navigation.value.tabs)
+            assertSame(first, app.navigation.value.selectedTab)
+            assertEquals(listOf(second, third, fourth), shutdownHandles)
+            assertEquals(0, first.shutdownCalls)
+            assertEquals(1, second.shutdownCalls)
+            assertEquals(1, third.shutdownCalls)
+            assertEquals(1, fourth.shutdownCalls)
+        }
+    }
 }
 
 private val one = AgentId(1)
 private val two = AgentId(2)
 private val three = AgentId(3)
+private val four = AgentId(4)
 private val origin = ChildNavigationOrigin.MainHistory(0, HistoryRowKey(0, 0))
 
 private fun AgentTabViewModel.page() = AgentPageActionTarget(this, checkNotNull(agent.value)) { true }
@@ -173,7 +345,10 @@ private inline fun <reified T : Any> stub(crossinline call: (String) -> Any?): T
         }
     })
 
-private class Handle(override val agentId: AgentId) : AgentTabViewModel {
+private class Handle(
+    override val agentId: AgentId,
+    private val onShutdown: (Handle) -> Unit = {},
+) : AgentTabViewModel {
     private val history = stub<AgentHistoryViewModel> { method ->
         check(method == "containsSubagent")
         true
@@ -188,9 +363,14 @@ private class Handle(override val agentId: AgentId) : AgentTabViewModel {
     })
     override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
     override var activated = false
+    var shutdownCalls = 0
     override fun activate() { activated = true }
     override fun close() { lifecycle.value = PersistedSessionLifecycleState.Closed }
-    override suspend fun shutdown() = close()
+    override suspend fun shutdown() {
+        shutdownCalls++
+        close()
+        onShutdown(this)
+    }
 }
 
 private suspend fun fixture(block: suspend Fixture.() -> Unit) = coroutineScope {
@@ -202,6 +382,8 @@ private class Fixture(scope: CoroutineScope) : AgentTabRegistry, CoroutineScope 
     val store = createAgentSummaryStore()
     val handles = mutableMapOf<AgentId, Handle>()
     val released = mutableListOf<AgentId>()
+    val shutdownHandles = mutableListOf<Handle>()
+    var shutdownFailure: (Handle) -> Throwable? = { null }
     val missing = MutableSharedFlow<AgentTabViewModel>()
     override val initialNotFound = missing
     val errors = MutableSharedFlow<AgentTurnError>()
@@ -240,14 +422,17 @@ private class Fixture(scope: CoroutineScope) : AgentTabRegistry, CoroutineScope 
     )
 
     fun publish(tab: Handle, running: Boolean?) {
-        val parent = when (tab.agentId) { one -> null; two -> one; else -> two }
+        val parent = when (tab.agentId) { one -> null; two -> one; three -> two; else -> three }
         val row = AgentSummary(tab.agentId, one, Known(parent), running = running)
         store.beginRead().use { it.commit(listOf(row)) }
     }
 
     override suspend fun acquire(agentId: AgentId, activate: Boolean, retainOnInitialFailure: Boolean): Handle {
         val tab = handles.getOrPut(agentId) {
-            Handle(agentId).also {
+            Handle(agentId) { handle ->
+                shutdownHandles += handle
+                shutdownFailure(handle)?.let { throw it }
+            }.also {
                 store.openTab(it, AgentSummary(agentId))
                 publish(it, if (agentId == one) false else null)
             }

@@ -2,15 +2,60 @@ package io.github.stream29.kodex.environment.host
 
 import io.github.stream29.kodex.backend.http.boundDiagnostic
 import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
+import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
+import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 
 private val EnvironmentCredential = Regex("""(?<![A-Za-z0-9_])(?:kdx_(?:cli_)?[A-Za-z0-9_-]{43}|kdex_enr_[A-Za-z0-9_-]{32})(?![A-Za-z0-9_-])""")
 
 public fun String.protectEnvironmentDiagnostic(): String =
     EnvironmentCredential.replace(protectDiagnosticCredentials(), "[redacted]")
+
+internal fun ExecutionCallId.safeDiagnosticId(): String =
+    value.protectEnvironmentDiagnostic().singleLineDiagnostic()
+
+internal fun EnvironmentId.safeDiagnosticId(): String =
+    value.protectEnvironmentDiagnostic().singleLineDiagnostic()
+
+internal fun EnvironmentCallOutcome.diagnosticTypeName(): String = when (this) {
+    is EnvironmentCallOutcome.Succeeded -> "Succeeded"
+    is EnvironmentCallOutcome.ToolError -> "ToolError"
+    is EnvironmentCallOutcome.Cancelled -> "Cancelled"
+}
+
+internal fun EnvironmentOperation.diagnosticTypeName(): String = when (this) {
+    is EnvironmentOperation.SpawnTerminal -> "SpawnTerminal"
+    is EnvironmentOperation.WriteTerminal -> "WriteTerminal"
+    is EnvironmentOperation.KillTerminal -> "KillTerminal"
+    is EnvironmentOperation.RunOneShotCommand -> "RunOneShotCommand"
+    is EnvironmentOperation.ApplyPatch -> "ApplyPatch"
+    is EnvironmentOperation.StatFile -> "StatFile"
+    is EnvironmentOperation.ListDirectory -> "ListDirectory"
+    is EnvironmentOperation.ReadFile -> "ReadFile"
+    is EnvironmentOperation.WriteFile -> "WriteFile"
+    is EnvironmentOperation.CreateDirectory -> "CreateDirectory"
+    is EnvironmentOperation.MoveFile -> "MoveFile"
+    is EnvironmentOperation.DeleteFile -> "DeleteFile"
+    is EnvironmentOperation.OpenFileLocally -> "OpenFileLocally"
+    is EnvironmentOperation.ScanEnvironmentContext -> "ScanEnvironmentContext"
+    is EnvironmentOperation.InvokeEnvironmentHook -> "InvokeEnvironmentHook"
+    is EnvironmentOperation.McpCallTool -> "McpCallTool"
+    is EnvironmentOperation.McpReconnect -> "McpReconnect"
+    EnvironmentOperation.ProbeShells -> "ProbeShells"
+}
+
+internal fun RemoteCallState.diagnosticTypeName(): String = when (this) {
+    is RemoteCallState.Succeeded -> "Succeeded"
+    is RemoteCallState.FailedNotDispatched -> "FailedNotDispatched"
+    is RemoteCallState.FailedToolError -> "FailedToolError"
+    is RemoteCallState.CancelledByBackend -> "CancelledByBackend"
+    is RemoteCallState.FailedDisconnectedUnknownOutcome -> "FailedDisconnectedUnknownOutcome"
+}
 
 /** Safe diagnostic context for one connection generation; not a new wire state. */
 internal data class EnvironmentDisconnect(
