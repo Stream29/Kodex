@@ -525,7 +525,10 @@ internal suspend fun foldSpawnOptions(
             entry.chooseGemini(spawn.model ?: inheritedModel)
                 ?: throw CliOperationRejected("invalid_configuration", "Unsupported model for '${entry.provider.id}'.")
         } else {
-            entry.chooseResponses(base as? AgentProviderSelection.Responses, spawn.model, spawn.reasoningEffort, spawn.serviceTier)
+            val old = (base as? AgentProviderSelection.Responses)?.let {
+                if (providerId == null) it.copy(providerId = entry.provider.id) else it
+            }
+            entry.chooseResponses(old, spawn.model, spawn.reasoningEffort, spawn.serviceTier)
                 ?: throw CliOperationRejected("invalid_configuration", "Unsupported model, reasoning effort or service tier for '${entry.provider.id}'.")
         }
     }
