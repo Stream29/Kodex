@@ -61,8 +61,9 @@ private class DefaultNewSessionViewModel(
     private data class Probe(val target: ProbeTarget, val result: Result<AcpClientConfig>? = null)
     private val probe = MutableStateFlow<Probe?>(null)
 
-    private val onlineClients = combine(clients, environments, ::withEnvironmentStatus)
-        .stateIn(local, SharingStarted.Eagerly, withEnvironmentStatus(clients.value, environments.value))
+    private val onlineClients = combine(clients, environments) { configs, envs ->
+        configs?.withWorkspaceOnlineStatus(envs)
+    }.stateIn(local, SharingStarted.Eagerly, clients.value?.withWorkspaceOnlineStatus(environments.value))
     private val menuClients = combine(onlineClients, settings, probe) { configs, settings, probe ->
         val result = probe?.takeIf { it.target == probeTarget(settings) }?.result?.getOrNull()
         if (result == null) configs else configs?.map { client ->
@@ -90,16 +91,30 @@ private class DefaultNewSessionViewModel(
             override val acpClients = menuClients.map { it.orEmpty() }
                 .stateIn(local, SharingStarted.Eagerly, menuClients.value.orEmpty())
 
+            private fun rejectResume(resume: Boolean) {
+                if (resume) {
+                    throw UnsupportedOperationException("Continuing is not available for this configuration owner.")
+                }
+            }
+
             override suspend fun updateModelConfiguration(
-                providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier,
+                providerId: String?,
+                model: OpenAiModelId,
+                effort: ReasoningEffort,
+                tier: ServiceTier,
+                resume: Boolean,
             ): RuntimeConfigurationResult {
+                rejectResume(resume)
                 this@DefaultNewSessionViewModel.updateModelConfiguration(providerId, model, effort, tier)
                 return RuntimeConfigurationResult.Applied
             }
 
             override suspend fun selectAcpConfiguration(
-                clientConfigId: String, configOverrides: Map<String, String>,
+                clientConfigId: String,
+                configOverrides: Map<String, String>,
+                resume: Boolean,
             ): RuntimeConfigurationResult {
+                rejectResume(resume)
                 val cwd = settings.value.cwd
                 val config = AgentProviderConfig.Acp(clientConfigId, configOverrides)
                 check(cwd != null && canUseAcp(cwd, config)) { "Select an online ACP provider for this workspace." }
@@ -107,7 +122,12 @@ private class DefaultNewSessionViewModel(
                 return RuntimeConfigurationResult.Applied
             }
 
-            override suspend fun selectGeminiConfiguration(providerId: String, model: OpenAiModelId): RuntimeConfigurationResult {
+            override suspend fun selectGeminiConfiguration(
+                providerId: String,
+                model: OpenAiModelId,
+                resume: Boolean,
+            ): RuntimeConfigurationResult {
+                rejectResume(resume)
                 val cwd = checkNotNull(settings.value.cwd) { "Select a workspace first." }
                 val config = checkNotNull(providerCatalog.value.llmProviderFor(providerId)?.chooseGemini(model)) {
                     "This Gemini provider or model is unavailable."
@@ -116,10 +136,19 @@ private class DefaultNewSessionViewModel(
                 return RuntimeConfigurationResult.Applied
             }
 
-            override suspend fun updateAcpConfigOption(configId: String, value: String) {
+            override suspend fun applyAcpConfigOption(
+                configId: String,
+                value: String,
+                resume: Boolean,
+            ): RuntimeConfigurationResult {
+                rejectResume(resume)
                 val provider = settings.value.providerConfig as? AgentProviderConfig.Acp
                     ?: error("Select an ACP provider first.")
-                selectAcpConfiguration(provider.clientConfigId, provider.configOverrides + (configId to value))
+                return selectAcpConfiguration(
+                    provider.clientConfigId,
+                    provider.configOverrides + (configId to value),
+                    resume = false,
+                )
             }
 
             override fun retryAcpProbe() {
@@ -158,11 +187,14 @@ private class DefaultNewSessionViewModel(
                 combine(settings, onlineClients, refresh) { settings, configs, revision ->
                     val target = probeTarget(settings)
                     target?.takeIf { configTarget ->
-                        configs.orEmpty().any {
-                            it.id == configTarget.clientId && it.environmentId == configTarget.cwd.environmentId && it.online &&
-                                (it.cachedConfigOptions.isEmpty() ||
-                                    probe.value?.takeIf { probe -> probe.target == configTarget }?.result?.isFailure == true)
-                        }
+                        val client = configs.orEmpty().findOnlineAcpClient(
+                            configTarget.cwd.environmentId,
+                            configTarget.clientId,
+                        )
+                        client != null && (
+                            client.cachedConfigOptions.isEmpty() ||
+                                probe.value?.takeIf { probe -> probe.target == configTarget }?.result?.isFailure == true
+                            )
                     }?.let { it to revision }
                 }.distinctUntilChanged().collectLatest { request ->
                     if (request == null) {
@@ -186,9 +218,11 @@ private class DefaultNewSessionViewModel(
     }
 
     private fun canUseAcp(cwd: AgentCwd, config: AgentProviderConfig.Acp): Boolean =
-        environments.value.isOnline(cwd.environmentId) && clients.value.orEmpty().any {
-            it.id == config.clientConfigId && it.environmentId == cwd.environmentId && it.online
-        }
+        clients.value.orEmpty().hasOnlineAcpClient(
+            environments.value,
+            cwd.environmentId,
+            config.clientConfigId,
+        )
 
     override fun refreshAcpClients() = refresh.update { it + 1 }
 
@@ -291,9 +325,6 @@ private class DefaultNewSessionViewModel(
     }
 }
 
-private fun withEnvironmentStatus(clients: List<AcpClientConfig>?, environments: List<EnvironmentDescriptor>) =
-    clients?.map { it.copy(online = it.online && environments.isOnline(it.environmentId)) }
-
 private fun List<EnvironmentDescriptor>.isOnline(id: String) =
     any { it.environmentId.value == id && it.status == EnvironmentStatus.Online }
 
@@ -310,9 +341,9 @@ private fun submissionBlock(
     if (provider is AgentProviderConfig.Gemini && catalog.llmProviderFor(provider.providerId)?.chooseGemini(provider.model) == null) {
         return "The selected Gemini provider or model is unavailable. $SelectProviderToSend"
     }
-    if (provider is AgentProviderConfig.Acp && clients.orEmpty().none {
-            it.id == provider.clientConfigId && it.environmentId == cwd.environmentId && it.online
-        }) return "The selected ACP provider is offline or unavailable. $SelectProviderToSend"
+    if (provider is AgentProviderConfig.Acp &&
+        clients.orEmpty().findOnlineAcpClient(cwd.environmentId, provider.clientConfigId) == null
+    ) return "The selected ACP provider is offline or unavailable. $SelectProviderToSend"
     if (!environments.isOnline(cwd.environmentId)) return "Select an online workspace to send."
     return null
 }

@@ -91,7 +91,7 @@ private class DefaultRuntimeConfigurationViewModel(
         if (!active) return
         scope.launch {
             val failure = try {
-                val result = if (resume) withOwnerWait { dependencies.applyAndResume(selection) } else select(selection)
+                val result = dispatch(selection, resume)
                 (result as? RuntimeConfigurationResult.Rejected)?.let { IllegalStateException(it.message) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -102,16 +102,32 @@ private class DefaultRuntimeConfigurationViewModel(
         }
     }
 
-    override suspend fun select(selection: RuntimeMenuSelection): RuntimeConfigurationResult = withOwnerWait {
+    override suspend fun select(selection: RuntimeMenuSelection): RuntimeConfigurationResult =
+        dispatch(selection, resume = false)
+
+    private suspend fun dispatch(
+        selection: RuntimeMenuSelection,
+        resume: Boolean,
+    ): RuntimeConfigurationResult = withOwnerWait {
+        if (resume && !dependencies.canApplyAndResume) {
+            throw UnsupportedOperationException("Continuing is not available for this configuration owner.")
+        }
         when (selection) {
-            is RuntimeMenuSelection.ResponsesModel ->
-                dependencies.updateModelConfiguration(selection.providerId, selection.model, selection.effort, selection.tier)
+            is RuntimeMenuSelection.ResponsesModel -> dependencies.updateModelConfiguration(
+                selection.providerId,
+                selection.model,
+                selection.effort,
+                selection.tier,
+                resume,
+            )
             is RuntimeMenuSelection.GeminiModel ->
-                dependencies.selectGeminiConfiguration(selection.providerId, selection.model)
+                dependencies.selectGeminiConfiguration(selection.providerId, selection.model, resume)
             is RuntimeMenuSelection.AcpConfiguration ->
-                dependencies.selectAcpConfiguration(selection.clientConfigId, selection.configOverrides)
-            is RuntimeMenuSelection.AcpOption -> dependencies.applyAcpConfigOption(selection.configId, selection.value)
+                dependencies.selectAcpConfiguration(selection.clientConfigId, selection.configOverrides, resume)
+            is RuntimeMenuSelection.AcpOption ->
+                dependencies.applyAcpConfigOption(selection.configId, selection.value, resume)
             RuntimeMenuSelection.RetryAcpProbe -> {
+                check(!resume) { "Retrying a draft probe cannot resume an Agent." }
                 dependencies.retryAcpProbe()
                 RuntimeConfigurationResult.Applied
             }

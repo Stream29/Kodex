@@ -86,7 +86,9 @@ public sealed interface RuntimeConfigurationResult {
  * fields. Model configuration is one atomic 4-field update (`providerId`, `model`, `effort`, `tier`),
  * routing live switches through `switchLlm` in the host adapter when
  * needed. ACP configuration selects a client and its overrides together; mode and the
- * single-option ACP command are independent field updates. Ports do not expose raw RPC or stores.
+ * single-option ACP command are independent field updates. Each write port accepts an explicit
+ * `resume` flag (`true` to apply and continue the bound Agent; owners that cannot continue must
+ * reject `resume = true`). Ports do not expose raw RPC or stores.
  */
 public interface RuntimeConfigurationDependencies {
     public val runner: StateFlow<RuntimeRunnerConfiguration>
@@ -103,7 +105,9 @@ public interface RuntimeConfigurationDependencies {
 
     /**
      * Selects the explicit Responses tuple once from any runner state, without capability correction
-     * or a new running-state lock.
+     * or a new running-state lock. When [resume] is `true`, applies and continues the bound Agent;
+     * owners without continuation support must reject `resume = true`.
+     * @throws UnsupportedOperationException [resume] is `true` on an owner that cannot continue.
      * @throws IllegalStateException The bound owner is stale, closed or unavailable.
      * @throws kotlinx.coroutines.CancellationException The caller or target wait was cancelled.
      * @throws Exception The bound owner's update failed; propagate the existing failure unchanged.
@@ -113,34 +117,46 @@ public interface RuntimeConfigurationDependencies {
         model: OpenAiModelId,
         effort: ReasoningEffort,
         tier: ServiceTier,
+        resume: Boolean,
     ): RuntimeConfigurationResult
 
-    /** Selects the ACP client and its overrides once, including any workspace staged by the owner. */
+    /**
+     * Selects the ACP client and its overrides once, including any workspace staged by the owner.
+     * When [resume] is `true`, applies and continues the bound Agent; owners without continuation
+     * support must reject `resume = true`.
+     */
     public suspend fun selectAcpConfiguration(
         clientConfigId: String,
         configOverrides: Map<String, String>,
+        resume: Boolean,
     ): RuntimeConfigurationResult = throw UnsupportedOperationException("ACP provider selection is not bound to this owner.")
 
-    public suspend fun selectGeminiConfiguration(providerId: String, model: OpenAiModelId): RuntimeConfigurationResult =
+    /**
+     * Selects the Gemini provider and model once, including any workspace staged by the owner.
+     * When [resume] is `true`, applies and continues the bound Agent; owners without continuation
+     * support must reject `resume = true`.
+     */
+    public suspend fun selectGeminiConfiguration(
+        providerId: String,
+        model: OpenAiModelId,
+        resume: Boolean,
+    ): RuntimeConfigurationResult =
         throw UnsupportedOperationException("Gemini provider selection is not bound to this owner.")
 
     /**
-     * Updates one dynamic ACP session config option (`configId -> value`).
+     * Applies one dynamic ACP session config option (`configId -> value`). When [resume] is `true`,
+     * applies and continues the bound Agent; owners without continuation support must reject
+     * `resume = true`.
+     * @throws UnsupportedOperationException [resume] is `true` on an owner that cannot continue.
      * @throws IllegalStateException The bound owner is stale, closed or unavailable.
      * @throws kotlinx.coroutines.CancellationException The caller or target wait was cancelled.
      * @throws Exception The bound owner's update failed; propagate the existing failure unchanged.
      */
-    public suspend fun updateAcpConfigOption(configId: String, value: String): Unit
-
-    /** Typed single-option result for the bound session; draft adapters may keep the legacy update. */
-    public suspend fun applyAcpConfigOption(configId: String, value: String): RuntimeConfigurationResult {
-        updateAcpConfigOption(configId, value)
-        return RuntimeConfigurationResult.Applied
-    }
-
-    /** Applies an explicit menu selection and continues the bound Agent; not available on drafts. */
-    public suspend fun applyAndResume(selection: RuntimeMenuSelection): RuntimeConfigurationResult =
-        throw UnsupportedOperationException("Continuing is not available for this configuration owner.")
+    public suspend fun applyAcpConfigOption(
+        configId: String,
+        value: String,
+        resume: Boolean,
+    ): RuntimeConfigurationResult
 
     /** Retries a failed options probe on a New Session draft only. */
     public fun retryAcpProbe(): Unit = throw UnsupportedOperationException("ACP probing is not bound to this owner.")

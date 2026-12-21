@@ -35,6 +35,8 @@ import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.configurationMessage
+import io.github.stream29.kodex.app.runtimeconfiguration.hasOnlineAcpClient
+import io.github.stream29.kodex.app.runtimeconfiguration.withWorkspaceOnlineStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.app.session.contract.SelectProviderToSend
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
@@ -51,7 +53,6 @@ import io.github.stream29.kodex.cli.history.AgentHistorySource
 import io.github.stream29.kodex.cli.history.HistoryStreamingSource
 import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import io.github.stream29.kodex.env.protocol.formatEnvironmentDirectory
 import io.github.stream29.kodex.openai.ModelInfo
@@ -147,8 +148,9 @@ internal class RpcAgentViewModel(
 
     private val executionMutex = Mutex()
     internal val onlineAcpClients: StateFlow<List<AcpClientConfig>> =
-        combine(acpClients, environments, ::projectAcpClients)
-            .stateIn(local, SharingStarted.Eagerly, projectAcpClients(acpClients.value, environments.value))
+        combine(acpClients, environments) { clients, envs ->
+            clients.orEmpty().withWorkspaceOnlineStatus(envs)
+        }.stateIn(local, SharingStarted.Eagerly, acpClients.value.orEmpty().withWorkspaceOnlineStatus(environments.value))
 
     private fun validPending(): PendingWorkspace? {
         val staged = pending.value ?: return null
@@ -459,9 +461,13 @@ internal class RpcAgentViewModel(
             configuration == current.runner.providerConfig
         ) return@withLock RuntimeConfigurationResult.Applied
         if (configuration is AgentProviderConfig.Acp) {
-            check(projectAcpClients(acpClients.value, environments.value).any {
-                it.id == configuration.clientConfigId && it.environmentId == targetCwd.environmentId && it.online
-            }) { "Select an online ACP provider for this workspace." }
+            check(
+                acpClients.value.orEmpty().hasOnlineAcpClient(
+                    environments.value,
+                    targetCwd.environmentId,
+                    configuration.clientConfigId,
+                ),
+            ) { "Select an online ACP provider for this workspace." }
             val previous = current.runner.providerConfig as? AgentProviderConfig.Acp
             if (staged == null && targetCwd == current.cwd && previous?.clientConfigId == configuration.clientConfigId) {
                 val changed = (previous.configOverrides.keys + configuration.configOverrides.keys).filter {
@@ -717,13 +723,6 @@ internal class RpcAgentViewModel(
 }
 
 private fun AgentStateSnapshot.canForceCompact(): Boolean = canCompact
-
-private fun projectAcpClients(clients: List<AcpClientConfig>?, environments: List<EnvironmentDescriptor>): List<AcpClientConfig> =
-    clients.orEmpty().map { client ->
-        client.copy(online = client.online && environments.any {
-            it.environmentId.value == client.environmentId && it.status == EnvironmentStatus.Online
-        })
-    }
 
 private fun boundModels(settings: KodexAgentSettings, catalogs: List<ProviderCatalogEntry>): List<ModelInfo> {
     return when (val provider = settings.runner.providerConfig) {

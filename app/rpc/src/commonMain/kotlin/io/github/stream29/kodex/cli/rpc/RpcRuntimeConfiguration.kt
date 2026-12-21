@@ -56,35 +56,35 @@ internal fun createBoundRuntimeConfigurationViewModel(
             override val acpClients = target.onlineAcpClients
             override val canApplyAndResume: Boolean get() = true
 
-            override suspend fun applyAndResume(selection: RuntimeMenuSelection): RuntimeConfigurationResult = when (selection) {
-                is RuntimeMenuSelection.ResponsesModel ->
-                    target.tryUpdateRuntimeModelConfiguration(selection.providerId, selection.model, selection.effort, selection.tier, resume = true)
-                is RuntimeMenuSelection.GeminiModel ->
-                    target.selectGeminiConfiguration(selection.providerId, selection.model, resume = true)
-                is RuntimeMenuSelection.AcpConfiguration ->
-                    target.selectAcpConfiguration(selection.clientConfigId, selection.configOverrides, resume = true)
-                is RuntimeMenuSelection.AcpOption ->
-                    target.applyAcpConfigOption(selection.configId, selection.value, resume = true)
-                RuntimeMenuSelection.RetryAcpProbe -> error("Retrying a draft probe cannot resume an Agent.")
-            }
             override suspend fun updateModelConfiguration(
-                providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier,
-            ): RuntimeConfigurationResult = target.tryUpdateRuntimeModelConfiguration(providerId, model, effort, tier, resume = false)
+                providerId: String?,
+                model: OpenAiModelId,
+                effort: ReasoningEffort,
+                tier: ServiceTier,
+                resume: Boolean,
+            ): RuntimeConfigurationResult =
+                target.tryUpdateRuntimeModelConfiguration(providerId, model, effort, tier, resume)
 
             override suspend fun selectAcpConfiguration(
-                clientConfigId: String, configOverrides: Map<String, String>,
-            ): RuntimeConfigurationResult = target.selectAcpConfiguration(clientConfigId, configOverrides, resume = false)
+                clientConfigId: String,
+                configOverrides: Map<String, String>,
+                resume: Boolean,
+            ): RuntimeConfigurationResult =
+                target.selectAcpConfiguration(clientConfigId, configOverrides, resume)
 
-            override suspend fun selectGeminiConfiguration(providerId: String, model: OpenAiModelId): RuntimeConfigurationResult =
-                target.selectGeminiConfiguration(providerId, model, resume = false)
+            override suspend fun selectGeminiConfiguration(
+                providerId: String,
+                model: OpenAiModelId,
+                resume: Boolean,
+            ): RuntimeConfigurationResult =
+                target.selectGeminiConfiguration(providerId, model, resume)
 
-            override suspend fun applyAcpConfigOption(configId: String, value: String): RuntimeConfigurationResult =
-                target.applyAcpConfigOption(configId, value, resume = false)
-
-            override suspend fun updateAcpConfigOption(configId: String, value: String) {
-                val result = applyAcpConfigOption(configId, value)
-                if (result is RuntimeConfigurationResult.Rejected) error(result.message)
-            }
+            override suspend fun applyAcpConfigOption(
+                configId: String,
+                value: String,
+                resume: Boolean,
+            ): RuntimeConfigurationResult =
+                target.applyAcpConfigOption(configId, value, resume)
         },
         ownerScope,
         reportFailure,
