@@ -39,8 +39,9 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             assertEquals(TimelineHead(RevertClock(0), 0L), db.currentHead())
             val (_, f) = db.beginTurn()
             assertEquals(0L, f.mainTrackIndex)
-            val note = other.appendMessageCommit("concurrent")
-            assertEquals(1L, note.commitIndex)
+            val noteIdx = other.appendProgressNoteIfAt(f.revertClock, f.turnClock, "concurrent", "control:concurrent")
+            assertEquals(1L, noteIdx)
+            assertEquals(1L, other.appendProgressNoteIfAt(f.revertClock, f.turnClock, "concurrent", "control:concurrent"))
             assertEquals(f, db.currentMainTrackFrontier())
             val index = db.commitIfAt(f.revertClock, f.turnClock, 0, listOf(Resume()), sourceEventIds = mapOf(0 to "resume"))
             assertEquals(2L, index)
@@ -97,7 +98,9 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             val head = db.revertTo(f.revertClock, f.turnClock, cut, resume = false)
             assertEquals(listOf(a), db.getAskUsersAt(head.headIndex))
             assertTrue(db.createAskUser(questions).askId > b.askId)
-            assertFailsWith<RevertClockMismatchException> { db.appendMessageCommit("late", expectedRevertClock = f.revertClock) }
+            assertFailsWith<RevertClockMismatchException> {
+                db.appendProgressNoteIfAt(f.revertClock, f.turnClock, "late", "control:late")
+            }
         } finally { fixture.close() }
     }
 

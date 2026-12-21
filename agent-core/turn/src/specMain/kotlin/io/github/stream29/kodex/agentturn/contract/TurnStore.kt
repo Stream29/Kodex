@@ -30,13 +30,19 @@ public interface TurnStore : AutoCloseable {
      * Atomically installs a short mutual-exclusion lease
      * (`TurnState.Active(leaseId, turnClock = null, phase = TurnPhase.Running)`, never `Cancelling`)
      * for settling a parked `AwaitPending` Stop. Succeeds only when no live lease exists, no
-     * retained state exists, no active Watchdog claim exists, and the control queue is empty;
-     * never takes over historical cancellation and returns `null` if any precondition fails.
+     * retained state exists, no active Watchdog claim exists, and either the control queue is
+     * empty (when [expectedControlsVersion] is null) or the FIFO version still matches
+     * [expectedControlsVersion]; never takes over historical cancellation and returns `null` if
+     * any precondition fails.
      *
      * Callers must supply a [leaseId] in the dedicated parked-stop namespace
      * ([TurnLeaseId.isParkedStopLease]); implementations reject non-matching IDs via `require`.
      */
-    public suspend fun acquireParkedStopLease(agentId: AgentId, leaseId: TurnLeaseId): TurnLease?
+    public suspend fun acquireParkedStopLease(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        expectedControlsVersion: Long? = null,
+    ): TurnLease?
 
     /**
      * Extends the exact active lease and its Watchdog deadline, without changing its state.
@@ -45,12 +51,18 @@ public interface TurnStore : AutoCloseable {
     public suspend fun heartbeatTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease
 
     /**
-     * Releases the exact lease and disarms Watchdog only if the FIFO is empty. With queued work
-     * returns `false` and keeps the lease. An enqueue after release is responsible for its wakeup.
+     * Releases the exact lease and disarms Watchdog only if the FIFO version still equals
+     * [expectedControlsVersion], without re-arming Watchdog or emitting wakeups even if deferred
+     * controls remain in the queue. If the version has changed, returns `false` and keeps the
+     * lease. Any subsequent enqueue is responsible for its wakeup.
      * @throws TurnInvalidException if the lease no longer owns the slot.
      * @throws TurnCancellingException if Stop already won; use [releaseAndWake] for cleanup.
      */
-    public suspend fun finishTurnIfIdle(agentId: AgentId, leaseId: TurnLeaseId): Boolean
+    public suspend fun finishTurnIfIdle(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        expectedControlsVersion: Long,
+    ): Boolean
 
     public suspend fun releaseAndWake(
         agentId: AgentId,
@@ -94,8 +106,6 @@ public interface TurnStore : AutoCloseable {
      * ([TurnLeaseId.isParkedStopLease]) are never transitioned to cancelling and always return
      * [StopResult.LeaseChanged]. The first request's [reason] survives renewal and
      * expiry; later requests do not change it. Does not mutate the FIFO, renew the lease, or wake work.
-     * This operation and [dequeueHead] share the same ordering: if cancellation wins, no new
-     * command can be removed; a command already removed is not requeued.
      */
     public suspend fun signalCancel(
         agentId: AgentId,
@@ -128,23 +138,6 @@ public interface TurnStore : AutoCloseable {
         deduplicationScope: ControlDeduplicationScope,
         commandId: String,
     ): Boolean = false
-
-    /**
-     * Under the exact live, non-cancelling lease, atomically checks the FIFO version and the
-     * selected command ID, removes that command, increments the version, and notifies observers.
-     * A changed version or candidate returns `false`; reload the snapshot before retrying.
-     * Only a successful removal permits execution. A crash before removal leaves work queued;
-     * a crash after removal may leave the effect unknown and does not permit replay.
-     * @throws TurnInvalidException if the lease no longer owns the slot.
-     * @throws TurnCancellingException if the lease is cancelling.
-     */
-    public suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean
-
-    public suspend fun peekHeadEntry(
-        agentId: AgentId,
-        leaseId: TurnLeaseId,
-        selection: ControlSelection = ControlSelection.Head,
-    ): PeekedControlEntry?
 
     /**
      * Atomically removes one exact queued element identified by [rawToken] while [leaseId] still

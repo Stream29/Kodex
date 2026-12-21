@@ -48,13 +48,54 @@ val inMemoryKodexAgentStorageTest by testSuite {
         val last = IndexedAgentCommit(Long.MAX_VALUE, userMessage("last"), timestamp(1), 17)
         val db = InMemoryKodexAgentStorage.importCommits(agentId = null, commits = listOf(last))
         assertEquals(listOf(last), db.getLastCommitsIn(1L..Long.MAX_VALUE))
-        assertFailsWith<IllegalStateException> { db.appendMessageCommit("overflow") }
+        assertFailsWith<IllegalStateException> {
+            db.appendProgressNoteIfAt(RevertClock(0), TurnClock(0), "overflow", "control:overflow")
+        }
         assertEquals(0L, db.revertTo(RevertClock(0), TurnClock(0), 0, resume = false).headIndex)
     }
 
     test("only actual NUL is replaced") {
-        val row = storage().appendMessageCommit("a\u0000b\\u0000")
+        val db = storage()
+        val f = db.currentMainTrackFrontier()
+        val idx = db.appendProgressNoteIfAt(f.revertClock, f.turnClock, "a\u0000b\\u0000", "control:nul-check")
+        val row = db.getCommitExact(idx).single()
         assertEquals("a\uFFFDb\\u0000", assertIs<IndexEvent.NoSteer.ProgressNote>(row.commit).message)
+    }
+
+    test("appendProgressNoteIfAt works in idle and active states, enforces frontier and verifyLease, and deduplicates by sourceEventId") {
+        val db = storage()
+        // Idle state (turnClock = 0).
+        val f0 = db.currentMainTrackFrontier()
+        val idx0 = db.appendProgressNoteIfAt(f0.revertClock, f0.turnClock, "idle-note", "control:pn-idle", timestamp(5))
+        assertEquals(2L, idx0)
+        assertEquals(f0, db.currentMainTrackFrontier(), "ProgressNote must not advance mainTrackIndex or turnClock")
+        // Idempotent replay with same sourceEventId returns existing index without inserting a duplicate.
+        val replay0 = db.appendProgressNoteIfAt(f0.revertClock, f0.turnClock, "idle-note", "control:pn-idle", timestamp(6))
+        assertEquals(idx0, replay0)
+        assertEquals(idx0, db.latestIndex())
+
+        // Active state (turnClock = 1) + stopped idle state (after stopTurn(1)).
+        val (_, f1) = db.beginTurn()
+        assertFailsWith<RevertClockMismatchException> {
+            db.appendProgressNoteIfAt(RevertClock(f1.revertClock.value + 1), f1.turnClock, "wrong-epoch", "control:bad-ep")
+        }
+        assertFailsWith<MainTrackFrontierMismatchException> {
+            db.appendProgressNoteIfAt(f1.revertClock, TurnClock(f1.turnClock.value + 1), "wrong-turn", "control:bad-tc")
+        }
+        assertFailsWith<IllegalStateException> {
+            db.appendProgressNoteIfAt(f1.revertClock, f1.turnClock, "lost-lease", "control:bad-lease") {
+                throw IllegalStateException("lease lost")
+            }
+        }
+        assertEquals(idx0, db.latestIndex())
+        val idx1 = db.appendProgressNoteIfAt(f1.revertClock, f1.turnClock, "active-note", "control:pn-active", timestamp(10))
+        assertEquals(3L, idx1)
+        assertTrue(db.stopTurn(f1.turnClock))
+        // Idle state after stopTurn(T) still accepts appendProgressNoteIfAt at (revertClock, T) without checking stopped.
+        val idx2 = db.appendProgressNoteIfAt(f1.revertClock, f1.turnClock, "post-stop-idle", "control:pn-post-stop", timestamp(12))
+        assertEquals(4L, idx2)
+        assertEquals(idx2, db.appendProgressNoteIfAt(f1.revertClock, f1.turnClock, "post-stop-idle", "control:pn-post-stop", timestamp(13)))
+        assertEquals(4L, db.latestIndex())
     }
 
     test("history projection scopes filter before limit and summarize work spans accurately") {
@@ -69,8 +110,15 @@ val inMemoryKodexAgentStorageTest by testSuite {
             timestamp(12),
         )
         val noteIndexes = (1..70).map { offset ->
-            db.appendMessageCommit("note-$offset", timestamp(12L + offset)).commitIndex
+            db.appendProgressNoteIfAt(f1.revertClock, f1.turnClock, "note-$offset", "control:note-$offset", timestamp(12L + offset))
         }
+        val sysNoticeIdx = db.commitIfAt(
+            f1.revertClock,
+            f1.turnClock,
+            w1,
+            listOf(IndexEvent.NoSteer.ProgressNote("History reverted.", systemNotice = true)),
+            timestamp(85),
+        )
         val failureIdx = db.commitIfAt(
             f1.revertClock,
             f1.turnClock,
@@ -80,28 +128,34 @@ val inMemoryKodexAgentStorageTest by testSuite {
         )
         val head = db.currentHead()
 
-        // OuterAnchors must skip all 70 ProgressNotes before applying limit = 1.
+        // OuterAnchors includes ProgressNote(systemNotice = true) and skips all 70 user ProgressNotes before limit = 1.
         assertEquals(
-            listOf(u1),
+            listOf(sysNoticeIdx),
             db.getLastHistoryCommitsIn(1L until failureIdx, HistoryProjectionScope.OuterAnchors, limit = 1, head.revertClock)
                 .map { it.commitIndex },
         )
         assertEquals(
-            listOf(failureIdx),
+            listOf(u1),
+            db.getLastHistoryCommitsIn(1L until sysNoticeIdx, HistoryProjectionScope.OuterAnchors, limit = 1, head.revertClock)
+                .map { it.commitIndex },
+        )
+        assertEquals(
+            listOf(sysNoticeIdx),
             db.getFirstHistoryCommitsIn((u1 + 1)..head.headIndex, HistoryProjectionScope.OuterAnchors, limit = 1, head.revertClock)
                 .map { it.commitIndex },
         )
-        // ProgressNotes excludes FailureNotice.
+        // ProgressNotes excludes systemNotice = true and FailureNotice.
         assertEquals(
             listOf(noteIndexes.last()),
             db.getLastHistoryCommitsIn(1L..head.headIndex, HistoryProjectionScope.ProgressNotes, limit = 1, head.revertClock)
                 .map { it.commitIndex },
         )
-        // WorkSpan includes W and P, excludes FailureNotice.
+        // WorkSpan includes W and user P, excludes systemNotice = true and FailureNotice.
         val summary = db.summarizeWorkIntervals(
             listOf(
                 PositionSpan.ofCommits(u1 + 1, failureIdx),
                 PositionSpan.ofCommits(noteIndexes.first(), failureIdx),
+                PositionSpan.ofCommit(sysNoticeIdx),
                 PositionSpan.ofCommit(failureIdx),
             ),
             expectedRevertClock = head.revertClock,
@@ -122,6 +176,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
                     lastCreatedAt = timestamp(82),
                     progressNoteCount = 70,
                 ),
+                WorkIntervalSummary(),
                 WorkIntervalSummary(),
             ),
             summary,
@@ -214,7 +269,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
         assertEquals(pendingIdx, db.latestIndex())
 
         // Non-main-track drift past replayThrough fails without advancing head.
-        val noteIdx = db.appendMessageCommit("non-main-track", timestamp(12)).commitIndex
+        val noteIdx = db.appendProgressNoteIfAt(f.revertClock, f.turnClock, "non-main-track", "control:non-main", timestamp(12))
         assertEquals(pendingIdx, db.currentMainTrackFrontier().mainTrackIndex)
         assertFailsWith<MainTrackFrontierMismatchException> {
             db.commitIfAt(
@@ -317,8 +372,28 @@ val inMemoryKodexAgentStorageTest by testSuite {
             f.revertClock,
         )
 
-        // Exact match settles atomically without advancing turnClock.
-        val settledIdx = assertNotNull(db.settleParkedAwaitStopIfAt(f.revertClock, pendingIdx, f.turnClock))
+        // Exact match settles atomically without advancing turnClock, flushing non-duplicate deferred ProgressNotes
+        // strictly between Snapshot.PendingTools(emptyList()) and TurnAborted + Completed.Failure.
+        val alreadyNoteIdx = db.appendProgressNoteIfAt(
+            f.revertClock,
+            f.turnClock,
+            "already-persisted",
+            "control:dup-note",
+            timestamp(14),
+        )
+        assertTrue(alreadyNoteIdx > pendingIdx)
+        val settledIdx = assertNotNull(
+            db.settleParkedAwaitStopIfAt(
+                f.revertClock,
+                pendingIdx,
+                f.turnClock,
+                deferredProgressNotes = listOf(
+                    DeferredProgressNote("already-persisted", "control:dup-note"),
+                    DeferredProgressNote("deferred-1", "control:pn-1"),
+                    DeferredProgressNote("deferred-2", "control:pn-2"),
+                ),
+            ),
+        )
         assertEquals(f.turnClock, db.currentMainTrackFrontier().turnClock)
         assertEquals(f.turnClock, db.currentTurnStop().turnClock)
         assertEquals(emptyList(), db.getPendingToolsAtOrNull(settledIdx))
@@ -328,11 +403,21 @@ val inMemoryKodexAgentStorageTest by testSuite {
         val failedTerm = assertIs<StableSpawnTerminal>(commits.single { it is StableSpawnTerminal })
         val termFailure = assertIs<StableSpawnTerminalResult.Failure>(failedTerm.result)
         assertTrue(termRef.value in termFailure.message)
-        assertEquals(emptyList(), assertIs<Snapshot.PendingTools>(commits.single { it is Snapshot.PendingTools }).items)
-        val aborted = assertIs<IndexEvent.Steer.TurnAborted>(commits.single { it is IndexEvent.Steer.TurnAborted })
+        val pendingClearPos = commits.indexOfFirst { it is Snapshot.PendingTools && it.items.isEmpty() }
+        val note1Pos = commits.indexOfFirst { it is IndexEvent.NoSteer.ProgressNote && it.message == "deferred-1" }
+        val note2Pos = commits.indexOfFirst { it is IndexEvent.NoSteer.ProgressNote && it.message == "deferred-2" }
+        val abortedPos = commits.indexOfFirst { it is IndexEvent.Steer.TurnAborted }
+        val failurePos = commits.indexOfFirst { it is Completed.Failure }
+        assertTrue(commits.none { it is IndexEvent.NoSteer.ProgressNote && it.message == "already-persisted" })
+        assertTrue(pendingClearPos in 0 until note1Pos && note1Pos < note2Pos && note2Pos < abortedPos && abortedPos < failurePos)
+        val aborted = assertIs<IndexEvent.Steer.TurnAborted>(commits[abortedPos])
         assertEquals(TurnAbortReason.Cancelled, aborted.abortReason)
-        val failure = assertIs<Completed.Failure>(commits.single { it is Completed.Failure })
+        val failure = assertIs<Completed.Failure>(commits[failurePos])
         assertTrue(failure.wasCancelled)
+        assertEquals(
+            setOf("control:dup-note", "control:pn-1", "control:pn-2"),
+            db.findCommittedSourceEventIds(setOf("control:dup-note", "control:pn-1", "control:pn-2"), f.revertClock),
+        )
 
         // Re-settling after completion returns null.
         assertNull(db.settleParkedAwaitStopIfAt(f.revertClock, pendingIdx, f.turnClock))

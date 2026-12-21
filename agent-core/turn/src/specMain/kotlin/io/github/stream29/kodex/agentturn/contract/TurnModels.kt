@@ -142,6 +142,16 @@ public sealed interface TurnControl {
         override val enqueuedAtEpochMs: Long? = null,
     ) : TurnControl
 
+    @Serializable
+    @SerialName("progress_note")
+    public data class ProgressNote(
+        override val commandId: String,
+        override val targetEpoch: RevertClock,
+        public val message: String,
+        override val traceparent: String? = null,
+        override val enqueuedAtEpochMs: Long? = null,
+    ) : TurnControl
+
 }
 
 public fun TurnControl.withQueueObservation(traceparent: String?, enqueuedAtEpochMs: Long?): TurnControl = when (this) {
@@ -151,6 +161,7 @@ public fun TurnControl.withQueueObservation(traceparent: String?, enqueuedAtEpoc
     is TurnControl.ReconfigureExecution -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.Compact -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.Revert -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
+    is TurnControl.ProgressNote -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
 }
 
 @Serializable

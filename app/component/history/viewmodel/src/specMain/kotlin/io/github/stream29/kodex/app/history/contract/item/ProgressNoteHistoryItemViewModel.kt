@@ -22,27 +22,8 @@ public interface ProgressNoteHistoryItemViewModel : WorkGroupChildHistoryItemVie
 }
 
 public sealed interface ProgressNoteHistoryItemState {
-    /** No committed work items or owned live tail; there is nothing to disclose. */
+    /** No committed work items; there is nothing to disclose. */
     public data object Leaf : ProgressNoteHistoryItemState
-
-    /** An unsealed note whose work items are separate virtualized rows, not [Expanded.children]. */
-    public data class Open(
-        public val expanded: Boolean = true,
-        public val committedWorkCount: Int = 0,
-        public val pendingWorkCount: Int = 0,
-        public val hasLiveTail: Boolean = false,
-        public val elapsed: Duration = Duration.ZERO,
-    ) : ProgressNoteHistoryItemState {
-        init {
-            require(committedWorkCount >= 0 && pendingWorkCount >= 0) {
-                "Invalid open progress note work counts: committed=$committedWorkCount, pending=$pendingWorkCount."
-            }
-            require(committedWorkCount > 0 || pendingWorkCount > 0 || hasLiveTail) {
-                "An open progress note without committed work or live tail must use Leaf."
-            }
-            requireHistoryItemElapsed(elapsed)
-        }
-    }
 
     public data object Collapsed : ProgressNoteHistoryItemState
     public data class Expanding(public val loadingJob: Job) : ProgressNoteHistoryItemState

@@ -28,8 +28,7 @@ public interface HistoryItemRenderer : HistoryContentRenderer {
     /**
      * Show the complete multiline note for a leaf or expanded progress note, and an ellipsized single
      * line when collapsed or loading. A null [disclosure] marks a non-interactive leaf: align its
-     * bold note with the disclosure rows and omit tool metadata. Open notes show the current
-     * committed and pending tool count; elapsed time is shown only after work is committed.
+     * bold note with the disclosure rows and omit action metadata.
      */
     @Composable public fun ProgressNoteHeading(
         item: ProgressNoteHistoryItemViewModel,
@@ -72,7 +71,7 @@ public interface HistoryItemRenderer : HistoryContentRenderer {
     )
 }
 
-/** Tool count and committed elapsed time for a progress note's trailing metadata. */
+/** Action count and committed elapsed time for a progress note's trailing metadata. */
 @Composable
 public expect fun progressNoteMetadata(
     item: ProgressNoteHistoryItemViewModel,

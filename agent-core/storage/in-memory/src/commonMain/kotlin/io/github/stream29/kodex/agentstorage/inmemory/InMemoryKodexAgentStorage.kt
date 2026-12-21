@@ -101,6 +101,15 @@ private class InMemoryTimeline(
         return found
     }
 
+    fun findCommitIndexBySourceEventId(sourceEventId: String): Long? {
+        for (group in groups) {
+            if (group.sourceEventIdsByPart.values.any { it == sourceEventId }) {
+                return group.index
+            }
+        }
+        return null
+    }
+
     fun materializeDrafts(drafts: List<PendingToolDraft>, now: Instant): Snapshot.PendingTools =
         Snapshot.PendingTools(
             drafts.map { draft ->
@@ -516,7 +525,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
                     for (record in groups[position].records) {
                         if (record.position !in range) continue
                         val isWork = record.commit.commitType in CommitType.WorkCommitTypes
-                        val isNote = record.commit is IndexEvent.NoSteer.ProgressNote
+                        val isNote = HistoryProjectionScope.ProgressNotes.matches(record.commit)
                         if (!isWork && !isNote) continue
                         if (firstPosition == null) firstPosition = record.position
                         lastPosition = record.position
@@ -698,6 +707,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
         epoch: RevertClock,
         pendingSnapshotIndex: Long,
         expectedTurnClock: TurnClock,
+        deferredProgressNotes: List<DeferredProgressNote>,
     ): Long? {
         if (pendingSnapshotIndex <= 0L) return null
         return access {
@@ -722,13 +732,25 @@ public actual class InMemoryKodexAgentStorage private constructor(
             }
             val message = ParkedAwaitStopMessage
             val failedTools = items.mapNotNull { it.toFailedCommitOrNull(message) }
+            val uniqueNotes = deferredProgressNotes.distinctBy { it.sourceEventId }
+            val committedNoteIds = if (uniqueNotes.isEmpty()) {
+                emptySet()
+            } else {
+                committedSourceEventIds(uniqueNotes.mapTo(mutableSetOf()) { it.sourceEventId })
+            }
+            val notesToFlush = uniqueNotes.filterNot { it.sourceEventId in committedNoteIds }
+            val explicitSourceEventIds = LinkedHashMap<Int, String>()
             val commits = buildList<AgentCommit> {
                 addAll(failedTools)
                 add(Snapshot.PendingTools(emptyList()))
+                for (note in notesToFlush) {
+                    explicitSourceEventIds[size] = note.sourceEventId
+                    add(IndexEvent.NoSteer.ProgressNote(note.message))
+                }
                 add(IndexEvent.Steer.TurnAborted(TurnAbortReason.Cancelled, message))
                 add(Completed.Failure(message, TurnAbortReason.Cancelled))
             }
-            appendNotifying(commits, Clock.System.now())
+            appendNotifying(commits, Clock.System.now(), explicitSourceEventIds = explicitSourceEventIds)
         }
     }
 
@@ -788,13 +810,25 @@ public actual class InMemoryKodexAgentStorage private constructor(
         head()
     }
 
-    public actual override suspend fun appendMessageCommit(
+    public actual override suspend fun appendProgressNoteIfAt(
+        expectedRevertClock: RevertClock,
+        expectedTurnClock: TurnClock,
         message: String,
+        sourceEventId: String,
         timestamp: Instant,
-        expectedRevertClock: RevertClock?,
-    ): IndexedAgentCommit = access {
-        requireRevertClock(expectedRevertClock)
-        append(listOf(IndexEvent.NoSteer.ProgressNote(message)), timestamp).records.single()
+        verifyLease: (() -> Unit)?,
+    ): Long {
+        require(sourceEventId.isNotBlank()) { "ProgressNote sourceEventId must not be blank." }
+        return access {
+            requireFrontier(expectedRevertClock, expectedTurnClock, mainTrackIndex = null, expectedLeaseId = null)
+            verifyLease?.invoke()
+            findCommitIndexBySourceEventId(sourceEventId)?.let { return@access it }
+            append(
+                commits = listOf(IndexEvent.NoSteer.ProgressNote(message)),
+                timestamp = timestamp,
+                explicitSourceEventIds = mapOf(0 to sourceEventId),
+            ).index
+        }
     }
 
     public actual override suspend fun createAskUser(

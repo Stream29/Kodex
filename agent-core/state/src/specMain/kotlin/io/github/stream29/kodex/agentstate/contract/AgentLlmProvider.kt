@@ -163,6 +163,8 @@ public interface ProviderHost {
 
     public suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Long
 
+    public suspend fun drainDeferredProgressNotes() {}
+
     public suspend fun createAskUser(
         questions: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode,

@@ -8,12 +8,9 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
-import io.github.stream29.kodex.agentturn.contract.ControlClaim
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
-import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ParkedStopLeasePrefix
-import io.github.stream29.kodex.agentturn.contract.PeekedControlEntry
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
@@ -51,10 +48,14 @@ import kotlin.test.assertTrue
 private fun steer(id: String, epoch: RevertClock? = null, text: String = id): TurnControl.Steer =
     TurnControl.Steer(id, epoch, listOf(StableUserMessage(content = listOf(ContentItem.InputText(text)))))
 
-/** Builds the candidate for dequeue CAS from the original lease-scoped observation. */
-public fun PeekedControlEntry.toDequeueCandidate(): ControlClaim {
-    val valid = assertIs<QueuedControlEntry.Valid>(entry)
-    return ControlClaim(valid.control, version, selection, valid.rawToken, valid.index)
+private fun progressNote(id: String, epoch: RevertClock = RevertClock(0), message: String = id): TurnControl.ProgressNote =
+    TurnControl.ProgressNote(id, epoch, message)
+
+private suspend fun TurnStore.ackHead(agent: AgentId, lease: TurnLeaseId): TurnControl {
+    val snapshot = listRawControlsWithVersion(agent)
+    val head = assertIs<QueuedControlEntry.Valid>(snapshot.entries.first())
+    assertTrue(ackControl(agent, lease, head.rawToken, expectedVersion = snapshot.version, expectedIndex = head.index))
+    return head.control
 }
 
 private suspend fun <T, R> Flow<T>.observe(block: suspend (Channel<T>) -> R): R = coroutineScope {
@@ -77,7 +78,7 @@ public object TurnStoreContractTests {
             store.startTurn(agent, lease)
             updates.receive()
             assertEquals(setOf(agent), store.listActiveAgents())
-            assertTrue(store.finishTurnIfIdle(agent, lease))
+            assertTrue(store.finishTurnIfIdle(agent, lease, store.listRawControlsWithVersion(agent).version))
             updates.receive()
             assertTrue(store.listActiveAgents().isEmpty())
 
@@ -87,8 +88,9 @@ public object TurnStoreContractTests {
             store.heartbeatTurn(agent, next)
             val active = TurnState.Active(next)
             assertTrue(store.transitionTurnState(agent, active, active.copy(turnClock = TurnClock(1), phase = TurnPhase.ExecuteTool)))
+            val beforeEnqueueVersion = store.listRawControlsWithVersion(agent).version
             assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, TurnControl.Resume("pending")))
-            assertFalse(store.finishTurnIfIdle(agent, next))
+            assertFalse(store.finishTurnIfIdle(agent, next, beforeEnqueueVersion))
             assertEquals(StopResult.Requested, store.signalCancel(agent, next))
             assertNull(withTimeoutOrNull(150L) { updates.receive() }, "the same lease is still active")
             assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, next, stopSettled = true))
@@ -125,7 +127,7 @@ public object TurnStoreContractTests {
                 2 -> {
                     assertEquals(setOf(agent), store.listActiveAgents())
                     // Keep the collector busy while a burst ends in the opposite state.
-                    assertTrue(store.finishTurnIfIdle(agent, TurnLeaseId("first")))
+                    assertTrue(store.finishTurnIfIdle(agent, TurnLeaseId("first"), store.listRawControlsWithVersion(agent).version))
                     store.startTurn(agent, TurnLeaseId("second"))
                     store.releaseAndWake(agent, TurnLeaseId("second"))
                 }
@@ -152,12 +154,29 @@ public object TurnStoreContractTests {
         assertEquals(ControlAdmission.Accepted, store.enqueueControl(otherAgent, otherPayload))
 
         val lease = store.startTurn(agent, TurnLeaseId("admission")).leaseId
-        assertTrue(store.dequeueHead(agent, lease, assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()))
+        assertEquals(command, store.ackHead(agent, lease))
         val empty = ControlsSnapshot(queued.version + 1, emptyList())
         assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, retry))
         assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, otherPayload))
-        assertEquals(empty, store.listControlsWithVersion(agent), "admission survives dequeue but never restores work")
-        assertTrue(store.finishTurnIfIdle(agent, lease))
+        assertEquals(empty, store.listControlsWithVersion(agent), "admission survives ack but never restores work")
+        assertTrue(store.finishTurnIfIdle(agent, lease, empty.version))
+
+        // TurnControl.ProgressNote shares canonical identity deduplication semantics.
+        val noteAgent = AgentId(1020)
+        val note = progressNote("pn-cmd", RevertClock(3), "step done").copy(traceparent = "tp-1", enqueuedAtEpochMs = 10L)
+        assertEquals(ControlAdmission.Accepted, store.enqueueControl(noteAgent, note))
+        assertEquals(
+            ControlAdmission.AlreadyAccepted,
+            store.enqueueControl(noteAgent, note.copy(traceparent = "tp-2", enqueuedAtEpochMs = 20L)),
+        )
+        assertEquals(
+            ControlAdmission.PayloadConflict,
+            store.enqueueControl(noteAgent, note.copy(message = "changed")),
+        )
+        assertEquals(
+            ControlAdmission.PayloadConflict,
+            store.enqueueControl(noteAgent, note.copy(targetEpoch = RevertClock(4))),
+        )
     }
 
     public suspend fun testDeduplicationExpires(
@@ -170,8 +189,8 @@ public object TurnStoreContractTests {
         val replacement = steer(first.commandId, text = "new after the window")
         val lease = store.startTurn(agent, TurnLeaseId("dedup")).leaseId
         assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, first))
-        assertTrue(store.dequeueHead(agent, lease, assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()))
-        assertTrue(store.finishTurnIfIdle(agent, lease))
+        assertEquals(first, store.ackHead(agent, lease))
+        assertTrue(store.finishTurnIfIdle(agent, lease, store.listRawControlsWithVersion(agent).version))
         val empty = store.listControlsWithVersion(agent)
         assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, replacement))
         advanceDedupMs(dedupTtlMs + 1)
@@ -179,72 +198,95 @@ public object TurnStoreContractTests {
         assertEquals(ControlsSnapshot(empty.version + 1, listOf(replacement)), store.listControlsWithVersion(agent))
     }
 
-    public suspend fun testDequeueCas(store: TurnStore): Unit = coroutineScope {
+    public suspend fun testVersionedAckCas(store: TurnStore): Unit = coroutineScope {
         val agent = AgentId(104)
         val first = TurnControl.Resume("first")
-        val second = TurnControl.Resume("second")
+        val second = progressNote("second", RevertClock(0), "mid")
+        val third = TurnControl.Resume("third")
         val lease = store.startTurn(agent, TurnLeaseId("owner")).leaseId
         store.enqueueControl(agent, first)
-        val before = store.listControlsWithVersion(agent)
-        val stale = assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()
-        assertEquals(before, store.listControlsWithVersion(agent), "peek is read-only")
+        val staleSnap = store.listRawControlsWithVersion(agent)
+        val staleEntry = assertIs<QueuedControlEntry.Valid>(staleSnap.entries.single())
         store.enqueueControl(agent, second)
-        assertFalse(store.finishTurnIfIdle(agent, lease))
+        store.enqueueControl(agent, third)
+        assertFalse(store.finishTurnIfIdle(agent, lease, staleSnap.version))
         assertEquals(TurnState.Active(lease), store.getTurnState(agent))
-        assertFalse(store.dequeueHead(agent, lease, stale), "enqueue invalidates even an unchanged head")
-        val current = assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()
-        assertFailsWith<TurnInvalidException> { store.dequeueHead(agent, TurnLeaseId("other"), current) }
-        assertFalse(store.dequeueHead(agent, lease, current.copy(control = second)))
+        assertFalse(
+            store.ackControl(agent, lease, staleEntry.rawToken, expectedVersion = staleSnap.version, expectedIndex = staleEntry.index),
+            "enqueue invalidates even an unchanged head",
+        )
+        val currentSnap = store.listRawControlsWithVersion(agent)
+        val middleEntry = assertIs<QueuedControlEntry.Valid>(currentSnap.entries[1])
+        assertEquals(second, middleEntry.control)
+        assertFailsWith<TurnInvalidException> {
+            store.ackControl(agent, TurnLeaseId("other"), middleEntry.rawToken, currentSnap.version, middleEntry.index)
+        }
+        assertFalse(store.ackControl(agent, lease, middleEntry.rawToken, currentSnap.version, expectedIndex = 0))
+        assertFalse(store.ackControl(agent, lease, "wrong-token", currentSnap.version, middleEntry.index))
 
-        val contenders = List(2) { async { store.dequeueHead(agent, lease, current) } }
-        assertEquals(1, contenders.count { it.await() }, "only the successful dequeue allows execution")
-        assertEquals(ControlsSnapshot(current.version + 1, listOf(second)), store.listControlsWithVersion(agent))
-        val unconsumed = assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()
+        // Arbitrary-index atomic CAS: remove index 1 concurrently; only one contender wins, leaving [first, third].
+        val contenders = List(2) {
+            async { store.ackControl(agent, lease, middleEntry.rawToken, currentSnap.version, middleEntry.index) }
+        }
+        assertEquals(1, contenders.count { it.await() }, "only the successful ack removes the entry")
+        assertEquals(ControlsSnapshot(currentSnap.version + 1, listOf(first, third)), store.listControlsWithVersion(agent))
+
+        val afterMiddle = store.listRawControlsWithVersion(agent)
+        val headEntry = assertIs<QueuedControlEntry.Valid>(afterMiddle.entries[0])
         assertEquals(TurnReleasePhase.Active, store.releaseAndWake(agent, lease))
         assertFailsWith<TurnInvalidException> { store.releaseAndWake(agent, lease) }
-        assertFailsWith<TurnInvalidException> { store.dequeueHead(agent, lease, unconsumed) }
+        assertFailsWith<TurnInvalidException> {
+            store.ackControl(agent, lease, headEntry.rawToken, afterMiddle.version, headEntry.index)
+        }
         val replacement = store.startTurn(agent, TurnLeaseId("replacement")).leaseId
-        val next = assertNotNull(store.peekHeadEntry(agent, replacement)).toDequeueCandidate()
-        assertEquals(second, next.control)
-        assertTrue(store.dequeueHead(agent, replacement, next))
-        assertNull(store.peekHeadEntry(agent, replacement))
-        assertTrue(store.finishTurnIfIdle(agent, replacement))
+        assertEquals(first, store.ackHead(agent, replacement))
+        assertEquals(third, store.ackHead(agent, replacement))
+        val emptySnap = store.listRawControlsWithVersion(agent)
+        assertTrue(emptySnap.entries.isEmpty())
+        assertTrue(store.finishTurnIfIdle(agent, replacement, emptySnap.version))
     }
 
-    public suspend fun testResumeBehindSteers(store: TurnStore) {
+    public suspend fun testVersionFencedIdleParkAndParkedStop(
+        store: TurnStore,
+        advanceMs: suspend (Long) -> Unit,
+        consumeWakeups: (suspend () -> List<AgentId>)? = null,
+    ) {
         val agent = AgentId(105)
-        val lease = store.startTurn(agent, TurnLeaseId("select")).leaseId
-        val s1 = steer("s1")
-        val s2 = steer("s2")
-        val compact = TurnControl.Compact("compact", null, false)
-        val resume = TurnControl.Resume("resume")
-        val selection = ControlSelection.ResumeBehindSteers
-        store.enqueueControl(agent, resume)
-        assertNull(store.peekHeadEntry(agent, lease, selection), "no leading Steers")
-        assertTrue(store.dequeueHead(agent, lease, assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()))
-        for (control in listOf(s1, s2, compact, TurnControl.Resume("blocked"))) store.enqueueControl(agent, control)
-        assertNull(store.peekHeadEntry(agent, lease, selection), "Resume cannot jump another non-Steer")
-        for (control in listOf(s1, s2, compact, TurnControl.Resume("blocked"))) {
-            val head = assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()
-            assertEquals(control, head.control)
-            assertTrue(store.dequeueHead(agent, lease, head))
+        consumeWakeups?.invoke()
+        val deferredNote = progressNote("deferred-pn", RevertClock(2), "waiting on terminal")
+        val lease = store.startTurn(agent, TurnLeaseId("park-with-deferred")).leaseId
+        assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, deferredNote))
+        val snapshot = store.listRawControlsWithVersion(agent)
+        // Stale version fails without releasing lease.
+        assertFalse(store.finishTurnIfIdle(agent, lease, snapshot.version - 1))
+        assertEquals(TurnState.Active(lease), store.getTurnState(agent))
+        // Matching version releases cleanly EVEN WITH deferred ProgressNote still queued,
+        // without re-arming Watchdog or emitting a wakeup.
+        assertTrue(store.finishTurnIfIdle(agent, lease, snapshot.version))
+        assertEquals(TurnState.NotActive, store.getTurnState(agent))
+        assertEquals(listOf(deferredNote), store.listControlsWithVersion(agent).commands)
+        if (consumeWakeups != null) {
+            assertTrue(consumeWakeups().isEmpty(), "finishTurnIfIdle must not emit wakeup when parking with deferred controls")
         }
-        run {
-            val allowed = TurnControl.Resume("allowed")
-            val epoch = RevertClock(0)
-            val leading = listOf(steer("${allowed.commandId}-steer"), TurnControl.AwaitTimeout("${allowed.commandId}-await", epoch, AwaitTimeoutAnchor.Builtin(epoch.value, "call")))
-            for (control in leading + allowed) store.enqueueControl(agent, control)
-            val originalHead = assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()
-            val bypass = assertNotNull(store.peekHeadEntry(agent, lease, selection)).toDequeueCandidate()
-            assertEquals(allowed, bypass.control)
-            assertEquals(selection, bypass.selection)
-            assertFalse(store.dequeueHead(agent, lease, bypass.copy(selection = ControlSelection.Head)))
-            assertTrue(store.dequeueHead(agent, lease, bypass))
-            assertFalse(store.dequeueHead(agent, lease, originalHead))
-            assertEquals(leading, store.listControlsWithVersion(agent).commands)
-            repeat(leading.size) {
-                assertTrue(store.dequeueHead(agent, lease, assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()))
-            }
+        advanceMs(15_000L)
+        assertTrue(
+            store.claimExpiredWatchdog().none { it.agentId == agent },
+            "finishTurnIfIdle must not re-arm Watchdog for deferred controls",
+        )
+
+        // acquireParkedStopLease without expectedControlsVersion still rejects non-empty queue.
+        assertNull(store.acquireParkedStopLease(agent, TurnLeaseId("${ParkedStopLeasePrefix}no-ver")))
+        // acquireParkedStopLease with stale version rejects.
+        assertNull(store.acquireParkedStopLease(agent, TurnLeaseId("${ParkedStopLeasePrefix}stale-ver"), snapshot.version - 1))
+        // acquireParkedStopLease with exact expectedControlsVersion succeeds even with deferred ProgressNote queued.
+        val parkedLeaseId = TurnLeaseId("${ParkedStopLeasePrefix}exact-ver")
+        val parkedLease = assertNotNull(store.acquireParkedStopLease(agent, parkedLeaseId, snapshot.version))
+        val noteEntry = assertIs<QueuedControlEntry.Valid>(snapshot.entries.single())
+        assertTrue(store.ackControl(agent, parkedLease.leaseId, noteEntry.rawToken))
+        assertEquals(TurnReleasePhase.Active, store.releaseAndWake(agent, parkedLease.leaseId))
+        assertTrue(store.listControlsWithVersion(agent).commands.isEmpty())
+        if (consumeWakeups != null) {
+            assertTrue(consumeWakeups().isEmpty())
         }
     }
 
@@ -257,8 +299,7 @@ public object TurnStoreContractTests {
         store.startTurn(agent, lease)
         store.enqueueControl(agent, first)
         store.enqueueControl(agent, unconsumed)
-        assertTrue(store.dequeueHead(agent, lease, assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()))
-        val preStopClaim = assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()
+        assertEquals(first, store.ackHead(agent, lease))
         val queued = store.listControlsWithVersion(agent)
         store.subscribeTurnState(agent).observe { updates ->
             assertEquals(TurnState.Active(lease), updates.receive())
@@ -268,9 +309,7 @@ public object TurnStoreContractTests {
             assertEquals(TurnState.Active(lease, phase = TurnPhase.Cancelling()), updates.receive())
             assertEquals(StopResult.AlreadyRequested, store.signalCancel(agent, lease))
             assertEquals(queued, store.listControlsWithVersion(agent))
-            assertFailsWith<TurnCancellingException> { store.peekHeadEntry(agent, lease) }
-            assertFailsWith<TurnCancellingException> { store.dequeueHead(agent, lease, preStopClaim) }
-            assertFailsWith<TurnCancellingException> { store.finishTurnIfIdle(agent, lease) }
+            assertFailsWith<TurnCancellingException> { store.finishTurnIfIdle(agent, lease, queued.version) }
             assertFailsWith<TurnCancellingException> { store.releaseAndWake(agent, lease, stopSettled = false) }
             assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, lease, stopSettled = true))
             assertEquals(TurnState.NotActive, updates.receive())
@@ -278,10 +317,8 @@ public object TurnStoreContractTests {
         assertEquals(queued, store.listControlsWithVersion(agent))
         val replacement = store.startTurn(agent, TurnLeaseId("after-stop")).leaseId
         assertEquals(StopResult.LeaseChanged, store.signalCancel(agent, lease))
-        val next = assertNotNull(store.peekHeadEntry(agent, replacement)).toDequeueCandidate()
-        assertEquals(unconsumed, next.control, "only the command not removed before Stop is left")
-        assertTrue(store.dequeueHead(agent, replacement, next))
-        assertTrue(store.finishTurnIfIdle(agent, replacement))
+        assertEquals(unconsumed, store.ackHead(agent, replacement), "only the command not removed before Stop is left")
+        assertTrue(store.finishTurnIfIdle(agent, replacement, store.listRawControlsWithVersion(agent).version))
     }
 
     public suspend fun testParkedStopLeaseAcquisitionAndContention(
@@ -336,7 +373,7 @@ public object TurnStoreContractTests {
         val regularLease = store.startTurn(activeAgent, TurnLeaseId("regular-active")).leaseId
         assertNull(store.acquireParkedStopLease(activeAgent, TurnLeaseId("${ParkedStopLeasePrefix}vs-active")))
         assertEquals(TurnState.Active(regularLease), store.getTurnState(activeAgent))
-        assertTrue(store.finishTurnIfIdle(activeAgent, regularLease))
+        assertTrue(store.finishTurnIfIdle(activeAgent, regularLease, store.listRawControlsWithVersion(activeAgent).version))
 
         // Non-empty control queue blocks acquireParkedStopLease.
         val queuedAgent = AgentId(132)
@@ -344,14 +381,8 @@ public object TurnStoreContractTests {
         assertNull(store.acquireParkedStopLease(queuedAgent, TurnLeaseId("${ParkedStopLeasePrefix}vs-queue")))
         assertEquals(TurnState.NotActive, store.getTurnState(queuedAgent))
         val drainLease = store.startTurn(queuedAgent, TurnLeaseId("drain-queue")).leaseId
-        assertTrue(
-            store.dequeueHead(
-                queuedAgent,
-                drainLease,
-                assertNotNull(store.peekHeadEntry(queuedAgent, drainLease)).toDequeueCandidate(),
-            ),
-        )
-        assertTrue(store.finishTurnIfIdle(queuedAgent, drainLease))
+        assertEquals(steer("queued-control"), store.ackHead(queuedAgent, drainLease))
+        assertTrue(store.finishTurnIfIdle(queuedAgent, drainLease, store.listRawControlsWithVersion(queuedAgent).version))
 
         // Retained expired state and active Watchdog claim both block acquireParkedStopLease.
         val retainedAgent = AgentId(133)
@@ -457,10 +488,8 @@ public object TurnStoreContractTests {
             assertEquals(listOf(agent), consumeWakeups())
         }
         val workerLease = store.startTurn(agent, TurnLeaseId("after-parked-stop")).leaseId
-        val next = assertNotNull(store.peekHeadEntry(agent, workerLease)).toDequeueCandidate()
-        assertEquals(queued, next.control)
-        assertTrue(store.dequeueHead(agent, workerLease, next))
-        assertTrue(store.finishTurnIfIdle(agent, workerLease))
+        assertEquals(queued, store.ackHead(agent, workerLease))
+        assertTrue(store.finishTurnIfIdle(agent, workerLease, store.listRawControlsWithVersion(agent).version))
 
         // Idle release must not wake and must disarm Watchdog.
         val idleLeaseId = TurnLeaseId("${ParkedStopLeasePrefix}idle-release")
@@ -537,10 +566,8 @@ public object TurnStoreContractTests {
             TurnState.Active(workerLease, turnClock = null, phase = TurnPhase.Running),
             store.getTurnState(busyAgent),
         )
-        val next = assertNotNull(store.peekHeadEntry(busyAgent, workerLease)).toDequeueCandidate()
-        assertEquals(queued, next.control)
-        assertTrue(store.dequeueHead(busyAgent, workerLease, next))
-        assertTrue(store.finishTurnIfIdle(busyAgent, workerLease))
+        assertEquals(queued, store.ackHead(busyAgent, workerLease))
+        assertTrue(store.finishTurnIfIdle(busyAgent, workerLease, store.listRawControlsWithVersion(busyAgent).version))
     }
 
     public suspend fun testVersionedControls(store: TurnStore) {
@@ -557,32 +584,33 @@ public object TurnStoreContractTests {
         // Mutations between subscriptions can be detected even if the resulting contents repeat.
         store.enqueueControl(agent, second)
         for (control in listOf(first, second)) {
-            val claim = assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()
-            assertEquals(control, claim.control)
-            assertTrue(store.dequeueHead(agent, lease, claim))
+            assertEquals(control, store.ackHead(agent, lease))
         }
         val resynced = withTimeout(5_000L) { store.subscribeControls(agent).first() }
         assertEquals(previous.commands, resynced.commands)
         assertEquals(previous.version + 4, resynced.version)
         assertEquals(resynced, store.listControlsWithVersion(agent))
-        assertTrue(store.finishTurnIfIdle(agent, lease))
+        assertTrue(store.finishTurnIfIdle(agent, lease, resynced.version))
     }
 
     public suspend fun testPruneControls(store: TurnStore) {
         val agent = AgentId(108)
         val clock = RevertClock(9_007_199_254_740_993L)
         val older = steer("older", RevertClock(clock.value - 1))
+        val staleNote = progressNote("stale-pn", clock, "old step")
         val unscoped = TurnControl.Resume("unscoped")
         val targeted = TurnControl.Compact("targeted", clock, false)
         val newer = TurnControl.Resume("newer", RevertClock(clock.value + 1))
-        for (control in listOf(older, unscoped, targeted, newer)) store.enqueueControl(agent, control)
+        val newerNote = progressNote("newer-pn", RevertClock(clock.value + 1), "new step")
+        for (control in listOf(older, staleNote, unscoped, targeted, newer, newerNote)) store.enqueueControl(agent, control)
         store.subscribeControls(agent).observe { updates ->
             val before = updates.receive()
-            assertEquals(listOf(older, targeted), store.pruneControls(agent, clock))
-            val after = ControlsSnapshot(before.version + 1, listOf(unscoped, newer))
+            assertEquals(listOf(older, staleNote, targeted), store.pruneControls(agent, clock))
+            val after = ControlsSnapshot(before.version + 1, listOf(unscoped, newer, newerNote))
             assertEquals(after, updates.receive())
             assertEquals(emptyList(), store.pruneControls(agent, clock))
             assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, older))
+            assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, staleNote))
             assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, older.copy(targetEpoch = null)))
             assertEquals(after, store.listControlsWithVersion(agent))
         }
@@ -658,7 +686,7 @@ public object TurnStoreContractTests {
         assertEquals(initial.ttlMs, renewed.ttlMs)
         assertTrue(renewed.deadlineEpochMs > initial.deadlineEpochMs)
         assertEquals(TurnState.Active(owner), store.getTurnState(agent))
-        assertTrue(store.finishTurnIfIdle(agent, owner))
+        assertTrue(store.finishTurnIfIdle(agent, owner, store.listRawControlsWithVersion(agent).version))
         assertEquals(TurnState.NotActive, store.getTurnState(agent))
         assertFailsWith<TurnInvalidException> { store.heartbeatTurn(agent, owner) }
     }

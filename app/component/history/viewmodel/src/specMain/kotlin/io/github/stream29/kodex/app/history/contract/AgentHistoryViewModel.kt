@@ -46,13 +46,13 @@ public data class HistoryRowKey(
 
 /** Ownership, visibility, and nesting depth of live tail rows (pending tools and leading streaming work/status) at the newest edge. */
 public data class HistoryLiveTailState(
-    /** Whether live tail rows owned by the open work group or progress note are visible (false when hidden by collapse). */
+    /** Whether live tail rows owned by the open work group are visible (false when hidden by collapse). */
     public val visible: Boolean = true,
-    /** Structural nesting depth for owned live tail rows (`0` unowned, `1` under open WorkGroup, `2` under open ProgressNote). */
+    /** Structural nesting depth for owned live tail rows (`0` unowned, `1` under open WorkGroup). */
     public val depth: Int = 0,
 ) {
     init {
-        require(depth in 0..2) { "Live tail nesting depth must be in 0..2, was $depth." }
+        require(depth in 0..1) { "Live tail nesting depth must be in 0..1, was $depth." }
         require(visible || depth > 0) { "Only an owned live tail (depth > 0) can be hidden by collapse." }
     }
 
@@ -247,7 +247,7 @@ public sealed interface HistoryStreamingSegment {
 /** Projects this live stream into ordered segments separating leading/post-message work from top-level messages. */
 public expect fun HistoryStreamingItem.projectSegments(): List<HistoryStreamingSegment>
 
-/** Whether this live stream starts with work or status that can attach to an existing committed open work group or progress note. */
+/** Whether this live stream starts with work or status that can attach to an existing committed open work group. */
 public expect fun HistoryStreamingItem.hasLeadingOpenWork(): Boolean
 
 /** Complete accumulated parts of one flow, in part-index order. */

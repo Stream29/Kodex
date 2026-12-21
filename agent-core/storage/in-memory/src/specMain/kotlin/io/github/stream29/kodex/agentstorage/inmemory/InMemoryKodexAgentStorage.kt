@@ -18,6 +18,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDra
 import io.github.stream29.kodex.agentstorage.contract.AskUserCreation
 import io.github.stream29.kodex.agentstorage.contract.CommitGroupPage
 import io.github.stream29.kodex.agentstorage.contract.CommitGroupPageDirection
+import io.github.stream29.kodex.agentstorage.contract.DeferredProgressNote
 import io.github.stream29.kodex.agentstorage.contract.HistoryProjectionScope
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -146,6 +147,7 @@ public expect class InMemoryKodexAgentStorage(
         epoch: RevertClock,
         pendingSnapshotIndex: Long,
         expectedTurnClock: TurnClock,
+        deferredProgressNotes: List<DeferredProgressNote>,
     ): Long?
     override suspend fun patchSettingsIfAt(
         expectedRevertClock: RevertClock,
@@ -164,11 +166,14 @@ public expect class InMemoryKodexAgentStorage(
         commandId: String?,
         verifyLease: (() -> Unit)?,
     ): TimelineHead
-    override suspend fun appendMessageCommit(
+    override suspend fun appendProgressNoteIfAt(
+        expectedRevertClock: RevertClock,
+        expectedTurnClock: TurnClock,
         message: String,
+        sourceEventId: String,
         timestamp: Instant,
-        expectedRevertClock: RevertClock?,
-    ): IndexedAgentCommit
+        verifyLease: (() -> Unit)?,
+    ): Long
     override suspend fun createAskUser(
         questions: RequestUserInputArgs,
         timestamp: Instant,

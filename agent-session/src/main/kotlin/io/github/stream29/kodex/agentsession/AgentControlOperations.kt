@@ -33,6 +33,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRe
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.CommitGroupPageDirection
+import io.github.stream29.kodex.agentstorage.contract.DeferredProgressNote
 import io.github.stream29.kodex.agentstorage.contract.InvalidHistoryBoundaryException
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -48,6 +49,7 @@ import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ParkedStopLeasePrefix
+import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -211,15 +213,16 @@ public class AgentControlOperations(
         )
     }
 
-    public suspend fun appendMessageCommit(agentId: AgentId, message: String): IndexedAgentCommit {
+    public suspend fun commitProgress(agentId: AgentId, commandId: String, message: String): TurnControlAccepted {
+        val caller = callerContext.currentCaller()
+        if (caller != null && caller.agentId != agentId) {
+            throw AgentOperationRejected(BusinessErrorCode.FORBIDDEN, "An Agent can record progress only for itself.")
+        }
         access.record(agentId)
         val problem = progressNoteProblem(message)
         if (problem != null) throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, problem)
-
-        val storage = access.mutableStorage(agentId)
-        val commit = storage.appendMessageCommit(message, timestamp = clock.now())
-        headBus.notifyLocalWrite(agentId, storage)
-        return commit
+        val epoch = access.storage(agentId).currentHead().revertClock
+        return acceptNonInteractive(agentId, TurnControl.ProgressNote(commandId, epoch, message))
     }
 
     public suspend fun getStateAt(agentId: AgentId, revertClock: RevertClock, commitIndex: Long): AgentStateSnapshot =
@@ -284,14 +287,38 @@ public class AgentControlOperations(
     ): StopResult {
         access.record(agentId)
         val storage = access.mutableStorage(agentId)
-        val leaseId = TurnLeaseId("$ParkedStopLeasePrefix${Uuid.random()}")
-        val lease = turnStore.acquireParkedStopLease(agentId, leaseId)
-            ?: return classifyParkedStopMiss(
+        val snapshot = turnStore.listRawControlsWithVersion(agentId)
+        val hasBlockingControl = snapshot.entries.any { entry ->
+            entry !is QueuedControlEntry.Valid || entry.control !is TurnControl.ProgressNote
+        }
+        if (hasBlockingControl) {
+            return classifyParkedStopMiss(
                 agentId = agentId,
                 storage = storage,
                 targetEpoch = epoch,
                 checkLiveStore = true,
             )
+        }
+        val leaseId = TurnLeaseId("$ParkedStopLeasePrefix${Uuid.random()}")
+        val lease = turnStore.acquireParkedStopLease(
+            agentId = agentId,
+            leaseId = leaseId,
+            expectedControlsVersion = snapshot.version,
+        ) ?: return classifyParkedStopMiss(
+            agentId = agentId,
+            storage = storage,
+            targetEpoch = epoch,
+            checkLiveStore = true,
+        )
+        val progressEntries = snapshot.entries.map { it as QueuedControlEntry.Valid }
+        val deferredNotes = progressEntries.mapNotNull { entry ->
+            val note = entry.control as TurnControl.ProgressNote
+            if (note.targetEpoch == epoch) {
+                DeferredProgressNote(note.message, "control:${note.commandId}")
+            } else {
+                null
+            }
+        }
         var settledCommitIndex: Long? = null
         var settlementError: Throwable? = null
         try {
@@ -300,10 +327,23 @@ public class AgentControlOperations(
                 epoch = epoch,
                 pendingSnapshotIndex = pendingSnapshotIndex,
                 expectedTurnClock = currentTurnClock,
+                deferredProgressNotes = deferredNotes,
             )
             settledCommitIndex = settled
             if (settled != null) {
                 withContext(NonCancellable) {
+                    for (entry in progressEntries) {
+                        val note = entry.control as TurnControl.ProgressNote
+                        if (note.targetEpoch.value <= epoch.value) {
+                            runCatching {
+                                turnStore.ackControl(agentId, lease.leaseId, entry.rawToken)
+                            }.onFailure { failure ->
+                                agentControlLogger.warn(failure) {
+                                    "Failed to ack ProgressNote ${note.commandId} after parked AwaitPending stop for agent $agentId."
+                                }
+                            }
+                        }
+                    }
                     runCatching {
                         headBus.publishHead(agentId, TimelineHead(epoch, settled))
                     }.onFailure { failure ->

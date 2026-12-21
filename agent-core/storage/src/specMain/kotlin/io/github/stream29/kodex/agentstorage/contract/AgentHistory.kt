@@ -158,7 +158,6 @@ public sealed interface WindowQuery {
         public val afterExclusive: Long,
         public val size: Int,
         public val expandCallIds: List<String> = emptyList(),
-        public val previousOpenProgressNote: Row? = null,
     ) : WindowQuery
 
     @Serializable @SerialName("tail")
@@ -167,7 +166,6 @@ public sealed interface WindowQuery {
         public val newestLoaded: Long?,
         public val size: Int,
         public val expandCallIds: List<String> = emptyList(),
-        public val previousOpenProgressNote: Row? = null,
     ) : WindowQuery
 }
 
@@ -249,17 +247,6 @@ public sealed interface ChildMatch {
 }
 
 @Serializable
-public data class ProgressNoteSummary(
-    public val row: Row,
-    public val itemCount: Int,
-    public val elapsed: Duration,
-) {
-    init {
-        require(itemCount >= 0) { "Invalid progress note item count: $itemCount." }
-    }
-}
-
-@Serializable
 public data class OpenWorkGroupSummary(
     public val positionRange: PositionSpan,
     public val itemCount: Int,
@@ -279,8 +266,6 @@ public data class OpenWorkGroupSummary(
 @Serializable
 public data class Boundary(
     public val sealedThrough: HistoryPosition?,
-    public val openProgressNote: Row? = null,
-    public val openProgressNoteSummary: ProgressNoteSummary? = null,
     public val openWorkGroupSummary: OpenWorkGroupSummary? = null,
     public val openPendingCount: Int = 0,
 ) {
@@ -322,8 +307,9 @@ public sealed interface UnitRow {
         public val elapsed: Duration,
     ) : UnitRow {
         init {
-            require(row.commit is IndexEvent.NoSteer.ProgressNote) {
-                "UnitRow.ProgressNote requires an IndexEvent.NoSteer.ProgressNote commit."
+            val commit = row.commit
+            require(commit is IndexEvent.NoSteer.ProgressNote && !commit.systemNotice) {
+                "UnitRow.ProgressNote requires a non-system IndexEvent.NoSteer.ProgressNote commit."
             }
             require(itemCount >= 0) { "Invalid progress note item count: $itemCount." }
         }
@@ -356,6 +342,7 @@ public data class WindowView(
     public val targetResolution: TargetResolution?,
     public val subagentCreations: List<CreationLink>,
     public val expandedGroups: List<ExpandedGroup>,
+    public val expandedProgressNotes: List<ExpandedProgressNote> = emptyList(),
 )
 
 public class InvalidHistoryBoundaryException(index: Long, head: TimelineHead) :

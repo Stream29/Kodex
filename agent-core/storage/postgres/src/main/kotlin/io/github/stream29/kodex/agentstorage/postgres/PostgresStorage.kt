@@ -280,6 +280,22 @@ private fun JdbcTransaction.queryCommittedSourceEventIds(sqlAgentId: Int, candid
     }
 }
 
+private fun JdbcTransaction.queryCommittedCommitIndexBySourceEventId(
+    sqlAgentId: Int,
+    sourceEventId: String,
+): Long? {
+    val jdbc = connection.connection as Connection
+    return jdbc.prepareStatement(
+        "SELECT commit_index FROM agent_commits WHERE agent_id = ? AND source_event_id = ? LIMIT 1",
+    ).use { stmt ->
+        stmt.setInt(1, sqlAgentId)
+        stmt.setString(2, sourceEventId)
+        stmt.executeQuery().use { rs ->
+            if (rs.next()) rs.getLong(1) else null
+        }
+    }
+}
+
 private fun JdbcTransaction.resolveBatchSourceEventIds(
     sqlAgentId: Int,
     commits: List<AgentCommit>,
@@ -1012,6 +1028,7 @@ public class PostgresAgentStorage private constructor(
         epoch: RevertClock,
         pendingSnapshotIndex: Long,
         expectedTurnClock: TurnClock,
+        deferredProgressNotes: List<DeferredProgressNote>,
     ): Long? {
         if (pendingSnapshotIndex <= 0L) return null
         return writeTimeline(lockParentAscending = true) { locked ->
@@ -1050,9 +1067,21 @@ public class PostgresAgentStorage private constructor(
             val pgNow = pgClockTimestamp()
             val message = ParkedAwaitStopMessage
             val failedTools = pendingItems.mapNotNull { it.toFailedCommitOrNull(message) }
+            val uniqueNotes = deferredProgressNotes.distinctBy { it.sourceEventId }
+            val committedNoteIds = if (uniqueNotes.isEmpty()) {
+                emptySet()
+            } else {
+                queryCommittedSourceEventIds(sqlAgentId, uniqueNotes.mapTo(mutableSetOf()) { it.sourceEventId })
+            }
+            val notesToFlush = uniqueNotes.filterNot { it.sourceEventId in committedNoteIds }
+            val explicitSourceEventIds = LinkedHashMap<Int, String>()
             val commits = buildList<AgentCommit> {
                 addAll(failedTools)
                 add(Snapshot.PendingTools(emptyList()))
+                for (note in notesToFlush) {
+                    explicitSourceEventIds[size] = note.sourceEventId
+                    add(IndexEvent.NoSteer.ProgressNote(note.message))
+                }
                 add(IndexEvent.Steer.TurnAborted(TurnAbortReason.Cancelled, message))
                 add(Completed.Failure(message, TurnAbortReason.Cancelled))
             }
@@ -1064,6 +1093,7 @@ public class PostgresAgentStorage private constructor(
                 commits = commits,
                 timestamp = pgNow,
                 result = index,
+                explicitSourceEventIds = explicitSourceEventIds,
             ).also {
                 publishBatchCompletionInTx(schema, locked, index, commits)
             }
@@ -1110,23 +1140,34 @@ public class PostgresAgentStorage private constructor(
         return updated.takeUnless { it == current }
     }
 
-    public override suspend fun appendMessageCommit(
+    public override suspend fun appendProgressNoteIfAt(
+        expectedRevertClock: RevertClock,
+        expectedTurnClock: TurnClock,
         message: String,
+        sourceEventId: String,
         timestamp: Instant,
-        expectedRevertClock: RevertClock?,
-    ): IndexedAgentCommit = writeTimeline { locked ->
-        expectedRevertClock?.let { checkRevertClock(it, locked.revertClock) }
-        val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
-        val index = nextIndex(tailUnsafe(sqlAgentId))
-        val commit = IndexEvent.NoSteer.ProgressNote(message)
-        appendBatch(
-            sqlAgentId,
-            locked,
-            index,
-            listOf(commit),
-            normalizedTimestamp,
-            IndexedAgentCommit(index, commit, normalizedTimestamp, partIndex = 0),
-        )
+        verifyLease: (() -> Unit)?,
+    ): Long {
+        require(sourceEventId.isNotBlank()) { "ProgressNote sourceEventId must not be blank." }
+        return writeTimeline { locked ->
+            checkWriteFrontier(locked, expectedRevertClock, expectedTurnClock, expectedLeaseId = null)
+            verifyLease?.invoke()
+            queryCommittedCommitIndexBySourceEventId(sqlAgentId, sourceEventId)?.let { existingIndex ->
+                return@writeTimeline WriteOutcome(head = null, result = existingIndex, publishHead = false)
+            }
+            val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
+            val index = nextIndex(tailUnsafe(sqlAgentId))
+            val commit = IndexEvent.NoSteer.ProgressNote(message)
+            appendBatch(
+                sqlAgentId = sqlAgentId,
+                locked = locked,
+                commitIndex = index,
+                commits = listOf(commit),
+                timestamp = normalizedTimestamp,
+                result = index,
+                explicitSourceEventIds = mapOf(0 to sourceEventId),
+            )
+        }
     }
 
     public override suspend fun isPendingSubagentAsk(event: StableSubagentAskEvent): Boolean = reads.read {
@@ -1820,7 +1861,7 @@ private abstract class AgentReads(
                 CROSS JOIN LATERAL (
                     SELECT
                         COUNT(*) FILTER (WHERE c.commit_type = ANY(?::text[])) AS item_count,
-                        COUNT(*) FILTER (WHERE c.commit_type = ? AND c.payload->>'type' = ?) AS progress_note_count,
+                        COUNT(*) FILTER (WHERE c.commit_type = ? AND c.payload->>'type' = ? AND COALESCE(c.payload->>'system_notice', 'false') <> 'true') AS progress_note_count,
                         MAX(c.created_at) AS last_created_at
                     FROM agent_commits c
                     WHERE c.agent_id = ?
@@ -1895,11 +1936,11 @@ private abstract class AgentReads(
 
 private fun HistoryProjectionScope.sqlPredicate(alias: String): String = when (this) {
     HistoryProjectionScope.OuterAnchors ->
-        "($alias.commit_type = ANY(?::text[]) OR ($alias.commit_type = ? AND $alias.payload->>'type' <> ?))"
+        "($alias.commit_type = ANY(?::text[]) OR ($alias.commit_type = ? AND ($alias.payload->>'type' <> ? OR COALESCE($alias.payload->>'system_notice', 'false') = 'true')))"
     HistoryProjectionScope.ProgressNotes ->
-        "($alias.commit_type = ? AND $alias.payload->>'type' = ?)"
+        "($alias.commit_type = ? AND $alias.payload->>'type' = ? AND COALESCE($alias.payload->>'system_notice', 'false') <> 'true')"
     HistoryProjectionScope.WorkSpan ->
-        "($alias.commit_type = ANY(?::text[]) OR ($alias.commit_type = ? AND $alias.payload->>'type' = ?))"
+        "($alias.commit_type = ANY(?::text[]) OR ($alias.commit_type = ? AND $alias.payload->>'type' = ? AND COALESCE($alias.payload->>'system_notice', 'false') <> 'true'))"
     HistoryProjectionScope.WorkItems ->
         "($alias.commit_type = ANY(?::text[]))"
     HistoryProjectionScope.IndexCommits ->

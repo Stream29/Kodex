@@ -174,8 +174,13 @@ internal val LUA_START_TURN = turnScript("""
 internal val LUA_ACQUIRE_PARKED_STOP_LEASE = turnScript("""
     if liveTurn()
         or redis.call('HEXISTS', states, member) == 1
-        or redis.call('HEXISTS', claims, member) == 1
-        or redis.call('LLEN', controls) > 0 then
+        or redis.call('HEXISTS', claims, member) == 1 then
+      return 0
+    end
+    local expectedVersion = ARGV[8]
+    if expectedVersion ~= '' then
+      if (redis.call('GET', version) or '0') ~= expectedVersion then return 0 end
+    elseif redis.call('LLEN', controls) > 0 then
       return 0
     end
     local raw = ARGV[7]
@@ -245,7 +250,12 @@ internal val LUA_RELEASE_TURN = turnScript("""
     local cancelling = state.phase.type == 'cancelling'
     if ARGV[8] == 'idle' then
       if cancelling then return 'CANCELLING' end
-      if redis.call('LLEN', controls) > 0 then return 'PENDING_WORK' end
+      if (redis.call('GET', version) or '0') ~= ARGV[9] then return 'PENDING_WORK' end
+      redis.call('DEL', turn)
+      disarm()
+      redis.call('PUBLISH', turnEvents, 'changed')
+      redis.call('PUBLISH', activeTurnsEvents, 'changed')
+      return 'OK_ACTIVE'
     elseif cancelling and ARGV[9] ~= '1' then
       return 'CANCELLING_UNSETTLED'
     end
@@ -290,55 +300,6 @@ internal val LUA_INSPECT_TURN_RECOVERY_STATE = turnScript("""
     local retained = redis.call('HGET', states, member) or ''
     local claimed = redis.call('HEXISTS', claims, member) == 1 and '1' or '0'
     return {live, retained, claimed}
-""")
-
-private val SELECT_CONTROL = """
-    local function selectControl(selection)
-      if selection == 'Head' then
-        return redis.call('LINDEX', controls, 0), 0
-      end
-      for index, raw in ipairs(redis.call('LRANGE', controls, 0, -1)) do
-        local parsed = tryDecodeRoutingControl(raw)
-        if not parsed then return nil, -1 end
-        local kind = parsed.type
-        if kind ~= 'steer' and kind ~= 'await_timeout' then
-          if index > 1 and kind == 'resume' then return raw, index - 1 end
-          return nil, -1
-        end
-      end
-      return nil, -1
-    end
-""".trimIndent()
-
-internal val LUA_PEEK_HEAD_ENTRY = turnScript("""
-    $SELECT_CONTROL
-    local state = ownedTurn(ARGV[7])
-    if not state then return {'INVALID_TURN'} end
-    if state.phase.type == 'cancelling' then return {'CANCELLING'} end
-    local observedVersion = redis.call('GET', version) or '0'
-    local raw, index = selectControl(ARGV[8])
-    if not raw then return {'OK', observedVersion, '0'} end
-    return {'OK', observedVersion, '1', tostring(index), raw}
-""")
-
-internal val LUA_DEQUEUE_HEAD = turnScript("""
-    $SELECT_CONTROL
-    local state = ownedTurn(ARGV[7])
-    if not state then return {'INVALID_TURN'} end
-    if state.phase.type == 'cancelling' then return {'CANCELLING'} end
-    local observedVersion = redis.call('GET', version) or '0'
-    if observedVersion ~= ARGV[9] then return {'CHANGED'} end
-    local raw, index = selectControl(ARGV[8])
-    if not raw or raw ~= ARGV[11] or tostring(index) ~= ARGV[12] then return {'CHANGED'} end
-    local command = decodeRoutingControl(raw)
-    if command.commandId ~= ARGV[10] then return {'CHANGED'} end
-    if ARGV[8] == 'Head' then
-      redis.call('LPOP', controls)
-    else
-      redis.call('LREM', controls, 1, raw)
-    end
-    controlsChanged()
-    return {'OK'}
 """)
 
 internal val LUA_ACK_CONTROL = turnScript("""

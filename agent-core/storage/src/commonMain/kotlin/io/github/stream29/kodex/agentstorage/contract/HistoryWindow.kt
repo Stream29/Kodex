@@ -5,7 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import kotlin.time.Duration
+import kotlin.time.Instant
 
 private fun checkSize(size: Int) {
     require(size in 1..HistoryPaging.MaxSize) { "Invalid history window size: $size." }
@@ -29,7 +29,6 @@ public actual suspend fun KodexAgentStorage.readHistoryWindow(
     val end = head.headIndex
     val clock = head.revertClock
     var resolvedTarget: ResolvedTarget? = null
-    var previousNote: Row? = null
     var expand: List<String> = emptyList()
     var after = 0L
     when (query) {
@@ -50,18 +49,15 @@ public actual suspend fun KodexAgentStorage.readHistoryWindow(
             checkSize(query.size)
             after = query.afterExclusive
             head.checkIndex(after, 0)
-            previousNote = query.previousOpenProgressNote
             expand = query.expandCallIds
         }
         is WindowQuery.Tail -> {
             checkSize(query.size)
             after = query.newestLoaded ?: 0L
             head.checkIndex(after, 0)
-            previousNote = query.previousOpenProgressNote
             expand = query.expandCallIds
         }
     }
-    previousNote?.let { head.checkIndex(it.commitIndex) }
     require(expand.size == expand.toSet().size && expand.none { it.isBlank() }) { "Invalid expansion call IDs." }
     val endPos = if (end > 0L) HistoryPosition(end, Int.MAX_VALUE) else null
     val anchor = if (end > 0L) {
@@ -69,23 +65,13 @@ public actual suspend fun KodexAgentStorage.readHistoryWindow(
     } else null
     val sealedThrough = anchor?.position
     val openSpanAll = endPos?.let { afterPositionUpTo(sealedThrough, it) }
-    val openNote = if (openSpanAll != null) {
+    val lastOpenNote = if (openSpanAll != null) {
         getLastHistoryCommitsIn(openSpanAll, HistoryProjectionScope.ProgressNotes, 1, clock).lastOrNull()
     } else null
     val openPendingCount = knownPendingCount ?: if (end > 0L) {
         (getEffectivePendingCommitAt(end, clock)?.commit as? Snapshot.PendingTools)?.items?.size ?: 0
     } else 0
-    val projection = WindowProjection(this, head, anchor, openNote, openSpanAll, openPendingCount)
-    val prevNotePos = previousNote?.position
-    val rewind = if (
-        prevNotePos != null &&
-        openNote != null &&
-        (sealedThrough == null || prevNotePos > sealedThrough) &&
-        prevNotePos.commitIndex <= after &&
-        prevNotePos < openNote.position
-    ) {
-        prevNotePos.commitIndex
-    } else null
+    val projection = WindowProjection(this, head, anchor, lastOpenNote, openSpanAll, openPendingCount)
     val start = if (after < end) after + 1 else null
     var targetExpandedAnchors: Set<HistoryPosition> = emptySet()
     val page = when (query) {
@@ -120,14 +106,8 @@ public actual suspend fun KodexAgentStorage.readHistoryWindow(
             }
         }
         is WindowQuery.Older -> projection.scan(1L..query.beforeInclusive, query.size, backward = true)
-        is WindowQuery.Tail -> projection.scan(
-            (rewind ?: start)?.let { it..end } ?: LongRange.EMPTY, query.size, backward = true,
-        )
-        is WindowQuery.Newer -> {
-            val overlap = rewind?.let { projection.scan(it..after, HistoryPaging.MaxSize, backward = true) }
-            val newer = projection.scan(start?.let { it..end } ?: LongRange.EMPTY, query.size, backward = false)
-            overlap?.withNewer(newer) ?: newer
-        }
+        is WindowQuery.Tail -> projection.scan(start?.let { it..end } ?: LongRange.EMPTY, query.size, backward = true)
+        is WindowQuery.Newer -> projection.scan(start?.let { it..end } ?: LongRange.EMPTY, query.size, backward = false)
     }
     return WindowView(
         page.items,
@@ -138,6 +118,7 @@ public actual suspend fun KodexAgentStorage.readHistoryWindow(
         resolvedTarget?.resolution,
         creationLinks(head, page.items),
         expandedGroups(head, page.items, expand, targetExpandedAnchors),
+        expandedTopLevelProgressNotes(head, page.items, expand, projection.notePrevBoundaryTimes),
     )
 }
 
@@ -182,43 +163,25 @@ private class WindowProjection(
     private val storage: KodexAgentStorage,
     private val head: TimelineHead,
     private val anchor: IndexedAgentCommit?,
-    private val openNote: IndexedAgentCommit?,
+    private val lastOpenNote: IndexedAgentCommit?,
     private val openSpanAll: PositionSpan?,
     private val openPendingCount: Int,
 ) {
     private val clock = head.revertClock
     private val sealedThrough = anchor?.position
-    private val headEnd = if (head.headIndex > 0L) HistoryPosition(head.headIndex, Int.MAX_VALUE) else null
     private var openSummaryComputed = false
-    private var openSummary: ProgressNoteSummary? = null
     private var openWorkGroupSummary: OpenWorkGroupSummary? = null
-    private var cachedFirstOpenNote: IndexedAgentCommit? = null
+    val notePrevBoundaryTimes: MutableMap<Row, Instant?> = mutableMapOf()
 
     suspend fun boundary(): Boundary {
-        if (!openSummaryComputed && (openSpanAll != null || openNote != null)) {
+        if (!openSummaryComputed && openSpanAll != null) {
             summarize(emptyList(), emptyList())
         }
         return Boundary(
             sealedThrough = sealedThrough,
-            openProgressNote = openNote?.key,
-            openProgressNoteSummary = openSummary,
             openWorkGroupSummary = openWorkGroupSummary,
             openPendingCount = openPendingCount,
         )
-    }
-
-    private suspend fun firstOpenNote(): IndexedAgentCommit {
-        cachedFirstOpenNote?.let { return it }
-        val target = checkNotNull(openNote)
-        val span = checkNotNull(afterPositionUpTo(sealedThrough, target.position))
-        val first = storage.getFirstHistoryCommitsIn(
-            span,
-            HistoryProjectionScope.ProgressNotes,
-            limit = 1,
-            expectedRevertClock = clock,
-        ).first()
-        cachedFirstOpenNote = first
-        return first
     }
 
     private suspend fun summarize(
@@ -226,21 +189,12 @@ private class WindowProjection(
         noteSpans: List<ProgressNoteSpan>,
     ): List<WorkIntervalSummary> {
         val ranges = anchorRanges + noteSpans.mapNotNull { it.interval }
-        val needOpenSummaries = !openSummaryComputed
-        val openGroupSpan = if (needOpenSummaries) openSpanAll else null
-        val openNoteSpan = if (needOpenSummaries) {
-            openNote?.let { note -> headEnd?.let { end -> afterPositionUpTo(note.position, end) } }
-        } else null
-        val extra = buildList {
-            if (openGroupSpan != null) add(openGroupSpan)
-            if (openNoteSpan != null) add(openNoteSpan)
-        }
-        val all = ranges + extra
+        val needOpenSummary = !openSummaryComputed && openSpanAll != null
+        val all = if (needOpenSummary) ranges + checkNotNull(openSpanAll) else ranges
         val summaries = if (all.isEmpty()) emptyList() else storage.summarizeWorkIntervals(all, expectedRevertClock = clock)
-        if (needOpenSummaries) {
-            var extraIndex = ranges.size
-            if (openGroupSpan != null) {
-                val summary = summaries[extraIndex++]
+        if (!openSummaryComputed) {
+            if (needOpenSummary) {
+                val summary = summaries[ranges.size]
                 val firstPos = summary.firstPosition
                 val lastPos = summary.lastPosition
                 openWorkGroupSummary = if (
@@ -255,14 +209,6 @@ private class WindowProjection(
                         elapsed = elapsedBetween(anchor?.createdAt, summary.lastCreatedAt),
                     )
                 } else null
-            }
-            if (openNote != null) {
-                val summary = if (openNoteSpan != null) summaries[extraIndex] else null
-                openSummary = ProgressNoteSummary(
-                    openNote.key,
-                    summary?.itemCount ?: 0,
-                    elapsedBetween(openNote.createdAt, summary?.lastCreatedAt),
-                )
             }
             openSummaryComputed = true
         }
@@ -284,17 +230,13 @@ private class WindowProjection(
         val rows = buildList {
             addAll(readScoped(rangeSpan, HistoryProjectionScope.OuterAnchors))
             if (openRegion != null) {
-                if (openNote == null || openRegion.firstInclusive > openNote.position) {
+                if (lastOpenNote == null) {
                     addAll(readScoped(openRegion, HistoryProjectionScope.WorkItems))
                 } else {
-                    val firstNote = firstOpenNote()
-                    val leadingEnd = firstNote.position.previousPositionOrNull()?.let { minOf(it, openRegion.lastInclusive) }
-                    val leadingSpan = leadingEnd?.let { positionSpanOrNull(openRegion.firstInclusive, it) }
-                    addAll(readScoped(leadingSpan, HistoryProjectionScope.WorkItems))
-                    val notesEnd = minOf(openNote.position, openRegion.lastInclusive)
+                    val notesEnd = minOf(lastOpenNote.position, openRegion.lastInclusive)
                     val notesSpan = positionSpanOrNull(openRegion.firstInclusive, notesEnd)
                     addAll(readScoped(notesSpan, HistoryProjectionScope.ProgressNotes))
-                    val trailingSpan = afterPositionUpTo(openNote.position, openRegion.lastInclusive)?.let { span ->
+                    val trailingSpan = afterPositionUpTo(lastOpenNote.position, openRegion.lastInclusive)?.let { span ->
                         positionSpanOrNull(maxOf(span.firstInclusive, openRegion.firstInclusive), openRegion.lastInclusive)
                     }
                     addAll(readScoped(trailingSpan, HistoryProjectionScope.WorkItems))
@@ -332,28 +274,32 @@ private class WindowProjection(
         val notes = keys.flatMap { index ->
             orderedRowsByKey.getValue(index).filter { it.commit.isProgressNote }
         }
-        val foldedNotesInput = if (openNote == null) emptyList() else notes.filter { it.position < openNote.position }
-        val noteSpans = if (openNote == null || foldedNotesInput.isEmpty()) emptyList() else {
-            val nextAfterLast = if (notes.last().position == openNote.position) {
-                openNote.position
-            } else {
-                val searchSpan = checkNotNull(afterPositionUpTo(foldedNotesInput.last().position, openNote.position))
-                storage.getFirstHistoryCommitsIn(
-                    searchSpan,
+        val noteSpans = if (notes.isEmpty()) emptyList() else {
+            val precedingSpan = strictBetween(sealedThrough, notes.first().position)
+            val prevNote = if (precedingSpan != null) {
+                storage.getLastHistoryCommitsIn(
+                    precedingSpan,
                     HistoryProjectionScope.ProgressNotes,
                     limit = 1,
                     expectedRevertClock = clock,
-                ).first().position
+                ).lastOrNull()
+            } else null
+            progressNoteSpans(
+                notes = notes,
+                startBoundaryPos = prevNote?.position ?: sealedThrough,
+                startBoundaryTime = prevNote?.createdAt ?: anchor?.createdAt,
+            ).also { spans ->
+                for (span in spans) {
+                    notePrevBoundaryTimes[span.row.key] = span.prevBoundaryTime
+                }
             }
-            val endInclusive = checkNotNull(nextAfterLast.previousPositionOrNull())
-            progressNoteSpans(foldedNotesInput, endInclusive)
         }
         val allSummaries = summarize(anchorRequests.map { it.second }, noteSpans)
         val workSummaries = anchorRequests.indices.associate { idx ->
             anchorRequests[idx].first to allSummaries[idx]
         }
         val foldedNotes = noteSpans.toProgressNoteRows(allSummaries.drop(anchorRequests.size)).associateBy { it.row.key }
-        val precedingNote = openNote?.takeIf { it.commitIndex < firstKey }
+        val precedingNote = lastOpenNote?.takeIf { it.commitIndex < firstKey }
         val previousWorkAfter = precedingNote?.position ?: sealedThrough
         val previousWorkEnd = if (firstKey > 1L) HistoryPosition(firstKey - 1L, Int.MAX_VALUE) else null
         val previousWorkSpan = previousWorkEnd?.let { afterPositionUpTo(previousWorkAfter, it) }
@@ -372,6 +318,7 @@ private class WindowProjection(
                     val folded = foldedNotes[row.key]
                     if (folded != null) {
                         add(folded)
+                        workTime = row.createdAt
                         continue
                     }
                     val event = row.commit
@@ -404,10 +351,6 @@ private class WindowProjection(
                             if (row.position == sealedThrough) {
                                 workTime = row.createdAt
                             }
-                        }
-                        event.isProgressNote -> {
-                            add(UnitRow.Stable(row, Duration.ZERO, null))
-                            workTime = row.createdAt
                         }
                         else -> {
                             add(UnitRow.Stable(row, elapsedBetween(workTime, row.createdAt), null))

@@ -8,11 +8,8 @@ import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.*
 import kotlinx.serialization.json.*
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
-import io.github.stream29.kodex.agentturn.contract.ControlClaim
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
-import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.PeekedControlEntry
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
@@ -32,7 +29,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
-import io.github.stream29.kodex.agentturn.contract.candidateIndex
 import io.github.stream29.kodex.agentturn.contract.canonicalIdentity
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
@@ -127,42 +123,10 @@ private class AgentSlot {
 
     fun rawSnapshot() = RawControlsSnapshot(version, controls.mapIndexed { idx, item -> item.toEntry(idx) })
 
-    fun selectRawIndex(selection: ControlSelection): Int = when (selection) {
-        ControlSelection.Head -> if (controls.isEmpty()) -1 else 0
-        ControlSelection.ResumeBehindSteers -> {
-            var idx = -1
-            for (i in controls.indices) {
-                val ctrl = controls[i].control ?: break
-                if (ctrl !is TurnControl.Steer && ctrl !is TurnControl.AwaitTimeout) {
-                    if (i > 0 && ctrl is TurnControl.Resume) idx = i
-                    break
-                }
-            }
-            idx
-        }
-    }
-
-    fun peekHeadEntry(selection: ControlSelection): PeekedControlEntry? {
-        val index = selectRawIndex(selection)
-        if (index < 0) return null
-        return PeekedControlEntry(controls[index].toEntry(index), version, selection)
-    }
-
     fun ackControl(rawToken: String, expectedVersion: Long?, expectedIndex: Int?): Boolean {
         if (expectedVersion != null && version != expectedVersion) return false
         val index = expectedIndex ?: controls.indexOfFirst { it.rawToken == rawToken }
         if (controls.getOrNull(index)?.rawToken != rawToken) return false
-        controls.removeAt(index)
-        controlsChanged()
-        return true
-    }
-
-    fun dequeueHead(claim: ControlClaim): Boolean {
-        if (version != claim.version) return false
-        val index = selectRawIndex(claim.selection)
-        val item = controls.getOrNull(index) ?: return false
-        if (index != claim.index || item.rawToken != claim.rawToken) return false
-        if (item.control?.commandId != claim.control.commandId) return false
         controls.removeAt(index)
         controlsChanged()
         return true
@@ -256,7 +220,11 @@ public class InMemoryTurnStore(
         TurnLease(leaseId, deadline, leaseTtlMs)
     }
 
-    override suspend fun acquireParkedStopLease(agentId: AgentId, leaseId: TurnLeaseId): TurnLease? {
+    override suspend fun acquireParkedStopLease(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        expectedControlsVersion: Long?,
+    ): TurnLease? {
         require(leaseId.isParkedStopLease()) {
             "Parked stop leaseId must start with '$ParkedStopLeasePrefix', got '${leaseId.value}'."
         }
@@ -265,9 +233,14 @@ public class InMemoryTurnStore(
             if (liveState(agentId, now) != null) return@access null
             val existing = agents[agentId]
             if (existing != null &&
-                (existing.active != null || existing.retainedState != null ||
-                    existing.claim != null || existing.controls.isNotEmpty())
+                (existing.active != null || existing.retainedState != null || existing.claim != null)
             ) {
+                return@access null
+            }
+            if (expectedControlsVersion != null) {
+                val actualVersion = existing?.version ?: 0L
+                if (actualVersion != expectedControlsVersion) return@access null
+            } else if (existing != null && existing.controls.isNotEmpty()) {
                 return@access null
             }
             val slot = existing ?: slotFor(agentId)
@@ -292,10 +265,14 @@ public class InMemoryTurnStore(
         TurnLease(leaseId, deadline, leaseTtlMs)
     }
 
-    override suspend fun finishTurnIfIdle(agentId: AgentId, leaseId: TurnLeaseId): Boolean = access {
+    override suspend fun finishTurnIfIdle(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        expectedControlsVersion: Long,
+    ): Boolean = access {
         requireRunningLease(agentId, leaseId)
         val slot = agents.getValue(agentId)
-        if (slot.controls.isNotEmpty()) return@access false
+        if (slot.version != expectedControlsVersion) return@access false
         slot.active = null
         disarm(agentId, slot)
         slot.states.publish(TurnState.NotActive)
@@ -550,20 +527,6 @@ public class InMemoryTurnStore(
             val expired = expirations.remove()
             admissions.remove(expired.key, expired)
         }
-    }
-
-    override suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean = access {
-        requireRunningLease(agentId, leaseId)
-        agents.getValue(agentId).dequeueHead(claim)
-    }
-
-    override suspend fun peekHeadEntry(
-        agentId: AgentId,
-        leaseId: TurnLeaseId,
-        selection: ControlSelection,
-    ): PeekedControlEntry? = access {
-        requireRunningLease(agentId, leaseId)
-        agents.getValue(agentId).peekHeadEntry(selection)
     }
 
     override suspend fun ackControl(

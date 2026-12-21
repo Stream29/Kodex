@@ -22,6 +22,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
@@ -47,10 +48,8 @@ import io.github.stream29.kodex.agentstorage.contract.getPendingToolsAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
-import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.PeekedControlEntry
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -120,10 +119,6 @@ internal class ControlsMirror(
 
     fun currentOrNull(): RawControlsSnapshot? = snapshots.value
 
-    suspend fun peekHead(
-        selection: ControlSelection = ControlSelection.Head,
-    ): PeekedControlEntry? = store.peekHeadEntry(agentId, leaseId, selection)
-
     suspend fun ackControl(rawToken: String, expectedVersion: Long? = null, expectedIndex: Int? = null): Boolean {
         val acked = store.ackControl(agentId, leaseId, rawToken, expectedVersion, expectedIndex)
         refresh()
@@ -175,6 +170,7 @@ internal suspend fun KodexAgentStorage.hasValidPreemptingHead(
     for (command in commands) {
         if (command.targetEpoch != null && command.targetEpoch != frontier.revertClock) continue
         when (command) {
+            is TurnControl.ProgressNote -> continue
             is TurnControl.AwaitTimeout -> if ((command.anchor as? AwaitTimeoutAnchor.Acp)?.matches(frontier, promptSeq) == true) return true
             is TurnControl.Steer -> {
                 if (command.sourceEventId in committed) continue
@@ -553,6 +549,66 @@ internal class RuntimeProviderHost(
         replayThrough: Long?,
     ): Long = commitStrict(expected, commits, replayThrough, cleanup = false, pendingDrafts = pendingDrafts, protectCommit = true)
 
+    suspend fun commitFailureBatch(
+        expected: MainTrackFrontier,
+        commits: List<AgentCommit>,
+        sourceEventIds: Map<Int, String>,
+        cleanup: Boolean,
+        allowStoppedTurn: Boolean = false,
+    ): Long = commitStrict(
+        expected = expected,
+        commits = commits,
+        replayThrough = null,
+        cleanup = cleanup,
+        writeLeaseId = if (allowStoppedTurn) null else leaseId.value,
+        explicitSourceEventIds = sourceEventIds,
+    )
+
+    suspend fun commitProgressNote(command: TurnControl.ProgressNote): Long = writes.withLock {
+        persistProgressNoteLocked(command)
+    }
+
+    override suspend fun drainDeferredProgressNotes() {
+        writes.withLock {
+            while (true) {
+                val current = ownedFrontier()
+                val snapshot = controls.refresh()
+                val candidate = snapshot.entries.firstNotNullOfOrNull { raw ->
+                    val valid = raw as? QueuedControlEntry.Valid ?: return@firstNotNullOfOrNull null
+                    val note = valid.control as? TurnControl.ProgressNote ?: return@firstNotNullOfOrNull null
+                    valid to note
+                } ?: return
+                val (entry, note) = candidate
+                if (note.targetEpoch != current.revertClock) {
+                    controls.ackExact(entry, snapshot.version) {}
+                    continue
+                }
+                persistProgressNoteLocked(note, current)
+                controls.ackExact(entry, snapshot.version) {}
+            }
+        }
+    }
+
+    private suspend fun persistProgressNoteLocked(
+        command: TurnControl.ProgressNote,
+        frontier: MainTrackFrontier? = null,
+    ): Long {
+        val current = frontier ?: ownedFrontier()
+        if (command.targetEpoch != current.revertClock) {
+            throw RevertClockMismatchException(command.targetEpoch, current.revertClock)
+        }
+        val commitIndex = mutableStorage.appendProgressNoteIfAt(
+            expectedRevertClock = current.revertClock,
+            expectedTurnClock = turnClock,
+            message = command.message,
+            sourceEventId = "control:${command.commandId}",
+            timestamp = clock.now(),
+            verifyLease = { runBlocking { withTimeout(2_000) { ownState() } } },
+        )
+        onCommit(current.revertClock, commitIndex, listOf(IndexEvent.NoSteer.ProgressNote(command.message)))
+        return commitIndex
+    }
+
     private suspend fun commitStrict(
         expected: MainTrackFrontier,
         commits: List<AgentCommit>,
@@ -562,6 +618,7 @@ internal class RuntimeProviderHost(
         protectCommit: Boolean = false,
         writeLeaseId: String? = leaseId.value,
         expectedPending: List<PendingRecord>? = null,
+        explicitSourceEventIds: Map<Int, String> = emptyMap(),
     ): Long {
         require((replayThrough == null && expectedPending == null) || !cleanup) {
             "Cleanup host does not permit replay-fenced or pending-fenced commits."
@@ -574,11 +631,16 @@ internal class RuntimeProviderHost(
             if (expected != actual) {
                 throw MainTrackFrontierMismatchException(expected.turnClock, expected.mainTrackIndex, actual)
             }
-            val sourceEventIds = if (cleanup && commits.lastOrNull()?.commitType == CommitType.CompletedFailure) {
-                mapOf(commits.lastIndex to expected.failureReceipt)
-            } else commitSource?.let { (id, matches) ->
-                commits.indexOfFirst(matches).takeIf { it >= 0 }?.let { mapOf(it to id) }
-            }.orEmpty()
+            val sourceEventIds = buildMap {
+                putAll(explicitSourceEventIds)
+                if (cleanup && commits.lastOrNull()?.commitType == CommitType.CompletedFailure) {
+                    putIfAbsent(commits.lastIndex, expected.failureReceipt)
+                } else if (isEmpty()) {
+                    commitSource?.let { (id, matches) ->
+                        commits.indexOfFirst(matches).takeIf { it >= 0 }?.let { put(it, id) }
+                    }
+                }
+            }
             suspend fun persist() = mutableStorage.commitIfAt(
                 revertClock = expected.revertClock,
                 turnClock = expected.turnClock,

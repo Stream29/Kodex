@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.PageContinuation
@@ -37,9 +36,6 @@ internal fun HistoryRowKey.toPositionOrNull(): HistoryPosition? =
 
 internal fun Row.isBefore(other: Row): Boolean = position < other.position
 
-internal fun HistoryRowKey.isAfter(other: HistoryRowKey): Boolean =
-    commitIndex > other.commitIndex || (commitIndex == other.commitIndex && partIndex > other.partIndex)
-
 internal val UnitRow.rowKey: HistoryRowKey
     get() = when (this) {
         is UnitRow.Stable -> HistoryRowKey(row.commitIndex, row.partIndex)
@@ -64,7 +60,7 @@ internal val UnitRow.isWork: Boolean
     get() = this is UnitRow.Stable && row.commit.commitType in CommitType.WorkCommitTypes
 
 internal val UnitRow.isProgressNote: Boolean
-    get() = this is UnitRow.ProgressNote || (this is UnitRow.Stable && row.commit is IndexEvent.NoSteer.ProgressNote)
+    get() = this is UnitRow.ProgressNote
 
 internal val UnitRow.isOpenSpanMember: Boolean
     get() = isWork || isProgressNote

@@ -152,7 +152,13 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
             targetCodec = codec,
             commitPreparation = SwitchCommitPreparation { _, _, _, _ ->
                 // Simulate concurrent non-main-track append advancing head past replayThrough.
-                storage.appendMessageCommit("concurrent progress", OracleTimestamp)
+                storage.appendProgressNoteIfAt(
+                    frozenFrontier.revertClock,
+                    frozenFrontier.turnClock,
+                    "concurrent progress",
+                    "control:concurrent-progress",
+                    OracleTimestamp,
+                )
                 SwitchCommitPreparationResult.Ready { outcomeUnknown -> compensations += outcomeUnknown }
             },
             frozenPending = frozenPending,

@@ -17,9 +17,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
-import io.github.stream29.kodex.agentturn.contract.ControlClaim
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
-import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
@@ -31,7 +29,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
 import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
-import io.github.stream29.kodex.agentturn.test.toDequeueCandidate
 import io.github.stream29.kodex.openai.ContentItem
 import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineStart
@@ -103,20 +100,18 @@ val inMemoryTurnStoreTest by testSuite(
         }
     }
 
-    test("dequeue checks lease, selected command and version; only one contender wins") {
-        InMemoryTurnStore().use { TurnStoreContractTests.testDequeueCas(it) }
+    test("versioned arbitrary-index ack checks lease, token, index and version; only one contender wins") {
+        InMemoryTurnStore().use { TurnStoreContractTests.testVersionedAckCas(it) }
     }
 
-    test("Resume bypasses a leading Steer prefix but cannot cross a blocking control") {
-        InMemoryTurnStore().use { TurnStoreContractTests.testResumeBehindSteers(it) }
-    }
-
-    test("Resume bypasses AwaitTimeout followed by Steer") {
-        assertResumeBypassesMixedPrefix(awaitTimeoutFirst = true)
-    }
-
-    test("Resume bypasses Steer followed by AwaitTimeout") {
-        assertResumeBypassesMixedPrefix(awaitTimeoutFirst = false)
+    test("version-fenced finishTurnIfIdle parks deferred controls without watchdog/wakeup and parked stop honors expectedControlsVersion") {
+        val clock = FakeClock()
+        val wakes = mutableListOf<AgentId>()
+        InMemoryTurnStore(nowMs = clock::now, onWakeup = { wakes += it }).use { store ->
+            TurnStoreContractTests.testVersionFencedIdleParkAndParkedStop(store, clock::advance) {
+                wakes.toList().also { wakes.clear() }
+            }
+        }
     }
 
     test("Stop parks the FIFO without moving or restoring commands") {
@@ -244,8 +239,12 @@ val inMemoryTurnStoreTest by testSuite(
             assertTrue(store.wakeWatchdogWorkIfClaimed(queuedOnly))
 
             val cleanup = store.startTurn(agent, TurnLeaseId("cleanup")).leaseId
-            repeat(3) { assertTrue(store.dequeueHead(agent, cleanup, assertNotNull(store.peekHeadEntry(agent, cleanup)).toDequeueCandidate())) }
-            assertTrue(store.finishTurnIfIdle(agent, cleanup))
+            repeat(3) {
+                val snap = store.listRawControlsWithVersion(agent)
+                val head = assertIs<QueuedControlEntry.Valid>(snap.entries.first())
+                assertTrue(store.ackControl(agent, cleanup, head.rawToken, snap.version, head.index))
+            }
+            assertTrue(store.finishTurnIfIdle(agent, cleanup, store.listRawControlsWithVersion(agent).version))
             assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, command))
             assertEquals(5, wakes.size, "a deduplicated retry does not wake an empty queue")
         }
@@ -287,28 +286,4 @@ val inMemoryTurnStoreTest by testSuite(
         }
     }
 
-}
-
-private suspend fun assertResumeBypassesMixedPrefix(awaitTimeoutFirst: Boolean) {
-    InMemoryTurnStore().use { store ->
-        val agent = AgentId(1)
-        val lease = store.startTurn(agent, TurnLeaseId("mixed-prefix")).leaseId
-        val timeout = TurnControl.AwaitTimeout("timeout", RevertClock(1L), AwaitTimeoutAnchor.Builtin(1, "call-1"))
-        val steer = TurnControl.Steer(
-            commandId = "steer",
-            events = listOf(StableUserMessage(content = listOf(ContentItem.InputText("steer")))),
-        )
-        val prefix = if (awaitTimeoutFirst) listOf(timeout, steer) else listOf(steer, timeout)
-        val resume = TurnControl.Resume("resume")
-        val queue = prefix + resume
-        for (control in queue) assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, control))
-
-        val head = assertNotNull(store.peekHeadEntry(agent, lease)).toDequeueCandidate()
-        assertEquals(prefix.first(), head.control)
-        val bypass = assertNotNull(store.peekHeadEntry(agent, lease, ControlSelection.ResumeBehindSteers)).toDequeueCandidate()
-        assertEquals(resume, bypass.control)
-        assertEquals(queue, store.listControlsWithVersion(agent).commands)
-        assertTrue(store.dequeueHead(agent, lease, bypass))
-        assertEquals(prefix, store.listControlsWithVersion(agent).commands)
-    }
 }

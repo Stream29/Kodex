@@ -1028,6 +1028,12 @@ public class AcpLlmProvider internal constructor(
             retirePendingTools(
                 "Tool call did not complete before ACP turn ended (stopReason=$stopReason).",
             )
+            if (part == Part.Reasoning) {
+                flush(finalMessage = false)
+            }
+            outputWriteMutex.withLock {
+                host.drainDeferredProgressNotes()
+            }
             var hasFinalText = part == Part.Message && text.isNotBlank()
             val pending = pendingAlert
             val segmentAlert = when {
@@ -1267,6 +1273,11 @@ public class AcpLlmProvider internal constructor(
             if (completed != null) hasPromptProgress = true
             toolCalls.remove(callId)
             settledToolCalls.add(callId)
+            if (toolCalls.isEmpty()) {
+                outputWriteMutex.withLock {
+                    host.drainDeferredProgressNotes()
+                }
+            }
         }
 
         private suspend fun retirePendingTools(
@@ -1284,6 +1295,12 @@ public class AcpLlmProvider internal constructor(
                 }
                 if (interruptedBy == null) settle() else interruptedBy.suppressCleanup { settle() }
             }
+            suspend fun drainNotes() {
+                outputWriteMutex.withLock {
+                    host.drainDeferredProgressNotes()
+                }
+            }
+            if (interruptedBy == null) drainNotes() else interruptedBy.suppressCleanup { drainNotes() }
         }
 
         private fun observedConfigPatch(): SettingsPatch? {

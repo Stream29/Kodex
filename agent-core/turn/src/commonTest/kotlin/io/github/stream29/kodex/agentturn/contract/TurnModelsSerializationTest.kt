@@ -74,6 +74,11 @@ val turnModelsSerializationTest by testSuite {
             ),
             TurnControl.Resume(commandId = "cmd-resume", targetEpoch = null),
             TurnControl.Resume(commandId = "cmd-resume-ep", targetEpoch = RevertClock(4L)),
+            TurnControl.ProgressNote(
+                commandId = "cmd-progress",
+                targetEpoch = RevertClock(9_007_199_254_740_993L),
+                message = "Step 1 complete",
+            ),
         )
 
         for (control in controls) {
@@ -103,6 +108,27 @@ val turnModelsSerializationTest by testSuite {
 
         val wakeupJson = TurnControlJson.encodeToString(TurnWakeupEvent.serializer(), TurnWakeupEvent(AgentId(1)))
         assertFalse(wakeupJson.contains("traceparent"))
+
+        val note = TurnControl.ProgressNote(
+            commandId = "pn-1",
+            targetEpoch = RevertClock(5L),
+            message = "built",
+            traceparent = parent,
+            enqueuedAtEpochMs = 456L,
+        )
+        val noteJson = TurnControlJson.encodeToString(TurnControl.serializer(), note)
+        assertTrue(noteJson.contains("\"type\":\"progress_note\""), noteJson)
+        assertEquals(note, TurnControlJson.decodeFromString(TurnControl.serializer(), noteJson))
+        assertEquals(
+            note.copy(traceparent = null, enqueuedAtEpochMs = null).canonicalIdentity(),
+            note.canonicalIdentity(),
+        )
+        assertEquals(
+            note.copy(traceparent = "other", enqueuedAtEpochMs = 999L).canonicalIdentity(),
+            note.withQueueObservation("another", 1L).canonicalIdentity(),
+        )
+        assertNotEquals(note.canonicalIdentity(), note.copy(message = "different").canonicalIdentity())
+        assertNotEquals(note.canonicalIdentity(), note.copy(targetEpoch = RevertClock(6L)).canonicalIdentity())
     }
 
     test("timeout controls require a matching anchor and accept the initial epoch") {

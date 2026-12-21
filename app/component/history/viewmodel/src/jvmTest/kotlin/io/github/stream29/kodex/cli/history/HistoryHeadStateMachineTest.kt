@@ -29,6 +29,8 @@ import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryMessageEvent
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.NoticeHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemState
@@ -193,6 +195,76 @@ val historyHeadStateMachineTest by testSuite {
         seeds = historyHeadDefaultSeeds,
         closeSut = HistoryHeadSut::close,
     )
+
+    test("expanding sealed WorkGroup orders trailing work before progress notes and expands nested note work") {
+        withContext(Dispatchers.Default) {
+            val sut = createHistoryHeadSut()
+            try {
+                sut.storage.appendGroups(
+                    listOf(
+                        listOf(StableUserMessage(listOf(ContentItem.InputText("u0")))),
+                        listOf(StableFallbackJsonTool(callId = "w1", name = "tool", arguments = JsonObject(mapOf("k" to JsonPrimitive("1"))), result = JsonPrimitive("ok"))),
+                        listOf(IndexEvent.NoSteer.ProgressNote("step-1")),
+                        listOf(StableFallbackJsonTool(callId = "w2", name = "tool", arguments = JsonObject(mapOf("k" to JsonPrimitive("2"))), result = JsonPrimitive("ok"))),
+                        listOf(AssistantMessage.Final(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer)),
+                    ),
+                )
+                withTimeout(5.seconds) {
+                    sut.model.historyItems.first { it.size == 3 && it.peek(1) is WorkGroupHistoryItemViewModel }
+                }
+                val sealedGroup = sut.model.historyItems.value.peek(1) as WorkGroupHistoryItemViewModel
+                sealedGroup.expand()
+                val expandedGroup = withTimeout(5.seconds) {
+                    sealedGroup.state.first { it is WorkGroupHistoryItemState.Expanded } as WorkGroupHistoryItemState.Expanded
+                }
+                // Descending child order: trailing work (w2) first, then forward-folded ProgressNote (step-1).
+                assertEquals(2, expandedGroup.children.size)
+                assertTrue(expandedGroup.children[0] is ToolHistoryItemViewModel)
+                val nestedNote = assertNotNull(expandedGroup.children[1] as? ProgressNoteHistoryItemViewModel)
+                assertEquals("step-1", nestedNote.message)
+                assertEquals(1, nestedNote.workItemCount)
+                assertEquals(ProgressNoteHistoryItemState.Collapsed, nestedNote.state.value)
+
+                nestedNote.toggle()
+                val expandedNote = withTimeout(5.seconds) {
+                    nestedNote.state.first { it is ProgressNoteHistoryItemState.Expanded } as ProgressNoteHistoryItemState.Expanded
+                }
+                assertEquals(1, expandedNote.children.size)
+                assertTrue(expandedNote.children.single() is ToolHistoryItemViewModel)
+            } finally {
+                sut.close()
+            }
+        }
+    }
+
+    test("systemNotice ProgressNote renders as NoticeHistoryItemViewModel at depth 0 sealing prior work") {
+        withContext(Dispatchers.Default) {
+            val sut = createHistoryHeadSut()
+            try {
+                sut.storage.appendGroups(
+                    listOf(
+                        listOf(StableUserMessage(listOf(ContentItem.InputText("u0")))),
+                        listOf(StableFallbackJsonTool(callId = "w1", name = "tool", arguments = JsonObject(mapOf("k" to JsonPrimitive("1"))), result = JsonPrimitive("ok"))),
+                        listOf(IndexEvent.NoSteer.ProgressNote("History reverted.", systemNotice = true)),
+                    ),
+                )
+                val window = withTimeout(5.seconds) {
+                    sut.model.historyItems.first { it.size == 3 && it.peek(0) is NoticeHistoryItemViewModel }
+                }
+                val notice = assertNotNull(window.peek(0) as? NoticeHistoryItemViewModel)
+                assertEquals(0, window.nestingDepthAt(0))
+                val noticeEvent = assertNotNull(notice.event as? IndexEvent.NoSteer.ProgressNote)
+                assertTrue(noticeEvent.systemNotice)
+                assertEquals("History reverted.", noticeEvent.message)
+                val sealedGroup = assertNotNull(window.peek(1) as? WorkGroupHistoryItemViewModel)
+                assertEquals(1, sealedGroup.itemCount)
+                assertEquals(0, sealedGroup.progressNoteCount)
+                assertTrue(sealedGroup.state.value is WorkGroupHistoryItemState.Collapsed)
+            } finally {
+                sut.close()
+            }
+        }
+    }
 }
 
 private enum class InterleavedPattern {
@@ -250,7 +322,6 @@ private sealed interface RefRow {
         override val key: HistoryRowKey,
         val message: String,
         val workItemCount: Int,
-        val isOpen: Boolean,
     ) : RefRow {
         override val depth: Int = 1
     }
@@ -365,14 +436,10 @@ private class HistoryHeadReferenceModel {
         if (openParts.isNotEmpty()) {
             var openWorkCount = 0
             var openNoteCount = 0
-            var lastOpenNotePos: HistoryPosition? = null
-            for ((pos, commit) in openParts) {
+            for ((_, commit) in openParts) {
                 when (commit) {
                     is RefCommit.WorkTool -> openWorkCount++
-                    is RefCommit.ProgressNote -> {
-                        openNoteCount++
-                        lastOpenNotePos = pos
-                    }
+                    is RefCommit.ProgressNote -> openNoteCount++
                     else -> Unit
                 }
             }
@@ -383,42 +450,25 @@ private class HistoryHeadReferenceModel {
                     openNoteCount,
                     isOpen = true,
                 )
-                var pendingNoteKey: HistoryRowKey? = null
-                var pendingNoteMessage: String? = null
-                var pendingNoteWorkCount = 0
+                var pendingWorkBeforeNote = 0
+                val trailingWork = mutableListOf<Pair<HistoryRowKey, String>>()
                 for ((pos, commit) in openParts) {
                     val key = HistoryRowKey(pos.commitIndex, pos.partIndex)
                     when (commit) {
-                        is RefCommit.ProgressNote -> {
-                            if (pendingNoteKey != null) {
-                                ascending += RefRow.ProgressNote(
-                                    pendingNoteKey,
-                                    checkNotNull(pendingNoteMessage),
-                                    pendingNoteWorkCount,
-                                    isOpen = false,
-                                )
-                            }
-                            if (pos == lastOpenNotePos) {
-                                pendingNoteKey = null
-                                pendingNoteMessage = null
-                                pendingNoteWorkCount = 0
-                                ascending += RefRow.ProgressNote(key, commit.message, workItemCount = 0, isOpen = true)
-                            } else {
-                                pendingNoteKey = key
-                                pendingNoteMessage = commit.message
-                                pendingNoteWorkCount = 0
-                            }
-                        }
                         is RefCommit.WorkTool -> {
-                            if (pendingNoteKey != null) {
-                                pendingNoteWorkCount++
-                            } else {
-                                val depth = if (lastOpenNotePos != null && pos > lastOpenNotePos) 2 else 1
-                                ascending += RefRow.OpenTool(key, commit.callId, depth)
-                            }
+                            pendingWorkBeforeNote++
+                            trailingWork += key to commit.callId
+                        }
+                        is RefCommit.ProgressNote -> {
+                            ascending += RefRow.ProgressNote(key, commit.message, pendingWorkBeforeNote)
+                            pendingWorkBeforeNote = 0
+                            trailingWork.clear()
                         }
                         else -> Unit
                     }
+                }
+                for ((key, callId) in trailingWork) {
+                    ascending += RefRow.OpenTool(key, callId, depth = 1)
                 }
             }
         }

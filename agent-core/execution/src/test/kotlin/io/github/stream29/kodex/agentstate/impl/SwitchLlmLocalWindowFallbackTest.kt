@@ -197,13 +197,15 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         storage.appendTestCommits(testUserMessage("z".repeat(4096)))
         val (_, turn) = storage.beginTurn()
         val stamp = Instant.parse("2026-12-20T00:00:00Z")
-        val firstNote = storage.appendMessageCommit("first", stamp, turn.revertClock)
+        val firstNoteIdx = storage.appendProgressNoteIfAt(turn.revertClock, turn.turnClock, "first", "control:first", stamp)
+        val firstNote = storage.getFirstCommitsIn(firstNoteIdx..firstNoteIdx).single()
         val initialHandoff = CompactionPoint.Handoff(
             throughCommitIndex = firstNote.commitIndex,
             throughPartIndex = firstNote.partIndex,
             retainedItems = listOf(firstNote.commit as IndexEvent.NoSteer.ProgressNote),
         )
-        val driftedNote = storage.appendMessageCommit("second", stamp, turn.revertClock)
+        val driftedNoteIdx = storage.appendProgressNoteIfAt(turn.revertClock, turn.turnClock, "second", "control:second", stamp)
+        val driftedNote = storage.getFirstCommitsIn(driftedNoteIdx..driftedNoteIdx).single()
         var attempts = 0
         val committed = storage.commitRetainedView(listOf(initialHandoff, Resume()), firstNote.commitIndex, turn.revertClock) { batch, head ->
             attempts++

@@ -88,7 +88,7 @@ public actual suspend fun KodexAgentStorage.readHistory(
 internal val IndexedAgentCommit.key: Row get() = Row(commitIndex, partIndex)
 
 internal val AgentCommit.isProgressNote: Boolean
-    get() = this is IndexEvent.NoSteer.ProgressNote
+    get() = this is IndexEvent.NoSteer.ProgressNote && !systemNotice
 
 internal val AgentCommit.isOuterAnchor: Boolean
     get() = this is IndexCommit && !isProgressNote
@@ -183,25 +183,36 @@ internal fun afterPositionUpTo(
     return positionSpanOrNull(first, lastInclusive)
 }
 
-internal data class ProgressNoteSpan(val row: IndexedAgentCommit, val interval: PositionSpan?)
+internal fun PositionSpan.intersect(other: PositionSpan): PositionSpan? =
+    positionSpanOrNull(maxOf(firstInclusive, other.firstInclusive), minOf(lastInclusive, other.lastInclusive))
+
+internal data class ProgressNoteSpan(
+    val row: IndexedAgentCommit,
+    val interval: PositionSpan?,
+    val prevBoundaryTime: Instant?,
+)
 
 internal fun progressNoteSpans(
     notes: List<IndexedAgentCommit>,
-    endInclusive: HistoryPosition,
-): List<ProgressNoteSpan> =
-    notes.mapIndexed { position, row ->
-        val nextNote = notes.getOrNull(position + 1)
-        val interval = if (nextNote != null) {
-            strictBetween(row.position, nextNote.position)
-        } else {
-            afterPositionUpTo(row.position, endInclusive)
+    startBoundaryPos: HistoryPosition?,
+    startBoundaryTime: Instant?,
+    clampTo: PositionSpan? = null,
+): List<ProgressNoteSpan> {
+    var prevPos = startBoundaryPos
+    var prevTime = startBoundaryTime
+    return notes.map { row ->
+        val rawInterval = strictBetween(prevPos, row.position)
+        val interval = if (clampTo != null) rawInterval?.intersect(clampTo) else rawInterval
+        ProgressNoteSpan(row, interval, prevTime).also {
+            prevPos = row.position
+            prevTime = row.createdAt
         }
-        ProgressNoteSpan(row, interval)
     }
+}
 
 internal fun List<ProgressNoteSpan>.toProgressNoteRows(summaries: List<WorkIntervalSummary>): List<UnitRow.ProgressNote> {
     val remaining = summaries.iterator()
-    return map { (row, interval) ->
+    return map { (row, interval, prevBoundaryTime) ->
         val summary = interval?.let { remaining.next() }
         val first = summary?.firstPosition
         val last = summary?.lastPosition
@@ -212,41 +223,54 @@ internal fun List<ProgressNoteSpan>.toProgressNoteRows(summaries: List<WorkInter
             row = row,
             workPositionRange = workRange,
             itemCount = summary?.itemCount ?: 0,
-            elapsed = if (workRange != null) elapsedBetween(row.createdAt, summary?.lastCreatedAt) else Duration.ZERO,
+            elapsed = if (workRange != null) elapsedBetween(prevBoundaryTime, row.createdAt) else Duration.ZERO,
         )
     }.also { check(!remaining.hasNext()) }
 }
 
+private data class GroupReadWithSpans(
+    val group: AgentHistoryResult.Group,
+    val noteSpans: List<ProgressNoteSpan>,
+)
+
 private suspend fun KodexAgentStorage.readGroup(
     head: TimelineHead, span: PositionSpan, loadedWork: List<IndexedAgentCommit>? = null,
-): AgentHistoryResult.Group {
+): AgentHistoryResult.Group = readGroupWithSpans(head, span, loadedWork).group
+
+private suspend fun KodexAgentStorage.readGroupWithSpans(
+    head: TimelineHead, span: PositionSpan, loadedWork: List<IndexedAgentCommit>? = null,
+): GroupReadWithSpans {
     val clock = head.revertClock
     val notes = getFirstHistoryCommitsIn(span, HistoryProjectionScope.ProgressNotes, expectedRevertClock = clock)
-    val leadingSpan = when (val firstNote = notes.firstOrNull()) {
+    val trailingSpan = when (val lastNote = notes.lastOrNull()) {
         null -> span
-        else -> firstNote.position.previousPositionOrNull()?.let { end -> positionSpanOrNull(span.firstInclusive, end) }
+        else -> afterPositionUpTo(lastNote.position, span.lastInclusive)
     }
-    val leading = when {
-        leadingSpan == null -> emptyList()
-        loadedWork != null -> loadedWork.filter { it.position in leadingSpan }
-        else -> getFirstHistoryCommitsIn(leadingSpan, HistoryProjectionScope.WorkItems, expectedRevertClock = clock)
+    val trailing = when {
+        trailingSpan == null -> emptyList()
+        loadedWork != null -> loadedWork.filter { it.position in trailingSpan }
+        else -> getFirstHistoryCommitsIn(trailingSpan, HistoryProjectionScope.WorkItems, expectedRevertClock = clock)
     }
-    val previous = if (leading.isNotEmpty()) {
+    val leftBoundary = if (notes.isNotEmpty() || trailing.isNotEmpty()) {
         span.firstInclusive.previousPositionOrNull()?.let { prevEnd ->
             getLastHistoryCommitsIn(
                 PositionSpan(HistoryStartPosition, prevEnd),
                 HistoryProjectionScope.IndexCommits,
                 limit = 1,
                 expectedRevertClock = clock,
-            ).lastOrNull()?.createdAt
+            ).lastOrNull()
         }
     } else null
+    val previous = notes.lastOrNull()?.createdAt ?: leftBoundary?.createdAt
     var time = previous
-    val items = leading.map { row -> WorkItem(row, elapsedBetween(time, row.createdAt)).also { time = row.createdAt } }
-    val spans = progressNoteSpans(notes, span.lastInclusive)
+    val items = trailing.map { row -> WorkItem(row, elapsedBetween(time, row.createdAt)).also { time = row.createdAt } }
+    val spans = progressNoteSpans(notes, leftBoundary?.position, leftBoundary?.createdAt, clampTo = span)
     val intervals = spans.mapNotNull { it.interval }
     val summaries = if (intervals.isEmpty()) emptyList() else summarizeWorkIntervals(intervals, expectedRevertClock = clock)
-    return AgentHistoryResult.Group(head, items, previous, spans.toProgressNoteRows(summaries))
+    return GroupReadWithSpans(
+        AgentHistoryResult.Group(head, items, previous, spans.toProgressNoteRows(summaries)),
+        spans,
+    )
 }
 
 public actual fun ExpandableToolCommit.acpHistoryCallId(): String? = when (this) {
@@ -289,15 +313,15 @@ internal suspend fun KodexAgentStorage.expandedGroups(
         val matchedByTarget = group.anchorPosition in targetAnchors
         if (!matchedByCall && !matchedByTarget) return@mapNotNull null
         if (!seenAnchors.add(group.anchorPosition)) return@mapNotNull null
-        val result = readGroup(head, span, rows)
+        val (result, noteSpans) = readGroupWithSpans(head, span, rows)
         val expandedNotes = if (rows == null || !matchedByCall) emptyList() else {
-            result.progressNotes.mapNotNull { note ->
+            result.progressNotes.zip(noteSpans).mapNotNull { (note, noteSpan) ->
                 val noteRange = note.workPositionRange ?: return@mapNotNull null
                 val noteRows = rows.filter { it.position in noteRange }
                 if (noteRows.none { (it.commit as? ExpandableToolCommit)?.acpHistoryCallId() in wanted }) {
                     return@mapNotNull null
                 }
-                var time: Instant? = note.row.createdAt
+                var time: Instant? = noteSpan.prevBoundaryTime
                 val noteItems = noteRows.map { row ->
                     WorkItem(row, elapsedBetween(time, row.createdAt)).also { time = row.createdAt }
                 }
@@ -305,6 +329,53 @@ internal suspend fun KodexAgentStorage.expandedGroups(
             }
         }
         ExpandedGroup(group.anchorPosition, result, expandedNotes)
+    }
+}
+
+internal suspend fun KodexAgentStorage.expandedTopLevelProgressNotes(
+    head: TimelineHead,
+    items: List<UnitRow>,
+    ids: List<String>,
+    notePrevBoundaryTimes: Map<Row, Instant?>,
+): List<ExpandedProgressNote> {
+    if (ids.isEmpty()) return emptyList()
+    val notes = items.filterIsInstance<UnitRow.ProgressNote>().filter { it.workPositionRange != null && it.itemCount > 0 }
+    if (notes.isEmpty()) return emptyList()
+    val wanted = ids.toSet()
+    val span = PositionSpan(
+        checkNotNull(notes.last().workPositionRange).firstInclusive,
+        checkNotNull(notes.first().workPositionRange).lastInclusive,
+    )
+    val work = getFirstHistoryCommitsIn(span, HistoryProjectionScope.WorkItems, expectedRevertClock = head.revertClock)
+    if (work.isEmpty()) return emptyList()
+    var end = work.size
+    return notes.mapNotNull { note ->
+        val noteRange = checkNotNull(note.workPositionRange)
+        while (end > 0 && work[end - 1].position > noteRange.lastInclusive) end--
+        var first = end
+        while (first > 0 && work[first - 1].position >= noteRange.firstInclusive) first--
+        val noteRows = work.subList(first, end)
+        end = first
+        if (noteRows.none { (it.commit as? ExpandableToolCommit)?.acpHistoryCallId() in wanted }) {
+            return@mapNotNull null
+        }
+        val prevTime = if (note.row.key in notePrevBoundaryTimes) {
+            notePrevBoundaryTimes[note.row.key]
+        } else {
+            noteRange.firstInclusive.previousPositionOrNull()?.let { prevEnd ->
+                getLastHistoryCommitsIn(
+                    PositionSpan(HistoryStartPosition, prevEnd),
+                    HistoryProjectionScope.IndexCommits,
+                    limit = 1,
+                    expectedRevertClock = head.revertClock,
+                ).lastOrNull()?.createdAt
+            }
+        }
+        var time: Instant? = prevTime
+        val noteItems = noteRows.map { row ->
+            WorkItem(row, elapsedBetween(time, row.createdAt)).also { time = row.createdAt }
+        }
+        ExpandedProgressNote(note.row.key, noteItems)
     }
 }
 

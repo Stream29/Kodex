@@ -99,6 +99,7 @@ public actual fun HistoryEventContent(
             is CompactionPoint.Native, is CompactionPoint.Handoff, is CompactionPoint.Pruned, is CompactionPoint.Repaired -> ContextCompactionEvent(summary = null)
             is CompactionPoint.Summary -> ContextCompactionEvent(summary = summary)
             is IndexEvent.Steer.TurnAborted -> renderTurnStatus()
+            is IndexEvent.NoSteer.ProgressNote -> renderer.Heading(message, TextStyle.Dim)
             is IndexEvent.NoSteer.FailureNotice -> renderer.Alert("Execution error", isError = true) {
                 renderer.RecordedError(message, TextStyle.Normal)
             }

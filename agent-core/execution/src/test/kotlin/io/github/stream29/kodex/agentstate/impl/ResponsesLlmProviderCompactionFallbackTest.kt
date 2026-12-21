@@ -49,10 +49,13 @@ val responsesLlmProviderCompactionFallbackTest by testSuite(compartment = { Test
             testUserMessage("oversized-user-" + "u".repeat(1200)),
             testCompletedTool(testFunctionCall("scan", "call-1"), "t".repeat(400)),
         )
-        storage.appendMessageCommit(
+        val frontier = storage.currentMainTrackFrontier()
+        storage.appendProgressNoteIfAt(
+            frontier.revertClock,
+            frontier.turnClock,
             "kept progress note",
+            "control:kept-note",
             Instant.parse("2026-12-20T01:00:00Z"),
-            storage.currentHead().revertClock,
         )
         val client = FallbackResponsesClient(
             onCompaction = { throw IllegalStateException("summary unavailable") },

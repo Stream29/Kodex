@@ -53,13 +53,13 @@ public data class WorkIntervalSummary(
 
 /** History-projection filters separating outer anchors, progress notes, work items, index commits, and work spans. */
 public enum class HistoryProjectionScope {
-    /** Outer sealing anchors `A = I - P` (all [CommitType.IndexCommitTypes] excluding [IndexEvent.NoSteer.ProgressNote]). */
+    /** Outer sealing anchors `A = I - P` (all [CommitType.IndexCommitTypes] excluding user [IndexEvent.NoSteer.ProgressNote]). */
     OuterAnchors,
 
-    /** Progress notes `P` ([IndexEvent.NoSteer.ProgressNote] only). */
+    /** User progress notes `P` ([IndexEvent.NoSteer.ProgressNote] with `systemNotice == false` only). */
     ProgressNotes,
 
-    /** Work-group contents `S = W ∪ P` ([CommitType.WorkCommitTypes] plus [IndexEvent.NoSteer.ProgressNote]). */
+    /** Work-group contents `S = W ∪ P` ([CommitType.WorkCommitTypes] plus user [IndexEvent.NoSteer.ProgressNote]). */
     WorkSpan,
 
     /** Work items `W` ([CommitType.WorkCommitTypes] only). */
@@ -78,9 +78,11 @@ public enum class HistoryProjectionScope {
         }
 
     public fun matches(commit: AgentCommit): Boolean = when (this) {
-        OuterAnchors -> commit.commitType in CommitType.IndexCommitTypes && commit !is IndexEvent.NoSteer.ProgressNote
-        ProgressNotes -> commit is IndexEvent.NoSteer.ProgressNote
-        WorkSpan -> commit.commitType in CommitType.WorkCommitTypes || commit is IndexEvent.NoSteer.ProgressNote
+        OuterAnchors -> commit.commitType in CommitType.IndexCommitTypes &&
+            !(commit is IndexEvent.NoSteer.ProgressNote && !commit.systemNotice)
+        ProgressNotes -> commit is IndexEvent.NoSteer.ProgressNote && !commit.systemNotice
+        WorkSpan -> commit.commitType in CommitType.WorkCommitTypes ||
+            (commit is IndexEvent.NoSteer.ProgressNote && !commit.systemNotice)
         WorkItems -> commit.commitType in CommitType.WorkCommitTypes
         IndexCommits -> commit.commitType in CommitType.IndexCommitTypes
     }
@@ -219,7 +221,7 @@ public interface KodexAgentStorage {
                 expectedRevertClock = expectedRevertClock,
             )
             val itemCount = span.count { it.commit.commitType in CommitType.WorkCommitTypes }
-            val progressNoteCount = span.count { it.commit is IndexEvent.NoSteer.ProgressNote }
+            val progressNoteCount = span.count { HistoryProjectionScope.ProgressNotes.matches(it.commit) }
             if (itemCount == 0 && progressNoteCount == 0) {
                 WorkIntervalSummary()
             } else {
@@ -334,6 +336,15 @@ private suspend fun KodexAgentStorage.readHistoryCommitsByScope(
     return (if (newest) collected.asReversed() else collected).flatten()
 }
 
+public data class DeferredProgressNote(
+    public val message: String,
+    public val sourceEventId: String,
+) {
+    init {
+        require(sourceEventId.isNotBlank()) { "DeferredProgressNote.sourceEventId must not be blank." }
+    }
+}
+
 public interface MutableKodexAgentStorage : KodexAgentStorage {
     public suspend fun beginTurn(
         expectedTurnClock: TurnClock? = null,
@@ -394,12 +405,15 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
     /**
      * Atomically settles a parked `AwaitPending` Stop at the exact `(epoch, pendingSnapshotIndex, expectedTurnClock)`
      * without advancing `turnClock`, excluding pending `AskUser` entries and completed positions.
+     * Any non-duplicate [deferredProgressNotes] are persisted in the same transaction between
+     * `Snapshot.PendingTools(emptyList())` and `TurnAborted` + `Completed.Failure`.
      * Returns the newly appended commit group index on match, or `null` if the target no longer matches.
      */
     public suspend fun settleParkedAwaitStopIfAt(
         epoch: RevertClock,
         pendingSnapshotIndex: Long,
         expectedTurnClock: TurnClock,
+        deferredProgressNotes: List<DeferredProgressNote> = emptyList(),
     ): Long?
 
     public suspend fun patchSettingsIfAt(
@@ -421,11 +435,21 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         verifyLease: (() -> Unit)? = null,
     ): TimelineHead
 
-    public suspend fun appendMessageCommit(
+    /**
+     * Atomically appends one user [IndexEvent.NoSteer.ProgressNote] fenced to
+     * `(expectedRevertClock, expectedTurnClock)` (without checking `stopped`, so both idle and
+     * active states share the same fence), deduplicated transactionally by [sourceEventId] without
+     * advancing [MainTrackCommitIndex]. Returns the existing `commit_index` on replay or the new
+     * `commit_index` on insert.
+     */
+    public suspend fun appendProgressNoteIfAt(
+        expectedRevertClock: RevertClock,
+        expectedTurnClock: TurnClock,
         message: String,
+        sourceEventId: String,
         timestamp: Instant = Clock.System.now(),
-        expectedRevertClock: RevertClock? = null,
-    ): IndexedAgentCommit
+        verifyLease: (() -> Unit)? = null,
+    ): Long
 
     public suspend fun createAskUser(
         questions: RequestUserInputArgs,

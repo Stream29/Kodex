@@ -6,6 +6,7 @@ import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
+import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
@@ -76,6 +77,7 @@ internal fun runtimeForTest(
     executionReconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
     tools: List<Tool> = emptyList(),
     spawnTerminalClient: SpawnTerminalClient = NoopSpawnTerminalClient,
+    turnNotificationCallbacks: TurnNotificationCallbacks? = null,
 ) = buildMasterAgentRuntime(
     storage = storage,
     dependencies = KodexAgentDependencies(
@@ -88,6 +90,7 @@ internal fun runtimeForTest(
     turnStore = store,
     acpBridgeRegistry = bridges,
     executionReconfigureHooks = executionReconfigureHooks,
+    turnNotificationCallbacks = turnNotificationCallbacks,
     responsesProvider = provider,
 )
 

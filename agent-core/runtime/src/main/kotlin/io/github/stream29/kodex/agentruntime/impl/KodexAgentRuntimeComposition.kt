@@ -87,7 +87,6 @@ import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationW
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuationWithIndex
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
-import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
@@ -102,7 +101,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.agentturn.contract.settlementMessage
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.agentturn.contract.candidateIndex
 import io.github.stream29.kodex.agentturn.contract.responsesPatchOrNull
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -264,10 +262,11 @@ private class ComposedRuntime(
                     // Watchdog sealed `stopped:<turnClock>` in PG to fence the expired worker before handing
                     // the Cancelling lease here; this handoff write is still fenced by Redis lease + PG frontier
                     // and deduplicated by `frontier.failureReceipt` in `failActiveTurn`.
-                    val cleanup = RuntimeProviderHost(storage, store, agentId, leaseId, frontier,
-                        currentCoroutineContext().job, ControlsMirror(store, agentId, leaseId), dependencies.clock,
-                        streamPublisher, streamSink, turnNotificationCallbacks).pendingCleanupHost(allowStoppedTurn = true)
-                    settleCancellation(cleanup, leaseId, reason, watchdogHandoff = true)
+                    val handoffControls = ControlsMirror(store, agentId, leaseId)
+                    val cleanupHost = RuntimeProviderHost(storage, store, agentId, leaseId, frontier,
+                        currentCoroutineContext().job, handoffControls, dependencies.clock,
+                        streamPublisher, streamSink, turnNotificationCallbacks)
+                    settleCancellation(cleanupHost, handoffControls, leaseId, reason, watchdogHandoff = true, allowStoppedTurn = true)
                 }
                 store.releaseAndWake(agentId, leaseId, stopSettled = true)
                 closePgTurnBestEffort(inherited.turnClock, leaseId)
@@ -281,40 +280,33 @@ private class ComposedRuntime(
         var ranTurn = false
         var failure: Throwable? = null
         val worker = async(start = CoroutineStart.LAZY) {
-            // Pre-filter stale in-flight pure-listener DynamicEventObserved wakeups before beginTurn
-            // so cancelled/stopped awaits neither invoke the provider nor advance turn_clock or write source_event_id.
-            var discardedStaleListener = false
+            // Fast path before beginTurn: silently drain pure ProgressNotes, stale ProgressNotes,
+            // corrupted entries, stale pure-listener wakeups, or park cleanly when only deferred
+            // ProgressNotes sit behind a PendingSpawnTerminalAwait — without advancing turn_clock
+            // or emitting Stopped / turn completion notifications.
+            var fastPathHandled = false
             while (true) {
-                val snapshot = store.listRawControlsWithVersion(agentId)
-                val entry = snapshot.entries.firstOrNull() as? QueuedControlEntry.Valid ?: break
-                val command = entry.control as? TurnControl.Steer ?: break
-                val preFrontier = storage.currentMainTrackFrontier()
-                if (command.targetEpoch != null && command.targetEpoch != preFrontier.revertClock) break
-                val observedEventId = command.pureListenerObservedEventIdOrNull(agentId) ?: break
-                val prePosition = storage.getStateAndPendingAt(preFrontier.revertClock, preFrontier.mainTrackIndex)
-                if (prePosition.pending.hasActiveBuiltinAwaitFor(observedEventId)) break
                 val live = store.getTurnState(agentId) as? TurnState.Active
                 if (live?.leaseId != leaseId) throw TurnOwnershipLost()
                 if (live.phase is TurnPhase.Cancelling) throw TurnStopRequested()
-                if (!store.ackControl(agentId, leaseId, entry.rawToken, expectedVersion = snapshot.version, expectedIndex = entry.index)) {
-                    continue
-                }
-                discardedStaleListener = true
-            }
-            if (discardedStaleListener) {
                 val preFrontier = storage.currentMainTrackFrontier()
-                val prePhase = storage.getStateAt(preFrontier.revertClock, preFrontier.mainTrackIndex)
-                if (prePhase.canPark || prePhase == AgentState.Empty) {
+                val prePosition = storage.getStateAndPendingAt(preFrontier.revertClock, preFrontier.mainTrackIndex)
+                val canSilentPark = prePosition.state.canPark || prePosition.state == AgentState.Empty
+                if (!canSilentPark) break
+                val snapshot = controls.refresh()
+                val selected = selectRunnable(prePosition.state, prePosition.pending, snapshot, preFrontier.revertClock)
+                if (selected == null) {
+                    if (!fastPathHandled && snapshot.entries.isEmpty()) break
                     val finished = withContext(NonCancellable) {
                         release.finishing = true
                         try {
-                            store.finishTurnIfIdle(agentId, leaseId).also { done ->
+                            store.finishTurnIfIdle(agentId, leaseId, snapshot.version).also { done ->
                                 release.released = done
                                 if (done) {
-                                    release.parked = prePhase is AgentState.AwaitPending || prePhase is AgentState.Completed.Failure
-                                    release.completedNotified = true
+                                    release.parked = prePosition.state is AgentState.AwaitPending ||
+                                        prePosition.state is AgentState.Completed.Failure
+                                    release.silentIdleExit = true
                                     closeStreamBestEffort(leaseId)
-                                    notifyTurnCompletedBestEffort(leaseId)
                                 }
                             }
                         } finally {
@@ -324,6 +316,56 @@ private class ComposedRuntime(
                     if (finished) {
                         onLeaseAcquired()
                         return@async
+                    }
+                    continue
+                }
+                when (val entry = selected.entry) {
+                    is QueuedControlEntry.Corrupted -> {
+                        logger.warn { "Isolating malformed control: ${entry.errorMessage}" }
+                        if (controls.ackControl(entry.rawToken, expectedVersion = snapshot.version, expectedIndex = selected.index)) {
+                            fastPathHandled = true
+                        }
+                        continue
+                    }
+                    is QueuedControlEntry.Valid -> {
+                        when (val command = entry.control) {
+                            is TurnControl.ProgressNote -> {
+                                if (command.targetEpoch != preFrontier.revertClock) {
+                                    controls.ackExact(entry, snapshot.version) {}
+                                    fastPathHandled = true
+                                    continue
+                                }
+                                if (prePosition.pending.any { it is PendingSpawnTerminalAwait }) break
+                                storage.appendProgressNoteIfAt(
+                                    expectedRevertClock = preFrontier.revertClock,
+                                    expectedTurnClock = preFrontier.turnClock,
+                                    message = command.message,
+                                    sourceEventId = "control:${command.commandId}",
+                                    timestamp = dependencies.clock.now(),
+                                    verifyLease = {
+                                        val verified = runBlocking { withTimeout(2_000) { store.getTurnState(agentId) } } as? TurnState.Active
+                                        if (verified?.leaseId != leaseId) throw TurnOwnershipLost()
+                                        if (verified.phase is TurnPhase.Cancelling) throw TurnStopRequested()
+                                    },
+                                )
+                                store.publishHead(agentId, storage.currentHead())
+                                controls.ackExact(entry, snapshot.version) {}
+                                fastPathHandled = true
+                                continue
+                            }
+                            is TurnControl.Steer -> {
+                                val validEpoch = command.targetEpoch == null || command.targetEpoch == preFrontier.revertClock
+                                val observedEventId = if (validEpoch) command.pureListenerObservedEventIdOrNull(agentId) else null
+                                if (observedEventId != null && !prePosition.pending.hasActiveBuiltinAwaitFor(observedEventId)) {
+                                    if (controls.ackControl(entry.rawToken, expectedVersion = snapshot.version, expectedIndex = selected.index)) {
+                                        fastPathHandled = true
+                                    }
+                                    continue
+                                }
+                                break
+                            }
+                            else -> break
+                        }
                     }
                 }
             }
@@ -474,8 +516,8 @@ private class ComposedRuntime(
                                                 val host = RuntimeProviderHost(
                                                     storage, store, agentId, leaseId, frontier, worker, controls,
                                                     dependencies.clock, streamPublisher, streamSink, turnNotificationCallbacks,
-                                                ).pendingCleanupHost()
-                                                settleCancellation(host, leaseId, cancelling.reason)
+                                                )
+                                                settleCancellation(host, controls, leaseId, cancelling.reason)
                                             }
                                         } catch (e: Throwable) {
                                             cleanupFailure = e
@@ -504,10 +546,10 @@ private class ComposedRuntime(
                                         val host = RuntimeProviderHost(
                                                     storage, store, agentId, leaseId, frontier, worker, controls,
                                                     dependencies.clock, streamPublisher, streamSink, turnNotificationCallbacks,
-                                                ).pendingCleanupHost()
+                                                )
                                                 failActiveTurn(
-                                                    host, leaseId, leaseId.value, "turn", "EXECUTION_FAILED",
-                                                    terminalFailure.failureMessage(),
+                                                    host, controls, leaseId, leaseId.value, "turn", "EXECUTION_FAILED",
+                                                    terminalFailure.failureMessage(), cleanup = true,
                                                 )
                                                 settledOwnError = true
                                     }
@@ -550,12 +592,12 @@ private class ComposedRuntime(
                                                         val host = RuntimeProviderHost(
                                                             storage, store, agentId, leaseId, frontier, worker, controls,
                                                             dependencies.clock, streamPublisher, streamSink, turnNotificationCallbacks,
-                                                        ).pendingCleanupHost()
+                                                        )
                                                         val cancelledTurn = store.getTurnState(agentId) as? TurnState.Active
                                                         if (cancelledTurn?.leaseId != leaseId) throw TurnOwnershipLost()
                                                         val requested = cancelledTurn.phase as? TurnPhase.Cancelling
                                                             ?: throw TurnOwnershipLost()
-                                                        settleCancellation(host, leaseId, requested.reason)
+                                                        settleCancellation(host, controls, leaseId, requested.reason)
                                                     }
                                                     store.releaseAndWake(agentId, leaseId, stopSettled = true)
                                                     release.released = true
@@ -583,7 +625,7 @@ private class ComposedRuntime(
                     if (primary == null) throw cleanup
                     if (primary !== cleanup) primary.addSuppressed(cleanup)
                 } finally {
-                    if (!release.completedNotified) {
+                    if (!release.completedNotified && !release.silentIdleExit) {
                         closeStreamBestEffort(leaseId)
                         notifyTurnTerminatedBestEffort(leaseId)
                     }
@@ -647,6 +689,7 @@ private class ComposedRuntime(
         var released = false
         var parked = false
         var completedNotified = false
+        var silentIdleExit = false
         var wakeEvenIfIdle = false
     }
 
@@ -677,24 +720,54 @@ private class ComposedRuntime(
     }
 
     private suspend fun failActiveTurn(
-        host: ProviderHost,
+        host: RuntimeProviderHost,
+        controls: ControlsMirror,
         leaseId: TurnLeaseId,
         commandId: String,
         kind: String,
         code: String,
         message: String,
+        cleanup: Boolean,
+        allowStoppedTurn: Boolean = false,
         handoff: Boolean = false,
         abortReason: TurnAbortReason? = null,
     ) {
-        val frontier = host.currentFrontier()
+        val frontier = if (cleanup) host.pendingCleanupHost(allowStoppedTurn).currentFrontier() else host.currentFrontier()
+        val snapshot = controls.refresh()
+        val currentEpochNoteEntries = snapshot.entries.mapNotNull { raw ->
+            val valid = raw as? QueuedControlEntry.Valid ?: return@mapNotNull null
+            val note = valid.control as? TurnControl.ProgressNote ?: return@mapNotNull null
+            if (note.targetEpoch == frontier.revertClock) valid to note else null
+        }
+        val noteReceiptIds = currentEpochNoteEntries.mapTo(mutableSetOf()) { "control:${it.second.commandId}" }
+        val committedIds = storage.findCommittedSourceEventIds(
+            noteReceiptIds + frontier.failureReceipt,
+            frontier.revertClock,
+        )
         // Stop and terminal-failure cleanup can both restart after PG commit but before release.
-        if (frontier.failureReceipt in storage.findCommittedSourceEventIds(
-                setOf(frontier.failureReceipt), frontier.revertClock,
-            )
-        ) {
+        if (frontier.failureReceipt in committedIds) {
+            for ((entry, note) in currentEpochNoteEntries) {
+                if ("control:${note.commandId}" in committedIds) {
+                    runCatching {
+                        val latest = controls.current()
+                        val match = latest.entries.firstOrNull {
+                            it is QueuedControlEntry.Valid && it.rawToken == entry.rawToken
+                        } as? QueuedControlEntry.Valid
+                        if (match != null) controls.ackExact(match, latest.version) {}
+                    }.onFailure { failure ->
+                        if (failure is CancellationException) throw failure
+                        logger.warn(failure) {
+                            "Could not ack already-committed ProgressNote ${note.commandId} during failure recovery."
+                        }
+                    }
+                }
+            }
             republishRecoveredHead()
             return
         }
+        val notesToFlush = currentEpochNoteEntries
+            .distinctBy { it.second.commandId }
+            .filterNot { "control:${it.second.commandId}" in committedIds }
         val pending = storage.getStateAndPendingAt(frontier.revertClock, frontier.mainTrackIndex).pending
         val failedToolCommits = pending.mapNotNull {
             it.toFailedCommitOrNull("tool execution interrupted before completion")
@@ -702,15 +775,41 @@ private class ComposedRuntime(
         val active = if (handoff) storage.getSettingsAtOrNull(frontier.mainTrackIndex)?.let {
             storage.activeAcpContinuationWithIndex(it, frontier)
         } else null
+        val sourceEventIds = LinkedHashMap<Int, String>()
         val commits = buildList {
             addAll(failedToolCommits)
             if (pending.isNotEmpty()) add(Snapshot.PendingTools(emptyList()))
+            for ((_, note) in notesToFlush) {
+                sourceEventIds[size] = "control:${note.commandId}"
+                add(IndexEvent.NoSteer.ProgressNote(note.message))
+            }
             if (active != null) add(Continuation.Invalid("cancel_unfenced", frontier.mainTrackIndex))
             if (abortReason != null) add(IndexEvent.Steer.TurnAborted(abortReason, message))
             else add(IndexEvent.NoSteer.FailureNotice(message))
+            sourceEventIds[size] = frontier.failureReceipt
             add(Completed.Failure(message, abortReason))
         }
-        host.commit(frontier, commits)
+        host.commitFailureBatch(
+            expected = frontier,
+            commits = commits,
+            sourceEventIds = sourceEventIds,
+            cleanup = cleanup,
+            allowStoppedTurn = allowStoppedTurn,
+        )
+        for ((entry, note) in currentEpochNoteEntries) {
+            runCatching {
+                val latest = controls.current()
+                val match = latest.entries.firstOrNull {
+                    it is QueuedControlEntry.Valid && it.rawToken == entry.rawToken
+                } as? QueuedControlEntry.Valid
+                if (match != null) controls.ackExact(match, latest.version) {}
+            }.onFailure { failure ->
+                if (failure is CancellationException) throw failure
+                logger.warn(failure) {
+                    "Could not ack flushed ProgressNote ${note.commandId} after Completed.Failure."
+                }
+            }
+        }
         if (active != null) runCatching { acpBridgeRegistry?.closeAgent(agentId) }
             .onFailure { logger.warn(it) { "Could not close residual ACP bridge for $agentId" } }
         for (record in pending) {
@@ -744,12 +843,28 @@ private class ComposedRuntime(
         }
     }
 
-    private suspend fun settleCancellation(host: ProviderHost, leaseId: TurnLeaseId, reason: TurnStopReason, watchdogHandoff: Boolean = false) {
+    private suspend fun settleCancellation(
+        host: RuntimeProviderHost,
+        controls: ControlsMirror,
+        leaseId: TurnLeaseId,
+        reason: TurnStopReason,
+        watchdogHandoff: Boolean = false,
+        allowStoppedTurn: Boolean = false,
+    ) {
         val cancelled = reason == TurnStopReason.Cancelled
         val id = leaseId.value
         failActiveTurn(
-            host, leaseId, id, if (cancelled) "stop" else "fail_turn",
-            if (cancelled) "CANCELLED" else "EXECUTION_FAILED", reason.settlementMessage(), handoff = watchdogHandoff, abortReason = reason.abortReason(),
+            host = host,
+            controls = controls,
+            leaseId = leaseId,
+            commandId = id,
+            kind = if (cancelled) "stop" else "fail_turn",
+            code = if (cancelled) "CANCELLED" else "EXECUTION_FAILED",
+            message = reason.settlementMessage(),
+            cleanup = true,
+            allowStoppedTurn = allowStoppedTurn,
+            handoff = watchdogHandoff,
+            abortReason = reason.abortReason(),
         )
     }
 
@@ -1054,6 +1169,7 @@ private class ComposedRuntime(
                 progress: Boolean,
                 afterFrontier: MainTrackFrontier,
                 afterPhase: AgentState,
+                afterPending: List<PendingRecord>,
                 refreshedAfter: RawControlsSnapshot,
             ) {
                 if (!afterPhase.canRequestLlm || progress) {
@@ -1064,7 +1180,7 @@ private class ComposedRuntime(
                 val fact = NoProgressFact(refreshedAfter.version, afterFrontier.revertClock, afterFrontier.mainTrackIndex)
                 val hasActionable = when (result) {
                     RequestFinish.Deferred ->
-                        refreshedAfter.hasActionableCandidate(selectionFor(afterPhase, refreshedAfter))
+                        selectRunnable(afterPhase, afterPending, refreshedAfter, afterFrontier.revertClock) != null
                     RequestFinish.Continue ->
                         storage.hasValidPreemptingHead(refreshedAfter.commands, afterFrontier, promptSeq = host.promptSeq())
                     RequestFinish.Finish, RequestFinish.Skipped -> false
@@ -1082,37 +1198,25 @@ private class ComposedRuntime(
                 val position = storage.getStateAndPendingAt(frontier.revertClock, frontier.mainTrackIndex)
                 val phase = position.state
 
-                // Step 0 (§五.1): Isolate any corrupted JSON entry at head without failing the active turn.
-                val peekedHead = controls.peekHead(ControlSelection.Head)
-                if (peekedHead != null) {
-                    when (val headEntry = peekedHead.entry) {
-                        is QueuedControlEntry.Corrupted -> {
-                            logger.warn { "Isolating malformed control: ${headEntry.errorMessage}" }
-                            controls.ackControl(headEntry.rawToken, peekedHead.version, headEntry.index)
-                            noProgress = 0
-                            lastNoProgressFact = null
-                            continue
-                        }
-                        is QueuedControlEntry.Valid -> {
-                            if (controls.current().version < peekedHead.version) {
-                                controls.refresh()
-                            }
-                        }
+                host.requireActiveTurn()
+                val snapshot = controls.refresh()
+                val selected = selectRunnable(phase, position.pending, snapshot, frontier.revertClock)
+                if (selected != null) {
+                    val rawEntry = selected.entry
+                    if (rawEntry is QueuedControlEntry.Corrupted) {
+                        logger.warn { "Isolating malformed control: ${rawEntry.errorMessage}" }
+                        controls.ackControl(rawEntry.rawToken, snapshot.version, selected.index)
+                        noProgress = 0
+                        lastNoProgressFact = null
+                        continue
                     }
-                }
-
-                val snapshot = controls.current()
-                val selection = selectionFor(phase, snapshot)
-                val candidate = if (selection != null) {
-                    snapshot.commands.getOrNull(snapshot.commands.candidateIndex(selection))
-                } else null
-                if (selection != null && candidate != null) {
-                    val command = candidate
+                    val entry = rawEntry as QueuedControlEntry.Valid
+                    val command = entry.control
                     val validEpoch = command.targetEpoch == null || command.targetEpoch == frontier.revertClock
-                    val selected = if (selection == ControlSelection.Head) peekedHead else controls.peekHead(selection)
-                    val entry = selected?.entry as? QueuedControlEntry.Valid
-                    if (entry == null || entry.control != command || selected.version != snapshot.version) {
-                        controls.refresh()
+                    if (command is TurnControl.ProgressNote && !validEpoch) {
+                        noProgress = 0
+                        lastNoProgressFact = null
+                        controls.ackExact(entry, snapshot.version) {}
                         continue
                     }
                     val receiptId = "control:${command.commandId}"
@@ -1272,6 +1376,31 @@ private class ComposedRuntime(
                                 var preWriteIndex = frontier.mainTrackIndex
                                 val steerSourceIds = steerSourceId?.let { mapOf(0 to it) }.orEmpty()
                                 val interruptedBySubagentAsk = liveEvents.any { it is StableSubagentAskEvent }
+                                val hasDeferredProgressNote = phase is AgentState.AwaitPending &&
+                                    phase.events.any { it is PendingSpawnTerminalAwait } &&
+                                    snapshot.entries.any { queued ->
+                                        val note = (queued as? QueuedControlEntry.Valid)?.control as? TurnControl.ProgressNote
+                                        note != null && note.targetEpoch == frontier.revertClock
+                                    }
+                                if (hasDeferredProgressNote) {
+                                    // Step 1: settle PendingSpawnTerminalAwait without trailing Steer so deferred
+                                    // ProgressNotes land at K+1 before non-absorbed Steer(UserMessage) at K+2.
+                                    val settledTerminalIds = settleAwaits(
+                                        events = phase.events,
+                                        now = dependencies.clock.now(),
+                                        trailingCommits = emptyList(),
+                                        preserveInterruptedTargets = interruptedBySubagentAsk,
+                                    ) { false }
+                                    val remainingEvents = liveEvents.filterNot {
+                                        it is StableTerminalExitedEvent && it.terminalId in settledTerminalIds
+                                    }
+                                    dispatchTools = false
+                                    obligation = ContinuationObligation.SettledWork
+                                    if (remainingEvents.isNotEmpty()) {
+                                        acknowledge = false
+                                    }
+                                    continue
+                                }
                                 if (phase is AgentState.AwaitPending && storage is DynamicEventAgentStorage) {
                                     // Single atomic PG transaction: settle all batch waits + append non-duplicate inbound Steer (§五.2).
                                     // A child Ask interrupts the tool call, not the original event targets.
@@ -1344,6 +1473,10 @@ private class ComposedRuntime(
                                 if (release.parked) return
                                 continue
                             }
+                            is TurnControl.ProgressNote -> {
+                                host.commitProgressNote(command)
+                                continue
+                            }
                             is TurnControl.Revert -> {
                                 val head = storage.currentHead()
                                 if (command.untilExclusive < 1L || command.untilExclusive - 1 > head.headIndex) {
@@ -1392,7 +1525,10 @@ private class ComposedRuntime(
                         val message = rejection.cause?.let { listOfNotNull(detail, openAiFailureSummary(it)).joinToString(" ") }
                             ?: detail ?: openAiFailureSummary(rejection)
                         if (command is TurnControl.Steer || command is TurnControl.Resume && rejection.code != "PRECONDITION_FAILED") {
-                            failActiveTurn(host, leaseId, command.commandId, "turn", rejection.code, message)
+                            failActiveTurn(
+                                host, controls, leaseId, command.commandId, "turn", rejection.code, message,
+                                cleanup = false,
+                            )
                             acknowledge = true
                             return
                         }
@@ -1462,7 +1598,10 @@ private class ComposedRuntime(
                     val resume = position.stateCommit?.commit as? Resume
                     val explicitResume = resume != null && resume.reason != ResumeReason.Recovery
                     if (storage.shouldParkForAcpNativeAsk(frontier, settings, beforeInputs, explicitResume)) {
-                        if (finishIfIdle()) {
+                        val parkSnapshot = controls.refresh()
+                        if (selectRunnable(phase, position.pending, parkSnapshot, frontier.revertClock) == null &&
+                            finishIfIdle(parkSnapshot.version)
+                        ) {
                             release.parked = true
                             return
                         }
@@ -1470,8 +1609,7 @@ private class ComposedRuntime(
                         continue
                     }
                     val refreshed = controls.refresh()
-                    if (refreshed.entries.firstOrNull() is QueuedControlEntry.Corrupted) continue
-                    if (refreshed.hasActionableCandidate(selectionFor(phase, refreshed))) continue
+                    if (selectRunnable(phase, position.pending, refreshed, frontier.revertClock) != null) continue
                     if (host.currentFrontier() != frontier) continue
                     val active = provider(frontier)
                     val turn = ProviderTurn(
@@ -1493,7 +1631,8 @@ private class ComposedRuntime(
                     }
                     host.phase(TurnPhase.Running)
                     val after = host.currentFrontier()
-                    val next = storage.getStateAt(after.revertClock, after.mainTrackIndex)
+                    val nextPosition = storage.getStateAndPendingAt(after.revertClock, after.mainTrackIndex)
+                    val next = nextPosition.state
                     val progress = after.mainTrackIndex > before.mainTrackIndex &&
                         storage.getLastCommitsIn(
                             (before.mainTrackIndex + 1)..after.mainTrackIndex,
@@ -1515,14 +1654,14 @@ private class ComposedRuntime(
                     } else {
                         controls.current()
                     }
-                    recordNoProgressCheck(result, progress, after, next, refreshedAfter)
+                    recordNoProgressCheck(result, progress, after, next, nextPosition.pending, refreshedAfter)
                     continue
                 }
 
                 if (!phase.canPark && phase != AgentState.Empty && ranTurn) {
                     error("Execution cannot park in phase $phase.")
                 }
-                if (finishIfIdle()) {
+                if (finishIfIdle(snapshot.version)) {
                     release.parked = phase is AgentState.AwaitPending || phase is AgentState.Completed.Failure
                     return
                 }
@@ -1534,21 +1673,14 @@ private class ComposedRuntime(
             host.requireActiveTurn()
             val refreshed = controls.refresh()
             val currentFrontier = host.currentFrontier()
-            val currentPhase = storage.getStateAt(currentFrontier.revertClock, currentFrontier.mainTrackIndex)
-            if (currentPhase !is AgentState.ToolPending) return false
-            return refreshed.hasActionableCandidate(selectionFor(currentPhase, refreshed))
-        }
-
-        private fun RawControlsSnapshot.hasActionableCandidate(selection: ControlSelection?): Boolean =
-            selection != null && commands.candidateIndex(selection) >= 0
-
-        private fun selectionFor(phase: AgentState, snapshot: RawControlsSnapshot): ControlSelection? {
-            val head = snapshot.commands.firstOrNull()
-            return when {
-                phase !is AgentState.ToolPending -> ControlSelection.Head
-                head is TurnControl.Revert -> ControlSelection.Head
-                else -> null
-            }
+            val currentPosition = storage.getStateAndPendingAt(currentFrontier.revertClock, currentFrontier.mainTrackIndex)
+            if (currentPosition.state !is AgentState.ToolPending) return false
+            return selectRunnable(
+                currentPosition.state,
+                currentPosition.pending,
+                refreshed,
+                currentFrontier.revertClock,
+            ) != null
         }
 
         // Only the current execution position can authorize a resume, never an older request.
@@ -1747,10 +1879,10 @@ private class ComposedRuntime(
         private suspend fun pendingAt(frontier: MainTrackFrontier): List<PendingRecord> =
             storage.getStateAndPendingAt(frontier.revertClock, frontier.mainTrackIndex).pending
 
-        private suspend fun finishIfIdle(): Boolean = withContext(NonCancellable) {
+        private suspend fun finishIfIdle(expectedControlsVersion: Long): Boolean = withContext(NonCancellable) {
             release.finishing = true
             try {
-                store.finishTurnIfIdle(agentId, leaseId).also { finished ->
+                store.finishTurnIfIdle(agentId, leaseId, expectedControlsVersion).also { finished ->
                     release.released = finished
                     if (finished) {
                         closePgTurnBestEffort(release.boundTurnClock, leaseId)

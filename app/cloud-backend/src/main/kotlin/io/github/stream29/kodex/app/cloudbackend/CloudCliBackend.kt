@@ -245,8 +245,8 @@ internal class CloudCliBackend(
     override suspend fun readAgentCwd(agentId: AgentId): AgentCwd? =
         repository.getAgentCwd(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
 
-    override suspend fun appendMessageCommit(agentId: AgentId, message: String) =
-        agent.appendMessageCommit(agentId, message)
+    override suspend fun commitProgress(agentId: AgentId, commandId: String, message: String) =
+        agent.commitProgress(agentId, commandId, message)
 
     override suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange, resume: Boolean): io.github.stream29.kodex.rpc.models.TurnControlAccepted {
         val storage = storage(agentId)

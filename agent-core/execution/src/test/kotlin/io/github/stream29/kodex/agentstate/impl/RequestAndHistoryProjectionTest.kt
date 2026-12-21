@@ -78,9 +78,10 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         val storage = InMemoryKodexAgentStorage(testResponsesSettings())
         val (_, turn) = storage.beginTurn()
         val stamp = Instant.parse("2026-12-19T00:00:00Z")
-        val before = storage.appendMessageCommit("first", stamp, turn.revertClock)
+        val beforeIdx = storage.appendProgressNoteIfAt(turn.revertClock, turn.turnClock, "first", "control:first", stamp)
+        val before = storage.getFirstCommitsIn(beforeIdx..beforeIdx).single()
         val checkpoint = CompactionPoint.Native(encryptedContent = "opaque", retainedItems = listOf(before.commit as IndexEvent.NoSteer.ProgressNote))
-        storage.appendMessageCommit("second", stamp, turn.revertClock)
+        storage.appendProgressNoteIfAt(turn.revertClock, turn.turnClock, "second", "control:second", stamp)
         var attempts = 0
         val end = storage.commitRetainedView(listOf(checkpoint, Resume()), before.commitIndex, turn.revertClock) { batch, head ->
             attempts++

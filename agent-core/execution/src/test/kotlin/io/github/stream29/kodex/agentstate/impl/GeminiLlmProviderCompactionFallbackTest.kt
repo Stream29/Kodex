@@ -22,10 +22,13 @@ val geminiLlmProviderCompactionFallbackTest by testSuite(compartment = { TestCom
         val prefixTokens = (AgentContextPrefix(".").render().length.toLong() + 2L) / 3L
         val storage = geminiStorage(AgentId(602), autoCompactionTokenLimit = prefixTokens + 90L)
         storage.appendTestCommits(testUserMessage("short"), testCompletedTool(testFunctionCall("pic", "c1"), "ok"))
-        storage.appendMessageCommit(
+        val frontier = storage.currentMainTrackFrontier()
+        storage.appendProgressNoteIfAt(
+            frontier.revertClock,
+            frontier.turnClock,
             "gemini progress note",
+            "control:gemini-note",
             Instant.parse("2026-12-20T02:00:00Z"),
-            storage.currentHead().revertClock,
         )
         var dispatches = 0
         val finish = geminiProvider().requestLlm(

@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.app.history.contract.item.*
 import kotlin.time.Duration
@@ -32,7 +33,7 @@ private fun WorkGroupContent(
     val state by group.state.collectAsState()
     val current = state
     val projectsExpandedChildren = LocalHistoryProjectsExpandedChildren.current
-    val (toolCount, noteCount, elapsed) = when (current) {
+    val (actionCount, noteCount, elapsed) = when (current) {
         is WorkGroupHistoryItemState.Open -> Triple(
             current.committedWorkCount + current.pendingWorkCount,
             current.progressNoteCount,
@@ -61,7 +62,7 @@ private fun WorkGroupContent(
             -> group::collapse
     }
     renderer.Frame {
-        renderer.GroupHeading(group, workGroupTitle(toolCount, noteCount), elapsed, disclosure, onClick)
+        renderer.GroupHeading(group, workGroupTitle(actionCount, noteCount), elapsed, disclosure, onClick)
         when (current) {
             is WorkGroupHistoryItemState.Expanded -> if (!projectsExpandedChildren) renderer.NestedItems {
                 for (index in current.children.indices.reversed()) key(current.childKeys[index]) {
@@ -81,7 +82,7 @@ private fun WorkGroupContent(
 }
 
 internal fun workGroupTitle(itemCount: Int, progressNoteCount: Int = 0): String =
-    if (itemCount > 0) "$itemCount ${if (itemCount == 1) "tool" else "tools"}"
+    if (itemCount > 0) "$itemCount ${if (itemCount == 1) "action" else "actions"}"
     else "$progressNoteCount ${if (progressNoteCount == 1) "commit" else "commits"}"
 
 @Composable
@@ -103,13 +104,11 @@ private fun ProgressNoteContent(
                         -> HistoryDisclosureState.Collapsed
                     is ProgressNoteHistoryItemState.Expanding -> HistoryDisclosureState.Loading
                     is ProgressNoteHistoryItemState.Expanded -> HistoryDisclosureState.Expanded
-                    is ProgressNoteHistoryItemState.Open ->
-                        if (current.expanded) HistoryDisclosureState.Expanded else HistoryDisclosureState.Collapsed
                 },
                 item::toggle,
             )
             if (current is ProgressNoteHistoryItemState.Failed) {
-                renderer.Error("Could not load progress note tools: ${current.failure.message}", onRetry = item::toggle)
+                renderer.Error("Could not load progress note actions: ${current.failure.message}", onRetry = item::toggle)
             }
         }
         if (!projectsExpandedChildren && current is ProgressNoteHistoryItemState.Expanded) renderer.NestedItems {
@@ -135,13 +134,9 @@ internal fun progressNoteMetadata(
     elapsed: Duration,
     formatElapsed: (Duration) -> String = Duration::historyElapsedSuffix,
 ): String {
-    if (state == ProgressNoteHistoryItemState.Leaf) return ""
-    val open = state as? ProgressNoteHistoryItemState.Open
-    val committed = open?.committedWorkCount ?: workItemCount
-    val count = committed.toLong() + (open?.pendingWorkCount ?: 0)
-    if (count == 0L) return ""
-    val elapsedSuffix = if (committed > 0) formatElapsed(open?.elapsed ?: elapsed) else ""
-    return "$count ${if (count == 1L) "tool" else "tools"}$elapsedSuffix"
+    if (state == ProgressNoteHistoryItemState.Leaf || workItemCount == 0) return ""
+    val elapsedSuffix = formatElapsed(elapsed)
+    return "$workItemCount ${if (workItemCount == 1) "action" else "actions"}$elapsedSuffix"
 }
 
 @Composable
@@ -180,7 +175,14 @@ private fun StoredContent(
                 }
             }
         }
-        is NoticeHistoryItemViewModel -> renderer.Event(item.event, item.elapsed, null)
+        is NoticeHistoryItemViewModel -> {
+            val event = item.event
+            if (event is IndexEvent.NoSteer.ProgressNote) {
+                renderer.ItemHeading(event.message, item.elapsed, HistoryTextStyle.Dim)
+            } else {
+                renderer.Event(event, item.elapsed, null)
+            }
+        }
         is TurnStatusHistoryItemViewModel -> {
             val title = item.event.historyTitle()
             val detail = item.event.historyDetail()

@@ -6,11 +6,8 @@ import io.github.stream29.kodex.agentturn.contract.*
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
-import io.github.stream29.kodex.agentturn.contract.ControlClaim
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
-import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.PeekedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
@@ -99,7 +96,11 @@ internal class RedisTurnStoreImpl(
         return TurnLease(leaseId, deadline, leaseTtlMs)
     }
 
-    override suspend fun acquireParkedStopLease(agentId: AgentId, leaseId: TurnLeaseId): TurnLease? {
+    override suspend fun acquireParkedStopLease(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        expectedControlsVersion: Long?,
+    ): TurnLease? {
         require(leaseId.isParkedStopLease()) {
             "Parked stop leaseId must start with '$ParkedStopLeasePrefix', got '${leaseId.value}'."
         }
@@ -109,6 +110,7 @@ internal class RedisTurnStoreImpl(
             LUA_ACQUIRE_PARKED_STOP_LEASE,
             ScriptOutputType.INTEGER,
             encodeTurn(state),
+            expectedControlsVersion?.toString().orEmpty(),
         )
         if (deadline == 0L) return null
         return TurnLease(leaseId, deadline, leaseTtlMs)
@@ -120,8 +122,15 @@ internal class RedisTurnStoreImpl(
         return TurnLease(leaseId, deadline, leaseTtlMs)
     }
 
-    override suspend fun finishTurnIfIdle(agentId: AgentId, leaseId: TurnLeaseId): Boolean =
-        when (val result = runTurnScript<String>(agentId, LUA_RELEASE_TURN, ScriptOutputType.VALUE, leaseId.value, "idle")) {
+    override suspend fun finishTurnIfIdle(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        expectedControlsVersion: Long,
+    ): Boolean =
+        when (val result = runTurnScript<String>(
+            agentId, LUA_RELEASE_TURN, ScriptOutputType.VALUE,
+            leaseId.value, "idle", expectedControlsVersion.toString(),
+        )) {
             "OK_ACTIVE" -> true
             "PENDING_WORK" -> false
             "INVALID_TURN" -> throw TurnInvalidException()
@@ -262,24 +271,6 @@ internal class RedisTurnStoreImpl(
         deduplicationScope = deduplicationScope,
     ) == 1L
 
-    override suspend fun peekHeadEntry(
-        agentId: AgentId,
-        leaseId: TurnLeaseId,
-        selection: ControlSelection,
-    ): PeekedControlEntry? {
-        val result = runTurnScript<List<String>>(
-            agentId, LUA_PEEK_HEAD_ENTRY, ScriptOutputType.MULTI,
-            leaseId.value, selection.name,
-        )
-        checkOwnedResult(result.first())
-        if (result[2] == "0") return null
-        val version = result[1].toLong()
-        val index = result[3].toInt()
-        val raw = result[4]
-        val entry = decodeQueuedControlEntry(raw, index, agentId, keys.controlsKey(agentId))
-        return PeekedControlEntry(entry = entry, version = version, selection = selection)
-    }
-
     override suspend fun ackControl(
         agentId: AgentId,
         leaseId: TurnLeaseId,
@@ -287,26 +278,6 @@ internal class RedisTurnStoreImpl(
         expectedVersion: Long?,
         expectedIndex: Int?,
     ): Boolean = ackEntries(agentId, leaseId, expectedVersion, expectedIndex?.toString().orEmpty(), rawToken) == 1
-
-    override suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean {
-        val result = runTurnScript<List<String>>(
-            agentId, LUA_DEQUEUE_HEAD, ScriptOutputType.MULTI,
-            leaseId.value, claim.selection.name, claim.version.toString(), claim.control.commandId,
-            claim.rawToken, claim.index.toString(),
-        )
-        if (result.single() == "CHANGED") return false
-        checkOwnedResult(result.single())
-        return true
-    }
-
-    private fun checkOwnedResult(result: String?) {
-        when (result) {
-            "OK" -> Unit
-            "INVALID_TURN" -> throw TurnInvalidException()
-            "CANCELLING" -> throw TurnCancellingException()
-            else -> error("Unexpected owned queue result: $result")
-        }
-    }
 
     override suspend fun listControlsWithVersion(agentId: AgentId): ControlsSnapshot {
         val result = runTurnScript<List<String>>(agentId, LUA_LIST_CONTROLS, ScriptOutputType.MULTI)

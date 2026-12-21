@@ -140,13 +140,17 @@ val agentStorageContractExtTest by testSuite {
         assertEquals(HistoryPosition(doneIndex, 0), group.anchorPosition)
         assertTrue(view.items.filterIsInstance<UnitRow.Stable>().none { it.row.commit == note })
         val expanded = assertIs<AgentHistoryResult.Group>(db.readHistory(AgentHistoryQuery.Group(head, group.positionRange), head))
-        assertEquals(work, expanded.items.map { it.row.commit })
-        assertEquals(listOf(0, 1), expanded.items.map { it.row.partIndex })
+        assertTrue(expanded.items.isEmpty())
         val projectedNote = expanded.progressNotes.single()
         assertEquals(note, projectedNote.row.commit)
         assertEquals(noteIndex, projectedNote.row.commitIndex)
-        assertNull(projectedNote.workPositionRange)
-        assertEquals(0, projectedNote.itemCount)
+        assertEquals(PositionSpan(HistoryPosition(index, 0), HistoryPosition(index, 1)), projectedNote.workPositionRange)
+        assertEquals(2, projectedNote.itemCount)
+        val noteWork = assertIs<AgentHistoryResult.Group>(
+            db.readHistory(AgentHistoryQuery.Group(head, checkNotNull(projectedNote.workPositionRange)), head),
+        )
+        assertEquals(work, noteWork.items.map { it.row.commit })
+        assertEquals(listOf(0, 1), noteWork.items.map { it.row.partIndex })
         val summary = db.summarizeWorkIntervals(
             listOf(PositionSpan.ofCommits(index, head.headIndex)),
             expectedRevertClock = head.revertClock,

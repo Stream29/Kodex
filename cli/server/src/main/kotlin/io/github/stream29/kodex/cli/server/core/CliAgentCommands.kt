@@ -13,6 +13,8 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.app.settings.contract.builtInModels
 import io.github.stream29.kodex.app.settings.contract.resolveModel
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.isCwdEnvironmentName
@@ -236,15 +238,17 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         args.operands(0)
         val target = agentOrDefaultTarget(args)
         val callerAgentId = agentId
-        if (callerAgentId != null && callerAgentId != target.value) cliUsage("An Agent can record progress only for itself.")
+        if (callerAgentId != null && callerAgentId != target.value) {
+            rejectBusiness(BusinessErrorCode.FORBIDDEN, "An Agent can record progress only for itself.")
+        }
         val message = args.option("--message") ?: cliUsage("Missing required --message TEXT.")
         progressNoteProblem(message)?.let { cliUsage(it) }
-        executeSessionAgentEnvelope(agentId = target, initialPhase = "commit") {
-            val committed = backend.appendMessageCommit(target, message)
+        executeSessionAgentEnvelope(agentId = target, initialPhase = "commit", successStatus = HttpStatusCode.Accepted) {
+            val accepted = backend.commitProgress(target, Uuid.generateV7().toString(), message)
             buildJsonObject {
                 put("agent_id", target.value)
-                put("commit_index", committed.commitIndex)
-                put("created_at", committed.createdAt.toString())
+                put("command_id", accepted.commandId)
+                put("accepted", true)
             }
         }
     }

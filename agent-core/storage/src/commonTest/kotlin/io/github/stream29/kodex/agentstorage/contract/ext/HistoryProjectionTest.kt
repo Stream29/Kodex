@@ -214,8 +214,6 @@ val historyProjectionTest by testSuite {
             val view = db.readHistoryWindow(InitialWindow.Latest(64), head)
 
             assertEquals(HistoryPosition(anchorIdx, 0), view.openBoundary.sealedThrough)
-            assertNull(view.openBoundary.openProgressNote)
-            assertNull(view.openBoundary.openProgressNoteSummary)
 
             val stables = view.items.filterIsInstance<UnitRow.Stable>()
             assertEquals(anchorEvent, stables.first().row.commit)
@@ -231,23 +229,53 @@ val historyProjectionTest by testSuite {
         }
     }
 
-    test("sealed group with leading work, multiple progress notes and secondary on-demand expand avoids preloading nested work") {
+    test("systemNotice ProgressNote acts as OuterAnchor, seals prior retained work, and never swallows prior work") {
+        val db = historyStorage()
+        val u1 = db.appendFixture(listOf(userMsg("prompt")), ts(10))
+        val w1 = db.appendFixture(listOf(toolWork("retained-1")), ts(12))
+        val w2 = db.appendFixture(listOf(toolWork("retained-2")), ts(15))
+        val revertNotice = db.appendFixture(
+            listOf(IndexEvent.NoSteer.ProgressNote("History reverted.", systemNotice = true)),
+            ts(20),
+        )
+        val afterWork = db.appendFixture(listOf(toolWork("after-revert")), ts(24))
+        val head = db.currentHead()
+
+        val view = db.readHistoryWindow(InitialWindow.Latest(64), head)
+        assertEquals(HistoryPosition(revertNotice, 0), view.openBoundary.sealedThrough)
+        // Newest-first: afterWork (open), "History reverted." (OuterAnchor Stable), WorkGroup(w1..w2 -> revertNotice), u1.
+        assertEquals(4, view.items.size)
+        assertEquals(HistoryPosition(afterWork, 0), assertIs<UnitRow.Stable>(view.items[0]).row.position)
+        val noticeRow = assertIs<UnitRow.Stable>(view.items[1])
+        assertEquals(HistoryPosition(revertNotice, 0), noticeRow.row.position)
+        assertTrue(assertIs<IndexEvent.NoSteer.ProgressNote>(noticeRow.row.commit).systemNotice)
+        val sealedGroup = assertIs<UnitRow.WorkGroup>(view.items[2])
+        assertEquals(PositionSpan(HistoryPosition(w1, 0), HistoryPosition(w2, 0)), sealedGroup.positionRange)
+        assertEquals(2, sealedGroup.itemCount)
+        assertEquals(0, sealedGroup.progressNoteCount)
+        assertEquals(HistoryPosition(revertNotice, 0), sealedGroup.anchorPosition)
+        assertEquals(HistoryPosition(u1, 0), assertIs<UnitRow.Stable>(view.items[3]).row.position)
+        assertTrue(view.items.none { it is UnitRow.ProgressNote })
+        assertEquals(view.items, db.readAllBackward(head, size = 1))
+        assertEquals(view.items, db.readAllForward(head, size = 1))
+    }
+
+    test("sealed group with forward-folded progress notes, trailing work, and secondary on-demand expand avoids preloading nested work") {
         val raw = historyStorage()
         val db = RawOnlyStorage(raw)
         val userIdx = raw.appendFixture(listOf(userMsg("start")), ts(10))
-        val leadIdx = raw.appendFixture(listOf(toolWork("lead-1"), toolWork("lead-2")), ts(12))
+        val w1Idx = raw.appendFixture(listOf(toolWork("n1-a"), toolWork("n1-b")), ts(12))
         val note1Idx = raw.appendFixture(listOf(noteCommit("step 1")), ts(15))
-        val w1Idx = raw.appendFixture(listOf(toolWork("n1-a")), ts(18))
-        val w2Idx = raw.appendFixture(listOf(toolWork("n1-b")), ts(22))
-        val note2Idx = raw.appendFixture(listOf(noteCommit("step 2 (0 work)")), ts(25))
+        val note2Idx = raw.appendFixture(listOf(noteCommit("step 2 (0 work)")), ts(18))
+        val w2Idx = raw.appendFixture(listOf(toolWork("n3-a")), ts(21))
+        val w3Idx = raw.appendFixture(listOf(toolWork("n3-b")), ts(24))
         val note3Idx = raw.appendFixture(listOf(noteCommit("step 3")), ts(27))
-        val w3Idx = raw.appendFixture(listOf(toolWork("n3-a")), ts(31))
+        val trailIdx = raw.appendFixture(listOf(toolWork("trail-1")), ts(31))
         val finalIdx = raw.appendFixture(listOf(finalMsg("done")), ts(35))
         val head = raw.currentHead()
 
         val view = raw.readHistoryWindow(InitialWindow.Latest(64), head)
         assertEquals(HistoryPosition(finalIdx, 0), view.openBoundary.sealedThrough)
-        assertNull(view.openBoundary.openProgressNote)
         assertEquals(3, view.items.size)
         val finalRow = assertIs<UnitRow.Stable>(view.items[0])
         assertEquals(finalIdx, finalRow.row.commitIndex)
@@ -255,7 +283,7 @@ val historyProjectionTest by testSuite {
         assertEquals(4.seconds, finalRow.elapsed)
 
         val group = assertIs<UnitRow.WorkGroup>(view.items[1])
-        assertEquals(PositionSpan(HistoryPosition(leadIdx, 0), HistoryPosition(w3Idx, 0)), group.positionRange)
+        assertEquals(PositionSpan(HistoryPosition(w1Idx, 0), HistoryPosition(trailIdx, 0)), group.positionRange)
         assertEquals(5, group.itemCount)
         assertEquals(3, group.progressNoteCount)
         assertEquals(HistoryPosition(finalIdx, 0), group.anchorPosition)
@@ -264,22 +292,23 @@ val historyProjectionTest by testSuite {
         val userRow = assertIs<UnitRow.Stable>(view.items[2])
         assertEquals(userIdx, userRow.row.commitIndex)
 
-        // Layered outer Group read loads ONLY leading work, never nested work inside notes.
+        // Layered outer Group read scans ONLY positions strictly after the last note (starting at (note3Idx, partIndex+1)
+        // so same-commit trailing work isn't missed) and never touches nested work inside notes (w1Idx..w3Idx).
         db.workReadRanges.clear()
         val expanded = assertIs<AgentHistoryResult.Group>(
             db.readHistory(AgentHistoryQuery.Group(head, group.positionRange), head),
         )
-        assertEquals(listOf(leadIdx..leadIdx), db.workReadRanges)
-        assertEquals(listOf(0, 1), expanded.items.map { it.row.partIndex })
-        assertEquals(listOf(2.seconds, Duration.ZERO), expanded.items.map { it.elapsed })
-        assertEquals(ts(10), expanded.previousTimestamp)
+        assertEquals(listOf(note3Idx..trailIdx), db.workReadRanges)
+        assertEquals(listOf(trailIdx), expanded.items.map { it.row.commitIndex })
+        assertEquals(listOf(4.seconds), expanded.items.map { it.elapsed })
+        assertEquals(ts(27), expanded.previousTimestamp)
 
         assertEquals(3, expanded.progressNotes.size)
         val n1 = expanded.progressNotes[0]
         assertEquals(note1Idx, n1.row.commitIndex)
-        assertEquals(PositionSpan(HistoryPosition(w1Idx, 0), HistoryPosition(w2Idx, 0)), n1.workPositionRange)
+        assertEquals(PositionSpan(HistoryPosition(w1Idx, 0), HistoryPosition(w1Idx, 1)), n1.workPositionRange)
         assertEquals(2, n1.itemCount)
-        assertEquals(7.seconds, n1.elapsed)
+        assertEquals(5.seconds, n1.elapsed)
 
         val n2 = expanded.progressNotes[1]
         assertEquals(note2Idx, n2.row.commitIndex)
@@ -289,18 +318,18 @@ val historyProjectionTest by testSuite {
 
         val n3 = expanded.progressNotes[2]
         assertEquals(note3Idx, n3.row.commitIndex)
-        assertEquals(PositionSpan(HistoryPosition(w3Idx, 0), HistoryPosition(w3Idx, 0)), n3.workPositionRange)
-        assertEquals(1, n3.itemCount)
-        assertEquals(4.seconds, n3.elapsed)
+        assertEquals(PositionSpan(HistoryPosition(w2Idx, 0), HistoryPosition(w3Idx, 0)), n3.workPositionRange)
+        assertEquals(2, n3.itemCount)
+        assertEquals(9.seconds, n3.elapsed)
 
-        // Secondary expand reads ONLY note 1's work span with elapsed anchored to note 1's timestamp.
-        val note1Work = assertIs<AgentHistoryResult.Group>(
-            raw.readHistory(AgentHistoryQuery.Group(head, checkNotNull(n1.workPositionRange)), head),
+        // Secondary expand reads ONLY note 3's work span with elapsed anchored to note 2's timestamp (left boundary).
+        val note3Work = assertIs<AgentHistoryResult.Group>(
+            raw.readHistory(AgentHistoryQuery.Group(head, checkNotNull(n3.workPositionRange)), head),
         )
-        assertTrue(note1Work.progressNotes.isEmpty())
-        assertEquals(listOf(w1Idx, w2Idx), note1Work.items.map { it.row.commitIndex })
-        assertEquals(listOf(3.seconds, 4.seconds), note1Work.items.map { it.elapsed })
-        assertEquals(ts(15), note1Work.previousTimestamp)
+        assertTrue(note3Work.progressNotes.isEmpty())
+        assertEquals(listOf(w2Idx, w3Idx), note3Work.items.map { it.row.commitIndex })
+        assertEquals(listOf(3.seconds, 3.seconds), note3Work.items.map { it.elapsed })
+        assertEquals(ts(18), note3Work.previousTimestamp)
 
         // IndexPage still returns ALL ProgressNotes alongside outer anchors.
         val indexPage = assertIs<AgentHistoryResult.IndexPage>(
@@ -309,36 +338,44 @@ val historyProjectionTest by testSuite {
         assertEquals(listOf(userIdx, note1Idx, note2Idx, note3Idx, finalIdx), indexPage.commits.map { it.commitIndex })
     }
 
-    test("cross-page consecutive notes, leading open work and open note produce identical rows in all scan directions") {
+    test("cross-page consecutive forward-folded notes and trailing open work produce identical rows in all scan directions") {
         val db = historyStorage()
         db.appendFixture(listOf(userMsg("turn 1")), ts(10))
         db.appendFixture(listOf(noteCommit("sealed note 1")), ts(12))
         db.appendFixture(listOf(noteCommit("sealed note 2")), ts(14))
         val anchorIdx = db.appendFixture(listOf(finalMsg("reply 1")), ts(16))
-        db.appendFixture(listOf(toolWork("open-lead-1")), ts(20))
-        db.appendFixture(listOf(toolWork("open-lead-2")), ts(23))
+        val openW1 = db.appendFixture(listOf(toolWork("open-w1")), ts(20))
+        val openW2 = db.appendFixture(listOf(toolWork("open-w2")), ts(23))
         val openNote1 = db.appendFixture(listOf(noteCommit("open note 1")), ts(25))
-        db.appendFixture(listOf(toolWork("n1-work")), ts(28))
-        val openNote2 = db.appendFixture(listOf(noteCommit("open note 2 (consecutive)")), ts(30))
-        val openNote3 = db.appendFixture(listOf(noteCommit("open note 3 (active)")), ts(32))
-        db.appendFixture(listOf(toolWork("active-work-1")), ts(35))
-        db.appendFixture(listOf(toolWork("active-work-2")), ts(39))
+        val openW3 = db.appendFixture(listOf(toolWork("open-w3")), ts(28))
+        val openNote2 = db.appendFixture(listOf(noteCommit("open note 2")), ts(30))
+        val openNote3 = db.appendFixture(listOf(noteCommit("open note 3 (0 work)")), ts(32))
+        val trail1 = db.appendFixture(listOf(toolWork("trail-work-1")), ts(35))
+        val trail2 = db.appendFixture(listOf(toolWork("trail-work-2")), ts(39))
         val head = db.currentHead()
 
         val full = db.readHistoryWindow(InitialWindow.Latest(64), head)
         assertEquals(HistoryPosition(anchorIdx, 0), full.openBoundary.sealedThrough)
-        assertEquals(Row(openNote3, 0), full.openBoundary.openProgressNote)
-        assertEquals(
-            ProgressNoteSummary(Row(openNote3, 0), itemCount = 2, elapsed = 7.seconds),
-            full.openBoundary.openProgressNoteSummary,
-        )
 
         val folded = full.items.filterIsInstance<UnitRow.ProgressNote>()
-        assertEquals(listOf(openNote2, openNote1), folded.map { it.row.commitIndex })
+        assertEquals(listOf(openNote3, openNote2, openNote1), folded.map { it.row.commitIndex })
+        // openNote3: 0 work after openNote2.
         assertNull(folded[0].workPositionRange)
         assertEquals(0, folded[0].itemCount)
+        assertEquals(Duration.ZERO, folded[0].elapsed)
+        // openNote2: folds openW3, elapsed from openNote1 (25 -> 30 = 5s).
+        assertEquals(PositionSpan(HistoryPosition(openW3, 0), HistoryPosition(openW3, 0)), folded[1].workPositionRange)
         assertEquals(1, folded[1].itemCount)
-        assertEquals(3.seconds, folded[1].elapsed)
+        assertEquals(5.seconds, folded[1].elapsed)
+        // openNote1: folds openW1..openW2, elapsed from anchor (16 -> 25 = 9s).
+        assertEquals(PositionSpan(HistoryPosition(openW1, 0), HistoryPosition(openW2, 0)), folded[2].workPositionRange)
+        assertEquals(2, folded[2].itemCount)
+        assertEquals(9.seconds, folded[2].elapsed)
+
+        // Trailing open work items after openNote3 stay flat with elapsed anchored to openNote3 (32 -> 35 -> 39).
+        val trailingStables = full.items.take(2).map { assertIs<UnitRow.Stable>(it) }
+        assertEquals(listOf(trail2, trail1), trailingStables.map { it.row.commitIndex })
+        assertEquals(listOf(4.seconds, 3.seconds), trailingStables.map { it.elapsed })
 
         assertEquals(full.items, db.readAllBackward(head, size = 1))
         assertEquals(full.items, db.readAllBackward(head, size = 2))
@@ -346,12 +383,14 @@ val historyProjectionTest by testSuite {
         assertEquals(full.items, db.readAllForward(head, size = 2))
     }
 
-    test("multi-part ProgressNote preserves composite Row(commitIndex, partIndex) across open, folded, sealed and Around") {
+    test("multi-part ProgressNote preserves composite Row(commitIndex, partIndex) across open, tail-fold, sealed and Around") {
         val db = historyStorage()
         db.appendFixture(listOf(userMsg("u")), ts(10))
+        val w1Index = db.appendFixture(listOf(toolWork("before-p1")), ts(11))
         val pending = PendingAcpToolCall(toolCallId = "call-todo", title = "update_steps")
         val (_, f1) = db.beginTurn()
         db.addPendingIfAt(f1.revertClock, f1.turnClock, pending, ts(11))
+        val beforeNoteHead = db.currentHead()
         val note1Index = db.settlePendingIfAt(
             f1.revertClock,
             f1.turnClock,
@@ -360,44 +399,30 @@ val historyProjectionTest by testSuite {
             timestamp = ts(12),
             trailingCommits = listOf(noteCommit("from settlePending")),
         )
-        val w1Index = db.appendFixture(listOf(toolWork("after-p1")), ts(15))
-
-        // While open, Boundary carries partIndex = 1.
         val openHead = db.currentHead()
+
+        // Immediately upon commit, note1 (partIndex = 1) is an immutable UnitRow.ProgressNote folding w1Index.
         val openView = db.readHistoryWindow(InitialWindow.Latest(64), openHead)
-        assertEquals(Row(note1Index, 1), openView.openBoundary.openProgressNote)
-        assertEquals(
-            ProgressNoteSummary(Row(note1Index, 1), itemCount = 1, elapsed = 3.seconds),
-            openView.openBoundary.openProgressNoteSummary,
-        )
+        val foldedNote = openView.items.filterIsInstance<UnitRow.ProgressNote>().single()
+        assertEquals(Row(note1Index, 1), Row(foldedNote.row.commitIndex, foldedNote.row.partIndex))
+        assertEquals(PositionSpan(HistoryPosition(w1Index, 0), HistoryPosition(w1Index, 0)), foldedNote.workPositionRange)
+        assertEquals(1, foldedNote.itemCount)
+        assertEquals(2.seconds, foldedNote.elapsed)
 
-        // When a newer note arrives, Tail/Newer rewind folds note1 into UnitRow.ProgressNote with partIndex = 1.
-        val note2Index = db.appendFixture(listOf(noteCommit("second note")), ts(18))
-        val foldedHead = db.currentHead()
-        val tailRewind = db.readHistoryWindow(
-            WindowQuery.Tail(foldedHead, openHead.headIndex, size = 64, previousOpenProgressNote = Row(note1Index, 1)),
-            foldedHead,
-        )
-        val rewoundNote = tailRewind.items.filterIsInstance<UnitRow.ProgressNote>().single()
-        assertEquals(Row(note1Index, 1), Row(rewoundNote.row.commitIndex, rewoundNote.row.partIndex))
-        assertEquals(PositionSpan(HistoryPosition(w1Index, 0), HistoryPosition(w1Index, 0)), rewoundNote.workPositionRange)
-        assertEquals(1, rewoundNote.itemCount)
+        // Tail/Newer after w1Index returns note1 directly without any rewind or extra boundary lookup.
+        val tail = db.readHistoryWindow(WindowQuery.Tail(openHead, beforeNoteHead.headIndex, size = 64), openHead)
+        val newer = db.readHistoryWindow(WindowQuery.Newer(openHead, beforeNoteHead.headIndex, size = 64), openHead)
+        assertEquals(tail.items, newer.items)
+        assertEquals(listOf(foldedNote), tail.items)
 
-        val newerRewind = db.readHistoryWindow(
-            WindowQuery.Newer(foldedHead, openHead.headIndex, size = 64, previousOpenProgressNote = Row(note1Index, 1)),
-            foldedHead,
+        // Around on open ProgressNote does not duplicate its folded work in older or newer.
+        val aroundOpen = db.readHistoryWindow(
+            InitialWindow.Around(openHead.revertClock, Target.ByRow(note1Index, 1, exactAnchor = true), olderSize = 8, newerSize = 8),
+            openHead,
         )
-        assertEquals(tailRewind.items, newerRewind.items)
-        assertEquals(Row(note2Index, 0), newerRewind.openBoundary.openProgressNote)
-
-        // Around on folded-in-open ProgressNote does not duplicate its owned work in newer.
-        val aroundFolded = db.readHistoryWindow(
-            InitialWindow.Around(foldedHead.revertClock, Target.ByRow(note1Index, 1, exactAnchor = true), olderSize = 8, newerSize = 8),
-            foldedHead,
-        )
-        assertEquals(TargetResolution.Found(Row(note1Index, 1)), aroundFolded.targetResolution)
-        assertTrue(aroundFolded.expandedGroups.isEmpty())
-        assertTrue(aroundFolded.items.filterIsInstance<UnitRow.Stable>().none { it.row.commitIndex == w1Index })
+        assertEquals(TargetResolution.Found(Row(note1Index, 1)), aroundOpen.targetResolution)
+        assertTrue(aroundOpen.expandedGroups.isEmpty())
+        assertTrue(aroundOpen.items.filterIsInstance<UnitRow.Stable>().none { it.row.commitIndex == w1Index })
 
         // Seal with an outer anchor, then Around hits sealed note1 (partIndex = 1).
         val finalIndex = db.appendFixture(listOf(finalMsg("sealed")), ts(22))
@@ -449,15 +474,28 @@ val historyProjectionTest by testSuite {
         assertTrue(probe.workReadRanges.isEmpty(), "Expected no WorkCommitTypes scan on direct 0-work Group read: ${probe.workReadRanges}")
     }
 
-    test("expandCallIds penetrates sealed ProgressNote level without preloading unrelated notes") {
+    test("expandCallIds penetrates sealed and open ProgressNote levels with prevBoundaryTime elapsed without preloading unrelated notes") {
         val db = historyStorage()
         db.appendFixture(listOf(userMsg("u")), ts(10))
         val beforeTailHead = db.currentHead()
-        db.appendFixture(listOf(acpToolWork("lead-call")), ts(11))
-        val note1Idx = db.appendFixture(listOf(noteCommit("n1")), ts(12))
-        val targetWorkIdx = db.appendFixture(listOf(acpToolWork("nested-call")), ts(14))
-        db.appendFixture(listOf(noteCommit("n2")), ts(16))
-        db.appendFixture(listOf(acpToolWork("other-call")), ts(18))
+        val targetWorkIdx = db.appendFixture(listOf(acpToolWork("nested-call")), ts(12))
+        val note1Idx = db.appendFixture(listOf(noteCommit("n1")), ts(14))
+        db.appendFixture(listOf(acpToolWork("other-call")), ts(16))
+        db.appendFixture(listOf(noteCommit("n2")), ts(18))
+        db.appendFixture(listOf(acpToolWork("trail-call")), ts(19))
+        val openHead = db.currentHead()
+
+        // Open-region Tail populates WindowView.expandedProgressNotes for top-level UnitRow.ProgressNote.
+        val openTail = db.readHistoryWindow(
+            WindowQuery.Tail(openHead, beforeTailHead.headIndex, size = 64, expandCallIds = listOf("nested-call")),
+            openHead,
+        )
+        assertTrue(openTail.expandedGroups.isEmpty())
+        val openExpandedNote = openTail.expandedProgressNotes.single()
+        assertEquals(Row(note1Idx, 0), openExpandedNote.row)
+        assertEquals(listOf(targetWorkIdx), openExpandedNote.items.map { it.row.commitIndex })
+        assertEquals(listOf(2.seconds), openExpandedNote.items.map { it.elapsed })
+
         val finalIdx = db.appendFixture(listOf(finalMsg("done")), ts(20))
         val head = db.currentHead()
 
@@ -554,7 +592,6 @@ val historyProjectionTest by testSuite {
         val head1 = db.currentHead()
         val view1 = db.readHistoryWindow(InitialWindow.Latest(64), head1)
         assertEquals(HistoryPosition(interleaved, 3), view1.openBoundary.sealedThrough)
-        assertNull(view1.openBoundary.openProgressNote)
 
         // Newest-first: Work2 (open), B, WorkGroup(r1 -> B), A, WorkGroup(w0 -> A), u1.
         assertEquals(6, view1.items.size)
@@ -639,65 +676,67 @@ val historyProjectionTest by testSuite {
         assertEquals(view2.items, db2.readAllForward(head2, size = 1))
     }
 
-    test("same-commit sealed ProgressNote targets right anchor on Around and same-commit open ProgressNote triggers rewind") {
+    test("same-commit sealed ProgressNote targets right anchor on Around and same-commit open ProgressNote folds upward immediately") {
         val db = historyStorage()
         db.appendFixture(listOf(userMsg("u")), ts(10))
         val batch = db.appendFixture(
             listOf(
                 toolWork("before-a"),
                 commentaryMsg("A"),
-                noteCommit("between A and B"),
                 toolWork("inside-note"),
+                noteCommit("between A and B"),
                 commentaryMsg("B"),
-                noteCommit("open after B"),
                 toolWork("open-note-work"),
+                noteCommit("open after B"),
             ),
             ts(20),
         )
         val head1 = db.currentHead()
         val view1 = db.readHistoryWindow(InitialWindow.Latest(64), head1)
         assertEquals(HistoryPosition(batch, 4), view1.openBoundary.sealedThrough)
-        assertEquals(Row(batch, 5), view1.openBoundary.openProgressNote)
-        assertEquals(ProgressNoteSummary(Row(batch, 5), itemCount = 1, elapsed = Duration.ZERO), view1.openBoundary.openProgressNoteSummary)
+        val openFolded = view1.items.filterIsInstance<UnitRow.ProgressNote>().single()
+        assertEquals(HistoryPosition(batch, 6), openFolded.row.position)
+        assertEquals(PositionSpan(HistoryPosition(batch, 5), HistoryPosition(batch, 5)), openFolded.workPositionRange)
+        assertEquals(1, openFolded.itemCount)
+        assertEquals(Duration.ZERO, openFolded.elapsed)
 
-        // Around on sealed ProgressNote at batch:2 must expand ONLY right anchor B (batch:4), never left anchor A (batch:1).
+        // Around on sealed ProgressNote at batch:3 must expand ONLY right anchor B (batch:4), never left anchor A (batch:1).
         val around = db.readHistoryWindow(
-            InitialWindow.Around(head1.revertClock, Target.ByRow(batch, 2, exactAnchor = true), olderSize = 8, newerSize = 8),
+            InitialWindow.Around(head1.revertClock, Target.ByRow(batch, 3, exactAnchor = true), olderSize = 8, newerSize = 8),
             head1,
         )
-        assertEquals(TargetResolution.Found(Row(batch, 2)), around.targetResolution)
+        assertEquals(TargetResolution.Found(Row(batch, 3)), around.targetResolution)
         val expanded = around.expandedGroups.single()
         assertEquals(HistoryPosition(batch, 4), expanded.anchorPosition)
         val noteInB = expanded.group.progressNotes.single()
-        assertEquals(HistoryPosition(batch, 2), noteInB.row.position)
-        assertEquals(PositionSpan(HistoryPosition(batch, 3), HistoryPosition(batch, 3)), noteInB.workPositionRange)
+        assertEquals(HistoryPosition(batch, 3), noteInB.row.position)
+        assertEquals(PositionSpan(HistoryPosition(batch, 2), HistoryPosition(batch, 2)), noteInB.workPositionRange)
         assertEquals(1, noteInB.itemCount)
 
-        // Appending a newer ProgressNote triggers rewind of same-commit open ProgressNote (batch:5 > sealedThrough batch:4).
+        // Appending a newer work item + ProgressNote folds the new work without needing rewind.
+        val wAfter = db.appendFixture(listOf(toolWork("after-open-note")), ts(23))
         val nextNoteIdx = db.appendFixture(listOf(noteCommit("newer open note")), ts(25))
         val head2 = db.currentHead()
-        val tailRewind = db.readHistoryWindow(
-            WindowQuery.Tail(head2, head1.headIndex, size = 64, previousOpenProgressNote = Row(batch, 5)),
-            head2,
-        )
-        assertEquals(Row(nextNoteIdx, 0), tailRewind.openBoundary.openProgressNote)
-        val folded = tailRewind.items.filterIsInstance<UnitRow.ProgressNote>().single()
-        assertEquals(HistoryPosition(batch, 5), folded.row.position)
-        assertEquals(PositionSpan(HistoryPosition(batch, 6), HistoryPosition(batch, 6)), folded.workPositionRange)
-        assertEquals(1, folded.itemCount)
-        assertTrue(tailRewind.items.filterIsInstance<UnitRow.Stable>().none { it.row.position == HistoryPosition(batch, 6) })
+        val tail = db.readHistoryWindow(WindowQuery.Tail(head2, head1.headIndex, size = 64), head2)
+        val newerFolded = tail.items.filterIsInstance<UnitRow.ProgressNote>().single()
+        assertEquals(HistoryPosition(nextNoteIdx, 0), newerFolded.row.position)
+        assertEquals(PositionSpan(HistoryPosition(wAfter, 0), HistoryPosition(wAfter, 0)), newerFolded.workPositionRange)
+        assertEquals(1, newerFolded.itemCount)
+        assertEquals(5.seconds, newerFolded.elapsed)
+        assertTrue(tail.items.filterIsInstance<UnitRow.Stable>().none { it.row.commitIndex == wAfter })
     }
 
     test("updated AgentHistory contract types round-trip through JSON serialization") {
         val head = TimelineHead(RevertClock(2), 12)
-        val noteRow = IndexedAgentCommit(5, noteCommit("working"), ts(15), partIndex = 1)
-        val workRow = IndexedAgentCommit(6, toolWork("c1"), ts(18), partIndex = 0)
-        val noteSpan = PositionSpan(HistoryPosition(6, 0), HistoryPosition(6, 0))
-        val groupSpan = PositionSpan(HistoryPosition(5, 1), HistoryPosition(6, 0))
+        val workRow = IndexedAgentCommit(5, toolWork("c1"), ts(15), partIndex = 0)
+        val noteRow = IndexedAgentCommit(6, noteCommit("working"), ts(18), partIndex = 1)
+        val noteSpan = PositionSpan(HistoryPosition(5, 0), HistoryPosition(5, 0))
+        val groupSpan = PositionSpan(HistoryPosition(5, 0), HistoryPosition(6, 1))
         val anchorPos = HistoryPosition(7, 2)
         val noteUnit = UnitRow.ProgressNote(noteRow, noteSpan, itemCount = 1, elapsed = 3.seconds)
         val workGroup = UnitRow.WorkGroup(groupSpan, itemCount = 1, elapsed = 8.seconds, anchorPosition = anchorPos, progressNoteCount = 1)
         val groupResult = AgentHistoryResult.Group(head, listOf(WorkItem(workRow, 3.seconds)), ts(12), listOf(noteUnit))
+        val expandedNote = ExpandedProgressNote(Row(6, 1), listOf(WorkItem(workRow, 3.seconds)))
         val view = WindowView(
             items = listOf(workGroup, noteUnit),
             scannedRange = Span(1, 12),
@@ -705,8 +744,6 @@ val historyProjectionTest by testSuite {
             newer = PageContinuation.Exhausted,
             openBoundary = Boundary(
                 sealedThrough = anchorPos,
-                openProgressNote = Row(10, 1),
-                openProgressNoteSummary = ProgressNoteSummary(Row(10, 1), 2, 4.seconds),
                 openWorkGroupSummary = OpenWorkGroupSummary(
                     positionRange = PositionSpan(HistoryPosition(8, 0), HistoryPosition(12, 0)),
                     itemCount = 5,
@@ -715,11 +752,12 @@ val historyProjectionTest by testSuite {
                 ),
                 openPendingCount = 2,
             ),
-            targetResolution = TargetResolution.Found(Row(5, 1)),
+            targetResolution = TargetResolution.Found(Row(6, 1)),
             subagentCreations = emptyList(),
             expandedGroups = listOf(
-                ExpandedGroup(anchorPos, groupResult, listOf(ExpandedProgressNote(Row(5, 1), listOf(WorkItem(workRow, 3.seconds))))),
+                ExpandedGroup(anchorPos, groupResult, listOf(expandedNote)),
             ),
+            expandedProgressNotes = listOf(expandedNote),
         )
         val result: AgentHistoryResult = AgentHistoryResult.Window(head, view, lastStreamInvalidatingIndex = 11)
         val decodedResult = OpenAiJsonCodec.decodeFromString(
@@ -758,7 +796,7 @@ val historyProjectionTest by testSuite {
         }
 
         val query: AgentHistoryQuery = AgentHistoryQuery.Window(
-            WindowQuery.Tail(head, newestLoaded = 10, size = 32, expandCallIds = listOf("c1"), previousOpenProgressNote = Row(10, 1)),
+            WindowQuery.Tail(head, newestLoaded = 10, size = 32, expandCallIds = listOf("c1")),
         )
         val decodedQuery = OpenAiJsonCodec.decodeFromString(
             AgentHistoryQuery.serializer(),
@@ -932,16 +970,18 @@ val historyProjectionTest by testSuite {
 
         spy2.resetCounts()
         val openView2 = spy2.readHistoryWindow(InitialWindow.Latest(64), openHead2)
-        assertEquals(1, spy2.summarizeCalls, "Sealed anchors, folded notes, open work group, and open note must share one batch.")
+        assertEquals(1, spy2.summarizeCalls, "Sealed anchors, forward-folded notes, and open work group must share one batch.")
         val openSummary2 = assertNotNull(openView2.openBoundary.openWorkGroupSummary)
         assertEquals(PositionSpan(HistoryPosition(openLead, 0), HistoryPosition(lastOpenWork, 1)), openSummary2.positionRange)
         assertEquals(7, openSummary2.itemCount)
         assertEquals(3, openSummary2.progressNoteCount)
         assertEquals(18.seconds, openSummary2.elapsed)
-        assertEquals(
-            ProgressNoteSummary(Row(activeNote, 0), itemCount = 3, elapsed = 6.seconds),
-            openView2.openBoundary.openProgressNoteSummary,
-        )
+        val openNotes2 = openView2.items.filterIsInstance<UnitRow.ProgressNote>()
+        assertEquals(3, openNotes2.size)
+        assertEquals(Row(activeNote, 0), openNotes2[0].row.key)
+        assertEquals(0, openNotes2[0].itemCount)
+        assertEquals(2, openNotes2[1].itemCount)
+        assertEquals(2, openNotes2[2].itemCount)
 
         raw2.appendFixture(listOf(finalMsg("a2")), ts(35))
         val sealedView2 = raw2.readHistoryWindow(InitialWindow.Latest(64), raw2.currentHead())

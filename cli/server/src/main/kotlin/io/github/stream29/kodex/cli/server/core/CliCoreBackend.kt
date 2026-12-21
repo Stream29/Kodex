@@ -149,7 +149,7 @@ public interface CliCoreBackend {
     public suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot
     public suspend fun readAgentCwd(agentId: AgentId): AgentCwd? = readAgentSnapshot(agentId).settings.cwd
     public suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange, resume: Boolean): TurnControlAccepted
-    public suspend fun appendMessageCommit(agentId: AgentId, message: String): IndexedAgentCommit
+    public suspend fun commitProgress(agentId: AgentId, commandId: String, message: String): TurnControlAccepted
     public suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult
     public suspend fun submitAgentMessage(
         agentId: AgentId,

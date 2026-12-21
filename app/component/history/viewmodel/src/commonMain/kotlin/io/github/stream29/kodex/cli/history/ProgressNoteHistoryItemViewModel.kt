@@ -30,7 +30,6 @@ internal class ProgressNoteHistoryItemViewModelImpl(
     override val elapsed: Duration,
     private val context: HistoryItemLoadContext,
     private val workPositionRange: PositionSpan? = null,
-    private val onToggleOpen: (() -> Unit)? = null,
     private val onStructureChanged: (() -> Unit)? = null,
     private val recoverySource: AgentHistorySource? = null,
     private val recoveryScope: CoroutineScope? = null,
@@ -48,32 +47,14 @@ internal class ProgressNoteHistoryItemViewModelImpl(
     private val mutableState = MutableStateFlow<ProgressNoteHistoryItemState>(restingState)
     override val state: StateFlow<ProgressNoteHistoryItemState> = mutableState.asStateFlow()
     private var recovery: Job? = null
-    private var openThrough: Long = commitIndex
 
     fun containsStableIndex(index: Long): Boolean =
-        index in commitIndex..openThrough ||
+        index == commitIndex ||
             (workItemCount > 0 && workPositionRange != null && index in workPositionRange.commitSpan.toLongRange())
 
     fun containsMaterializedChild(target: HistoryItemViewModel): Boolean {
         val expanded = mutableState.value as? ProgressNoteHistoryItemState.Expanded ?: return false
         return expanded.children.any { it === target }
-    }
-
-    fun updateOpenState(
-        expanded: Boolean,
-        committedWorkCount: Int,
-        pendingWorkCount: Int,
-        hasLiveTail: Boolean,
-        elapsed: Duration,
-        snapshotIndex: Long,
-    ) {
-        checkNotNull(onToggleOpen)
-        openThrough = maxOf(commitIndex, snapshotIndex)
-        mutableState.value = if (committedWorkCount == 0 && pendingWorkCount == 0 && !hasLiveTail) {
-            ProgressNoteHistoryItemState.Leaf
-        } else {
-            ProgressNoteHistoryItemState.Open(expanded, committedWorkCount, pendingWorkCount, hasLiveTail, elapsed)
-        }
     }
 
     fun expandImmediately(
@@ -85,10 +66,7 @@ internal class ProgressNoteHistoryItemViewModelImpl(
             return
         }
         val current = mutableState.value
-        if (current is ProgressNoteHistoryItemState.Expanded ||
-            current == ProgressNoteHistoryItemState.Leaf ||
-            current is ProgressNoteHistoryItemState.Open
-        ) {
+        if (current is ProgressNoteHistoryItemState.Expanded || current == ProgressNoteHistoryItemState.Leaf) {
             keyed.forEach { it.second.release() }
             return
         }
@@ -117,7 +95,6 @@ internal class ProgressNoteHistoryItemViewModelImpl(
     override fun toggle() {
         when (val current = mutableState.value) {
             ProgressNoteHistoryItemState.Leaf -> Unit
-            is ProgressNoteHistoryItemState.Open -> if (context.isCurrent()) onToggleOpen?.invoke()
             ProgressNoteHistoryItemState.Collapsed, is ProgressNoteHistoryItemState.Failed -> expand(current)
             is ProgressNoteHistoryItemState.Expanding, is ProgressNoteHistoryItemState.Expanded -> {
                 recovery?.cancel()
@@ -188,7 +165,6 @@ internal class ProgressNoteHistoryItemViewModelImpl(
             is ProgressNoteHistoryItemState.Expanding -> loadingJob.cancel()
             is ProgressNoteHistoryItemState.Expanded -> children.forEach { it.release() }
             ProgressNoteHistoryItemState.Leaf,
-            is ProgressNoteHistoryItemState.Open,
             ProgressNoteHistoryItemState.Collapsed,
             is ProgressNoteHistoryItemState.Failed,
                 -> Unit

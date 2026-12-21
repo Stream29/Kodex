@@ -81,42 +81,11 @@ public data class RawControlsSnapshot(
     public val entries: List<QueuedControlEntry>,
 )
 
-/** Result of non-destructively peeking an eligible FIFO entry under lease ownership. */
-public data class PeekedControlEntry(
-    public val entry: QueuedControlEntry,
-    public val version: Long,
-    public val selection: ControlSelection,
-)
-
 /** Atomic Redis snapshot of live turn, retained expired state, and active Watchdog claim. */
 public data class TurnRecoveryStatus(
     public val liveTurn: TurnState.Active?,
     public val retainedState: TurnState.Active?,
     public val hasActiveClaim: Boolean,
-)
-
-public enum class ControlSelection {
-    Head,
-
-    /** Select Resume immediately after a nonempty Steer/AwaitTimeout prefix when tools are pending. */
-    ResumeBehindSteers,
-}
-
-/** Selects the candidate for a versioned claim; this does not consume or reorder any control. */
-public fun List<TurnControl>.candidateIndex(selection: ControlSelection): Int = when (selection) {
-    ControlSelection.Head -> if (isEmpty()) -1 else 0
-    ControlSelection.ResumeBehindSteers -> indexOfFirst {
-        it !is TurnControl.Steer && it !is TurnControl.AwaitTimeout
-    }.takeIf { it > 0 && this[it] is TurnControl.Resume } ?: -1
-}
-
-/** A candidate, not permission to execute. [TurnStore.dequeueHead] must still win its atomic CAS. */
-public data class ControlClaim(
-    public val control: TurnControl,
-    public val version: Long,
-    public val selection: ControlSelection,
-    public val rawToken: String = "",
-    public val index: Int = 0,
 )
 
 @Serializable

@@ -60,7 +60,6 @@ internal enum class HistoryItemSource {
 
 internal enum class HistoryItemKind {
     Message,
-    ProgressNote,
     Notice,
     Reasoning,
     Tool,
@@ -98,7 +97,7 @@ internal fun AgentCommit.toHistoryItemDescriptor(
             -> HistoryItemKind.Message
 
         is StableAskUserEvent -> HistoryItemKind.RequestUserInput
-        is IndexEvent.NoSteer.ProgressNote -> HistoryItemKind.ProgressNote
+        is IndexEvent.NoSteer.ProgressNote,
         is IndexEvent.NoSteer.CompactionRejected,
         is IndexEvent.NoSteer.FailureNotice -> HistoryItemKind.Notice
         is StableReasoning -> HistoryItemKind.Reasoning

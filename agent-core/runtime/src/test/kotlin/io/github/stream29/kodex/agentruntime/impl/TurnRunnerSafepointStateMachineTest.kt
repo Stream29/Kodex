@@ -32,10 +32,9 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getPendingToolsAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
-import io.github.stream29.kodex.agentturn.contract.PeekedControlEntry
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
+import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -438,7 +437,7 @@ private class SafepointOracleModel {
         while (true) {
             val phase = effectivePhase()
             if (cancelBeforeDequeueArmed && queue.isNotEmpty()) {
-                // Step 0 peeks ControlSelection.Head before selectionFor; Cancelling preempts here.
+                // Top of drain loop checks active turn and reads controls before selectRunnable; Cancelling preempts here.
                 cancelActiveTurn()
                 return
             }
@@ -544,16 +543,15 @@ private class HookedTurnStore(
     val consumed = mutableListOf<String>()
     val recordedErrors = mutableListOf<Pair<String, String>>()
 
-    override suspend fun peekHeadEntry(
-        agentId: AgentId, leaseId: TurnLeaseId, selection: ControlSelection,
-    ): PeekedControlEntry? {
-        val peek = delegate.peekHeadEntry(agentId, leaseId, selection)
-        if (cancelBeforeNextDequeue && peek != null) {
+    override suspend fun listRawControlsWithVersion(agentId: AgentId): RawControlsSnapshot {
+        val snapshot = delegate.listRawControlsWithVersion(agentId)
+        val state = delegate.getTurnState(agentId) as? TurnState.Active
+        if (cancelBeforeNextDequeue && state?.turnClock != null && snapshot.entries.isNotEmpty()) {
             cancelBeforeNextDequeue = false
-            delegate.signalCancel(agentId, leaseId)
+            delegate.signalCancel(agentId, state.leaseId)
             throw TurnCancellingException()
         }
-        return peek
+        return snapshot
     }
 
     override suspend fun ackControl(

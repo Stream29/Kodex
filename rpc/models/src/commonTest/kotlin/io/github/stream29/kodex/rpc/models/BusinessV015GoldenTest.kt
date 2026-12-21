@@ -56,7 +56,7 @@ class BusinessV015GoldenTest {
     }
 
     @Test
-    fun queueSnapshotCarriesAwaitTimeoutAndHandoffResume() {
+    fun queueSnapshotCarriesAwaitTimeoutHandoffResumeAndProgressNote() {
         val clock = RevertClock(7)
         golden(
             ControlsSnapshot.serializer(),
@@ -65,11 +65,13 @@ class BusinessV015GoldenTest {
                 listOf(
                     TurnControl.AwaitTimeout("timeout-1", clock, anchor = AwaitTimeoutAnchor.Builtin(7, "await-1"), enqueuedAtEpochMs = 123),
                     TurnControl.Resume("resume-1", clock, reason = ResumeReason.Handoff),
+                    TurnControl.ProgressNote("note-1", clock, message = "tests passed"),
                 ),
             ),
             """{"version":"4","commands":[""" +
                 """{"type":"await_timeout","commandId":"timeout-1","targetEpoch":"7","anchor":{"type":"builtin","revertClock":"7","callId":"await-1"},"traceparent":null,"enqueuedAtEpochMs":"123"},""" +
-                """{"type":"resume","commandId":"resume-1","targetEpoch":"7","interruptedAtIndex":null,"reason":"Handoff","traceparent":null,"enqueuedAtEpochMs":null}]}""",
+                """{"type":"resume","commandId":"resume-1","targetEpoch":"7","interruptedAtIndex":null,"reason":"Handoff","traceparent":null,"enqueuedAtEpochMs":null},""" +
+                """{"type":"progress_note","commandId":"note-1","targetEpoch":"7","message":"tests passed","traceparent":null,"enqueuedAtEpochMs":null}]}""",
         )
     }
 
