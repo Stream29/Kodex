@@ -152,7 +152,8 @@ public expect class TextInputLayout {
 
 /**
  * A focusable terminal text input backed by [state].
- * [readOnly] preserves focus and cursor navigation but blocks edits and custom key actions.
+ * [readOnly] and live [isReadOnly] preserve focus and cursor navigation but block edits,
+ * custom key actions, and value-change notifications.
  */
 @Composable
 public expect fun TextInput(
@@ -166,4 +167,5 @@ public expect fun TextInput(
     onValueChanged: ((TextInputValue) -> Unit)? = null,
     readOnly: Boolean = false,
     multiline: Boolean = true,
+    isReadOnly: () -> Boolean = { readOnly },
 ): Unit

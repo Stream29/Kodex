@@ -350,7 +350,6 @@ private class ComposeAgentPageScope(
     override fun Composer(viewModel: ComposerViewModel, newLineKey: NewLineKey, autoFocus: Boolean) {
         val composerState by viewModel.state.collectAsState()
         val scope = rememberCoroutineScope()
-        val coreReady = inputs.coreSync == AgentCoreSyncState.Ready
         val action = composerPrimaryAction(
             inputs.turnState,
             composerState,
@@ -364,7 +363,7 @@ private class ComposeAgentPageScope(
             editor = {
                 Column {
                     CompositionLocalProvider(LocalBrowserEditorSendHint provides true) {
-                        ComposerContent(viewModel, newLineKey, autoFocus = autoFocus, readOnly = !coreReady)
+                        ComposerContent(viewModel, newLineKey, autoFocus = autoFocus)
                     }
                     if (inputs.providerSelectionRequired) {
                         Text(io.github.stream29.kodex.app.session.contract.SelectProviderToSend, style = MaterialTheme.typography.bodySmall)

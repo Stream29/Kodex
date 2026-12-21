@@ -9,7 +9,6 @@ import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.EnvironmentShellDescriptor
 import io.github.stream29.kodex.rpc.models.EnvironmentShellSpec
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
-import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
 import io.github.stream29.kodex.utils.shellclient.LoweredShellLaunch
 import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
@@ -68,31 +67,49 @@ internal object ShellRules {
 
     public fun validateUpsert(
         state: EnvironmentShellState,
-        request: UpsertEnvironmentShellRequest,
+        name: String,
+        mode: UpsertEnvironmentShellMode,
+        base: String? = null,
+        script: String? = null,
+        description: String? = null,
     ): RegisteredEnvironmentShell {
-        val name = validateShellName(request.name)
-        if (state.autoDetected.any { it.name == name }) {
-            rejectBusiness(INVALID_REQUEST, "Shell name '$name' is already used by an auto-detected shell.")
+        val resolvedName = validateShellName(name)
+        if (state.autoDetected.any { it.name == resolvedName }) {
+            rejectBusiness(INVALID_REQUEST, "Shell name '$resolvedName' is already used by an auto-detected shell.")
         }
-        val exists = state.registered.any { it.name == name }
-        when (request.mode) {
-            UpsertEnvironmentShellMode.CreateOnly -> if (exists) {
-                rejectBusiness(INVALID_REQUEST, "Shell '$name' already exists. Use shell update instead.")
+        val existing = state.registered.firstOrNull { it.name == resolvedName }
+        val (resolvedBase, resolvedScript, resolvedDescription) = when (mode) {
+            UpsertEnvironmentShellMode.CreateOnly -> {
+                if (existing != null) {
+                    rejectBusiness(INVALID_REQUEST, "Shell '$resolvedName' already exists. Use shell update instead.")
+                }
+                Triple(
+                    base ?: rejectBusiness(INVALID_REQUEST, "Base must be an available direct shell. Run shell list."),
+                    script ?: rejectBusiness(INVALID_REQUEST, "Derived shell script must not be blank or contain NUL bytes."),
+                    description.orEmpty(),
+                )
             }
-            UpsertEnvironmentShellMode.UpdateOnly -> if (!exists) {
-                rejectBusiness(SHELL_NOT_REGISTERED, "Registered shell '$name' was not found.")
+            UpsertEnvironmentShellMode.UpdateOnly -> {
+                if (existing == null) {
+                    rejectBusiness(SHELL_NOT_REGISTERED, "Registered shell '$resolvedName' was not found.")
+                }
+                Triple(
+                    base ?: existing.base,
+                    script ?: existing.script,
+                    description ?: existing.description,
+                )
             }
         }
-        if (state.autoDetected.none { it.name == request.base }) {
-            rejectBusiness(INVALID_REQUEST, "Base '${request.base}' must be an available direct shell. Run shell list.")
+        if (state.autoDetected.none { it.name == resolvedBase }) {
+            rejectBusiness(INVALID_REQUEST, "Base '$resolvedBase' must be an available direct shell. Run shell list.")
         }
-        if (request.script.isBlank() || '\u0000' in request.script) {
+        if (resolvedScript.isBlank() || '\u0000' in resolvedScript) {
             rejectBusiness(INVALID_REQUEST, "Derived shell script must not be blank or contain NUL bytes.")
         }
-        if ('\u0000' in request.description) {
+        if ('\u0000' in resolvedDescription) {
             rejectBusiness(INVALID_REQUEST, "Shell description must not contain NUL bytes.")
         }
-        return RegisteredEnvironmentShell(name, request.base, request.script, request.description)
+        return RegisteredEnvironmentShell(resolvedName, resolvedBase, resolvedScript, resolvedDescription)
     }
 
     public fun validateDelete(state: EnvironmentShellState, rawName: String): String {

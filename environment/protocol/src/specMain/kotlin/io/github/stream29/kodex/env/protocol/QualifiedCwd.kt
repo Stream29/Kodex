@@ -34,3 +34,19 @@ public expect fun <T> Iterable<T>.matchCwdEnvironment(
 
 /** No ID or bare-path fallback when the given name cannot be represented. */
 public expect fun qualifiedCwdOrNull(environmentName: String?, path: String): String?
+
+/** Revoked records whose display name has been scrubbed back to their internal environment ID. */
+public expect fun isTombstoneEnvironment(descriptor: EnvironmentDescriptor): Boolean
+
+public sealed interface EnvironmentNameMatch {
+    public data class Unique(public val environment: EnvironmentDescriptor) : EnvironmentNameMatch
+    public data object Unknown : EnvironmentNameMatch
+    public data object Ambiguous : EnvironmentNameMatch
+    public data object Revoked : EnvironmentNameMatch
+}
+
+/**
+ * Exact case-sensitive match against active environment display names, distinguishing preserved revoked names.
+ * Never trims input or falls back to environment IDs, hostnames, or tombstones.
+ */
+public expect fun Iterable<EnvironmentDescriptor>.matchEnvironmentName(name: String): EnvironmentNameMatch

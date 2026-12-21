@@ -88,12 +88,15 @@ public interface NewSessionDraftPort : AutoCloseable {
         updateWorkingDirectory(path)
     }
     public suspend fun selectEnvironment(environmentId: String): Unit = Unit
+    /**
+     * Evaluates [canSubmit] inside the submission lock against the synchronously captured
+     * [NewSessionDraftSettings] snapshot; returns `null` without consuming any pending first
+     * submission or clearing the draft when [canSubmit] returns `false`.
+     */
     public suspend fun <T> submit(
         expectedRevision: Long,
-        canUseAcp: (AgentCwd, AgentProviderConfig.Acp) -> Boolean,
+        canSubmit: (NewSessionDraftSettings) -> Boolean,
         open: suspend (AgentId) -> T,
     ): T?
-    public suspend fun <T> submit(expectedRevision: Long, open: suspend (AgentId) -> T): T? =
-        submit(expectedRevision, { _, _ -> false }, open)
     override fun close()
 }

@@ -22,6 +22,7 @@ import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 
 public enum class ContinuationObligation {
     None,
@@ -59,6 +60,7 @@ public data class ProviderTurn(
     public val beforeInputsIndex: Long? = null,
     public val continuationObligation: ContinuationObligation = ContinuationObligation.None,
     public val resumeRequested: Boolean = resumeReason != null,
+    public val controlsVersion: Long? = null,
 ) {
     init {
         require(beforeInputsIndex == null || beforeInputsIndex >= 0) {
@@ -83,12 +85,27 @@ public interface AgentLlmTurnSession : AutoCloseable {
     override fun close()
 }
 
+public enum class SteerPreflightResult {
+    /** The provider is ready to consume the selected Steer immediately. */
+    Ready,
+
+    /**
+     * The provider waited for availability or observed a control version change and is yielding
+     * back to the Turn safepoint without consuming or acknowledging the selected Steer.
+     */
+    YieldToSafepoint,
+}
+
 public interface AgentLlmProvider {
     public val switchCodec: SwitchCodec
 
     public fun openTurnSession(): AgentLlmTurnSession? = null
 
-    public suspend fun beforeConsumeSteer(host: ProviderHost, settings: KodexAgentSettings) {}
+    public suspend fun beforeConsumeSteer(
+        host: ProviderHost,
+        settings: KodexAgentSettings,
+        controlsVersion: Long? = null,
+    ): SteerPreflightResult = SteerPreflightResult.Ready
 
     public suspend fun requestLlm(
         host: ProviderHost,
@@ -118,6 +135,10 @@ public interface ProviderHost {
     public fun observePreemptingControl(): Flow<Unit>
 
     public suspend fun hasValidPreemptingControl(): Boolean
+
+    public suspend fun currentControlsVersion(): Long = 0L
+
+    public fun observeControlsVersion(): Flow<Long> = emptyFlow()
 
     public suspend fun advancePromptSeq(): Long
 

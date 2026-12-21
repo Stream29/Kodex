@@ -83,7 +83,14 @@ public interface CliCoreBackend {
 
     // --- Environment Shells ---
     public suspend fun listEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog
-    public suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog
+    public suspend fun upsertEnvironmentShell(
+        environmentId: EnvironmentId,
+        name: String,
+        mode: UpsertEnvironmentShellMode,
+        base: String? = null,
+        script: String? = null,
+        description: String? = null,
+    ): EnvironmentShellCatalog
     public suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog
     public suspend fun refreshEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog
 

@@ -2,38 +2,33 @@ package io.github.stream29.kodex.utils.shellclient
 
 import de.infix.testBalloon.framework.core.testSuite
 import kotlinx.io.files.Path
-import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 
-@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 val shellModelContractTest by testSuite {
-    test("shell wire descriptor and explicit paths do not perform host discovery") {
-        val selected = Shell(ShellType.PowerShell, Path("C:\\sentinel\\pwsh.exe"))
-        assertEquals("Shell", Shell.Serializer.descriptor.serialName)
-        assertEquals(Json.encodeToString(selected.path.toString()), Json.encodeToString(selected))
-        assertEquals(selected, Json.decodeFromString<Shell>(Json.encodeToString(selected)))
-        assertEquals(ShellType.PowerShell, selected.path.toString().shellTypeOrNull())
-        assertFailsWith<SerializationException> {
-            Json.decodeFromString<Shell>("\"/sentinel/unsupported\"")
-        }
-    }
-
-    test("real command preserves portable defaults and environment validation") {
-        val selected = Shell(ShellType.Sh, Path("/sentinel/sh"))
-        val command = ShellProcessCommand("sentinel", shell = selected)
-        assertEquals(selected, command.shell)
+    test("raw process command preserves portable defaults and validates executable, argv, and environment") {
+        val command = RawProcessCommand("/sentinel/sh")
+        assertEquals("/sentinel/sh", command.executable)
+        assertEquals(emptyList(), command.argv)
         assertEquals(Path("."), command.workingDirectory)
         assertEquals(emptyMap(), command.environment)
-        assertFalse(command.login)
         assertFalse(command.tty)
-        assertFailsWith<IllegalArgumentException> {
-            ShellProcessCommand("sentinel", shell = selected, environment = mapOf("bad-name" to "value"))
+
+        for (executable in listOf("", "   ", "/sentinel/sh\u0000")) {
+            assertFailsWith<IllegalArgumentException> {
+                RawProcessCommand(executable)
+            }
         }
         assertFailsWith<IllegalArgumentException> {
-            ShellProcessCommand("sentinel", shell = selected, environment = mapOf("VALID" to "NUL\u0000"))
+            RawProcessCommand("/sentinel/sh", argv = listOf("-c", "echo\u0000bad"))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            RawProcessCommand("/sentinel/sh", environment = mapOf("bad-name" to "value"))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            RawProcessCommand("/sentinel/sh", environment = mapOf("VALID" to "NUL\u0000"))
         }
     }
 
@@ -69,10 +64,9 @@ val shellModelContractTest by testSuite {
         val wire = """{"name":"node","kind":"node","executable":"/bin/nodejs","args":["--no-warnings"]}"""
         assertEquals(wire, Json.encodeToString(spec))
         assertEquals(spec, Json.decodeFromString<ResolvedShellSpec>(wire))
-        val path = Path("/bin/bash")
-        assertEquals(ResolvedShellSpec("bash", ShellKind.Bash, path.toString()), Shell(ShellType.Bash, path).toResolvedSpec())
+        assertEquals(emptyList(), ResolvedShellSpec("bash", ShellKind.Bash, "/bin/bash").args)
         assertFailsWith<IllegalArgumentException> { spec.copy(name = "../node") }
-        for (executable in listOf("  ", "node\u0000js")) {
+        for (executable in listOf("", "  ", "node\u0000js")) {
             assertFailsWith<IllegalArgumentException> { spec.copy(executable = executable) }
         }
         assertFailsWith<IllegalArgumentException> { spec.copy(args = listOf("--flag", "x\u0000y")) }

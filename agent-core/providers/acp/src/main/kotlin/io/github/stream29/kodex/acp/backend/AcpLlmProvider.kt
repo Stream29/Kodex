@@ -17,7 +17,9 @@ import io.github.stream29.kodex.agentstate.contract.hasPendingAcpNativeAsk
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
+import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
+import io.github.stream29.kodex.agentstate.contract.SteerPreflightResult
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -160,9 +162,31 @@ public class AcpLlmProvider internal constructor(
 
     override val switchCodec: SwitchCodec get() = AcpSwitchCodec
 
-    override suspend fun beforeConsumeSteer(host: ProviderHost, settings: KodexAgentSettings) {
+    override suspend fun beforeConsumeSteer(
+        host: ProviderHost,
+        settings: KodexAgentSettings,
+        controlsVersion: Long?,
+    ): SteerPreflightResult {
         host.requireActiveTurn()
-        registry.ensureEnvironmentOnline(registry.resolveClient(settings.bridgeKey()))
+        val key = settings.bridgeKey()
+        val waitResult = try {
+            registry.awaitEnvironmentAvailable(
+                key = key,
+                host = host,
+                baselineControlsVersion = controlsVersion,
+            )
+        } catch (unavailable: AcpClientUnavailableException) {
+            throw ProviderUnavailableException(
+                unavailable.clientConfigId,
+                unavailable.message ?: "ACP client profile '${unavailable.clientConfigId}' is unavailable.",
+            )
+        }
+        return when (waitResult) {
+            AcpEnvironmentWaitResult.AlreadyOnline -> SteerPreflightResult.Ready
+            AcpEnvironmentWaitResult.EnvironmentOnline,
+            AcpEnvironmentWaitResult.ControlsChanged,
+            -> SteerPreflightResult.YieldToSafepoint
+        }
     }
 
     private data class ColdStartInputs(
@@ -472,6 +496,18 @@ public class AcpLlmProvider internal constructor(
             }
 
             val key = settings.bridgeKey()
+            when (
+                registry.awaitEnvironmentAvailable(
+                    key = key,
+                    host = host,
+                    baselineControlsVersion = turn.controlsVersion,
+                )
+            ) {
+                AcpEnvironmentWaitResult.AlreadyOnline -> Unit
+                AcpEnvironmentWaitResult.EnvironmentOnline,
+                AcpEnvironmentWaitResult.ControlsChanged,
+                -> return RequestFinish.YieldedAfterWait
+            }
             return registry.withBridgeChecked(key) { handle, client, requireCurrent ->
                 currentCoroutineContext().ensureActive()
                 host.requireActiveTurn()

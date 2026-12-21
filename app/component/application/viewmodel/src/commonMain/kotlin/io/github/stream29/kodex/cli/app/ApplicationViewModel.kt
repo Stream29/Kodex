@@ -92,11 +92,12 @@ internal class ApplicationViewModelImpl(
 ) : ApplicationViewModel {
     private val commandMutex = Mutex()
     private val submissionGate = MutableStateFlow(false)
-    override val newSessionSubmitting: StateFlow<Boolean> = submissionGate.asStateFlow()
     private val parent = requireNotNull(ownerScope.coroutineContext[Job]) {
         "Application commands require a frontend owner."
     }
-    override val newSession: NewSessionViewModel = newSessionFactory.create(newSessionArguments)
+    override val newSession: NewSessionViewModel = newSessionFactory.create(
+        newSessionArguments.copy(submitting = submissionGate.asStateFlow()),
+    )
     private val commandOwner = SupervisorJob(parent)
     private val commands = CoroutineScope(ownerScope.coroutineContext + commandOwner)
     private val closed = MutableStateFlow(false)

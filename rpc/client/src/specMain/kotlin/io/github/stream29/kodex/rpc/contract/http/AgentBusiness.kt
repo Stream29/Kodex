@@ -47,13 +47,24 @@ public interface AgentBusiness {
      */
     public fun observeStreamingContent(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame>
 
+    /**
+     * Admits a turn control command (HTTP 202). The returned [TurnControlAccepted] proves only
+     * that the exact requested `commandId` was admitted, not that its effect has occurred;
+     * implementations must fail with `BusinessCallFailure.Unconfirmed` on the same route if the
+     * receipt's `commandId` does not match the request. Applies to [submit], [resume], [compact],
+     * [switchLlm], and [revertTo].
+     */
     public suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted
     public suspend fun submitAskUserAnswer(
         agentId: AgentId, askId: AskId, request: BusinessRequests.SubmitAnswer,
     ): AskUserEntry
+    /** See [submit] for the HTTP 202 matching-`commandId` admission guarantee and `Unconfirmed` failure semantics. */
     public suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted
+    /** See [submit] for the HTTP 202 matching-`commandId` admission guarantee and `Unconfirmed` failure semantics. */
     public suspend fun compact(agentId: AgentId, request: TurnControlRequests.Compact): TurnControlAccepted
+    /** See [submit] for the HTTP 202 matching-`commandId` admission guarantee and `Unconfirmed` failure semantics. */
     public suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted
+    /** See [submit] for the HTTP 202 matching-`commandId` admission guarantee and `Unconfirmed` failure semantics. */
     public suspend fun revertTo(agentId: AgentId, request: TurnControlRequests.RevertTo): TurnControlAccepted
 
     /** Bypasses the queue, targets only the observed live lease or parked AwaitPending, and never clears queued commands. */

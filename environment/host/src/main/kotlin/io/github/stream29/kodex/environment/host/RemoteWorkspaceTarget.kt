@@ -21,7 +21,7 @@ public sealed interface RequestedEnvironmentResolution {
     public data class Failure(public val message: String) : RequestedEnvironmentResolution
 }
 
-/** CLI and tools accept an exact ID first, then a unique display name, then a unique hostname. */
+/** Legacy resolver dedicated to `apply_patch`'s `*** Environment ID:` protocol: accepts an exact ID first, then a unique display name, then a unique hostname. */
 public fun Iterable<EnvironmentDescriptor>.resolveRequestedEnvironment(requested: String): RequestedEnvironmentResolution {
     fun failure(reason: String) = RequestedEnvironmentResolution.Failure(
         "FAILED_NOT_DISPATCHED: $reason; command was NOT dispatched and no side effects occurred.",

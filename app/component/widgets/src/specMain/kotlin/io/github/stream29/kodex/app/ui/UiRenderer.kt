@@ -45,6 +45,7 @@ public interface UiRenderer {
         maximumLines: Int,
         submitKey: SubmitKey,
         revision: Long?,
+        isReadOnly: () -> Boolean,
     ): Unit
 }
 

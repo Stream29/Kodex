@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.components
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ProvidableCompositionLocal
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
 import com.jakewharton.mosaic.focus.FocusRequester
 import com.jakewharton.mosaic.layout.fillMaxWidth
@@ -23,7 +24,15 @@ public actual fun ActionTextInput(
     autoFocus: Boolean,
     multiline: Boolean,
     focusRequester: FocusRequester?,
+    isReadOnly: () -> Boolean,
 ) {
+    val latestReadOnly = rememberUpdatedState(readOnly)
+    val latestIsReadOnly = rememberUpdatedState(isReadOnly)
+    val latestOnSubmit = rememberUpdatedState(onSubmit)
+    val latestOnValueChanged = rememberUpdatedState(onValueChanged)
+    val latestSubmitKey = rememberUpdatedState(submitKey)
+    val latestMultiline = rememberUpdatedState(multiline)
+    fun isLocked(): Boolean = latestReadOnly.value || latestIsReadOnly.value()
     TextInput(
         state = state,
         layout = layout,
@@ -34,15 +43,19 @@ public actual fun ActionTextInput(
         autoFocus = autoFocus,
         focusRequester = focusRequester,
         onValueChanged = onValueChanged,
+        isReadOnly = isReadOnly,
         onKeyEvent = { event ->
             when {
                 event.key != "Enter" || event.alt -> false
-                !event.shift && event.ctrl == (submitKey == SubmitKey.CtrlEnter) -> {
-                    onSubmit()
+                isLocked() -> true
+                !event.shift && event.ctrl == (latestSubmitKey.value == SubmitKey.CtrlEnter) -> {
+                    latestOnSubmit.value()
                     true
                 }
-                !event.ctrl && event.shift == (submitKey == SubmitKey.Enter) -> {
-                    if (multiline && state.edit(TextInputEdit.Insert("\n"))) onValueChanged?.invoke(state.value)
+                !event.ctrl && event.shift == (latestSubmitKey.value == SubmitKey.Enter) -> {
+                    if (latestMultiline.value && state.edit(TextInputEdit.Insert("\n"))) {
+                        latestOnValueChanged.value?.invoke(state.value)
+                    }
                     true
                 }
                 else -> false

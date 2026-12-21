@@ -11,14 +11,15 @@ import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentNameMatch
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.env.protocol.isTombstoneEnvironment
+import io.github.stream29.kodex.env.protocol.matchEnvironmentName
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
-import io.github.stream29.kodex.environment.host.RequestedEnvironmentResolution
 import io.github.stream29.kodex.environment.host.protectEnvironmentDiagnostic
-import io.github.stream29.kodex.environment.host.resolveRequestedEnvironment
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.terminal.*
 import kotlin.time.Duration.Companion.seconds
@@ -93,11 +94,71 @@ private fun List<EnvironmentDescriptor>.resolveEnvironmentDescriptor(
     requireOnline: Boolean,
 ): EnvironmentDescriptor {
     val match = when {
-        requestedName != null -> (resolveRequestedEnvironment(requestedName) as? RequestedEnvironmentResolution.Matched)?.descriptor
-        host != null -> firstOrNull { it.environmentId == host.environmentId && it.status != EnvironmentStatus.Revoked }
-        else -> singleOrNull { it.status == EnvironmentStatus.Online }
-    } ?: rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
-    if (requireOnline && match.status != EnvironmentStatus.Online) rejectBusiness(UNAVAILABLE)
+        requestedName != null -> {
+            if (requestedName.isBlank()) {
+                rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY, "Environment name must not be blank.")
+            }
+            when (val resolved = matchEnvironmentName(requestedName)) {
+                is EnvironmentNameMatch.Unique -> resolved.environment
+                EnvironmentNameMatch.Unknown -> rejectBusiness(
+                    INVALID_ENVIRONMENT_OR_DIRECTORY,
+                    "Unknown execution environment '$requestedName'. Run `kodex environment list` to inspect available environments.",
+                )
+                EnvironmentNameMatch.Ambiguous -> rejectBusiness(
+                    INVALID_ENVIRONMENT_OR_DIRECTORY,
+                    "Environment name '$requestedName' matches multiple environments; rename or remove duplicates in Settings first.",
+                )
+                EnvironmentNameMatch.Revoked -> rejectBusiness(
+                    INVALID_ENVIRONMENT_OR_DIRECTORY,
+                    "Execution environment '$requestedName' has been revoked. Run `kodex environment list` to inspect available environments.",
+                )
+            }
+        }
+        host != null -> {
+            firstOrNull {
+                it.environmentId == host.environmentId &&
+                    it.status != EnvironmentStatus.Revoked &&
+                    !isTombstoneEnvironment(it)
+            } ?: run {
+                val revoked = firstOrNull { it.environmentId == host.environmentId && it.status == EnvironmentStatus.Revoked }
+                if (revoked != null) {
+                    val label = revoked.displayName.takeIf { !isTombstoneEnvironment(revoked) && it.isNotBlank() }
+                        ?.let { "'$it' (${host.environmentId.value})" }
+                        ?: "'${host.environmentId.value}'"
+                    rejectBusiness(
+                        INVALID_ENVIRONMENT_OR_DIRECTORY,
+                        "Host execution environment $label has been revoked. Specify --env <env_name> to target an active environment.",
+                    )
+                } else {
+                    rejectBusiness(
+                        INVALID_ENVIRONMENT_OR_DIRECTORY,
+                        "Host execution environment '${host.environmentId.value}' is not registered. Specify --env <env_name>.",
+                    )
+                }
+            }
+        }
+        else -> {
+            val online = filter { it.status == EnvironmentStatus.Online && !isTombstoneEnvironment(it) }
+            when (online.size) {
+                1 -> online.single()
+                0 -> rejectBusiness(
+                    INVALID_ENVIRONMENT_OR_DIRECTORY,
+                    "No online execution environment is available. Connect a daemon or specify --env <env_name>.",
+                )
+                else -> rejectBusiness(
+                    INVALID_ENVIRONMENT_OR_DIRECTORY,
+                    "Multiple execution environments are online; specify --env <env_name>.",
+                )
+            }
+        }
+    }
+    if (requireOnline && match.status != EnvironmentStatus.Online) {
+        val label = match.displayName.takeIf(String::isNotBlank) ?: match.environmentId.value
+        rejectBusiness(
+            UNAVAILABLE,
+            "Execution environment '$label' is ${match.status.name.lowercase()}. Reconnect its daemon or select an online environment.",
+        )
+    }
     return match
 }
 

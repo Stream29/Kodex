@@ -9,7 +9,6 @@ import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.createAgentTimelineControls
-import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
@@ -24,14 +23,6 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
-import kotlin.uuid.Uuid
-
-public actual suspend fun CoroutineScope.bindHttpAgentRuntime(
-    agentId: AgentId,
-    client: BusinessHttpClient,
-    liveErrors: SharedFlow<AgentTurnError>?,
-    onOwnerInvalid: (Throwable) -> Unit,
-): HttpAgentRuntimeBinding = bindHttpRuntime(agentId, client, liveErrors, onOwnerInvalid)
 
 internal suspend fun CoroutineScope.bindHttpRuntime(
     agentId: AgentId,
@@ -57,20 +48,20 @@ internal suspend fun CoroutineScope.bindHttpRuntime(
 }
 
 internal class HttpBoundAgent(
-    override val agentId: AgentId,
+    val agentId: AgentId,
     private val owner: CoroutineScope,
     val core: BuiltInSessionCore,
-) : HttpAgentRuntimeBinding {
+) {
     private val runtime = core.runtime
-    override val subscriptions = core.subscriptions
-    override val projection = core.projection
-    override val publishedCore = core.publishedCore
-    override val initialOpen = core.initialOpen
-    override val state = core.state
-    override val pendingSteer = subscriptions.controls.projectState { snapshot ->
+    val subscriptions = core.subscriptions
+    val projection = core.projection
+    val publishedCore = core.publishedCore
+    val initialOpen = core.initialOpen
+    val state = core.state
+    val pendingSteer = subscriptions.controls.projectState { snapshot ->
         snapshot.commands.filterIsInstance<TurnControl.Steer>().flatMap(TurnControl.Steer::events)
     }
-    override val timelineControls = createAgentTimelineControls(owner, subscriptions, publishedCore) { command ->
+    val timelineControls = createAgentTimelineControls(owner, subscriptions, publishedCore) { command ->
         core.admit {
             when (command) {
                 is TurnControl.Revert -> runtime.revertTo(agentId, TurnControlRequests.RevertTo(
@@ -85,18 +76,11 @@ internal class HttpBoundAgent(
         }
     }
 
-    override fun close() { owner.coroutineContext.job.cancel() }
-
-    override suspend fun submit(content: List<ContentItem>) {
-        admitSubmit(TurnControlRequests.Submit(Uuid.random().toString(), content))
-    }
-
-    override suspend fun resume() {
-        val id = Uuid.random().toString()
+    suspend fun resume() {
         var priorTurn = core.lastActiveTurnClock.value
-        core.observeCommand(id, { before ->
+        core.observeCommand({ commandId, before ->
             priorTurn = core.lastActiveTurnClock.value
-            runtime.resume(agentId, TurnControlRequests.AtEpoch(id, before.revertClock))
+            runtime.resume(agentId, TurnControlRequests.AtEpoch(commandId, before.revertClock))
         }, extraObservation = core.lastActiveTurnClock) { before, _, _ ->
             core.lastActiveTurnClock.value?.let { it != priorTurn } == true ||
                 publishedCore.value?.takeIf { it.head.revertClock == before.revertClock }
@@ -104,7 +88,7 @@ internal class HttpBoundAgent(
         }
     }
 
-    override fun captureStopTarget(): AgentControlStopRequest? {
+    fun captureStopTarget(): AgentControlStopRequest? {
         val active = subscriptions.turnState.value as? TurnState.Active
         if (active != null) return AgentControlStopRequest(expectedLeaseId = active.leaseId)
         val snapshot = publishedCore.value ?: return null
@@ -119,13 +103,7 @@ internal class HttpBoundAgent(
         )
     }
 
-    override suspend fun stop(): StopResult {
-        core.commandEpoch()
-        val request = captureStopTarget() ?: return StopResult.NoActiveWork
-        return runtime.stop(agentId, request)
-    }
-
-    override suspend fun stop(request: AgentControlStopRequest): StopResult {
+    suspend fun stop(request: AgentControlStopRequest): StopResult {
         core.commandEpoch()
         return runtime.stop(agentId, request)
     }
@@ -135,6 +113,5 @@ internal class HttpBoundAgent(
 
     suspend fun admitSubmit(request: TurnControlRequests.Submit): TurnControlAccepted = core.admit {
         runtime.submit(agentId, request.copy(targetEpoch = request.targetEpoch ?: subscriptions.head.value.revertClock))
-            .also { check(it.commandId == request.commandId) { "Admission returned a different command ID." } }
     }
 }

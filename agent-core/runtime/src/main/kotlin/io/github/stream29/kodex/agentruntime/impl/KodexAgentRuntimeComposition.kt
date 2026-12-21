@@ -19,6 +19,7 @@ import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptio
 import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
 import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
+import io.github.stream29.kodex.agentruntime.composition.TurnReportedFailures
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
@@ -27,6 +28,7 @@ import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
+import io.github.stream29.kodex.agentstate.contract.SteerPreflightResult
 import io.github.stream29.kodex.agentstate.contract.SwitchCommitPreparation
 import io.github.stream29.kodex.agentstate.contract.SwitchCommitPreparationResult
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
@@ -482,6 +484,7 @@ private class ComposedRuntime(
             }
             if (e !is CancellationException || e.cause != null) {
                 logger.warn(e) { "Turn $leaseId for agent $agentId ended: ${openAiFailureSummary(e)}" }
+                currentCoroutineContext()[TurnReportedFailures]?.markReported(e)
             }
             throw e
         } finally {
@@ -623,7 +626,12 @@ private class ComposedRuntime(
                 } catch (cleanup: Throwable) {
                     val primary = failure
                     if (primary == null) throw cleanup
-                    if (primary !== cleanup) primary.addSuppressed(cleanup)
+                    if (primary !== cleanup) {
+                        primary.addSuppressed(cleanup)
+                        if (cleanup !is CancellationException || cleanup.cause != null) {
+                            logger.warn(cleanup) { "Turn $leaseId cleanup for agent $agentId failed." }
+                        }
+                    }
                 } finally {
                     if (!release.completedNotified && !release.silentIdleExit) {
                         closeStreamBestEffort(leaseId)
@@ -1178,13 +1186,16 @@ private class ComposedRuntime(
                     lastNoProgressFact = null
                     return
                 }
+                if (result == RequestFinish.YieldedAfterWait) {
+                    return
+                }
                 val fact = NoProgressFact(refreshedAfter.version, afterFrontier.revertClock, afterFrontier.mainTrackIndex)
                 val hasActionable = when (result) {
                     RequestFinish.Deferred ->
                         selectRunnable(afterPhase, afterPending, refreshedAfter, afterFrontier.revertClock) != null
                     RequestFinish.Continue ->
                         storage.hasValidPreemptingHead(refreshedAfter.commands, afterFrontier, promptSeq = host.promptSeq())
-                    RequestFinish.Finish, RequestFinish.Skipped -> false
+                    RequestFinish.Finish, RequestFinish.Skipped, RequestFinish.YieldedAfterWait -> false
                 }
                 if (hasActionable && fact != lastNoProgressFact) {
                     lastNoProgressFact = fact
@@ -1284,20 +1295,30 @@ private class ComposedRuntime(
                     val containsObjectiveEvent = liveSteer.containsObjectiveEventSteer()
                     // ACP checks device availability without attaching or consuming user input first.
                     // Objective events persist durably without requiring a provider first.
+                    var steerPreflightYielded = false
                     val unavailable = try {
                         if (liveSteer != null && liveSteer.events.isNotEmpty() &&
                             frontier.mainTrackIndex > 0 && !containsObjectiveEvent
                         ) {
                             val preflightProvider = provider(frontier)
-                            preflightProvider.beforeConsumeSteer(host, storage.getSettingsAt(frontier.mainTrackIndex))
+                            steerPreflightYielded = preflightProvider.beforeConsumeSteer(
+                                host = host,
+                                settings = storage.getSettingsAt(frontier.mainTrackIndex),
+                                controlsVersion = snapshot.version,
+                            ) == SteerPreflightResult.YieldToSafepoint
                         }
                         null
                     } catch (e: Exception) {
                         if (e is CancellationException || e is RecoverableTurnInterruptionException ||
-                            e is TurnInvalidException || e.isProviderWriteOwnershipLost()
+                            e is TurnInvalidException || e is TurnCancellingException || e.isProviderWriteOwnershipLost()
                         ) throw e
-                        e
+                        if (e is ProviderUnavailableException) {
+                            RejectedControl("TARGET_UNAVAILABLE", e.failureMessage())
+                        } else {
+                            e
+                        }
                     }
+                    if (steerPreflightYielded) continue
                     val resumeRejection = if (command is TurnControl.Resume && validEpoch) {
                         try {
                             if (frontier.mainTrackIndex == 0L) throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
@@ -1620,6 +1641,7 @@ private class ComposedRuntime(
                             obligation == ContinuationObligation.None
                         ) ContinuationObligation.SettledWork else obligation,
                         resumeRequested = phase == AgentState.Resuming,
+                        controlsVersion = refreshed.version,
                     )
                     host.phase(TurnPhase.RequestLlm())
                     val before = host.currentFrontier()
@@ -1627,7 +1649,10 @@ private class ComposedRuntime(
                     ranTurn = true
                     host.turnSession { active.openTurnSession() }
                     val result = active.requestLlm(host, turn, turnPrefix)
-                    if (result == RequestFinish.Deferred || result == RequestFinish.Skipped) {
+                    if (result == RequestFinish.Deferred ||
+                        result == RequestFinish.Skipped ||
+                        result == RequestFinish.YieldedAfterWait
+                    ) {
                         ranTurn = previouslyRanTurn
                     }
                     host.phase(TurnPhase.Running)
@@ -1650,7 +1675,10 @@ private class ComposedRuntime(
                             ContinuationObligation.InterruptedWork
                         } else ContinuationObligation.None
                     }
-                    val refreshedAfter = if (result == RequestFinish.Deferred || (result == RequestFinish.Continue && !progress)) {
+                    val refreshedAfter = if (result == RequestFinish.Deferred ||
+                        result == RequestFinish.YieldedAfterWait ||
+                        (result == RequestFinish.Continue && !progress)
+                    ) {
                         controls.refresh()
                     } else {
                         controls.current()

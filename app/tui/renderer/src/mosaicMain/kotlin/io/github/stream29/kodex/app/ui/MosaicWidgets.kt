@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.ui
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -114,11 +115,37 @@ internal object MosaicUiRenderer : UiRenderer {
         maximumLines: Int,
         submitKey: SubmitKey,
         revision: Long?,
+        isReadOnly: () -> Boolean,
     ) {
         require(maximumLines > 0)
         require(cursorOffset in 0..text.length)
         val input = remember { TextInputState(TextInputValue(text, cursorOffset)) }
         val sync = remember { UiEditorSyncState(text, cursorOffset, revision) }
+        val latestText = rememberUpdatedState(text)
+        val latestCursorOffset = rememberUpdatedState(cursorOffset)
+        val latestRevision = rememberUpdatedState(revision)
+        val latestReadOnly = rememberUpdatedState(readOnly)
+        val latestIsReadOnly = rememberUpdatedState(isReadOnly)
+        val latestOnChange = rememberUpdatedState(onChange)
+        val latestOnSubmit = rememberUpdatedState(onSubmit)
+        val liveReadOnly: () -> Boolean = remember(sync) {
+            { latestReadOnly.value || latestIsReadOnly.value() }
+        }
+        fun alignInput(target: TextInputValue) {
+            val current = input.value
+            when {
+                current.text != target.text -> input.reset(target)
+                current.cursorOffset != target.cursorOffset -> input.placeCursor(target.cursorOffset)
+            }
+        }
+        SideEffect {
+            sync.consumeUnlockedTarget(
+                locked = liveReadOnly(),
+                text = text,
+                cursorOffset = cursorOffset,
+                revision = revision,
+            )?.let(::alignInput)
+        }
         LaunchedEffect(text, cursorOffset, revision, enabled) {
             if (sync.shouldReset(input.value, text, cursorOffset, revision, enabled)) {
                 input.reset(TextInputValue(text, cursorOffset))
@@ -134,7 +161,7 @@ internal object MosaicUiRenderer : UiRenderer {
             if (!canFocus) false else try { focusRequester.requestFocus() } catch (_: IllegalStateException) { false }
         }
         val contentCache = remember(
-            input, label, multiline, maximumLines, enabled, readOnly, autoFocus,
+            input, sync, label, multiline, maximumLines, enabled, readOnly, autoFocus,
             focusRequester, submitKey, onSubmit, onChange,
         ) {
             UiEditorContentCache { width, maximumHeight ->
@@ -157,11 +184,35 @@ internal object MosaicUiRenderer : UiRenderer {
                         focusRequester = focusRequester,
                         multiline = multiline,
                         submitKey = submitKey,
-                        onSubmit = { onSubmit(input.value.text, input.value.cursorOffset) },
-                        onValueChanged = { updated ->
-                            val newRevision = onChange(updated.text, updated.cursorOffset)
-                            sync.recordLocalEdit(updated, newRevision)
+                        onSubmit = {
+                            if (liveReadOnly()) {
+                                sync.markLocked()
+                                return@ActionTextInput
+                            }
+                            sync.consumeUnlockedTarget(
+                                locked = false,
+                                text = latestText.value,
+                                cursorOffset = latestCursorOffset.value,
+                                revision = latestRevision.value,
+                            )?.let(::alignInput)
+                            val submitted = input.value
+                            latestOnSubmit.value(submitted.text, submitted.cursorOffset)
+                            if (liveReadOnly()) sync.markLocked(submitted)
                         },
+                        onValueChanged = { updated ->
+                            if (liveReadOnly()) {
+                                sync.markLocked()
+                                return@ActionTextInput
+                            }
+                            sync.clearLockedObservation()
+                            val newRevision = latestOnChange.value(updated.text, updated.cursorOffset)
+                            if (newRevision != null || (latestRevision.value == null && !liveReadOnly())) {
+                                sync.recordLocalEdit(updated, newRevision)
+                            } else if (liveReadOnly()) {
+                                sync.markLocked()
+                            }
+                        },
+                        isReadOnly = liveReadOnly,
                     )
                     LaunchedEffect(autoFocus, enabled, focusRequester) {
                         if (autoFocus && enabled) {
@@ -207,14 +258,47 @@ private class UiEditorSyncState(
     private var externalCursor: Int = initialCursor
     private var externalRevision: Long? = initialRevision
     private var acceptedRevision: Long? = initialRevision
+    private var committedValue: TextInputValue = TextInputValue(initialText, initialCursor)
+    private var observedLocked: Boolean = false
     private val pendingLocalEchoes: ArrayDeque<TextInputValue> = ArrayDeque()
+
+    fun markLocked(committed: TextInputValue? = null) {
+        observedLocked = true
+        if (committed != null) committedValue = committed
+    }
+
+    fun clearLockedObservation() {
+        observedLocked = false
+    }
+
+    fun consumeUnlockedTarget(
+        locked: Boolean,
+        text: String,
+        cursorOffset: Int,
+        revision: Long?,
+    ): TextInputValue? {
+        if (locked) {
+            observedLocked = true
+            return null
+        }
+        if (!observedLocked) return null
+        observedLocked = false
+        val accepted = acceptedRevision
+        return if (revision != null && accepted != null && revision < accepted) {
+            committedValue
+        } else {
+            TextInputValue(text, cursorOffset).also { committedValue = it }
+        }
+    }
 
     fun recordLocalEdit(value: TextInputValue, newRevision: Long?) {
         if (newRevision != null) {
             acceptedRevision = newRevision
+            committedValue = value
         } else {
             pendingLocalEchoes.addLast(value)
             if (pendingLocalEchoes.size > 64) pendingLocalEchoes.removeFirst()
+            committedValue = value
         }
     }
 
@@ -235,10 +319,12 @@ private class UiEditorSyncState(
             val accepted = acceptedRevision
             if (accepted != null && revision < accepted) return false
             acceptedRevision = revision
+            committedValue = TextInputValue(text, cursorOffset)
             pendingLocalEchoes.clear()
             return inputValue.text != text || inputValue.cursorOffset != cursorOffset
         }
         if (!enabled) {
+            committedValue = TextInputValue(text, cursorOffset)
             pendingLocalEchoes.clear()
             return inputValue.text != text || inputValue.cursorOffset != cursorOffset
         }
@@ -253,6 +339,7 @@ private class UiEditorSyncState(
         if (text == previousText && cursorOffset == previousCursor && revision == previousRevision) {
             return false
         }
+        committedValue = TextInputValue(text, cursorOffset)
         pendingLocalEchoes.clear()
         return inputValue.text != text || inputValue.cursorOffset != cursorOffset
     }

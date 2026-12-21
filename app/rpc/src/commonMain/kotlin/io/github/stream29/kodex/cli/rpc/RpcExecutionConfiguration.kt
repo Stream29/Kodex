@@ -22,7 +22,6 @@ import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
-import kotlin.uuid.Uuid
 
 internal fun KodexAgentSettings.singleResponsesPatch(
     targetCwd: AgentCwd,
@@ -74,13 +73,12 @@ internal suspend fun BuiltInSessionCore.switchExecution(
     resume: Boolean,
     validateEnvironmentDirectory: suspend (String, DirectoryQuery) -> DirectoryValidationResult,
 ): ReconfigureAgentExecutionResult {
-    val commandId = Uuid.random().toString()
     val optionsBefore = acpConfigOptions.value
     // A live value can confirm a single set, but not the removal of a persisted override.
     val liveOption = (intent as? RunnerPatch.AcpOptions)?.overrides?.entries?.singleOrNull()?.takeIf { it.value != null }
     var applied: ReconfigureAgentExecutionResult.Updated? = null
     return try {
-        observeCommand(commandId, { before ->
+        observeCommand({ commandId, before ->
             if (before.revertClock != expectedEpoch) throw RevertClockMismatchException(expectedEpoch, before.revertClock)
             runtime.switchLlm(agentId, TurnControlRequests.SwitchLlm(commandId, expectedEpoch, intent, resume))
         }) { before, now, _ ->

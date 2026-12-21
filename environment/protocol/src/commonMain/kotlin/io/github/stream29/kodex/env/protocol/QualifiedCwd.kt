@@ -35,3 +35,19 @@ public actual fun <T> Iterable<T>.matchEnvironment(
 
 public actual fun qualifiedCwdOrNull(environmentName: String?, path: String): String? =
     environmentName?.takeIf(::isCwdEnvironmentName)?.takeIf { path.isNotBlank() }?.let { "$it:$path" }
+
+public actual fun isTombstoneEnvironment(descriptor: EnvironmentDescriptor): Boolean =
+    descriptor.status == EnvironmentStatus.Revoked && descriptor.displayName == descriptor.environmentId.value
+
+public actual fun Iterable<EnvironmentDescriptor>.matchEnvironmentName(name: String): EnvironmentNameMatch {
+    if (name.isBlank()) return EnvironmentNameMatch.Unknown
+    val active = filter { it.status != EnvironmentStatus.Revoked && !isTombstoneEnvironment(it) }
+    return when (val match = active.matchEnvironment(name, id = null, ignoreCase = false) { it.displayName }) {
+        is CwdEnvironmentMatch.Unique -> EnvironmentNameMatch.Unique(match.environment)
+        CwdEnvironmentMatch.Ambiguous -> EnvironmentNameMatch.Ambiguous
+        CwdEnvironmentMatch.Unknown -> if (any {
+                it.status == EnvironmentStatus.Revoked && !isTombstoneEnvironment(it) && it.displayName == name
+            }
+        ) EnvironmentNameMatch.Revoked else EnvironmentNameMatch.Unknown
+    }
+}

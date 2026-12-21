@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentruntime.composition.TurnReportedFailures
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -144,7 +145,8 @@ public suspend fun handleCloudTurnWakeup(
         ) return
         val runtime = sessionRepository.newRuntime(agentId) ?: return
         val handoff = CompletableDeferred<Unit>()
-        val turn = turnScope.async(CoroutineName("cloud-turn-agent-${agentId.value}")) {
+        val reportedFailures = TurnReportedFailures()
+        val turn = turnScope.async(CoroutineName("cloud-turn-agent-${agentId.value}") + reportedFailures) {
             runtime.drainControls(onLeaseAcquired = { handoff.complete(Unit) })
         }
         turn.invokeOnCompletion { failure ->
@@ -157,7 +159,15 @@ public suspend fun handleCloudTurnWakeup(
                 }
                 !handoff.completeExceptionally(failure) && failure !is CancellationException -> {
                     // The lease now owns recovery; a turn failure cannot change the wakeup disposition.
-                    turnPersistenceLogger.warn(failure) { "Wakeup-driven Turn failed after lease handoff for agent=${agentId.value}." }
+                    if (reportedFailures.isReported(failure)) {
+                        turnPersistenceLogger.debug(failure) {
+                            "Wakeup-driven Turn failed after lease handoff for agent=${agentId.value} (already logged by runtime)."
+                        }
+                    } else {
+                        turnPersistenceLogger.warn(failure) {
+                            "Wakeup-driven Turn failed after lease handoff for agent=${agentId.value}."
+                        }
+                    }
                 }
             }
         }

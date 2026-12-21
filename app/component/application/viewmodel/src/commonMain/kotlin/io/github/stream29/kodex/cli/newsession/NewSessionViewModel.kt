@@ -51,6 +51,7 @@ private class DefaultNewSessionViewModel(
     override val environmentId = draft.environmentId
     override val environments = draft.environments
     override val composer = draft.composer
+    override val submitting: StateFlow<Boolean> = arguments.submitting
     override val localOverrides = draft.localOverrides
     override val daemonRegistrationCommand = daemonRegistrationCommand(arguments.backendUrl)
 
@@ -77,8 +78,8 @@ private class DefaultNewSessionViewModel(
         }
     }.stateIn(local, SharingStarted.Eagerly, onlineClients.value)
 
-    override val submissionBlock = combine(settings, onlineClients, environments, providerCatalog, ::submissionBlock)
-        .stateIn(local, SharingStarted.Eagerly, submissionBlock(settings.value, onlineClients.value, environments.value, providerCatalog.value))
+    override val submissionBlock = combine(settings, clients, environments, providerCatalog, ::submissionBlock)
+        .stateIn(local, SharingStarted.Eagerly, submissionBlock(settings.value, clients.value, environments.value, providerCatalog.value))
 
     private val runner = combine(settings, menuClients, probe, providerCatalog, ::projectRunner)
         .stateIn(local, SharingStarted.Eagerly, projectRunner(settings.value, menuClients.value, null, providerCatalog.value))
@@ -224,6 +225,9 @@ private class DefaultNewSessionViewModel(
             config.clientConfigId,
         )
 
+    private fun canSubmit(snapshot: NewSessionDraftSettings): Boolean =
+        submissionBlock(snapshot, clients.value, environments.value, providerCatalog.value) == null
+
     override fun refreshAcpClients() = refresh.update { it + 1 }
 
     private suspend fun editResponses(
@@ -278,7 +282,7 @@ private class DefaultNewSessionViewModel(
         open: suspend (AgentId) -> AgentTabViewModel,
     ): AgentTabViewModel? {
         owner.ensureActive()
-        return draft.submit(expectedRevision, ::canUseAcp, open)
+        return draft.submit(expectedRevision, ::canSubmit, open)
     }
 
     override fun close() { runtimeConfiguration.close(); draft.close(); owner.cancel() }
@@ -342,7 +346,7 @@ private fun submissionBlock(
         return "The selected Gemini provider or model is unavailable. $SelectProviderToSend"
     }
     if (provider is AgentProviderConfig.Acp &&
-        clients.orEmpty().findOnlineAcpClient(cwd.environmentId, provider.clientConfigId) == null
+        !clients.orEmpty().hasOnlineAcpClient(environments, cwd.environmentId, provider.clientConfigId)
     ) return "The selected ACP provider is offline or unavailable. $SelectProviderToSend"
     if (!environments.isOnline(cwd.environmentId)) return "Select an online workspace to send."
     return null

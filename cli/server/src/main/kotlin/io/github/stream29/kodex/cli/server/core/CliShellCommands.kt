@@ -4,9 +4,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.GlobalOperationRejected
 import io.github.stream29.kodex.cli.contract.CliCommandId
-import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.isTombstoneEnvironment
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.utils.shellclient.ShellName
 import io.ktor.http.HttpStatusCode
@@ -66,23 +66,13 @@ private suspend fun CliContext.handleShellUpsert(
     }
     return runShellCommand(phase) {
         val envId = resolveTargetEnvironmentId(backend, rawEnv)
-        val current = if (mode == UpsertEnvironmentShellMode.UpdateOnly && (base == null || script == null || description == null)) {
-            backend.listEnvironmentShells(envId).shells.firstOrNull { it.name == name }
-                ?: throw CliOperationRejected("shell_not_registered", "Registered shell '$name' was not found.")
-        } else null
-        val previous = current?.let {
-            it.spec as? EnvironmentShellSpec.Derived
-                ?: throw CliOperationRejected("invalid_request", "Auto-detected shell '$name' cannot be updated.")
-        }
         backend.upsertEnvironmentShell(
-            UpsertEnvironmentShellRequest(
-                environmentId = envId,
-                name = name,
-                base = base ?: previous?.base ?: cliUsage("Specify --base <DIRECT_SHELL>."),
-                script = script ?: previous?.script ?: cliUsage("Specify --script <SCRIPT> or --file."),
-                description = description ?: current?.description.orEmpty(),
-                mode = mode,
-            ),
+            environmentId = envId,
+            name = name,
+            mode = mode,
+            base = base,
+            script = script,
+            description = description,
         )
     }
 }
@@ -122,14 +112,14 @@ private suspend fun CliContext.resolveTargetEnvironmentId(
     backend: CliCoreBackend,
     rawSelector: String?,
 ): EnvironmentId {
-    val active = backend.getEnvironments()
-        .filter { !isTombstoneEnvironment(it) && it.status != EnvironmentStatus.Revoked }
-
+    val environments = backend.getEnvironments()
     if (rawSelector != null) {
-        val selector = rawSelector.trim()
-        if (selector.isEmpty()) cliUsage("--env must not be blank.")
-        return matchEnvironmentSelector(active, selector).environmentId
+        if (rawSelector.isBlank()) cliUsage("--env must not be blank.")
+        return resolveEnvironmentByName(environments, rawSelector).environmentId
     }
+
+    val active = environments
+        .filter { !isTombstoneEnvironment(it) && it.status != EnvironmentStatus.Revoked }
 
     val callerAgentId = agentId
     if (callerAgentId != null) {
@@ -156,27 +146,8 @@ private suspend fun CliContext.resolveTargetEnvironmentId(
     }
     throw CliOperationRejected(
         "environment_required",
-        "Multiple execution environments are available; specify --env <name|id>.",
+        "Multiple execution environments are available; specify --env <env_name>.",
     )
-}
-
-internal fun matchEnvironmentSelector(
-    active: List<EnvironmentDescriptor>,
-    selector: String,
-): EnvironmentDescriptor {
-    active.firstOrNull { it.environmentId.value == selector }?.let { return it }
-    val byName = active.filter { it.displayName == selector }
-    return when {
-        byName.isEmpty() -> throw CliOperationRejected(
-            "unknown_environment",
-            "Unknown execution environment '$selector'. Run `kodex environment list` to inspect available environments.",
-        )
-        byName.size > 1 -> throw CliOperationRejected(
-            "ambiguous_environment",
-            "Environment name '$selector' matches multiple environments; specify an environment ID.",
-        )
-        else -> byName.single()
-    }
 }
 
 private fun parseShellNameArg(raw: String): String {

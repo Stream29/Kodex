@@ -21,4 +21,5 @@ public expect fun ActionTextInput(
     autoFocus: Boolean = false,
     multiline: Boolean = true,
     focusRequester: FocusRequester? = null,
+    isReadOnly: () -> Boolean = { readOnly },
 ): Unit

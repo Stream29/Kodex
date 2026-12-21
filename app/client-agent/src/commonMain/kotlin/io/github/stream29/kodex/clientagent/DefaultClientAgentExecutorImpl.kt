@@ -17,11 +17,9 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSys
 import io.github.stream29.kodex.utils.shellclient.ProcessSession
 import io.github.stream29.kodex.utils.shellclient.ProcessStdinClosedException
 import io.github.stream29.kodex.utils.shellclient.RawProcessCommand
-import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellClient
-import io.github.stream29.kodex.utils.shellclient.ShellProcessCommand
-import io.github.stream29.kodex.utils.shellclient.default
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
+import io.github.stream29.kodex.utils.shellclient.resolveDefaultHostCommandShell
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -467,15 +465,14 @@ public actual class DefaultClientAgentExecutor internal constructor(
         var process: ProcessSession? = null
         return try {
             val exitCode = withTimeout(EnvironmentHookTimeout) {
-                val started = shellClient.start(
-                    ShellProcessCommand(
-                        command = operation.command,
-                        workingDirectory = workingDirectory,
-                        shell = Shell.default,
-                        login = false,
-                        tty = false,
-                        environment = injectedEnv,
-                    ),
+                val shell = resolveDefaultHostCommandShell()
+                val started = shellClient.launchShellCommand(
+                    shell = shell,
+                    command = operation.command,
+                    workingDirectory = workingDirectory,
+                    environment = injectedEnv,
+                    tty = false,
+                    login = false,
                 )
                 process = started
                 processMutex.withLock {
@@ -529,8 +526,13 @@ public actual class DefaultClientAgentExecutor internal constructor(
             IllegalStateException("Could not close $context", failure)
         }
         val exitCode = try {
-            withTimeoutOrNull(ProcessShutdownWaitMillis) { readExitCode(process, context) }
-                ?: error("Timed out waiting ${ProcessShutdownWaitMillis}ms for $context to exit")
+            withTimeoutOrNull(ProcessShutdownWaitMillis) {
+                try {
+                    readExitCode(process, context)
+                } finally {
+                    process.scope.coroutineContext[Job]?.join()
+                }
+            } ?: error("Timed out waiting ${ProcessShutdownWaitMillis}ms for $context to exit")
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {

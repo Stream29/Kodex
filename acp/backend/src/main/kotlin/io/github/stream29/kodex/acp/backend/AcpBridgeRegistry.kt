@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
+import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -13,16 +14,23 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -43,6 +51,13 @@ public interface AcpBridgeDirectory {
     ): LiveAcpAttachment?
     public suspend fun publishAttachment(attachment: LiveAcpAttachment)
     public suspend fun closeAgent(agentId: AgentId)
+}
+
+/** Outcome of [DefaultAcpBridgeRegistry.awaitEnvironmentAvailable]. */
+internal enum class AcpEnvironmentWaitResult {
+    AlreadyOnline,
+    EnvironmentOnline,
+    ControlsChanged,
 }
 
 /** Owns the process for each active ACP binding, independently of Agent/Turn residency. */
@@ -77,6 +92,7 @@ public class DefaultAcpBridgeRegistry(
     private val entries = MutableStateFlow<Map<AcpBridgeKey, Entry>>(emptyMap())
     private val disconnectedThrough = mutableMapOf<String, Long>()
     private var closed = false
+    private val closedSignal = CompletableDeferred<Unit>()
     private val deletionSubscription = configService.onClientDeleted(::retireClient)
     private val ownerCompletion = scope.coroutineContext[Job]?.invokeOnCompletion { shutdown() }
 
@@ -99,14 +115,148 @@ public class DefaultAcpBridgeRegistry(
             retireClient(id)
             throw AcpClientUnavailableException(id)
         }
-        require(client.environmentId == key.cwd.environmentId) {
-            "ACP client '$id' is not bound to environment '${key.cwd.environmentId}'."
+        if (client.environmentId != key.cwd.environmentId) {
+            throw AcpClientUnavailableException(
+                id,
+                "ACP client '$id' is not bound to environment '${key.cwd.environmentId}'.",
+            )
         }
         return client
     }
 
-    internal fun ensureEnvironmentOnline(clientConfig: AcpClientConfig): Unit {
-        envProvider.requireOnlineEnvironment(clientConfig.environmentId)
+    internal suspend fun awaitEnvironmentAvailable(
+        key: AcpBridgeKey,
+        host: ProviderHost,
+        baselineControlsVersion: Long? = null,
+    ): AcpEnvironmentWaitResult {
+        currentCoroutineContext().ensureActive()
+        host.requireActiveTurn()
+        val client = resolveClient(key)
+        val envId = client.environmentId
+        if (isEnvironmentReady(envId)) {
+            return AcpEnvironmentWaitResult.AlreadyOnline
+        }
+        val baselineVersion = baselineControlsVersion ?: host.currentControlsVersion()
+        return awaitEnvironmentOffline(key, host, envId, baselineVersion)
+    }
+
+    private fun isEnvironmentReady(envId: String): Boolean =
+        isDescriptorReady(envId, envProvider.resolveEnvironmentById(envId))
+
+    private fun isDescriptorReady(envId: String, descriptor: AcpEnvironmentDescriptor?): Boolean {
+        val open = synchronized(lock) { !closed && scope.isActive }
+        check(open) { "The ACP bridge registry is closed." }
+        if (descriptor == null || !descriptor.online) return false
+        val generation = descriptor.generation ?: return true
+        return synchronized(lock) {
+            check(!closed && scope.isActive) { "The ACP bridge registry is closed." }
+            !isDisconnected(envId, generation)
+        }
+    }
+
+    private suspend fun awaitEnvironmentOffline(
+        key: AcpBridgeKey,
+        host: ProviderHost,
+        envId: String,
+        baselineVersion: Long,
+    ): AcpEnvironmentWaitResult = coroutineScope {
+        val outcome = CompletableDeferred<AcpEnvironmentWaitResult>()
+        val catalogCheckSignals = Channel<Unit>(Channel.CONFLATED)
+        val deletionHook = configService.onClientDeleted { deletedId ->
+            if (deletedId == key.clientConfigId) {
+                catalogCheckSignals.trySend(Unit)
+            }
+        }
+
+        suspend fun failOutcome(failure: Throwable) {
+            if (failure !is CancellationException || currentCoroutineContext().isActive) {
+                outcome.completeExceptionally(failure)
+            }
+        }
+
+        val envWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                envProvider.observeEnvironments()
+                    .map { descriptors -> descriptors.firstOrNull { it.environmentId == envId } }
+                    .distinctUntilChangedBy { descriptor -> descriptor?.let { it.online to it.generation } }
+                    .collect { descriptor ->
+                        if (isDescriptorReady(envId, descriptor) && isEnvironmentReady(envId)) {
+                            host.requireActiveTurn()
+                            resolveClient(key)
+                            outcome.complete(AcpEnvironmentWaitResult.EnvironmentOnline)
+                        }
+                    }
+            } catch (failure: Throwable) {
+                failOutcome(failure)
+                if (failure is CancellationException) throw failure
+            }
+        }
+
+        val controlsWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                host.observeControlsVersion().collect { version ->
+                    if (version > baselineVersion) {
+                        outcome.complete(AcpEnvironmentWaitResult.ControlsChanged)
+                    }
+                }
+            } catch (failure: Throwable) {
+                failOutcome(failure)
+                if (failure is CancellationException) throw failure
+            }
+        }
+
+        val catalogWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                configService.streamCatalogNonce()
+                    .drop(1)
+                    .collect { catalogCheckSignals.trySend(Unit) }
+            } catch (failure: Throwable) {
+                failOutcome(failure)
+                if (failure is CancellationException) throw failure
+            }
+        }
+
+        val clientVerifier = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                for (signal in catalogCheckSignals) {
+                    resolveClient(key)
+                }
+            } catch (failure: Throwable) {
+                failOutcome(failure)
+                if (failure is CancellationException) throw failure
+            }
+        }
+
+        val closeWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                closedSignal.await()
+                outcome.completeExceptionally(IllegalStateException("The ACP bridge registry is closed."))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            }
+        }
+
+        try {
+            // Subscribe-then-snapshot re-check closes any edge between the fast path and collectors.
+            if (!outcome.isCompleted) {
+                host.requireActiveTurn()
+                resolveClient(key)
+                if (isEnvironmentReady(envId)) {
+                    outcome.complete(AcpEnvironmentWaitResult.EnvironmentOnline)
+                } else if (host.currentControlsVersion() > baselineVersion) {
+                    outcome.complete(AcpEnvironmentWaitResult.ControlsChanged)
+                }
+            }
+            outcome.await()
+        } finally {
+            deletionHook.close()
+            catalogCheckSignals.close()
+            envWatcher.cancel()
+            controlsWatcher.cancel()
+            catalogWatcher.cancel()
+            clientVerifier.cancel()
+            closeWatcher.cancel()
+        }
     }
 
     internal fun isEnvironmentOnline(clientConfig: AcpClientConfig): Boolean =
@@ -276,6 +426,7 @@ public class DefaultAcpBridgeRegistry(
             disconnectedThrough.clear()
             detachEntries { _, _ -> true }
         }
+        closedSignal.complete(Unit)
         removed.forEach { it.handle.close() }
     }
 

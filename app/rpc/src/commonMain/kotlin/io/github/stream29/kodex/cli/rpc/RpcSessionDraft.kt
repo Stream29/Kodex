@@ -12,18 +12,12 @@ import io.github.stream29.kodex.app.session.contract.DraftProviderSelection
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.session.contract.NewSessionLocalOverrides
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.llmProviderFor
-import io.github.stream29.kodex.app.settings.contract.chooseGemini
-import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
-import io.github.stream29.kodex.backend.http.BusinessCallException
-import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.cli.agent.createComposerDraft
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
@@ -353,7 +347,7 @@ internal class RpcSessionDraft constructor(
 
     override suspend fun <T> submit(
         expectedRevision: Long,
-        canUseAcp: (AgentCwd, AgentProviderConfig.Acp) -> Boolean,
+        canSubmit: (NewSessionDraftSettings) -> Boolean,
         open: suspend (AgentId) -> T,
     ): T? {
         checkOpen()
@@ -367,15 +361,11 @@ internal class RpcSessionDraft constructor(
                 captured.revision != expectedRevision || captured.text.isBlank()
             ) return null
             val capturedLocation = location.value
-            val cwd = capturedLocation.cwd ?: return null
-            if (cwd.environmentId !in environments.value.onlineIds()) return null
             val defaults = global.settings.value.newSession
-            val provider = (providerFor(defaults, capturedLocation) as? DraftProviderSelection.Selected)?.configuration ?: return null
-            if (provider is AgentProviderConfig.Acp && !canUseAcp(cwd, provider)) return null
-            if (provider is AgentProviderSelection.Responses && providerCatalog.value.responsesProviderFor(provider.providerId) == null) return null
-            if (provider is AgentProviderConfig.Gemini &&
-                providerCatalog.value.llmProviderFor(provider.providerId)?.chooseGemini(provider.model) == null
-            ) return null
+            val snapshot = project(defaults, capturedLocation)
+            if (!canSubmit(snapshot)) return null
+            val cwd = snapshot.cwd ?: return null
+            val provider = snapshot.providerConfig ?: return null
             // Drop an obsolete target before leaving for G45. Closing that earlier tab while
             // creation is in flight must not discard the receipt for a different root.
             val previous = pendingFirstSubmit.updateAndGet { it?.takeIf { pending -> pending.matches(capturedLocation, defaults) } }
@@ -406,14 +396,9 @@ internal class RpcSessionDraft constructor(
             val persisted = open(intent.rootAgentId)
             checkOpen()
             if (pendingFirstSubmit.value != intent) return null
-            val receipt = backend.admitFirstSubmit(intent.rootAgentId, TurnControlRequests.Submit(
+            backend.admitFirstSubmit(intent.rootAgentId, TurnControlRequests.Submit(
                 intent.commandId, listOf(ContentItem.InputText(captured.text.trim())), intent.initialRevertClock,
             ))
-            if (receipt.commandId != intent.commandId) {
-                throw BusinessCallException(
-                    BusinessCallFailure.Unconfirmed, StatelessAgentRoutes.submit.id, "Accepted a different command ID",
-                )
-            }
             if (!pendingFirstSubmit.compareAndSet(intent, null)) return persisted
             val current = location.value
             if (!intent.matches(current) || !composer.clear(intent.draftRevision)) return persisted

@@ -158,9 +158,12 @@ public actual fun TextInput(
     onValueChanged: ((TextInputValue) -> Unit)?,
     readOnly: Boolean,
     multiline: Boolean,
+    isReadOnly: () -> Boolean,
 ) {
     val latestOnKeyEvent = rememberUpdatedState(onKeyEvent)
     val latestOnValueChanged = rememberUpdatedState(onValueChanged)
+    val latestReadOnly = rememberUpdatedState(readOnly)
+    val latestIsReadOnly = rememberUpdatedState(isReadOnly)
     val requesterModifier = if (focusRequester == null) Modifier else Modifier.focusRequester(focusRequester)
     val firstVisibleRow = state.resolvedScrollOffset(layout)
     val cursorViewportRow =
@@ -179,12 +182,14 @@ public actual fun TextInput(
         state.commitViewport(layout, firstVisibleRow)
     }
 
+    fun isLocked(): Boolean = latestReadOnly.value || latestIsReadOnly.value()
+
     fun notifyIfChanged(changed: Boolean) {
-        if (changed) latestOnValueChanged.value?.invoke(state.value)
+        if (changed && !isLocked()) latestOnValueChanged.value?.invoke(state.value)
     }
 
     fun applyEdit(edit: TextInputEdit) {
-        if (!readOnly) notifyIfChanged(state.edit(edit))
+        if (!isLocked()) notifyIfChanged(state.edit(edit))
     }
 
     fun moveCursor(movement: TextInputMovement) {
@@ -208,22 +213,24 @@ public actual fun TextInput(
             .focusCursor(layout.cursorColumn, cursorViewportRow)
             .scrollable(state = scrollableState)
             .onPasteEvent { event ->
+                if (isLocked()) return@onPasteEvent true
                 val normalized = event.text.normalizeLineEndings()
                 val inserted = if (multiline) normalized else collapseSingleLineBreaks(normalized)
                 if (inserted.isNotEmpty()) applyEdit(TextInputEdit.Insert(inserted))
                 true
             }
             .onKeyEvent { event ->
+                val locked = isLocked()
                 when {
-                    readOnly && event.key == "Enter" -> true
-                    !readOnly && latestOnKeyEvent.value?.invoke(event) == true -> true
+                    locked && event.key == "Enter" -> true
+                    !locked && latestOnKeyEvent.value?.invoke(event) == true -> true
                     event.matchesControlKey("z") -> {
-                        notifyIfChanged(!readOnly && state.undo())
+                        if (!locked) notifyIfChanged(state.undo())
                         true
                     }
 
                     event.matchesControlKey("y") -> {
-                        notifyIfChanged(!readOnly && state.redo())
+                        if (!locked) notifyIfChanged(state.redo())
                         true
                     }
 

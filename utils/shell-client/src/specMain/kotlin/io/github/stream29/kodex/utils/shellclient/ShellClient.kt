@@ -12,23 +12,22 @@ import kotlinx.io.files.Path
  * requesting process-tree termination.
  */
 public interface ShellClient : CoroutineScope, AutoCloseable {
-    /**
-     * Starts [command] using its explicitly selected shell and pipe/PTY mode.
-     *
-     * @throws ProcessException when the client is closed, the command is blank,
-     * or the platform cannot create the requested PTY.
-     * @throws IllegalStateException when a pipe backend forwards a direct-process
-     * startup failure.
-     * @throws kotlinx.coroutines.CancellationException when suspendable startup
-     * is cancelled outside a platform failure-wrapping boundary.
-     */
-    public suspend fun start(command: ShellProcessCommand): ProcessSession
-
     /** Layer 0: starts an executable with literal arguments, without a shell. */
     public suspend fun start(command: RawProcessCommand): ProcessSession =
         throw ProcessException("This shell client does not implement raw process startup.")
 
-    /** Starts [command] in the resolved [shell], using login initialization where supported. */
+    /**
+     * Starts [command] in the resolved [shell], using login initialization where supported and
+     * falling back to a private temporary script file when platform or shell inline command limits
+     * require one.
+     *
+     * @throws ProcessException when the client is closed, [command] is blank, a required temporary
+     * script cannot be created, the platform cannot create the requested PTY, or process startup
+     * fails.
+     * @throws IllegalArgumentException when [command] contains NUL or [environment] violates
+     * [RawProcessCommand] validation.
+     * @throws kotlinx.coroutines.CancellationException when suspendable startup is cancelled.
+     */
     public suspend fun launchShellCommand(
         shell: ResolvedShellSpec,
         command: String,

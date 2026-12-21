@@ -36,7 +36,6 @@ public actual fun ComposerContent(
     newLineKey: NewLineKey,
     autoFocus: Boolean,
     enabled: Boolean,
-    readOnly: Boolean,
     maximumEditorLines: Int,
     frame: @Composable (content: @Composable () -> Unit) -> Unit,
 ) {
@@ -61,9 +60,9 @@ public actual fun ComposerContent(
                     submitKey = newLineKey.submitKey,
                     autoFocus = autoFocus,
                     enabled = enabled,
-                    readOnly = readOnly || state.submission is ComposerSubmissionState.Submitting,
+                    readOnly = state.submission is ComposerSubmissionState.Submitting,
                     onSubmit = { text, cursor ->
-                        if (enabled && !readOnly) {
+                        if (enabled) {
                             composerSubmissionRevision(state.ownerId, text, cursor, viewModel.state.value)?.let { revision ->
                                 scope.launch(start = CoroutineStart.UNDISPATCHED) { viewModel.submit(revision) }
                             }

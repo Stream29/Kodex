@@ -16,6 +16,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
@@ -38,6 +39,7 @@ public interface AcpEnvironmentBridgeProvider {
     public fun listAcpEnvironments(): List<AcpEnvironmentDescriptor>
     public fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor?
     public fun resolveEnvironmentById(environmentId: String): AcpEnvironmentDescriptor?
+    public fun observeEnvironments(): Flow<List<AcpEnvironmentDescriptor>> = emptyFlow()
     public suspend fun openTransport(
         environmentId: String,
         command: String,

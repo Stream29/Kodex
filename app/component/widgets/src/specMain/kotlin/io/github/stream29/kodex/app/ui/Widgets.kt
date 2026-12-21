@@ -41,7 +41,8 @@ public expect fun UiAction(
  * Edits externally owned text and its active UTF-16 cursor. Selection, composition, undo,
  * focus and viewport remain in the renderer. Equal external values must not reset IME composition.
  * Enter used to commit composition must not submit. A changed owner must remount this widget.
- * Read-only permits navigation but neither mutation nor submission.
+ * Read-only permits navigation but neither mutation nor submission; input and submission callbacks
+ * must check live [isReadOnly] state rather than relying only on the last recomposed [readOnly].
  * Submit synchronously supplies the current widget buffer, even before its external echo renders.
  * When [revision] is supplied, [onChange] returns the component's accepted revision; older echoes
  * cannot roll back a newer local edit. Revisions are monotonic within one mounted owner.
@@ -60,6 +61,7 @@ public expect fun UiEditor(
     maximumLines: Int = 6,
     submitKey: SubmitKey = SubmitKey.Enter,
     revision: Long? = null,
+    isReadOnly: () -> Boolean = { readOnly },
 ): Unit
 
 /**

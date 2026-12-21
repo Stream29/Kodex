@@ -10,9 +10,8 @@ import io.github.stream29.kodex.utils.osenvironment.requireUserHomeDirectory
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.ProcessCommand
 import io.github.stream29.kodex.utils.processclient.ProcessSession
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.argumentsBeforeCommand
-import io.github.stream29.kodex.utils.shellclient.default
+import io.github.stream29.kodex.utils.shellclient.inlineCommandArguments
+import io.github.stream29.kodex.utils.shellclient.resolveDefaultHostCommandShell
 import io.modelcontextprotocol.kotlin.sdk.client.CoroutineStdioSink
 import io.modelcontextprotocol.kotlin.sdk.client.CoroutineStdioSource
 import io.modelcontextprotocol.kotlin.sdk.client.StdioClientTransport
@@ -55,11 +54,11 @@ internal suspend fun ProcessClient.openMcpStdioTransport(
     configuration: McpServerConfiguration.Stdio,
     workingDirectory: Path? = null,
 ): ProcessOwnedTransport {
-    val shell = Shell.default
+    val shell = resolveDefaultHostCommandShell()
     val process = start(
         ProcessCommand(
-            executable = shell.path.toString(),
-            arguments = shell.type.argumentsBeforeCommand(login = false) + configuration.command,
+            executable = shell.executable,
+            arguments = shell.inlineCommandArguments(configuration.command, login = false),
             workingDirectory = workingDirectory ?: requireUserHomeDirectory(),
         ),
     )

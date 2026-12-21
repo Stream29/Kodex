@@ -721,7 +721,6 @@ private fun GraphicalApplication(
                                         viewModel = draft,
                                         newLineKey = currentNewLineKey,
                                         onSubmit = submit,
-                                        submissionPending = viewModel.newSessionSubmitting,
                                         onBrowseWorkingDirectory = { actions.browseWorkingDirectory() },
                                         onOpenSettings = { openSettings { viewModel.openSettings(initialPage = SettingsPage.NewSession) } },
                                         onOperationFailure = onOperationFailure,

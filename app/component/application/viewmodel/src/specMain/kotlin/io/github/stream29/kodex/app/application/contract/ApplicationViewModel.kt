@@ -13,10 +13,7 @@ import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogViewModel
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-
-private val idleNewSessionSubmission: StateFlow<Boolean> = MutableStateFlow(false)
 
 public sealed interface SettingsPopupTarget {
     public data object Global : SettingsPopupTarget
@@ -77,8 +74,6 @@ public interface ApplicationViewModel : AutoCloseable {
     public val navigation: StateFlow<ApplicationNavigationState>
     /** Stable reusable child, separate from persisted tabs; never recreated by navigation. */
     public val newSession: NewSessionViewModel
-    /** True from application admission until the New Session command completes, even if its caller unmounts. */
-    public val newSessionSubmitting: StateFlow<Boolean> get() = idleNewSessionSubmission
     /** Stable, lazy grouped catalog; independent of selected Agents and exclusive popups. */
     public val sessionCatalog: SessionGroupsViewModel? get() = null
     public val tasksCatalog: TasksCatalogViewModel? get() = null

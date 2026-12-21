@@ -74,6 +74,7 @@ import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.uuid.Uuid
 
 internal fun SharedFlow<AgentTurnError>.forAgent(agentId: AgentId): Flow<TurnError> =
     mapNotNull { if (it.agentId == agentId) it.error else null }
@@ -219,11 +220,11 @@ internal class BuiltInSessionCore(
     /** Observe live rejections before admission, without waiting for a transport registration. */
     @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun observeCommand(
-        commandId: String,
-        write: suspend (TimelineHead) -> TurnControlAccepted,
+        write: suspend (commandId: String, before: TimelineHead) -> TurnControlAccepted,
         extraObservation: Flow<Any?>? = null,
         effect: suspend (before: TimelineHead, now: TimelineHead, turn: TurnState) -> Boolean,
     ): TimelineHead = supervisorScope {
+        val commandId = Uuid.random().toString()
         val round = activeRound()
         val before = subscriptions.head.value
         val queueBefore = subscriptions.controls.value.version
@@ -233,7 +234,7 @@ internal class BuiltInSessionCore(
         }
         try {
             check(round === activeRound()) { "The Agent subscriptions changed before admission." }
-            val accepted = write(before)
+            val accepted = write(commandId, before)
             check(accepted.commandId == commandId) { "Admission returned a different command ID." }
             val settlement = async {
                 var seenQueued = false

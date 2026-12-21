@@ -18,7 +18,6 @@ import io.github.stream29.kodex.provider.ProviderOAuth
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
 import io.github.stream29.kodex.rpc.models.OAuthTarget
-import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.shell.ShellCatalogService
 import kotlin.time.Duration.Companion.seconds
@@ -42,10 +41,14 @@ internal suspend fun EnvironmentInventory.renameChecked(environmentId: Environme
 }
 
 internal suspend fun ShellCatalogService.upsert(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog =
-    when (request.mode) {
-        UpsertEnvironmentShellMode.CreateOnly -> addDerived(request)
-        UpsertEnvironmentShellMode.UpdateOnly -> updateDerived(request)
-    }
+    upsert(
+        environmentId = request.environmentId,
+        name = request.name,
+        mode = request.mode,
+        base = request.base,
+        script = request.script,
+        description = request.description,
+    )
 
 internal suspend fun AcpAccountUsageStore.readUsage(clientId: String): AcpAccountUsageState =
     withAcpUsage { getUsage(clientId) }

@@ -2,7 +2,22 @@ package io.github.stream29.kodex.env.protocol
 
 import de.infix.testBalloon.framework.core.testSuite
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+private fun descriptor(
+    id: String,
+    name: String,
+    status: EnvironmentStatus = EnvironmentStatus.Online,
+    hostname: String = "$id-host",
+): EnvironmentDescriptor = EnvironmentDescriptor(
+    environmentId = EnvironmentId(id),
+    displayName = name,
+    osPlatform = OsPlatform.Linux,
+    hostname = hostname,
+    status = status,
+)
 
 val qualifiedCwdTest by testSuite {
     test("first colon delimits the name and preserves the remote path") {
@@ -34,5 +49,57 @@ val qualifiedCwdTest by testSuite {
         assertEquals(CwdEnvironmentMatch.Ambiguous, aliases.matchEnvironment("dev", Row::id, true, Row::display))
         assertEquals(CwdEnvironmentMatch.Unique(target), catalog.matchEnvironment("dev", Row::id, true, Row::display))
         assertEquals(CwdEnvironmentMatch.Unknown, catalog.matchCwdEnvironment("dev", Row::display))
+    }
+    test("isTombstoneEnvironment identifies only revoked records scrubbed to their internal ID") {
+        assertTrue(isTombstoneEnvironment(descriptor("env-1", "env-1", EnvironmentStatus.Revoked)))
+        assertFalse(isTombstoneEnvironment(descriptor("env-1", "OldBox", EnvironmentStatus.Revoked)))
+        assertFalse(isTombstoneEnvironment(descriptor("env-1", "env-1", EnvironmentStatus.Online)))
+        assertFalse(isTombstoneEnvironment(descriptor("env-1", "env-1", EnvironmentStatus.Offline)))
+    }
+    test("matchEnvironmentName enforces exact displayName matching without ID, case, hostname, or trim fallback") {
+        val uuidId = "550e8400-e29b-41d4-a716-446655440000"
+        val online = descriptor(uuidId, "MacBook", EnvironmentStatus.Online, hostname = "macbook.local")
+        val namedAfterOtherId = descriptor("env-b", uuidId, EnvironmentStatus.Online, hostname = "b.local")
+        val offlineDuplicate = descriptor("env-c", "MacBook", EnvironmentStatus.Offline, hostname = "c.local")
+        val offlineUnique = descriptor("env-d", "OfflineBox", EnvironmentStatus.Offline, hostname = "d.local")
+
+        assertEquals(EnvironmentNameMatch.Unique(online), listOf(online, offlineUnique).matchEnvironmentName("MacBook"))
+        assertEquals(EnvironmentNameMatch.Unique(offlineUnique), listOf(online, offlineUnique).matchEnvironmentName("OfflineBox"))
+        assertEquals(EnvironmentNameMatch.Ambiguous, listOf(online, offlineDuplicate).matchEnvironmentName("MacBook"))
+
+        // When A's environmentId equals B's displayName, only B is selected and UUID-like display names remain valid.
+        assertEquals(
+            EnvironmentNameMatch.Unique(namedAfterOtherId),
+            listOf(online, namedAfterOtherId).matchEnvironmentName(uuidId),
+        )
+
+        val catalog = listOf(online, namedAfterOtherId, offlineUnique)
+        for (rejected in listOf("", "   ", "macbook", "MACBOOK", "MacBook ", " MacBook", "macbook.local", "env-b", "env-d")) {
+            assertEquals(EnvironmentNameMatch.Unknown, catalog.matchEnvironmentName(rejected), "expected Unknown for '$rejected'")
+        }
+    }
+    test("matchEnvironmentName distinguishes preserved revoked names from active names and tombstones") {
+        val activeShared = descriptor("env-active", "Shared", EnvironmentStatus.Online)
+        val offlineShared = descriptor("env-offline", "Shared", EnvironmentStatus.Offline)
+        val revokedShared = descriptor("env-revoked-shared", "Shared", EnvironmentStatus.Revoked)
+        val revokedOnly = descriptor("env-revoked-only", "Retired", EnvironmentStatus.Revoked, hostname = "retired.local")
+        val tombstone = descriptor("env-tombstone", "env-tombstone", EnvironmentStatus.Revoked)
+        val catalog = listOf(revokedShared, activeShared, revokedOnly, tombstone)
+
+        // Revoked record sharing a real name does not occupy or make ambiguous an active name.
+        assertEquals(EnvironmentNameMatch.Unique(activeShared), catalog.matchEnvironmentName("Shared"))
+        assertEquals(
+            EnvironmentNameMatch.Ambiguous,
+            (catalog + offlineShared).matchEnvironmentName("Shared"),
+        )
+
+        // Only matching a preserved revoked real name reports Revoked (still exact case-sensitive displayName).
+        assertEquals(EnvironmentNameMatch.Revoked, catalog.matchEnvironmentName("Retired"))
+        for (rejected in listOf("retired", "Retired ", "env-revoked-only", "retired.local")) {
+            assertEquals(EnvironmentNameMatch.Unknown, catalog.matchEnvironmentName(rejected), "expected Unknown for '$rejected'")
+        }
+
+        // Tombstones are always Unknown, never Revoked or Unique.
+        assertEquals(EnvironmentNameMatch.Unknown, catalog.matchEnvironmentName("env-tombstone"))
     }
 }

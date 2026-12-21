@@ -106,7 +106,7 @@ private val resumeChoice = opt(
 )
 private val agent = opt("agent", "ID", "Target Agent ID. May be in another session. Does not change the caller.", "a")
 private val agentOrCaller = agent.copy(description = "Target Agent ID, including other sessions. Defaults to the calling Agent.")
-private val env = opt("env", "ENV", "Target environment name or ID.", "e")
+private val env = opt("env", "ENV_NAME", "Target environment name.", "e")
 private val id = opt("id", "ID", "ACP client profile ID.")
 private val server = operand("SERVER")
 private val terminalId = listOf(CliOperand("TERMINAL-ID", help = "Terminal address AGENT:LOCAL or cli:LOCAL. Existing opaque references still work; use -- if one begins with '-'."))
@@ -134,7 +134,7 @@ private val scheduleText = listOf(
     message.copy(description = "Message to deliver when the schedule fires."),
     file.copy(description = "Read the message from a Daemon file ([<env>:]<path>) instead of --message."),
 )
-private val shellEnv = opt("env", "ENV", "Target environment name or ID (defaults to current Agent environment or sole online environment).", "e")
+private val shellEnv = opt("env", "ENV_NAME", "Target environment name (defaults to current Agent environment or sole online environment).", "e")
 private val shellUpsert = listOf(
     shellEnv,
     opt("base", "DIRECT_SHELL", "Auto-detected direct shell that executes the script."),
@@ -174,7 +174,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(AcpClientAdd, "Create or update an ACP client profile.", listOf(
         opt("id", "ID", "Update an existing profile ID. Omit to create a new profile."),
         opt("name", "NAME", "Client profile name."),
-        opt("env", "ENV", "Target environment name or ID."),
+        opt("env", "ENV_NAME", "Target environment name."),
         opt("command", "CMD", "ACP client executable."),
         opt("arg", "ARG", "Executable argument (repeatable).", repeat = true),
         opt("default", "KEY=VALUE", "Default config option (repeatable).", repeat = true),

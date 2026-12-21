@@ -71,9 +71,12 @@ public actual fun NewSessionScreen(
             if (showTitle) Text(title, textStyle = TuiTheme.typography.title)
             if (showDescription) Text(description, textStyle = TuiTheme.typography.supporting)
             val submit: (Long) -> Unit = { revision ->
-                if (viewModel.submissionBlock.value == null) onSubmit(revision)
+                val current = viewModel.composer.state.value
+                if (!viewModel.submitting.value && viewModel.submissionBlock.value == null &&
+                    current.revision == revision && current.text.isNotBlank()
+                ) onSubmit(revision)
             }
-            NewSessionDraft(viewModel.composer, newLineKey, submit, maximumEditorLines = editorRows) { content ->
+            NewSessionDraft(viewModel, newLineKey, submit, maximumEditorLines = editorRows) { content ->
                 Box(Modifier.width(groupWidth).newSessionComposerBorder(bordered, borderColor)) { content() }
             }
             blockLines.forEach { Text(it, textStyle = TuiTheme.typography.supporting) }

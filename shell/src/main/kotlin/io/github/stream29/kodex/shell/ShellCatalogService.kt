@@ -6,7 +6,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.ShellsPr
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
-import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
 
 private val logger = KotlinLogging.logger {}
@@ -48,15 +47,16 @@ public class ShellCatalogService(
         hostDefault: String?,
     ): EnvironmentShellCatalog = ShellRules.buildCatalog(store.update(envId) { it.withDetectedShells(discovered, hostDefault) })
 
-    public suspend fun addDerived(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog =
-        upsert(request.copy(mode = UpsertEnvironmentShellMode.CreateOnly))
-
-    public suspend fun updateDerived(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog =
-        upsert(request.copy(mode = UpsertEnvironmentShellMode.UpdateOnly))
-
-    private suspend fun upsert(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog {
-        val updated = store.update(request.environmentId) { state ->
-            val shell = ShellRules.validateUpsert(state, request)
+    public suspend fun upsert(
+        environmentId: EnvironmentId,
+        name: String,
+        mode: UpsertEnvironmentShellMode,
+        base: String? = null,
+        script: String? = null,
+        description: String? = null,
+    ): EnvironmentShellCatalog {
+        val updated = store.update(environmentId) { state ->
+            val shell = ShellRules.validateUpsert(state, name, mode, base, script, description)
             state.copy(registered = state.registered.filterNot { it.name == shell.name } + shell)
         }
         return ShellRules.buildCatalog(updated)

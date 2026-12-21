@@ -52,17 +52,6 @@ public data class ResolvedShellSpec(
     }
 }
 
-public fun Shell.toResolvedSpec(): ResolvedShellSpec {
-    val kind = when (type) {
-        ShellType.Sh -> ShellKind.Sh
-        ShellType.Bash -> ShellKind.Bash
-        ShellType.Zsh -> ShellKind.Zsh
-        ShellType.PowerShell -> ShellKind.PowerShell
-        ShellType.Cmd -> ShellKind.Cmd
-    }
-    return ResolvedShellSpec(kind.name.lowercase(), kind, path.toString())
-}
-
 /** Tickets display the requested name and original input. Only the direct launch goes to the daemon. */
 public data class LoweredShellLaunch(
     public val displayShellName: String,

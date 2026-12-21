@@ -64,6 +64,7 @@ internal fun BrowserUiEditor(
     maximumLines: Int,
     submitKey: SubmitKey,
     revision: Long?,
+    isReadOnly: () -> Boolean,
 ) {
     require(maximumLines > 0)
     require(cursorOffset in 0..text.length)
@@ -72,7 +73,7 @@ internal fun BrowserUiEditor(
     val obscured = isUiEditorObscured()
     val interactive = enabled && !obscured
     val sendHint = LocalBrowserEditorSendHint.current
-    val policy by rememberUpdatedState(EditorPolicy(interactive, readOnly, multiline, submitKey, sendHint))
+    val policy by rememberUpdatedState(EditorPolicy(interactive, readOnly, multiline, submitKey, sendHint, isReadOnly))
     val scene = LocalSceneFocusScope.current
     val bridge = remember { BrowserEditorBridge(scene) }
     val focus = remember { FocusRequester() }
@@ -186,23 +187,28 @@ internal fun BrowserUiEditor(
                         }
                         oninput = {
                             bridge.releaseEnter()
-                            bridge.publish(this, change, policy.multiline)
+                            bridge.publish(this, change, policy.multiline, policy.liveReadOnly())
                             scheduleMeasure()
                         }
                         onkeyup = { event ->
                             if (event.key == "Enter") bridge.releaseEnter()
-                            bridge.publish(this, change, policy.multiline)
+                            bridge.publish(this, change, policy.multiline, policy.liveReadOnly())
                         }
-                        onselect = { bridge.publish(this, change, policy.multiline) }
-                        addEventListener("selectionchange", { bridge.publish(this, change, policy.multiline) })
+                        onselect = { bridge.publish(this, change, policy.multiline, policy.liveReadOnly()) }
+                        addEventListener("selectionchange", {
+                            bridge.publish(this, change, policy.multiline, policy.liveReadOnly())
+                        })
                         addEventListener("compositionstart", { bridge.composing = true })
                         addEventListener("compositionend", {
                             bridge.composing = false
-                            bridge.publish(this, change, policy.multiline)
+                            bridge.publish(this, change, policy.multiline, policy.liveReadOnly())
                             scheduleMeasure()
                         })
                         onkeydown = keyDown@{ event ->
                             val current = policy
+                            if (current.liveReadOnly()) {
+                                this.readOnly = true
+                            }
                             if (bridge.routeBack(event, current.enabled, backAction)) return@keyDown
                             if (bridge.routeVerticalFocus(event, this, current.multiline, focusManager::moveFocus)) {
                                 return@keyDown
@@ -223,8 +229,10 @@ internal fun BrowserUiEditor(
                 },
                 update = { input ->
                     if (!interactive) bridge.deactivate()
+                    val liveLocked = readOnly || isReadOnly()
+                    val unlocking = input.readOnly && !liveLocked
                     configureBrowserEditorInteraction(input, enabled, obscured, sendHint)
-                    input.readOnly = readOnly
+                    input.readOnly = liveLocked
                     input.rows = rows
                     input.wrap = if (multiline) "soft" else "off"
                     syncOverlayElement(input, singleLine = !multiline, adaptive = adaptive, maximumLines = rows)
@@ -235,7 +243,15 @@ internal fun BrowserUiEditor(
                     input.style.setProperty("scrollbar-color", "${colors.outlineVariant.css()} transparent")
                     input.style.setProperty("--kodex-sel-bg", colors.primaryContainer.css())
                     input.style.setProperty("--kodex-sel-fg", colors.onPrimaryContainer.css())
-                    bridge.project(input, text, cursorOffset, revision, disabled = !enabled)
+                    bridge.project(
+                        input,
+                        text,
+                        cursorOffset,
+                        revision,
+                        disabled = !enabled,
+                        alignSelection = unlocking,
+                        alignText = liveLocked,
+                    )
                     scheduleMeasure()
                     bridge.focus(input, requested = autoFocus && enabled)
                 },
@@ -308,17 +324,25 @@ internal fun configureBrowserEditorInteraction(
 }
 
 internal data class EditorPolicy(
-    val enabled: Boolean, val readOnly: Boolean, val multiline: Boolean, val submitKey: SubmitKey, val sendHint: Boolean,
-)
+    val enabled: Boolean,
+    val readOnly: Boolean,
+    val multiline: Boolean,
+    val submitKey: SubmitKey,
+    val sendHint: Boolean,
+    val isReadOnly: () -> Boolean = { readOnly },
+) {
+    fun liveReadOnly(): Boolean = readOnly || isReadOnly()
+}
 
 internal enum class EditorEnterAction { Native, Suppress, Submit }
 
 internal fun editorEnterAction(
     event: KeyboardEvent, policy: EditorPolicy, composing: Boolean, enterSubmitted: Boolean,
 ): EditorEnterAction {
-    if (event.key != "Enter" || !policy.enabled || policy.readOnly ||
+    if (event.key != "Enter" || !policy.enabled ||
         composing || event.isComposing || event.keyCode == 229
     ) return EditorEnterAction.Native
+    if (policy.liveReadOnly()) return EditorEnterAction.Suppress
     if (policy.sendHint && event.defaultPrevented) return EditorEnterAction.Native
     if (event.altKey || event.metaKey) return EditorEnterAction.Suppress
 
@@ -460,8 +484,14 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         input: HTMLTextAreaElement,
         change: (String, Int) -> Long?,
         multiline: Boolean,
+        readOnly: Boolean = false,
     ) {
-        if (!alive || input.disabled || input.readOnly) return
+        if (!alive || input.disabled) return
+        if (readOnly) {
+            if (!input.readOnly) input.readOnly = true
+            return
+        }
+        if (input.readOnly) return
         if (!multiline && !composing) {
             val (sanitized, sanitizedCursor) = sanitizeSingleLineText(input.value, input.activeCursor())
             if (sanitized != input.value) {
@@ -480,6 +510,7 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         change: (String, Int) -> Long?, submit: (String, Int) -> Unit,
     ) {
         if (!alive) return
+        if (policy.liveReadOnly()) input.readOnly = true
         when (editorEnterAction(event, policy, composing, enterSubmitted = enterReleaseTask != null)) {
             EditorEnterAction.Native -> Unit
             EditorEnterAction.Suppress -> event.preventDefault()
@@ -492,10 +523,26 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
                         null
                     }, 0)
                 }
-                publish(input, change, policy.multiline)
+                if (input.readOnly && !policy.liveReadOnly()) {
+                    input.readOnly = false
+                    published?.let { (expectedText, expectedCursor) ->
+                        if (input.value != expectedText) input.value = expectedText
+                        if (input.selectionStart != expectedCursor || input.selectionEnd != expectedCursor) {
+                            input.setSelectionRange(expectedCursor, expectedCursor)
+                        }
+                    }
+                }
+                publish(input, change, policy.multiline, policy.liveReadOnly())
+                if (policy.liveReadOnly()) {
+                    input.readOnly = true
+                    return
+                }
                 transferFocus(input) {
                     submit(input.value, input.activeCursor())
                     !composeFocused
+                }
+                if (policy.liveReadOnly()) {
+                    input.readOnly = true
                 }
             }
         }
@@ -539,19 +586,41 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         return true
     }
 
-    fun project(input: HTMLTextAreaElement, text: String, cursor: Int, revision: Long?, disabled: Boolean = false) {
+    fun project(
+        input: HTMLTextAreaElement,
+        text: String,
+        cursor: Int,
+        revision: Long?,
+        disabled: Boolean = false,
+        alignSelection: Boolean = false,
+        alignText: Boolean = false,
+    ) {
         val projection = EditorProjection(text, cursor, revision)
-        // A model-disabled field acknowledges authority; temporary overlay hiding does not.
-        if (projection == external && (!disabled || input.value == text)) return
-        external = projection
         val accepted = acceptedRevision
-        if (revision != null && accepted != null && revision < accepted) return
+        if (revision != null && accepted != null && revision < accepted) {
+            external = projection
+            return
+        }
+        val needsTextFix = (disabled || alignText) && input.value != text
+        val needsSelectionFix = alignSelection &&
+            (input.value != text || input.selectionStart != cursor || input.selectionEnd != cursor)
+        // A model-disabled field acknowledges authority; temporary overlay hiding does not.
+        if (projection == external && !needsTextFix && !needsSelectionFix) return
+        external = projection
         // Native selection can advance between keydown and its select/keyup callback.
         // An exact acknowledgment must not replay the earlier cursor over that movement.
-        if (published == (text to cursor) && (revision == null || revision == accepted)) return
+        if (!needsTextFix && !needsSelectionFix &&
+            published == (text to cursor) && (revision == null || revision == accepted)
+        ) return
         if (revision != null) acceptedRevision = revision
         if (input.value != text) input.value = text
-        if (input.activeCursor() != cursor) input.setSelectionRange(cursor, cursor)
+        if (alignSelection) {
+            if (input.selectionStart != cursor || input.selectionEnd != cursor) {
+                input.setSelectionRange(cursor, cursor)
+            }
+        } else if (input.activeCursor() != cursor) {
+            input.setSelectionRange(cursor, cursor)
+        }
         published = text to cursor
     }
 

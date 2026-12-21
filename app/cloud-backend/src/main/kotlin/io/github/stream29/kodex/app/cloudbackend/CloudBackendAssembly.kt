@@ -216,7 +216,10 @@ internal class CloudBackendAssembly(
             owner.coroutineContext.minusKey(Job) + SupervisorJob() +
                 (CloudTelemetry.active()?.turnObserver ?: kotlin.coroutines.EmptyCoroutineContext),
         )
-        val acpEnvironments = HubAcpEnvironmentBridgeProvider(environmentBridge::currentMount)
+        val acpEnvironments = HubAcpEnvironmentBridgeProvider(
+            environmentBridge::currentMount,
+            environments = environmentBridge.getEnvironmentsFlow(),
+        )
         val acpUsage = AcpAccountUsageStore(persistenceScope, acpConfigStore::getClientConfig, HubAcpEnvironmentUsagePort(
             environmentBridge.getEnvironmentsFlow(), environmentBridge::currentMount, { environmentBridge.currentHub()?.usageProbe },
         ))

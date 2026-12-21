@@ -27,7 +27,6 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
-import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -73,7 +72,7 @@ import kotlin.time.Instant
 internal interface SessionDraftBackend {
     suspend fun validateEnvironmentDirectory(environmentId: String, query: DirectoryQuery): DirectoryValidationResult
     suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
-    suspend fun admitFirstSubmit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted
+    suspend fun admitFirstSubmit(agentId: AgentId, request: TurnControlRequests.Submit)
 }
 
 internal interface SessionViewsBackend : SessionDraftBackend {
@@ -166,8 +165,9 @@ internal class RpcSessionViews private constructor(
                 override suspend fun validateEnvironmentDirectory(environmentId: String, query: DirectoryQuery): DirectoryValidationResult =
                     global.validateEnvironmentDirectory(environmentId, query)
                 override suspend fun spawnSession(request: SessionSpawnRequest) = global.spawnSession(request)
-                override suspend fun admitFirstSubmit(agentId: AgentId, request: TurnControlRequests.Submit) =
+                override suspend fun admitFirstSubmit(agentId: AgentId, request: TurnControlRequests.Submit) {
                     agent.submit(agentId, request)
+                }
                 override suspend fun openBinding(
                     agentId: AgentId,
                     scope: CoroutineScope,

@@ -4,40 +4,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.io.files.Path
 
-/**
- * Command evaluated by an explicitly selected host shell.
- *
- * Host assembly selects [shell] before constructing the command.
- *
- * @throws IllegalArgumentException when environment keys are not portable shell
- * identifiers or environment values contain NUL.
- */
-public data class ShellProcessCommand(
-    public val command: String,
-    /**
-     * Always explicit within the process layer. [Path](`.`) means the child
-     * inherits the host process working directory.
-     */
-    public val workingDirectory: Path = Path("."),
-    /** Platform shell selected before this command reaches a shell client. */
-    public val shell: Shell,
-    /** Whether a shell that supports it should use its login initialization behavior. */
-    public val login: Boolean = false,
-    /** Whether to attach the command to a pseudoterminal instead of ordinary pipes. */
-    public val tty: Boolean = false,
-    /** Environment variable overrides applied to the child process before its shell starts. */
-    public val environment: Map<String, String> = emptyMap(),
-) {
-    init {
-        require(environment.keys.all(EnvironmentVariableName::matches)) {
-            "Environment variable names must use portable shell identifier syntax."
-        }
-        require(environment.values.none { value -> '\u0000' in value }) {
-            "Environment variable values must not contain NUL."
-        }
-    }
-}
-
 private val EnvironmentVariableName: Regex = Regex("[A-Za-z_][A-Za-z0-9_]*")
 
 /** An OS executable and its literal arguments (not including argv[0]). */

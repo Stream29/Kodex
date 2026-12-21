@@ -15,7 +15,6 @@ import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.contract.CliContract
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.mcp.contract.*
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.BackendSettings
@@ -77,7 +76,7 @@ private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
         val id = args.option("--id")?.also { if (it.isBlank()) cliUsage("ACP client profile ID must not be blank.") }
         val name = args.option("--name")?.also { if (it.isBlank()) cliUsage("Client profile name must not be blank.") }
             ?: cliUsage("Missing required --name.")
-        val envSelector = args.option("--env")?.also { if (it.isBlank()) cliUsage("Environment name or ID must not be blank.") }
+        val envSelector = args.option("--env")?.also { if (it.isBlank()) cliUsage("Environment name must not be blank.") }
             ?: cliUsage("Missing required --env.")
         val command = args.option("--command")?.also {
             if (it.isBlank() || '\u0000' in it) cliUsage("Command must not be blank or contain NUL bytes.")
@@ -86,7 +85,11 @@ private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
             if (list.any { '\u0000' in it }) cliUsage("Arguments must not contain NUL bytes.")
         }
         val defaults = args.values("--default").associate(::parseKeyValueOption)
-        val envId = resolveAcpEnvironmentId(backend.getEnvironments(), envSelector)
+        val envId = try {
+            resolveEnvironmentByName(backend.getEnvironments(), envSelector).environmentId.value
+        } catch (rejected: CliOperationRejected) {
+            cliUsage(rejected.diagnostic)
+        }
         val created = backend.upsertAcpClientConfig(
             id = id,
             name = name,
@@ -167,15 +170,6 @@ private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
     }
 }
 
-private fun resolveAcpEnvironmentId(environments: List<EnvironmentDescriptor>, selector: String): String {
-    val active = environments.filter { it.status != EnvironmentStatus.Revoked }
-    active.firstOrNull { it.environmentId.value == selector }?.let { return it.environmentId.value }
-    val matches = active.filter { it.displayName == selector }
-    if (matches.isEmpty()) cliUsage("Unknown execution environment '$selector'.")
-    if (matches.size > 1) cliUsage("Environment name '$selector' matches multiple environments; specify an environment ID.")
-    return matches.single().environmentId.value
-}
-
 // --- MCP (non-OAuth; T17b registers `mcp login` and OAuth `mcp add --oauth`) ---
 
 private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
@@ -232,7 +226,7 @@ private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
         } else {
             if (envName == null || command == null) cliUsage("Stdio MCP servers require both --env and --command.")
             val target = try {
-                resolveMutableEnvironmentByName(backend.getEnvironments(), envName)
+                resolveEnvironmentByName(backend.getEnvironments(), envName)
             } catch (rejected: CliOperationRejected) {
                 return@command CliResult.Text("${rejected.diagnostic}\n", exitCode = 1)
             }
@@ -752,7 +746,7 @@ private fun CliHandlers.registerHookCommands(backend: CliCoreBackend) {
             return@command CliResult.Text("Frontend hooks only support 'stop_unhandled_error'.\n", exitCode = 1)
         }
         val target = try {
-            resolveMutableEnvironmentByName(backend.getEnvironments(), envName)
+            resolveEnvironmentByName(backend.getEnvironments(), envName)
         } catch (rejected: CliOperationRejected) {
             return@command CliResult.Text("${rejected.diagnostic}\n", exitCode = 1)
         }

@@ -13,7 +13,10 @@ import io.github.stream29.kodex.env.protocol.matchEnvironment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicReference
@@ -38,11 +41,15 @@ internal fun EnvironmentDescriptor.acpDescriptor(): AcpEnvironmentDescriptor = A
 public class HubAcpEnvironmentBridgeProvider(
     private val currentMount: () -> AcpEnvironmentMount?,
     private val invocationIdForAgent: (AgentId) -> String? = { null },
+    private val environments: Flow<List<EnvironmentDescriptor>> = emptyFlow(),
 ) : AcpEnvironmentBridgeProvider, AcpBridgeDirectory {
     // The synchronous provider contract projects the hub's MGET-backed snapshot. Launch and
     // authentication always fence against Redis itself, even when this view is catching up.
     public override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> =
         currentMount()?.environments.orEmpty().map { it.acpDescriptor() }
+
+    public override fun observeEnvironments(): Flow<List<AcpEnvironmentDescriptor>> =
+        environments.map { descriptors -> descriptors.map { it.acpDescriptor() } }.distinctUntilChanged()
 
     public override fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor? =
         when (val match = listAcpEnvironments().matchEnvironment(name, { it.environmentId }) { it.displayName }) {

@@ -4,33 +4,37 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
+import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.ui.UiEditor
 import io.github.stream29.kodex.cli.settings.NewLineKey
 
 @Composable
 public actual fun NewSessionDraft(
-    composerViewModel: ComposerViewModel,
+    viewModel: NewSessionViewModel,
     newLineKey: NewLineKey,
     onSubmit: (expectedRevision: Long) -> Unit,
     maximumEditorLines: Int,
-    readOnly: Boolean,
     frame: @Composable (content: @Composable () -> Unit) -> Unit,
 ) {
+    val composerViewModel = viewModel.composer
     val state by composerViewModel.state.collectAsState()
+    val submitting by viewModel.submitting.collectAsState()
     frame {
         key(composerViewModel, state.ownerId) {
             UiEditor(
                 state.text, state.cursorOffset,
                 revision = state.revision,
-                onChange = { text, cursor -> if (readOnly) null else composerViewModel.update(text, cursor) },
+                onChange = { text, cursor ->
+                    if (viewModel.submitting.value) null else composerViewModel.update(text, cursor)
+                },
                 onSubmit = { text, cursor ->
-                    if (!readOnly) onSubmit(composerViewModel.update(text, cursor))
+                    if (!viewModel.submitting.value) onSubmit(composerViewModel.update(text, cursor))
                 },
                 autoFocus = true,
-                readOnly = readOnly,
+                readOnly = submitting,
                 maximumLines = maximumEditorLines,
                 submitKey = newLineKey.submitKey,
+                isReadOnly = { viewModel.submitting.value },
             )
         }
     }

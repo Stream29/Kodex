@@ -48,7 +48,7 @@ public class CliMediaGateway(
         return when (online.size) {
             0 -> throw CliMediaFailure("No online execution environment is available for media files.", HttpStatusCode.ServiceUnavailable)
             1 -> CliMediaTarget(online.single().environmentId)
-            else -> cliUsage("Multiple execution environments are online; specify --env <name|id>.")
+            else -> cliUsage("Multiple execution environments are online; specify --env <env_name>.")
         }
     }
 
@@ -107,16 +107,14 @@ public class CliMediaGateway(
         requireFiles().save(target, homeRelativePath, bytes)
 
     private suspend fun explicitTarget(selector: String): CliMediaTarget {
-        val name = selector.trim()
-        if (name.isEmpty()) cliUsage("An environment selector must not be blank.")
-        val active = backend.getEnvironments().filterNot { it.status == EnvironmentStatus.Revoked }
+        if (selector.isBlank()) cliUsage("An environment selector must not be blank.")
         val environment = try {
-            matchEnvironmentSelector(active, name)
+            resolveEnvironmentByName(backend.getEnvironments(), selector)
         } catch (failure: CliOperationRejected) {
             cliUsage(failure.diagnostic)
         }
         if (environment.status != EnvironmentStatus.Online) {
-            throw CliMediaFailure("Execution environment '$name' is offline. Reconnect its daemon or select an online environment.", HttpStatusCode.ServiceUnavailable)
+            throw CliMediaFailure("Execution environment '$selector' is offline. Reconnect its daemon or select an online environment.", HttpStatusCode.ServiceUnavailable)
         }
         return CliMediaTarget(environment.environmentId)
     }

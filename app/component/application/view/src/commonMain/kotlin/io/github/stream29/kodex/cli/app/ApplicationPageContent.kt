@@ -7,6 +7,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 
 @Composable
@@ -22,7 +23,7 @@ public actual fun ApplicationPageContent(
     when (navigation.selection) {
         ApplicationTabSelection.NewSession -> key(ApplicationChildKey(viewModel.newSession)) {
             newSession(viewModel.newSession) { revision ->
-                scope.launch {
+                scope.launch(start = CoroutineStart.UNDISPATCHED) {
                     try { viewModel.submitNewSession(revision) }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (failure: Throwable) { report(failure) }

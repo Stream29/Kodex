@@ -70,7 +70,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -118,6 +120,8 @@ internal class ControlsMirror(
     fun current(): RawControlsSnapshot = checkNotNull(snapshots.value)
 
     fun currentOrNull(): RawControlsSnapshot? = snapshots.value
+
+    fun observeVersion(): Flow<Long> = snapshots.mapNotNull { it?.version }.distinctUntilChanged()
 
     suspend fun ackControl(rawToken: String, expectedVersion: Long? = null, expectedIndex: Int? = null): Boolean {
         val acked = store.ackControl(agentId, leaseId, rawToken, expectedVersion, expectedIndex)
@@ -362,6 +366,10 @@ internal class RuntimeProviderHost(
 
     override fun observePreemptingControl(): Flow<Unit> =
         controls.changes.filter { controls.currentOrNull()?.entries?.isNotEmpty() == true }
+
+    override suspend fun currentControlsVersion(): Long = controls.refresh().version
+
+    override fun observeControlsVersion(): Flow<Long> = controls.observeVersion()
 
     override suspend fun advancePromptSeq(): Long = writes.withLock {
         val active = ownState()

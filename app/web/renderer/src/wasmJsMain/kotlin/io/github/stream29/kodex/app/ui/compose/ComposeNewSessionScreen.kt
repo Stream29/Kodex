@@ -30,7 +30,6 @@ import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import io.github.stream29.kodex.env.protocol.formatEnvironmentDirectory
 import kotlinx.browser.document
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.StateFlow
 import org.w3c.dom.HTMLTextAreaElement
 import kotlin.js.js
 
@@ -39,7 +38,6 @@ internal fun ComposeNewSessionScreen(
     viewModel: NewSessionViewModel,
     newLineKey: NewLineKey,
     onSubmit: (Long) -> Unit,
-    submissionPending: StateFlow<Boolean>,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
     onOperationFailure: (Throwable) -> Unit,
@@ -67,12 +65,12 @@ internal fun ComposeNewSessionScreen(
                 }
             } else {
                 val block by viewModel.submissionBlock.collectAsState()
-                val submitting by submissionPending.collectAsState()
+                val submitting by viewModel.submitting.collectAsState()
                 val composer = viewModel.composer
                 val draft by composer.state.collectAsState()
                 val submitRevision: (Long) -> Unit = { revision ->
                     val current = composer.state.value
-                    if (!submissionPending.value && viewModel.submissionBlock.value == null &&
+                    if (!viewModel.submitting.value && viewModel.submissionBlock.value == null &&
                         current.revision == revision && current.text.isNotBlank()
                     ) onSubmit(revision)
                 }
@@ -81,7 +79,7 @@ internal fun ComposeNewSessionScreen(
                     variant = ComposerCardVariant.Hero,
                     editor = {
                         CompositionLocalProvider(LocalBrowserEditorSendHint provides true) {
-                            NewSessionDraft(composer, newLineKey, onSubmit = submitRevision, readOnly = submitting)
+                            NewSessionDraft(viewModel, newLineKey, onSubmit = submitRevision)
                         }
                     },
                     trailingAction = {

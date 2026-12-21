@@ -20,7 +20,6 @@ import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.history.HistoryProjectionPort
-import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
@@ -137,15 +136,9 @@ internal class RpcSessionBinding private constructor(
         }
     }
 
-    suspend fun submit(content: List<ContentItem>): Unit =
-        command { agent.submit(content) }
     suspend fun resume(): Unit = command { actions.resume() }
     fun captureStopTarget(): AgentControlStopRequest? = agent.captureStopTarget()
     suspend fun stop(request: AgentControlStopRequest): StopResult = command { actions.stop(request) }
-    suspend fun stop(): StopResult = command {
-        val request = captureStopTarget() ?: return@command StopResult.NoActiveWork
-        actions.stop(request)
-    }
     fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> = flow {
         command(requiresCore = false) { actions.followEnvironmentTerminalOutput(ref, offset).collect { emit(it) } }
     }

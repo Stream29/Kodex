@@ -98,7 +98,7 @@ private fun CliHandlers.registerEnvironmentCommands(backend: CliCoreBackend) {
             cliUsage(invalid.message ?: "Invalid environment name.")
         }
         val target = try {
-            resolveMutableEnvironmentByName(backend.getEnvironments(), currentName)
+            resolveEnvironmentByName(backend.getEnvironments(), currentName)
         } catch (rejected: CliOperationRejected) {
             return@command operationFailure(rejected.code, rejected.diagnostic, "resolve_environment", CliOperationOutcome.Rejected)
         }
@@ -113,7 +113,7 @@ private fun CliHandlers.registerEnvironmentCommands(backend: CliCoreBackend) {
         args.operands(1)
         val targetName = args.operand(0, "name").also { if (it.isBlank()) cliUsage("Environment name must not be blank.") }
         val target = try {
-            resolveMutableEnvironmentByName(backend.getEnvironments(), targetName)
+            resolveEnvironmentByName(backend.getEnvironments(), targetName)
         } catch (rejected: CliOperationRejected) {
             return@command operationFailure(rejected.code, rejected.diagnostic, "resolve_environment", CliOperationOutcome.Rejected)
         }
@@ -822,9 +822,6 @@ public fun canBeUnqualifiedCwd(raw: String): Boolean {
     return colon == 1 && raw[0].isLetter() && (firstPathChar == '/' || firstPathChar == '\\')
 }
 
-public fun isTombstoneEnvironment(descriptor: EnvironmentDescriptor): Boolean =
-    descriptor.status == EnvironmentStatus.Revoked && descriptor.displayName == descriptor.environmentId.value
-
 internal fun EnvironmentStatus.wireName(): String = when (this) {
     EnvironmentStatus.Online -> "online"
     EnvironmentStatus.Offline -> "offline"
@@ -832,16 +829,16 @@ internal fun EnvironmentStatus.wireName(): String = when (this) {
 }
 
 internal fun projectCliEnvironments(environments: List<EnvironmentDescriptor>): List<CliEnvironmentListRow> {
-    val publicNames = environments.map { env ->
-        if (isTombstoneEnvironment(env) || env.displayName.isBlank()) null else env.displayName
-    }
-    val counts = publicNames.filterNotNull().groupingBy { it }.eachCount()
-    return environments.mapIndexed { index, env ->
-        val publicName = publicNames[index]
+    val activeCounts = environments
+        .filter { it.status != EnvironmentStatus.Revoked && !isTombstoneEnvironment(it) && it.displayName.isNotBlank() }
+        .groupingBy { it.displayName }
+        .eachCount()
+    return environments.map { env ->
+        val publicName = if (isTombstoneEnvironment(env) || env.displayName.isBlank()) null else env.displayName
         val reason = when {
             publicName == null -> "name_unavailable"
             !isCwdEnvironmentName(publicName) -> "name_contains_colon"
-            (counts[publicName] ?: 0) > 1 -> "ambiguous_name"
+            env.status != EnvironmentStatus.Revoked && (activeCounts[publicName] ?: 0) > 1 -> "ambiguous_name"
             else -> null
         }
         CliEnvironmentListRow(
@@ -852,48 +849,51 @@ internal fun projectCliEnvironments(environments: List<EnvironmentDescriptor>): 
     }
 }
 
-internal fun resolveMutableEnvironmentByName(
+internal fun resolveEnvironmentByName(
     environments: List<EnvironmentDescriptor>,
     requestedName: String,
-): EnvironmentDescriptor {
-    val active = environments.filter { !isTombstoneEnvironment(it) && it.status != EnvironmentStatus.Revoked }
-    val matches = active.filter { it.displayName == requestedName }
-    return when {
-        matches.isEmpty() -> throw CliOperationRejected(
-            "unknown_environment",
-            "Unknown execution environment '$requestedName'. Run `kodex environment list` to inspect available environments.",
-        )
-        matches.size > 1 -> throw CliOperationRejected(
-            "ambiguous_environment",
-            "Environment name '$requestedName' matches multiple environments; rename or remove duplicates in Settings first.",
-        )
-        else -> matches.single()
-    }
+): EnvironmentDescriptor = when (val match = environments.matchEnvironmentName(requestedName)) {
+    is EnvironmentNameMatch.Unique -> match.environment
+    EnvironmentNameMatch.Unknown -> throw CliOperationRejected(
+        "unknown_environment",
+        "Unknown execution environment '$requestedName'. Run `kodex environment list` to inspect available environments.",
+    )
+    EnvironmentNameMatch.Ambiguous -> throw CliOperationRejected(
+        "ambiguous_environment",
+        "Environment name '$requestedName' matches multiple environments; rename or remove duplicates in Settings first.",
+    )
+    EnvironmentNameMatch.Revoked -> throw CliOperationRejected(
+        "environment_revoked",
+        "Execution environment '$requestedName' has been revoked. Run `kodex environment list` to inspect available environments.",
+    )
 }
 
 private fun resolveNamedSpawnCwd(
     cwd: QualifiedCwd,
     inventory: List<EnvironmentDescriptor>,
     allowUnqualified: Boolean,
-): AgentCwd? = when (val match = inventory.filterNot(::isTombstoneEnvironment)
-    .matchCwdEnvironment(cwd.environmentName, EnvironmentDescriptor::displayName)) {
-    CwdEnvironmentMatch.Unknown -> if (allowUnqualified) null else throw CliOperationRejected(
+): AgentCwd? = when (val match = inventory.matchEnvironmentName(cwd.environmentName)) {
+    EnvironmentNameMatch.Unknown -> if (allowUnqualified) null else throw CliOperationRejected(
         "unknown_environment",
-        "No environment is registered with that exact name. Run `kodex environment list` to view available environments.",
+        "Unknown execution environment '${cwd.environmentName}'. Run `kodex environment list` to view available environments.",
     )
-    CwdEnvironmentMatch.Ambiguous -> throw CliOperationRejected(
+    EnvironmentNameMatch.Ambiguous -> throw CliOperationRejected(
         "ambiguous_environment",
-        "Multiple registered environments share that name.",
+        "Environment name '${cwd.environmentName}' matches multiple environments; rename or remove duplicates in Settings first.",
     )
-    is CwdEnvironmentMatch.Unique -> when (match.environment.status) {
+    EnvironmentNameMatch.Revoked -> throw CliOperationRejected(
+        "environment_revoked",
+        "Execution environment '${cwd.environmentName}' has been revoked. Choose another online environment via `kodex environment list`.",
+    )
+    is EnvironmentNameMatch.Unique -> when (match.environment.status) {
         EnvironmentStatus.Online -> AgentCwd(match.environment.environmentId.value, cwd.path)
         EnvironmentStatus.Offline -> throw CliOperationRejected(
             "environment_offline",
-            "The selected environment is offline. Start it or choose another online environment via `kodex environment list`.",
+            "Execution environment '${cwd.environmentName}' is offline. Start it or choose another online environment via `kodex environment list`.",
         )
         EnvironmentStatus.Revoked -> throw CliOperationRejected(
             "environment_revoked",
-            "The selected environment has been revoked. Choose another online environment via `kodex environment list`.",
+            "Execution environment '${cwd.environmentName}' has been revoked. Choose another online environment via `kodex environment list`.",
         )
     }
 }

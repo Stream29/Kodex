@@ -11,10 +11,9 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSys
 import io.github.stream29.kodex.utils.osenvironment.currentNativeExecutablePath
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.osenvironment.requireUserHomeDirectory
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellProcessCommand
-import io.github.stream29.kodex.utils.shellclient.ShellType
+import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
 import io.github.stream29.kodex.utils.shellclient.ShellClient
+import io.github.stream29.kodex.utils.shellclient.ShellKind
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import io.ktor.client.HttpClient
 import io.ktor.client.request.header
@@ -44,7 +43,7 @@ internal data class EnrollShellOutcome(
 )
 
 internal fun interface EnrollShellRunner {
-    suspend fun run(shell: Shell, command: String): EnrollShellOutcome
+    suspend fun run(shell: ResolvedShellSpec, command: String): EnrollShellOutcome
 }
 
 public actual suspend fun executeClientAgentEnroll(
@@ -209,7 +208,7 @@ private suspend fun installAndStartDaemonService(
     val configFlag = if (explicitConfigPath) " --config ${posixSingleQuote(configPath.toString())}" else ""
     return when (osPlatform) {
         OsPlatform.Linux -> {
-            val shell = Shell(ShellType.Sh, Path("/bin/sh"))
+            val shell = ResolvedShellSpec("sh", ShellKind.Sh, "/bin/sh")
             val systemdAvailable = runner.run(shell, "command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1").exitCode == 0
             if (systemdAvailable) {
                 val unitDir = Path(home, ".config", "systemd", "user")
@@ -244,7 +243,7 @@ private suspend fun installAndStartDaemonService(
             launchPosixBackgroundDaemon(shell, home, kodexBin, configFlag, fileSystem, runner, output)
         }
         OsPlatform.Macos -> {
-            val shell = Shell(ShellType.Sh, Path("/bin/sh"))
+            val shell = ResolvedShellSpec("sh", ShellKind.Sh, "/bin/sh")
             val launchAgentsDir = Path(home, "Library", "LaunchAgents")
             val logsDir = Path(home, "Library", "Logs")
             val plistFile = Path(launchAgentsDir, "io.github.stream29.kodex.daemon.plist")
@@ -291,7 +290,7 @@ private suspend fun installAndStartDaemonService(
             launchPosixBackgroundDaemon(shell, home, kodexBin, configFlag, fileSystem, runner, output)
         }
         OsPlatform.Windows -> {
-            val shell = Shell(ShellType.PowerShell, Path("powershell.exe"))
+            val shell = ResolvedShellSpec("powershell", ShellKind.PowerShell, "powershell.exe")
             val argsList = buildList {
                 add("daemon")
                 add("run")
@@ -328,7 +327,7 @@ private suspend fun installAndStartDaemonService(
 }
 
 private suspend fun launchPosixBackgroundDaemon(
-    shell: Shell,
+    shell: ResolvedShellSpec,
     home: Path,
     kodexBin: Path,
     configFlag: String,
@@ -355,7 +354,13 @@ private fun defaultEnrollShellRunner(): EnrollShellRunner = EnrollShellRunner { 
     coroutineScope {
         val client = ShellClient()
         try {
-            val session = client.start(ShellProcessCommand(command = command, workingDirectory = Path("."), shell = shell))
+            val session = client.launchShellCommand(
+                shell = shell,
+                command = command,
+                workingDirectory = Path("."),
+                tty = false,
+                login = false,
+            )
             val exitCode = withTimeoutOrNull(20.seconds) { session.exitCode.await() }
             val text = session.stdout.read(offset = 0uL, limit = 64u * 1024u).renderedBytes().decodeToString()
             EnrollShellOutcome(exitCode = exitCode, output = text)

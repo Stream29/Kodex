@@ -19,4 +19,12 @@ public enum class RequestFinish {
      * re-read at the next safepoint under its bounded no-progress guard.
      */
     Deferred,
+
+    /**
+     * Sampling was not attempted because the provider waited for external availability
+     * (such as a remote environment reconnecting or a control version advancing while offline)
+     * and is yielding back to the safepoint to re-read configuration, controls, and frontier
+     * without counting against the no-progress spin guard.
+     */
+    YieldedAfterWait,
 }

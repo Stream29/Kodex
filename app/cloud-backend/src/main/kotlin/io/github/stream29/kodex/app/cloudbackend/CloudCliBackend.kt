@@ -43,7 +43,6 @@ import io.github.stream29.kodex.cli.server.core.CliCompactionStatus
 import io.github.stream29.kodex.cli.server.core.CliCoreBackend
 import io.github.stream29.kodex.cli.server.core.CliOperationRejected
 import io.github.stream29.kodex.cli.server.core.canBeUnqualifiedCwd
-import io.github.stream29.kodex.cli.server.core.isTombstoneEnvironment
 import io.github.stream29.kodex.cli.server.streaming.CliOAuthBackend
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
@@ -53,9 +52,9 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.CliOAuthResumeTarget
 import io.github.stream29.kodex.backend.http.globalRejection
 import io.github.stream29.kodex.backend.http.rejectBusiness
-import io.github.stream29.kodex.env.protocol.CwdEnvironmentMatch
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.matchCwdEnvironment
+import io.github.stream29.kodex.env.protocol.EnvironmentNameMatch
+import io.github.stream29.kodex.env.protocol.matchEnvironmentName
 import io.github.stream29.kodex.env.protocol.parseQualifiedCwd
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
@@ -84,7 +83,7 @@ import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
-import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
+import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
 import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.terminal.TerminalService
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -133,8 +132,14 @@ internal class CloudCliBackend(
 
     override suspend fun listEnvironmentShells(environmentId: EnvironmentId) =
         globalOutcome { admission.read { shells.list(environmentId) } }
-    override suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest) =
-        globalOutcome { admission.run { shells.upsert(request) } }
+    override suspend fun upsertEnvironmentShell(
+        environmentId: EnvironmentId,
+        name: String,
+        mode: UpsertEnvironmentShellMode,
+        base: String?,
+        script: String?,
+        description: String?,
+    ) = globalOutcome { admission.run { shells.upsert(environmentId, name, mode, base, script, description) } }
     override suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest) =
         globalOutcome { admission.run { shells.removeDerived(request) } }
     override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId) =
@@ -257,13 +262,17 @@ internal class CloudCliBackend(
             if (canBeUnqualifiedCwd(raw)) return@let ExecutionWorkspace(raw)
             val named = parseQualifiedCwd(raw)
                 ?: throw CliOperationRejected("InvalidWorkspace", "Expected <env_name>:<path> or a nonblank path.")
-            when (val match = environmentBridge.getEnvironments().filterNot(::isTombstoneEnvironment)
-                .matchCwdEnvironment(named.environmentName) { it.displayName }) {
-                is CwdEnvironmentMatch.Unique -> ExecutionWorkspace(named.path, match.environment.environmentId.value)
-                CwdEnvironmentMatch.Unknown ->
+            when (val match = environmentBridge.getEnvironments().matchEnvironmentName(named.environmentName)) {
+                is EnvironmentNameMatch.Unique -> ExecutionWorkspace(named.path, match.environment.environmentId.value)
+                EnvironmentNameMatch.Unknown ->
                     throw CliOperationRejected("InvalidWorkspace", "Unknown environment '${named.environmentName}'.")
-                CwdEnvironmentMatch.Ambiguous ->
-                    throw CliOperationRejected("InvalidWorkspace", "Ambiguous environment '${named.environmentName}'.")
+                EnvironmentNameMatch.Ambiguous ->
+                    throw CliOperationRejected(
+                        "InvalidWorkspace",
+                        "Ambiguous environment '${named.environmentName}'; rename or remove duplicates in Settings first.",
+                    )
+                EnvironmentNameMatch.Revoked ->
+                    throw CliOperationRejected("InvalidWorkspace", "Environment '${named.environmentName}' has been revoked.")
             }
         }
         val preflightCwd = workspace?.let {

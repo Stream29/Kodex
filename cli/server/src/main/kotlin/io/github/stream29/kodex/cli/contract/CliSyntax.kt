@@ -78,7 +78,7 @@ internal class CliSyntax(
 internal val DynamicOptions: List<CliOption> = listOf(
     CliOption("--json", "JSON", "Tool arguments JSON object matching the input schema (defaults to {})."),
     CliOption("--file", "[ENV:]PATH", "Read the tool arguments JSON object from a Daemon file ([<env>:]<path>)."),
-    CliOption("--env", "ENV", "Target environment for inline image output.", aliases = listOf("-e")),
+    CliOption("--env", "ENV_NAME", "Target environment name for inline image output.", aliases = listOf("-e")),
 )
 
 internal const val RootSummary: String =

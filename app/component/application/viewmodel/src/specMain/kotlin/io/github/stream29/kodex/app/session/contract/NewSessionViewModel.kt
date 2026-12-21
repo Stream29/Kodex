@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 private val emptyNewSessionLocalOverridesState: StateFlow<NewSessionLocalOverrides?> = MutableStateFlow(null)
+private val idleNewSessionSubmission: StateFlow<Boolean> = MutableStateFlow(false)
 
 /**
  * Explicit client-local override delta for the New Session draft.
@@ -62,6 +63,9 @@ public interface NewSessionViewModel : ExecutionSettingsEditor, AutoCloseable {
         get() = defaultAgentEnvironmentIdState()
     /** Why sending is currently unavailable, or null when the draft can be sent. */
     public val submissionBlock: StateFlow<String?>
+    /** True from application admission until the New Session command completes, even if its caller unmounts. */
+    public val submitting: StateFlow<Boolean>
+        get() = idleNewSessionSubmission
     public fun refreshAcpClients(): Unit = Unit
     /** Live inventory of execution environments from the connected Backend. */
     public val environments: StateFlow<List<EnvironmentDescriptor>>
@@ -123,11 +127,12 @@ public interface NewSessionViewModel : ExecutionSettingsEditor, AutoCloseable {
     ): AgentTabViewModel? = submit(expectedRevision)
 }
 
-/** Optional initial path and preferred daemon, plus the public endpoint used for onboarding. */
+/** Optional initial path, preferred daemon, public onboarding endpoint, and submission lock state. */
 public data class NewSessionViewModelArguments(
     public val initialWorkingDirectory: String = "",
     public val initialEnvironmentId: String = "",
     public val backendUrl: String? = null,
+    public val submitting: StateFlow<Boolean> = idleNewSessionSubmission,
 )
 
 /** Creates stable Composer/configuration children without allocating backend storage. */
