@@ -17,11 +17,13 @@ import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
 import io.github.stream29.kodex.agentsession.contract.AgentSnapshotReadScope
+import io.github.stream29.kodex.agentsession.contract.BackendAskReceipt
 import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
 import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
+import io.github.stream29.kodex.agentsession.contract.SessionCatalogSummary
 import io.github.stream29.kodex.eventbus.contract.CatalogRefreshBus
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createChild
@@ -47,6 +49,7 @@ import io.github.stream29.kodex.agentstorage.postgres.touchAgentTimestamps
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
@@ -62,6 +65,7 @@ import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.utils.coroutines.CoroutineCloseable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -210,6 +214,9 @@ public class PostgresKodexSessionRepository internal constructor(
             }
         }
     }
+
+    public override suspend fun readPendingChildAsks(parentAgentId: AgentId): List<BackendAskReceipt>? =
+        dbTransaction { readPendingChildAsks(parentAgentId) }
 
     public suspend fun openAgentStorage(agentId: AgentId, requireAccess: () -> Unit): PostgresAgentStorage? {
         val record = getAgentRecord(agentId) ?: return null
@@ -393,6 +400,9 @@ public class PostgresKodexSessionRepository internal constructor(
 
     public override suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> =
         projections.listEntries(includeArchived)
+
+    public override suspend fun listSessionSummaries(includeArchived: Boolean): List<SessionCatalogSummary> =
+        projections.listSessionSummaries(includeArchived)
 
     public override suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage = projections.listAgents(query)
 
@@ -638,5 +648,58 @@ internal fun JdbcTransaction.removeEventListeners(agents: Set<AgentId>) {
         }
     } finally {
         ids.free()
+    }
+}
+
+private fun JdbcTransaction.readPendingChildAsks(parentAgentId: AgentId): List<BackendAskReceipt>? {
+    val jdbc = connection.connection as Connection
+    return jdbc.prepareStatement(
+        """
+        WITH parent AS (
+            SELECT agent_id FROM agents WHERE agent_id = ?
+        ), pending_entries AS (
+            SELECT child.agent_id,
+                   child.revert_clock,
+                   ask.entry::text AS entry_json,
+                   ask.entry_ord
+            FROM parent p
+            JOIN agents child ON child.parent_agent_id = p.agent_id
+            JOIN LATERAL (
+                SELECT c.payload
+                FROM agent_commits c
+                WHERE c.agent_id = child.agent_id
+                  AND c.commit_type = 'Snapshot.AskUser'
+                ORDER BY c.commit_index DESC, c.part_index DESC
+                LIMIT 1
+            ) latest ON TRUE
+            CROSS JOIN LATERAL jsonb_array_elements(latest.payload->'entries') WITH ORDINALITY AS ask(entry, entry_ord)
+            WHERE ${pendingAskEntryPredicateSql("ask.entry")}
+        )
+        SELECT pe.agent_id, pe.revert_clock, pe.entry_json
+        FROM parent p
+        LEFT JOIN pending_entries pe ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT c.created_at
+            FROM agent_commits c
+            WHERE c.agent_id = pe.agent_id
+            ORDER BY c.commit_index DESC, c.part_index DESC
+            LIMIT 1
+        ) activity ON pe.agent_id IS NOT NULL
+        ORDER BY activity.created_at DESC NULLS LAST, pe.agent_id DESC, pe.entry_ord ASC
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setInt(1, parentAgentId.value)
+        stmt.executeQuery().use result@{ rows ->
+            if (!rows.next()) return@result null
+            val receipts = mutableListOf<BackendAskReceipt>()
+            do {
+                val childId = rows.getInt(1)
+                if (rows.wasNull()) continue
+                val epoch = RevertClock(rows.getLong(2))
+                val entry = OpenAiJsonCodec.decodeFromString(AskUserEntry.serializer(), rows.getString(3))
+                receipts += BackendAskReceipt(AgentId(childId), entry, epoch)
+            } while (rows.next())
+            receipts
+        }
     }
 }

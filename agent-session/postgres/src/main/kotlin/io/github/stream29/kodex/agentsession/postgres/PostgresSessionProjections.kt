@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
+import io.github.stream29.kodex.agentsession.contract.SessionCatalogSummary
 import io.github.stream29.kodex.eventbus.contract.CatalogRefreshBus
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.archiveRootSession
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
@@ -20,7 +21,9 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionCatalogRow
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
 import io.github.stream29.kodex.agentstorage.postgres.readAgentState
 import io.github.stream29.kodex.agentstorage.postgres.readAgentStates
+import io.github.stream29.kodex.agentstorage.postgres.sessionCatalogSummaryColumns
 import io.github.stream29.kodex.agentstorage.postgres.toPostgresSessionCatalogRow
+import io.github.stream29.kodex.agentstorage.postgres.toPostgresSessionSummaryRow
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
@@ -30,6 +33,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
@@ -37,6 +41,7 @@ import org.jetbrains.exposed.v1.core.anyFrom
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.jdbc.Query
 import org.jetbrains.exposed.v1.jdbc.select
 import java.sql.Connection
 import kotlin.time.Clock
@@ -75,21 +80,45 @@ internal class PostgresSessionProjections(
         turnStore.activeAgentInvalidations().revisions("Turn"),
     ) { catalog, turns -> catalog + turns }.conflate()
 
+    private fun selectCatalogRows(includeArchived: Boolean, columns: List<Column<*>>): Query =
+        SessionCatalogViewTable.select(columns)
+            .where { if (includeArchived) Op.TRUE else SessionCatalogViewTable.archivedAt.isNull() }
+            .orderBy(
+                SessionCatalogViewTable.updatedAt to SortOrder.DESC_NULLS_LAST,
+                SessionCatalogViewTable.rootAgentId to SortOrder.DESC,
+            )
+
     suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> {
         val (rows, states) = database.suspendTransaction(dispatcher) {
             exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             requireOpen()
-            val entries = SessionCatalogViewTable.select(catalogColumns)
-                .where { if (includeArchived) Op.TRUE else SessionCatalogViewTable.archivedAt.isNull() }
-                .orderBy(
-                    SessionCatalogViewTable.updatedAt to SortOrder.DESC_NULLS_LAST,
-                    SessionCatalogViewTable.rootAgentId to SortOrder.DESC,
-                )
+            val entries = selectCatalogRows(includeArchived, catalogColumns)
                 .map { it.toPostgresSessionCatalogRow() }
             entries to (connection.connection as Connection).readAgentStates(entries.map { it.rootAgentId })
         }
         val running = runningAgents(states.keys)
         return rows.map { toEntry(it, states.getValue(it.rootAgentId), running) }
+    }
+
+    suspend fun listSessionSummaries(includeArchived: Boolean): List<SessionCatalogSummary> {
+        val rows = database.suspendTransaction(dispatcher) {
+            exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            requireOpen()
+            selectCatalogRows(includeArchived, summaryColumns)
+                .map { it.toPostgresSessionSummaryRow() to it[SessionCatalogViewTable.frontierIsError] }
+        }
+        val running = runningAgents(rows.map { it.first.rootAgentId })
+        return rows.map { (row, hasError) ->
+            SessionCatalogSummary(
+                rootAgentId = row.rootAgentId,
+                name = row.name,
+                lifecycle = row.lifecycle,
+                hasError = hasError,
+                running = row.rootAgentId in running,
+                createdAt = row.createdAt,
+                updatedAt = row.updatedAt,
+            )
+        }
     }
 
     suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage {
@@ -195,3 +224,4 @@ internal class PostgresSessionProjections(
 }
 
 private val catalogColumns = SessionCatalogViewTable.columns - SessionCatalogViewTable.frontierIsError
+private val summaryColumns = sessionCatalogSummaryColumns + SessionCatalogViewTable.frontierIsError

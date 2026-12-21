@@ -6,20 +6,20 @@ import io.github.stream29.kodex.openai.PlanItemArg
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
-import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleSummary
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentsession.AgentCommitPage
-import io.github.stream29.kodex.agentsession.BackendAskReceipt
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
+import io.github.stream29.kodex.agentsession.contract.BackendAskReceipt
+import io.github.stream29.kodex.agentsession.contract.SessionCatalogSummary
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -122,7 +122,7 @@ public interface CliCoreBackend {
     // --- Schedules ---
     public suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String, message: String): ScheduleRecord
     public suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord>
-    public suspend fun listAllSchedules(): List<ManagedScheduleEntry>
+    public suspend fun listAllSchedules(): List<ScheduleSummary>
     public suspend fun updateSchedule(
         scheduleId: Long,
         trigger: ScheduleTriggerSpec?,
@@ -133,7 +133,7 @@ public interface CliCoreBackend {
     public suspend fun deleteSchedule(scheduleId: Long): Boolean
 
     // --- Sessions ---
-    public suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry>
+    public suspend fun listSessionSummaries(includeArchived: Boolean): List<SessionCatalogSummary>
     public suspend fun isRootAgent(agentId: AgentId): Boolean
     public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
     public suspend fun renameSession(rootAgentId: AgentId, name: String): Unit

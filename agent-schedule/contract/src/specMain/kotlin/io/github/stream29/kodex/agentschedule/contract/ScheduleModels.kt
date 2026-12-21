@@ -31,6 +31,14 @@ public data class ScheduleRecord(
     public val deadLetterError: String? = null,
 )
 
+/** A schedule paired with its owning root session's static catalog metadata. */
+public data class ScheduleSummary(
+    public val record: ScheduleRecord,
+    public val sessionName: String? = null,
+    public val cwd: String? = null,
+    public val environmentId: String = "",
+)
+
 /** The target exists but is a child, not a root session. */
 public class NonRootScheduleTargetException(public val agentId: AgentId) :
     IllegalArgumentException("Agent ${agentId.value} is a child agent. Schedules require a root Session.")

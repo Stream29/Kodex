@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentsession
 import kotlinx.coroutines.flow.*
 
 import io.github.stream29.kodex.agentsession.contract.AskUserApplicationService
+import io.github.stream29.kodex.agentsession.contract.BackendAskReceipt
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -29,12 +30,6 @@ import kotlinx.coroutines.withContext
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
-
-public data class BackendAskReceipt(
-    public val agentId: AgentId,
-    public val entry: AskUserEntry,
-    public val epoch: RevertClock,
-)
 
 /** The transactional event store enqueues its own heads. Local stores have no repository callback. */
 internal suspend fun TimelineHeadBus.notifyLocalWrite(
@@ -143,18 +138,7 @@ public class AskOperations(
             val parent = caller ?: throw AgentOperationRejected(
                 BusinessErrorCode.INVALID_REQUEST, "Specify a root Agent with --agent.",
             )
-            val children = sessions.withAgentReadSnapshot(parent) {
-                readNeighborhood(parent, includeChildren = true, activeAgentIds = emptySet())?.children
-            } ?: throw AgentNotFound()
-            children.filter { it.hasPendingAsk && it.identity.isAnsweredBy(parent) }.flatMap {
-                val child = it.identity.agentId
-                // The Session can be deleted after the neighborhood read.
-                try {
-                    listEntries(child, pendingOnly = true)
-                } catch (_: AgentNotFound) {
-                    emptyList()
-                }
-            }
+            sessions.readPendingChildAsks(parent) ?: throw AgentNotFound()
         }
     }
 

@@ -9,10 +9,15 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
+import io.github.stream29.kodex.agentsession.contract.SessionCatalogSummary
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -20,6 +25,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent.NoSte
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.cli.server.core.CliAgentSnapshot
 import io.github.stream29.kodex.cli.server.core.CliContext
 import io.github.stream29.kodex.cli.server.core.CliCoreBackend
@@ -40,18 +46,24 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.agentsession.toAgentStateValue
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.lang.reflect.Proxy
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 // Fail on unexpected I/O, including attempts to contact providers or a real environment.
@@ -205,6 +217,7 @@ private fun PostgresKodexSessionRepository.cli(): CliEngine {
         override suspend fun getEnvironmentsForCwdDisplay() = emptyList<EnvironmentDescriptor>()
         override suspend fun getProviderCatalogs() = emptyList<io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry>()
         override suspend fun listProviders() = emptyList<io.github.stream29.kodex.app.settings.contract.ProviderSummary>()
+        override suspend fun listSessionSummaries(includeArchived: Boolean) = sessions.listSessionSummaries(includeArchived)
         override suspend fun listAgents(query: AgentCatalogQuery) = sessions.listAgents(query)
         override suspend fun isRootAgent(agentId: AgentId) = sessions.isRootAgent(agentId)
         override suspend fun renameAgent(agentId: AgentId, name: String) = sessions.renameAgent(agentId, name)
@@ -328,6 +341,185 @@ val postgresAgentCliTest by testSuite(
             val error = read("--expected-epoch=${turn.revertClock.value}", exit = 1)
             assertEquals(JsonPrimitive("revert_clock_mismatch"), error["code"])
             assertTrue("kodex agent status" in error.getValue("message").jsonPrimitive.content)
+        }
+    }
+
+    test("session list summaries preserve catalog semantics, stay invariant across cwd/provider mutations, and avoid decoding provider_config") {
+        withAgentTree { db, sessions, root, child ->
+            val engine = sessions.cli()
+            val settings = PostgresAgentStorage.open(db, root).getSettingsAt(1L)
+            val rootEntry = sessions.getEntry(root)
+            val base = maxOf(rootEntry.lastActivityAt ?: Instant.fromEpochSeconds(1), Instant.fromEpochSeconds(2_000_000_000L)) + 10.seconds
+
+            val failed = sessions.create(settings.cwd, settings.runner.providerConfig, "failed-root")
+            val scheduled = sessions.create(settings.cwd, settings.runner.providerConfig, "scheduled-root")
+            val blankNamed = sessions.create(settings.cwd, settings.runner.providerConfig, "placeholder")
+            val archived = sessions.create(settings.cwd, settings.runner.providerConfig, "archived-root")
+            val emptyOlder = sessions.create(settings.cwd, settings.runner.providerConfig, "empty-older")
+            val emptyNewer = sessions.create(settings.cwd, settings.runner.providerConfig, null)
+
+            // Failed root with Completed.Failure at base + 5s.
+            val failedStorage = PostgresAgentStorage.open(db, failed)
+            val failedStart = base + 1.seconds
+            val tieUpdated = base + 5.seconds
+            failedStorage.commitInitial(failedStorage.currentHead().revertClock, listOf(settings), failedStart)
+            val failedTurn = failedStorage.beginTurn().second
+            failedStorage.commitIfAt(
+                failedTurn.revertClock, failedTurn.turnClock, failedTurn.mainTrackIndex,
+                listOf(Completed.Failure("boom")),
+                timestamp = tieUpdated,
+            )
+            assertTrue(failedStorage.stopTurn(failedTurn.turnClock))
+
+            // Scheduled root sharing tieUpdated with failed; higher root_agent_id must sort first.
+            val scheduledStorage = PostgresAgentStorage.open(db, scheduled)
+            val scheduledStart = base + 2.seconds
+            scheduledStorage.commitInitial(scheduledStorage.currentHead().revertClock, listOf(settings), scheduledStart)
+            scheduledStorage.appendMessageCommit("tie", timestamp = tieUpdated)
+            db.transaction { exec("UPDATE agents SET session_type = 'Root.Scheduled' WHERE agent_id = ${scheduled.value}") }
+
+            // Active root with whitespace-only persisted name normalized to null.
+            val blankStorage = PostgresAgentStorage.open(db, blankNamed)
+            val blankTime = base + 3.seconds
+            blankStorage.commitInitial(blankStorage.currentHead().revertClock, listOf(settings), blankTime)
+            db.transaction { exec("UPDATE agents SET name = '   ' WHERE agent_id = ${blankNamed.value}") }
+
+            // Archived root updated between failed/scheduled (base + 5s) and blankNamed (base + 3s).
+            val archivedStorage = PostgresAgentStorage.open(db, archived)
+            val archivedTime = base + 4.seconds
+            archivedStorage.commitInitial(archivedStorage.currentHead().revertClock, listOf(settings), archivedTime)
+            val archiveReceipt = checkNotNull(sessions.archiveSession(archived))
+            val archivedLifecycle = assertIs<SessionLifecycle.Archived>(archiveReceipt.lifecycle)
+
+            val expectedRowKeys = setOf(
+                "root_agent_id", "name", "lifecycle", "has_error",
+                "running", "is_active", "created_at", "updated_at",
+            )
+            val leaseId = TurnLeaseId("session-summary-running-lease")
+            sessions.turnStore.startTurn(failed, leaseId)
+            val initialActiveCli: JsonObject
+            val initialAllCli: JsonObject
+            try {
+                val expectedActiveSummaries = listOf(
+                    SessionCatalogSummary(scheduled, "scheduled-root", SessionLifecycle.Scheduled, hasError = false, running = false, createdAt = scheduledStart, updatedAt = tieUpdated),
+                    SessionCatalogSummary(failed, "failed-root", SessionLifecycle.Active, hasError = true, running = true, createdAt = failedStart, updatedAt = tieUpdated),
+                    SessionCatalogSummary(blankNamed, null, SessionLifecycle.Active, hasError = false, running = false, createdAt = blankTime, updatedAt = blankTime),
+                    SessionCatalogSummary(root, null, SessionLifecycle.Active, hasError = false, running = false, createdAt = rootEntry.createdAt, updatedAt = rootEntry.lastActivityAt),
+                    SessionCatalogSummary(emptyNewer, null, SessionLifecycle.Active, hasError = false, running = false, createdAt = null, updatedAt = null),
+                    SessionCatalogSummary(emptyOlder, "empty-older", SessionLifecycle.Active, hasError = false, running = false, createdAt = null, updatedAt = null),
+                )
+                val expectedAllSummaries = listOf(
+                    expectedActiveSummaries[0],
+                    expectedActiveSummaries[1],
+                    SessionCatalogSummary(archived, "archived-root", archivedLifecycle, hasError = false, running = false, createdAt = archivedTime, updatedAt = archivedTime),
+                    expectedActiveSummaries[2],
+                    expectedActiveSummaries[3],
+                    expectedActiveSummaries[4],
+                    expectedActiveSummaries[5],
+                )
+
+                val actualActiveSummaries = sessions.listSessionSummaries(includeArchived = false)
+                val actualAllSummaries = sessions.listSessionSummaries(includeArchived = true)
+                assertEquals(expectedActiveSummaries, actualActiveSummaries)
+                assertEquals(expectedAllSummaries, actualAllSummaries)
+                assertTrue(actualAllSummaries.none { it.rootAgentId == child })
+
+                initialActiveCli = engine.runCommand("session", "list")
+                initialAllCli = engine.runCommand("session", "list", "--include-archived")
+
+                fun assertCliMatches(cli: JsonObject, expected: List<SessionCatalogSummary>) {
+                    val rows = cli.getValue("sessions").jsonArray.map { it.jsonObject }
+                    assertEquals(expected.size, rows.size)
+                    rows.zip(expected).forEach { (row, summary) ->
+                        assertEquals(expectedRowKeys, row.keys)
+                        assertEquals(summary.rootAgentId.value, row.getValue("root_agent_id").jsonPrimitive.int)
+                        assertEquals(summary.name?.let(::JsonPrimitive) ?: JsonNull, row["name"])
+                        assertEquals(summary.hasError, row.getValue("has_error").jsonPrimitive.boolean)
+                        assertEquals(summary.running, row.getValue("running").jsonPrimitive.boolean)
+                        assertFalse(row.getValue("is_active").jsonPrimitive.boolean)
+                        assertEquals(summary.createdAt?.toString()?.let(::JsonPrimitive) ?: JsonNull, row["created_at"])
+                        assertEquals(summary.updatedAt?.toString()?.let(::JsonPrimitive) ?: JsonNull, row["updated_at"])
+                        val lifecycle = row.getValue("lifecycle").jsonObject
+                        when (val expectedLifecycle = summary.lifecycle) {
+                            SessionLifecycle.Active -> assertEquals(JsonPrimitive("active"), lifecycle["type"])
+                            SessionLifecycle.Scheduled -> assertEquals(JsonPrimitive("scheduled"), lifecycle["type"])
+                            is SessionLifecycle.Archived -> {
+                                assertEquals(JsonPrimitive("archived"), lifecycle["type"])
+                                assertEquals(JsonPrimitive(expectedLifecycle.at.toString()), lifecycle["at"])
+                            }
+                        }
+                    }
+                }
+
+                assertCliMatches(initialActiveCli, expectedActiveSummaries)
+                assertCliMatches(initialAllCli, expectedAllSummaries)
+
+                // Mutating only cwd and valid provider_config must leave all 8 CLI fields, filtering and ordering unchanged.
+                val mutatedCwd = AgentCwd("other-env", "/other/workdir")
+                val mutatedProvider = AgentProviderConfig.Responses("other-provider", OpenAiModelId("gpt-other"))
+                db.transaction {
+                    exec(
+                        """
+                        UPDATE agents
+                        SET cwd_environment = '${mutatedCwd.environmentId}',
+                            cwd_path = '${mutatedCwd.path}',
+                            provider_config = '{"type":"responses","providerId":"${mutatedProvider.providerId}","model":"${mutatedProvider.model.value}"}'::jsonb
+                        WHERE agent_id = ${scheduled.value}
+                        """.trimIndent(),
+                    )
+                    exec(
+                        """
+                        UPDATE agents
+                        SET cwd_environment = 'acp-env',
+                            cwd_path = '/acp/dir',
+                            provider_config = '{"type":"acp","clientConfigId":"client-1"}'::jsonb
+                        WHERE agent_id = ${archived.value}
+                        """.trimIndent(),
+                    )
+                }
+
+                assertEquals(initialActiveCli, engine.runCommand("session", "list"))
+                assertEquals(initialAllCli, engine.runCommand("session", "list", "--include-archived"))
+
+                val healthyEntry = sessions.getEntry(scheduled)
+                assertEquals(mutatedCwd, healthyEntry.cwd)
+                assertEquals(mutatedProvider, healthyEntry.providerConfig)
+                val fullEntries = sessions.listEntries(includeArchived = true)
+                val archivedEntry = fullEntries.single { it.rootAgentId == archived }
+                assertEquals(AgentCwd("acp-env", "/acp/dir"), archivedEntry.cwd)
+                assertEquals(AgentProviderConfig.Acp("client-1"), archivedEntry.providerConfig)
+            } finally {
+                assertTrue(sessions.turnStore.finishTurnIfIdle(failed, leaseId))
+            }
+
+            // Releasing the Turn lease flips running back to false.
+            val idleSummaries = sessions.listSessionSummaries(includeArchived = false)
+            assertFalse(idleSummaries.single { it.rootAgentId == failed }.running)
+            val idleCliBeforeCorrupt = engine.runCommand("session", "list")
+            val idleAllCliBeforeCorrupt = engine.runCommand("session", "list", "--include-archived")
+
+            // Satisfies agents_provider_config_check, but fails AgentProviderConfig JSON decoding (model is numeric).
+            db.transaction {
+                exec(
+                    """
+                    UPDATE agents
+                    SET provider_config = '{"type":"responses","providerId":"test","model":123}'::jsonb
+                    WHERE agent_id = ${failed.value}
+                    """.trimIndent(),
+                )
+            }
+
+            assertEquals(idleSummaries, sessions.listSessionSummaries(includeArchived = false))
+            assertEquals(idleCliBeforeCorrupt, engine.runCommand("session", "list"))
+            assertEquals(idleAllCliBeforeCorrupt, engine.runCommand("session", "list", "--include-archived"))
+            assertFailsWith<SerializationException> { sessions.listEntries(includeArchived = false) }
+            assertFailsWith<SerializationException> { sessions.listEntries(includeArchived = true) }
+            assertFailsWith<SerializationException> { sessions.getEntry(failed) }
+
+            // Healthy rows still read full cwd and providerConfig via getEntry.
+            val healthyAfterCorrupt = sessions.getEntry(scheduled)
+            assertEquals(AgentCwd("other-env", "/other/workdir"), healthyAfterCorrupt.cwd)
+            assertEquals(AgentProviderConfig.Responses("other-provider", OpenAiModelId("gpt-other")), healthyAfterCorrupt.providerConfig)
         }
     }
 }

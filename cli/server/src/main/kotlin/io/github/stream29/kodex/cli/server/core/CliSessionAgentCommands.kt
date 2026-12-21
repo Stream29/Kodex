@@ -316,7 +316,7 @@ private fun CliHandlers.registerScheduleCommands(backend: CliCoreBackend) {
         if (all && args.option("--agent") != null) cliUsage("--all and --agent cannot be used together.")
         if (all) {
             val entries = backend.listAllSchedules().map {
-                CliManagedScheduleEntry(it.record, it.rootAgentId, it.sessionName, it.cwd, it.environmentId)
+                CliManagedScheduleEntry(it.record, it.record.agentId, it.sessionName, it.cwd, it.environmentId)
             }
             cliJson(ListSerializer(CliManagedScheduleEntry.serializer()), entries)
         } else {

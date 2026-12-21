@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
+import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.and
@@ -15,6 +16,25 @@ import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.update
 import kotlin.time.Instant
+
+/** Minimal columns required for root Session summary projections without execution binding. */
+public val sessionCatalogSummaryColumns: List<Column<*>> = listOf(
+    SessionCatalogViewTable.rootAgentId,
+    SessionCatalogViewTable.name,
+    SessionCatalogViewTable.sessionType,
+    SessionCatalogViewTable.archivedAt,
+    SessionCatalogViewTable.createdAt,
+    SessionCatalogViewTable.updatedAt,
+)
+
+/** One persisted root summary row; runtime residency is sampled by the session repository. */
+public data class PostgresSessionSummaryRow(
+    public val rootAgentId: AgentId,
+    public val name: String?,
+    public val lifecycle: SessionLifecycle,
+    public val createdAt: Instant?,
+    public val updatedAt: Instant?,
+)
 
 /** One persisted root catalog row; runtime residency is sampled by the session repository. */
 public data class PostgresSessionCatalogRow(
@@ -27,17 +47,28 @@ public data class PostgresSessionCatalogRow(
     public val updatedAt: Instant?,
 )
 
+public fun ResultRow.toPostgresSessionSummaryRow(): PostgresSessionSummaryRow = with(SessionCatalogViewTable) {
+    val archived = this@toPostgresSessionSummaryRow[archivedAt]
+    val lifecycle = PostgresSessionType.fromWireName(this@toPostgresSessionSummaryRow[sessionType]).rootLifecycle(archived)
+    PostgresSessionSummaryRow(
+        rootAgentId = AgentId(this@toPostgresSessionSummaryRow[rootAgentId]),
+        name = this@toPostgresSessionSummaryRow[name]?.takeIf(String::isNotBlank),
+        lifecycle = lifecycle,
+        createdAt = this@toPostgresSessionSummaryRow[createdAt],
+        updatedAt = this@toPostgresSessionSummaryRow[updatedAt],
+    )
+}
+
 public fun ResultRow.toPostgresSessionCatalogRow(): PostgresSessionCatalogRow = with(SessionCatalogViewTable) {
-    val archived = this@toPostgresSessionCatalogRow[archivedAt]
-    val lifecycle = PostgresSessionType.fromWireName(this@toPostgresSessionCatalogRow[sessionType]).rootLifecycle(archived)
+    val summary = toPostgresSessionSummaryRow()
     PostgresSessionCatalogRow(
-        rootAgentId = AgentId(this@toPostgresSessionCatalogRow[rootAgentId]),
+        rootAgentId = summary.rootAgentId,
         cwd = AgentCwd(this@toPostgresSessionCatalogRow[cwdEnvironment], this@toPostgresSessionCatalogRow[cwdPath]),
         providerConfig = this@toPostgresSessionCatalogRow[providerConfig],
-        name = this@toPostgresSessionCatalogRow[name]?.takeIf(String::isNotBlank),
-        lifecycle = lifecycle,
-        createdAt = this@toPostgresSessionCatalogRow[createdAt],
-        updatedAt = this@toPostgresSessionCatalogRow[updatedAt],
+        name = summary.name,
+        lifecycle = summary.lifecycle,
+        createdAt = summary.createdAt,
+        updatedAt = summary.updatedAt,
     )
 }
 

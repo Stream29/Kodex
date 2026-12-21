@@ -176,7 +176,7 @@ internal class CloudCliBackend(
         globalOutcome { admission.run { schedules.create(agentId, trigger, description, message) } }
     override suspend fun listSchedules(agentId: AgentId) =
         globalOutcome { admission.run { schedules.list(agentId) } }
-    override suspend fun listAllSchedules() = admission.read { schedules.listAll() }
+    override suspend fun listAllSchedules() = admission.read { schedules.listSummaries() }
     override suspend fun updateSchedule(
         scheduleId: Long,
         trigger: ScheduleTriggerSpec?,
@@ -186,7 +186,7 @@ internal class CloudCliBackend(
     ) = globalOutcome { admission.run { schedules.update(scheduleId, trigger, description, message, enabled) } }
     override suspend fun deleteSchedule(scheduleId: Long) = admission.run { schedules.delete(scheduleId) }
 
-    override suspend fun getSessionCatalog(includeArchived: Boolean) = sessions.getSessionCatalog(includeArchived)
+    override suspend fun listSessionSummaries(includeArchived: Boolean) = sessions.listSessionSummaries(includeArchived)
     override suspend fun isRootAgent(agentId: AgentId) = sessions.isRootAgent(agentId)
     override suspend fun spawnSession(request: SessionSpawnRequest) =
         globalMarkerOutcome { sessions.spawnSession(request) }

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentschedule
 
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleSummary
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -133,7 +134,8 @@ public fun interface ScheduleWakeupPort {
     )
 }
 
-/** Optional enriched session-catalog projection backing `GET /schedules`. */
-public fun interface ManagedScheduleCatalogPort {
+/** Optional session-catalog projections backing `GET /schedules` and `kodex schedule list --all`. */
+public interface ManagedScheduleCatalogPort {
     public suspend fun listAll(): List<ManagedScheduleEntry>
+    public suspend fun listSummaries(): List<ScheduleSummary>
 }

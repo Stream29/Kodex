@@ -12,6 +12,10 @@ import java.sql.Connection
 import kotlin.time.Instant
 
 /** SQL fragments use trusted aliases/expressions, never request input. */
+public fun pendingAskEntryPredicateSql(entry: String): String =
+    "NULLIF($entry->'answer', 'null'::jsonb) IS NULL"
+
+/** SQL fragments use trusted aliases/expressions, never request input. */
 public fun pendingAskSql(agent: String, through: String = "9223372036854775807"): String =
     pendingAskSql(agent, through, askPredicate = "TRUE")
 
@@ -23,7 +27,7 @@ private fun pendingAskSql(agent: String, through: String, askPredicate: String):
             ORDER BY c.commit_index DESC, c.part_index DESC LIMIT 1
         ) latest
         CROSS JOIN LATERAL jsonb_array_elements(latest.payload->'entries') AS ask(entry)
-        WHERE NULLIF(ask.entry->'answer', 'null'::jsonb) IS NULL
+        WHERE ${pendingAskEntryPredicateSql("ask.entry")}
           AND $askPredicate
     )
 """.trimIndent()

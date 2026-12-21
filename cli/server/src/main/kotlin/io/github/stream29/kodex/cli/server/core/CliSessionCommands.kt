@@ -21,16 +21,16 @@ internal fun CliHandlers.registerSessionCommands(backend: CliCoreBackend) {
     command(CliCommandId.SessionList) { args ->
         args.operands(0)
         executeSessionAgentEnvelope(initialPhase = "list") {
-            val rows = backend.getSessionCatalog(args.flag("--include-archived")).map { entry ->
+            val rows = backend.listSessionSummaries(args.flag("--include-archived")).map { summary ->
                 CliSessionCatalogRow(
-                    rootAgentId = entry.rootAgentId,
-                    name = entry.name,
-                    lifecycle = entry.lifecycle,
-                    hasError = entry.hasError,
-                    running = entry.running,
-                    isActive = entry.isActive,
-                    createdAt = entry.createdAt?.toString(),
-                    updatedAt = entry.updatedAt?.toString(),
+                    rootAgentId = summary.rootAgentId,
+                    name = summary.name,
+                    lifecycle = summary.lifecycle,
+                    hasError = summary.hasError,
+                    running = summary.running,
+                    isActive = false,
+                    createdAt = summary.createdAt?.toString(),
+                    updatedAt = summary.updatedAt?.toString(),
                 )
             }
             CliJson.encodeToJsonElement(CliSessionCatalogOutput.serializer(), CliSessionCatalogOutput(rows))

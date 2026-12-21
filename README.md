@@ -68,8 +68,12 @@ order with optional `--types`, `[--from, --to]`, `--first`/`--last`, and `--expe
 renames any root Agent or subagent immediately without affecting execution, while
 `session rename --agent ROOT_ID --name TEXT` remains root-only.
 
-Read `session_type` and `state` in `agent status` (or `agent list` / `session list`) to
-see catalog role and execution progress.
+`session list` returns root Session summaries in `result.sessions[]` (without
+`session_type` or `state`); pass a session's `root_agent_id` to
+`kodex agent status --agent ID` to read `result.session_type` and `result.state` for
+catalog role and execution progress. `agent list` also includes `session_type` and
+`state` on each entry in `result.items[]` (paged, so a specific target may not appear
+on the default first page; use `--parent ID` for direct children).
 A root Agent and a subagent use the same execution states. A scheduled Session
 can finish a run with a failure and still be scheduled. Archiving a Session
 does not stop a running turn.

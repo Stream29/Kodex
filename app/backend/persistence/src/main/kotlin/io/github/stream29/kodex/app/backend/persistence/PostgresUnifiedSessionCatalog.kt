@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.agentschedule.contract.ScheduleSummary
 import io.github.stream29.kodex.agentschedule.postgres.ScheduleColumns
 import io.github.stream29.kodex.agentschedule.postgres.ScheduleJoin
 import io.github.stream29.kodex.agentschedule.postgres.ScheduleOrder
@@ -122,15 +123,45 @@ public class PostgresUnifiedSessionCatalog(
         wakeCollectorJob?.cancel()
     }
 
+    private suspend fun <T> withReadOnlyConnection(
+        read: Connection.() -> T,
+    ): T = database.suspendTransaction(dispatcher) {
+        val jdbc = connection.connection as Connection
+        jdbc.isReadOnly = true
+        jdbc.read()
+    }
+
     // Sample Redis once before borrowing the connection. SQL filtering and the returned rows use the same set.
     private suspend fun <T> withCatalog(
         read: Connection.(Set<AgentId>) -> T,
     ): T {
         val running = sessions.readRunningAgents()
-        return database.suspendTransaction(dispatcher) {
-            val jdbc = connection.connection as Connection
-            jdbc.isReadOnly = true
-            jdbc.read(running)
+        return withReadOnlyConnection { read(running) }
+    }
+
+    public suspend fun scheduleSummaries(): List<ScheduleSummary> = withReadOnlyConnection {
+        prepareStatement(
+            """
+            SELECT a.cwd_environment, a.cwd_path, a.name, $ScheduleColumns
+            $ScheduleJoin
+            JOIN agents a ON a.agent_id = s.root_agent_id
+            $ScheduleOrder
+            """.trimIndent(),
+        ).use { statement ->
+            statement.executeQuery().use { rows ->
+                buildList {
+                    while (rows.next()) {
+                        add(
+                            ScheduleSummary(
+                                record = decodeScheduleTriggerAndRecord(rows),
+                                sessionName = rows.getString(3)?.takeIf(String::isNotBlank),
+                                cwd = rows.getString(2),
+                                environmentId = rows.getString(1),
+                            ),
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -350,10 +381,17 @@ public class PostgresUnifiedSessionCatalog(
         return withCatalog { running ->
             prepareStatement(
                 """
-                SELECT a.cwd_environment, a.cwd_path, a.name, agent_history_frontier(a.agent_id), ${pendingAskSql("a.agent_id")},
+                WITH root_states AS MATERIALIZED (
+                    SELECT r.root_agent_id,
+                           agent_history_frontier(r.root_agent_id) AS frontier,
+                           ${pendingAskSql("r.root_agent_id")} AS has_pending_ask
+                    FROM (SELECT DISTINCT root_agent_id FROM schedules) r
+                )
+                SELECT a.cwd_environment, a.cwd_path, a.name, rs.frontier, rs.has_pending_ask,
                        a.created_at AS session_created_at, a.updated_at, $ScheduleColumns
                 $ScheduleJoin
                 JOIN agents a ON a.agent_id = s.root_agent_id
+                JOIN root_states rs ON rs.root_agent_id = s.root_agent_id
                 $ScheduleOrder
                 """.trimIndent(),
             ).use { statement ->

@@ -4,6 +4,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleSummary
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentschedule.contract.formatZonedCron
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -496,9 +497,76 @@ val scheduleServiceTest by testSuite {
             environmentOnline = true,
         )
         val harness = ScheduleTestHarness(
-            managedCatalog = ManagedScheduleCatalogPort { listOf(enriched) },
+            managedCatalog = object : ManagedScheduleCatalogPort {
+                override suspend fun listAll(): List<ManagedScheduleEntry> = listOf(enriched)
+                override suspend fun listSummaries(): List<ScheduleSummary> =
+                    error("listAll must not call listSummaries")
+            },
         )
         assertEquals(listOf(enriched), harness.service.listAll())
+    }
+
+    test("listSummaries delegates to ManagedScheduleCatalogPort when wired without calling listAll") {
+        val sample = ScheduleRecord(
+            scheduleId = 43L,
+            agentId = AgentId(7),
+            triggerAt = Instant.parse("2026-12-06T09:00:00Z"),
+            cron = "CRON_TZ=UTC 0 9 * * *",
+            description = "daily",
+            message = "ping",
+            enabled = true,
+            createdAt = Instant.parse("2026-12-06T00:00:00Z"),
+        )
+        val summary = ScheduleSummary(
+            record = sample,
+            sessionName = "Ops",
+            cwd = "/workspace",
+            environmentId = "env-1",
+        )
+        val harness = ScheduleTestHarness(
+            managedCatalog = object : ManagedScheduleCatalogPort {
+                override suspend fun listAll(): List<ManagedScheduleEntry> =
+                    error("listSummaries must not call listAll")
+                override suspend fun listSummaries(): List<ScheduleSummary> = listOf(summary)
+            },
+        )
+        assertEquals(listOf(summary), harness.service.listSummaries())
+    }
+
+    test("listSummaries falls back to raw store records in canonical order when managedCatalog is unwired") {
+        val harness = ScheduleTestHarness()
+        val root = harness.addRoot(11)
+        val later = harness.service.create(root, ScheduleTriggerSpec.At(harness.now + 120.seconds), "later", "body")
+        val earlier = harness.service.create(root, ScheduleTriggerSpec.At(harness.now + 30.seconds), "earlier", "body")
+        val paused = harness.service.create(root, ScheduleTriggerSpec.At(harness.now + 10.seconds), "paused", "body")
+        val pausedUpdated = harness.service.update(paused.scheduleId, enabled = false)
+
+        val expected = listOf(earlier, later, pausedUpdated).map { ScheduleSummary(record = it) }
+        assertEquals(expected, harness.service.listSummaries())
+        assertTrue(harness.service.listSummaries().all { it.sessionName == null && it.cwd == null && it.environmentId == "" })
+    }
+
+    test("listSummaries enforces checkAdmission before querying managedCatalog or store") {
+        var catalogCalls = 0
+        val wiredHarness = ScheduleTestHarness(
+            managedCatalog = object : ManagedScheduleCatalogPort {
+                override suspend fun listAll(): List<ManagedScheduleEntry> = error("Unexpected listAll")
+                override suspend fun listSummaries(): List<ScheduleSummary> {
+                    catalogCalls += 1
+                    return emptyList()
+                }
+            },
+            checkAdmission = { throw IllegalStateException("admission-denied-wired") },
+        )
+        val wiredFailure = assertFailsWith<IllegalStateException> { wiredHarness.service.listSummaries() }
+        assertEquals("admission-denied-wired", wiredFailure.message)
+        assertEquals(0, catalogCalls)
+
+        val unwiredHarness = ScheduleTestHarness(
+            checkAdmission = { throw IllegalStateException("admission-denied-unwired") },
+        )
+        val unwiredFailure = assertFailsWith<IllegalStateException> { unwiredHarness.service.listSummaries() }
+        assertEquals("admission-denied-unwired", unwiredFailure.message)
     }
 
     test("pausing, editing, and resuming overdue one-shot clamps due time to now and fires immediately once") {

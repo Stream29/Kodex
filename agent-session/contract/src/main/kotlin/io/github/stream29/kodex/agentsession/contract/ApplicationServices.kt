@@ -53,6 +53,22 @@ public data class AgentCatalogItem(
     public val updatedAt: Instant?,
 )
 
+public data class SessionCatalogSummary(
+    public val rootAgentId: AgentId,
+    public val name: String?,
+    public val lifecycle: SessionLifecycle,
+    public val hasError: Boolean,
+    public val running: Boolean,
+    public val createdAt: Instant?,
+    public val updatedAt: Instant?,
+) {
+    init {
+        require(name == null || name.isNotBlank()) {
+            "A Session catalog summary name must be null or non-blank."
+        }
+    }
+}
+
 /** Reads from durable sources without opening a session, attaching ACP or renewing residency. */
 public interface AgentReadService : AgentControlTargetPort {
     override suspend fun exists(agentId: AgentId): Boolean = getAgentRecord(agentId) != null
@@ -81,6 +97,12 @@ public data class InteractiveControlAdmissionResult(
     public val firstAdmission: Boolean get() = admission == ControlAdmission.Accepted
 }
 
+public data class BackendAskReceipt(
+    public val agentId: AgentId,
+    public val entry: AskUserEntry,
+    public val epoch: RevertClock,
+)
+
 /** Single-reader view of one Agent. Neither the scope nor its storage may escape the callback. */
 public interface AgentSnapshotReadScope {
     public val storage: KodexAgentStorage
@@ -100,8 +122,16 @@ public interface SessionApplicationService : AgentReadService {
         block: suspend AgentSnapshotReadScope.() -> T,
     ): T?
 
+    /**
+     * Reads pending AskUser entries of [parentAgentId]'s direct children in one read snapshot,
+     * ordered by each child's latest commit activity descending (then child ID descending)
+     * and snapshot entry order. Returns `null` when [parentAgentId] does not exist.
+     */
+    public suspend fun readPendingChildAsks(parentAgentId: AgentId): List<BackendAskReceipt>?
+
     public suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry
     public suspend fun listEntries(includeArchived: Boolean = true): List<KodexSessionEntry>
+    public suspend fun listSessionSummaries(includeArchived: Boolean = true): List<SessionCatalogSummary>
     public suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage
     public suspend fun create(cwd: AgentCwd, providerConfig: AgentProviderConfig, name: String? = null): AgentId
     public suspend fun delete(rootAgentId: AgentId)

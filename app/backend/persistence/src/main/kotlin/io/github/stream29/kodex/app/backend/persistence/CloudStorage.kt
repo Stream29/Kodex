@@ -11,6 +11,8 @@ import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
 import io.github.stream29.kodex.agentschedule.ManagedScheduleCatalogPort
 import io.github.stream29.kodex.agentschedule.ScheduleService
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.agentschedule.contract.ScheduleSummary
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleStore
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleTargetGuard
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleWakeupPort
@@ -146,7 +148,10 @@ public suspend fun openCloudStorage(
         targetGuard = PostgresScheduleTargetGuard(database, dispatcher, checkAdmission),
         wakeup = PostgresScheduleWakeupPort(database),
         catalogRefresh = refresh,
-        managedCatalog = ManagedScheduleCatalogPort(catalog::managedSchedules),
+        managedCatalog = object : ManagedScheduleCatalogPort {
+            override suspend fun listAll(): List<ManagedScheduleEntry> = catalog.managedSchedules()
+            override suspend fun listSummaries(): List<ScheduleSummary> = catalog.scheduleSummaries()
+        },
         checkAdmission = checkAdmission,
     )
     val schedulerEngine = postgresScheduler(

@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
 import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
+import io.github.stream29.kodex.agentsession.contract.SessionCatalogSummary
 import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerationResult
 import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerator
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
@@ -98,6 +99,11 @@ public class SessionOperations(
                 running = it.running,
             )
         }
+    }
+
+    public suspend fun listSessionSummaries(includeArchived: Boolean): List<SessionCatalogSummary> {
+        checkAdmission()
+        return repository.listSessionSummaries(includeArchived)
     }
 
     public suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage {

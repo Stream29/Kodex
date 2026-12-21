@@ -4,6 +4,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleSummary
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentschedule.contract.parseZonedCron
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -170,6 +171,12 @@ public class ScheduleService(
     public suspend fun listAll(): List<ManagedScheduleEntry> {
         checkAdmission()
         return managedCatalog?.listAll() ?: store.listAll().map { ManagedScheduleEntry(record = it) }
+    }
+
+    /** Returns the narrow managed schedule summary catalog backing `kodex schedule list --all`. */
+    public suspend fun listSummaries(): List<ScheduleSummary> {
+        checkAdmission()
+        return managedCatalog?.listSummaries() ?: store.listAll().map { ScheduleSummary(record = it) }
     }
 
     /** Returns all raw schedule records in canonical schedule order. */
