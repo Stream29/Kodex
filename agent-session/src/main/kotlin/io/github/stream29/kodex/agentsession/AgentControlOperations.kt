@@ -9,6 +9,7 @@ import io.github.stream29.kodex.openai.PlanItemArg
 
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentsession.contract.AgentSnapshotReadScope
+import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentsession.contract.TurnApplicationService
@@ -105,11 +106,6 @@ public data class AgentCommitPage(
     public val range: LongRange,
     public val groups: List<List<IndexedAgentCommit>>,
     public val hasMore: Boolean,
-)
-
-private data class InteractiveTurnSubmission(
-    val accepted: TurnControlAccepted,
-    val firstAdmission: Boolean,
 )
 
 /** Concrete Agent read-model, live stream, and turn-control service; reads never acquire an execution owner. */
@@ -410,15 +406,22 @@ public class AgentControlOperations(
 
     public suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted {
         val prepared = sessionTitles?.prepareSubmitTitle(agentId, request.targetEpoch, request.content)
-        val (accepted, firstAdmission) = submitWithAdmission(agentId, request)
-        if (firstAdmission) {
+        invocations.requireLive(agentId, request.expectedInvocationId)
+        val events = if (request.content.isEmpty()) emptyList() else
+            listOf(StableUserMessage(request.content).withVerifiedAuthor({ access.record(it) }, callerContext, invocations))
+        val control = TurnControl.Steer(request.commandId, request.targetEpoch, events)
+        val result = acceptInteractive(agentId, control)
+        val accepted = toAccepted(control, result.admission)
+        if (result.firstAdmission) {
             sessionTitles?.launchPreparedTitle(prepared)
         }
         return accepted
     }
 
-    public suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted =
-        acceptInteractive(agentId, TurnControl.Resume(request.commandId, request.targetEpoch)).accepted
+    public suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted {
+        val control = TurnControl.Resume(request.commandId, request.targetEpoch)
+        return toAccepted(control, acceptInteractive(agentId, control).admission)
+    }
 
     public suspend fun compact(agentId: AgentId, request: TurnControlRequests.Compact): TurnControlAccepted =
         acceptNonInteractive(agentId, TurnControl.Compact(request.commandId, request.targetEpoch, request.resume))
@@ -435,27 +438,16 @@ public class AgentControlOperations(
             TurnControl.Revert(request.commandId, request.targetEpoch, request.untilExclusive, request.resume),
         )
 
-    private suspend fun submitWithAdmission(
-        agentId: AgentId,
-        request: TurnControlRequests.Submit,
-    ): InteractiveTurnSubmission {
-        invocations.requireLive(agentId, request.expectedInvocationId)
-        val events = if (request.content.isEmpty()) emptyList() else
-            listOf(StableUserMessage(request.content).withVerifiedAuthor({ access.record(it) }, callerContext, invocations))
-        return acceptInteractive(agentId, TurnControl.Steer(request.commandId, request.targetEpoch, events))
-    }
-
     private suspend fun acceptInteractive(
         agentId: AgentId,
         control: TurnControl,
-    ): InteractiveTurnSubmission {
+    ): InteractiveControlAdmissionResult {
         access.record(agentId)
         require(control.commandId.isNotBlank()) { "Command ID must not be blank." }
         require(control !is TurnControl.Steer || control.events.isNotEmpty()) { "Steer must contain events." }
-        val result = sessions.admitInteractiveControl(agentId, control) {
+        return sessions.admitInteractiveControl(agentId, control) {
             controls.admitVerifiedControl(agentId, control, ControlDeduplicationScope.Client)
         } ?: throw AgentNotFound()
-        return InteractiveTurnSubmission(toAccepted(control, result.admission), result.firstAdmission)
     }
 
     private suspend fun acceptNonInteractive(agentId: AgentId, control: TurnControl): TurnControlAccepted {
