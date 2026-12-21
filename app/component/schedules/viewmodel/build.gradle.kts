@@ -1,3 +1,5 @@
+@file:OptIn(org.jetbrains.kotlin.gradle.ExperimentalWasmDsl::class)
+
 plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
@@ -7,6 +9,16 @@ plugins {
 }
 
 kotlin {
+    wasmJs {
+        browser {
+            testTask {
+                useKarma {
+                    useChromeHeadless()
+                    useConfigDirectory(projectDir.resolve("src/wasmJsTest/karma.config.d"))
+                }
+            }
+        }
+    }
     sourceSets {
         named("specMain").dependencies {
             api(project(":app-rpc-protocol"))

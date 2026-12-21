@@ -26,6 +26,7 @@ import com.jakewharton.mosaic.ui.UnderlineStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.schedules.*
+import io.github.stream29.kodex.app.schedules.view.ScheduleDialogHost
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogActions
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
@@ -35,7 +36,6 @@ import io.github.stream29.kodex.cli.sessioncatalog.MosaicCatalogOrigin
 import io.github.stream29.kodex.cli.sessioncatalog.visiblePathText
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
-import kotlinx.coroutines.Deferred
 
 @Composable
 public actual fun BoxScope.rememberMosaicSchedulesCatalog(
@@ -75,7 +75,7 @@ private class SchedulesRenderer(
 ) : MosaicSchedulesCatalogRenderer {
     private val overlays = HostOverlaySlot()
     private var menu by mutableStateOf<ScheduleMenu?>(null)
-    private var dialog by mutableStateOf<ScheduleDialog?>(null)
+    private var dialog by mutableStateOf<ScheduleDialogHandle?>(null)
 
     @Composable
     override fun Content(columns: Int) {
@@ -252,43 +252,45 @@ private class SchedulesRenderer(
                             val schedule = checkNotNull(item)
                             action("Edit…") {
                                 openOverlay.value()
-                                dialog = ScheduleDialog(target, checkNotNull(it.visibleItem(target.id)), false)
+                                dialog = createScheduleDialogHandle(
+                                    model,
+                                    target.rootAgentId,
+                                    checkNotNull(it.visibleItem(target.id)),
+                                    ScheduleDialogIntent.Edit,
+                                )
                             }
                             action(schedule.toggleLabel) {
                                 model.submitScheduleMutation(target.rootAgentId, target.id, schedule.toggleMutation())
                             }
                             action("Delete…") {
                                 openOverlay.value()
-                                dialog = ScheduleDialog(target, checkNotNull(it.visibleItem(target.id)), true)
+                                dialog = createScheduleDialogHandle(
+                                    model,
+                                    target.rootAgentId,
+                                    checkNotNull(it.visibleItem(target.id)),
+                                    ScheduleDialogIntent.Delete,
+                                )
                             }
                         }
                     }
                 }
             }
         }
-        dialog?.let { opening -> key(opening) {
-            val session = state.session(opening.target.rootAgentId)
-            val live = session?.items?.any { it.scheduleId == opening.target.id } == true
-            var receipt by remember { mutableStateOf<Deferred<String?>?>(null) }
-            var error by remember { mutableStateOf<String?>(null) }
-            fun dismiss() { if (dialog === opening && receipt == null) dialog = null }
-            LaunchedEffect(live, receipt, error) {
-                if (!live && receipt == null && error == null) dismiss()
+        dialog?.let { handle ->
+            ScheduleDialogHost(
+                handle = handle,
+                catalogState = state,
+                onClosed = { if (dialog === handle) dialog = null },
+            ) { dialogState, onDismiss ->
+                ScheduleMutationDialog(
+                    handle = handle,
+                    state = dialogState,
+                    sessionTitle = reader.readSummary(dialogState.rootAgentId)?.displayTitle()
+                        ?: "Session ${dialogState.rootAgentId}",
+                    onDismiss = onDismiss,
+                )
             }
-            receipt?.let { request -> LaunchedEffect(request) {
-                error = request.await()
-                receipt = null
-                if (error == null) dismiss()
-            } }
-            if (live || receipt != null || error != null) {
-                ScheduleMutationDialog(opening.item, reader.readSummary(opening.target.rootAgentId)?.displayTitle() ?: "Session ${opening.target.rootAgentId}", opening.deleting, receipt != null, error, live, ::dismiss) { mutation ->
-                    if (dialog === opening && receipt == null) {
-                        error = null
-                        receipt = model.submitScheduleMutation(opening.target.rootAgentId, opening.target.id, mutation)
-                    }
-                }
-            }
-        } }
+        }
     }
 }
 
@@ -381,7 +383,6 @@ private sealed interface ScheduleRowTarget {
 }
 
 private class ScheduleMenu(val target: ScheduleRowTarget, val origin: MosaicCatalogOrigin)
-private class ScheduleDialog(val target: ScheduleRowTarget.Item, val item: ScheduleItem, val deleting: Boolean)
 
 private fun SchedulesCatalogState.locateSession(rootAgentId: AgentId): Pair<String, ScheduleSessionGroup>? {
     for (environment in groups) for (directory in environment.directories) {

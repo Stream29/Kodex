@@ -28,12 +28,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.schedules.*
+import io.github.stream29.kodex.app.schedules.view.ScheduleDialogHost
 import io.github.stream29.kodex.app.schedules.view.ScheduleMessageInput
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogActions
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.ui.*
-import kotlinx.coroutines.Deferred
 import kotlin.time.Clock
 
 @Composable
@@ -52,7 +52,7 @@ internal fun ComposeSchedulesCatalog(
     val fallback = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     val restoration = remember(scope) { RowMenuFocusRestoration(scope) }
-    var dialog by remember { mutableStateOf<ScheduleDialog?>(null) }
+    var dialog by remember { mutableStateOf<ScheduleDialogHandle?>(null) }
     val mayRestore = LocalSidebarFocusRestoreAllowed.current
 
     SchedulesCatalogContent(viewModel, onFailure, onCopyId) { state, actions ->
@@ -115,13 +115,27 @@ internal fun ComposeSchedulesCatalog(
                                     Box(Modifier.sidebarTreeGuides(3, colors.outline).padding(start = SidebarLevel4Indent)) {
                                         ScheduleChildRow(
                                             schedule, { actions.openSession(session.rootAgentId) }, fallback, restoration,
-                                            edit = { dialog = ScheduleDialog(session.rootAgentId, schedule, false) },
+                                            edit = {
+                                                dialog = createScheduleDialogHandle(
+                                                    viewModel,
+                                                    session.rootAgentId,
+                                                    schedule,
+                                                    ScheduleDialogIntent.Edit,
+                                                )
+                                            },
                                             toggle = {
                                                 viewModel.submitScheduleMutation(
                                                     session.rootAgentId, schedule.scheduleId, schedule.toggleMutation(),
                                                 )
                                             },
-                                            delete = { dialog = ScheduleDialog(session.rootAgentId, schedule, true) },
+                                            delete = {
+                                                dialog = createScheduleDialogHandle(
+                                                    viewModel,
+                                                    session.rootAgentId,
+                                                    schedule,
+                                                    ScheduleDialogIntent.Delete,
+                                                )
+                                            },
                                         )
                                     }
                                 }
@@ -132,30 +146,15 @@ internal fun ComposeSchedulesCatalog(
             }
         }
         }
-        dialog?.let { opening -> key(opening) {
-            val session = state.groups.asSequence().flatMap { it.directories.asSequence() }
-                .flatMap { it.sessions.asSequence() }.find { it.rootAgentId == opening.rootAgentId }
-            val live = session?.items?.any { it.scheduleId == opening.item.scheduleId } == true
-            var receipt by remember { mutableStateOf<Deferred<String?>?>(null) }
-            var error by remember { mutableStateOf<String?>(null) }
-            val dismiss = { if (dialog === opening && receipt == null) dialog = null }
-            LaunchedEffect(live, receipt, error) {
-                if (!live && receipt == null && error == null) dismiss()
+        dialog?.let { handle ->
+            ScheduleDialogHost(
+                handle = handle,
+                catalogState = state,
+                onClosed = { if (dialog === handle) dialog = null },
+            ) { dialogState, onDismiss ->
+                ScheduleMutationDialog(handle, dialogState, onDismiss)
             }
-            receipt?.let { request -> LaunchedEffect(request) {
-                error = request.await()
-                receipt = null
-                if (error == null) dismiss()
-            } }
-            if (live || receipt != null || error != null) {
-                ScheduleMutationDialog(opening, receipt != null, error, live, dismiss) { mutation ->
-                    if (dialog === opening && receipt == null) {
-                        error = null
-                        receipt = viewModel.submitScheduleMutation(opening.rootAgentId, opening.item.scheduleId, mutation)
-                    }
-                }
-            }
-        } }
+        }
     }
 }
 
@@ -304,52 +303,52 @@ private fun ScheduleRowMenu(
 
 private fun disclosureIcon(expanded: Boolean) = if (expanded) ToolWindowIcon.ChevronDown else ToolWindowIcon.ChevronRight
 
-private class ScheduleDialog(val rootAgentId: AgentId, val item: ScheduleItem, val deleting: Boolean)
-
 @Composable
 private fun ScheduleMutationDialog(
-    opening: ScheduleDialog, pending: Boolean, actionError: String?, live: Boolean,
-    onDismiss: () -> Unit, onSubmit: (ScheduleMutation) -> Unit,
+    handle: ScheduleDialogHandle,
+    state: ScheduleDialogState,
+    onDismiss: () -> Unit,
 ) {
-    var draft by remember { mutableStateOf(ScheduleEditDraft.from(opening.item)) }
-    val (changes, validationError) = remember(draft) {
-        if (opening.deleting) null to null else try {
-            draft.changesFrom(opening.item) to null
-        } catch (failure: IllegalArgumentException) {
-            null to (failure.message ?: failure.toString())
-        }
-    }
-    val canSubmit = live && !pending && (opening.deleting || changes?.changed == true)
-    val commit = {
-        if (canSubmit) {
-            onSubmit(if (opening.deleting) ScheduleMutation.Delete else checkNotNull(changes))
-        }
-    }
-    ApplicationDialog(if (opening.deleting) "Delete schedule" else "Edit schedule", onDismiss) {
-        if (opening.deleting) {
-            UiText("Delete “${opening.item.scheduleDisplayTitle()}” from ${readSummary(opening.rootAgentId)?.displayTitle() ?: "Session ${opening.rootAgentId}"}?")
+    val deleting = state.intent == ScheduleDialogIntent.Delete
+    val draft = state.draft
+    val submit = remember(handle) { { handle.submit(); Unit } }
+    ApplicationDialog(if (deleting) "Delete schedule" else "Edit schedule", onDismiss) {
+        if (deleting) {
+            UiText("Delete “${state.baseline.scheduleDisplayTitle()}” from ${readSummary(state.rootAgentId)?.displayTitle() ?: "Session ${state.rootAgentId}"}?")
         } else {
-            UiTextInput(draft.description, { draft = draft.copy(description = it) }, "Description", autoFocus = true, enabled = !pending)
-            ScheduleMessageInput(draft.message, !pending) { draft = draft.copy(message = it) }
+            UiTextInput(
+                draft.description,
+                { value -> handle.updateDraft { it.copy(description = value) } },
+                "Description",
+                autoFocus = true,
+                enabled = state.canEdit,
+            )
+            ScheduleMessageInput(draft.message, state.canEdit) { value ->
+                handle.updateDraft { it.copy(message = value) }
+            }
             Row(
-                Modifier.fillMaxWidth().toggleable(draft.enabled, enabled = !pending, role = Role.Switch) {
-                    draft = draft.copy(enabled = it)
+                Modifier.fillMaxWidth().toggleable(draft.enabled, enabled = state.canEdit, role = Role.Switch) { checked ->
+                    handle.updateDraft { it.copy(enabled = checked) }
                 },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text("Enabled", Modifier.weight(1f))
-                Switch(checked = draft.enabled, onCheckedChange = null, enabled = !pending)
+                Switch(checked = draft.enabled, onCheckedChange = null, enabled = state.canEdit)
             }
             UiText("Trigger")
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (mode in ScheduleEditMode.entries) {
                     val selected = draft.mode == mode
                     val (focus, border) = kodexFocusBorder(
-                        enabled = !pending, idleBorder = FilterChipDefaults.filterChipBorder(!pending, selected),
+                        enabled = state.canEdit,
+                        idleBorder = FilterChipDefaults.filterChipBorder(state.canEdit, selected),
                     )
                     FilterChip(
-                        selected = selected, enabled = !pending, onClick = { draft = draft.copy(mode = mode) },
-                        modifier = focus, border = border,
+                        selected = selected,
+                        enabled = state.canEdit,
+                        onClick = { handle.updateDraft { it.copy(mode = mode) } },
+                        modifier = focus,
+                        border = border,
                         label = { Text(when (mode) {
                             ScheduleEditMode.At -> "One-shot at"
                             ScheduleEditMode.DelaySeconds -> "Delay seconds"
@@ -360,22 +359,42 @@ private fun ScheduleMutationDialog(
             }
             when (draft.mode) {
                 ScheduleEditMode.At ->
-                    UiTextInput(draft.at, { draft = draft.copy(at = it) }, "Trigger instant", onSubmit = commit, enabled = !pending)
+                    UiTextInput(
+                        draft.at,
+                        { value -> handle.updateDraft { it.copy(at = value) } },
+                        "Trigger instant",
+                        onSubmit = submit,
+                        enabled = state.canEdit,
+                    )
                 ScheduleEditMode.DelaySeconds ->
-                    UiTextInput(draft.delaySeconds, { draft = draft.copy(delaySeconds = it) }, "Delay in seconds", onSubmit = commit, enabled = !pending)
+                    UiTextInput(
+                        draft.delaySeconds,
+                        { value -> handle.updateDraft { it.copy(delaySeconds = value) } },
+                        "Delay in seconds",
+                        onSubmit = submit,
+                        enabled = state.canEdit,
+                    )
                 ScheduleEditMode.Cron -> {
-                    UiTextInput(draft.cron, { draft = draft.copy(cron = it) }, "Cron expression", onSubmit = commit, enabled = !pending)
+                    UiTextInput(
+                        draft.cron,
+                        { value -> handle.updateDraft { it.copy(cron = value) } },
+                        "Cron expression",
+                        onSubmit = submit,
+                        enabled = state.canEdit,
+                    )
                     UiText("CRON_TZ=Asia/Shanghai 0 9 * * 1-5", UiTextRole.Supporting)
                 }
             }
         }
-        validationError?.let { UiText(it, UiTextRole.Error) }
-        actionError?.let { UiText(it, UiTextRole.Error) }
+        state.validationError?.let { UiText(it, UiTextRole.Error) }
+        state.actionError?.let { UiText(it, UiTextRole.Error) }
         UiActions {
-            UiAction("Cancel", onDismiss, enabled = !pending, autoFocus = opening.deleting)
+            UiAction("Cancel", onDismiss, enabled = state.canDismiss, autoFocus = deleting)
             UiAction(
-                if (opening.deleting) { if (pending) "Deleting…" else "Delete" } else { if (pending) "Saving…" else "Save" },
-                commit, enabled = canSubmit, role = if (opening.deleting) UiActionRole.Destructive else UiActionRole.Primary,
+                if (deleting) { if (state.pending) "Deleting…" else "Delete" } else { if (state.pending) "Saving…" else "Save" },
+                submit,
+                enabled = state.canSubmit,
+                role = if (deleting) UiActionRole.Destructive else UiActionRole.Primary,
             )
         }
     }
