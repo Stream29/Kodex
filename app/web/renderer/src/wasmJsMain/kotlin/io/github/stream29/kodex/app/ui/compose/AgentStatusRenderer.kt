@@ -285,7 +285,7 @@ internal fun ComposeHistorySeparator(
     actionDescription: String,
     onScrollToLatest: () -> Unit,
 ) {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
+        BoxWithConstraints(Modifier.fillMaxWidth().defaultMinSize(minHeight = 32.dp)) {
             val gap = if (showScrollToLatest) minOf(maxWidth, 40.dp) else 0.dp
             val labelWidth = if (showScrollToLatest) ((maxWidth - gap) / 2).coerceAtLeast(0.dp) else maxWidth
             Row(Modifier.fillMaxWidth().align(Alignment.Center), verticalAlignment = Alignment.CenterVertically) {

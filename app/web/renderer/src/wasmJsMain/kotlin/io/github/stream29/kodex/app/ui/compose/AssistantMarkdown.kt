@@ -57,6 +57,7 @@ import com.mikepenz.markdown.m3.markdownColor
 import com.mikepenz.markdown.m3.markdownTypography
 import com.mikepenz.markdown.model.MarkdownTypography
 import com.mikepenz.markdown.model.NoOpImageTransformerImpl
+import com.mikepenz.markdown.model.markdownAnimations
 import com.mikepenz.markdown.model.markdownAnnotator
 import com.mikepenz.markdown.model.markdownDimens
 import com.mikepenz.markdown.model.markdownInlineContent
@@ -231,6 +232,7 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
                     images.values.filter { it.hasInlineSlot }.associate { it.id to it.inlineContent() }
                 }
                 val inlineContent = markdownInlineContent(imageContent)
+                val animations = markdownAnimations(animateTextSize = { this })
                 Markdown(
                     state = frame.markdownState,
                     colors = markdownColor(
@@ -258,6 +260,7 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
                     components = rememberAssistantMarkdownComponents(math, images),
                     annotator = annotator,
                     inlineContent = inlineContent,
+                    animations = animations,
                     modifier = selection.content.fillMaxWidth(),
                     imageTransformer = NoOpImageTransformerImpl(),
                 )

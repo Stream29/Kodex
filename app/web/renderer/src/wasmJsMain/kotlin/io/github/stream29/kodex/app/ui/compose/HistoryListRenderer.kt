@@ -157,9 +157,42 @@ private class ComposeHistoryListRenderer(
         val currentLatestKey by rememberUpdatedState(effectiveLatestKey)
         var pendingLatestReturn by remember(model, state, window.generation) { mutableStateOf(false) }
         val reading = remember(model, state, window.generation) { HistoryReadingPosition() }
+        val currentReading by rememberUpdatedState(reading)
         val focus = remember(model, state, window.generation) { HistoryViewportFocus() }
         val scene = LocalSceneFocusScope.current
         var clampedTargetItem by remember(model, state, window.generation) { mutableStateOf<HistoryItemViewModel?>(null) }
+        fun compensateAnchorHeightIfNeeded() {
+            val activeReading = currentReading
+            if (activeReading.compensating) return
+            val layout = list.layoutInfo
+            val firstIndex = list.firstVisibleItemIndex
+            val anchor = layout.visibleItemsInfo.firstOrNull { it.index == firstIndex }
+            val previous = activeReading.measuredAnchor
+            activeReading.measuredAnchor = anchor
+            if (anchor != null && previous?.key == anchor.key && previous.size != anchor.size &&
+                !model.followsLatest.value && model.pendingScrollEffect.value == null &&
+                model.currentWindow() === currentWindow
+            ) {
+                // Reverse layout retains distance from the row's bottom. Compensate before draw
+                // so live height changes preserve reading depth on the same frame without cancelling
+                // an active wheel animation.
+                val offset = list.firstVisibleItemScrollOffset
+                val corrected = (offset + anchor.size - previous.size).coerceAtLeast(0)
+                if (corrected != offset) {
+                    activeReading.compensating = true
+                    try {
+                        if (list.isScrollInProgress) list.dispatchRawDelta((corrected - offset).toFloat())
+                        else list.requestScrollToItem(anchor.index, corrected)
+                    } finally {
+                        activeReading.compensating = false
+                    }
+                    activeReading.measuredAnchor =
+                        list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == list.firstVisibleItemIndex }
+                }
+            }
+        }
+        val onRowPositioned by rememberUpdatedState(::compensateAnchorHeightIfNeeded)
+        val rowPositionedCallback = remember(list) { { onRowPositioned() } }
         LaunchedEffect(state, model, window.generation) {
             state.markdownModes.retainGeneration(window.generation)
             state.markdownCache.retainGeneration(window.generation)
@@ -192,26 +225,46 @@ private class ComposeHistoryListRenderer(
             ) {
                 val layout = list.layoutInfo
                 val first = layout.visibleItemsInfo.firstOrNull { it.index == list.firstVisibleItemIndex }
-                // Read the last measured window directly: an input frame can run before the
-                // viewport collector is resumed, especially when the page arrives during a fling.
-                val visible = layout.visibleItemsInfo.firstOrNull {
-                    previousWindow != null && committedItemFor(it, previousWindow, reading.firstCommittedIndex) != null
+                val liveTailAnchor = first != null &&
+                    previousWindow != null &&
+                    committedItemFor(first, previousWindow, reading.firstCommittedIndex) == null
+                val preservedLiveTail = if (liveTailAnchor) {
+                    val collector = PrefixKeyCollectorScope()
+                    content(collector)
+                    val newIdx = collector.keys.indexOf(first.key)
+                    if (newIdx >= 0) {
+                        if (kotlin.math.abs(newIdx - first.index) >= 90) {
+                            list.requestScrollToItem(newIdx, list.firstVisibleItemScrollOffset)
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
                 }
-                val anchor = visible?.let {
-                    HistoryReadingAnchor(
-                        it.key as CommittedRowKey, it.index,
-                        if (it.index == list.firstVisibleItemIndex) list.firstVisibleItemScrollOffset else 0,
-                    )
-                } ?: reading.anchor
-                if (anchor != null) {
-                    val exact = (0 until window.size).firstOrNull { window.keyAt(it) == anchor.key.rowKey }
-                    val target = exact ?: window.closestReadingPosition(anchor.key.rowKey)
-                    if (target != null) {
-                        val index = firstCommittedIndex + target
-                        // Keep the ordinary 64-row prepend on Compose's native keyed path so
-                        // it preserves the offset without cancelling active scroll input.
-                        if (exact == null || first?.key != anchor.key || kotlin.math.abs(index - anchor.index) >= 90) {
-                            list.requestScrollToItem(index, if (exact != null) anchor.offset else 0)
+                if (!preservedLiveTail) {
+                    // Read the last measured window directly: an input frame can run before the
+                    // viewport collector is resumed, especially when the page arrives during a fling.
+                    val visible = layout.visibleItemsInfo.firstOrNull {
+                        previousWindow != null && committedItemFor(it, previousWindow, reading.firstCommittedIndex) != null
+                    }
+                    val anchor = visible?.let {
+                        HistoryReadingAnchor(
+                            it.key as CommittedRowKey, it.index,
+                            if (it.index == list.firstVisibleItemIndex) list.firstVisibleItemScrollOffset else 0,
+                        )
+                    } ?: reading.anchor
+                    if (anchor != null) {
+                        val exact = (0 until window.size).firstOrNull { window.keyAt(it) == anchor.key.rowKey }
+                        val target = exact ?: window.closestReadingPosition(anchor.key.rowKey)
+                        if (target != null) {
+                            val index = firstCommittedIndex + target
+                            // Keep the ordinary 64-row prepend on Compose's native keyed path so
+                            // it preserves the offset without cancelling active scroll input.
+                            if (exact == null || first?.key != anchor.key || kotlin.math.abs(index - anchor.index) >= 90) {
+                                list.requestScrollToItem(index, if (exact != null) anchor.offset else 0)
+                            }
                         }
                     }
                 }
@@ -230,20 +283,10 @@ private class ComposeHistoryListRenderer(
                         if (it.index == firstIndex) list.firstVisibleItemScrollOffset else 0,
                     )
                 }
-                val previous = reading.measuredAnchor
-                reading.measuredAnchor = anchor
-                if (anchor != null && previous?.key == anchor.key && previous.size != anchor.size &&
-                    !model.followsLatest.value && model.pendingScrollEffect.value == null &&
-                    model.currentWindow() === window && list.layoutInfo === layout
+                if (!reading.compensating && list.layoutInfo === layout &&
+                    (anchor == null || reading.measuredAnchor?.key != anchor.key)
                 ) {
-                    // Reverse layout retains distance from the row's bottom. Preserve its reading
-                    // depth on live height changes without cancelling an active wheel animation.
-                    val offset = list.firstVisibleItemScrollOffset
-                    val corrected = (offset + anchor.size - previous.size).coerceAtLeast(0)
-                    if (corrected != offset) {
-                        if (list.isScrollInProgress) list.dispatchRawDelta((corrected - offset).toFloat())
-                        else list.requestScrollToItem(anchor.index, corrected)
-                    }
+                    reading.measuredAnchor = anchor
                 }
                 model.reportViewport(window, visible)
                 // The last newer page can arrive after the input animation has already stopped.
@@ -404,7 +447,7 @@ private class ComposeHistoryListRenderer(
                     }
                     true
                 }) {
-                content(ComposeHistoryListScope(this, focus))
+                content(ComposeHistoryListScope(this, focus, rowPositionedCallback))
             }
         }
     }
@@ -538,7 +581,11 @@ private class ComposeHistoryListRenderer(
         }
     }
     override fun streamingContentChanged(model: AgentHistoryViewModel) {
-        if (model.followsLatest.value && model.pendingScrollEffect.value == null) state.list.requestScrollToItem(0)
+        if (model.followsLatest.value && model.pendingScrollEffect.value == null &&
+            (state.list.firstVisibleItemIndex != 0 || state.list.firstVisibleItemScrollOffset != 0)
+        ) {
+            state.list.requestScrollToItem(0)
+        }
     }
 }
 
@@ -557,6 +604,24 @@ private class HistoryReadingPosition {
     var firstCommittedIndex = 0
     var anchor: HistoryReadingAnchor? = null
     var measuredAnchor: LazyListItemInfo? = null
+    var compensating = false
+}
+
+private class PrefixKeyCollectorScope : HistoryListScope {
+    val keys = mutableListOf<Any>()
+    private var seenCommitted = false
+
+    override fun Row(key: Any, contentType: Any, content: @Composable () -> Unit) {
+        if (!seenCommitted) keys.add(key)
+    }
+
+    override fun Committed(
+        window: HistoryItemWindow,
+        contentType: (HistoryItemViewModel) -> Any,
+        content: @Composable (HistoryItemViewModel) -> Unit,
+    ) {
+        seenCommitted = true
+    }
 }
 
 internal fun HistoryItemWindow.closestReadingPosition(key: Any): Int? {
@@ -593,9 +658,14 @@ private fun committedItemFor(
 private class ComposeHistoryListScope(
     private val original: androidx.compose.foundation.lazy.LazyListScope,
     private val focus: HistoryViewportFocus,
+    private val onRowPositioned: () -> Unit,
 ) : HistoryListScope {
     override fun Row(key: Any, contentType: Any, content: @Composable () -> Unit) {
-        original.item(key, contentType) { content() }
+        original.item(key, contentType) {
+            Box(Modifier.onGloballyPositioned { onRowPositioned() }) {
+                content()
+            }
+        }
     }
     override fun Committed(
         window: HistoryItemWindow, contentType: (HistoryItemViewModel) -> Any,
@@ -616,7 +686,7 @@ private class ComposeHistoryListScope(
                 LocalHistoryNestingDepth provides depth,
             ) {
                 val key = CommittedRowKey(window.generation, window.keyAt(pos))
-                Box(Modifier.onFocusChanged {
+                Box(Modifier.onGloballyPositioned { onRowPositioned() }.onFocusChanged {
                     if (it.hasFocus) focus.row = key
                     else if (focus.row == key) focus.row = null
                 }.focusGroup()) {
