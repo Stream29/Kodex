@@ -82,7 +82,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
 
     test("switch validation checks the target even without a budget and rejects native checkpoints and hosted tools") {
         val settings = flashSettings.withResponses { copy(providerConfig = flashConfig.copy(model = pro)) }
-        val codec = ResponsesSwitchCodec({ _, _ -> null }, emptyList(), true, deepSeekTarget.protocol)
+        val codec = ResponsesSwitchCodec({ _, _ -> null }, emptyList(), deepSeekTarget.protocol)
         assertFalse(codec.canReplay(listOf(CompactionPoint.Native(encryptedContent = "native")), settings))
         assertFalse(codec.canReplay(listOf(StableServerToolSearch(testSearchCall(), testSearchOutput())), settings))
         val developer = IndexEvent.NoSteer.LegacyDeveloperMessage(listOf(ContentItem.InputText("history")))

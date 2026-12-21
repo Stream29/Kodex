@@ -18,6 +18,7 @@ import io.github.stream29.kodex.agentstorage.contract.TurnErrorAlreadyCommittedE
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnStoreException
+import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.FunctionCallOutputBody
 import io.github.stream29.kodex.openai.FunctionCallOutputContentItem
@@ -63,6 +64,11 @@ internal class ModelHistoryProjection(
                     add(ResponseItem.Compaction(id = commit.id, encryptedContent = commit.encryptedContent))
                 }
             }
+            is CompactionPoint.Handoff -> {
+                val resolvedAgentId = agentId
+                    ?: throw ReplayProjectionFailure(-1, "Handoff projection requires current agentId and revertClock.")
+                addAll(commit.toResponseHistoryItems(resolvedAgentId, revertClock))
+            }
             is CompactionPoint.Summary -> addAll(commit.toResponseHistoryItems())
             is CompactionPoint.Pruned -> {
                 for (item in commit.retainedItems) addAll(item.toCompactionRetainedResponseHistoryItems())
@@ -107,6 +113,12 @@ internal fun estimateHistoryItemsTokens(
                     is ContentItem.InputImage -> 0L
                 }
             }
+            is ResponseItem.AgentMessage -> tokens(item.author) + tokens(item.recipient) + item.content.sumOf { content ->
+                when (content) {
+                    is AgentMessageInputContent.InputText -> tokens(content.text)
+                    is AgentMessageInputContent.EncryptedContent -> 0L
+                }
+            }
             is ResponseItem.Compaction -> 0L
             is ResponseItem.FunctionCallOutput -> tokens(item.callId) + outputTokens(item.output)
             is ResponseItem.CustomToolCallOutput -> tokens(item.callId) + outputTokens(item.output)
@@ -143,10 +155,14 @@ internal fun estimateResponsesInputTokens(
 
 internal fun List<AgentCommit>.renderHandoffs(agentId: AgentId?, revertClock: Long): List<AgentCommit> = map { commit ->
     when (commit) {
-        is CompactionPoint.Handoff -> CompactionPoint.Summary(
-            commit.render(checkNotNull(agentId), revertClock),
-            commit.retainedItems,
-        )
+        is CompactionPoint.Handoff -> {
+            val resolvedAgentId = agentId
+                ?: throw ReplayProjectionFailure(-1, "Handoff projection requires current agentId and revertClock.")
+            CompactionPoint.Summary(
+                commit.render(resolvedAgentId, revertClock),
+                commit.retainedItems,
+            )
+        }
         is CompactionPoint.Repaired -> commit.copy(items = commit.items.renderHandoffs(agentId, revertClock))
         is CompactionPoint.Pruned -> commit.copy(items = commit.items.renderHandoffs(agentId, revertClock))
         else -> commit
@@ -163,12 +179,36 @@ internal fun List<AgentCommit>.withoutHandoffs(): List<AgentCommit> = mapNotNull
     }
 }
 
-internal fun List<AgentCommit>.hasUnreplayableRecord(): Boolean = any { commit ->
+internal fun List<AgentCommit>.hasUnreplayableRecord(
+    allowOpaquePrivateHistory: Boolean = false,
+): Boolean = any { commit ->
     when (commit) {
-        is CompactionPoint.Native, is UnknownWork -> true
-        is StableReasoning -> !commit.item.encryptedContent.isNullOrEmpty()
-        is CompactionPoint.Repaired -> commit.items.hasUnreplayableRecord()
-        is CompactionPoint.Pruned -> commit.items.hasUnreplayableRecord()
+        is UnknownWork -> true
+        is CompactionPoint.Native -> !allowOpaquePrivateHistory || commit.encryptedContent.isBlank()
+        is StableReasoning -> {
+            val encrypted = commit.item.encryptedContent
+            !encrypted.isNullOrEmpty() && (!allowOpaquePrivateHistory || encrypted.isBlank())
+        }
+        is CompactionPoint.Repaired -> commit.items.hasUnreplayableRecord(allowOpaquePrivateHistory)
+        is CompactionPoint.Pruned -> commit.items.hasUnreplayableRecord(allowOpaquePrivateHistory)
+        else -> false
+    }
+}
+
+internal fun List<AgentCommit>.containsNativeCompaction(): Boolean = any { commit ->
+    when (commit) {
+        is CompactionPoint.Native -> true
+        is CompactionPoint.Repaired -> commit.items.containsNativeCompaction()
+        is CompactionPoint.Pruned -> commit.items.containsNativeCompaction()
+        else -> false
+    }
+}
+
+internal fun List<AgentCommit>.containsEncryptedReasoning(): Boolean = any { commit ->
+    when (commit) {
+        is StableReasoning -> !commit.item.encryptedContent.isNullOrBlank()
+        is CompactionPoint.Repaired -> commit.items.containsEncryptedReasoning()
+        is CompactionPoint.Pruned -> commit.items.containsEncryptedReasoning()
         else -> false
     }
 }

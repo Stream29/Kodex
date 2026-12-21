@@ -120,7 +120,7 @@ internal class XaOracleModel {
                 if (item is IndexEvent || item is WorkCommit || item is AssistantMessage || item is CompactionPoint) replay += item
                 when (item) {
                     is Snapshot.PendingTools -> pending = item.items
-                    is Continuation -> cursor = item.takeUnless { it is Continuation.Invalid }
+                    is Continuation -> cursor = item.takeUnless { it is Continuation.Invalid || it is Continuation.Responses }
                     is IndexEvent.Steer, is Work.Event -> phase = AgentState.UserMessage
                     is AssistantMessage.Commentary, is StableReasoning -> phase = AgentState.AssistantCommentary
                     is AssistantMessage.Final, is CompactionPoint.Native, is CompactionPoint.Summary -> phase = AgentState.Completed.Success

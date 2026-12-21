@@ -24,7 +24,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment.Concurrent }) {
-    test("Responses sends full turn instructions separately from history and stored suffixes") {
+    test("Responses sends full turn instructions separately from full history projection") {
         val model = OpenAiModelId("deepseek-pro")
         val settings = testResponsesSettings(model).copy(instructions = "configured")
         val prefix = AgentContextPrefix(".", availableShells = listOf("bash")).render()
@@ -32,22 +32,13 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         val history = listOf(testUserMessage("question"))
         for (protocol in listOf(OpenAiResponsesProtocol.ChatGptOAuth, OpenAiResponsesProtocol.CodexApi,
             OpenAiResponsesProtocol.DeepSeekResponses)) {
-            val request = projectResponsesRequestInput(settings, { history }, null, false, prefix, emptyList(), protocol)
+            val request = projectResponsesRequestInput(settings, { history }, prefix, emptyList(), protocol)
             val expected = if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) projectDeepSeekHistory(history, model)
                 else ModelHistoryProjection().project(history)
             assertEquals(expected, request.input)
             assertEquals(instructions, request.instructions)
             assertEquals(estimateResponsesInputTokens(expected, instructions, emptyList(), protocol), request.cost(protocol))
             assertTrue(request.cost(protocol) > request.copy(instructions = settings.instructions).cost(protocol))
-            if (!protocol.supportsContinuation) continue
-            val tool = StableFallbackJsonTool("id", name = "example", arguments = JsonPrimitive("arg"),
-                result = JsonPrimitive("result"), success = true)
-            val cursor = Continuation.Responses("test-provider", model, settings.cwd, previousResponseId = "prior")
-            val incremental = checkNotNull(resolveResponsesReplayCursor(cursor, listOf(tool), settings, true))
-            val next = projectResponsesRequestInput(settings, { error("unexpected replay") }, incremental, true,
-                prefix, emptyList(), protocol)
-            assertEquals(instructions, next.instructions)
-            assertIs<ResponseItem.FunctionCallOutput>(next.input.single())
         }
     }
 

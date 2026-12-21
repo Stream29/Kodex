@@ -70,6 +70,15 @@ public actual fun List<CompactionRetainedItem>.essentialHandoffRetainedItems(): 
         }
     }
 
+private fun List<AgentCommit>.containsNativeCompaction(): Boolean = any { commit ->
+    when (commit) {
+        is CompactionPoint.Native -> true
+        is CompactionPoint.Repaired -> commit.items.containsNativeCompaction()
+        is CompactionPoint.Pruned -> commit.items.containsNativeCompaction()
+        else -> false
+    }
+}
+
 public actual fun SwitchCodec.switchCommits(
     source: KodexAgentSettings,
     target: KodexAgentSettings,
@@ -78,27 +87,53 @@ public actual fun SwitchCodec.switchCommits(
     continuation: Continuation?,
     resume: Boolean,
     retainedItems: List<CompactionRetainedItem>,
-): List<AgentCommit> = buildList {
-    add(target)
+    continuationValidAfterSettlement: Boolean,
+): SwitchCommitPlan {
+    val active = continuation?.takeUnless { it is Continuation.Invalid || it is Continuation.Responses }
     val acp = target.runner is AgentRunnerSettings.Acp
-    val reuse = continuation != null && continuation !is Continuation.Invalid &&
-        (!acp || source.cwd == target.cwd) && canReuseContinuation(source, continuation, target)
-    if (!reuse) {
-        if (!acp && !canReplay(window, target)) {
-            val expanded = window.flatMap { it.expandForLocalFallback() }
-            val repaired = repairWindowForLocalFallback(expanded)
-            if (repaired != expanded && canReplay(repaired, target)) {
-                add(CompactionPoint.Repaired(repaired))
-            } else {
-                val pruned = pruneWindowWithHandoff(expanded, through)
-                if (pruned != null && canReplay(listOf(pruned), target)) {
-                    add(pruned)
+    val acpBindingMatches = !acp || (
+        source.cwd == target.cwd &&
+            active is Continuation.Acp &&
+            active.cwd == target.cwd &&
+            (source.runner as? AgentRunnerSettings.Acp)?.providerConfig?.clientConfigId == active.clientConfigId &&
+            (target.runner as AgentRunnerSettings.Acp).providerConfig.clientConfigId == active.clientConfigId
+        )
+    val reuse = active != null &&
+        continuationValidAfterSettlement &&
+        acpBindingMatches &&
+        canReuseContinuation(source, active, target)
+    val commits = buildList {
+        add(target)
+        if (!reuse) {
+            if (!acp && !canReplay(window, target)) {
+                val expanded = window.flatMap { it.expandForLocalFallback() }
+                val repaired = repairWindowForLocalFallback(expanded)
+                val repairedCheckpoint = if (repaired != expanded && !repaired.containsNativeCompaction()) {
+                    CompactionPoint.Repaired(repaired).takeIf { canReplay(listOf(it), target) }
                 } else {
-                    add(pureHandoffCheckpoint(through, retainedItems))
+                    null
+                }
+                if (repairedCheckpoint != null) {
+                    add(repairedCheckpoint)
+                } else {
+                    val pruned = pruneWindowWithHandoff(expanded, through)
+                    if (pruned != null && canReplay(listOf(pruned), target)) {
+                        add(pruned)
+                    } else {
+                        add(pureHandoffCheckpoint(through, retainedItems))
+                    }
                 }
             }
+            if (active != null) {
+                add(
+                    Continuation.Invalid(
+                        reason = "switch_llm",
+                        historyUpperBound = (active as? Continuation.Acp)?.lastDispatchedCommitIndex,
+                    ),
+                )
+            }
         }
-        add(Continuation.Invalid("switch_llm", if (acp) (continuation as? Continuation.Acp)?.lastDispatchedCommitIndex else null))
+        if (resume) add(Resume())
     }
-    if (resume) add(Resume())
+    return SwitchCommitPlan(commits = commits, continuationReused = reuse)
 }

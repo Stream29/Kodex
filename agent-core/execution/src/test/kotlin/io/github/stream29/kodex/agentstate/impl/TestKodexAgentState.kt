@@ -34,7 +34,6 @@ internal fun testResponsesProvider(
     contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long? = { _, sessionLimit -> sessionLimit },
     prefixSource: AgentContextPrefixSource? = null,
     clock: Clock = Clock.System,
-    storeResponses: Boolean = false,
     retryDelay: suspend (Long) -> Unit = {},
 ): ResponsesLlmProvider = ResponsesLlmProvider(
     client = client,
@@ -43,7 +42,6 @@ internal fun testResponsesProvider(
     contextBudgetTokens = contextBudgetTokens,
     prefixSource = prefixSource,
     clock = clock,
-    storeResponses = storeResponses,
     retryDelay = retryDelay,
 )
 

@@ -128,8 +128,9 @@ class AcpSwitchCodecTest {
         assertTrue(AcpSwitchCodec.canReuseContinuation(source, cursor, source))
         val target = source.copy(cwd = source.cwd.copy(path = "/elsewhere"))
         assertFalse(AcpSwitchCodec.canReuseContinuation(source, cursor, target))
-        val batch = AcpSwitchCodec.switchCommits(source, target, emptyList(), HistoryPosition(10L, 1), cursor, true)
-        assertEquals(listOf(target, Continuation.Invalid("switch_llm", 8L), Resume()), batch)
+        val plan = AcpSwitchCodec.switchCommits(source, target, emptyList(), HistoryPosition(10L, 1), cursor, true)
+        assertFalse(plan.continuationReused)
+        assertEquals(listOf(target, Continuation.Invalid("switch_llm", 8L), Resume()), plan.commits)
     }
 
     @Test

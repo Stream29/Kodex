@@ -45,7 +45,12 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
         val settings = OracleInitialSettings
         val cursor = Continuation.Responses(ProviderAConfig.providerId, ProviderAConfig.model, CwdA, previousResponseId = "id")
         val through = HistoryPosition(4_294_967_300L, 3)
-        val codec = ResponsesSwitchCodec({ _, _ -> 512L }, emptyList(), true, io.github.stream29.kodex.openai.OpenAiResponsesProtocol.Unknown)
+        val codec = ResponsesSwitchCodec(
+            { _, _ -> 512L },
+            emptyList(),
+            io.github.stream29.kodex.openai.OpenAiResponsesProtocol.Unknown,
+            agentId = OracleAgentId,
+        )
         val message = testUserMessage("task")
         val progress = IndexEvent.NoSteer.ProgressNote("state", todo = emptyList())
         val secret = StableReasoning(ResponseItem.Reasoning(encryptedContent = "foreign"))
@@ -58,14 +63,19 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
             ),
             listOf(testUserMessage("z".repeat(8096))) to CompactionPoint.Handoff(through.commitIndex, through.partIndex),
         )
-        assertEquals(listOf(settings, Resume()), codec.switchCommits(settings, settings, listOf(message), through, cursor, true))
+        assertEquals(
+            SwitchCommitPlan(listOf(settings, Resume()), continuationReused = false),
+            codec.switchCommits(settings, settings, listOf(message), through, cursor, true),
+        )
         for ((window, checkpoint) in cases) {
             val local = object : SwitchCodec by codec {
                 override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean =
                     pair !in window && codec.canReplay(window, target)
             }
-            assertEquals(listOfNotNull(settings, checkpoint, Continuation.Invalid("switch_llm")),
-                local.switchCommits(settings, settings, window, through, null, false))
+            assertEquals(
+                SwitchCommitPlan(listOfNotNull(settings, checkpoint), continuationReused = false),
+                local.switchCommits(settings, settings, window, through, null, false),
+            )
         }
     }
 
@@ -163,12 +173,12 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
                 settled = listOf(settledAwait),
             ),
         )
+        assertFalse(applied.continuationReused)
         val group = storage.groupAt(applied.commitIndex)
         assertEquals(Snapshot.PendingTools(emptyList()), group[0])
         assertEquals(settledAwait, group[1])
         assertEquals(ProviderBConfig, assertIs<KodexAgentSettings>(group[2]).runner.providerConfig)
-        assertEquals(Continuation.Invalid("switch_llm"), group[3])
-        assertEquals(4, group.size)
+        assertEquals(3, group.size)
         assertEquals(AgentState.ToolCompleted, storage.testState())
     }
 
@@ -177,9 +187,10 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
         val host = TestProviderHost(storage).also { it.acquire() }
         val request = SwitchLlmRequest(CwdB, AcpConfig1, resume = true)
         val applied = assertIs<SwitchLlmResult.Applied>(host.switchLlm(request, acpSwitchCodec()))
+        assertFalse(applied.continuationReused)
         val group = storage.groupAt(applied.commitIndex)
         assertEquals(CwdB, assertIs<KodexAgentSettings>(group.first()).cwd)
-        assertEquals(listOf(Continuation.Invalid("switch_llm"), Resume()), group.drop(1))
+        assertEquals(listOf(Resume()), group.drop(1))
         val before = storage.currentHead()
         val stale = request.copy(expectedRevertClock = RevertClock(before.revertClock.value + 1))
         assertIs<SwitchLlmResult.Rejected>(host.switchLlm(stale, acpSwitchCodec()))

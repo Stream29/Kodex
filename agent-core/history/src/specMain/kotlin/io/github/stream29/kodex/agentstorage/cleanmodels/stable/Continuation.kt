@@ -64,8 +64,10 @@ public sealed interface Continuation : AgentCommit {
     }
 }
 
-/** The caller selects the latest continuation and checkpoint independently. */
+/** The caller selects the latest continuation and checkpoint independently. Legacy Responses cursors never activate. */
 public fun IndexedAgentCommit.activeContinuationAfter(checkpoint: HistoryPosition?): Continuation? {
     val candidate = commit as Continuation
-    return candidate.takeIf { it !is Continuation.Invalid && (checkpoint == null || position > checkpoint) }
+    return candidate.takeIf {
+        it !is Continuation.Invalid && it !is Continuation.Responses && (checkpoint == null || position > checkpoint)
+    }
 }

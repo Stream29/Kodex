@@ -1,17 +1,15 @@
 package io.github.stream29.kodex.agentstate.impl
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
-
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 
-internal val OpenAiResponsesProtocol.supportsContinuation: Boolean
-    get() = this != OpenAiResponsesProtocol.DeepSeekResponses
+internal class SwitchTargetUnsupportedException(message: String) : IllegalArgumentException(message)
 
 internal data class ResponsesRequestInput(
     val instructions: String,
@@ -40,39 +38,38 @@ internal fun ProviderExecutionTarget?.executionBudget(
     return info.compactionThreshold(sessionLimit)
 }
 
-internal data class ResponsesReplayCursor(
-    val cursor: Continuation.Responses,
-    val suffix: List<AgentCommit>,
-)
+internal fun isSupportedDeepSeekRequest(
+    runner: AgentRunnerSettings.Responses,
+    tools: List<ToolSpec>,
+): Boolean = runner.include.isEmpty() &&
+    runner.text.verbosity == OpenAiVerbosity.Medium &&
+    (runner.toolChoice == ToolChoice.Auto || runner.toolChoice == ToolChoice.None) &&
+    tools.none { tool ->
+        when (tool) {
+            is ResponsesApiTool -> tool.deferLoading == true
+            is FreeformTool -> tool.name != ApplyPatchTools.Name
+            else -> true
+        }
+    }
 
-/**
- * Resolves an eligible stored Responses chain. Legacy turnState is not a stored chain and
- * cannot prove its original route; only the live Turn session can reuse routing state.
- * Shared by [ResponsesLlmProvider] and [ResponsesSwitchCodec].
- */
-internal fun resolveResponsesReplayCursor(
-    cursor: Continuation,
-    suffix: List<AgentCommit>,
-    settings: KodexAgentSettings,
-    usePreviousResponseId: Boolean,
-): ResponsesReplayCursor? {
-    val responsesCursor = (cursor as? Continuation.Responses)
-        ?.takeIf { it.matchesResponsesBinding(settings.runner.providerConfig, settings.cwd) }
-        ?: return null
-    if (!usePreviousResponseId || responsesCursor.previousResponseId.isNullOrBlank()) return null
-    return ResponsesReplayCursor(responsesCursor.copy(turnState = null), suffix)
-}
+/** Shared synchronous full-window history projection used by ordinary requests and switch preflight. */
+internal fun projectResponsesHistory(
+    commits: List<AgentCommit>,
+    model: OpenAiModelId,
+    protocol: OpenAiResponsesProtocol,
+    agentId: AgentId? = null,
+    revertClock: Long = 0L,
+): List<ResponseItem.HistoryItem> =
+    if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
+        projectDeepSeekHistory(commits.renderHandoffs(agentId, revertClock), model)
+    } else {
+        ModelHistoryProjection(agentId, revertClock).project(commits)
+    }
 
-/**
- * Projects the exact input items for the next Responses request: incremental suffix (dropping
- * already-seen tool calls) only when [usePreviousResponseId] is true and `previousResponseId` is
- * present; otherwise the projected active window. Instructions are always sent in full.
- */
+/** Projects the full logical input items and full instructions for the next Responses request. */
 internal suspend fun projectResponsesRequestInput(
     settings: KodexAgentSettings,
     window: suspend () -> List<AgentCommit>,
-    incremental: ResponsesReplayCursor?,
-    usePreviousResponseId: Boolean,
     prefix: String,
     tools: List<ToolSpec>,
     protocol: OpenAiResponsesProtocol,
@@ -80,61 +77,86 @@ internal suspend fun projectResponsesRequestInput(
     revertClock: Long = 0L,
 ): ResponsesRequestInput {
     val instructions = listOf(settings.instructions, prefix).filter { it.isNotBlank() }.joinToString("\n\n")
-    val input = if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
-        val runner = settings.runner as AgentRunnerSettings.Responses
-        if (runner.include.isNotEmpty() || runner.text.verbosity != OpenAiVerbosity.Medium ||
-            runner.toolChoice != ToolChoice.Auto && runner.toolChoice != ToolChoice.None ||
-            tools.any { tool ->
-                when (tool) {
-                    is ResponsesApiTool -> tool.deferLoading == true
-                    is FreeformTool -> tool.name != ApplyPatchTools.Name
-                    else -> true
-                }
-            }
-        ) throw ReplayProjectionFailure(-1, "Unsupported DeepSeek request options or tools.")
-        projectDeepSeekHistory(window().renderHandoffs(agentId, revertClock), runner.providerConfig.model)
-    } else {
-        val projection = ModelHistoryProjection(agentId, revertClock)
-        if (usePreviousResponseId && !incremental?.cursor?.previousResponseId.isNullOrBlank()) {
-            projection.project(incremental.suffix).dropSeenToolCalls()
-        } else projection.project(window())
+    val runner = settings.runner as AgentRunnerSettings.Responses
+    if (protocol == OpenAiResponsesProtocol.DeepSeekResponses && !isSupportedDeepSeekRequest(runner, tools)) {
+        throw ReplayProjectionFailure(-1, "Unsupported DeepSeek request options or tools.")
     }
+    val input = projectResponsesHistory(window(), runner.providerConfig.model, protocol, agentId, revertClock)
     return ResponsesRequestInput(instructions, input, tools)
 }
-
-/** The response ID already carries the tool calls; only their newly committed results are input. */
-internal fun List<ResponseItem.HistoryItem>.dropSeenToolCalls(): List<ResponseItem.HistoryItem> =
-    filterNot { it is ResponseItem.ToolCall }
 
 internal class ResponsesSwitchCodec(
     private val contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long?,
     private val tools: List<ToolSpec>,
-    private val storeResponses: Boolean,
     private val protocol: OpenAiResponsesProtocol,
+    private val providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
+    private val agentId: AgentId? = null,
+    private val revertClock: Long = 0L,
+    private val allowOpaquePrivateHistory: Boolean = false,
+    private val hasPreparedBudget: Boolean = false,
+    private val preparedBudget: Long? = null,
 ) : SwitchCodec {
-    override fun canReuseContinuation(source: KodexAgentSettings, continuation: Continuation, target: KodexAgentSettings): Boolean =
-        storeResponses && protocol.supportsContinuation && continuation is Continuation.Responses &&
-            !continuation.previousResponseId.isNullOrBlank() &&
-            continuation.matchesResponsesBinding(source.runner.providerConfig, source.cwd) &&
-            continuation.matchesResponsesBinding(target.runner.providerConfig, target.cwd)
+    override suspend fun prepare(
+        source: KodexAgentSettings,
+        target: KodexAgentSettings,
+        agentId: AgentId?,
+        revertClock: RevertClock,
+    ): SwitchCodec {
+        val targetRunner = target.runner as? AgentRunnerSettings.Responses ?: return this
+        val targetConfig = targetRunner.providerConfig
+        val resolvedTarget = providerResolver?.let { resolve ->
+            resolve(targetConfig.providerId) ?: throw ProviderUnavailableException(targetConfig.providerId)
+        }
+        val resolvedProtocol = resolvedTarget?.protocol ?: protocol
+        val resolvedBudget = resolvedTarget.executionBudget(
+            targetConfig,
+            target.autoCompactionTokenLimit,
+            contextBudgetTokens,
+        ) ?: target.autoCompactionTokenLimit
+        if (resolvedProtocol == OpenAiResponsesProtocol.DeepSeekResponses &&
+            !isSupportedDeepSeekRequest(targetRunner, tools)
+        ) {
+            throw SwitchTargetUnsupportedException("Unsupported DeepSeek request options or tools.")
+        }
+        val sourceConfig = (source.runner as? AgentRunnerSettings.Responses)?.providerConfig
+        val allowOpaque = sourceConfig != null &&
+            sourceConfig.providerId == targetConfig.providerId &&
+            sourceConfig.model == targetConfig.model &&
+            source.cwd == target.cwd &&
+            (resolvedProtocol == OpenAiResponsesProtocol.CodexApi ||
+                resolvedProtocol == OpenAiResponsesProtocol.ChatGptOAuth)
+        return ResponsesSwitchCodec(
+            contextBudgetTokens = contextBudgetTokens,
+            tools = tools,
+            protocol = resolvedProtocol,
+            providerResolver = null,
+            agentId = agentId,
+            revertClock = revertClock.value,
+            allowOpaquePrivateHistory = allowOpaque,
+            hasPreparedBudget = true,
+            preparedBudget = resolvedBudget,
+        )
+    }
+
+    override fun canReuseContinuation(
+        source: KodexAgentSettings,
+        continuation: Continuation,
+        target: KodexAgentSettings,
+    ): Boolean = false
 
     override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean {
         val config = target.runner.providerConfig as? AgentProviderConfig.Responses ?: return false
-        if (window.hasUnreplayableRecord()) return false
-        val limit = contextBudgetTokens(config, target.autoCompactionTokenLimit) ?: target.autoCompactionTokenLimit
+        if (window.hasUnreplayableRecord(allowOpaquePrivateHistory = allowOpaquePrivateHistory)) return false
+        val limit = if (hasPreparedBudget) {
+            preparedBudget
+        } else {
+            contextBudgetTokens(config, target.autoCompactionTokenLimit) ?: target.autoCompactionTokenLimit
+        }
         return try {
-            val replay = window.withoutHandoffs()
-            val items = if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) projectDeepSeekHistory(replay, config.model)
-                else ModelHistoryProjection().project(replay)
+            val items = projectResponsesHistory(window, config.model, protocol, agentId, revertClock)
             limit == null || estimateResponsesInputTokens(items, target.instructions, tools, protocol) < limit
         } catch (_: ReplayProjectionFailure) {
             false
         }
     }
 }
-
-internal fun Continuation.Responses.matchesResponsesBinding(
-    config: AgentProviderConfig,
-    cwd: AgentCwd,
-): Boolean = config is AgentProviderConfig.Responses &&
-    providerId == config.providerId && model == config.model && this.cwd == cwd

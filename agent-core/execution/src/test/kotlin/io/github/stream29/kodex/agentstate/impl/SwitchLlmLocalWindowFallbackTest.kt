@@ -90,7 +90,7 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         val essential = listOf<CompactionRetainedItem>(user, progress, plan, systemNote).essentialHandoffRetainedItems()
         assertEquals(listOf<CompactionRetainedItem>(progress, plan), essential)
 
-        val baseCodec = ResponsesSwitchCodec({ _, _ -> 512L }, emptyList(), true, OpenAiResponsesProtocol.Unknown)
+        val baseCodec = ResponsesSwitchCodec({ _, _ -> 512L }, emptyList(), OpenAiResponsesProtocol.Unknown, agentId = AgentId(1))
         val rejectToolCodec = object : SwitchCodec by baseCodec {
             override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean =
                 tool !in window && baseCodec.canReplay(window, target)
@@ -105,13 +105,13 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             resume = false,
             retainedItems = essential,
         )
+        assertFalse(tier4NoResume.continuationReused)
         assertEquals(
             listOf(
                 settings,
                 CompactionPoint.Pruned(listOf(user, CompactionPoint.Handoff(through.commitIndex, through.partIndex))),
-                Continuation.Invalid("switch_llm"),
             ),
-            tier4NoResume,
+            tier4NoResume.commits,
         )
 
         val tier5Resume = baseCodec.switchCommits(
@@ -123,14 +123,14 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             resume = true,
             retainedItems = essential,
         )
+        assertFalse(tier5Resume.continuationReused)
         assertEquals(
             listOf(
                 settings,
                 pureHandoffCheckpoint(through, essential),
-                Continuation.Invalid("switch_llm"),
                 Resume(),
             ),
-            tier5Resume,
+            tier5Resume.commits,
         )
     }
 
@@ -143,7 +143,7 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         val nestedEncrypted = CompactionPoint.Repaired(listOf(StableReasoning(ResponseItem.Reasoning(encryptedContent = "secret")), user))
 
         val openAiSettings = testResponsesSettings(autoCompactionTokenLimit = 1024L)
-        val openAiCodec = ResponsesSwitchCodec({ _, _ -> 1024L }, emptyList(), false, OpenAiResponsesProtocol.CodexApi)
+        val openAiCodec = ResponsesSwitchCodec({ _, _ -> 1024L }, emptyList(), OpenAiResponsesProtocol.CodexApi, agentId = AgentId(1))
         assertTrue(openAiCodec.canReplay(listOf(nestedPruned), openAiSettings))
         assertTrue(openAiCodec.canReplay(listOf(nestedRepaired), openAiSettings))
         assertFalse(openAiCodec.canReplay(listOf(nestedNative), openAiSettings))
@@ -154,7 +154,7 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             autoCompactionTokenLimit = 1024L,
             runner = AgentRunnerSettings.Responses(deepSeekConfig),
         )
-        val deepSeekCodec = ResponsesSwitchCodec({ _, _ -> 1024L }, emptyList(), false, OpenAiResponsesProtocol.DeepSeekResponses)
+        val deepSeekCodec = ResponsesSwitchCodec({ _, _ -> 1024L }, emptyList(), OpenAiResponsesProtocol.DeepSeekResponses, agentId = AgentId(1))
         assertTrue(deepSeekCodec.canReplay(listOf(nestedPruned), deepSeekSettings))
         assertTrue(deepSeekCodec.canReplay(listOf(nestedRepaired), deepSeekSettings))
         assertFalse(deepSeekCodec.canReplay(listOf(nestedNative), deepSeekSettings))

@@ -25,6 +25,12 @@ val agentStorageProjectionTest by testSuite {
         assertEquals(last, db.modelWindowAt(last, RevertClock(0), selected).single().commitIndex)
         val invalid = db.appendFixture(Continuation.Invalid("switch_llm", 1))
         assertNull(db.latestActiveContinuationWithIndex(0, invalid))
+        val acpAfterInvalid = db.appendFixture(cursor)
+        assertEquals(cursor, assertNotNull(db.latestActiveContinuationWithIndex(0, acpAfterInvalid)).cursor)
+        val legacyResponses = db.appendFixture(
+            Continuation.Responses("provider", OpenAiModelId("gpt-5"), AgentCwd("env", "/repo"), previousResponseId = "resp_old"),
+        )
+        assertNull(db.latestActiveContinuationWithIndex(0, legacyResponses))
         val head = db.revertTo(RevertClock(0), db.currentMainTrackFrontier().turnClock, last, resume = false)
         assertNull(db.latestActiveContinuationWithIndex(head.revertClock.value, head.headIndex))
     }

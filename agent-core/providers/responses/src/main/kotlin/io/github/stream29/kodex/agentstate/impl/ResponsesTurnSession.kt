@@ -135,9 +135,8 @@ internal class ResponsesTurnSession(
      */
     fun openOrBorrowTransportSession(
         protocol: OpenAiResponsesProtocol,
-        storeResponses: Boolean,
     ): OpenAiResponsesTurnSession? {
-        if (storeResponses || protocol != OpenAiResponsesProtocol.ChatGptOAuth) {
+        if (protocol != OpenAiResponsesProtocol.ChatGptOAuth) {
             return null
         }
         synchronized(lock) {

@@ -104,6 +104,8 @@ public suspend fun ProviderHost.switchLlm(
     SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged, openAiFailureSummary(failure))
 } catch (failure: ProviderUnavailableException) {
     SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable, openAiFailureSummary(failure))
+} catch (failure: SwitchTargetUnsupportedException) {
+    SwitchLlmResult.Rejected(SwitchLlmRejection.Unsupported, failure.message)
 }
 
 /**
@@ -145,6 +147,8 @@ public suspend fun ProviderHost.switchLlm(
     SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged, openAiFailureSummary(failure))
 } catch (failure: ProviderUnavailableException) {
     SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable, openAiFailureSummary(failure))
+} catch (failure: SwitchTargetUnsupportedException) {
+    SwitchLlmResult.Rejected(SwitchLlmRejection.Unsupported, failure.message)
 }
 
 private suspend fun ProviderHost.switchAt(
@@ -209,17 +213,32 @@ private suspend fun ProviderHost.switchAt(
             source.autoCompactionTokenLimit
         },
     )
+    val preparedCodec = targetCodec.prepare(
+        source = source,
+        target = target,
+        agentId = storage.agentId,
+        revertClock = revertClock,
+    )
     val active = storage.latestActiveContinuationWithIndex(revertClock.value, index)?.cursor
     val through = storage.getLastCommitsIn(replayThrough..replayThrough, limit = 1, expectedRevertClock = revertClock).last().position
     val window = if (target.runner is AgentRunnerSettings.Acp) emptyList() else
-        storage.modelWindowAt(replayThrough, revertClock).map { it.commit }.flatMap { it.expandWindow() }
+        storage.modelWindowAt(replayThrough, revertClock).map { it.commit }
     val prospectiveWindow = if (settled.isEmpty() || target.runner is AgentRunnerSettings.Acp) {
         window
     } else {
         window + settled
     }
-    val selected = targetCodec.switchCommits(source, target, prospectiveWindow, through, active, request.resume)
-    val selectedReuse = selected.none { it is Continuation.Invalid }
+    val plan = preparedCodec.switchCommits(
+        source = source,
+        target = target,
+        window = prospectiveWindow,
+        through = through,
+        continuation = active,
+        resume = request.resume,
+        continuationValidAfterSettlement = !(active is Continuation.Acp && settled.isNotEmpty()),
+    )
+    val selected = plan.commits
+    val continuationReused = plan.continuationReused
     val compacted = selected.any { it is CompactionPoint }
     val next = if (compacted) target.nextContextWindow() else target
     val switchCommits = listOf(next) + selected.drop(1)
@@ -230,7 +249,7 @@ private suspend fun ProviderHost.switchAt(
     }
     var onCommitFailed: (suspend (Boolean) -> Unit)? = null
     if (commitPreparation != null) {
-        when (val prep = commitPreparation.beforeCommit(source, next, active, selectedReuse)) {
+        when (val prep = commitPreparation.beforeCommit(source, next, active, continuationReused)) {
             is SwitchCommitPreparationResult.Ready -> onCommitFailed = prep.onCommitFailed
             is SwitchCommitPreparationResult.Rejected ->
                 return SwitchLlmResult.Rejected(prep.reason, prep.detail)
@@ -254,14 +273,8 @@ private suspend fun ProviderHost.switchAt(
         }
         throw failure
     }
-    if (next != source || (active != null && !selectedReuse)) resetTurnSession()
-    return SwitchLlmResult.Applied(commitIndex, compacted = compacted, continuationReused = selectedReuse)
-}
-
-internal fun AgentCommit.expandWindow(): List<AgentCommit> = when (this) {
-    is CompactionPoint.Repaired -> items.flatMap { it.expandWindow() }
-    is CompactionPoint.Pruned -> items.flatMap { it.expandWindow() }
-    else -> listOf(this)
+    if (next != source || !continuationReused) resetTurnSession()
+    return SwitchLlmResult.Applied(commitIndex, compacted = compacted, continuationReused = continuationReused)
 }
 
 private suspend fun ProviderHost.ownedFrontier(): MainTrackFrontier {

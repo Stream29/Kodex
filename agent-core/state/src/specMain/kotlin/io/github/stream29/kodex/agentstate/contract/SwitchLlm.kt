@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstate.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -83,6 +84,13 @@ public sealed interface SwitchCommitPreparationResult {
 
 /** Provider-local compatibility and context fit checks. No request or model call is made. */
 public interface SwitchCodec {
+    public suspend fun prepare(
+        source: KodexAgentSettings,
+        target: KodexAgentSettings,
+        agentId: AgentId? = null,
+        revertClock: RevertClock = RevertClock(0),
+    ): SwitchCodec = this
+
     public fun canReuseContinuation(
         source: KodexAgentSettings,
         continuation: Continuation,
@@ -91,6 +99,11 @@ public interface SwitchCodec {
 
     public fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean
 }
+
+public data class SwitchCommitPlan(
+    public val commits: List<AgentCommit>,
+    public val continuationReused: Boolean,
+)
 
 /** Strips opaque reasoning ciphertext from [window], expanding nested [CompactionPoint.Repaired] and [CompactionPoint.Pruned] records. */
 public expect fun repairWindowForLocalFallback(
@@ -117,7 +130,7 @@ public expect fun pureHandoffCheckpoint(
 /** Keeps only non-system progress notes and plan/todo updates for pure-handoff local fallback. */
 public expect fun List<CompactionRetainedItem>.essentialHandoffRetainedItems(): List<CompactionRetainedItem>
 
-/** Frozen no-pending window. Returns one group ready for an atomic settings switch. */
+/** Frozen no-pending window. Returns one group ready for an atomic settings switch and explicit reuse verdict. */
 public expect fun SwitchCodec.switchCommits(
     source: KodexAgentSettings,
     target: KodexAgentSettings,
@@ -126,4 +139,5 @@ public expect fun SwitchCodec.switchCommits(
     continuation: Continuation?,
     resume: Boolean,
     retainedItems: List<CompactionRetainedItem> = emptyList(),
-): List<AgentCommit>
+    continuationValidAfterSettlement: Boolean = true,
+): SwitchCommitPlan

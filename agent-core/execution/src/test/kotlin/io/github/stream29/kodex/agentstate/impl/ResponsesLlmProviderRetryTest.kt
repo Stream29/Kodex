@@ -98,7 +98,7 @@ val responsesLlmProviderRetryTest by testSuite {
         }
     }
 
-    test("terminal failures, incompleteDetails, non-upstream HTTP 400, and store=true post-output failures never retry; trailing Error after Completed is ignored") {
+    test("terminal failures, incompleteDetails, and non-upstream HTTP 400 never retry; trailing Error after Completed is ignored") {
         val terminalCases: List<Pair<String, Sample>> = listOf(
             "content_policy_violation" to { emit(failedEvent("content_policy_violation")) },
             "invalid_request_error" to { emit(failedEvent("Outbound.EmptyResponse", type = "invalid_request_error")) },
@@ -118,15 +118,6 @@ val responsesLlmProviderRetryTest by testSuite {
             }
         }
 
-        // Visible output before ResponseFailed(Outbound.EmptyResponse): store=false resamples, store=true records OutcomeUnconfirmed without retrying.
-        val stateful = SamplingClient { emitPreview(); emit(failedEvent("Outbound.EmptyResponse")) }
-        withRetryHost(stateful, store = true) {
-            assertFailsWith<IllegalStateException> { request() }
-            assertEquals(listOf(true), stateful.stores)
-            assertTrue(delays.isEmpty())
-            assertEquals("OutcomeUnconfirmed", lastOutcome())
-        }
-
         // Trailing stream Error after Completed does not overwrite completed output.
         val trailing = SamplingClient {
             emit(completionWithTool())
@@ -139,7 +130,7 @@ val responsesLlmProviderRetryTest by testSuite {
         }
     }
 
-    test("exhaustion, stored rejection/receipt fences, rollback recovery, and shared cancellation budget uphold sampling invariants") {
+    test("exhaustion, receipt recovery, rollback recovery, and shared cancellation budget uphold stateless sampling invariants") {
         // 1. Exhaustion reaches MAX_RETRIES and fences subsequent recovery.
         val alwaysFail = SamplingClient { throw transportFailure("disconnect") }
         withRetryHost(alwaysFail) {
@@ -151,22 +142,16 @@ val responsesLlmProviderRetryTest by testSuite {
             assertEquals(MAX_RETRIES + 1, alwaysFail.stores.size)
         }
 
-        // 2. store=true retries only explicit rejection (429), not unconfirmed disconnect; durable receipt avoids resend on lost ack.
-        val storedMixed = SamplingClient { attempt -> if (attempt == 1) throw httpFailure(429) else throw transportFailure("disconnect") }
-        withRetryHost(storedMixed, store = true) {
-            assertFailsWith<OpenAiRetryableStreamException> { request() }
-            assertEquals(listOf(true, true), storedMixed.stores)
-            assertEquals("OutcomeUnconfirmed", lastOutcome())
-        }
+        // 2. Durable model receipt resolves a lost acknowledgement without resampling.
         val lostAck = SamplingClient { emit(completionWithTool()) }
-        withRetryHost(lostAck, store = true) {
+        withRetryHost(lostAck) {
             loseAcknowledgement = true
             assertEquals(RequestFinish.Continue, request())
             assertEquals(1, lostAck.stores.size)
-            assertEquals(SamplingRecoveryDecision.Proceed(0), memory.assessSamplingRecovery(memory.currentMainTrackFrontier(), RemoteEffectMutability.Stateful, MAX_RETRIES))
+            assertEquals(SamplingRecoveryDecision.Proceed(0), memory.assessSamplingRecovery(memory.currentMainTrackFrontier(), RemoteEffectMutability.Pure, MAX_RETRIES))
         }
 
-        // 3. Rolled-back pure request resumes with retry count; rolled-back stored request is fenced without resending.
+        // 3. Rolled-back pure request resumes with retry count.
         val pureRollback = SamplingClient { emit(completionWithTool()) }
         withRetryHost(pureRollback) {
             failCommit = true
@@ -176,13 +161,6 @@ val responsesLlmProviderRetryTest by testSuite {
                 assertEquals(1, commits().filterIsInstance<LlmRequestMeta.Response>().single().retries)
                 assertEquals(2, pureRollback.stores.size)
             }
-        }
-        val storedRollback = SamplingClient { emit(completionWithTool()) }
-        withRetryHost(storedRollback, store = true) {
-            failCommit = true
-            assertFailsWith<RecoverableTurnInterruptionException> { request() }
-            verifyRecoveryFence(storedRollback, "was not resent")
-            assertEquals(listOf(true), storedRollback.stores)
         }
 
         // 4. Cancelled stream and subsequent retries share one seven-attempt budget.
@@ -243,13 +221,12 @@ private fun completionWithTool() = ResponsesStreamEvent.Completed(Response("acce
 
 private suspend fun withRetryHost(
     client: SamplingClient,
-    store: Boolean = false,
     memory: InMemoryKodexAgentStorage? = null,
     block: suspend RetryHost.() -> Unit,
 ) {
     val resolvedMemory = memory ?: testStateStorage().apply { appendTestCommits(testUserMessage("sample")) }
     val delegate = TestProviderHost(resolvedMemory).also { it.acquire() }
-    val host = RetryHost(delegate, resolvedMemory, client, store)
+    val host = RetryHost(delegate, resolvedMemory, client)
     try { host.block() } finally { host.session.close() }
 }
 
@@ -257,7 +234,6 @@ private class RetryHost(
     private val delegate: TestProviderHost,
     val memory: InMemoryKodexAgentStorage,
     client: SamplingClient,
-    private val store: Boolean,
 ) : ProviderHost by delegate {
     val session = ResponsesTurnSession(client)
     val delays = mutableListOf<Long>()
@@ -267,7 +243,7 @@ private class RetryHost(
     var modelCommits = 0
 
     private val provider = testResponsesProvider(
-        client, storeResponses = store,
+        client,
         providerResolver = { id ->
             ProviderExecutionTarget(
                 id, ProviderTarget("https://example.invalid", "test-token", protocol = OpenAiResponsesProtocol.ChatGptOAuth),
@@ -290,7 +266,7 @@ private class RetryHost(
     }
 
     suspend fun verifyRecoveryFence(client: SamplingClient, reason: String) {
-        withRetryHost(client, store = store, memory = memory.reopen()) {
+        withRetryHost(client, memory = memory.reopen()) {
             assertContains(assertFailsWith<IllegalStateException> { recover() }.message.orEmpty(), reason)
         }
     }
