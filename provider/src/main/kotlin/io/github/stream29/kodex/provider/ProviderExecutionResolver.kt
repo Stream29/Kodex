@@ -13,7 +13,6 @@ import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.builtInModels
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
-import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.app.settings.contract.resolveModel
 import io.github.stream29.kodex.openai.BuiltInModelCatalog
 import io.github.stream29.kodex.openai.ModelInfo
@@ -134,11 +133,6 @@ public class ProviderExecutionResolver internal constructor(private val manager:
         val target = manager.loadedRecords[id]?.toProviderTarget(manager.defaultChatGptBaseUrl, manager.defaultChatGptAccountBaseUrl)
             ?: return@withLock null
         SessionTitleTarget(target, selection)
-    }
-
-    public fun modelsForProvider(providerId: String?): List<ModelInfo> {
-        val targetId = providerId ?: defaultCatalogProviderId() ?: return emptyList()
-        return manager.providerCatalogs.value.firstOrNull { it.provider.id == targetId }?.models.orEmpty()
     }
 
     public fun resolveModel(providerId: String?, model: OpenAiModelId): ModelInfo {

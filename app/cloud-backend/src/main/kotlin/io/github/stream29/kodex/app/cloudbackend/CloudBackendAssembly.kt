@@ -303,7 +303,6 @@ internal class CloudBackendAssembly(
                     admission.read { EnvironmentFileSystem.validateDirectory(environmentBridge.currentHub()?.channel, id, query) }
                 },
             ),
-            modelsForProvider = providers.execution::modelsForProvider,
             catalogChanges = persistence.unifiedSessionCatalogNonce,
             checkAdmission = persistence::ensureAdmission,
             titleGeneration = SessionTitleGenerationConfig(

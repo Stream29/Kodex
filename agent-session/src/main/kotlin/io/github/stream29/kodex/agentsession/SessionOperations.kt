@@ -26,7 +26,6 @@ import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
@@ -71,7 +70,6 @@ public class SessionOperations(
     private val repository: SessionApplicationService,
     private val invocations: InvocationVerifierPort,
     private val creation: AgentCreationResolver = AgentCreationResolver(),
-    private val modelsForProvider: (String?) -> List<ModelInfo> = { emptyList() },
     private val catalogChanges: Flow<Long> = emptyFlow(),
     private val checkAdmission: () -> Unit = {},
     private val onTreeDeleting: OnTreeDeleting = OnTreeDeleting {},
@@ -125,7 +123,7 @@ public class SessionOperations(
             readCreationSource(repository, it.agentId) ?: return invalidSource
         }
         val settings = when (val resolved = creation.resolve(
-            inherited, request.cwd, request.providerConfig, modelsForProvider,
+            inherited, request.cwd, request.providerConfig,
         )) {
             is AgentCreation.Ready -> resolved.settings
             is AgentCreation.Rejected -> return SessionSpawnResult.Rejected(resolved.reason)
@@ -165,7 +163,7 @@ public class SessionOperations(
             return reject(SubagentSpawnRejection.CreationRejected)
         }
         val settings = when (val decision = creation.resolve(
-            parent, request.cwd, request.providerConfig, modelsForProvider,
+            parent, request.cwd, request.providerConfig,
         )) {
             is AgentCreation.Ready -> decision.settings
             is AgentCreation.Rejected -> return reject(decision.reason.toSubagentRejection())
