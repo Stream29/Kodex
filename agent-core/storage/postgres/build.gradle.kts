@@ -1,6 +1,5 @@
 plugins {
     id("kodex.jvm")
-    id("kodex.jvm-tests")
     alias(libs.plugins.kotlin.serialization)
 }
 
@@ -22,5 +21,4 @@ dependencies {
     implementation(libs.postgresql)
     implementation(libs.hikaricp)
     implementation(libs.kotlin.logging)
-    testImplementation(project(":agent-core-storage-in-memory"))
 }

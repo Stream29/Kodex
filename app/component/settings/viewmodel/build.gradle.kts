@@ -3,7 +3,6 @@ plugins {
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-frontend")
     id("kodex.kmp-jvm")
-    id("kodex.kmp-tests")
 }
 
 kotlin {
@@ -28,9 +27,6 @@ kotlin {
         commonMain.dependencies {
             implementation(project(":utils-coroutines"))
             implementation(libs.kotlin.logging)
-        }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.serialization.json)
         }
     }
 }

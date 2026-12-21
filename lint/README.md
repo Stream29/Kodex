@@ -19,13 +19,14 @@ Run from the Kodex root with the project's JDK:
 ## Scope
 
 Each KMP project checks its own real main-compilation source sets, excluding
-`specMain`. Intermediate/platform layers and consumable main fixtures are
-included. Source filters and generated-source producer dependencies are
-preserved; tests and external fork builds are excluded.
+`specMain`, in `checkSpecApiModuleAnalysis` and `reportSpecApiModuleAnalysis`.
+Intermediate/platform layers and consumable main fixtures are included. Source
+filters and generated-source producer dependencies are preserved; external fork
+builds are excluded.
 
 KMP modules apply `kodex.spec-api-module`; the `kodex.jvm` convention applies
-it for JVM-only modules. JVM checks scan the Kotlin main compilation for
-implementation imports but do not require an `expect`/`actual` API split.
+it for JVM-only modules. JVM Spec API checks scan the Kotlin main compilation
+for implementation imports but do not require an `expect`/`actual` API split.
 There is no root gate or merged report; invoke the relevant modules explicitly.
 
 `PublicApiOutsideSpec` checks explicit declaration markers, including implicit
@@ -48,11 +49,31 @@ ownership, and `impl` wildcard imports are rejected because they can mix
 declarations from different modules. This is a Kotlin source guard; it does not
 resolve Java, binary dependencies or fully qualified references in bodies.
 
+`ForbiddenTestBoundary` enforces the model-only testing boundary defined in
+`checklist/testing-architecture.md` through the strict `checkTestBoundaryAnalysis`
+task configured by `lint/detekt-test-boundary.yml`. Its inputs cover all
+non-main Kotlin test sources in each module (`src/test` and every `src/*Test`
+source set, such as `commonTest`, `jvmTest`, `wasmJsTest`, `mosaicTest`,
+`nativeTest`, `macosArm64Test`, `linuxX64Test`, and `sqlx4kTest`). Modules
+without test sources complete cleanly as `NO-SOURCE`. The rule rejects:
+
+- Any test Kotlin file located directly under a module listed in
+  `forbiddenTestModulePrefixes` in `lint/detekt-test-boundary.yml`.
+- Imports, qualified references, type references, identifiers, and string tokens
+  for forbidden E2E or external host entry points
+  (`io.ktor.server.engine.embeddedServer`, `io.ktor.server.testing.testApplication`,
+  `org.eclipse.jetty.*`, `java.net.ServerSocket`, `KODEX_TEST_PG_DATABASE`,
+  `PostgresDatabase`, `PostgreSQLContainer`, `KODEX_TEST_REDIS`,
+  `ComposeViewport`, `runComposeUiTest`, `kotlinx.browser.*`, `org.w3c.dom.*`,
+  and `com.jakewharton.mosaic.testing.*`).
+
 Composition exemptions in `detekt.yml` name an exact source path and import,
-with the reason next to the entry. The JVM modules `:acp-backend`,
-`:agent-core-execution` and `:app-cloud-backend` have existing
-non-composition imports: run `reportSpecApiModule` there until they migrate.
-Their public check task is explicitly skipped, not a clean strict result.
+with the reason next to the entry. `checkSpecApiModule` unconditionally depends
+on `checkTestBoundaryAnalysis` for every KMP and JVM module. The JVM modules
+`:acp-backend`, `:agent-core-execution` and `:app-cloud-backend` have existing
+non-composition main imports: their `checkSpecApiModule` task still runs
+`checkTestBoundaryAnalysis` strictly and only omits `checkSpecApiModuleAnalysis`;
+run `reportSpecApiModule` there for Spec API findings until they migrate.
 
 ## Runtime and performance
 

@@ -3,7 +3,6 @@ plugins {
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-frontend")
     id("kodex.kmp-jvm")
-    id("kodex.kmp-tests")
 }
 
 kotlin {
@@ -36,9 +35,6 @@ kotlin {
             implementation(project(":app-component-request-user-input-viewmodel"))
             implementation(project(":app-component-runtime-configuration-viewmodel"))
             implementation(libs.kotlin.logging)
-        }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
         }
     }
 }

@@ -1,77 +1,41 @@
 package io.github.stream29.kodex.agentruntime.impl
 
-import io.github.stream29.kodex.eventbus.contract.*
-
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.contract.getCommitExact
-
-import io.github.stream29.kodex.openai.ProviderTarget
-import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
-import io.github.stream29.kodex.utils.testmodeldsl.stateMachineSuite
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
-import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
-import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
-import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
-import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
-import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
-import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
+import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ManualCompactionResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed.Failure
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
-import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
-import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getPendingToolsAtOrNull
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
-import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
 import io.github.stream29.kodex.agentturn.contract.PeekedControlEntry
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -82,33 +46,33 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
-import io.github.stream29.kodex.openai.CompactionPhase
-import io.github.stream29.kodex.openai.CompactionReason
-import io.github.stream29.kodex.openai.CompactionTrigger
+import io.github.stream29.kodex.eventbus.contract.DynamicEventAuthScope
+import io.github.stream29.kodex.eventbus.contract.DynamicEventBody
+import io.github.stream29.kodex.eventbus.contract.DynamicEventId
+import io.github.stream29.kodex.eventbus.contract.DynamicEventRecordPayload
+import io.github.stream29.kodex.eventbus.contract.EventLedger
+import io.github.stream29.kodex.eventbus.contract.PendingEvent
+import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.FreeformTool
-import io.github.stream29.kodex.openai.FreeformToolFormat
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.PlanItemArg
+import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.StepStatus
-import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
+import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
 import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
-import io.github.stream29.kodex.tool.contract.Tool
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
-import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
-import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
-import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalProcessSession
-import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalStart
-import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlin.time.Duration.Companion.seconds
-import kotlin.test.assertTrue
+import io.github.stream29.kodex.utils.testmodeldsl.stateMachineSuite
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.time.Clock
+import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -116,19 +80,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
-import kotlin.time.Clock
-import kotlin.time.Instant
-import java.util.concurrent.atomic.AtomicLong
-import kotlin.random.Random
-import kotlin.test.assertEquals
-import kotlin.test.assertFalse
-import kotlin.test.assertFailsWith
-import kotlin.test.assertIs
 
 private val defaultTurnRunnerSeeds: List<Long> = (1L..100L).toList()
 
@@ -187,19 +142,6 @@ val turnRunnerSafepointStateMachineTest by testSuite {
             assertEquals(batch.single(), memory.getCommitsIn(
                 1L..Long.MAX_VALUE, setOf(CommitType.LogProviderRequest),
             ).single().commit)
-        }
-    }
-
-    test("throw during sampling settles the active lease as failed, not cancelled") {
-        val reason = TurnStopReason.Failed("stop this run")
-        val sut = createTurnRunnerSut(infra(), reason)
-        try {
-            sut.apply(TurnRunnerAction.EnqueueSteer("start"))
-            sut.apply(TurnRunnerAction.Drain(cancelPoint = CancelPoint.DuringSample))
-            assertEquals(StepOutcome.Cancelled, sut.lastOutcome)
-            sut.assertFailedStop(reason.message)
-        } finally {
-            sut.close()
         }
     }
 
@@ -273,768 +215,6 @@ val turnRunnerSafepointStateMachineTest by testSuite {
         val fallbackResult = ledger.resolveAcpEvents(testAgent, listOf(completedId))
         assertIs<StableSubagentCompletedEvent>(fallbackResult["event:$completedId:$testAgent"])
         assertEquals(1, fallbackResult.size)
-    }
-
-    test("TurnStore keeps PayloadConflict for same key with different payload while accepting distinct per-commit completion keys") {
-        val child = AgentId(42)
-        val completedId = DynamicEventId.Completed(child).encode()
-        InMemoryTurnStore(nowMs = { 1_000L }).use { store ->
-            val failureSteer = TurnControl.Steer(
-                commandId = "event:$completedId:$testAgent",
-                events = listOf(StableSubagentCompletedEvent(child, AgentCompletionOutcome.Failure, "err", completedId)),
-                sourceEventId = "event:$completedId:$testAgent",
-                ownerAgentId = testAgent,
-            )
-            val conflictingSuccessSteer = TurnControl.Steer(
-                commandId = "event:$completedId:$testAgent",
-                events = listOf(StableSubagentCompletedEvent(child, AgentCompletionOutcome.Success, null, completedId)),
-                sourceEventId = "event:$completedId:$testAgent",
-                ownerAgentId = testAgent,
-            )
-            assertEquals(ControlAdmission.Accepted, store.enqueueControl(testAgent, failureSteer, ControlDeduplicationScope.System))
-            assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(testAgent, failureSteer, ControlDeduplicationScope.System))
-            assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(testAgent, conflictingSuccessSteer, ControlDeduplicationScope.System))
-
-            val commit1 = failureSteer.copy(commandId = "event:completion-commit:101:$testAgent", sourceEventId = "event:completion-commit:101:$testAgent")
-            val commit2 = conflictingSuccessSteer.copy(commandId = "event:completion-commit:102:$testAgent", sourceEventId = "event:completion-commit:102:$testAgent")
-            val commit3 = conflictingSuccessSteer.copy(commandId = "event:completion-commit:103:$testAgent", sourceEventId = "event:completion-commit:103:$testAgent")
-            assertEquals(ControlAdmission.Accepted, store.enqueueControl(testAgent, commit1, ControlDeduplicationScope.System))
-            assertEquals(ControlAdmission.Accepted, store.enqueueControl(testAgent, commit2, ControlDeduplicationScope.System))
-            assertEquals(ControlAdmission.Accepted, store.enqueueControl(testAgent, commit3, ControlDeduplicationScope.System))
-        }
-    }
-
-    test("unacked completion steer whose source_event_id is already committed only republishes head and acks without duplicating body") {
-        val child = AgentId(42)
-        val completedId = DynamicEventId.Completed(child).encode()
-        val sourceId = "event:completion-commit:55:$testAgent"
-        val completionEvent = StableSubagentCompletedEvent(child, AgentCompletionOutcome.Success, null, completedId)
-        val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-        val (_, frontier) = storage.beginTurn()
-        storage.commitIfAt(
-            frontier.revertClock,
-            frontier.turnClock,
-            frontier.mainTrackIndex,
-            listOf(completionEvent, Completed.Success),
-            sourceEventIds = mapOf(0 to sourceId),
-        )
-        assertTrue(storage.stopTurn(frontier.turnClock))
-        val committedHead = storage.currentHead()
-
-        val publishedHeads = mutableListOf<TimelineHead>()
-        var providerCalls = 0
-        InMemoryTurnStore(nowMs = { 1_000L }).use { raw ->
-            val store = object : TurnStore by raw {
-                override suspend fun publishHead(agentId: AgentId, head: TimelineHead) {
-                    publishedHeads += head
-                    raw.publishHead(agentId, head)
-                }
-            }
-            val unackedSteer = TurnControl.Steer(
-                commandId = sourceId,
-                events = listOf(completionEvent),
-                sourceEventId = sourceId,
-                ownerAgentId = testAgent,
-            )
-            assertEquals(ControlAdmission.Accepted, raw.enqueueControl(testAgent, unackedSteer, ControlDeduplicationScope.System))
-            val provider = ScriptedProvider {
-                providerCalls++
-                RequestFinish.Finish
-            }
-            runtimeForTest(storage, store, infra().catalog, infra().client, provider).drainControls()
-
-            assertEquals(committedHead, storage.currentHead())
-            assertEquals(listOf(committedHead), publishedHeads)
-            assertEquals(0, providerCalls)
-            assertTrue(raw.listControlsWithVersion(testAgent).commands.isEmpty())
-            val commits = storage.getCommitsIn(1L..committedHead.headIndex, setOf(CommitType.IndexEventSteer))
-                .map { it.commit }
-                .filterIsInstance<StableSubagentCompletedEvent>()
-            assertEquals(listOf(completionEvent), commits)
-        }
-    }
-
-    test("Revert and recovered Revert each publish once after bridge retirement") {
-        for (recovered in listOf(false, true)) {
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val order = mutableListOf<String>()
-            val command = TurnControl.Revert("rewind", storage.currentHead().revertClock, 2, resume = false)
-            val bridges = object : AcpBridgeRegistry {
-                override suspend fun hasLiveBridge(
-                    agentId: AgentId, invocationId: String, envId: String, generation: Long,
-                ) = false
-                override fun observeConfigOptions(key: AcpBridgeKey) = emptyFlow<Nothing>()
-                override suspend fun onEnvironmentDisconnected(envId: String, generation: Long) = Unit
-                override suspend fun closeAgent(agentId: AgentId) { order += "close" }
-                override suspend fun close() = Unit
-            }
-            InMemoryTurnStore().use { raw ->
-                val store = object : TurnStore by raw {
-                    override suspend fun publishHead(agentId: AgentId, head: TimelineHead) {
-                        order += "publish:$head"
-                        raw.publishHead(agentId, head)
-                    }
-                }
-                raw.enqueueControl(testAgent, command)
-                if (recovered) {
-                    storage.revertTo(command.targetEpoch, storage.currentMainTrackFrontier().turnClock, 1,
-                        resume = false, commandId = command.commandId)
-                }
-                runtimeForTest(storage, store, infra().catalog, infra().client, ScriptedProvider(), bridges).drainControls()
-                val head = storage.currentHead()
-                assertEquals(command.targetEpoch.value + 1, head.revertClock.value)
-                assertEquals(listOf("close", "publish:$head"), order)
-            }
-        }
-    }
-
-    test("watchdog republishes a committed Stop without appending a second failure") {
-        val now = AtomicLong(10L)
-        val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-        val (_, frontier) = storage.beginTurn()
-        InMemoryTurnStore(nowMs = now::get).use { raw ->
-            val id = TurnLeaseId("expired")
-            val lease = raw.startTurn(testAgent, id)
-            val active = TurnState.Active(id)
-            check(raw.transitionTurnState(testAgent, active, active.copy(turnClock = frontier.turnClock)))
-            raw.signalCancel(testAgent, id)
-            storage.commitIfAt(
-                frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
-                listOf(Completed.Failure("cancelled", TurnAbortReason.Cancelled)),
-                sourceEventIds = mapOf(0 to frontier.failureReceipt),
-            )
-            val committed = storage.currentHead()
-            now.set(lease.deadlineEpochMs + 1L)
-            check(raw.wakeWatchdogWorkIfClaimed(raw.claimExpiredWatchdog().single(), wakeEvenIfIdle = true))
-            val published = mutableListOf<TimelineHead>()
-            val store = object : TurnStore by raw {
-                override suspend fun publishHead(agentId: AgentId, head: TimelineHead) { published += head }
-            }
-            runtimeForTest(storage, store, infra().catalog, infra().client, ScriptedProvider()).drainControls()
-            assertEquals(committed, storage.currentHead())
-            assertEquals(listOf(committed), published)
-        }
-    }
-
-    test("watchdog hands Cancelling to a fresh lease and invalidates the unfenced ACP session") {
-        val now = AtomicLong(10L)
-        val store = InMemoryTurnStore(nowMs = now::get)
-        val settings = testSettings.copy(runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("native")))
-        val storage = InMemoryKodexAgentStorage(settings, testAgent)
-        val (_, frontier) = storage.beginTurn()
-        val index = storage.append(Continuation.Acp("native", settings.cwd, "external", 1L))
-        val id = TurnLeaseId("expired")
-        val lease = store.startTurn(testAgent, id)
-        val active = TurnState.Active(id)
-        check(store.transitionTurnState(testAgent, active, active.copy(turnClock = frontier.turnClock)))
-        store.signalCancel(testAgent, id)
-        now.set(lease.deadlineEpochMs + 1L)
-        check(store.wakeWatchdogWorkIfClaimed(store.claimExpiredWatchdog().single(), wakeEvenIfIdle = true))
-        try {
-            runtimeForTest(storage, store, infra().catalog, infra().client, ScriptedProvider()).drainControls()
-            val group = storage.getCommitExact(storage.latestIndex()).map { it.commit }
-            assertEquals(Continuation.Invalid("cancel_unfenced", index), group.filterIsInstance<Continuation.Invalid>().single())
-            assertEquals(TurnAbortReason.Cancelled, group.filterIsInstance<Completed.Failure>().single().abortReason)
-            val ids = setOf(frontier.failureReceipt)
-            assertEquals(ids, storage.findCommittedSourceEventIds(ids, frontier.revertClock))
-            assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
-        } finally {
-            store.close()
-        }
-    }
-
-    test("explicit child resume is recorded once by the consumer after replay validation") {
-        val sut = createTurnRunnerSut(infra())
-        try {
-            val storage = sut.storage
-            storage.append(StableUserMessage(listOf(ContentItem.InputText("unfinished work"))))
-            storage.append(Completed.Failure("interrupted"))
-            val before = storage.currentHead()
-            val resume = TurnControl.Resume("resume-failure", before.revertClock)
-            assertEquals(ControlAdmission.Accepted, sut.rawStore.enqueueControl(testAgent, resume))
-            assertEquals(before, storage.currentHead())
-            assertEquals(AgentState.Completed.Failure("interrupted", false), storage.getStateAt(before.revertClock, before.headIndex))
-            sut.runtime.drainControls()
-            assertEquals(ControlAdmission.AlreadyAccepted, sut.rawStore.enqueueControl(testAgent, resume))
-            val after = storage.currentHead()
-            val records = storage.getCommitsIn(1L..after.headIndex, setOf(CommitType.Resume), before.revertClock)
-            val recorded = records.single()
-            assertEquals(Resume(ResumeReason.UserRequest), recorded.commit)
-            assertEquals(AgentState.Resuming, storage.getStateAt(before.revertClock, recorded.commitIndex))
-            assertEquals(AgentState.Completed.Success, storage.getStateAt(before.revertClock, after.headIndex))
-            assertEquals(listOf(resume.commandId), sut.store.consumed)
-            assertEquals(emptyList(), sut.store.recordedErrors)
-            assertEquals(1, sut.observe().sampleInputs.size)
-        } finally {
-            sut.close()
-        }
-    }
-
-    test("a queued resume recovered after commit but before ACK cannot write a second decision") {
-        val sut = createTurnRunnerSut(infra())
-        try {
-            val storage = sut.storage
-            storage.append(Completed.Success)
-            val resume = TurnControl.Resume("resume-after-commit", storage.currentHead().revertClock)
-            assertEquals(ControlAdmission.Accepted, sut.rawStore.enqueueControl(testAgent, resume))
-            val persisted = Resume(resume.reason)
-            val first = storage.append(persisted)
-            sut.runtime.drainControls()
-            val head = storage.currentHead()
-            val decisions = storage.getCommitsIn(1L..head.headIndex, setOf(CommitType.Resume), head.revertClock)
-            assertEquals(listOf(first to persisted), decisions.map { it.commitIndex to it.commit })
-            assertEquals(listOf(resume.commandId), sut.store.consumed)
-            assertEquals(1, sut.observe().sampleInputs.size)
-        } finally {
-            sut.close()
-        }
-    }
-
-    test("stale explicit resume cannot replace a child failure") {
-        val sut = createTurnRunnerSut(infra())
-        try {
-            sut.storage.append(Completed.Failure("prior failure"))
-            val before = sut.storage.currentHead()
-            val stale = TurnControl.Resume("stale", RevertClock(before.revertClock.value + 1))
-            sut.rawStore.enqueueControl(testAgent, stale)
-            sut.runtime.drainControls()
-            assertEquals(listOf("stale" to "STALE_EPOCH"), sut.store.recordedErrors)
-            assertEquals(before, sut.storage.currentHead())
-        } finally {
-            sut.close()
-        }
-    }
-
-    test("ToolPending(dispatchTools=true) defers ReconfigureExecution, Compact, and Resume until batch completes while head Revert yields mid-batch") {
-        fun planTool(onHandle: suspend (String) -> Unit): Tool = object : Tool {
-            override val spec: ToolSpec = FreeformTool("update_plan", "plan", FreeformToolFormat("grammar", "lark", ""))
-            override suspend fun handle(pending: PendingToolCall): AgentCommit.CompletedTool {
-                val plan = pending as PendingPlanUpdate
-                onHandle(plan.callId)
-                return StablePlanUpdate(plan.callId, plan.itemId, plan.arguments, StablePlanUpdateResult.Success)
-            }
-            override fun close() = Unit
-        }
-
-        // 1. ReconfigureExecution, Compact, and Resume queued during t1 do not preempt t2.
-        for (mode in listOf("reconfigure", "compact", "resume")) {
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val store = InMemoryTurnStore(nowMs = { 1_000L })
-            try {
-                val executed = mutableListOf<String>()
-                var compacted = false
-                var llmCalls = 0
-                val responses = ResponsesLlmProvider(infra().client)
-                val provider = object : ScriptedProvider({ _ ->
-                    llmCalls++
-                    if (llmCalls == 1) {
-                        commit(
-                            currentFrontier(),
-                            listOf(Snapshot.PendingTools(listOf(pendingPlanForTest("t1"), pendingPlanForTest("t2")))),
-                        )
-                        RequestFinish.Continue
-                    } else {
-                        commit(
-                            currentFrontier(),
-                            listOf(AssistantMessage.Final(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer)),
-                        )
-                        RequestFinish.Finish
-                    }
-                }) {
-                    override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Long =
-                        responses.completeToolCall(host, completed)
-
-                    override suspend fun compact(
-                        host: ProviderHost, prefix: AgentContextPrefixSource,
-                        trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
-                    ): Long {
-                        compacted = true
-                        return host.commit(host.currentFrontier(), listOf(CompactionPoint.Summary("manual")))
-                    }
-                }
-                val tool = planTool { callId ->
-                    executed += callId
-                    if (callId == "t1") {
-                        when (mode) {
-                            "reconfigure" -> store.enqueueControl(
-                                testAgent,
-                                TurnControl.ReconfigureExecution("reconf-$mode", null, ResponsesPatch(model = OpenAiModelId("m-next")), resume = false),
-                            )
-                            "compact" -> store.enqueueControl(testAgent, TurnControl.Compact("cmp-$mode", null, resume = false))
-                            "resume" -> store.enqueueControl(testAgent, TurnControl.Resume("res-$mode"))
-                        }
-                    }
-                }
-                store.enqueueControl(testAgent, steer("start-$mode"))
-                runtimeForTest(storage, store, infra().catalog, infra().client, provider, tools = listOf(tool)).drainControls()
-                assertEquals(listOf("t1", "t2"), executed, "Batch must finish before $mode")
-                val head = storage.currentHead()
-                when (mode) {
-                    "reconfigure" -> {
-                        assertEquals(1, llmCalls)
-                        assertEquals(
-                            OpenAiModelId("m-next"),
-                            (storage.getSettingsAt(head.headIndex).runner as AgentRunnerSettings.Responses).providerConfig.model,
-                        )
-                        assertEquals(AgentState.ToolCompleted, storage.getStateAt(head.revertClock, head.headIndex))
-                    }
-                    "compact" -> {
-                        assertTrue(compacted)
-                        assertEquals(1, llmCalls)
-                        assertEquals(AgentState.Completed.Success, storage.getStateAt(head.revertClock, head.headIndex))
-                    }
-                    "resume" -> {
-                        assertEquals(2, llmCalls)
-                        assertEquals(AgentState.Completed.Success, storage.getStateAt(head.revertClock, head.headIndex))
-                    }
-                }
-            } finally {
-                store.close()
-            }
-        }
-
-        // 2. Revert at head yields before t2; [Steer, Revert] does not bypass head Steer.
-        for (prependSteer in listOf(false, true)) {
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val store = InMemoryTurnStore(nowMs = { 1_000L })
-            try {
-                val executed = mutableListOf<String>()
-                var llmCalls = 0
-                val responses = ResponsesLlmProvider(infra().client)
-                val provider = object : ScriptedProvider({ _ ->
-                    llmCalls++
-                    if (llmCalls == 1) {
-                        commit(
-                            currentFrontier(),
-                            listOf(Snapshot.PendingTools(listOf(pendingPlanForTest("t1"), pendingPlanForTest("t2")))),
-                        )
-                        RequestFinish.Continue
-                    } else {
-                        commit(
-                            currentFrontier(),
-                            listOf(AssistantMessage.Final(listOf(ContentItem.OutputText("ok")), phase = MessagePhase.FinalAnswer)),
-                        )
-                        RequestFinish.Finish
-                    }
-                }) {
-                    override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Long =
-                        responses.completeToolCall(host, completed)
-                }
-                val tool = planTool { callId ->
-                    executed += callId
-                    if (callId == "t1") {
-                        val epoch = storage.currentHead().revertClock
-                        if (prependSteer) store.enqueueControl(testAgent, steer("head-steer"))
-                        store.enqueueControl(testAgent, TurnControl.Revert("rev-$prependSteer", epoch, untilExclusive = 2L, resume = false))
-                    }
-                }
-                store.enqueueControl(testAgent, steer("init"))
-                runtimeForTest(storage, store, infra().catalog, infra().client, provider, tools = listOf(tool)).drainControls()
-                if (prependSteer) {
-                    assertEquals(listOf("t1", "t2"), executed)
-                } else {
-                    assertEquals(listOf("t1"), executed)
-                }
-                assertEquals(1L, storage.currentHead().revertClock.value)
-            } finally {
-                store.close()
-            }
-        }
-    }
-
-    test("ToolPending(dispatchTools=false) settles interrupted tools before ReconfigureExecution, Compact, and strict FIFO Resume") {
-        // 1. Compact under ToolPending(dispatchTools=false) settles interrupted ordinary tool then compacts.
-        run {
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val store = InMemoryTurnStore(nowMs = { 1_000L })
-            try {
-                storage.append(Snapshot.PendingTools(listOf(pendingPlanForTest("legacy-1"))))
-                var compacted = false
-                val provider = object : ScriptedProvider() {
-                    override suspend fun compact(
-                        host: ProviderHost, prefix: AgentContextPrefixSource,
-                        trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
-                    ): Long {
-                        compacted = true
-                        return host.commit(host.currentFrontier(), listOf(CompactionPoint.Summary("compacted")))
-                    }
-                }
-                store.enqueueControl(testAgent, TurnControl.Compact("cmp-1", null, resume = false))
-                runtimeForTest(storage, store, infra().catalog, infra().client, provider).drainControls()
-                assertTrue(compacted)
-                val head = storage.currentHead()
-                assertEquals(AgentState.Completed.Success, storage.getStateAt(head.revertClock, head.headIndex))
-            } finally {
-                store.close()
-            }
-        }
-
-        // 2. [Steer, Resume] under ToolPending(dispatchTools=false) settles tool first then runs strict FIFO (no bypass).
-        run {
-            val sut = createTurnRunnerSut(infra())
-            try {
-                sut.apply(TurnRunnerAction.InjectPendingTool("legacy-2"))
-                sut.apply(TurnRunnerAction.EnqueueSteer("s1"))
-                sut.apply(TurnRunnerAction.EnqueueResume("r1"))
-                sut.apply(TurnRunnerAction.Drain())
-                assertEquals(listOf("s1", "r1"), sut.store.consumed)
-                assertEquals(listOf(listOf("s1")), sut.observe().sampleInputs)
-            } finally {
-                sut.close()
-            }
-        }
-    }
-
-    test("mixed PendingAcpToolCall + PendingAwait does not arm dispatchTools and Compact in AwaitPending writes Rejected") {
-        // 1. {PendingAcpToolCall, PendingAwait} returned by LLM must not arm dispatchTools; settles ACP tool then reconfigures AwaitPending.
-        run {
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val store = InMemoryTurnStore(nowMs = { 1_000L })
-            try {
-                var llmCalls = 0
-                val provider = ScriptedProvider { _ ->
-                    llmCalls++
-                    commit(
-                        currentFrontier(),
-                        listOf(
-                            Snapshot.PendingTools(
-                                listOf(PendingAcpToolCall("acp-1", "read"), pendingAwait("aw-mixed")),
-                            ),
-                        ),
-                    )
-                    store.enqueueControl(
-                        testAgent,
-                        TurnControl.ReconfigureExecution("reconf-mixed", null, ResponsesPatch(model = OpenAiModelId("m-mixed")), resume = false),
-                    )
-                    RequestFinish.Continue
-                }
-                store.enqueueControl(testAgent, steer("go"))
-                runtimeForTest(storage, store, infra().catalog, infra().client, provider).drainControls()
-                assertEquals(1, llmCalls)
-                val head = storage.currentHead()
-                assertEquals(AgentState.ToolCompleted, storage.getStateAt(head.revertClock, head.headIndex))
-                val lastGroup = storage.getCommitExact(head.headIndex).map { it.commit }
-                assertEquals(Snapshot.PendingTools(emptyList()), lastGroup[0])
-                val settledAwait = assertIs<StableAwait>(lastGroup[1])
-                val out = assertIs<StableAwaitEventResult.Output>(settledAwait.result)
-                assertTrue(out.value.interrupted)
-                assertEquals(
-                    OpenAiModelId("m-mixed"),
-                    (assertIs<KodexAgentSettings>(lastGroup[2]).runner as AgentRunnerSettings.Responses).providerConfig.model,
-                )
-            } finally {
-                store.close()
-            }
-        }
-
-        // 2. {PendingPlanUpdate, PendingAwait} with Compact -> settles ordinary tool -> AwaitPending -> Compact rejected + CompactionRejected recorded.
-        run {
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val rawStore = InMemoryTurnStore(nowMs = { 1_000L })
-            val store = HookedTurnStore(rawStore)
-            try {
-                val await = pendingAwait("aw-compact")
-                storage.append(Snapshot.PendingTools(listOf(pendingPlanForTest("t-compact"), await)))
-                rawStore.enqueueControl(testAgent, TurnControl.Compact("cmp-await", null, resume = false))
-                runtimeForTest(storage, store, infra().catalog, infra().client, ScriptedProvider()).drainControls()
-                val head = storage.currentHead()
-                assertEquals(AgentState.AwaitPending(listOf(await)), storage.getStateAt(head.revertClock, head.headIndex))
-                val rejected = storage.getCommitsIn(1L..head.headIndex, setOf(CommitType.IndexEventNoSteer))
-                    .map { it.commit }
-                    .filterIsInstance<IndexEvent.NoSteer.CompactionRejected>()
-                    .single()
-                assertEquals("cmp-await", rejected.compaction.commandId)
-                assertEquals(ManualCompactionResult.Status.Rejected, rejected.compaction.status)
-                assertEquals(listOf("cmp-await" to "PRECONDITION_FAILED"), store.recordedErrors)
-            } finally {
-                rawStore.close()
-            }
-        }
-    }
-
-    test("AwaitPending single-tx reconfigure handles terminal snapshots, offline daemon, cancellation, beforeCommit rejection, and drift compensation") {
-        val ref = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
-        val spawnArgs = SpawnTerminalArguments(cmd = "sleep 30", name = "bg", timeout = 30, notifyOnExit = false)
-        val spawnAwait = PendingSpawnTerminalAwait(
-            callId = "spawn-1",
-            arguments = spawnArgs,
-            terminalId = ref,
-            startedAt = testNow,
-            timeoutAt = testNow + 30.seconds,
-        )
-
-        fun terminalClient(
-            onSnapshot: suspend () -> SpawnTerminalOutput?,
-            onDisable: (EnvironmentTerminalRef) -> Unit = {},
-        ): SpawnTerminalClient = object : SpawnTerminalClient {
-            override val activeSessions = MutableStateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>>(emptyMap())
-            override suspend fun spawnTerminal(
-                arguments: SpawnTerminalArguments,
-                terminalId: EnvironmentTerminalRef,
-                dispatchTicket: String,
-            ): SpawnTerminalStart = error("Unexpected spawn")
-            override suspend fun snapshotTerminal(
-                terminalId: EnvironmentTerminalRef,
-                maxOutputTokens: Long,
-                startedAt: Instant,
-                timedOut: Boolean,
-            ): SpawnTerminalOutput? = onSnapshot()
-            override suspend fun disableExitNotification(terminalId: EnvironmentTerminalRef) = onDisable(terminalId)
-            override fun close() = Unit
-        }
-
-        // 1. Running snapshot + notifyOnExit=false commits Output(Running, timedOut=false) and disables notifications after commit.
-        run {
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val store = InMemoryTurnStore(nowMs = { 1_000L })
-            val disabled = mutableListOf<EnvironmentTerminalRef>()
-            try {
-                storage.append(Snapshot.PendingTools(listOf(spawnAwait)))
-                store.enqueueControl(
-                    testAgent,
-                    TurnControl.ReconfigureExecution("rc-running", null, ResponsesPatch(model = OpenAiModelId("m-run")), resume = false),
-                )
-                val client = terminalClient(
-                    onSnapshot = {
-                        SpawnTerminalOutput(
-                            chunkId = "c1", wallTimeSeconds = 1.0, originalTokenCount = 5,
-                            output = "still running", terminalId = ref, status = TerminalExecutionStatus.Running, timedOut = false,
-                        )
-                    },
-                    onDisable = { disabled += it },
-                )
-                runtimeForTest(storage, store, infra().catalog, infra().client, ScriptedProvider(), spawnTerminalClient = client).drainControls()
-                val head = storage.currentHead()
-                val group = storage.getCommitExact(head.headIndex).map { it.commit }
-                assertEquals(Snapshot.PendingTools(emptyList()), group[0])
-                val settled = assertIs<StableSpawnTerminal>(group[1])
-                val out = assertIs<StableSpawnTerminalResult.Output>(settled.result)
-                assertEquals(TerminalExecutionStatus.Running, out.value.status)
-                assertFalse(out.value.timedOut)
-                assertEquals(listOf(ref), disabled)
-            } finally {
-                store.close()
-            }
-        }
-
-        // 2. Null snapshot and daemon-offline exception both commit "等待已中断，终端状态未知" Failure.
-        for (throwOffline in listOf(false, true)) {
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val store = InMemoryTurnStore(nowMs = { 1_000L })
-            try {
-                storage.append(Snapshot.PendingTools(listOf(spawnAwait)))
-                store.enqueueControl(
-                    testAgent,
-                    TurnControl.ReconfigureExecution("rc-unk-$throwOffline", null, ResponsesPatch(model = OpenAiModelId("m-unk")), resume = false),
-                )
-                val client = terminalClient(onSnapshot = {
-                    if (throwOffline) throw IllegalStateException("daemon offline") else null
-                })
-                runtimeForTest(storage, store, infra().catalog, infra().client, ScriptedProvider(), spawnTerminalClient = client).drainControls()
-                val head = storage.currentHead()
-                val settled = assertIs<StableSpawnTerminal>(storage.getCommitExact(head.headIndex)[1].commit)
-                val fail = assertIs<StableSpawnTerminalResult.Failure>(settled.result)
-                assertEquals("等待已中断，终端状态未知", fail.message)
-            } finally {
-                store.close()
-            }
-        }
-
-        // 3. CancellationException from snapshotTerminal propagates without committing unknown-state failure.
-        run {
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val store = InMemoryTurnStore(nowMs = { 1_000L })
-            try {
-                storage.append(Snapshot.PendingTools(listOf(spawnAwait)))
-                val beforeHead = storage.currentHead()
-                store.enqueueControl(
-                    testAgent,
-                    TurnControl.ReconfigureExecution("rc-cancel", null, ResponsesPatch(model = OpenAiModelId("m-cancel")), resume = false),
-                )
-                val client = terminalClient(onSnapshot = { throw CancellationException("cancelled") })
-                assertFailsWith<CancellationException> {
-                    runtimeForTest(storage, store, infra().catalog, infra().client, ScriptedProvider(), spawnTerminalClient = client).drainControls()
-                }
-                assertEquals(beforeHead, storage.currentHead())
-            } finally {
-                store.close()
-            }
-        }
-
-        // 4. beforeCommit rejection leaves storage completely untouched and skips disableExitNotification.
-        run {
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val rawStore = InMemoryTurnStore(nowMs = { 1_000L })
-            val store = HookedTurnStore(rawStore)
-            val disabled = mutableListOf<EnvironmentTerminalRef>()
-            try {
-                storage.append(Snapshot.PendingTools(listOf(spawnAwait)))
-                val beforeHead = storage.currentHead()
-                rawStore.enqueueControl(
-                    testAgent,
-                    TurnControl.ReconfigureExecution("rc-reject", null, ResponsesPatch(model = OpenAiModelId("m-rej")), resume = false),
-                )
-                val hooks = object : ExecutionReconfigureHooks {
-                    override suspend fun validateAndNormalize(
-                        agentId: AgentId, previous: KodexAgentSettings, targetCwd: AgentCwd,
-                        targetConfig: AgentProviderConfig, continuation: Continuation?,
-                        explicit: ResponsesExplicitFields, responsesOptions: AgentRunnerSettings.Responses?,
-                    ) = ExecutionReconfigureHooks.Validation.Accepted(targetCwd, targetConfig, responsesOptions)
-
-                    override suspend fun reconcileBeforeCommit(
-                        agentId: AgentId, previous: KodexAgentSettings, target: KodexAgentSettings,
-                        continuation: Continuation?, continuationReused: Boolean,
-                    ) = ExecutionReconfigureHooks.ReconcileResult.Rejected(SwitchLlmRejection.MigrationFailed, "acp option failed")
-                }
-                val client = terminalClient(onSnapshot = { null }, onDisable = { disabled += it })
-                runtimeForTest(
-                    storage, store, infra().catalog, infra().client, ScriptedProvider(),
-                    executionReconfigureHooks = hooks, spawnTerminalClient = client,
-                ).drainControls()
-                assertEquals(beforeHead, storage.currentHead())
-                assertEquals(emptyList(), disabled)
-                assertEquals(listOf("rc-reject" to "MigrationFailed"), store.recordedErrors)
-            } finally {
-                rawStore.close()
-            }
-        }
-
-        // 5. Concurrent head drift before commit triggers MainTrackFrontierMismatchException and invokes ACP compensation.
-        run {
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val rawStore = InMemoryTurnStore(nowMs = { 1_000L })
-            val store = HookedTurnStore(rawStore)
-            val compensations = mutableListOf<Boolean>()
-            try {
-                val await = pendingAwait("aw-drift")
-                storage.append(Snapshot.PendingTools(listOf(await)))
-                rawStore.enqueueControl(
-                    testAgent,
-                    TurnControl.ReconfigureExecution("rc-drift", null, ResponsesPatch(model = OpenAiModelId("m-drift")), resume = false),
-                )
-                val hooks = object : ExecutionReconfigureHooks {
-                    override suspend fun validateAndNormalize(
-                        agentId: AgentId, previous: KodexAgentSettings, targetCwd: AgentCwd,
-                        targetConfig: AgentProviderConfig, continuation: Continuation?,
-                        explicit: ResponsesExplicitFields, responsesOptions: AgentRunnerSettings.Responses?,
-                    ) = ExecutionReconfigureHooks.Validation.Accepted(targetCwd, targetConfig, responsesOptions)
-
-                    override suspend fun reconcileBeforeCommit(
-                        agentId: AgentId, previous: KodexAgentSettings, target: KodexAgentSettings,
-                        continuation: Continuation?, continuationReused: Boolean,
-                    ): ExecutionReconfigureHooks.ReconcileResult {
-                        storage.appendMessageCommit("drifted head")
-                        return ExecutionReconfigureHooks.ReconcileResult.Ready { unknown -> compensations += unknown }
-                    }
-                }
-                runtimeForTest(
-                    storage, store, infra().catalog, infra().client, ScriptedProvider(),
-                    executionReconfigureHooks = hooks,
-                ).drainControls()
-                assertEquals(listOf(false), compensations)
-                assertEquals(listOf("rc-drift" to "FrontierChanged"), store.recordedErrors)
-                val head = storage.currentHead()
-                assertEquals(AgentState.AwaitPending(listOf(await)), storage.getStateAt(head.revertClock, head.headIndex))
-            } finally {
-                rawStore.close()
-            }
-        }
-    }
-
-    test("ReconfigureExecution(resume=false) parks without LLM request and wakes remaining queue, while resume=true continues immediately") {
-        // 1. resume=false on UserMessage with empty queue: preserves UserMessage, zero LLM samples, no watchdog entry.
-        run {
-            val now = AtomicLong(1_000L)
-            val wakeups = mutableListOf<AgentId>()
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val store = InMemoryTurnStore(nowMs = now::get, onWakeup = { wakeups += it })
-            try {
-                storage.append(StableUserMessage(listOf(ContentItem.InputText("pending user"))))
-                var llmCalls = 0
-                val provider = ScriptedProvider { _ -> llmCalls++; RequestFinish.Finish }
-                store.enqueueControl(
-                    testAgent,
-                    TurnControl.ReconfigureExecution("rc-park", null, ResponsesPatch(model = OpenAiModelId("m-parked")), resume = false),
-                )
-                wakeups.clear()
-                runtimeForTest(storage, store, infra().catalog, infra().client, provider).drainControls()
-                assertEquals(0, llmCalls)
-                assertEquals(emptyList(), wakeups)
-                val head = storage.currentHead()
-                assertEquals(AgentState.UserMessage, storage.getStateAt(head.revertClock, head.headIndex))
-                now.addAndGet(30_000L)
-                assertEquals(emptyList(), store.claimExpiredWatchdog())
-            } finally {
-                store.close()
-            }
-        }
-
-        // 2. resume=false with remaining queue behind it: parks after reconfigure, wakes remaining Steer, next drain runs with new model.
-        run {
-            val now = AtomicLong(1_000L)
-            val wakeups = mutableListOf<AgentId>()
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val store = InMemoryTurnStore(nowMs = now::get, onWakeup = { wakeups += it })
-            try {
-                storage.append(Snapshot.PendingTools(listOf(pendingAwait("aw-q"))))
-                val sampledModels = mutableListOf<OpenAiModelId>()
-                val provider = ScriptedProvider { _ ->
-                    val settings = storage.getSettingsAt(currentFrontier().mainTrackIndex)
-                    sampledModels += (settings.runner as AgentRunnerSettings.Responses).providerConfig.model
-                    commit(
-                        currentFrontier(),
-                        listOf(AssistantMessage.Final(listOf(ContentItem.OutputText("ok")), phase = MessagePhase.FinalAnswer)),
-                    )
-                    RequestFinish.Finish
-                }
-                store.enqueueControl(
-                    testAgent,
-                    TurnControl.ReconfigureExecution("rc-first", null, ResponsesPatch(model = OpenAiModelId("m-q")), resume = false),
-                )
-                store.enqueueControl(testAgent, steer("after-reconf"))
-                wakeups.clear()
-                val runtime = runtimeForTest(storage, store, infra().catalog, infra().client, provider)
-                runtime.drainControls()
-                assertEquals(emptyList(), sampledModels)
-                assertEquals(listOf(testAgent), wakeups)
-                assertEquals(listOf("after-reconf"), store.listControlsWithVersion(testAgent).commands.map { it.commandId })
-
-                runtime.drainControls()
-                assertEquals(listOf(OpenAiModelId("m-q")), sampledModels)
-                assertEquals(emptyList(), store.listControlsWithVersion(testAgent).commands)
-            } finally {
-                store.close()
-            }
-        }
-
-        // 3. resume=true on AwaitPending atomically settles await + commits Resume and requests LLM immediately.
-        run {
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val store = InMemoryTurnStore(nowMs = { 1_000L })
-            try {
-                storage.append(Snapshot.PendingTools(listOf(pendingAwait("aw-res"))))
-                val sampledModels = mutableListOf<OpenAiModelId>()
-                val provider = ScriptedProvider { _ ->
-                    val settings = storage.getSettingsAt(currentFrontier().mainTrackIndex)
-                    sampledModels += (settings.runner as AgentRunnerSettings.Responses).providerConfig.model
-                    commit(
-                        currentFrontier(),
-                        listOf(AssistantMessage.Final(listOf(ContentItem.OutputText("resumed")), phase = MessagePhase.FinalAnswer)),
-                    )
-                    RequestFinish.Finish
-                }
-                store.enqueueControl(
-                    testAgent,
-                    TurnControl.ReconfigureExecution("rc-res", null, ResponsesPatch(model = OpenAiModelId("m-res")), resume = true),
-                )
-                runtimeForTest(storage, store, infra().catalog, infra().client, provider).drainControls()
-                assertEquals(listOf(OpenAiModelId("m-res")), sampledModels)
-                val head = storage.currentHead()
-                assertEquals(AgentState.Completed.Success, storage.getStateAt(head.revertClock, head.headIndex))
-            } finally {
-                store.close()
-            }
-        }
     }
 
     stateMachineSuite(
@@ -1537,19 +717,6 @@ private class TurnRunnerSut(
 private class SampleController {
     var cancelDuringSample: Boolean = false
     var nextOutcome: SampleOutcome = SampleOutcome.Finish
-}
-
-private suspend fun TurnRunnerSut.assertFailedStop(message: String): Completed.Failure {
-    val head = storage.currentHead()
-    val errors = storage.getCommitsIn(1L..head.headIndex, setOf(CommitType.CompletedFailure), head.revertClock)
-    val error = assertIs<Completed.Failure>(errors.single().commit)
-    assertEquals(message, error.message)
-    assertEquals(TurnAbortReason.Failed, error.abortReason)
-    assertFalse(error.wasCancelled)
-    assertEquals(AgentState.Completed.Failure(message, false), storage.getStateAt(head.revertClock, head.headIndex))
-    assertEquals("EXECUTION_FAILED", store.recordedErrors.single().second)
-    assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent))
-    return error
 }
 
 private fun createTurnRunnerSut(

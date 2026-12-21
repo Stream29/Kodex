@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.history
 
 import de.infix.testBalloon.framework.core.TestSuiteScope
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
@@ -11,12 +12,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.readHistory
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
@@ -29,10 +33,10 @@ import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryIte
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
-import io.github.stream29.kodex.history.testing.InMemoryHistoryProjectionPort
 import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -41,6 +45,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -1129,6 +1134,18 @@ private class HistoryHeadSut(
         model.close()
         scope.cancel()
     }
+}
+
+private class InMemoryHistoryProjectionPort(
+    private val storage: KodexAgentStorage,
+    override val head: StateFlow<TimelineHead>,
+) : HistoryProjectionPort {
+    override val agentId: AgentId = storage.agentId ?: AgentId(1)
+    override val initialWindow: AgentHistoryResult.Window? = null
+    override val publishedCore: StateFlow<AgentSnapshotResult?> = MutableStateFlow(null)
+
+    override suspend fun read(query: AgentHistoryQuery): AgentHistoryResult =
+        storage.readHistory(query, currentHead())
 }
 
 private suspend fun createHistoryHeadSut(): HistoryHeadSut {

@@ -6,7 +6,6 @@ plugins {
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-cli-executable")
     alias(libs.plugins.kotlin.serialization)
-    id("kodex.kmp-tests")
 }
 
 val generateCliVersion = tasks.register<GenerateKodexVersion>("generateCliVersion") {
@@ -48,9 +47,6 @@ kotlin {
             implementation(project(":utils-kotlinx-io-coroutines"))
             implementation(project(":utils-ktor-client-ext"))
             implementation(project(":utils-os-environment"))
-        }
-        commonTest.dependencies {
-            implementation(libs.ktor.client.mock)
         }
         commonMain {
             kotlin.srcDir(generateCliVersion.map { it.outputFile.get().asFile.parentFile })

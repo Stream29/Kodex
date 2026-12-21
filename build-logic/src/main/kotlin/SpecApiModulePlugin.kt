@@ -5,16 +5,16 @@ class SpecApiModulePlugin : Plugin<Project> {
     override fun apply(target: Project): Unit = with(target) {
         val check = tasks.register("checkSpecApiModule")
         val report = tasks.register("reportSpecApiModule")
-        fun wire(strict: Boolean) {
+        fun wire(strictSpecApi: Boolean) {
             pluginManager.apply(SpecApiPlugin::class.java)
             check.configure {
-                if (strict) dependsOn("checkSpecApiModuleAnalysis")
-                else onlyIf("Existing JVM implementation imports must be migrated before strict enforcement") { false }
+                dependsOn("checkTestBoundaryAnalysis")
+                if (strictSpecApi) dependsOn("checkSpecApiModuleAnalysis")
             }
             report.configure { dependsOn("normalizeSpecApiModuleReport") }
         }
-        pluginManager.withPlugin("org.jetbrains.kotlin.multiplatform") { wire(strict = true) }
-        pluginManager.withPlugin("org.jetbrains.kotlin.jvm") { wire(strict = path !in jvmReportOnlyModules) }
+        pluginManager.withPlugin("org.jetbrains.kotlin.multiplatform") { wire(strictSpecApi = true) }
+        pluginManager.withPlugin("org.jetbrains.kotlin.jvm") { wire(strictSpecApi = path !in jvmReportOnlyModules) }
     }
 }
 

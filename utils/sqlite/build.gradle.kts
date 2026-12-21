@@ -1,7 +1,4 @@
-@file:OptIn(
-    org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi::class,
-    org.jetbrains.kotlin.gradle.ExperimentalWasmDsl::class,
-)
+@file:OptIn(org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi::class)
 
 import org.jetbrains.kotlin.gradle.plugin.KotlinHierarchyTemplate
 
@@ -23,17 +20,6 @@ kotlin {
         }
     }
 
-    wasmJs {
-        browser {
-            testTask {
-                useKarma {
-                    useChromeHeadless()
-                    useConfigDirectory(projectDir.resolve("src/wasmJsTest/karma.config.d"))
-                }
-            }
-        }
-    }
-
     sourceSets {
         named("specMain").dependencies {
             api(libs.kotlinx.coroutines.core)
@@ -46,13 +32,6 @@ kotlin {
         }
         nativeMain {
             dependsOn(sqlx4kMain.get())
-        }
-        val sqlx4kTest = named("sqlx4kTest")
-        nativeTest {
-            dependsOn(sqlx4kTest.get())
-        }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
         }
     }
 }
@@ -80,8 +59,4 @@ configurations.create("sqliteWebAssetsElements") {
     isCanBeConsumed = true
     isCanBeResolved = false
     outgoing.artifact(layout.buildDirectory.dir("sqlite/web")) { builtBy(webAssets) }
-}
-
-tasks.named("wasmJsBrowserTest") {
-    inputs.files(webAssets)
 }

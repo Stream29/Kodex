@@ -21,6 +21,5 @@ kotlin {
             implementation(project(":utils-coroutines"))
             implementation(project(":utils-rpc-exception"))
         }
-        commonTest { kotlin.srcDir("src/historyTestFixtures/kotlin") }
     }
 }

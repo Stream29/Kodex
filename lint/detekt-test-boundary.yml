@@ -1,0 +1,69 @@
+processors:
+  active: true
+  exclude:
+    - KtFileCountProcessor
+    - PackageCountProcessor
+    - ClassCountProcessor
+    - FunctionCountProcessor
+    - PropertyCountProcessor
+    - ProjectCyclomaticComplexityProcessor
+    - ProjectCognitiveComplexityProcessor
+    - ProjectLLOCProcessor
+    - ProjectCLOCProcessor
+    - ProjectLOCProcessor
+    - ProjectSLOCProcessor
+
+spec-api:
+  PublicApiOutsideSpec:
+    active: false
+  CrossModuleImplImport:
+    active: false
+  ForbiddenTestBoundary:
+    active: true
+    forbiddenTestModulePrefixes:
+      # Application hosts, executables, and UI renderers.
+      - 'app/cloud-backend/'
+      - 'app/web/'
+      - 'app/web/renderer/'
+      - 'app/web/theme/'
+      - 'app/tui/'
+      - 'app/tui/host/'
+      - 'app/tui/renderer/'
+      - 'app/tui/components/'
+      - 'app/cli/'
+      - 'app/launcher/'
+      # Real database, Redis, and persistence host adapters.
+      - 'agent-core/storage/postgres/'
+      - 'agent-core/turn/redis/'
+      - 'agent-session/postgres/'
+      - 'agent-schedule/postgres/'
+      - 'eventbus/postgres/'
+      - 'scheduler/postgres/'
+      - 'app/backend/persistence/'
+      - 'utils/redis/'
+      # Application wiring, CLI server, RPC adapter, and media host.
+      - 'cli/server/'
+      - 'app/rpc/'
+      - 'app/client-agent/'
+      - 'agent-session/'
+      - 'tool/read-media/'
+      # Component views and widgets.
+      - 'app/component/agent/view/'
+      - 'app/component/application/view/'
+      - 'app/component/composer/view/'
+      - 'app/component/history/view/'
+      - 'app/component/history-index/view/'
+      - 'app/component/path-picker/view/'
+      - 'app/component/schedules/view/'
+      - 'app/component/session-catalog/view/'
+      - 'app/component/settings/view/'
+      - 'app/component/widgets/'
+      # Zero-test ViewModels (only history/viewmodel and application/viewmodel keep pure model suites).
+      - 'app/component/composer/viewmodel/'
+      - 'app/component/history-index/viewmodel/'
+      - 'app/component/path-picker/viewmodel/'
+      - 'app/component/request-user-input/viewmodel/'
+      - 'app/component/runtime-configuration/viewmodel/'
+      - 'app/component/schedules/viewmodel/'
+      - 'app/component/session-catalog/viewmodel/'
+      - 'app/component/settings/viewmodel/'

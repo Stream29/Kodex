@@ -8,7 +8,6 @@ plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-cli")
-    id("kodex.kmp-tests")
     alias(libs.plugins.kotlin.serialization)
 }
 

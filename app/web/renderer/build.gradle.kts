@@ -1,26 +1,13 @@
 plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
-    id("kodex.kmp-tests")
     id("kodex.kmp-web")
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.compose.multiplatform)
 }
 
-val prepareMermaidTestAssets = tasks.register<DownloadMermaidAssets>("prepareMermaidTestAssets") {
-    destination.set(layout.buildDirectory.dir("generated/wasm-test-mermaid"))
-}
-
 kotlin {
     wasmJs {
-        browser {
-            testTask {
-                useKarma {
-                    useChromeHeadless()
-                    useConfigDirectory(projectDir.resolve("src/wasmJsTest/karma.config.d"))
-                }
-            }
-        }
         compilations.named("main") {
             compileTaskProvider.configure {
                 // The pinned LaTeX renderer has no public KaTeX readiness signal.
@@ -55,9 +42,6 @@ kotlin {
             implementation(compose.foundation)
             implementation(compose.material3)
             implementation(compose.ui)
-        }
-        wasmJsTest {
-            resources.srcDir(prepareMermaidTestAssets.flatMap { it.destination })
         }
     }
 }

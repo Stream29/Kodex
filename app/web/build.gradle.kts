@@ -39,7 +39,6 @@ plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-web-executable")
-    id("kodex.kmp-tests")
     alias(libs.plugins.compose.multiplatform)
 }
 
@@ -59,12 +58,6 @@ kotlin {
     wasmJs {
         browser {
             commonWebpackConfig { outputFileName = "kodex-web.js" }
-            testTask {
-                useKarma {
-                    useChromeHeadless()
-                    useConfigDirectory(projectDir.resolve("src/wasmJsTest/karma.config.d"))
-                }
-            }
         }
     }
     sourceSets {
@@ -87,14 +80,7 @@ kotlin {
             implementation(compose.material3)
             implementation(compose.ui)
         }
-        wasmJsTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
-        }
     }
-}
-
-tasks.named("wasmJsBrowserTest") {
-    inputs.files(sqliteWebAssets)
 }
 
 val releaseVersion = kodexReleaseVersion

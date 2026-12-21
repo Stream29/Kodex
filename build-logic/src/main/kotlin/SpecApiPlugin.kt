@@ -71,28 +71,43 @@ class SpecApiPlugin : Plugin<Project> {
             val paths = sources.elements.map { locations ->
                 locations.map { it.asFile.relativeTo(settingsDir.asFile).invariantSeparatorsPath }.sorted()
             }
+            val testSources = objects.fileCollection()
+            val testPaths = testSources.elements.map { locations ->
+                locations.map { it.asFile.relativeTo(settingsDir.asFile).invariantSeparatorsPath }.distinct().sorted()
+            }
+            fun Detekt.configureCommon(taskName: String, sourceFiles: ConfigurableFileCollection, pathInputName: String, pathInput: Provider<List<String>>) {
+                detektClasspath.setFrom(cli)
+                pluginClasspath.setFrom(rules)
+                inputs.property("specApiRuleLoading", "content-addressed-v1")
+                inputs.property(pathInputName, pathInput)
+                setSource(sourceFiles)
+                parallel.set(providers.gradleProperty("specApiParallel").map(String::toBoolean).orElse(false))
+                basePath.set(settingsDir.asFile.absolutePath)
+                reports {
+                    checkstyle.required.set(false)
+                    checkstyle.outputLocation.set(layout.buildDirectory.file("reports/spec-api/$taskName.xml"))
+                    html.required.set(false)
+                    html.outputLocation.set(layout.buildDirectory.file("reports/spec-api/$taskName.html"))
+                    markdown.required.set(false)
+                    markdown.outputLocation.set(layout.buildDirectory.file("reports/spec-api/$taskName.md"))
+                    sarif.required.set(true)
+                    sarif.outputLocation.set(layout.buildDirectory.file("reports/spec-api/$taskName.sarif"))
+                }
+            }
             val report = listOf("checkSpecApiModuleAnalysis", "reportSpecApiModuleAnalysis").map { name ->
                 tasks.register(name, Detekt::class.java) {
-                    detektClasspath.setFrom(cli)
-                    pluginClasspath.setFrom(rules)
-                    inputs.property("specApiRuleLoading", "content-addressed-v1")
-                    inputs.property("specApiSourcePaths", paths)
-                    setSource(sources)
+                    configureCommon(name, sources, "specApiSourcePaths", paths)
                     ignoreFailures.set(name.startsWith("report"))
-                    parallel.set(providers.gradleProperty("specApiParallel").map(String::toBoolean).orElse(false))
-                    basePath.set(settingsDir.asFile.absolutePath)
-                    reports {
-                        checkstyle.required.set(false)
-                        checkstyle.outputLocation.set(layout.buildDirectory.file("reports/spec-api/$name.xml"))
-                        html.required.set(false)
-                        html.outputLocation.set(layout.buildDirectory.file("reports/spec-api/$name.html"))
-                        markdown.required.set(false)
-                        markdown.outputLocation.set(layout.buildDirectory.file("reports/spec-api/$name.md"))
-                        sarif.required.set(true)
-                        sarif.outputLocation.set(layout.buildDirectory.file("reports/spec-api/$name.sarif"))
-                    }
                 }
             }.last()
+            tasks.register("checkTestBoundaryAnalysis", Detekt::class.java) {
+                configureCommon("checkTestBoundaryAnalysis", testSources, "testBoundarySourcePaths", testPaths)
+                config.setFrom(settingsDir.file("lint/detekt-test-boundary.yml"))
+                disableDefaultRuleSets.set(true)
+                allRules.set(false)
+                failOnSeverity.set(FailOnSeverity.Warning)
+                ignoreFailures.set(false)
+            }
             tasks.register("normalizeSpecApiModuleReport", NormalizeSpecApiReport::class.java) {
                 sourceFiles.from(sources)
                 rawReport.from(report.flatMap { it.reports.sarif.outputLocation })
@@ -105,6 +120,25 @@ class SpecApiPlugin : Plugin<Project> {
                     target.compilations.findByName("main")?.allKotlinSourceSets.orEmpty()
                 }.distinct().filter { it.name != "specMain" }
                 main.map { it.allKotlinSources }
+            })
+            testSources.from(
+                objects.fileTree().from(layout.projectDirectory.dir("src")).matching {
+                    include("test/**/*.kt", "*Test/**/*.kt")
+                },
+            )
+            testSources.from(providers.provider {
+                val targets = multiplatform?.targets ?: listOf(checkNotNull(jvm).target)
+                val testSourceSets = buildList {
+                    targets.forEach { target ->
+                        target.compilations
+                            .filter { it.name != "main" }
+                            .forEach { compilation -> addAll(compilation.allKotlinSourceSets) }
+                    }
+                    if (multiplatform != null) {
+                        addAll(multiplatform.sourceSets.filter { it.name == "test" || it.name.endsWith("Test") })
+                    }
+                }.distinct().filter { it.name != "main" && !it.name.endsWith("Main") }
+                testSourceSets.map { it.allKotlinSources }
             })
         }
     }

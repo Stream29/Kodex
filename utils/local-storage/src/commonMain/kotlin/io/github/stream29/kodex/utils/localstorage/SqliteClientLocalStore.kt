@@ -110,22 +110,6 @@ public actual fun openClientLocalStore(location: ClientLocalStoreLocation): Clie
     )
 }
 
-internal fun openClientLocalStoreForTest(
-    location: SqliteLocation,
-    flushOnPageHide: Boolean = location is SqliteLocation.Persistent,
-): SqliteClientLocalStore = SqliteClientLocalStore(
-    openSqliteDatabase(
-        SqliteOpenConfig(
-            location = location,
-            schema = ClientLocalStoreSchema,
-            durability = SqliteDurabilityPolicy.Full,
-            recovery = SqliteRecoveryPolicy.Strict,
-            incrementalVacuum = false,
-            flushOnPageHide = flushOnPageHide,
-        ),
-    ),
-)
-
 internal class SqliteClientLocalStore(
     private val database: SqliteDatabase,
 ) : ClientLocalStore {

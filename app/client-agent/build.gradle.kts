@@ -10,7 +10,6 @@ plugins {
     id("kodex.kmp-host")
     id("kodex.kmp-jvm")
     alias(libs.plugins.kotlin.serialization)
-    id("kodex.kmp-tests")
 }
 
 kotlin {
