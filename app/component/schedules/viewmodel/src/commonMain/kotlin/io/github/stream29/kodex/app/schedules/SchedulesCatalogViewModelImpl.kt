@@ -30,9 +30,8 @@ private class SchedulesCatalogViewModelImpl(
     private val mutableState = MutableStateFlow(SchedulesCatalogState())
     override val state = mutableState.asStateFlow()
     private var collapsedSessions: Set<AgentId> = initialFolds?.collapsedSessions.orEmpty()
-    private var foldsTouchedByUser: Boolean = false
-    private val mutableLocalFoldsPersistence = MutableStateFlow<SchedulesCatalogManualFolds?>(null)
-    override val localFoldsPersistence = mutableLocalFoldsPersistence.asStateFlow()
+    private val manualFolds = createManualFoldPersistence<SchedulesCatalogManualFolds>()
+    override val localFoldsPersistence = manualFolds.persistence
     private val slot = observeQuery(
         commands, mutableState.subscriptionCount.map { if (it > 0) Unit else null }, port.changes,
         onFailure = { _, failure ->
@@ -71,24 +70,25 @@ private class SchedulesCatalogViewModelImpl(
     override fun toggleSession(rootAgentId: AgentId) {
         val target = member(rootAgentId) ?: return
         val nextExpanded = !target.expanded
-        foldsTouchedByUser = true
-        collapsedSessions = if (nextExpanded) collapsedSessions - rootAgentId else collapsedSessions + rootAgentId
-        val collapsed = collapsedSessions
-        mutableState.update { state ->
-            state.copy(groups = state.groups.map { env ->
-                env.copy(directories = env.directories.map { dir ->
-                    dir.copy(sessions = dir.sessions.map {
-                        if (it.rootAgentId == rootAgentId) it.copy(expanded = it.rootAgentId !in collapsed) else it
+        manualFolds.recordManualEdit {
+            val collapsed = if (nextExpanded) collapsedSessions - rootAgentId else collapsedSessions + rootAgentId
+            collapsedSessions = collapsed
+            mutableState.update { state ->
+                state.copy(groups = state.groups.map { env ->
+                    env.copy(directories = env.directories.map { dir ->
+                        dir.copy(sessions = dir.sessions.map {
+                            if (it.rootAgentId == rootAgentId) it.copy(expanded = it.rootAgentId !in collapsed) else it
+                        })
                     })
                 })
-            })
+            }
+            SchedulesCatalogManualFolds(collapsed)
         }
-        mutableLocalFoldsPersistence.value = SchedulesCatalogManualFolds(collapsed)
     }
 
     override fun restoreManualFolds(folds: SchedulesCatalogManualFolds, onlyIfUntouched: Boolean) {
         if (!owner.isActive) return
-        if (onlyIfUntouched && foldsTouchedByUser) return
+        if (!manualFolds.canRestore(onlyIfUntouched)) return
         collapsedSessions = folds.collapsedSessions
         val collapsed = collapsedSessions
         mutableState.update { current ->

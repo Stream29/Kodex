@@ -920,7 +920,7 @@ public class ResponsesLlmProvider(
                 ResponsesCompactionMode.Disabled -> error("Context compaction is disabled for '${runner.providerConfig.providerId}'.")
                 is ResponsesCompactionMode.LocalSummary -> {
                     buildPlaintextSummaryCompaction(
-                        host, storage, headIndex, frontier, runner, target, retained,
+                        host, storage, headIndex, frontier, runner, target, retained, trigger,
                         summaryModelOverride = mode.summaryModel,
                     )
                 }
@@ -954,7 +954,7 @@ public class ResponsesLlmProvider(
                             throw failure
                         }
                         onHealedEncryptedCompaction()
-                        buildPlaintextSummaryCompaction(host, storage, headIndex, frontier, runner, target, retained)
+                        buildPlaintextSummaryCompaction(host, storage, headIndex, frontier, runner, target, retained, trigger)
                     }
                 }
             }
@@ -974,6 +974,7 @@ public class ResponsesLlmProvider(
         runner: AgentRunnerSettings.Responses,
         target: ProviderExecutionTarget,
         retained: List<CompactionRetainedItem>,
+        trigger: CompactionTrigger,
         summaryModelOverride: OpenAiModelId? = (target.compactionMode as? ResponsesCompactionMode.LocalSummary)?.summaryModel,
     ): CompactionPoint.Summary {
         val history = readPlaintextCommitsForHandoff(storage, headIndex, frontier.revertClock)
@@ -993,13 +994,32 @@ public class ResponsesLlmProvider(
             model,
             summary = true,
         ) else projectPlaintextHistoryForCompaction(history, storage.agentId, frontier.revertClock.value)
+        val maxTransientRetries = when (trigger) {
+            CompactionTrigger.Manual -> 1
+            CompactionTrigger.Auto -> 0
+        }
         host.requireActiveTurn()
         return CompactionPoint.Summary(
             requestLocalCompactionSummary(
-                client,
-                target.target,
-                model, input, effort,
+                client = client,
+                target = target.target,
+                model = model,
+                historyInput = input,
+                reasoningEffort = effort,
                 budget = budget,
+                maxTransientRetries = maxTransientRetries,
+                clock = clock,
+                retryDelay = retryDelay,
+                beforeAttempt = {
+                    host.requireActiveTurn()
+                    val actual = host.currentFrontier()
+                    if (actual.revertClock != frontier.revertClock) {
+                        throw RevertClockMismatchException(frontier.revertClock, actual.revertClock)
+                    }
+                    if (actual != frontier) {
+                        throw MainTrackFrontierMismatchException(frontier.turnClock, frontier.mainTrackIndex, actual)
+                    }
+                },
             ),
             retained,
         )
@@ -1121,7 +1141,7 @@ private class ResponsesRetriesExhausted(
     override val operationId: Long? get() = lastResponseFailure.operationId
 }
 
-private fun ResponsesStreamEvent.otherModerationDiagnostic(): OpenAiFailureDiagnostic? {
+internal fun ResponsesStreamEvent.otherModerationDiagnostic(): OpenAiFailureDiagnostic? {
     val payload = (this as? ResponsesStreamEvent.Other)?.payload as? JsonObject ?: return null
     val error = payload["error"] as? JsonObject
     fun field(name: String): String? = ((error?.get(name) ?: payload[name]) as? JsonPrimitive)?.contentOrNull

@@ -1086,6 +1086,7 @@ private class ComposedRuntime(
                 }
                 if (committedIndex != null) {
                     logger.warn { "Compaction ${command.commandId} committed at $committedIndex despite a subsequent error." }
+                    republishRecoveredHead()
                 } else {
                     val committing = expected != null
                     if (committing && failure !is MainTrackFrontierMismatchException) {

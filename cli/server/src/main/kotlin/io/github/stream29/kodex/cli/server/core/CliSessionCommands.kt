@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.cli.server.core
 
+import io.github.stream29.kodex.agentsession.contract.normalizeSingleLineAgentName
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.cli.contract.CliCommandId
@@ -44,14 +45,14 @@ internal fun CliHandlers.registerSessionCommands(backend: CliCoreBackend) {
     command(CliCommandId.SessionRename) { args ->
         args.operands(0)
         val rootId = args.requiredAgentId()
-        val name = args.option("--name")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: cliUsage("Missing or blank --name.")
+        val rawName = args.option("--name") ?: cliUsage("Missing required --name.")
+        val name = normalizeSingleLineAgentName(rawName) ?: cliUsage("Name must be non-blank single-line text.")
         executeSessionAgentEnvelope(initialRootAgentId = rootId, initialPhase = "rename") {
             if (!backend.isRootAgent(rootId)) throw CliOperationRejected("target_not_found", "The target does not exist.")
-            backend.renameSession(rootId, name)
+            val writtenName = backend.renameSession(rootId, name)
             buildJsonObject {
                 put("root_agent_id", rootId.value)
-                put("name", name)
+                put("name", writtenName)
             }
         }
     }

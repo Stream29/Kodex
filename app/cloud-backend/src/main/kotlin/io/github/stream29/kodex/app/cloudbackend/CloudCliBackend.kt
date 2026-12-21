@@ -188,7 +188,7 @@ internal class CloudCliBackend(
     override suspend fun isRootAgent(agentId: AgentId) = sessions.isRootAgent(agentId)
     override suspend fun spawnSession(request: SessionSpawnRequest) =
         globalMarkerOutcome { sessions.spawnSession(request) }
-    override suspend fun renameSession(rootAgentId: AgentId, name: String) = sessions.renameSession(rootAgentId, name)
+    override suspend fun renameSession(rootAgentId: AgentId, name: String): String = sessions.renameSession(rootAgentId, name)
     override suspend fun archiveSession(rootAgentId: AgentId) =
         globalMarkerOutcome { sessions.archiveSession(rootAgentId) }
     override suspend fun unarchiveSession(rootAgentId: AgentId) =
@@ -200,7 +200,7 @@ internal class CloudCliBackend(
         repository.getAgentStorage(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
 
     override suspend fun listAgents(query: AgentCatalogQuery) = sessions.listAgents(query)
-    override suspend fun renameAgent(agentId: AgentId, name: String) = sessions.renameAgent(agentId, name)
+    override suspend fun renameAgent(agentId: AgentId, name: String): String = sessions.renameAgent(agentId, name)
     override suspend fun readAgentCommits(
         agentId: AgentId, types: Set<CommitType>, from: Long, to: Long?,
         first: Int?, last: Int?, expectedEpoch: RevertClock?,

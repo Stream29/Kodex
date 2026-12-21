@@ -65,7 +65,6 @@ internal interface SessionBindingActions {
     suspend fun forkHistory(untilExclusive: Long, selectedCacheNonce: Long): AgentId
     suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult
     suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedEpoch: RevertClock, resume: Boolean): ReconfigureAgentExecutionResult
-    suspend fun renameAgent(name: String)
 }
 
 internal data class TerminalSnapshot(
@@ -83,7 +82,6 @@ internal class RpcSessionBinding private constructor(
     internal val controls: StateFlow<ControlsSnapshot>,
     private val owner: Job,
     private val actions: SessionBindingActions,
-    private val onAgentRenamed: (String) -> Unit,
     private val invalidate: (Throwable) -> Unit,
 ) {
     private val core = agent.core
@@ -173,11 +171,8 @@ internal class RpcSessionBinding private constructor(
         }
     }
 
-    suspend fun renameAgent(name: String): Unit =
-        command {
-            actions.renameAgent(name)
-            onAgentRenamed(name)
-        }
+    suspend fun renameAgent(action: suspend () -> Unit): Unit =
+        command(requiresCore = false) { action() }
     suspend fun forkHistory(untilExclusive: Long, selectedCacheNonce: Long): AgentId =
         command { actions.forkHistory(untilExclusive, selectedCacheNonce) }
     suspend fun readCreatedAt(): Instant? =
@@ -195,7 +190,6 @@ internal class RpcSessionBinding private constructor(
             agentId: AgentId,
             invalidate: (Throwable) -> Unit,
             reconnectNotifications: RpcReconnectNotifications = RpcReconnectNotifications(),
-            onAgentRenamed: (String) -> Unit = {},
         ): RpcSessionBinding {
             val owner = requireNotNull(scope.coroutineContext[Job])
             val terminalOwner = Job(owner)
@@ -263,7 +257,6 @@ internal class RpcSessionBinding private constructor(
                     )
                 override suspend fun applyExecutionIntent(intent: ExecutionConfigurationIntent, expectedEpoch: RevertClock, resume: Boolean) =
                     core.switchExecution(agentId, intent, expectedEpoch, resume, global::validateEnvironmentDirectory)
-                override suspend fun renameAgent(name: String) = runtime.renameAgent(agentId, name)
             }
             return RpcSessionBinding(
                 agentId = agentId,
@@ -277,7 +270,6 @@ internal class RpcSessionBinding private constructor(
                 controls = core.subscriptions.controls,
                 owner = owner,
                 actions = actions,
-                onAgentRenamed = onAgentRenamed,
                 invalidate = invalidate,
             )
         }

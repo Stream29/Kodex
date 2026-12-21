@@ -20,6 +20,7 @@ import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 
@@ -52,6 +53,7 @@ public expect suspend fun <R> withFrontendApplication(
     initialSidebarSeed: SidebarLocalSeed? = null,
     initialWorkspaceSeed: WorkspaceLocalSeed? = null,
     clearLocalBrowserData: (suspend () -> Unit)? = null,
+    onUpgradeRequired: ((Throwable) -> Boolean)? = null,
     render: suspend CoroutineScope.(KodexApplication) -> R,
 ): R
 
@@ -75,6 +77,7 @@ public class FrontendApplicationContext internal constructor(
     private val registerCleanup: (suspend () -> Unit) -> Unit,
 ) {
     internal var onlineWakeups: Flow<Unit> = emptyFlow()
+    internal var upgradeQuiesced: StateFlow<Boolean> = MutableStateFlow(false)
     /** Register each acquired domain binding during assembly, including before a later open fails. */
     public fun onClose(action: suspend () -> Unit): Unit = registerCleanup(action)
 }

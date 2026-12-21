@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentsession
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
+import io.github.stream29.kodex.agentsession.contract.normalizeSingleLineAgentName
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
 import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
@@ -202,25 +203,23 @@ public class SessionOperations(
         return repository.getSessionName(agentId)
     }
 
-    public suspend fun renameAgent(agentId: AgentId, name: String) {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty() || name.any(Char::isISOControl)) {
-            throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, "Agent name must be non-blank single-line text.")
-        }
+    public suspend fun renameAgent(agentId: AgentId, name: String): String {
+        val canonical = normalizeSingleLineAgentName(name)
+            ?: throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, "Agent name must be non-blank single-line text.")
         checkAdmission()
         repository.getAgentRecord(agentId) ?: throw AgentNotFound()
-        repository.renameAgent(agentId, trimmed)
+        repository.renameAgent(agentId, canonical)
+        return canonical
     }
 
-    public suspend fun renameSession(agentId: AgentId, name: String) {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) {
-            throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, "Session name must not be blank.")
-        }
+    public suspend fun renameSession(agentId: AgentId, name: String): String {
+        val canonical = normalizeSingleLineAgentName(name)
+            ?: throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, "Session name must be non-blank single-line text.")
         checkAdmission()
         val record = repository.getAgentRecord(agentId) ?: throw AgentNotFound()
         if (record.parentAgentId != null) throw SessionNotFound()
-        repository.renameSession(agentId, trimmed)
+        repository.renameSession(agentId, canonical)
+        return canonical
     }
 
     public suspend fun deleteSession(rootAgentId: AgentId): Boolean {

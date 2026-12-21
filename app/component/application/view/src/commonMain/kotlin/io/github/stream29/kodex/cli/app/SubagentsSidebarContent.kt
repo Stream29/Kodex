@@ -50,12 +50,12 @@ public actual fun SubagentsSidebarContent(
                                     SessionCatalogRow(id, summary.cwd?.value?.path, summary.environmentId.orEmpty(), null)
                                 })
                             },
-                            manualEnvironmentExpansion = shown.collapsedEnvironments.associateWith { false },
                             idleLimit = shown.idleLimit,
                             hiddenIdleCount = shown.hiddenIdleCount,
                         ),
                         selected = null,
                         environments = environments,
+                        isEnvironmentExpanded = { it !in shown.collapsedEnvironments },
                     )
                     val display = entries.map { row ->
                         if (row is SessionGroupRow.Entry) row.copy(disambiguationSuffix = shown.suffixes[row.agentId].orEmpty()) else row
@@ -91,10 +91,12 @@ public actual fun SubagentsSidebarContent(
             onRetry = viewModel::retry,
             onCollapse = onCollapse,
             current = { row ->
-                viewModel.currentReady(source)?.let { shown ->
-                    row.agentId in shown.groups[row.taskStatus].orEmpty() &&
-                        shown.collapsedEnvironments.none { it.status == row.taskStatus && it.environmentId == row.environmentId }
-                } == true
+                val status = row.taskStatus
+                val shown = viewModel.currentReady(source)
+                status != null &&
+                    shown != null &&
+                    row.agentId in shown.groups[status].orEmpty() &&
+                    TaskEnvironmentKey(status, row.environmentId) !in shown.collapsedEnvironments
             },
         )
     }

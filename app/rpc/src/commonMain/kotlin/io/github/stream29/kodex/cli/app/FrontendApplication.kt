@@ -38,6 +38,7 @@ public actual suspend fun <R> withFrontendApplication(
     initialSidebarSeed: SidebarLocalSeed?,
     initialWorkspaceSeed: WorkspaceLocalSeed?,
     clearLocalBrowserData: (suspend () -> Unit)?,
+    onUpgradeRequired: ((Throwable) -> Boolean)?,
     render: suspend CoroutineScope.(KodexApplication) -> R,
 ): R = assembleFrontendApplication(
     services,
@@ -47,6 +48,7 @@ public actual suspend fun <R> withFrontendApplication(
     initialSidebarSeed,
     initialWorkspaceSeed,
     clearLocalBrowserData,
+    onUpgradeRequired,
     render,
 )
 
@@ -69,10 +71,9 @@ public actual fun httpFrontendServices(
         context.onlineWakeups = onlineWakeups
         val frontendScope = context.scope
         val observer: (BusinessCallException) -> Unit = { error ->
-            when (error.businessErrorCode) {
-                BusinessErrorCode.UNAUTHENTICATED -> context.onAuthExpired(error)
-                BusinessErrorCode.UPGRADE_REQUIRED -> context.reportUnhandledError(error)
-                else -> Unit
+            when {
+                error.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED) -> context.onAuthExpired(error)
+                error.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED) -> context.reportUnhandledError(error)
             }
         }
         val observedClient = client.withFailureObserver(observer)
@@ -165,7 +166,7 @@ private fun frontendSettingsFactory(
             null -> arguments.agent?.let { selected ->
                 RpcSessionSettingsSource(
                     selected as? RpcAgentViewModel ?: error("Unknown frontend Agent view."),
-                    frontendScope, arguments.isAgentPageCurrent, canRenameSession = false,
+                    frontendScope, arguments.isAgentPageCurrent,
                 )
             } ?: UnavailableSessionSettingsDataSource
             else -> error("Unknown frontend Session view.")
@@ -219,6 +220,7 @@ private suspend fun <R> assembleFrontendApplication(
     initialSidebarSeed: SidebarLocalSeed?,
     initialWorkspaceSeed: WorkspaceLocalSeed?,
     clearLocalBrowserData: (suspend () -> Unit)?,
+    onUpgradeRequired: ((Throwable) -> Boolean)?,
     render: suspend CoroutineScope.(KodexApplication) -> R,
 ): R = coroutineScope {
     val owner = SupervisorJob(coroutineContext[Job])
@@ -226,6 +228,7 @@ private suspend fun <R> assembleFrontendApplication(
     var application: ApplicationViewModel? = null
     var failure: Throwable? = null
     val authenticationExpired = MutableStateFlow<String?>(null)
+    val upgradeQuiesced = MutableStateFlow(false)
     val onAuthExpired: (Throwable) -> Unit = { error ->
         authenticationExpired.compareAndSet(null, error.diagnostic())
     }
@@ -233,12 +236,16 @@ private suspend fun <R> assembleFrontendApplication(
     val toasts = FrontendToastHost(frontendScope)
     val unhandledErrors = MutableSharedFlow<String?>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     val reportUnhandledError: (Throwable) -> Unit = { error ->
-        if (error.businessErrorCode == BusinessErrorCode.UPGRADE_REQUIRED) {
-            // Fail the shared owner once, including during bootstrap. Both hosts unwind before prompting.
-            owner.completeExceptionally(error)
-        } else if (error.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) {
+        if (error.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED)) {
+            if (upgradeQuiesced.value || onUpgradeRequired?.invoke(error) == true) {
+                upgradeQuiesced.value = true
+            } else {
+                // Fail the shared owner once, including during bootstrap. Both hosts unwind before prompting.
+                owner.completeExceptionally(error)
+            }
+        } else if (error.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED)) {
             onAuthExpired(error)
-        } else if (error !is CancellationException && authenticationExpired.value == null && owner.isActive) {
+        } else if (error !is CancellationException && authenticationExpired.value == null && !upgradeQuiesced.value && owner.isActive) {
             ApplicationLogger.error(error) { "Application operation failed." }
             if (error !is AgentTimelineControlRejected) {
                 val detail = error.diagnostic()
@@ -251,7 +258,7 @@ private suspend fun <R> assembleFrontendApplication(
         reportUnhandledError(error)
     })
     try {
-        val binding = services.open(FrontendApplicationContext(
+        val context = FrontendApplicationContext(
             scope = supervisedScope,
             workingDirectory = cwd,
             applicationWidth = applicationWidth,
@@ -267,7 +274,10 @@ private suspend fun <R> assembleFrontendApplication(
             },
             onSubscriptionRecovered = {},
             registerCleanup = { cleanupActions.add(it) },
-        ))
+        ).apply {
+            this.upgradeQuiesced = upgradeQuiesced.asStateFlow()
+        }
+        val binding = services.open(context)
         lateinit var root: ApplicationViewModel
         root = createApplicationViewModel(
             binding.sessions, binding.newSession, binding.settings { root }, binding.login, binding.directoryPicker,

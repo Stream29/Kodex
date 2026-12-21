@@ -6,15 +6,23 @@ import io.github.oshai.kotlinlogging.KLogger
 import io.github.stream29.kodex.auth.loadPemKeyStore
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.OutgoingContent
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.application.Hook
+import io.ktor.server.application.PipelineCall
+import io.ktor.server.application.createRouteScopedPlugin
 import io.ktor.server.engine.connector
 import io.ktor.server.engine.sslConnector
 import io.ktor.server.jetty.jakarta.JettyApplicationCall
 import io.ktor.server.jetty.jakarta.JettyApplicationEngineBase
 import io.ktor.server.plugins.callid.callId
+import io.ktor.server.response.ApplicationSendPipeline
+import io.ktor.server.response.respond
 import io.ktor.server.routing.RoutingCall
 import io.ktor.server.routing.RoutingPipelineCall
 import io.ktor.util.AttributeKey
+import io.ktor.util.pipeline.PipelineContext
 import io.ktor.utils.io.InternalAPI
 import io.ktor.utils.io.ReaderJob
 import kotlinx.coroutines.CancellationException
@@ -24,6 +32,7 @@ import org.eclipse.jetty.http.MetaData
 import org.eclipse.jetty.http.HttpVersion
 import org.eclipse.jetty.http2.server.AbstractHTTP2ServerConnectionFactory
 import org.eclipse.jetty.io.AbstractEndPoint
+import org.eclipse.jetty.io.EofException
 import org.eclipse.jetty.io.WindowRateControl
 import org.eclipse.jetty.server.HttpStream
 import org.eclipse.jetty.server.Request
@@ -202,6 +211,9 @@ internal fun ApplicationCall.isDisconnectedRead(failure: Throwable): Boolean =
     peerClosed() && (failure.isClosedBusinessTransport() ||
         failure.businessFailureCauses().any { it is io.ktor.util.cio.ChannelReadException })
 
+internal fun ApplicationCall.isConfirmedRequestReadDisconnect(failure: Throwable): Boolean =
+    isDisconnectedRead(failure) || failure.businessFailureCauses().any { it is EofException }
+
 internal fun ApplicationCall.observeJettyWriteFailure(observe: (Throwable) -> Unit) {
     jettyRequestOrNull()?.addHttpStreamWrapper { stream ->
         object : HttpStream.Wrapper(stream) {
@@ -284,6 +296,66 @@ internal suspend fun ApplicationCall.respondPureWrite(
         logTransportInterruption(failure)
         if (committed) return false
         throw pureResponseWriteDisconnect(failure)
+    }
+}
+
+private val PureResponseWriteScopeKey = AttributeKey<PureResponseWriteScope>("PureResponseWriteScope")
+
+private class PureResponseWriteScope(
+    val routeLabel: String,
+    val expectedStatus: HttpStatusCode,
+    val logger: KLogger,
+)
+
+private object PureResponseWriteHook : Hook<suspend PipelineContext<Any, PipelineCall>.(Any) -> Unit> {
+    override fun install(
+        pipeline: ApplicationCallPipeline,
+        handler: suspend PipelineContext<Any, PipelineCall>.(Any) -> Unit,
+    ) {
+        pipeline.sendPipeline.intercept(ApplicationSendPipeline.After, handler)
+    }
+}
+
+internal val PureResponseWritePlugin = createRouteScopedPlugin("PureResponseWrite") {
+    on(PureResponseWriteHook) { subject ->
+        val scope = context.attributes.getOrNull(PureResponseWriteScopeKey) ?: return@on
+        if (subject !is OutgoingContent) return@on
+        context.attributes.remove(PureResponseWriteScopeKey)
+        val status = subject.status ?: context.response.status() ?: scope.expectedStatus
+        val completed = context.respondPureWrite(
+            routeLabel = scope.routeLabel,
+            status = status,
+            logger = scope.logger,
+        ) {
+            proceed()
+        }
+        if (!completed) finish()
+    }
+}
+
+internal suspend fun ApplicationCall.withPureResponseWriteScope(
+    routeLabel: String,
+    status: HttpStatusCode,
+    logger: KLogger,
+    block: suspend () -> Unit,
+) {
+    attributes.remove(PureResponseWriteScopeKey)
+    attributes.put(PureResponseWriteScopeKey, PureResponseWriteScope(routeLabel, status, logger))
+    try {
+        block()
+    } finally {
+        attributes.remove(PureResponseWriteScopeKey)
+    }
+}
+
+internal suspend inline fun <reified T : Any> ApplicationCall.respondWithPureWrite(
+    routeLabel: String,
+    status: HttpStatusCode,
+    logger: KLogger,
+    payload: T,
+) {
+    withPureResponseWriteScope(routeLabel, status, logger) {
+        respond(status, payload)
     }
 }
 

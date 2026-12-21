@@ -6,6 +6,10 @@ const SHELL_SCHEMA_VERSION = 1;
 const MAX_MANIFEST_BYTES = 262_144;
 const MAX_INDEX_HTML_BYTES = 262_144;
 const CLIENT_QUERY_TIMEOUT_MS = 1_500;
+const MANIFEST_FETCH_TIMEOUT_MS = 8_000;
+const HTML_FETCH_TIMEOUT_MS = 8_000;
+const ASSET_FETCH_TIMEOUT_MS = 15_000;
+const STAGE_ASSET_CONCURRENCY = 4;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 
 const scopeUrl = new URL("./", self.registration?.scope || self.location.href);
@@ -21,17 +25,92 @@ const snapshotMetaKey = (release) => `${SNAPSHOT_PREFIX}${release}/meta`;
 const snapshotHtmlKey = (release) => `${SNAPSHOT_PREFIX}${release}/index.html`;
 
 // In-memory coordination only; persisted CacheStorage entries are the sole commit authority.
-let writeChain = Promise.resolve();
-let activeStagingRelease = null;
+// pointerChain serializes only short critical sections: CURRENT_KEY read/write/delete,
+// monotonic pointerEpoch bumps, snapshot metadata writes, and non-reentrant GC sweeps.
+let pointerChain = Promise.resolve();
+let pointerEpoch = 0;
+const activeStagingReleases = new Map(); // release -> refCount
+const inFlightStages = new Map(); // `${release}:${"u"|"f"}` -> Promise
+const inFlightFetches = new Map(); // canonicalUrl -> Promise<boolean>
+const activeAssetWriteUrls = new Map(); // canonicalUrl -> refCount (protects in-flight downloads & write-backs from GC)
 const clientReleaseMap = new Map(); // clientId -> release
-const inFlightUrls = new Set();
 const repairedKeyBudget = new Set(); // `${release}:${url}` capped at 1 active repair per key
 const forceReloadUrls = new Set(); // damaged/invalidated keys forced through cache: "reload" on next recovery fetch
 
-function serializeWrite(task) {
-    const next = writeChain.then(task, task);
-    writeChain = next.catch(() => {});
+function serializePointerWrite(task) {
+    const next = pointerChain.then(task, task);
+    pointerChain = next.catch(() => {});
     return next;
+}
+
+function retainStagingRelease(release) {
+    activeStagingReleases.set(release, (activeStagingReleases.get(release) || 0) + 1);
+}
+
+function releaseStagingRelease(release) {
+    const next = (activeStagingReleases.get(release) || 0) - 1;
+    if (next <= 0) activeStagingReleases.delete(release);
+    else activeStagingReleases.set(release, next);
+}
+
+function retainAssetWriteUrl(canonicalUrl) {
+    activeAssetWriteUrls.set(canonicalUrl, (activeAssetWriteUrls.get(canonicalUrl) || 0) + 1);
+}
+
+function releaseAssetWriteUrl(canonicalUrl) {
+    const next = (activeAssetWriteUrls.get(canonicalUrl) || 0) - 1;
+    if (next <= 0) activeAssetWriteUrls.delete(canonicalUrl);
+    else activeAssetWriteUrls.set(canonicalUrl, next);
+}
+
+async function withFetchTimeout(timeoutMs, fn) {
+    if (typeof AbortSignal?.timeout === "function") {
+        return await fn(AbortSignal.timeout(timeoutMs));
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        return await fn(controller.signal);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function runWithConcurrency(items, limit, worker) {
+    const results = new Array(items.length);
+    if (items.length === 0) return results;
+    let nextIndex = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+        while (nextIndex < items.length) {
+            const index = nextIndex++;
+            results[index] = await worker(items[index], index);
+        }
+    });
+    await Promise.all(workers);
+    return results;
+}
+
+async function writeCurrentPointerLocked(metaCache, release) {
+    await metaCache.put(
+        CURRENT_KEY,
+        freshJsonResponse({ schema: SHELL_SCHEMA_VERSION, release }),
+    );
+    pointerEpoch++;
+}
+
+async function deleteCurrentPointerLocked(metaCache) {
+    const deleted = await metaCache.delete(CURRENT_KEY);
+    pointerEpoch++;
+    return deleted;
+}
+
+function computePointerSafe(current, currentDocRelease, { revoked = false, noCacheOrCurrent = false } = {}) {
+    const validDocRelease = typeof currentDocRelease === "string" && HEX64_RE.test(currentDocRelease)
+        ? currentDocRelease : null;
+    if (validDocRelease) {
+        return current == null || (HEX64_RE.test(current) && current !== validDocRelease);
+    }
+    return noCacheOrCurrent || revoked === true;
 }
 
 function hasWebCrypto() {
@@ -247,45 +326,51 @@ async function readBoundedBytes(response, maxBytes) {
 async function fetchFreshManifest() {
     if (!hasWebCrypto()) return null;
     const manifestUrl = new URL("asset-manifest.json", scopeHref).href;
-    const response = await fetch(manifestUrl, {
-        method: "GET",
-        mode: "same-origin",
-        credentials: "omit",
-        cache: "no-store",
-        redirect: "error",
-        referrerPolicy: "strict-origin",
-        headers: { "Accept": "application/json" },
+    return await withFetchTimeout(MANIFEST_FETCH_TIMEOUT_MS, async (signal) => {
+        const response = await fetch(manifestUrl, {
+            method: "GET",
+            mode: "same-origin",
+            credentials: "omit",
+            cache: "no-store",
+            redirect: "error",
+            referrerPolicy: "strict-origin",
+            headers: { "Accept": "application/json" },
+            signal,
+        });
+        if (!response.ok || response.status !== 200 || response.redirected || response.type === "opaque") {
+            return null;
+        }
+        const bytes = await readBoundedBytes(response, MAX_MANIFEST_BYTES);
+        const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+        return validateManifestRecord(parsed, { requireIndexSha: true });
     });
-    if (!response.ok || response.status !== 200 || response.redirected || response.type === "opaque") {
-        return null;
-    }
-    const bytes = await readBoundedBytes(response, MAX_MANIFEST_BYTES);
-    const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    return validateManifestRecord(parsed, { requireIndexSha: true });
 }
 
 async function fetchVerifiedIndexHtml(expectedRelease, expectedIndexSha256) {
     if (!hasWebCrypto()) return null;
     const indexUrl = new URL("./", scopeHref).href;
-    const response = await fetch(indexUrl, {
-        method: "GET",
-        mode: "same-origin",
-        credentials: "omit",
-        cache: "no-store",
-        redirect: "error",
-        referrerPolicy: "strict-origin",
-        headers: { "Accept": "text/html" },
+    return await withFetchTimeout(HTML_FETCH_TIMEOUT_MS, async (signal) => {
+        const response = await fetch(indexUrl, {
+            method: "GET",
+            mode: "same-origin",
+            credentials: "omit",
+            cache: "no-store",
+            redirect: "error",
+            referrerPolicy: "strict-origin",
+            headers: { "Accept": "text/html" },
+            signal,
+        });
+        if (!response.ok || response.status !== 200 || response.redirected || response.type === "opaque") {
+            return null;
+        }
+        if (!mimeMatches(response, "text/html")) return null;
+        const htmlBytes = await readBoundedBytes(response, MAX_INDEX_HTML_BYTES);
+        const actualSha = await sha256Hex(htmlBytes);
+        if (actualSha !== expectedIndexSha256) return null;
+        const htmlText = new TextDecoder("utf-8", { fatal: true }).decode(htmlBytes);
+        if (extractEmbeddedManifestRelease(htmlText) !== expectedRelease) return null;
+        return htmlBytes;
     });
-    if (!response.ok || response.status !== 200 || response.redirected || response.type === "opaque") {
-        return null;
-    }
-    if (!mimeMatches(response, "text/html")) return null;
-    const htmlBytes = await readBoundedBytes(response, MAX_INDEX_HTML_BYTES);
-    const actualSha = await sha256Hex(htmlBytes);
-    if (actualSha !== expectedIndexSha256) return null;
-    const htmlText = new TextDecoder("utf-8", { fatal: true }).decode(htmlBytes);
-    if (extractEmbeddedManifestRelease(htmlText) !== expectedRelease) return null;
-    return htmlBytes;
 }
 
 function freshJsonResponse(payload) {
@@ -409,7 +494,9 @@ async function findAssetInSnapshots(canonicalUrl) {
     const current = await readCurrentRelease(metaCache);
     const ordered = [];
     if (current) ordered.push(current);
-    if (activeStagingRelease && activeStagingRelease !== current) ordered.push(activeStagingRelease);
+    for (const stagingRelease of activeStagingReleases.keys()) {
+        if (!ordered.includes(stagingRelease)) ordered.push(stagingRelease);
+    }
     for (const r of await listSnapshotReleases(metaCache)) {
         if (!ordered.includes(r)) ordered.push(r);
     }
@@ -486,16 +573,8 @@ async function queryClientRelease(client) {
     });
 }
 
-async function runMarkAndSweepGc(extraPinnedReleases = []) {
-    const opened = await openShellCachesIfExist();
-    if (!opened) return { skipped: true };
-    const { metaCache, objCache } = opened;
-    const pinnedReleases = new Set(extraPinnedReleases.filter((r) => typeof r === "string" && HEX64_RE.test(r)));
-
-    const current = await readCurrentRelease(metaCache);
-    if (current) pinnedReleases.add(current);
-    if (activeStagingRelease) pinnedReleases.add(activeStagingRelease);
-
+async function collectGcClientSnapshot() {
+    const knownIdsBeforeMatch = new Set(clientReleaseMap.keys());
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     const liveClients = windows.filter((client) => {
         if (!clientIsInScope(client)) return false;
@@ -505,16 +584,10 @@ async function runMarkAndSweepGc(extraPinnedReleases = []) {
         return clientReleaseMap.has(client.id) || !url.search || url.search === "?kodex-recover=1";
     });
     const liveIds = new Set(liveClients.map((c) => c.id));
-    for (const id of [...clientReleaseMap.keys()]) {
-        if (!liveIds.has(id)) clientReleaseMap.delete(id);
-    }
+    const discoveredReleases = new Map();
 
     let retainAllConservatively = false;
-    const unknown = liveClients.filter((client) => {
-        const known = clientReleaseMap.get(client.id);
-        if (known) pinnedReleases.add(known);
-        return !known;
-    });
+    const unknown = liveClients.filter((client) => !clientReleaseMap.has(client.id));
     const replies = await Promise.all(unknown.map(async (client) => ({
         id: client.id,
         reply: await queryClientRelease(client),
@@ -522,13 +595,9 @@ async function runMarkAndSweepGc(extraPinnedReleases = []) {
     let controlledIds;
     for (const { id, reply } of replies) {
         if (!reply.timedOut && reply.release) {
-            clientReleaseMap.set(id, reply.release);
-            pinnedReleases.add(reply.release);
+            discoveredReleases.set(id, reply.release);
         } else if (reply.timedOut) {
-            const known = clientReleaseMap.get(id);
-            if (known) {
-                pinnedReleases.add(known);
-            } else {
+            if (!clientReleaseMap.has(id)) {
                 controlledIds ??= new Set((await self.clients.matchAll({ type: "window" })).map((client) => client.id));
                 // Conservative retention: never evict objects a frozen/unresponsive client may still need.
                 if (controlledIds.has(id)) retainAllConservatively = true;
@@ -536,12 +605,69 @@ async function runMarkAndSweepGc(extraPinnedReleases = []) {
         }
     }
 
+    return {
+        knownIdsBeforeMatch,
+        liveIds,
+        discoveredReleases,
+        retainAllConservatively,
+    };
+}
+
+async function runGcSweepLocked(snapshot, extraPinnedReleases = []) {
+    const opened = await openShellCachesIfExist();
+    if (!opened) return { skipped: true };
+    const { metaCache, objCache } = opened;
+    const pinnedReleases = new Set(extraPinnedReleases.filter((r) => typeof r === "string" && HEX64_RE.test(r)));
+
+    const current = await readCurrentRelease(metaCache);
+    if (current) pinnedReleases.add(current);
+    for (const stagingRelease of activeStagingReleases.keys()) {
+        pinnedReleases.add(stagingRelease);
+    }
+
+    let retainAllConservatively = false;
+    if (snapshot) {
+        for (const [id, rel] of snapshot.discoveredReleases.entries()) {
+            if (!clientReleaseMap.has(id)) {
+                clientReleaseMap.set(id, rel);
+            }
+        }
+        for (const id of snapshot.knownIdsBeforeMatch) {
+            if (!snapshot.liveIds.has(id)) {
+                clientReleaseMap.delete(id);
+            }
+        }
+        retainAllConservatively = snapshot.retainAllConservatively === true;
+    } else {
+        // Emergency in-lock sweep (e.g. QuotaExceededError inside pointerChain):
+        // never wait on 1.5s queryClientRelease; conservatively retain snapshots if
+        // any controlled in-scope window has an unknown release.
+        const controlledWindows = await self.clients.matchAll({ type: "window" });
+        for (const client of controlledWindows) {
+            if (!clientIsInScope(client)) continue;
+            const url = new URL(client.url);
+            if (url.pathname !== scopePath && url.pathname !== `${scopePath}index.html`) continue;
+            if (url.searchParams.has("device")) continue;
+            if (!clientReleaseMap.has(client.id)) {
+                retainAllConservatively = true;
+                break;
+            }
+        }
+    }
+
+    for (const rel of clientReleaseMap.values()) {
+        if (HEX64_RE.test(rel)) pinnedReleases.add(rel);
+    }
+
     const allReleases = await listSnapshotReleases(metaCache);
     if (retainAllConservatively) {
         for (const r of allReleases) pinnedReleases.add(r);
     }
 
-    const pinnedUrls = new Set(inFlightUrls);
+    const pinnedUrls = new Set([
+        ...inFlightFetches.keys(),
+        ...activeAssetWriteUrls.keys(),
+    ]);
     for (const r of pinnedReleases) {
         const snap = await readSnapshotMeta(metaCache, r);
         if (!snap) continue;
@@ -578,6 +704,11 @@ async function runMarkAndSweepGc(extraPinnedReleases = []) {
         removedSnapshots,
         removedObjects,
     };
+}
+
+async function runMarkAndSweepGc(extraPinnedReleases = []) {
+    const snapshot = await collectGcClientSnapshot();
+    return serializePointerWrite(() => runGcSweepLocked(snapshot, extraPinnedReleases));
 }
 
 async function verifyResponseMatchesAsset(response, canonicalUrl, asset) {
@@ -621,20 +752,25 @@ async function storeVerifiedFontBuffer(objCache, canonicalUrl, asset, rawBuffer,
             "Cache-Control": "public, max-age=31536000, immutable",
         },
     });
+    retainAssetWriteUrl(canonicalUrl);
     try {
-        await objCache.put(canonicalUrl, makeResponse());
-        return true;
-    } catch (error) {
-        if (isQuotaError(error)) {
-            await runMarkAndSweepGc(pinnedReleases);
-            try {
-                await objCache.put(canonicalUrl, makeResponse());
-                return true;
-            } catch {
-                return false;
+        try {
+            await objCache.put(canonicalUrl, makeResponse());
+            return true;
+        } catch (error) {
+            if (isQuotaError(error)) {
+                await runMarkAndSweepGc(pinnedReleases);
+                try {
+                    await objCache.put(canonicalUrl, makeResponse());
+                    return true;
+                } catch {
+                    return false;
+                }
             }
+            return false;
         }
-        return false;
+    } finally {
+        releaseAssetWriteUrl(canonicalUrl);
     }
 }
 
@@ -652,80 +788,111 @@ async function fillSingleStartupAsset(objCache, canonicalUrl, asset, {
     }
 
     // The engine alone has no corresponding page startup request to reuse on the first visit.
+    const effectiveCacheMode = firstVisitUncontrolled && !isMermaidEngine(asset) ? "only-if-cached" : cacheMode;
+    if (effectiveCacheMode !== "reload" && inFlightFetches.has(canonicalUrl)) {
+        return await inFlightFetches.get(canonicalUrl);
+    }
+
     const fetchOptions = {
-        method: "GET", mode: "same-origin", credentials: "omit", redirect: "error",
-        cache: firstVisitUncontrolled && !isMermaidEngine(asset) ? "only-if-cached" : cacheMode,
+        method: "GET",
+        mode: "same-origin",
+        credentials: "omit",
+        redirect: "error",
+        cache: effectiveCacheMode,
     };
 
-    inFlightUrls.add(canonicalUrl);
-    try {
-        for (let attempt = 0; attempt < 2; attempt++) {
-            let response;
-            try {
-                response = await fetch(canonicalUrl, fetchOptions);
-            } catch {
-                return false;
-            }
-            if (!(await verifyResponseMatchesAsset(response, canonicalUrl, asset))) {
-                return false;
-            }
-            try {
-                await putObjectNative(objCache, canonicalUrl, response, pinnedReleases, attempt === 0);
-                return true;
-            } catch (error) {
-                if (attempt === 0 && isQuotaError(error)) {
-                    // GC already ran inside putObjectNative; retry this asset at most once.
-                    continue;
+    const runFetch = (async () => {
+        retainAssetWriteUrl(canonicalUrl);
+        try {
+            for (let attempt = 0; attempt < 2; attempt++) {
+                let response;
+                let valid = false;
+                try {
+                    const fetched = await withFetchTimeout(ASSET_FETCH_TIMEOUT_MS, async (signal) => {
+                        const resp = await fetch(canonicalUrl, { ...fetchOptions, signal });
+                        const ok = await verifyResponseMatchesAsset(resp, canonicalUrl, asset);
+                        return { resp, ok };
+                    });
+                    response = fetched.resp;
+                    valid = fetched.ok;
+                } catch {
+                    return false;
                 }
-                return false;
+                if (!valid) return false;
+                try {
+                    await putObjectNative(objCache, canonicalUrl, response, pinnedReleases, attempt === 0);
+                    return true;
+                } catch (error) {
+                    if (attempt === 0 && isQuotaError(error)) {
+                        // GC already ran inside putObjectNative; retry this asset at most once.
+                        continue;
+                    }
+                    return false;
+                }
             }
+            return false;
+        } finally {
+            releaseAssetWriteUrl(canonicalUrl);
         }
-        return false;
-    } finally {
-        inFlightUrls.delete(canonicalUrl);
+    })();
+
+    if (effectiveCacheMode === "default") {
+        inFlightFetches.set(canonicalUrl, runFetch);
+        void runFetch.finally(() => {
+            if (inFlightFetches.get(canonicalUrl) === runFetch) {
+                inFlightFetches.delete(canonicalUrl);
+            }
+        });
     }
+    return await runFetch;
 }
 
 async function tryCommitReleasePointer(metaCache, objCache, release) {
-    const admissible = await checkNavAdmissible(metaCache, objCache, release);
-    if (!admissible) return false;
+    const admissibleBefore = await checkNavAdmissible(metaCache, objCache, release);
+    if (!admissibleBefore) return false;
 
     // Re-check authoritative network release before advancing `current` (handles rollback & concurrent deploy).
-    const fresh = await fetchFreshManifest();
+    const epochBefore = pointerEpoch;
+    let fresh;
+    try {
+        fresh = await fetchFreshManifest();
+    } catch {
+        return false;
+    }
     if (!fresh || fresh.release !== release) return false;
 
-    const putPointer = () => metaCache.put(
-        CURRENT_KEY,
-        freshJsonResponse({ schema: SHELL_SCHEMA_VERSION, release }),
-    );
-    try {
-        await putPointer();
-    } catch (error) {
-        if (isQuotaError(error)) {
-            await runMarkAndSweepGc([release]);
-            await putPointer();
-        } else {
-            throw error;
+    return serializePointerWrite(async () => {
+        if (pointerEpoch !== epochBefore) {
+            const currentNow = await readCurrentRelease(metaCache);
+            return currentNow === release && Boolean(await checkNavAdmissible(metaCache, objCache, release));
         }
-    }
-    return true;
-}
-
-async function stageAndMaybeCommitRelease({ expectedRelease, expectedProtocol, firstVisitUncontrolled, fontBuffers }) {
-    if (!hasWebCrypto()) return { ok: false, reason: "no-webcrypto" };
-    if (expectedRelease && expectedProtocol) {
-        const opened = await openShellCachesIfExist();
-        if (opened) {
-            const current = await readCurrentRelease(opened.metaCache);
-            if (current === expectedRelease) {
-                const admissible = await checkNavAdmissible(opened.metaCache, opened.objCache, expectedRelease);
-                if (admissible && admissible.snapshot.model.protocol === expectedProtocol) {
-                    return { ok: true, release: expectedRelease, committed: true, staged: false, alreadyCommitted: true };
+        const admissibleNow = await checkNavAdmissible(metaCache, objCache, release);
+        if (!admissibleNow) return false;
+        try {
+            await writeCurrentPointerLocked(metaCache, release);
+            return true;
+        } catch (error) {
+            if (isQuotaError(error)) {
+                await runGcSweepLocked(null, [release]);
+                try {
+                    await writeCurrentPointerLocked(metaCache, release);
+                    return true;
+                } catch {
+                    return false;
                 }
             }
+            return false;
         }
+    });
+}
+
+async function performStageAndMaybeCommitRelease({ expectedRelease, expectedProtocol, firstVisitUncontrolled, fontBuffers }) {
+    let fresh;
+    try {
+        fresh = await fetchFreshManifest();
+    } catch {
+        return { ok: false, reason: "manifest-unavailable" };
     }
-    const fresh = await fetchFreshManifest();
     if (!fresh) return { ok: false, reason: "manifest-unavailable" };
     if (expectedRelease && fresh.release !== expectedRelease) {
         return { ok: false, reason: "release-changed", serverRelease: fresh.release };
@@ -735,9 +902,14 @@ async function stageAndMaybeCommitRelease({ expectedRelease, expectedProtocol, f
     }
 
     const release = fresh.release;
-    activeStagingRelease = release;
+    retainStagingRelease(release);
     try {
-        const htmlBytes = await fetchVerifiedIndexHtml(release, fresh.indexSha256);
+        let htmlBytes;
+        try {
+            htmlBytes = await fetchVerifiedIndexHtml(release, fresh.indexSha256);
+        } catch {
+            return { ok: false, reason: "index-verify-failed" };
+        }
         if (!htmlBytes) return { ok: false, reason: "index-verify-failed" };
 
         const { metaCache, objCache } = await openShellCachesForWrite();
@@ -763,70 +935,229 @@ async function stageAndMaybeCommitRelease({ expectedRelease, expectedProtocol, f
             }));
             await metaCache.put(snapshotHtmlKey(release), freshHtmlResponse(htmlBytes, release));
         };
-        try {
-            await writeSnapshot();
-        } catch (error) {
-            if (isQuotaError(error)) {
-                await runMarkAndSweepGc([release]);
-                try {
-                    await writeSnapshot();
-                } catch {
-                    return { ok: false, reason: "quota-exceeded" };
+        const snapshotResult = await serializePointerWrite(async () => {
+            try {
+                await writeSnapshot();
+                return { ok: true };
+            } catch (error) {
+                if (isQuotaError(error)) {
+                    await runGcSweepLocked(null, [release]);
+                    try {
+                        await writeSnapshot();
+                        return { ok: true };
+                    } catch {
+                        return { ok: false, reason: "quota-exceeded" };
+                    }
                 }
-            } else {
                 return { ok: false, reason: "storage-error" };
             }
-        }
+        });
+        if (!snapshotResult.ok) return snapshotResult;
 
-        let allFilled = true;
         // Persist donated fonts and HTTP-cache hits before waiting on the deferred engine download.
         const ordered = [...fresh.startupAssets].sort((a, b) => Number(isMermaidEngine(a)) - Number(isMermaidEngine(b)));
-        for (const asset of ordered) {
+        const fillResults = await runWithConcurrency(ordered, STAGE_ASSET_CONCURRENCY, async (asset) => {
             const u = canonicalAssetUrl(asset);
-            if (!u) {
-                allFilled = false;
-                continue;
-            }
-            const ok = await fillSingleStartupAsset(objCache, u, asset, {
+            if (!u) return false;
+            return await fillSingleStartupAsset(objCache, u, asset, {
                 firstVisitUncontrolled,
                 fontBuffers,
                 cacheMode: "default",
                 pinnedReleases: [release],
             });
-            if (!ok) allFilled = false;
-        }
+        });
+        const allFilled = fillResults.every(Boolean);
 
         let committed = false;
         if (allFilled) {
             committed = await tryCommitReleasePointer(metaCache, objCache, release);
         }
-        await runMarkAndSweepGc([release]);
         return { ok: true, release, committed, staged: !committed };
     } finally {
-        if (activeStagingRelease === release) activeStagingRelease = null;
+        releaseStagingRelease(release);
     }
 }
 
-async function handleRevalidateRelease() {
-    if (!hasWebCrypto()) return { revoked: false, reason: "no-webcrypto" };
+async function stageAndMaybeCommitRelease({ expectedRelease, expectedProtocol, firstVisitUncontrolled, fontBuffers, deferGc = false }) {
+    if (!hasWebCrypto()) return { ok: false, reason: "no-webcrypto" };
+    if (expectedRelease && expectedProtocol) {
+        const opened = await openShellCachesIfExist();
+        if (opened) {
+            const current = await readCurrentRelease(opened.metaCache);
+            if (current === expectedRelease) {
+                const admissible = await checkNavAdmissible(opened.metaCache, opened.objCache, expectedRelease);
+                if (admissible && admissible.snapshot.model.protocol === expectedProtocol) {
+                    return { ok: true, release: expectedRelease, committed: true, staged: false, alreadyCommitted: true };
+                }
+            }
+        }
+    }
+
+    const stageKey = expectedRelease ? `${expectedRelease}:${firstVisitUncontrolled ? "u" : "f"}` : null;
+    const hasFontBuffers = Boolean(fontBuffers && Object.keys(fontBuffers).length > 0);
+    if (stageKey && inFlightStages.has(stageKey)) {
+        const joined = await inFlightStages.get(stageKey);
+        if (!hasFontBuffers || joined?.committed) {
+            if (!deferGc && joined?.ok && joined?.release) {
+                await runMarkAndSweepGc([joined.release]).catch(() => {});
+            }
+            return joined;
+        }
+    }
+
+    const stagePromise = performStageAndMaybeCommitRelease({
+        expectedRelease,
+        expectedProtocol,
+        firstVisitUncontrolled,
+        fontBuffers,
+    });
+    if (stageKey) {
+        inFlightStages.set(stageKey, stagePromise);
+        void stagePromise.finally(() => {
+            if (inFlightStages.get(stageKey) === stagePromise) {
+                inFlightStages.delete(stageKey);
+            }
+        });
+    }
+    const result = await stagePromise;
+    if (!deferGc && result?.ok && result?.release) {
+        await runMarkAndSweepGc([result.release]).catch(() => {});
+    }
+    return result;
+}
+
+async function handleRevalidateRelease(currentDocRelease = null) {
+    const validDocRelease = typeof currentDocRelease === "string" && HEX64_RE.test(currentDocRelease)
+        ? currentDocRelease : null;
+    if (!hasWebCrypto()) {
+        return { revoked: false, pointerSafe: false, reason: "no-webcrypto" };
+    }
     const opened = await openShellCachesIfExist();
-    if (!opened) return { revoked: false, reason: "no-cache" };
+    if (!opened) {
+        return {
+            revoked: false,
+            pointerSafe: computePointerSafe(null, validDocRelease, { noCacheOrCurrent: true }),
+            reason: "no-cache",
+        };
+    }
     const { metaCache } = opened;
-    const current = await readCurrentRelease(metaCache);
-    if (!current) return { revoked: false, reason: "no-current" };
+    const currentBefore = await readCurrentRelease(metaCache);
+    if (!currentBefore) {
+        return {
+            revoked: false,
+            pointerSafe: computePointerSafe(null, validDocRelease, { noCacheOrCurrent: true }),
+            reason: "no-current",
+        };
+    }
+    const epochBefore = pointerEpoch;
     let fresh;
     try {
         fresh = await fetchFreshManifest();
     } catch {
-        return { revoked: false, reason: "fetch-failed" };
+        const currentNow = await readCurrentRelease(metaCache);
+        return {
+            revoked: false,
+            currentRelease: currentNow,
+            pointerSafe: computePointerSafe(currentNow, validDocRelease),
+            reason: "fetch-failed",
+        };
     }
-    if (!fresh) return { revoked: false, reason: "manifest-invalid" };
-    if (fresh.release !== current) {
-        // Immediately revoke stale pointer while keeping O[u] alive for active old tabs.
-        await metaCache.delete(CURRENT_KEY);
-        return { revoked: true, previousRelease: current, serverRelease: fresh.release };
+    if (!fresh) {
+        const currentNow = await readCurrentRelease(metaCache);
+        return {
+            revoked: false,
+            currentRelease: currentNow,
+            pointerSafe: computePointerSafe(currentNow, validDocRelease),
+            reason: "manifest-invalid",
+        };
     }
-    return { revoked: false, serverRelease: fresh.release };
+    return serializePointerWrite(async () => {
+        const currentNow = await readCurrentRelease(metaCache);
+        if (!currentNow) {
+            return {
+                revoked: false,
+                serverRelease: fresh.release,
+                currentRelease: null,
+                pointerSafe: computePointerSafe(null, validDocRelease, { noCacheOrCurrent: true }),
+                reason: "no-current",
+            };
+        }
+        if (pointerEpoch === epochBefore && fresh.release !== currentNow) {
+            // Immediately revoke stale pointer while keeping O[u] alive for active old tabs.
+            await deleteCurrentPointerLocked(metaCache);
+            return {
+                revoked: true,
+                previousRelease: currentNow,
+                serverRelease: fresh.release,
+                currentRelease: null,
+                pointerSafe: computePointerSafe(null, validDocRelease, { revoked: true }),
+            };
+        }
+        return {
+            revoked: false,
+            serverRelease: fresh.release,
+            currentRelease: currentNow,
+            pointerSafe: computePointerSafe(currentNow, validDocRelease),
+        };
+    });
+}
+
+async function handlePrepareUpdate({ release, protocol, currentRelease }) {
+    if (!hasWebCrypto()) {
+        return { ok: false, mode: "failed", committed: false, pointerSafe: false, reason: "no-webcrypto" };
+    }
+    const targetRelease = typeof release === "string" && HEX64_RE.test(release) ? release : null;
+    const targetProtocol = typeof protocol === "string" && protocol.trim() ? protocol : null;
+    const docRel = typeof currentRelease === "string" && HEX64_RE.test(currentRelease) ? currentRelease : null;
+    if (!targetRelease || !docRel || targetRelease === docRel || !targetProtocol) {
+        return { ok: false, mode: "rejected", committed: false, pointerSafe: false, reason: "same-or-invalid-release" };
+    }
+
+    const opened = await openShellCachesIfExist();
+    if (opened) {
+        const current = await readCurrentRelease(opened.metaCache);
+        if (current === targetRelease) {
+            const admissible = await checkNavAdmissible(opened.metaCache, opened.objCache, targetRelease);
+            if (admissible && admissible.snapshot.model.protocol === targetProtocol) {
+                return {
+                    ok: true,
+                    mode: "committed",
+                    committed: true,
+                    pointerSafe: true,
+                    serverRelease: targetRelease,
+                };
+            }
+        }
+    }
+
+    const staged = await stageAndMaybeCommitRelease({
+        expectedRelease: targetRelease,
+        expectedProtocol: targetProtocol,
+        firstVisitUncontrolled: false,
+        fontBuffers: null,
+        deferGc: true,
+    });
+    if (staged?.ok && staged?.committed) {
+        return {
+            ok: true,
+            mode: "committed",
+            committed: true,
+            pointerSafe: true,
+            serverRelease: staged.release || targetRelease,
+        };
+    }
+
+    // Fallback: independently revalidate against caller's docRelease to ensure pointerSafe.
+    const revalidated = await handleRevalidateRelease(docRel);
+    return {
+        ok: false,
+        mode: revalidated.pointerSafe ? "revoked" : "failed",
+        committed: false,
+        pointerSafe: revalidated.pointerSafe === true,
+        revoked: revalidated.revoked === true,
+        serverRelease: revalidated.serverRelease ?? staged?.serverRelease ?? null,
+        reason: staged?.reason || revalidated.reason || "stage-not-committed",
+    };
 }
 
 async function handleInvalidateAsset(rawUrl) {
@@ -845,20 +1176,22 @@ async function handleInvalidateAsset(rawUrl) {
     const found = await findAssetInSnapshots(canonicalUrl);
     if (!found) return { ok: false, reason: "unknown-asset" };
 
-    const opened = await openShellCachesIfExist();
-    if (!opened) return { ok: true, deleted: false };
-    const { metaCache, objCache } = opened;
-    const deleted = await objCache.delete(canonicalUrl);
-    forceReloadUrls.add(canonicalUrl);
-    const current = await readCurrentRelease(metaCache);
-    if (current) {
-        const currentSnap = await readSnapshotMeta(metaCache, current);
-        const inCurrentStartup = currentSnap?.startupAssets?.some((a) => canonicalAssetUrl(a) === canonicalUrl);
-        if (inCurrentStartup) {
-            await metaCache.delete(CURRENT_KEY);
+    return serializePointerWrite(async () => {
+        const opened = await openShellCachesIfExist();
+        if (!opened) return { ok: true, deleted: false };
+        const { metaCache, objCache } = opened;
+        const deleted = await objCache.delete(canonicalUrl);
+        forceReloadUrls.add(canonicalUrl);
+        const current = await readCurrentRelease(metaCache);
+        if (current) {
+            const currentSnap = await readSnapshotMeta(metaCache, current);
+            const inCurrentStartup = currentSnap?.startupAssets?.some((a) => canonicalAssetUrl(a) === canonicalUrl);
+            if (inCurrentStartup) {
+                await deleteCurrentPointerLocked(metaCache);
+            }
         }
-    }
-    return { ok: true, deleted, url: canonicalUrl };
+        return { ok: true, deleted, url: canonicalUrl };
+    });
 }
 
 async function handleBoundedRepairAsset(rawUrl, requestedRelease) {
@@ -901,10 +1234,12 @@ async function handleBoundedRepairAsset(rawUrl, requestedRelease) {
         pinnedReleases: [found.release],
     });
     if (!ok) {
-        const current = await readCurrentRelease(metaCache);
-        if (current === found.release && isStartupSwAsset(found.asset)) {
-            await metaCache.delete(CURRENT_KEY);
-        }
+        await serializePointerWrite(async () => {
+            const current = await readCurrentRelease(metaCache);
+            if (current === found.release && isStartupSwAsset(found.asset)) {
+                await deleteCurrentPointerLocked(metaCache);
+            }
+        });
         return { ok: false, repaired: false, reason: "reload-verify-failed" };
     }
     return { ok: true, repaired: true, url: canonicalUrl };
@@ -1020,7 +1355,8 @@ async function handleImmutableAssetFetch(event, request, canonicalUrl) {
 
     forceReloadUrls.delete(canonicalUrl);
     const forPage = networkResp.clone();
-    event.waitUntil(serializeWrite(async () => {
+    event.waitUntil((async () => {
+        retainAssetWriteUrl(canonicalUrl);
         try {
             const { metaCache, objCache } = await openShellCachesForWrite();
             await putObjectNative(objCache, canonicalUrl, networkResp, [found.release], true);
@@ -1032,8 +1368,10 @@ async function handleImmutableAssetFetch(event, request, canonicalUrl) {
             }
         } catch {
             // Write failure must never discard a valid network response already returned to the page.
+        } finally {
+            releaseAssetWriteUrl(canonicalUrl);
         }
-    }));
+    })());
     return forPage;
 }
 
@@ -1112,10 +1450,24 @@ self.addEventListener("message", (event) => {
             return;
 
         case "revalidate-release":
-            event.waitUntil(serializeWrite(async () => {
-                const result = await handleRevalidateRelease();
+            event.waitUntil((async () => {
+                const result = await handleRevalidateRelease(data.currentRelease);
                 reply({ type: "revalidate-release-result", ...result });
-            }));
+            })());
+            return;
+
+        case "prepare-update":
+            event.waitUntil((async () => {
+                const result = await handlePrepareUpdate({
+                    release: data.release,
+                    protocol: data.protocol,
+                    currentRelease: data.currentRelease,
+                });
+                reply({ type: "prepare-update-result", ...result });
+                if (result.committed && typeof data.release === "string" && HEX64_RE.test(data.release)) {
+                    await runMarkAndSweepGc([data.release]).catch(() => {});
+                }
+            })());
             return;
 
         case "warm-release": {
@@ -1128,7 +1480,7 @@ self.addEventListener("message", (event) => {
             if (event.source.id) clientReleaseMap.set(event.source.id, expectedRelease);
             const firstVisitUncontrolled = data.firstVisitUncontrolled === true;
             const fontBuffers = data.fontBuffers && typeof data.fontBuffers === "object" ? data.fontBuffers : null;
-            event.waitUntil(serializeWrite(async () => {
+            event.waitUntil((async () => {
                 const result = await stageAndMaybeCommitRelease({
                     expectedRelease,
                     expectedProtocol,
@@ -1136,31 +1488,31 @@ self.addEventListener("message", (event) => {
                     fontBuffers,
                 });
                 reply({ type: "warm-release-result", ...result });
-            }));
+            })());
             return;
         }
 
         case "invalidate-asset":
-            event.waitUntil(serializeWrite(async () => {
+            event.waitUntil((async () => {
                 const result = await handleInvalidateAsset(data.url);
                 reply({ type: "invalidate-asset-result", ...result });
-            }));
+            })());
             return;
 
         case "repair-asset": {
             const reqRelease = typeof data.release === "string" && HEX64_RE.test(data.release) ? data.release : null;
-            event.waitUntil(serializeWrite(async () => {
+            event.waitUntil((async () => {
                 const result = await handleBoundedRepairAsset(data.url, reqRelease);
                 reply({ type: "repair-asset-result", ...result });
-            }));
+            })());
             return;
         }
 
         case "run-gc":
-            event.waitUntil(serializeWrite(async () => {
+            event.waitUntil((async () => {
                 const result = await runMarkAndSweepGc();
                 reply({ type: "run-gc-result", ...result });
-            }));
+            })());
             return;
 
         default:

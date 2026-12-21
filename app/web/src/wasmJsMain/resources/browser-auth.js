@@ -198,11 +198,16 @@ let recoverySaveState = "idle"; // "idle" | "saving" | "saved" | "unconfirmed" |
 
 let updateCheck = null;
 let developmentProtocol = null;
-let workspaceExitSave = null;
+let manualReloadInFlight = null;
 let pageHidden = false;
 let signingOut = false;
 const autoReloadKey = `kodex:web:auto-reload:${base.pathname}`;
+const autoReloadAttemptTtlMs = 600_000;
 const updateWindowMs = 120_000;
+const updateExpiredCooldownMs = 30_000;
+const prepareUpdateTimeoutMs = 12_000;
+const revalidateReleaseTimeoutMs = 1_500;
+const manualRevalidateTimeoutMs = 1_000;
 
 class DisplayError extends Error {
     constructor(message, {
@@ -1240,18 +1245,67 @@ function showUpdateBanner(message) {
     updateBanner.hidden = false;
 }
 
+function hideUpdateBanner() {
+    if (updateBanner) updateBanner.hidden = true;
+}
+
+function manualReloadBypassingStaleShell() {
+    if (manualReloadInFlight) return manualReloadInFlight;
+    cancelUpdateCheck();
+    view?.conditional?.abort();
+    const url = new URL(location.href);
+    if (!isControlledByOwnScope() || url.search !== "") {
+        location.reload();
+        return Promise.resolve();
+    }
+    const worker = navigator.serviceWorker.controller;
+    manualReloadInFlight = (async () => {
+        try {
+            const reply = await postSwMessageWithReply(worker, {
+                type: "revalidate-release",
+                currentRelease: docRelease,
+            }, manualRevalidateTimeoutMs);
+            if (navigator.serviceWorker.controller === worker &&
+                reply?.type === "revalidate-release-result" &&
+                reply?.pointerSafe === true) {
+                location.reload();
+                return;
+            }
+        } catch {
+            // Fall back to cache-bypassing recovery URL below.
+        }
+        const recovery = new URL(location.href);
+        recovery.searchParams.set("kodex-recover", "1");
+        location.replace(recovery.href);
+    })().finally(() => {
+        manualReloadInFlight = null;
+    });
+    return manualReloadInFlight;
+}
+
 if (updateBannerReload) {
     updateBannerReload.addEventListener("click", () => {
-        cancelUpdateCheck();
-        location.reload();
+        void manualReloadBypassingStaleShell();
     });
+}
+
+function gateHasUnsavedInput() {
+    if (!view?.card) return false;
+    const inputs = view.card.querySelectorAll?.("input, textarea") ?? [];
+    for (const input of inputs) {
+        if (typeof input?.value === "string" && input.value.length > 0) return true;
+    }
+    return false;
+}
+
+function isAuthenticatedForPrewarm() {
+    return Boolean(workspaceActive || authAdmitted || browserAuthenticated);
 }
 
 function updateAllowed() {
     return !hasDeviceParam && !isRecoveringEntry && !shellManifest.corrupted && !moduleFailure &&
         !rendererFailure && !pageHidden && !signingOut && !registering && !view?.busy &&
-        !(workspaceActive && workspaceExitSave) &&
-        !(view?.conditional && !view.conditional.signal.aborted) &&
+        !gateHasUnsavedInput() &&
         document.visibilityState === "visible" && (!veil || veil.hidden);
 }
 
@@ -1266,8 +1320,8 @@ function cancelUpdateCheck(keepIntent = false) {
     if (task.lock != null && activeReloadLock === task.lock) invalidateNavigationLock();
 }
 
-// Foreground and online events can wake a sleeping check. Repeated transport errors
-// cannot shorten the backoff or start another window after this one is exhausted.
+// Foreground, online, and first-conflict signals can wake a sleeping check. Repeated
+// transport errors or repeated conflicts cannot reset backoff into permanent 1s polling.
 function requestUpdateCheck(conflict = false, wake = false) {
     if (pageHidden || hasDeviceParam || isRecoveringEntry || rendererFailure || signingOut) return;
     const previous = updateCheck;
@@ -1278,17 +1332,35 @@ function requestUpdateCheck(conflict = false, wake = false) {
         return;
     }
     if (activeReloadLock !== null) return;
-    if (previous?.expired && !wake && !stronger) return;
+    const now = Date.now();
+    const cooldownPassed = Boolean(
+        previous?.expired &&
+        typeof previous.expiredAt === "number" &&
+        (now - previous.expiredAt) >= updateExpiredCooldownMs,
+    );
+    if (previous?.expired && !wake && !stronger && !cooldownPassed) return;
     if (!previous || previous.paused || previous.expired) {
         updateCheck = {
             conflict: previous?.conflict || conflict,
-            deadline: Date.now() + updateWindowMs,
+            deadline: now + updateWindowMs,
             delay: 1_000,
             lock: null,
+            phase: "probing",
+            recheckOnSettle: false,
         };
     } else {
-        if (previous.controller || !wake) return;
+        if (previous.phase === "preparing" || previous.phase === "committing") return;
+        if (stronger) {
+            previous.delay = 1_000;
+            previous.deadline = now + updateWindowMs;
+        }
+        if (previous.controller) {
+            if (stronger || wake) previous.recheckOnSettle = true;
+            return;
+        }
+        if (!wake && !stronger) return;
         clearTimeout(previous.timer);
+        previous.timer = null;
     }
     void runUpdateCheck(updateCheck);
 }
@@ -1303,8 +1375,12 @@ async function runUpdateCheck(task) {
     const remaining = task.deadline - Date.now();
     if (remaining <= 0) {
         task.expired = true;
+        task.expiredAt = Date.now();
+        task.controller = null;
+        task.timer = null;
         return;
     }
+    task.phase = "probing";
     task.activation = pageActivationGeneration;
     task.owner = workspaceOwnerGeneration;
     if (!currentUpdate(task)) return cancelUpdateCheck(true);
@@ -1325,7 +1401,7 @@ async function runUpdateCheck(task) {
         try {
             await reloadForUpdate(task, result);
         } finally {
-            if (task === updateCheck) cancelUpdateCheck();
+            if (task === updateCheck) cancelUpdateCheck(Boolean(task.keepIntent));
         }
         return;
     }
@@ -1335,7 +1411,18 @@ async function runUpdateCheck(task) {
     }
     if (result?.state === "proof-failed") showUpdateBanner(result.diagnostic);
     task.controller = null;
-    task.timer = setTimeout(() => void runUpdateCheck(task), Math.min(task.delay, task.deadline - Date.now()));
+    if (task.recheckOnSettle) {
+        task.recheckOnSettle = false;
+        void runUpdateCheck(task);
+        return;
+    }
+    const remainingAfter = task.deadline - Date.now();
+    if (remainingAfter <= 0) {
+        task.expired = true;
+        task.expiredAt = Date.now();
+        return;
+    }
+    task.timer = setTimeout(() => void runUpdateCheck(task), Math.min(task.delay, remainingAfter));
     task.delay = Math.min(15_000, task.delay * 2);
 }
 
@@ -1352,65 +1439,142 @@ async function probeReadyUpdate(task, signal) {
     const protocol = body?.business_protocol;
     if (signal.aborted || !currentUpdate(task) || body?.status !== "ready" ||
         typeof protocol !== "string" || !protocol.trim()) return;
-    if (protocol !== (docProtocol ?? developmentProtocol)) {
-        const release = isProductionManifest && response.headers.get("X-Kodex-Web-Release")?.trim();
-        return { state: "mismatch", protocol, release: hex64Pattern.test(release) ? release : null };
+    if (!isProductionManifest) {
+        return protocol !== developmentProtocol
+            ? { state: "mismatch", protocol, release: null }
+            : { state: "matched", protocol, release: null };
     }
-    if (!isProductionManifest) return { state: "matched" };
-    return { ...await verifyProductionRelease(response, signal), protocol };
+    const releaseCheck = await verifyProductionRelease(response, signal);
+    if (signal.aborted || !currentUpdate(task)) return;
+    if (releaseCheck.state === "mismatch") {
+        return { state: "mismatch", protocol, release: releaseCheck.release };
+    }
+    if (releaseCheck.state === "proof-failed") {
+        return { state: "proof-failed", protocol, release: null, diagnostic: releaseCheck.diagnostic };
+    }
+    if (protocol !== docProtocol && releaseCheck.state === "matched") {
+        return {
+            state: "proof-failed",
+            protocol,
+            release: releaseCheck.release,
+            diagnostic: `Server protocol (${protocol}) changed while static web release is still ${docRelease.slice(0, 12)}. Waiting for web assets to synchronize.`,
+        };
+    }
+    return { state: "matched", protocol, release: releaseCheck.release };
 }
 
 function untriedUpdates(target) {
     const raw = sessionStorage.getItem(autoReloadKey);
-    const attempts = raw === null ? [] : JSON.parse(raw);
-    if (!Array.isArray(attempts) || attempts.some(entry => {
-        if (!entry || typeof entry.targetProtocol !== "string") return true;
-        return target.release && entry.targetRelease
-            ? entry.targetRelease === target.release : entry.targetProtocol === target.protocol;
-    })) return null;
-    return attempts;
+    const parsed = raw === null ? [] : JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    const now = Date.now();
+    const attempts = [];
+    for (const entry of parsed) {
+        if (!entry || typeof entry.targetProtocol !== "string") return null;
+        if (typeof entry.ts === "number" && Number.isFinite(entry.ts) && (now - entry.ts) > autoReloadAttemptTtlMs) {
+            continue;
+        }
+        attempts.push(entry);
+    }
+    const alreadyTried = attempts.some((entry) => (
+        isProductionManifest
+            ? (entry.targetRelease ? entry.targetRelease === target.release : entry.targetProtocol === target.protocol)
+            : entry.targetProtocol === target.protocol
+    ));
+    return alreadyTried ? null : attempts;
+}
+
+function handleInterruptedUpdate(task, manual) {
+    if (task !== updateCheck || rendererFailure || signingOut || hasDeviceParam || isRecoveringEntry) return;
+    if (task.conflict) {
+        task.keepIntent = true;
+        if (gateHasUnsavedInput() || view?.busy) {
+            showUpdateBanner(manual);
+        }
+    }
 }
 
 async function reloadForUpdate(task, target) {
-    task.lock = activeReloadLock = ++navLockEpoch;
     const manual = "A Kodex Web update is available. Save your work, then reload when ready.";
     try {
         if (!untriedUpdates(target)) return showUpdateBanner(manual);
+
+        // Phase 1 (Preparing): keep UI readable and interactive while SW prewarms or revokes pointer.
+        task.phase = "preparing";
+        if (isControlledByOwnScope()) {
+            const worker = navigator.serviceWorker.controller;
+            let pointerSafe = false;
+            if (isProductionManifest && target.release && isAuthenticatedForPrewarm()) {
+                const prepReply = await postSwMessageWithReply(worker, {
+                    type: "prepare-update",
+                    release: target.release,
+                    protocol: target.protocol,
+                    currentRelease: docRelease,
+                }, prepareUpdateTimeoutMs, task.controller.signal);
+                if (!currentUpdate(task)) {
+                    handleInterruptedUpdate(task, manual);
+                    return;
+                }
+                if (navigator.serviceWorker.controller !== worker) {
+                    return showUpdateBanner(manual);
+                }
+                if (prepReply?.type === "prepare-update-result" && prepReply?.pointerSafe === true) {
+                    pointerSafe = true;
+                }
+            }
+            if (!pointerSafe) {
+                const revalReply = await postSwMessageWithReply(worker, {
+                    type: "revalidate-release",
+                    currentRelease: docRelease,
+                }, revalidateReleaseTimeoutMs, task.controller.signal);
+                if (!currentUpdate(task)) {
+                    handleInterruptedUpdate(task, manual);
+                    return;
+                }
+                if (navigator.serviceWorker.controller !== worker ||
+                    revalReply?.type !== "revalidate-release-result" ||
+                    revalReply?.pointerSafe !== true) {
+                    return showUpdateBanner(manual);
+                }
+            }
+        }
+
+        // Phase 2 (Committing): acquire navigation lock, briefly freeze input, confirm persistence, and reload.
+        if (!currentUpdate(task) || activeReloadLock !== null) {
+            handleInterruptedUpdate(task, manual);
+            return;
+        }
+        task.phase = "committing";
+        task.lock = activeReloadLock = ++navLockEpoch;
+
         if (workspaceActive) {
-            // Don't let another edit land between the persistence receipt and the SW reply.
             task.frozeInput = !app.inert;
             if (task.frozeInput) app.inert = true;
             const saved = await waitForWorkspaceSaveWithCap({
                 forceVerify: true, timeoutMs: 3_000, signal: task.controller.signal,
             });
-            if (!currentUpdate(task)) return;
-            if (saved.confirmed !== true) return showUpdateBanner("Drafts may not be saved. Check your work before reloading.");
-        } else if (workspaceExitSave && (workspaceExitSave.owner !== task.owner || !workspaceExitSave.confirmed)) {
-            return showUpdateBanner("Drafts may not be saved. Check your work before reloading.");
-        }
-        if (isControlledByOwnScope()) {
-            const worker = navigator.serviceWorker.controller;
-            const reply = await postSwMessageWithReply(worker, {
-                type: "revalidate-release", currentRelease: docRelease, observedRelease: target.release,
-            }, 1_500, task.controller.signal);
-            if (!currentUpdate(task)) return;
-            const safePointer = reply?.reason === "no-cache" || reply?.reason === "no-current" ||
-                (!reply?.reason && (reply?.revoked === true ||
-                    (reply?.revoked === false && target.release && reply.serverRelease === target.release)));
-            if (navigator.serviceWorker.controller !== worker || reply?.type !== "revalidate-release-result" ||
-                !safePointer) {
-                return showUpdateBanner(manual);
+            if (!currentUpdate(task)) {
+                handleInterruptedUpdate(task, manual);
+                return;
+            }
+            if (saved.confirmed !== true) {
+                return showUpdateBanner("Drafts may not be saved. Check your work before reloading.");
             }
         }
+
         const attempts = untriedUpdates(target);
         if (!attempts) return showUpdateBanner(manual);
         attempts.push({
-            sourceRelease: docRelease, sourceProtocol: docProtocol ?? developmentProtocol,
-            targetRelease: target.release, targetProtocol: target.protocol,
+            sourceRelease: docRelease,
+            sourceProtocol: docProtocol ?? developmentProtocol,
+            targetRelease: target.release,
+            targetProtocol: target.protocol,
+            ts: Date.now(),
         });
         const encoded = JSON.stringify(attempts);
         sessionStorage.setItem(autoReloadKey, encoded);
         if (sessionStorage.getItem(autoReloadKey) !== encoded) return showUpdateBanner(manual);
+        view?.conditional?.abort();
         location.reload();
     } catch {
         if (currentUpdate(task)) showUpdateBanner(manual);
@@ -1739,7 +1903,7 @@ function handleVersionOrReleaseConflict(diagnostic, conflict = true) {
     } else {
         renderGate(null, diagnostic, {
             isError: true,
-            retry: () => location.reload(),
+            retry: () => manualReloadBypassingStaleShell(),
             retryLabel: "Reload page",
         });
     }
@@ -2060,6 +2224,7 @@ function renderGate(status, message = "", {
 } = {}) {
     removeGate();
     revokeSessionUi();
+    hideUpdateBanner();
     continueGatePending = continuePending;
     app.hidden = true;
     const card = template.content.firstElementChild.cloneNode(true);
@@ -2316,8 +2481,8 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
 
 function handlePageHide() {
     pageHidden = true;
+    manualReloadInFlight = null;
     cancelUpdateCheck();
-    if (workspaceExitSave) workspaceExitSave.confirmed = false;
     pageActivationGeneration++;
     invalidateNavigationLock();
     pendingHandoff = null;
@@ -2374,6 +2539,7 @@ globalThis.kodexBrowserAuth = {
         if (updateCheck?.paused) requestUpdateCheck();
     },
     requestUpdateCheck: (conflict) => requestUpdateCheck(conflict === true),
+    reloadForUpdateNow: manualReloadBypassingStaleShell,
     fetchStartupAsset,
     baseUrl: base.href.slice(0, -1),
     manifest: isProductionManifest ? Object.freeze({ release: docRelease, protocol: docProtocol, isProduction: true }) : null,
@@ -2408,30 +2574,26 @@ globalThis.kodexBrowserAuth = {
     onSignOutStarted: () => {
         signingOut = true;
         cancelUpdateCheck();
+        hideUpdateBanner();
         revokePasskeyAndSlot();
     },
     onSessionRevoked: () => {
         revokeSessionUi();
     },
-    async saveBeforeWorkspaceExit() {
-        if (!workspaceActive) return;
-        cancelUpdateCheck();
-        const activation = pageActivationGeneration;
-        const receipt = workspaceExitSave = { owner: workspaceOwnerGeneration, confirmed: false };
-        const saved = await waitForWorkspaceSaveWithCap({ forceVerify: true, timeoutMs: 3_000 });
-        if (workspaceExitSave === receipt && activation === pageActivationGeneration && !pageHidden) {
-            receipt.confirmed = saved.confirmed === true;
-        }
-    },
     setWorkspaceLifecycle: (active, hooks = null) => {
         const nextActive = Boolean(active);
-        if (nextActive !== workspaceActive || hooks !== workspaceHooks) {
-            cancelUpdateCheck();
-            const confirmed = workspaceExitSave?.owner === workspaceOwnerGeneration && workspaceExitSave.confirmed;
+        const wasActive = workspaceActive;
+        if (nextActive !== wasActive || hooks !== workspaceHooks) {
+            const mountedTransition = !wasActive && nextActive;
             workspaceOwnerGeneration++;
-            workspaceExitSave = nextActive ? null : { owner: workspaceOwnerGeneration, confirmed };
             inFlightSave = null;
-            invalidateNavigationLock();
+            if (mountedTransition && updateCheck && !updateCheck.paused && !updateCheck.expired &&
+                (updateCheck.phase === "probing" || updateCheck.phase === "preparing")) {
+                updateCheck.owner = workspaceOwnerGeneration;
+            } else {
+                cancelUpdateCheck(true);
+                invalidateNavigationLock();
+            }
         }
         workspaceActive = nextActive;
         workspaceHooks = nextActive ? hooks : null;
@@ -2453,6 +2615,7 @@ globalThis.kodexBrowserAuth = {
         if (!browserAuthenticated && !workspaceActive) throw new DisplayError("Browser sign-out is unavailable.");
         signingOut = true;
         cancelUpdateCheck();
+        hideUpdateBanner();
         try {
             await post("logout", {}, () => "Sign-out request failed.", { readJson: false });
         } finally {
@@ -2470,7 +2633,7 @@ globalThis.kodexBrowserAuth = {
     waitForSignIn: (reason) => {
         if (!signInWaiter) {
             cancelUpdateCheck();
-            workspaceExitSave = null;
+            hideUpdateBanner();
             let resolve;
             const promise = new Promise((continueApp) => { resolve = continueApp; });
             signInWaiter = { resolve, promise };

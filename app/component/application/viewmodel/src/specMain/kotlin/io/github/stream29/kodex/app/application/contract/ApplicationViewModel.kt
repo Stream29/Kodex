@@ -98,11 +98,11 @@ public interface ApplicationViewModel : AutoCloseable {
     public val popup: StateFlow<ApplicationPopupState>
 
     /**
-     * Opens or reuses one Session child and selects its tab without mutating Session lifecycle.
+     * Opens or reuses one Session tab and selects it immediately without waiting for remote binding
+     * readiness or mutating Session lifecycle. Activation and binding proceed asynchronously on the tab.
      * @throws IllegalStateException if the Application is closed or the registry
      * violates stable-handle reuse.
-     * @throws Exception if opening fails; navigation remains unchanged.
-     * @throws kotlinx.coroutines.CancellationException if the caller is cancelled.
+     * @throws kotlinx.coroutines.CancellationException if the caller is cancelled before admission.
      */
     public suspend fun openSession(rootAgentId: AgentId): AgentTabViewModel
 
@@ -117,8 +117,9 @@ public interface ApplicationViewModel : AutoCloseable {
         selected: AgentId?,
     ): Unit
 
-    /** Revalidates both the selected binding and the exact history row after waiting. */
+    /** Validates the selected binding and exact history row under admission, then selects the child tab immediately. */
     public suspend fun enterChild(source: AgentPageActionTarget, childAgentId: AgentId, origin: ChildNavigationOrigin): Unit
+    /** Selects the parent tab immediately under admission; if [anchor] is non-null, locates it once the binding is ready while still selected. */
     public suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor? = null): Unit
 
     /**

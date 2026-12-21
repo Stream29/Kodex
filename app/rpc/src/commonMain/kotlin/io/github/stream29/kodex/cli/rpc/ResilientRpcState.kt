@@ -18,9 +18,11 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.transformLatest
@@ -34,24 +36,52 @@ import kotlin.time.Duration.Companion.seconds
 internal val Throwable.businessErrorCode: BusinessErrorCode?
     get() = (this as? BusinessCallException)?.reportedError?.code
 
+internal fun Throwable.hasBusinessErrorCode(code: BusinessErrorCode): Boolean {
+    val visited = mutableSetOf<Throwable>()
+    var current: Throwable? = this
+    while (current != null && visited.add(current)) {
+        if (current.businessErrorCode == code) return true
+        current = current.cause
+    }
+    return false
+}
+
 internal class RpcReconnectNotifications(
     val authenticationExpired: StateFlow<String?> = MutableStateFlow(null),
     val onAuthExpired: (Throwable) -> Unit = {},
     val onFailure: (String, Throwable) -> Unit = { name, error -> reconnectLogger.warn(error) { "$name interrupted; reconnecting." } },
     val onRecovered: () -> Unit = {},
     val onlineWakeups: Flow<Unit> = emptyFlow(),
-)
+    val upgradeQuiesced: StateFlow<Boolean> = MutableStateFlow(false),
+) {
+    val isStopped: Boolean
+        get() = authenticationExpired.value != null || upgradeQuiesced.value
+
+    suspend fun awaitStop() {
+        if (isStopped) return
+        combine(authenticationExpired, upgradeQuiesced) { expired, quiesced ->
+            expired != null || quiesced
+        }.first { it }
+    }
+}
 
 internal suspend fun RpcReconnectNotifications.waitForRetry(backoff: Duration) {
+    if (isStopped) return
     withTimeoutOrNull(backoff) {
-        merge(onlineWakeups, authenticationExpired.filterNotNull()).first()
+        merge(
+            onlineWakeups,
+            flow {
+                awaitStop()
+                emit(Unit)
+            },
+        ).first()
     }
 }
 
 internal fun FrontendApplicationContext.rpcReconnectNotifications() =
     RpcReconnectNotifications(
         authenticationExpired, onAuthExpired, onSubscriptionFailure, onSubscriptionRecovered,
-        onlineWakeups,
+        onlineWakeups, upgradeQuiesced,
     )
 
 /** Tracks one collector's interruption episode, including its optional sustained-failure timer. */
@@ -66,7 +96,7 @@ internal class RpcOutage(
             episode.collectLatest { failure ->
                 if (failure == null) return@collectLatest
                 delay(5.seconds)
-                if (episode.value !== failure) return@collectLatest
+                if (episode.value !== failure || notifications.isStopped) return@collectLatest
                 notifySustained(failure)
             }
         }
@@ -110,7 +140,10 @@ internal fun <T> resilientRpcFlow(
     onInterrupted: (Throwable, willRetry: Boolean) -> Unit = { _, _ -> },
     onSustained: ((Throwable) -> Unit)? = null,
     onStopped: (Throwable) -> Unit = {},
-): Flow<T> = notifications.authenticationExpired.transformLatest { expired ->
+): Flow<T> = combine(notifications.authenticationExpired, notifications.upgradeQuiesced) { expired, quiesced ->
+    expired to quiesced
+}.distinctUntilChanged().transformLatest { (expired, quiesced) ->
+    if (quiesced) return@transformLatest
     if (expired != null) {
         onStopped(IllegalStateException(expired))
         return@transformLatest
@@ -136,12 +169,13 @@ internal fun <T> resilientRpcFlow(
                     error
                 }
                 currentCoroutineContext().ensureActive()
-                if (failure.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) {
+                if (notifications.upgradeQuiesced.value) break
+                if (failure.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED)) {
                     onStopped(failure)
                     notifications.onAuthExpired(failure)
                     break
                 }
-                if (notifications.authenticationExpired.value != null) break
+                if (notifications.isStopped) break
                 val willRetry = retry(failure)
                 onInterrupted(failure, willRetry)
                 if (!willRetry) break
@@ -153,6 +187,7 @@ internal fun <T> resilientRpcFlow(
                 outage.interrupted(stream, failure)
                 failures = (failures + 1).coerceAtMost(6)
                 notifications.waitForRetry((base.coerceAtMost(max / 1.2) * jitter()).coerceAtMost(max))
+                if (notifications.isStopped) break
             }
         } finally {
             outage.close()

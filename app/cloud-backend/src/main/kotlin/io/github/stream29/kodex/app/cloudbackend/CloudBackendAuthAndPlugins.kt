@@ -157,6 +157,16 @@ internal val RpcProtocolVersionPlugin = createRouteScopedPlugin("RpcProtocolVers
     }
 }
 
+/**
+ * Dedicated [ChannelIOException] thrown only after confirming a request-channel read disconnect
+ * before response commit, allowing Ktor's silent [ChannelIOException] exit without forging
+ * [PureResponseWriteDisconnectMarker].
+ */
+internal class RequestReadDisconnectException(
+    message: String,
+    cause: Throwable,
+) : ChannelIOException(message, cause)
+
 /** Marker nested inside a [ChannelWriteException] to identify disconnects caught at a pure response write boundary. */
 internal class PureResponseWriteDisconnectMarker(cause: Throwable? = null) :
     IOException("Response write interrupted by client disconnect", cause)
@@ -197,7 +207,7 @@ internal fun Application.installCloudJsonAndStatusPages() {
         exception<Throwable> { call, cause ->
             if (cause is CancellationException) throw cause
             if (call.response.isCommitted && call.isDisconnectedWrite(cause)) return@exception
-            if (!call.response.isCommitted && cause is FileTransferRequestReadDisconnectException) {
+            if (!call.response.isCommitted && cause is RequestReadDisconnectException) {
                 throw cause
             }
             if (!call.response.isCommitted && cause.isPureResponseWriteDisconnect() && call.isDisconnectedWrite(cause)) {

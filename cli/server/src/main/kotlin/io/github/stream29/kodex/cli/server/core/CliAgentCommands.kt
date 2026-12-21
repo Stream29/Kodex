@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.progressNoteProb
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
+import io.github.stream29.kodex.agentsession.contract.normalizeSingleLineAgentName
 import io.github.stream29.kodex.agentsession.toAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -136,12 +137,13 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.AgentRename) { args ->
         val target = args.requiredAgentId()
-        val name = args.option("--name")?.trim() ?: cliUsage("Missing required --name.")
+        val rawName = args.option("--name") ?: cliUsage("Missing required --name.")
+        val name = normalizeSingleLineAgentName(rawName) ?: cliUsage("Name must be non-blank single-line text.")
         executeSessionAgentEnvelope(agentId = target, initialPhase = "rename") {
-            backend.renameAgent(target, name)
+            val writtenName = backend.renameAgent(target, name)
             buildJsonObject {
                 put("agent_id", target.value)
-                put("name", name)
+                put("name", writtenName)
             }
         }
     }

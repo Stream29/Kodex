@@ -134,14 +134,14 @@ public interface CliCoreBackend {
     public suspend fun listSessionSummaries(includeArchived: Boolean): List<SessionCatalogSummary>
     public suspend fun isRootAgent(agentId: AgentId): Boolean
     public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
-    public suspend fun renameSession(rootAgentId: AgentId, name: String): Unit
+    public suspend fun renameSession(rootAgentId: AgentId, name: String): String
     public suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt
     public suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveReceipt
     public suspend fun deleteSession(rootAgentId: AgentId): Boolean
 
     // --- Agents (entity receipts + async 202 controls) ---
     public suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage
-    public suspend fun renameAgent(agentId: AgentId, name: String): Unit
+    public suspend fun renameAgent(agentId: AgentId, name: String): String
     public suspend fun readAgentCommits(
         agentId: AgentId, types: Set<CommitType>, from: Long, to: Long?,
         first: Int?, last: Int?, expectedEpoch: RevertClock?,

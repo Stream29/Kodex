@@ -35,7 +35,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -110,7 +112,6 @@ internal class ApplicationViewModelImpl(
     override fun subscribeSummaries(observer: (Map<AgentId, AgentSummary>) -> Unit) = summaryStore.subscribe(observer)
     override val summaries = summaryStore.summaries
     private val AgentTabViewModel.role get() = summaries.value[agentId]?.role ?: AgentTabRole.Resolving
-    private val opening = mutableMapOf<AgentTabViewModel, Int>()
     private val catalogActions = object : SessionGroupActions {
         override val store = summaryStore
         override suspend fun open(rootAgentId: AgentId) { openSession(rootAgentId) }
@@ -192,52 +193,11 @@ internal class ApplicationViewModelImpl(
         }
     }
 
-    override suspend fun openSession(rootAgentId: AgentId): AgentTabViewModel =
-        checkNotNull(openAndSelect(rootAgentId, rootOnly = true)?.selectedTab)
-
-    private suspend fun openAndSelect(
-        agentId: AgentId,
-        relation: Pair<AgentId, AgentId>? = null,
-        rootOnly: Boolean = false,
-        valid: () -> Boolean = { true },
-    ): ApplicationNavigationState? {
-        val waiter = currentCoroutineContext()
-        waiter.ensureActive()
-        val work = commands.async {
-            val tab = commandMutex.withLock {
-                ensureOpen()
-                waiter.ensureActive()
-                if (!valid()) return@async null
-                sessions.acquire(agentId, retainOnInitialFailure = false).also {
-                    opening[it] = (opening[it] ?: 0) + 1
-                }
-            }
-            try {
-                sessions.awaitReady(tab, rootOnly)
-                commandMutex.withLock {
-                    ensureOpen()
-                    waiter.ensureActive()
-                    if (!valid() || tab.lifecycle.value == PersistedSessionLifecycleState.Closed) return@withLock null
-                    selectOpened(tab, relation)
-                }
-            } finally {
-                withContext(NonCancellable) {
-                    val release = commandMutex.withLock {
-                        val remaining = opening.getValue(tab) - 1
-                        if (remaining > 0) {
-                            opening[tab] = remaining
-                            return@withLock false
-                        }
-                        opening.remove(tab)
-                        if (navigation.value.tabs.any { it === tab }) return@withLock false
-                        sessions.release(tab)
-                        true
-                    }
-                    if (release) tab.shutdown()
-                }
-            }
-        }
-        return try { work.await() } finally { work.cancel() }
+    override suspend fun openSession(rootAgentId: AgentId): AgentTabViewModel = commandMutex.withLock {
+        ensureOpen()
+        val tab = sessions.acquire(rootAgentId)
+        selectOpened(tab)
+        tab
     }
 
     override suspend fun restoreTabs(
@@ -247,7 +207,7 @@ internal class ApplicationViewModelImpl(
         try {
             commandMutex.withLock {
                 ensureOpen()
-                if (navigation.value !== expected || expected.tabs.isNotEmpty() || opening.isNotEmpty()) return
+                if (navigation.value !== expected || expected.tabs.isNotEmpty()) return
                 try {
                     for (id in agentIds.distinct()) tabs += sessions.acquire(id, activate = false)
                     currentCoroutineContext().ensureActive()
@@ -340,21 +300,54 @@ internal class ApplicationViewModelImpl(
     }
 
     override suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor?) {
-        val parentId = parentOf(source.tab.agentId) ?: return
-        val selected = navigateFromAgent(parentId, relation = null) {
-            isCurrentPage(source) && parentOf(source.tab.agentId) == parentId
+        val snapshot = navigation.value
+        val selected = commandMutex.withLock {
+            ensureOpen()
+            if (navigation.value !== snapshot || !isCurrentPage(source)) return@withLock null
+            val parentId = parentOf(source.tab.agentId) ?: return@withLock null
+            val parent = sessions.acquire(parentId)
+            selectOpened(parent, relation = null)
         } ?: return
         if (anchor == null) return
         val parent = requireNotNull(selected.selectedTab)
-        val binding = parent.agent.value ?: return
-        parent.locateChildEvent(binding, source.tab.agentId, anchor) {
-            navigation.value === selected && source.tab.agent.value === source.agent &&
-                source.agent.lifecycle.value == AgentLifecycleState.Open && parent.agent.value === binding
-        }
+        val binding = parent.agent.value?.takeIf { parent.lifecycle.value == PersistedSessionLifecycleState.Open }
+            ?: awaitParentBinding(parent, selected, source)
+            ?: return
+        fun stillCurrent() = !closed.value && navigation.value === selected &&
+            source.tab.agent.value === source.agent &&
+            source.agent.lifecycle.value == AgentLifecycleState.Open &&
+            parent.agent.value === binding
+        if (!stillCurrent()) return
+        parent.locateChildEvent(binding, source.tab.agentId, anchor, ::stillCurrent)
     }
 
+    private sealed interface ParentBindingOutcome {
+        data class Ready(val agent: AgentViewModel) : ParentBindingOutcome
+        data object Abandoned : ParentBindingOutcome
+    }
+
+    private suspend fun awaitParentBinding(
+        parent: AgentTabViewModel,
+        selected: ApplicationNavigationState,
+        source: AgentPageActionTarget,
+    ): AgentViewModel? = combine(
+        combine(closed, navigation, source.tab.agent, source.agent.lifecycle) { isClosed, nav, srcAgent, srcLifecycle ->
+            !isClosed && nav === selected && srcAgent === source.agent && srcLifecycle == AgentLifecycleState.Open
+        },
+        parent.agent,
+        parent.lifecycle,
+    ) { valid, binding, lifecycle ->
+        when {
+            !valid -> ParentBindingOutcome.Abandoned
+            lifecycle is PersistedSessionLifecycleState.Failed || lifecycle == PersistedSessionLifecycleState.Closed ->
+                ParentBindingOutcome.Abandoned
+            binding != null && lifecycle == PersistedSessionLifecycleState.Open -> ParentBindingOutcome.Ready(binding)
+            else -> null
+        }
+    }.filterNotNull().first().let { (it as? ParentBindingOutcome.Ready)?.agent }
+
     /**
-     * Resolve outside the command lock: a slow activation must not block selection or close.
+     * Admit and publish selection immediately under the command lock without waiting for remote binding readiness.
      * Publish only against the original navigation snapshot, including an away-and-back switch.
      */
     private suspend fun navigateFromAgent(
@@ -363,9 +356,13 @@ internal class ApplicationViewModelImpl(
         valid: () -> Boolean,
     ): ApplicationNavigationState? {
         val snapshot = navigation.value
-        return openAndSelect(agentId, relation) {
-            navigation.value === snapshot && valid() &&
-                (relation == null || isValidChildAncestry(relation.second, relation.first))
+        return commandMutex.withLock {
+            ensureOpen()
+            if (navigation.value !== snapshot || !valid() ||
+                (relation != null && !isValidChildAncestry(relation.second, relation.first))
+            ) return@withLock null
+            val tab = sessions.acquire(agentId)
+            selectOpened(tab, relation)
         }
     }
 

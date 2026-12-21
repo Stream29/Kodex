@@ -47,6 +47,8 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -60,7 +62,6 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.transformLatest
@@ -281,9 +282,9 @@ internal class BuiltInSessionCore(
         var opening: Deferred<RoundFailure?>? = null
         try {
             val backoff = SessionRecoveryBackoff(jitter = jitter)
-            val expired = async { notifications.authenticationExpired.filterNotNull().first() }
+            val stopped = async { notifications.awaitStop() }
             var interrupted = false
-            while (notifications.authenticationExpired.value == null) {
+            while (!notifications.isStopped) {
                 val recovering = interrupted
                 // An SSE disconnect must not cancel a valid in-flight cold read.
                 if (!initialized.isCompleted && opening == null) {
@@ -306,12 +307,12 @@ internal class BuiltInSessionCore(
                     launch { it.await()?.let { failure -> round.failure.complete(failure) } }
                 }
                 val result = select<Pair<RoundFailure, Boolean>?> {
-                    expired.onAwait { null }
+                    stopped.onAwait { null }
                     attempt.onAwait { it }
                 }
                 watching?.cancel()
                 if (result == null) {
-                    attempt.cancel()
+                    attempt.cancelAndJoin()
                     break
                 }
                 val (ended, healthy) = result
@@ -319,9 +320,11 @@ internal class BuiltInSessionCore(
                     opening = null
                 }
                 val (stream, failure) = ended
+                if (notifications.upgradeQuiesced.value) break
                 if (healthy) backoff.reset()
                 if (failure.recoveryState() == null) {
-                    if (failure.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) notifications.onAuthExpired(failure)
+                    if (failure.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED)) notifications.onAuthExpired(failure)
+                    if (notifications.upgradeQuiesced.value) break
                     coreSyncLogger.warn(failure) { "Agent #${agentId.value} $stream observations stopped." }
                     val reason = when (failure.businessErrorCode) {
                         BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound(failure)
@@ -330,14 +333,21 @@ internal class BuiltInSessionCore(
                     }
                     initialized.completeExceptionally(reason)
                     invalidate(reason)
-                    expired.cancel()
+                    stopped.cancel()
                     return@coroutineScope
                 }
                 interrupted = true
                 outage.interrupted("Agent #${agentId.value} $stream", failure)
                 notifications.waitForRetry(backoff.next())
             }
-            expired.cancel()
+            stopped.cancel()
+            if (notifications.upgradeQuiesced.value) {
+                opening?.cancelAndJoin()
+                opening = null
+                outage.close()
+                projections.update { it.copy(round = null) }
+                awaitCancellation()
+            }
             projections.update { it.copy(round = null, disconnected = AgentCoreSyncState.Reconnecting) }
             val expiredFailure = IllegalStateException(checkNotNull(notifications.authenticationExpired.value))
             initialized.completeExceptionally(expiredFailure)
@@ -433,11 +443,14 @@ internal class BuiltInSessionCore(
             observedTurn.value = it is TurnState.Active
             haveTurn.complete(Unit)
         }
+        var receivedFirstHeadFrame = false
         observe(StatelessAgentRoutes.headChanges, { runtime.observeHead(agentId) }) {
+            val isColdFirstFrame = !receivedFirstHeadFrame && !recovering
+            receivedFirstHeadFrame = true
             projections.update { previous ->
                 previous.copy(
                     observedHead = previous.observedHead.newest(it),
-                    arrivals = previous.arrivals + 1,
+                    arrivals = if (isColdFirstFrame) previous.arrivals else previous.arrivals + 1,
                     publishedWindowHead = previous.publishedWindowHead?.takeUnless { window ->
                         window.revertClock.value < it.revertClock.value
                     },

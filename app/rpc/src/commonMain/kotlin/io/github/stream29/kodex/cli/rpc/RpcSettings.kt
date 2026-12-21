@@ -41,8 +41,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -80,6 +78,7 @@ public actual class RpcGlobalSettings private constructor(
     private val widths: MutableStateFlow<SidebarWidthRequests>,
     private val localScope: CoroutineScope,
     private val owner: Job,
+    private val notifications: RpcReconnectNotifications = RpcReconnectNotifications(),
 ) : AutoCloseable {
     public actual val models: StateFlow<List<ModelInfo>> = providerCatalogs.projectState { catalogs ->
         catalogs
@@ -185,7 +184,7 @@ public actual class RpcGlobalSettings private constructor(
         notifications: RpcReconnectNotifications,
         backoffJitter: () -> Double,
     ) {
-        if (notifications.authenticationExpired.value != null || !owner.isActive) return
+        if (notifications.isStopped || !owner.isActive) return
         val autoRefreshJob = Job(owner)
         val autoRefreshScope = CoroutineScope(localScope.coroutineContext + autoRefreshJob)
         val scheduler = createTrailingRefreshScheduler(
@@ -195,24 +194,27 @@ public actual class RpcGlobalSettings private constructor(
             initialDirty = false,
         ) {
             val backoff = SessionRecoveryBackoff(1.seconds, jitter = backoffJitter)
-            while (notifications.authenticationExpired.value == null && owner.isActive) {
+            while (!notifications.isStopped && owner.isActive) {
                 try {
                     val epoch = beginAcpClientsRefresh()
                     val clients = rpc.listAcpClientConfigs()
                     currentCoroutineContext().ensureActive()
-                    if (owner.isActive && notifications.authenticationExpired.value == null) {
+                    if (owner.isActive && !notifications.isStopped) {
                         publishAcpClientsList(epoch, clients)
                     }
                     break
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
-                    if (failure.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) {
+                    if (notifications.upgradeQuiesced.value || failure.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED)) {
+                        break
+                    }
+                    if (failure.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED)) {
                         notifications.onAuthExpired(failure)
                         break
                     }
                     reportOperationFailure("Could not load ACP clients", failure, visible = false)
-                    if (!failure.isRetryableRpcRead()) break
+                    if (!failure.isRetryableRpcRead() || notifications.isStopped) break
                     notifications.waitForRetry(backoff.next())
                 }
             }
@@ -224,7 +226,7 @@ public actual class RpcGlobalSettings private constructor(
                 .collect { scheduler.requestRefresh() }
         }
         localScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            notifications.authenticationExpired.filterNotNull().first()
+            notifications.awaitStop()
             scheduler.close()
             autoRefreshJob.cancel()
         }
@@ -245,6 +247,7 @@ public actual class RpcGlobalSettings private constructor(
 
     internal fun reportOperationFailure(operation: String, error: Throwable, visible: Boolean = true) {
         if (error is CancellationException) return
+        if (notifications.upgradeQuiesced.value || error.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED)) return
         val failure = error.toSettingsOperationFailure(operation)
         SettingsOperationLogger.error(error) { failure.displayText() }
         if (visible) mutableOperationFailure.value = failure
@@ -324,6 +327,7 @@ public actual class RpcGlobalSettings private constructor(
                     widths = widths,
                     localScope = local,
                     owner = owner,
+                    notifications = notifications,
                 ).also { instance ->
                     instance.startAcpClientAutoRefresh(rpc, notifications, acpRefreshJitter)
                 }

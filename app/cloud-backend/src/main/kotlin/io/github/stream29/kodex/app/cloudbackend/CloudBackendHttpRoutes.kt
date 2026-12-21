@@ -12,16 +12,9 @@ import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
-import io.ktor.http.content.OutgoingContent
-import io.ktor.server.application.ApplicationCall
-import io.ktor.server.application.ApplicationCallPipeline
-import io.ktor.server.application.Hook
-import io.ktor.server.application.PipelineCall
-import io.ktor.server.application.createRouteScopedPlugin
 import io.ktor.server.application.install
 import io.ktor.server.plugins.bodylimit.RequestBodyLimit
 import io.ktor.server.request.receive
-import io.ktor.server.response.ApplicationSendPipeline
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
@@ -31,8 +24,6 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.sessions.get
 import io.ktor.server.sessions.sessions
-import io.ktor.util.AttributeKey
-import io.ktor.util.pipeline.PipelineContext
 import io.ktor.util.toMap
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -83,52 +74,6 @@ internal suspend fun runReadinessChecks(
 
 private val httpRoutesLogger = KotlinLogging.logger {}
 
-private val ProbePureWriteScopeKey = AttributeKey<ProbePureWriteScope>("ProbePureWriteScope")
-
-private class ProbePureWriteScope(
-    val routeLabel: String,
-    val expectedStatus: HttpStatusCode,
-)
-
-private object ProbePureWriteHook : Hook<suspend PipelineContext<Any, PipelineCall>.(Any) -> Unit> {
-    override fun install(
-        pipeline: ApplicationCallPipeline,
-        handler: suspend PipelineContext<Any, PipelineCall>.(Any) -> Unit,
-    ) {
-        pipeline.sendPipeline.intercept(ApplicationSendPipeline.After, handler)
-    }
-}
-
-private val ProbePureWritePlugin = createRouteScopedPlugin("ProbePureWrite") {
-    on(ProbePureWriteHook) { subject ->
-        val scope = context.attributes.getOrNull(ProbePureWriteScopeKey) ?: return@on
-        if (subject !is OutgoingContent) return@on
-        context.attributes.remove(ProbePureWriteScopeKey)
-        val status = subject.status ?: context.response.status() ?: scope.expectedStatus
-        val completed = context.respondPureWrite(
-            routeLabel = scope.routeLabel,
-            status = status,
-            logger = httpRoutesLogger,
-        ) {
-            proceed()
-        }
-        if (!completed) finish()
-    }
-}
-
-private suspend inline fun <reified T : Any> ApplicationCall.respondProbe(
-    routeLabel: String,
-    status: HttpStatusCode,
-    payload: T,
-) {
-    attributes.put(ProbePureWriteScopeKey, ProbePureWriteScope(routeLabel, status))
-    try {
-        respond(status, payload)
-    } finally {
-        attributes.remove(ProbePureWriteScopeKey)
-    }
-}
-
 internal fun Routing.installCloudHealthRoutes(
     protocolVersion: String,
     backendInstanceId: () -> String,
@@ -137,10 +82,11 @@ internal fun Routing.installCloudHealthRoutes(
     checkTurnWakeupWorkerReady: suspend () -> Boolean,
     isDraining: () -> Boolean = { false },
     readinessTimeout: Duration = 2.seconds,
+    webRelease: () -> String? = { null },
 ) {
     route("/healthz") {
         install(NoStoreHeadersPlugin)
-        install(ProbePureWritePlugin)
+        install(PureResponseWritePlugin)
         get {
             call.trackBusinessDisconnect()
             val payload = HealthzResponse(
@@ -148,9 +94,10 @@ internal fun Routing.installCloudHealthRoutes(
                 businessProtocol = protocolVersion,
                 backendInstanceId = backendInstanceId(),
             )
-            call.respondProbe(
+            call.respondWithPureWrite(
                 routeLabel = "GET /healthz",
                 status = HttpStatusCode.OK,
+                logger = httpRoutesLogger,
                 payload = payload,
             )
         }
@@ -158,7 +105,7 @@ internal fun Routing.installCloudHealthRoutes(
 
     route("/readyz") {
         install(NoStoreHeadersPlugin)
-        install(ProbePureWritePlugin)
+        install(PureResponseWritePlugin)
         get {
             call.trackBusinessDisconnect()
             val failures = linkedMapOf<String, String>()
@@ -180,9 +127,15 @@ internal fun Routing.installCloudHealthRoutes(
                 turnWakeupWorker = wakeupWorkerOk,
                 failures = failures,
             )
-            call.respondProbe(
+            if (ready) {
+                webRelease()?.let { release ->
+                    call.response.header(KodexWebReleaseHeader, release)
+                }
+            }
+            call.respondWithPureWrite(
                 routeLabel = "GET /readyz",
                 status = status,
+                logger = httpRoutesLogger,
                 payload = payload,
             )
         }
@@ -215,6 +168,7 @@ internal fun Routing.installCloudHttpRoutes(
         checkRedisReady = checkRedisReady,
         checkTurnWakeupWorkerReady = checkTurnWakeupWorkerReady,
         isDraining = isDraining,
+        webRelease = { webAssets.release },
     )
 
     route("/api/v1") {

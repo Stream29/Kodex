@@ -12,9 +12,9 @@ import kotlin.time.Duration
 import kotlin.time.Instant
 
 public object HistoryPaging {
-    public const val PageSize: Int = 64
-    public const val InitialLoadSize: Int = 3 * PageSize
-    public const val PrefetchDistance: Int = PageSize
+    public const val PageSize: Int = 32
+    public const val InitialLoadSize: Int = 48
+    public const val PrefetchDistance: Int = PageSize / 2
     public const val MaxSize: Int = 4 * PageSize
 }
 

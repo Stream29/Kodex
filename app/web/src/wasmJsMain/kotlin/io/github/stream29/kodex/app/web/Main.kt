@@ -137,6 +137,7 @@ internal interface CloudBrowserHost {
         initialSidebarSeed: SidebarLocalSeed? = null,
         initialWorkspaceSeed: WorkspaceLocalSeed? = null,
         clearLocalBrowserData: (suspend () -> Unit)? = null,
+        onUpgradeRequired: (Throwable) -> Boolean = { false },
         show: suspend (CloudWorkspace) -> Unit,
     )
     suspend fun signOut()
@@ -147,7 +148,7 @@ internal interface CloudBrowserHost {
     fun onSignOutStarted() {}
     fun onSessionRevoked() {}
     fun requestUpdateCheck(conflict: Boolean) {}
-    suspend fun saveBeforeWorkspaceExit() {}
+    fun reloadForUpdateNow() { window.location.reload() }
     fun onWorkspaceActive(
         active: Boolean,
         onBfCacheExpire: ((String) -> Unit)? = null,
@@ -182,6 +183,16 @@ private fun Throwable.isConnectionOutage(): Boolean = when ((this as? BusinessCa
     null -> isRetryableFrontendReadFailure()
     BusinessErrorCode.UNAVAILABLE -> true
     else -> false
+}
+
+private fun Throwable.hasBusinessErrorCode(code: BusinessErrorCode): Boolean {
+    val visited = mutableSetOf<Throwable>()
+    var current: Throwable? = this
+    while (current != null && visited.add(current)) {
+        if ((current as? BusinessCallException)?.reportedError?.code == code) return true
+        current = current.cause
+    }
+    return false
 }
 
 private class BrowserCloudHost(private val protocolVersion: String) : CloudBrowserHost {
@@ -229,8 +240,8 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
         requestBrowserUpdateCheck(conflict)
     }
 
-    override suspend fun saveBeforeWorkspaceExit() {
-        saveBrowserWorkspaceBeforeExit().await()
+    override fun reloadForUpdateNow() {
+        reloadBrowserForUpdateNow()
     }
 
     override fun onWorkspaceActive(
@@ -259,6 +270,7 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
         initialSidebarSeed: SidebarLocalSeed?,
         initialWorkspaceSeed: WorkspaceLocalSeed?,
         clearLocalBrowserData: (suspend () -> Unit)?,
+        onUpgradeRequired: (Throwable) -> Boolean,
         show: suspend (CloudWorkspace) -> Unit,
     ) {
         withCloudBrowserBusinessClient(protocolVersion) { http ->
@@ -277,6 +289,7 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
                 initialSidebarSeed = initialSidebarSeed,
                 initialWorkspaceSeed = initialWorkspaceSeed,
                 clearLocalBrowserData = clearLocalBrowserData,
+                onUpgradeRequired = onUpgradeRequired,
             ) { app ->
                 show(CloudWorkspace(
                     app.authenticationExpired,
@@ -441,6 +454,17 @@ internal fun CloudBrowserApplication(
                             initialSidebarSeed = preloadedSidebarSeed,
                             initialWorkspaceSeed = preloadedWorkspaceSeed,
                             clearLocalBrowserData = clearLocalBrowserDataAction,
+                            onUpgradeRequired = {
+                                val active = activeWorkspace
+                                if (active != null) {
+                                    if (!signingOut && !active.signOutConfirmed) {
+                                        host.requestUpdateCheck(conflict = true)
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
                         ) { app ->
                             if (host.isRendererUnrecoverable()) {
                                 return@withWorkspace
@@ -528,10 +552,12 @@ internal fun CloudBrowserApplication(
                                 }
                             } finally {
                                 try {
-                                    // An upgrade cancels this scope before the outer catch sees UPGRADE_REQUIRED.
-                                    // Keep the real flush bridge registered through the shell's bounded receipt wait.
                                     if (exitReason == null && !session.signOutConfirmed) {
-                                        withContext(NonCancellable) { host.saveBeforeWorkspaceExit() }
+                                        withContext(NonCancellable) {
+                                            withTimeoutOrNull(1_500L) {
+                                                barrier.flushWithReceipt(forceVerify = false)
+                                            }
+                                        }
                                     }
                                 } finally {
                                     host.onWorkspaceActive(false, null, null)
@@ -553,9 +579,9 @@ internal fun CloudBrowserApplication(
                     throw cancelled
                 } catch (failure: Throwable) {
                     currentCoroutineContext().ensureActive()
-                    when ((failure as? BusinessCallException)?.reportedError?.code) {
-                        BusinessErrorCode.UPGRADE_REQUIRED -> throw failure
-                        BusinessErrorCode.UNAUTHENTICATED -> {
+                    when {
+                        failure.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED) -> throw failure
+                        failure.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED) -> {
                             exitReason = WorkspaceExitReason.Expired(failure.browserDiagnostic())
                             null
                         }
@@ -630,12 +656,12 @@ internal fun CloudBrowserApplication(
             currentCoroutineContext().ensureActive()
             tokenLabel = null
             val reload = failure is ReleaseMismatchSessionFailure || failure is ProtocolConflictSessionFailure ||
-                (failure as? BusinessCallException)?.reportedError?.code == BusinessErrorCode.UPGRADE_REQUIRED
+                failure.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED)
             if (reload) {
                 host.onSessionRevoked()
             }
             // Session conflicts and TemporaryBrowserSessionFailure already signalled in workspaceSession().
-            if (failure is BusinessCallException && failure.reportedError?.code == BusinessErrorCode.UPGRADE_REQUIRED) {
+            if (failure.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED)) {
                 host.requestUpdateCheck(conflict = true)
             } else if (failure.isConnectionOutage()) {
                 host.requestUpdateCheck(conflict = false)
@@ -795,7 +821,7 @@ internal fun CloudBrowserApplication(
                                 message?.let { UiProse(it, UiTextRole.Error) }
                                 UiActions {
                                     if (phase == CloudAuthPhase.ReloadRequired) {
-                                        UiAction("Reload Kodex Web", onClick = { window.location.reload() },
+                                        UiAction("Reload Kodex Web", onClick = { host.reloadForUpdateNow() },
                                             autoFocus = true, role = UiActionRole.Primary)
                                     } else {
                                         UiAction("Retry", onClick = { retryDelay = 1_000L; retry++ },
@@ -842,8 +868,8 @@ private external fun registerBrowserProtocol(protocol: String)
 @JsFun("(conflict) => { globalThis.kodexBrowserAuth?.requestUpdateCheck?.(conflict); }")
 private external fun requestBrowserUpdateCheck(conflict: Boolean)
 
-@JsFun("() => globalThis.kodexBrowserAuth?.saveBeforeWorkspaceExit?.() ?? Promise.resolve(null)")
-private external fun saveBrowserWorkspaceBeforeExit(): Promise<JsAny?>
+@JsFun("() => { if (typeof globalThis.kodexBrowserAuth?.reloadForUpdateNow === 'function') { globalThis.kodexBrowserAuth.reloadForUpdateNow(); } else { location.reload(); } }")
+private external fun reloadBrowserForUpdateNow()
 
 @JsFun("() => { globalThis.kodexBrowserAuth?.markAppAwaitingReady?.(); }")
 private external fun markBrowserAppAwaitingReady()

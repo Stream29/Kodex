@@ -145,17 +145,19 @@ internal fun SessionGroupsState.rows(
     }
 }
 
-internal fun TasksCatalogState.rows(
+internal fun tasksCatalogRowsImpl(
+    state: TasksCatalogState,
     selected: AgentId?,
     environments: List<EnvironmentDescriptor> = emptyList(),
+    isEnvironmentExpanded: (TaskEnvironmentKey) -> Boolean = state::isEnvironmentExpanded,
 ): List<SessionGroupRow> {
-    val taskGroups = groups?.filter {
-        it.rows.isNotEmpty() || (it.status == TaskSessionStatus.Idle && (hiddenIdleCount > 0 || idleLimit > 20))
-    } ?: return failure?.rows() ?: listOf(SessionGroupRow.Loading)
-    if (taskGroups.isEmpty()) return failure?.rows() ?: listOf(SessionGroupRow.Empty)
+    val taskGroups = state.groups?.filter {
+        it.rows.isNotEmpty() || (it.status == TaskSessionStatus.Idle && (state.hiddenIdleCount > 0 || state.idleLimit > 20))
+    } ?: return state.failure?.rows() ?: listOf(SessionGroupRow.Loading)
+    if (taskGroups.isEmpty()) return state.failure?.rows() ?: listOf(SessionGroupRow.Empty)
     val envById = environments.associateBy { it.environmentId.value }
     return buildList {
-        failure?.let { addAll(it.rows()) }
+        state.failure?.let { addAll(it.rows()) }
         for (group in taskGroups) {
             add(SessionGroupRow.TaskHeader(group.status, group.title, group.rows.size))
             val rowsByEnv = group.rows.groupBy { it.environmentId }
@@ -164,7 +166,7 @@ internal fun TasksCatalogState.rows(
                 val envLabel = environmentLabel(descriptor)
                 val envStatus = descriptor?.status
                 val envKey = TaskEnvironmentKey(status = group.status, environmentId = envId)
-                val expanded = isEnvironmentExpanded(envKey)
+                val expanded = isEnvironmentExpanded.invoke(envKey)
                 add(
                     SessionGroupRow.TaskEnvironmentHeader(
                         status = group.status,
@@ -191,8 +193,8 @@ internal fun TasksCatalogState.rows(
                 }
             }
             if (group.status == TaskSessionStatus.Idle) {
-                if (hiddenIdleCount > 0) add(SessionGroupRow.IdleLimit(hiddenIdleCount))
-                if (idleLimit > 20) add(SessionGroupRow.IdleLimit(null))
+                if (state.hiddenIdleCount > 0) add(SessionGroupRow.IdleLimit(state.hiddenIdleCount))
+                if (state.idleLimit > 20) add(SessionGroupRow.IdleLimit(null))
             }
         }
     }

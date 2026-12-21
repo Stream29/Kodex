@@ -23,15 +23,22 @@ import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.openai.escapeOpenAiDiagnosticText
+import io.github.stream29.kodex.openai.client.OpenAiModerationBlockedException
 import io.github.stream29.kodex.openai.client.OpenAiOperation
 import io.github.stream29.kodex.openai.client.OpenAiOperationContext
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
+import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
 import io.github.stream29.kodex.openai.client.contract.collectResponseEvents
+import io.github.stream29.kodex.openai.client.explicitModerationReason
 import io.github.stream29.kodex.openai.client.toFailureDiagnostic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlin.time.Clock
 
 private const val LocalCompactionInstructions: String =
     "You are compacting an ongoing engineering session into a self-contained plaintext handoff summary in the conversation's language. " +
@@ -152,6 +159,8 @@ public fun buildDeterministicPlaintextSummary(commits: List<AgentCommit>): Strin
  * summary against [target] using [model] (used by `LocalSummary` compaction and cross-provider
  * `reconfigureAgentExecution` handoffs). [budget] includes the summary instructions and prompt.
  * Each rejection lowers the request ceiling; each merge pass must reduce total history cost.
+ * [maxTransientRetries] caps total zero-output transient retries shared across all batches (default `0`);
+ * [beforeAttempt] guards each attempt and post-backoff retry.
  */
 public suspend fun requestLocalCompactionSummary(
     client: OpenAiClient,
@@ -160,9 +169,14 @@ public suspend fun requestLocalCompactionSummary(
     historyInput: List<ResponseItem.HistoryItem>,
     reasoningEffort: ReasoningEffort = ReasoningEffort.Low,
     budget: Long? = null,
+    maxTransientRetries: Int = 0,
+    clock: Clock = Clock.System,
+    retryDelay: suspend (Long) -> Unit = { delay(it) },
+    beforeAttempt: suspend () -> Unit = {},
 ): String {
     currentCoroutineContext().ensureActive()
     require(historyInput.isNotEmpty()) { "No readable history to summarize." }
+    require(maxTransientRetries >= 0) { "maxTransientRetries must be non-negative: $maxTransientRetries" }
     var limit = (budget ?: Long.MAX_VALUE).coerceAtLeast(0L) - summaryOverhead
     var groups = summaryGroups(historyInput)
     groups.firstOrNull { it.tokens > limit }?.let { group ->
@@ -171,6 +185,7 @@ public suspend fun requestLocalCompactionSummary(
                 "(budget $budget). Choose a summary model with a larger context window.",
         )
     }
+    var transientRetriesUsed = 0
     var rejection: Exception? = null
     while (true) {
         val total = groups.sumOf { it.tokens }
@@ -180,7 +195,7 @@ public suspend fun requestLocalCompactionSummary(
         while (start < groups.size) {
             currentCoroutineContext().ensureActive()
             val first = groups[start]
-            if (first.tokens > limit) throw checkNotNull(rejection)
+            if (first.tokens > limit) throw checkNotNull(rejection).withObservedRetries(transientRetriesUsed)
             var end = start + 1
             var size = first.tokens
             while (end < groups.size && size + groups[end].tokens <= targetSize) {
@@ -194,11 +209,22 @@ public suspend fun requestLocalCompactionSummary(
             }
             val batch = groups.subList(start, end)
             val input = batch.flatMap { it.items }
+            beforeAttempt()
             val summary = try {
-                requestSummaryBatch(client, target, model, input, reasoningEffort)
+                requestSummaryBatch(client, target, model, input, reasoningEffort, retriesUsed = transientRetriesUsed)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
+                if (failure is LocalSummaryFailure &&
+                    transientRetriesUsed < maxTransientRetries &&
+                    failure.isTransientRetryable
+                ) {
+                    transientRetriesUsed += 1
+                    currentCoroutineContext().ensureActive()
+                    retryDelay(responsesRetryDelayMillis(transientRetriesUsed, failure.retryAfter, clock))
+                    currentCoroutineContext().ensureActive()
+                    continue
+                }
                 val diagnostic = (failure as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic
                 if (diagnostic?.reason != OpenAiFailureReason.ContextLengthExceeded || batch.size == 1 ||
                     diagnostic.termination !in setOf(
@@ -206,7 +232,7 @@ public suspend fun requestLocalCompactionSummary(
                         OpenAiFailureTermination.ResponseIncomplete,
                         OpenAiFailureTermination.HttpError,
                     )
-                ) throw failure
+                ) throw failure.withObservedRetries(transientRetriesUsed)
                 rejection = failure
                 limit = size - 1
                 // Bisect by estimated cost, allowing a larger indivisible group up to the new hard limit.
@@ -220,7 +246,7 @@ public suspend fun requestLocalCompactionSummary(
             start = end
         }
         if (next.sumOf { it.tokens } >= total) {
-            throw rejection ?: IllegalStateException(
+            throw rejection?.withObservedRetries(transientRetriesUsed) ?: IllegalStateException(
                 "Local summary did not reduce the input enough to merge complete history groups. " +
                     "Choose a summary model with a larger context window.",
             )
@@ -258,14 +284,85 @@ private fun summaryGroups(history: List<ResponseItem.HistoryItem>): List<Summary
     if (start < history.size) add(SummaryGroup(history.subList(start, history.size)))
 }
 
-private class LocalSummaryFailure(
+internal class LocalSummaryFailure(
     override val failureDiagnostic: OpenAiFailureDiagnostic,
+    override val retries: Int = 0,
+    internal val retryAfter: OpenAiRetryAfter? = null,
+    internal val observedOutput: Boolean = false,
+    internal val lastResponseStatus: String? = null,
 ) : IllegalStateException(
-    "Local summary failed (${failureDiagnostic.reason ?: failureDiagnostic.termination}): " +
-        (failureDiagnostic.errorMessage ?: failureDiagnostic.incompleteReason ?: failureDiagnostic.errorCode ?: "No details"),
+    formatLocalSummaryFailureMessage(
+        diagnostic = failureDiagnostic,
+        retries = retries,
+        observedOutput = observedOutput,
+        lastResponseStatus = lastResponseStatus,
+    ),
 ), OpenAiFailureDiagnosticCarrier {
-    override val retries: Int? = null
     override val operationId: Long? = null
+
+    internal val isTransientRetryable: Boolean = !observedOutput && isRetryableLocalSummaryDiagnostic(failureDiagnostic)
+
+    internal fun withRetries(updatedRetries: Int): LocalSummaryFailure =
+        if (updatedRetries == retries) {
+            this
+        } else {
+            LocalSummaryFailure(
+                failureDiagnostic = failureDiagnostic,
+                retries = updatedRetries,
+                retryAfter = retryAfter,
+                observedOutput = observedOutput,
+                lastResponseStatus = lastResponseStatus,
+            )
+        }
+}
+
+private fun Exception.withObservedRetries(retriesUsed: Int): Exception =
+    if (this is LocalSummaryFailure && retries != retriesUsed) withRetries(retriesUsed) else this
+
+private fun isRetryableLocalSummaryDiagnostic(diagnostic: OpenAiFailureDiagnostic): Boolean {
+    val isPureMissingTerminal =
+        diagnostic.termination == OpenAiFailureTermination.MissingTerminal &&
+            diagnostic.reason == null
+    val status = diagnostic.httpStatus
+    val isTransientServerError =
+        diagnostic.reason == OpenAiFailureReason.ServerError &&
+            diagnostic.termination in setOf(
+                OpenAiFailureTermination.ResponseFailed,
+                OpenAiFailureTermination.HttpError,
+            ) &&
+            (status == null || status in 200..299 || status >= 500)
+    return isPureMissingTerminal || isTransientServerError
+}
+
+private fun formatLocalSummaryFailureMessage(
+    diagnostic: OpenAiFailureDiagnostic,
+    retries: Int,
+    observedOutput: Boolean,
+    lastResponseStatus: String?,
+): String = buildString {
+    append("Local summary failed (${diagnostic.reason ?: diagnostic.termination})")
+    diagnostic.httpStatus?.let { append(" (HTTP $it)") }
+    append(": ")
+    val detail = diagnostic.errorMessage
+        ?: diagnostic.incompleteReason
+        ?: diagnostic.errorCode
+        ?: if (diagnostic.termination == OpenAiFailureTermination.MissingTerminal) {
+            "Local summary stream ended before completion."
+        } else {
+            "No details"
+        }
+    append(escapeOpenAiDiagnosticText(detail))
+    listOf(
+        "code" to diagnostic.errorCode,
+        "type" to diagnostic.errorType,
+        "incomplete reason" to diagnostic.incompleteReason,
+        "request ID" to diagnostic.requestId,
+        "response ID" to diagnostic.responseId,
+        "response status" to lastResponseStatus,
+    ).forEach { (name, value) ->
+        if (!value.isNullOrBlank()) append(" $name=${escapeOpenAiDiagnosticText(value)};")
+    }
+    append(" observedOutput=$observedOutput; retries=$retries;")
 }
 
 private suspend fun requestSummaryBatch(
@@ -274,7 +371,14 @@ private suspend fun requestSummaryBatch(
     model: OpenAiModelId,
     historyInput: List<ResponseItem.HistoryItem>,
     reasoningEffort: ReasoningEffort,
+    retriesUsed: Int,
 ): String {
+    var headers: OpenAiResponseHeaders? = null
+    var retryAfter: OpenAiRetryAfter? = null
+    var latestDiagnostic: OpenAiFailureDiagnostic? = null
+    var observedResponseId: String? = null
+    var lastResponseStatus: String? = null
+    var observedOutput = false
     var completed: ResponsesStreamEvent.Completed? = null
 
     withContext(OpenAiOperationContext(OpenAiOperation.Compaction)) {
@@ -285,22 +389,109 @@ private suspend fun requestSummaryBatch(
             store = false,
             tools = emptyList(),
             reasoning = Reasoning(effort = reasoningEffort),
+            onResponseHeaders = { observedHeaders ->
+                headers = observedHeaders
+                retryAfter = observedHeaders.retryAfter ?: retryAfter
+            },
             target = target,
         ).collectResponseEvents(target.protocol) { observed ->
-            when (val event = observed.event) {
+            val event = observed.event
+            event.explicitModerationReason()?.let { reason ->
+                val details = event.toFailureDiagnostic() ?: event.otherModerationDiagnostic()
+                val responseId = details?.responseId?.takeIf(String::isNotBlank)
+                    ?: (event as? ResponsesStreamEvent.Metadata)?.responseId?.takeIf(String::isNotBlank)
+                    ?: observedResponseId
+                throw OpenAiModerationBlockedException(
+                    reason = reason,
+                    httpStatus = details?.httpStatus ?: headers?.httpStatus,
+                    requestId = details?.requestId?.takeIf(String::isNotBlank)
+                        ?: headers?.requestId?.takeIf(String::isNotBlank),
+                    responseId = responseId,
+                    diagnostic = details,
+                )
+            }
+            when (event) {
+                is ResponsesStreamEvent.Created -> {
+                    event.response.id.takeIf(String::isNotBlank)?.let { observedResponseId = it }
+                    event.response.status?.takeIf(String::isNotBlank)?.let { lastResponseStatus = it }
+                    if (event.response.output.isNotEmpty()) observedOutput = true
+                    event.toFailureDiagnostic()?.let { latestDiagnostic = it }
+                }
+                is ResponsesStreamEvent.InProgress -> {
+                    event.response.id.takeIf(String::isNotBlank)?.let { observedResponseId = it }
+                    event.response.status?.takeIf(String::isNotBlank)?.let { lastResponseStatus = it }
+                    if (event.response.output.isNotEmpty()) observedOutput = true
+                    event.toFailureDiagnostic()?.let { latestDiagnostic = it }
+                }
+                is ResponsesStreamEvent.Metadata -> {
+                    event.responseId?.takeIf(String::isNotBlank)?.let { observedResponseId = it }
+                }
+                is ResponsesStreamEvent.OutputItemAdded,
+                is ResponsesStreamEvent.OutputItemDone,
+                is ResponsesStreamEvent.ContentPartAdded,
+                is ResponsesStreamEvent.ContentPartDone,
+                is ResponsesStreamEvent.OutputTextDelta,
+                is ResponsesStreamEvent.OutputTextDone,
+                is ResponsesStreamEvent.ReasoningTextDelta,
+                is ResponsesStreamEvent.ReasoningTextDone,
+                is ResponsesStreamEvent.ReasoningSummaryTextDelta,
+                is ResponsesStreamEvent.ReasoningSummaryTextDone,
+                is ResponsesStreamEvent.ReasoningSummaryPartAdded,
+                is ResponsesStreamEvent.FunctionCallArgumentsDelta,
+                is ResponsesStreamEvent.FunctionCallArgumentsDone,
+                is ResponsesStreamEvent.ToolCallInputDelta,
+                is ResponsesStreamEvent.ToolCallInputDone,
+                is ResponsesStreamEvent.WebSearchCallInProgress,
+                is ResponsesStreamEvent.WebSearchCallSearching,
+                is ResponsesStreamEvent.WebSearchCallCompleted -> {
+                    observedOutput = true
+                }
                 is ResponsesStreamEvent.Completed -> {
                     check(observed.outputAligned) { "Conflicting local summary output." }
                     completed = event
                 }
                 is ResponsesStreamEvent.Incomplete,
                 is ResponsesStreamEvent.Error,
-                is ResponsesStreamEvent.Failed -> throw LocalSummaryFailure(checkNotNull(event.toFailureDiagnostic()))
-                else -> Unit
+                is ResponsesStreamEvent.Failed -> {
+                    val base = checkNotNull(event.toFailureDiagnostic())
+                    val diagnostic = base.copy(
+                        httpStatus = base.httpStatus ?: headers?.httpStatus,
+                        requestId = base.requestId?.takeIf(String::isNotBlank)
+                            ?: headers?.requestId?.takeIf(String::isNotBlank),
+                        responseId = base.responseId?.takeIf(String::isNotBlank) ?: observedResponseId,
+                    )
+                    throw LocalSummaryFailure(
+                        failureDiagnostic = diagnostic,
+                        retries = retriesUsed,
+                        retryAfter = retryAfter,
+                        observedOutput = observedOutput,
+                        lastResponseStatus = lastResponseStatus,
+                    )
+                }
+                is ResponsesStreamEvent.Other -> Unit
             }
         }
     }
 
-    val output = checkNotNull(completed) { "Local summary stream ended before completion." }.response.output
+    val finished = completed ?: run {
+        val base = latestDiagnostic ?: OpenAiFailureDiagnostic(OpenAiFailureTermination.MissingTerminal)
+        val diagnostic = base.copy(
+            termination = OpenAiFailureTermination.MissingTerminal,
+            httpStatus = base.httpStatus ?: headers?.httpStatus,
+            requestId = base.requestId?.takeIf(String::isNotBlank)
+                ?: headers?.requestId?.takeIf(String::isNotBlank),
+            responseId = base.responseId?.takeIf(String::isNotBlank) ?: observedResponseId,
+        )
+        throw LocalSummaryFailure(
+            failureDiagnostic = diagnostic,
+            retries = retriesUsed,
+            retryAfter = retryAfter,
+            observedOutput = observedOutput,
+            lastResponseStatus = lastResponseStatus,
+        )
+    }
+
+    val output = finished.response.output
     check(output.all { it is ResponseItem.Reasoning || it is ResponseItem.Message && it.role == MessageRole.Assistant }) {
         "Unexpected non-summary output."
     }

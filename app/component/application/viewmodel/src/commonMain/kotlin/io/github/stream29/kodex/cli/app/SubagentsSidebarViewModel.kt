@@ -27,9 +27,8 @@ internal class SubagentsSidebarViewModelImpl(
     private val query get() = queryState.value
     override val includeCompleted = queryState.map { it.includeCompleted }.distinctUntilChanged()
     private var collapsedEnvironments: Set<TaskEnvironmentKey> = initialFolds?.collapsedEnvironments.orEmpty()
-    private var foldsTouchedByUser: Boolean = false
-    private val mutableLocalFoldsPersistence = MutableStateFlow<SubagentsSidebarManualFolds?>(null)
-    override val localFoldsPersistence = mutableLocalFoldsPersistence.asStateFlow()
+    private val manualFolds = createManualFoldPersistence<SubagentsSidebarManualFolds>()
+    override val localFoldsPersistence = manualFolds.persistence
     private class Request(val tab: AgentTabViewModel, val query: SubagentsQuery)
     private val active = MutableStateFlow<Request?>(null)
     private data class Snapshot(val query: SubagentsQuery, val revision: Long?, val ready: SubagentsSidebarState.Ready)
@@ -111,18 +110,18 @@ internal class SubagentsSidebarViewModelImpl(
     }
 
     override fun toggleEnvironment(key: TaskEnvironmentKey) {
-        foldsTouchedByUser = true
-        collapsedEnvironments =
-            if (key in collapsedEnvironments) collapsedEnvironments - key else collapsedEnvironments + key
-        lastSuccess = lastSuccess?.let { it.copy(ready = it.ready.copy(collapsedEnvironments = collapsedEnvironments)) }
-        updateReady { it.copy(collapsedEnvironments = collapsedEnvironments) }
-        mutableLocalFoldsPersistence.value = SubagentsSidebarManualFolds(collapsedEnvironments)
+        manualFolds.recordManualEdit {
+            val updated =
+                if (key in collapsedEnvironments) collapsedEnvironments - key else collapsedEnvironments + key
+            collapsedEnvironments = updated
+            updateReady { it.copy(collapsedEnvironments = updated) }
+            SubagentsSidebarManualFolds(updated)
+        }
     }
 
     override fun restoreManualFolds(folds: SubagentsSidebarManualFolds, onlyIfUntouched: Boolean) {
-        if (onlyIfUntouched && foldsTouchedByUser) return
+        if (!manualFolds.canRestore(onlyIfUntouched)) return
         collapsedEnvironments = folds.collapsedEnvironments
-        lastSuccess = lastSuccess?.let { it.copy(ready = it.ready.copy(collapsedEnvironments = collapsedEnvironments)) }
         updateReady { it.copy(collapsedEnvironments = collapsedEnvironments) }
     }
 

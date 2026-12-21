@@ -30,9 +30,11 @@ internal class RpcSessionSettingsSource private constructor(
     scope: CoroutineScope,
     currentChanges: Flow<Boolean>,
     private val isCurrent: () -> Boolean,
-    private val canRenameSession: Boolean,
+    private val renameAgent: (suspend (String) -> Unit)?,
     sessionNameFlow: StateFlow<String>,
 ) : SessionSettingsDataSource {
+    private val canRenameSession: Boolean get() = renameAgent != null
+
     constructor(view: RpcAgentTab, scope: CoroutineScope) : this(view, view.current(), scope, { true })
 
     internal constructor(
@@ -40,15 +42,16 @@ internal class RpcSessionSettingsSource private constructor(
     ) : this(
         binding, scope, view.binding.map { it === binding },
         { view.isOpenBinding(binding) && view.summary?.role == AgentTabRole.Root && isPageCurrent() },
-        view.summary?.role == AgentTabRole.Root, binding.summaryName,
+        if (view.summary?.role == AgentTabRole.Root) view::renameAgent else null,
+        binding.summaryName,
     )
 
     internal constructor(
-        agent: RpcAgentViewModel, scope: CoroutineScope, isPageCurrent: () -> Boolean, canRenameSession: Boolean,
+        agent: RpcAgentViewModel, scope: CoroutineScope, isPageCurrent: () -> Boolean,
     ) : this(
         agent.binding, scope, agent.lifecycle.map { it == AgentLifecycleState.Open },
         { agent.lifecycle.value == AgentLifecycleState.Open && isPageCurrent() },
-        canRenameSession,
+        null,
         agent.binding.summaryName,
     )
 
@@ -109,13 +112,14 @@ internal class RpcSessionSettingsSource private constructor(
     }
 
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean = lock.withLock {
-        if (!canRenameSession || !isCurrent()) return false
+        val performRename = renameAgent ?: return false
+        if (!isCurrent()) return false
         val trimmed = sessionName.trim()
         require(trimmed.isNotBlank())
         val expected = (state.value as? SessionSettingsDataState.Available)?.snapshot ?: return false
         if (expected.revision != expectedRevision) return false
         checkOwner()
-        binding.renameAgent(trimmed)
+        binding.renameAgent { performRename(trimmed) }
         true
     }
 

@@ -16,7 +16,12 @@ public data class EnvironmentFilesRootKey(
     public val rootDirectory: String,
 )
 
-/** Normalizes `(environmentId, rootDirectory)` for local persistence, or `null` if invalid. */
+/**
+ * Normalizes `(environmentId, rootDirectory)` for local persistence, or returns `null` if invalid.
+ *
+ * Normalization is idempotent: re-normalizing a non-null result returns the same
+ * [EnvironmentFilesRootKey].
+ */
 public expect fun normalizeEnvironmentFilesRootKey(
     environmentId: String,
     rootDirectory: String,
@@ -25,6 +30,9 @@ public expect fun normalizeEnvironmentFilesRootKey(
 /**
  * Normalizes an explicitly expanded directory [path] strictly beneath [root], or returns `null`
  * if [path] is invalid, equals [root], or lies outside [root].
+ *
+ * Normalization is idempotent and invariant to whether [root] has already been normalized:
+ * re-normalizing a non-null result under the same root returns the same string.
  */
 public expect fun normalizeEnvironmentFileExpandedPath(
     root: EnvironmentFilesRootKey,
@@ -63,10 +71,16 @@ public interface EnvironmentFilesViewModel {
     public val state: StateFlow<EnvironmentFilesState>
 
     /**
-     * Latest bounded (`<= 64`) explicit expanded directory paths per user-touched normalized
-     * `(environmentId, rootDirectory)` for host-local persistence, or `null` until the user
-     * explicitly calls [toggleDirectory]. Never emits for [restoreExpandedDirectories] and never
-     * includes preview files or edit buffers.
+     * Latest final persistence snapshot of explicitly expanded directory paths per user-touched
+     * normalized `(environmentId, rootDirectory)`, or `null` until the user explicitly calls
+     * [toggleDirectory].
+     *
+     * Each published root key is already normalized by [normalizeEnvironmentFilesRootKey], and
+     * each value list is already normalized by [normalizeEnvironmentFileExpandedPath], deduplicated
+     * in visible traversal order, and bounded to at most [MaxPersistedEnvironmentFileExpandedPaths]
+     * entries (empty when all subdirectories under that root are collapsed). Downstream persistence
+     * observers and encoders consume these keys and lists directly without re-projecting them.
+     * Never emits for [restoreExpandedDirectories] and never includes preview files or edit buffers.
      */
     public val localExpandedPersistence: StateFlow<Map<EnvironmentFilesRootKey, List<String>>?>
         get() = EmptyEnvironmentFilesExpandedPersistence

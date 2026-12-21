@@ -304,8 +304,8 @@ public class HistoryScrollEffect(
  * This is Agent history across index/work/unstable timelines, not one timeline or one Session.
  *
  * Initial loading reads a bounded tail. Access hints load adjacent pages, not single structural
- * chunks. The implementation uses 64-item pages, a 192-item initial load, a 64-item two-sided
- * prefetch distance and a soft 256-item budget. All counts address top-level items.
+ * chunks. The implementation uses 32-item pages, a 48-item initial load, a 16-item two-sided
+ * prefetch distance and a soft 128-item budget. All counts address top-level items.
  * Whole-page eviction happens only over budget, outside the viewport plus prefetch region;
  * unusually large viewports can temporarily exceed that budget. Expensive payloads belong to cached item ViewModels.
  * Work Groups own their exact newest-first children while expanded and release them on collapse.

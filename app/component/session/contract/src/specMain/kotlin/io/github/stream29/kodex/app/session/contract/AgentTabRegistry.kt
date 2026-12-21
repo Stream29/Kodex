@@ -15,11 +15,8 @@ public interface AgentTabRegistry {
 
     /** Local admission only. An inactive acquisition restores a tab without starting a binding. */
     public suspend fun acquire(
-        agentId: AgentId, activate: Boolean = true, retainOnInitialFailure: Boolean = true,
+        agentId: AgentId, activate: Boolean = true,
     ): AgentTabViewModel
-
-    /** Wait outside navigation admission. A role mismatch rejects only this waiter. */
-    public suspend fun awaitReady(target: AgentTabViewModel, rootOnly: Boolean = false): Unit
 
     /** Detach this exact handle. The caller waits for shutdown outside navigation admission. */
     public suspend fun release(target: AgentTabViewModel): Unit

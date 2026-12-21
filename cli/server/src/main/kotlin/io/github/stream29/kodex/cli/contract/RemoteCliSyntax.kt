@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.contract
 
 import com.github.ajalt.clikt.core.UsageError
 import io.github.stream29.kodex.agentschedule.contract.parseZonedCron
+import io.github.stream29.kodex.agentsession.contract.normalizeSingleLineAgentName
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
 import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
@@ -507,6 +508,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(SessionRename, "Update only the Session's title.", listOf(agent, legacySession, opt("name", "TEXT", "New Session title."))) {
         rejectLegacySession()
         required("--agent", "--name")
+        validateAgentName()
     },
     CliLeaf(SessionArchive, "Archive the specified root Session without stopping any running turn.", listOf(agent, legacySession)) {
         rejectLegacySession()
@@ -629,7 +631,7 @@ private fun CliArguments.rejectLegacySession() {
 
 private fun CliArguments.validateAgentName() {
     option("--name")?.let { text ->
-        requireSyntax(text.isNotBlank() && text.none { it.isISOControl() || it == '\u2028' || it == '\u2029' }) {
+        requireSyntax(normalizeSingleLineAgentName(text) != null) {
             "Name must be non-blank single-line text."
         }
     }

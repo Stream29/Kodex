@@ -27,7 +27,6 @@ import io.ktor.server.routing.RoutingCall
 import io.ktor.server.routing.get
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
-import io.ktor.util.cio.ChannelIOException
 import io.ktor.util.cio.ChannelWriteException
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.ByteWriteChannel
@@ -49,18 +48,9 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import org.eclipse.jetty.io.EofException
 import org.eclipse.jetty.util.Callback
 
 private val fileTransferLogger = KotlinLogging.logger {}
-
-/**
- * Dedicated [ChannelIOException] thrown only after confirming a PUT file-transfer request-channel
- * read disconnect before response commit, allowing Ktor's silent [ChannelIOException] exit without
- * forging [PureResponseWriteDisconnectMarker].
- */
-internal class FileTransferRequestReadDisconnectException(cause: Throwable) :
-    ChannelIOException("File transfer request body read interrupted by client disconnect", cause)
 
 private class FileTransferRequestReadInterrupted(override val cause: Throwable) :
     IOException("File transfer request body read interrupted by client disconnect", cause)
@@ -144,7 +134,7 @@ private suspend fun RoutingCall.handleFileUpload(endpoint: BoundedByteStream) {
                 maxBytes = endpoint.metadata.toLongOrNull(),
                 contentLength = length,
                 mapReadFailure = { failure ->
-                    if (isFileTransferRequestReadDisconnect(failure)) {
+                    if (isConfirmedRequestReadDisconnect(failure)) {
                         FileTransferRequestReadInterrupted(failure)
                     } else {
                         failure
@@ -168,7 +158,10 @@ private suspend fun RoutingCall.handleFileUpload(endpoint: BoundedByteStream) {
             committed = response.isCommitted,
             failure = cause,
         )
-        throw FileTransferRequestReadDisconnectException(cause)
+        throw RequestReadDisconnectException(
+            "File transfer request body read interrupted by client disconnect",
+            cause,
+        )
     } catch (cause: Throwable) {
         abortStream(cause, requireCommitted = true)
         abortEndpoint(cause)
@@ -559,15 +552,11 @@ private suspend fun RoutingCall.receiveFileTransferChannel(): ByteReadChannel = 
 } catch (cause: CancellationException) {
     throw cause
 } catch (cause: Exception) {
-    if (isFileTransferRequestReadDisconnect(cause)) {
+    if (isConfirmedRequestReadDisconnect(cause)) {
         throw FileTransferRequestReadInterrupted(cause)
     }
     throw cause
 }
-
-private fun RoutingCall.isFileTransferRequestReadDisconnect(failure: Throwable): Boolean =
-    isDisconnectedRead(failure) ||
-        failure.businessFailureCauses().any { it is EofException }
 
 private suspend fun RoutingCall.respondFileTransferStatus(
     direction: FileTransferDirection,

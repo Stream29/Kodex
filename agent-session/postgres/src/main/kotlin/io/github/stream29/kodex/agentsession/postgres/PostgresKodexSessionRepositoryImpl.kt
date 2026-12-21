@@ -21,6 +21,7 @@ import io.github.stream29.kodex.agentsession.contract.BackendAskReceipt
 import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
+import io.github.stream29.kodex.agentsession.contract.normalizeNonBlankName
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
 import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
 import io.github.stream29.kodex.agentsession.contract.SessionCatalogSummary
@@ -421,8 +422,7 @@ public class PostgresKodexSessionRepository internal constructor(
         dbTransaction { readAgentName(agentId) }
 
     public override suspend fun renameAgent(agentId: AgentId, name: String) {
-        val trimmed = name.trim()
-        require(trimmed.isNotEmpty()) { "Agent name must not be blank." }
+        val trimmed = requireNotNull(normalizeNonBlankName(name)) { "Agent name must not be blank." }
         withContext(NonCancellable) {
             dbTransaction { renameAgentInTx(agentId, trimmed) }
             publishCatalogChange()
@@ -430,8 +430,7 @@ public class PostgresKodexSessionRepository internal constructor(
     }
 
     public override suspend fun renameSession(rootAgentId: AgentId, name: String) {
-        val trimmed = name.trim()
-        require(trimmed.isNotEmpty()) { "Session name must not be blank." }
+        val trimmed = requireNotNull(normalizeNonBlankName(name)) { "Session name must not be blank." }
         withContext(NonCancellable) {
             dbTransaction { renameRoot(rootAgentId, trimmed) }
             publishCatalogChange()
@@ -439,8 +438,7 @@ public class PostgresKodexSessionRepository internal constructor(
     }
 
     public override suspend fun compareAndSetDefaultSessionName(rootAgentId: AgentId, name: String): Boolean {
-        val trimmed = name.trim()
-        require(trimmed.isNotEmpty()) { "Session name must not be blank." }
+        val trimmed = requireNotNull(normalizeNonBlankName(name)) { "Session name must not be blank." }
         return withContext(NonCancellable) {
             dbTransaction { setDefaultRootName(rootAgentId, trimmed) }
                 .also { if (it) publishCatalogChange() }

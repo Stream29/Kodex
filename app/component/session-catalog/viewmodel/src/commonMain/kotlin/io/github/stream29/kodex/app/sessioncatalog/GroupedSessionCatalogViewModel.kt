@@ -96,11 +96,10 @@ private class GroupedCatalog(
             )
         },
     )
-    private var foldsTouchedByUser: Boolean = false
-    private val mutableLocalFoldsPersistence = MutableStateFlow<SessionCatalogManualFolds?>(null)
+    private val manualFolds = createManualFoldPersistence<SessionCatalogManualFolds>()
     override val state = model.asStateFlow()
     override val environments = reads.environments
-    override val localFoldsPersistence = mutableLocalFoldsPersistence.asStateFlow()
+    override val localFoldsPersistence = manualFolds.persistence
 
     override fun setShowArchived(enabled: Boolean) = model.update {
         it.copy(showArchived = enabled)
@@ -109,33 +108,35 @@ private class GroupedCatalog(
         it.copy(showScheduled = enabled)
     }
     override fun toggleEnvironment(environmentId: String, focus: SessionGroupFocus?) {
-        foldsTouchedByUser = true
-        val updated = model.updateAndGet {
-            val nextExpanded = !it.isEnvironmentExpanded(environmentId, focus)
-            it.copy(
-                manualEnvironmentExpansion = it.manualEnvironmentExpansion + (environmentId to nextExpanded),
-                pages = if (nextExpanded) it.pages else it.pages.filterKeys { key -> key.environmentId != environmentId },
+        manualFolds.recordManualEdit {
+            val updated = model.updateAndGet {
+                val nextExpanded = !it.isEnvironmentExpanded(environmentId, focus)
+                it.copy(
+                    manualEnvironmentExpansion = it.manualEnvironmentExpansion + (environmentId to nextExpanded),
+                    pages = if (nextExpanded) it.pages else it.pages.filterKeys { key -> key.environmentId != environmentId },
+                )
+            }
+            sanitizeSessionCatalogManualFolds(
+                SessionCatalogManualFolds(updated.manualEnvironmentExpansion, updated.manualExpansion),
             )
         }
-        mutableLocalFoldsPersistence.value = sanitizeSessionCatalogManualFolds(
-            SessionCatalogManualFolds(updated.manualEnvironmentExpansion, updated.manualExpansion),
-        )
     }
     override fun toggleGroup(key: SessionGroupKey, focus: SessionGroupFocus?) {
-        foldsTouchedByUser = true
-        val updated = model.updateAndGet {
-            val nextExpanded = !it.isDirectoryExpanded(key, focus)
-            it.copy(
-                manualExpansion = it.manualExpansion + (key to nextExpanded),
-                pages = if (nextExpanded) it.pages else it.pages - key,
+        manualFolds.recordManualEdit {
+            val updated = model.updateAndGet {
+                val nextExpanded = !it.isDirectoryExpanded(key, focus)
+                it.copy(
+                    manualExpansion = it.manualExpansion + (key to nextExpanded),
+                    pages = if (nextExpanded) it.pages else it.pages - key,
+                )
+            }
+            sanitizeSessionCatalogManualFolds(
+                SessionCatalogManualFolds(updated.manualEnvironmentExpansion, updated.manualExpansion),
             )
         }
-        mutableLocalFoldsPersistence.value = sanitizeSessionCatalogManualFolds(
-            SessionCatalogManualFolds(updated.manualEnvironmentExpansion, updated.manualExpansion),
-        )
     }
     override fun restoreManualFolds(folds: SessionCatalogManualFolds, onlyIfUntouched: Boolean) {
-        if (onlyIfUntouched && foldsTouchedByUser) return
+        if (!manualFolds.canRestore(onlyIfUntouched)) return
         val sanitized = sanitizeSessionCatalogManualFolds(folds)
         model.update { current ->
             current.copy(
@@ -243,11 +244,10 @@ private class TasksCatalog(
             TasksCatalogState(manualEnvironmentExpansion = initialFolds.manualEnvironmentExpansion)
         },
     )
-    private var foldsTouchedByUser: Boolean = false
-    private val mutableLocalFoldsPersistence = MutableStateFlow<TasksCatalogManualFolds?>(null)
+    private val manualFolds = createManualFoldPersistence<TasksCatalogManualFolds>()
     override val state = model.asStateFlow()
     override val environments = reads.environments
-    override val localFoldsPersistence = mutableLocalFoldsPersistence.asStateFlow()
+    override val localFoldsPersistence = manualFolds.persistence
     override fun setShowArchived(enabled: Boolean) = model.update {
         it.copy(showArchived = enabled)
     }
@@ -257,14 +257,15 @@ private class TasksCatalog(
     override fun showMoreIdle() = model.update { it.copy(idleLimit = nextPageLimit(it.idleLimit)) }
     override fun showLessIdle() = model.update { it.copy(idleLimit = 20) }
     override fun toggleEnvironment(key: TaskEnvironmentKey) {
-        foldsTouchedByUser = true
-        val updated = model.updateAndGet {
-            it.copy(manualEnvironmentExpansion = it.manualEnvironmentExpansion + (key to !it.isEnvironmentExpanded(key)))
+        manualFolds.recordManualEdit {
+            val updated = model.updateAndGet {
+                it.copy(manualEnvironmentExpansion = it.manualEnvironmentExpansion + (key to !it.isEnvironmentExpanded(key)))
+            }
+            TasksCatalogManualFolds(updated.manualEnvironmentExpansion)
         }
-        mutableLocalFoldsPersistence.value = TasksCatalogManualFolds(updated.manualEnvironmentExpansion)
     }
     override fun restoreManualFolds(folds: TasksCatalogManualFolds, onlyIfUntouched: Boolean) {
-        if (onlyIfUntouched && foldsTouchedByUser) return
+        if (!manualFolds.canRestore(onlyIfUntouched)) return
         model.update { current ->
             current.copy(manualEnvironmentExpansion = folds.manualEnvironmentExpansion)
         }

@@ -11,7 +11,8 @@ public actual fun tasksCatalogRows(
     state: TasksCatalogState,
     selected: AgentId?,
     environments: List<EnvironmentDescriptor>,
-): List<SessionGroupRow> = state.rows(selected, environments)
+    isEnvironmentExpanded: (TaskEnvironmentKey) -> Boolean,
+): List<SessionGroupRow> = tasksCatalogRowsImpl(state, selected, environments, isEnvironmentExpanded)
 
 @Composable
 public actual fun TasksCatalogContent(
@@ -27,7 +28,7 @@ public actual fun TasksCatalogContent(
     val failure = rememberUpdatedState(onFailure)
     LaunchedEffect(viewModel) { viewModel.observeTasks { failure.value(it) } }
     val rows = remember(state, selected, environments) {
-        state.rows(selected, environments)
+        tasksCatalogRows(state, selected, environments)
     }
     SessionCatalogPanel(
         "Tasks", rows, state.showArchived, viewModel::setShowArchived, renderer, onFailure,
