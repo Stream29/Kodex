@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.scheduler.contract
 
 import de.infix.testBalloon.framework.core.testSuite
+import kotlinx.datetime.TimeZone
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.time.Duration
@@ -51,4 +52,88 @@ val jobTimeTest by testSuite {
         assertEquals(Instant.fromEpochSeconds(11), ScheduleSpec.FixedDelay(1.seconds, due).nextAfter(due, now))
         assertEquals(Instant.fromEpochSeconds(11), ScheduleSpec.FixedDelay(1.seconds, now).nextAfter(now, due))
     }
+
+    test("nextCronAfter matches ScheduleSpec.Cron.nextAfter across due/now ordering and sub-microsecond inputs") {
+        for ((raw, zone, due, now, expected) in listOf(
+            CronAdvanceCase(
+                raw = "30 * * * *",
+                zone = TimeZone.UTC,
+                due = Instant.parse("2026-12-21T00:30:00Z"),
+                now = Instant.parse("2026-12-21T01:30:00Z"),
+                expected = Instant.parse("2026-12-21T02:30:00Z"),
+            ),
+            CronAdvanceCase(
+                raw = "30 * * * *",
+                zone = TimeZone.UTC,
+                due = Instant.parse("2026-12-21T02:30:00Z"),
+                now = Instant.parse("2026-12-21T01:00:00Z"),
+                expected = Instant.parse("2026-12-21T03:30:00Z"),
+            ),
+            CronAdvanceCase(
+                raw = "30 * * * *",
+                zone = TimeZone.UTC,
+                due = Instant.parse("2026-12-21T01:30:00Z"),
+                now = Instant.parse("2026-12-21T01:30:00Z"),
+                expected = Instant.parse("2026-12-21T02:30:00Z"),
+            ),
+            CronAdvanceCase(
+                raw = "* * * * *",
+                zone = TimeZone.UTC,
+                due = Instant.parse("2026-12-20T23:59:59.999999001Z"),
+                now = Instant.parse("2026-12-20T23:59:59.999999999Z"),
+                expected = Instant.parse("2026-12-21T00:00:00Z"),
+            ),
+            CronAdvanceCase(
+                raw = "* * * * *",
+                zone = TimeZone.UTC,
+                due = Instant.parse("2026-12-21T00:00:00.000000001Z"),
+                now = Instant.parse("2026-12-21T00:00:00Z"),
+                expected = Instant.parse("2026-12-21T00:01:00Z"),
+            ),
+            CronAdvanceCase(
+                raw = "0 0 * * *",
+                zone = TimeZone.of("UTC+08:00"),
+                due = Instant.parse("2026-12-20T16:00:00Z"),
+                now = Instant.parse("2026-12-21T15:59:59.999999999Z"),
+                expected = Instant.parse("2026-12-21T16:00:00Z"),
+            ),
+        )) {
+            val fromRaw = nextCronAfter(raw, zone, due, now)
+            val fromSpec = ScheduleSpec.Cron(CronExpression(raw), zone, due).nextAfter(due, now)
+            assertEquals(expected, fromRaw, "$raw@$zone due=$due now=$now")
+            assertEquals(expected, fromSpec, "$raw@$zone due=$due now=$now")
+        }
+    }
+
+    test("nextCronAfter rejects invalid syntax, unreachable calendars and out-of-range instants") {
+        val base = Instant.parse("2026-12-21T00:00:00Z")
+        for (invalid in listOf("60 * * * *", "", "* * * *")) {
+            assertFailsWith<IllegalArgumentException>(invalid) {
+                nextCronAfter(invalid, TimeZone.UTC, base, base)
+            }
+        }
+
+        assertEquals("0 0 31 FEB *", CronExpression("0 0 31 FEB *").value)
+        assertFailsWith<IllegalArgumentException> {
+            nextCronAfter("0 0 31 FEB *", TimeZone.UTC, base, base)
+        }
+
+        val min = -210_866_803_200L
+        val end = 9_224_318_016_000L
+        val last = Instant.fromEpochSeconds(end - 1, 999_999_000)
+        assertFailsWith<IllegalArgumentException> { nextCronAfter("* * * * *", TimeZone.UTC, last, last) }
+        assertFailsWith<IllegalArgumentException> { nextCronAfter("* * * * *", TimeZone.UTC, Instant.fromEpochSeconds(end), base) }
+        assertFailsWith<IllegalArgumentException> { nextCronAfter("* * * * *", TimeZone.UTC, base, Instant.fromEpochSeconds(end)) }
+        assertFailsWith<IllegalArgumentException> {
+            nextCronAfter("* * * * *", TimeZone.UTC, Instant.fromEpochSeconds(min - 1), Instant.fromEpochSeconds(min - 1))
+        }
+    }
 }
+
+private data class CronAdvanceCase(
+    val raw: String,
+    val zone: TimeZone,
+    val due: Instant,
+    val now: Instant,
+    val expected: Instant,
+)

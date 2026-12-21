@@ -17,6 +17,7 @@ import org.intellij.markdown.MarkdownElementTypes
 import org.intellij.markdown.MarkdownTokenTypes
 import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.ast.findChildOfType
+import org.intellij.markdown.ast.getTextInNode
 import org.intellij.markdown.flavours.commonmark.CommonMarkMarkerProcessor
 import org.intellij.markdown.flavours.gfm.GFMConstraints
 import org.intellij.markdown.flavours.gfm.GFMElementTypes
@@ -485,6 +486,7 @@ internal class AssistantMarkdownStream {
 private class AssistantMarkdownFrameIndex(private val revision: Int) {
     private val stableMath = mutableListOf<AssistantMarkdownMath>()
     private val stableLinks = linkedMapOf<String, String?>()
+    private val stableLinkDefinitions = linkedMapOf<String, String>()
     private var indexedStableBlocks = 0
 
     fun frame(source: String, snapshot: StreamingMarkdownState.Snapshot): AssistantMarkdownFrame {
@@ -492,6 +494,7 @@ private class AssistantMarkdownFrameIndex(private val revision: Int) {
             val block = snapshot.stableAst[indexedStableBlocks++]
             collectMath(block, source, stableMath)
             collectReferenceLinks(block, source, stableLinks)
+            collectLinkDefinitions(block, source, stableLinkDefinitions)
         }
         val math = buildList {
             addAll(stableMath)
@@ -499,9 +502,52 @@ private class AssistantMarkdownFrameIndex(private val revision: Int) {
         }
         val links = stableLinks.toMutableMap()
         snapshot.unstableAstTail.forEach { collectReferenceLinks(it, source, links) }
+        val definitions = stableLinkDefinitions.toMutableMap()
+        snapshot.unstableAstTail.forEach { collectLinkDefinitions(it, source, definitions) }
         val handler = ReferenceLinkHandlerImpl()
         links.forEach { (label, destination) -> handler.store(label, destination) }
-        return AssistantMarkdownFrame(revision, source, snapshot, math, handler)
+        return AssistantMarkdownFrame(revision, source, snapshot, math, handler, definitions.toMap())
+    }
+}
+
+internal fun normalizeReferenceLinkLabel(label: CharSequence): String {
+    val inner = label.toString().trim().removeSurrounding("[", "]").trim()
+    if (inner.isEmpty()) return ""
+    val collapsed = StringBuilder(inner.length)
+    var inWhitespace = false
+    for (ch in inner) {
+        if (ch.isWhitespace()) {
+            if (!inWhitespace) {
+                collapsed.append(' ')
+                inWhitespace = true
+            }
+        } else {
+            collapsed.append(ch)
+            inWhitespace = false
+        }
+    }
+    return collapsed.toString().lowercase()
+}
+
+private fun collectLinkDefinitions(root: ASTNode, source: String, definitions: MutableMap<String, String>) {
+    // Collect only explicit LINK_DEFINITION nodes; never pollute with INLINE_LINK labels.
+    // Keep a separate map per frame so unstable tail definitions can change or disappear safely.
+    val pending = ArrayDeque<ASTNode>()
+    pending.add(root)
+    while (pending.isNotEmpty()) {
+        val node = pending.removeLast()
+        if (node.type == MarkdownElementTypes.LINK_DEFINITION) {
+            val rawLabel = node.findChildOfType(MarkdownElementTypes.LINK_LABEL)?.getTextInNode(source)
+            val key = rawLabel?.let(::normalizeReferenceLinkLabel)?.takeIf(String::isNotEmpty)
+            if (key != null && key !in definitions) {
+                val destination = node.findChildOfType(MarkdownElementTypes.LINK_DESTINATION)
+                    ?.getUnescapedTextInNode(source)
+                    ?.removeSurrounding("<", ">")
+                    .orEmpty()
+                definitions[key] = destination
+            }
+        }
+        node.children.asReversed().forEach(pending::addLast)
     }
 }
 
@@ -570,6 +616,7 @@ internal class AssistantMarkdownFrame(
     val snapshot: StreamingMarkdownState.Snapshot,
     val math: List<AssistantMarkdownMath>,
     referenceLinks: ReferenceLinkHandler,
+    val linkDefinitions: Map<String, String> = emptyMap(),
 ) {
     val markdownState = State.Success(
         node = object : ASTNode {
@@ -584,6 +631,12 @@ internal class AssistantMarkdownFrame(
         linksLookedUp = true,
         referenceLinkHandler = referenceLinks,
     )
+
+    fun linkDefinition(label: CharSequence): String? {
+        val key = normalizeReferenceLinkLabel(label)
+        if (key.isEmpty()) return null
+        return linkDefinitions[key]?.takeIf(String::isNotBlank)
+    }
 
     fun inlineMath(node: ASTNode): AssistantMarkdownMath? =
         mathAt(node.startOffset)?.takeIf { it.mode == AssistantMarkdownMathMode.Inline && it.node === node }

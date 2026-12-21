@@ -20,6 +20,7 @@ import io.github.stream29.kodex.scheduler.contract.ScheduleSpec
 import io.github.stream29.kodex.scheduler.contract.Version
 import io.github.stream29.kodex.scheduler.contract.checkedAdd
 import io.github.stream29.kodex.scheduler.contract.nextAfter
+import io.github.stream29.kodex.scheduler.contract.nextCronAfter
 import io.github.stream29.kodex.scheduler.contract.normalizeJobInstant
 import io.github.stream29.kodex.scheduler.contract.normalized
 import io.github.stream29.kodex.scheduler.contract.positiveJobMicros
@@ -252,7 +253,7 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
         checkActive()
         if (!row.owns(claim, time)) throw LeaseLost()
         val next = try {
-            row.spec.toSchedule(row.due).nextAfter(row.due, time)
+            row.spec.nextAfter(row.due, time)
         } catch (_: IllegalArgumentException) {
             throw JobExecutionFailure("INVALID_NEXT_TRIGGER", permanent = true)
         }
@@ -397,6 +398,11 @@ private data class LockedJob(
 private data class StoredPlan(val spec: StoredSpec, val due: Instant)
 
 private data class StoredSpec(val type: String, val cron: String? = null, val zone: String? = null, val intervalMicros: Long? = null) {
+    fun nextAfter(due: Instant, now: Instant): Instant? = when (type) {
+        Cron -> nextCronAfter(requireNotNull(cron), TimeZone.of(requireNotNull(zone)), due, now)
+        else -> toSchedule(due).nextAfter(due, now)
+    }
+
     fun toSchedule(due: Instant): ScheduleSpec = when (type) {
         OneShot -> ScheduleSpec.OneShot(due)
         Cron -> ScheduleSpec.Cron(CronExpression(requireNotNull(cron)), TimeZone.of(requireNotNull(zone)), due)

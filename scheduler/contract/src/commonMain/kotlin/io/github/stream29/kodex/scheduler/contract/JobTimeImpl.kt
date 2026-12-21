@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.scheduler.contract
 
+import kotlinx.datetime.TimeZone
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.microseconds
 import kotlin.time.Instant
@@ -50,9 +51,12 @@ public actual fun ScheduleSpec.normalized(): ScheduleSpec = when (this) {
     )
 }
 
+public actual fun nextCronAfter(expression: String, zone: TimeZone, due: Instant, now: Instant): Instant =
+    normalizeJobInstant(evaluateCronAfter(expression, maxOf(due, now), zone))
+
 public actual fun ScheduleSpec.nextAfter(due: Instant, now: Instant): Instant? = when (this) {
     is ScheduleSpec.OneShot -> null
-    is ScheduleSpec.Cron -> normalizeJobInstant(nextCronTriggerAt(expression, maxOf(due, now), zone))
+    is ScheduleSpec.Cron -> nextCronAfter(expression.value, zone, due, now)
     is ScheduleSpec.FixedDelay -> checkedAdd(maxOf(due, now), interval)
 }
 

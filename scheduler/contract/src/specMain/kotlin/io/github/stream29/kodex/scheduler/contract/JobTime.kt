@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.scheduler.contract
 
+import kotlinx.datetime.TimeZone
 import kotlin.time.Duration
 import kotlin.time.Instant
 
@@ -33,3 +34,11 @@ public expect fun ScheduleSpec.normalized(): ScheduleSpec
  * @throws IllegalArgumentException if the recurrence has no next firing or exceeds the scheduler time domain.
  */
 public expect fun ScheduleSpec.nextAfter(due: Instant, now: Instant): Instant?
+
+/**
+ * Computes and normalizes the next Cron firing strictly after `max(due, now)`, using [zone].
+ * @throws IllegalArgumentException if [expression] is not a valid five-field Cron expression,
+ * [zone] is unsupported, an instant is outside the scheduler time domain, or there is no occurrence
+ * through the year of the initial candidate date plus eight.
+ */
+public expect fun nextCronAfter(expression: String, zone: TimeZone, due: Instant, now: Instant): Instant

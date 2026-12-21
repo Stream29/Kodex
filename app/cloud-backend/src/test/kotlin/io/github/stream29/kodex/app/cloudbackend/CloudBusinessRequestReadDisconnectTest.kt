@@ -24,6 +24,7 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.AccessDeviceToken
 import io.ktor.http.HttpHeaders
 import io.ktor.http.content.OutgoingContent
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.jetty.jakarta.Jetty
@@ -210,6 +211,18 @@ private class TestBusinessServer(
     override fun close() = closeServer()
 }
 
+private suspend fun ApplicationCall.failJettyRequestAndAwaitPeerClosed(cause: Throwable) {
+    // Jetty 12's Request.fail() dispatches failure listeners through _readInvoker (SerializedInvoker);
+    // when Jetty's I/O thread is still draining the invoker, delivery completes asynchronously.
+    // Await trackBusinessDisconnect()'s listener before throwing the synthetic channel exception.
+    jettyRequestOrNull()?.fail(cause)
+    withTimeout(5.seconds) {
+        while (!peerClosed()) {
+            delay(1.milliseconds)
+        }
+    }
+}
+
 private suspend fun withTestBusinessServer(
     scope: CoroutineScope,
     block: suspend (TestBusinessServer) -> Unit,
@@ -226,8 +239,8 @@ private suspend fun withTestBusinessServer(
         val fault = call.request.headers[TestReadFaultHeader]
         if (fault != null && fault.endsWith(":channel-read-peer-closed")) {
             // Fail the Jetty request after trackBusinessDisconnect() and before receiveChannel()
-            // registers a demand callback, so Jetty delivers the failure listener synchronously.
-            call.jettyRequestOrNull()?.fail(EofException("peer reset"))
+            // registers a demand callback, then wait for Jetty's failure listener to mark peerClosed.
+            call.failJettyRequestAndAwaitPeerClosed(EofException("peer reset"))
         }
         CloudBusinessIdentity(BusinessCaller.OperatorBearer, credential)
     }
@@ -267,7 +280,7 @@ private suspend fun withTestBusinessServer(
         sendPipeline.intercept(ApplicationSendPipeline.After) {
             val writeFault = context.request.headers[TestWriteFaultHeader] ?: return@intercept
             (subject as? OutgoingContent)?.status?.let { context.response.status(it) }
-            context.jettyRequestOrNull()?.fail(EofException("peer write reset"))
+            context.failJettyRequestAndAwaitPeerClosed(EofException("peer write reset"))
             context.request.headers[HttpHeaders.XRequestId]?.let { requestId ->
                 peerClosedObserved[requestId] = context.peerClosed()
             }

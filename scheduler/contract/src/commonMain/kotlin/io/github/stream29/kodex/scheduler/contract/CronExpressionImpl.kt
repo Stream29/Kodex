@@ -15,8 +15,11 @@ internal actual fun validateCronSyntax(value: String) {
     parseCron(value)
 }
 
-public actual fun nextCronTriggerAt(expr: CronExpression, after: Instant, zone: TimeZone): Instant {
-    val cron = parseCron(expr.value)
+public actual fun nextCronTriggerAt(expr: CronExpression, after: Instant, zone: TimeZone): Instant =
+    evaluateCronAfter(expr.value, after, zone)
+
+internal fun evaluateCronAfter(expression: String, after: Instant, zone: TimeZone): Instant {
+    val cron = parseCron(expression)
     val rules = cronTimeRules(zone)
     // A local date can be at most one day behind its UTC date (offsets are bounded by 18h).
     normalizeJobInstant(after)
@@ -50,7 +53,7 @@ public actual fun nextCronTriggerAt(expr: CronExpression, after: Instant, zone: 
         date = tomorrow
     }
     return best?.let(::normalizeJobInstant)
-        ?: throw IllegalArgumentException("Cron expression '${expr.value}' produces no valid trigger within the search horizon.")
+        ?: throw IllegalArgumentException("Cron expression '$expression' produces no valid trigger within the search horizon.")
 }
 
 internal interface CronTimeRules {

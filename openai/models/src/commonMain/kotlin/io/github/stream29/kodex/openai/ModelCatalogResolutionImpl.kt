@@ -315,10 +315,7 @@ public actual fun resolveModelInfo(
     model: OpenAiModelId,
     rules: List<ProviderModelOverrideRule>,
 ): ModelInfo {
-    val requestedSlug = model.value
-    val baseMatch = baseModels.firstOrNull { it.slug == model }
-        ?: baseModels.longestPrefixMatch(requestedSlug)
-        ?: requestedSlug.singleNamespaceSuffix()?.let(baseModels::longestPrefixMatch)
+    val baseMatch = baseModels.matchCatalogModel(model.value)
     val baseResolved = baseMatch?.copy(slug = model) ?: fallbackModelInfo(model)
     return applyModelOverrides(rules, baseResolved)
 }
@@ -394,7 +391,7 @@ public actual fun projectEffectiveModel(
 
     val warnings = linkedSetOf<ModelOverrideWarning>()
     val baselineWindow = baseModel.resolvedContextWindow()
-        ?: builtInCatalog.findBuiltInMatch(baseModel.slug.value)?.resolvedContextWindow()
+        ?: builtInCatalog.matchCatalogModel(baseModel.slug.value)?.resolvedContextWindow()
     if (contextWindowRuleIndex != null && resolvedWindow != null && baselineWindow != null && resolvedWindow > baselineWindow) {
         warnings += ModelOverrideWarning.RaisedAboveCatalog
     }
@@ -447,7 +444,7 @@ public actual fun parseHumanTokenCount(raw: String): Long? {
 }
 
 private fun ModelInfo.overlayBuiltInMetadata(): ModelInfo {
-    val builtIn = BuiltInModelCatalog.findBuiltInMatch(slug.value) ?: return this
+    val builtIn = BuiltInModelCatalog.matchCatalogModel(slug.value) ?: return this
     val resolvedContextWindow = contextWindow ?: builtIn.contextWindow
     val resolvedMaxContextWindow = maxContextWindow ?: if (contextWindow == null) builtIn.maxContextWindow else null
     val resolvedDefaultReasoning = defaultReasoningLevel ?: builtIn.defaultReasoningLevel
@@ -468,14 +465,39 @@ private fun ModelInfo.overlayBuiltInMetadata(): ModelInfo {
     )
 }
 
-private fun List<ModelInfo>.findBuiltInMatch(requestedSlug: String): ModelInfo? =
-    longestPrefixMatch(requestedSlug)
-        ?: requestedSlug.singleNamespaceSuffix()?.let(::longestPrefixMatch)
+private fun List<ModelInfo>.matchCatalogModel(requestedSlug: String): ModelInfo? {
+    if (isEmpty()) return null
+    var bestDirect: ModelInfo? = null
+    var bestDirectLength = -1
+    var bestFallback: ModelInfo? = null
+    var bestFallbackLength = -1
+    var fallbackResolved = false
+    var fallbackSlug: String? = null
 
-private fun List<ModelInfo>.longestPrefixMatch(requestedSlug: String): ModelInfo? =
-    asSequence()
-        .filter { candidate -> requestedSlug.startsWith(candidate.slug.value) }
-        .maxByOrNull { candidate -> candidate.slug.value.length }
+    for (candidate in this) {
+        val candidateSlug = candidate.slug.value
+        if (candidateSlug.length > bestDirectLength && requestedSlug.startsWith(candidateSlug)) {
+            if (candidateSlug.length == requestedSlug.length) {
+                return candidate
+            }
+            bestDirect = candidate
+            bestDirectLength = candidateSlug.length
+            continue
+        }
+        if (bestDirect != null) continue
+        if (!fallbackResolved) {
+            fallbackSlug = requestedSlug.singleNamespaceSuffix()
+            fallbackResolved = true
+        }
+        val activeFallbackSlug = fallbackSlug ?: continue
+        if (candidateSlug.length > bestFallbackLength && activeFallbackSlug.startsWith(candidateSlug)) {
+            bestFallback = candidate
+            bestFallbackLength = candidateSlug.length
+        }
+    }
+
+    return bestDirect ?: bestFallback
+}
 
 private fun String.singleNamespaceSuffix(): String? {
     val slashIndex = indexOf('/')

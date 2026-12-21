@@ -24,6 +24,7 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.semantics.CollectionInfo
@@ -77,16 +78,26 @@ internal val LocalAssistantMarkdownRaw = staticCompositionLocalOf { false }
 internal val LocalAssistantStreamEligibility = staticCompositionLocalOf<(Boolean?) -> Unit> { {} }
 internal val LocalAssistantMarkdownCache = staticCompositionLocalOf<AssistantMarkdownCache?> { null }
 
-private fun assistantMarkdownAnnotator(images: Map<ASTNode, MarkdownImage>) = markdownAnnotator { source, node ->
+internal fun assistantMarkdownAnnotator(images: Map<ASTNode, MarkdownImage>) = markdownAnnotator { source, node ->
     when (node.type) {
-        MarkdownElementTypes.IMAGE -> {
+        MarkdownElementTypes.IMAGE,
+        MarkdownElementTypes.INLINE_LINK,
+        MarkdownElementTypes.FULL_REFERENCE_LINK,
+        MarkdownElementTypes.SHORT_REFERENCE_LINK -> {
             val image = images[node]
-            when {
-                image == null -> append("Image")
-                image.source == null -> append(image.label)
-                else -> appendInlineContent(image.id, image.label)
+            if (image != null) {
+                if (image.hasInlineSlot) {
+                    appendInlineContent(image.id, image.label)
+                } else {
+                    append(image.label)
+                }
+                true
+            } else if (node.type == MarkdownElementTypes.IMAGE) {
+                append("Image")
+                true
+            } else {
+                false
             }
-            true
         }
         // Keep literal delimiters in code and links, and keep a streaming prefix readable.
         INLINE_MATH_PAREN_OPEN, INLINE_MATH_PAREN_CLOSE, RAW_INLINE_MATH_PARENS, GFMTokenTypes.DOLLAR -> {
@@ -177,9 +188,32 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
     val linkOpener = LocalMarkdownLinkOpener.current ?: conversationPreview?.openReference
     val imageEnvironment = LocalMarkdownImageEnvironment.current
     val recordedImages = LocalMarkdownRecordedImages.current
+    val imageStoreScope = rememberCoroutineScope()
+    val imageStateStore = remember(imageStoreScope) { MarkdownImageStateStore(imageStoreScope) }
+    DisposableEffect(imageStateStore) {
+        onDispose { imageStateStore.disposeAll() }
+    }
+    val images = remember(frame, imageEnvironment, recordedImages) {
+        if (frame != null && "![" in frame.source) {
+            markdownImages(frame, imageEnvironment, recordedImages)
+        } else {
+            emptyMap()
+        }
+    }
+    val activeOccurrenceKeys = remember(images, imageEnvironment, recordedImages) {
+        buildSet {
+            images.values.forEach { image ->
+                markdownImageOccurrenceKey(image, imageEnvironment, recordedImages)?.let(::add)
+            }
+        }
+    }
+    SideEffect { imageStateStore.retainActive(activeOccurrenceKeys) }
     val guarded = remember(delegate, linkOpener) { AssistantMarkdownUriHandler(delegate, linkOpener) }
     val colors = MaterialTheme.colorScheme
-    CompositionLocalProvider(LocalUriHandler provides guarded) {
+    CompositionLocalProvider(
+        LocalUriHandler provides guarded,
+        LocalMarkdownImageStateStore provides imageStateStore,
+    ) {
         val selection = if (frame == null) null else remember { MarkdownSelectionFocus() }
         KodexSelectionContainer(selection?.container ?: Modifier) {
             if (frame == null || selection == null) {
@@ -192,12 +226,9 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
             } else {
                 val typography = assistantMarkdownTypography()
                 val math = rememberAssistantMarkdownMath(frame, typography)
-                val images = remember(frame, imageEnvironment, recordedImages) {
-                    if ("![" in frame.source) markdownImages(frame, imageEnvironment, recordedImages) else emptyMap()
-                }
                 val annotator = remember(images) { assistantMarkdownAnnotator(images) }
                 val imageContent = remember(images) {
-                    images.values.filter { it.source != null }.associate { it.id to it.inlineContent() }
+                    images.values.filter { it.hasInlineSlot }.associate { it.id to it.inlineContent() }
                 }
                 val inlineContent = markdownInlineContent(imageContent)
                 Markdown(
@@ -224,7 +255,7 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
                         tableCellPadding = 8.dp,
                         tableCornerSize = 8.dp,
                     ),
-                    components = rememberAssistantMarkdownComponents(math),
+                    components = rememberAssistantMarkdownComponents(math, images),
                     annotator = annotator,
                     inlineContent = inlineContent,
                     modifier = selection.content.fillMaxWidth(),
@@ -255,14 +286,14 @@ private class MarkdownSelectionFocus {
     }
 }
 
-private data class AssistantMarkdownMathItem(
+internal data class AssistantMarkdownMathItem(
     val math: AssistantMarkdownMath,
     val spec: AssistantMarkdownMathSpec,
 ) {
     val inlineId get() = "kodex-math-${math.startOffset}"
 }
 
-private data class AssistantMarkdownMathContent(
+internal data class AssistantMarkdownMathContent(
     val inlineByHost: Map<ASTNode, List<AssistantMarkdownMathItem>>,
     val blockByNode: Map<ASTNode, AssistantMarkdownMathItem>,
     val layouts: Map<AssistantMarkdownMathSpec, AssistantMarkdownMathLayout>,
@@ -356,36 +387,194 @@ private fun WithAssistantInlineMath(
     )
 }
 
+internal sealed interface ParagraphSegment {
+    data class TextFragment(val node: ASTNode) : ParagraphSegment
+    data class BlockImage(val node: ASTNode, val image: MarkdownImage) : ParagraphSegment
+}
+
+private class ReadOnlyParagraphFragmentNode(
+    original: ASTNode,
+    override val children: List<ASTNode>,
+) : ASTNode {
+    override val type = original.type
+    override val startOffset = children.first().startOffset
+    override val endOffset = children.last().endOffset
+    override val parent: ASTNode? = original.parent
+}
+
+private data class ParagraphLineSpan(
+    val contentStart: Int,
+    val contentEnd: Int,
+    val promotedNode: ASTNode?,
+    val promotedImage: MarkdownImage?,
+)
+
+private fun ASTNode.isIgnorableParagraphBoundaryChild(source: String): Boolean =
+    type == MarkdownTokenTypes.BLOCK_QUOTE || getTextInNode(source).isBlank()
+
+internal fun splitParagraphSegments(
+    paragraph: ASTNode,
+    source: String,
+    images: Map<ASTNode, MarkdownImage>,
+): List<ParagraphSegment>? {
+    if (images.isEmpty()) return null
+    val children = paragraph.children
+    if (children.isEmpty()) return null
+    val lines = mutableListOf<ParagraphLineSpan>()
+    var lineStart = 0
+    var index = 0
+    var hasPromoted = false
+
+    fun flushLine(lineEnd: Int) {
+        var matchedNode: ASTNode? = null
+        var matchedImage: MarkdownImage? = null
+        var onlyIgnorableAndSingleImage = true
+        for (i in lineStart until lineEnd) {
+            val child = children[i]
+            val image = images[child]
+            if (image != null) {
+                if (matchedNode != null) {
+                    onlyIgnorableAndSingleImage = false
+                    break
+                }
+                matchedNode = child
+                matchedImage = image
+            } else if (!child.isIgnorableParagraphBoundaryChild(source)) {
+                onlyIgnorableAndSingleImage = false
+                break
+            }
+        }
+        val promotedNode = if (onlyIgnorableAndSingleImage) matchedNode else null
+        val promotedImage = if (onlyIgnorableAndSingleImage) matchedImage else null
+        if (promotedImage != null) hasPromoted = true
+        lines.add(ParagraphLineSpan(lineStart, lineEnd, promotedNode, promotedImage))
+    }
+
+    while (index < children.size) {
+        val type = children[index].type
+        if (type == MarkdownTokenTypes.HARD_LINE_BREAK) {
+            flushLine(index)
+            index += if (children.getOrNull(index + 1)?.type == MarkdownTokenTypes.EOL) 2 else 1
+            lineStart = index
+        } else if (type == MarkdownTokenTypes.EOL) {
+            flushLine(index)
+            index += 1
+            lineStart = index
+        } else {
+            index += 1
+        }
+    }
+    if (lineStart < children.size || lines.isEmpty()) {
+        flushLine(children.size)
+    }
+    if (!hasPromoted) return null
+
+    val segments = mutableListOf<ParagraphSegment>()
+    var textFirstLine: ParagraphLineSpan? = null
+    var textLastLine: ParagraphLineSpan? = null
+
+    fun flushTextSegment() {
+        val first = textFirstLine ?: return
+        val last = textLastLine ?: return
+        textFirstLine = null
+        textLastLine = null
+        if (first.contentStart >= last.contentEnd) return
+        val slice = children.subList(first.contentStart, last.contentEnd).toList()
+        if (slice.all { it.isIgnorableParagraphBoundaryChild(source) }) return
+        segments.add(ParagraphSegment.TextFragment(ReadOnlyParagraphFragmentNode(paragraph, slice)))
+    }
+
+    for (line in lines) {
+        val node = line.promotedNode
+        val image = line.promotedImage
+        if (node != null && image != null) {
+            flushTextSegment()
+            segments.add(ParagraphSegment.BlockImage(node, image))
+        } else {
+            if (textFirstLine == null) textFirstLine = line
+            textLastLine = line
+        }
+    }
+    flushTextSegment()
+    return segments
+}
+
+@Composable
+private fun RenderTextWithInlineMath(
+    items: List<AssistantMarkdownMathItem>,
+    layouts: Map<AssistantMarkdownMathSpec, AssistantMarkdownMathLayout>,
+    content: @Composable () -> Unit,
+) {
+    if (items.none { it.spec in layouts }) {
+        content()
+    } else {
+        BoxWithConstraints {
+            WithAssistantInlineMath(items, layouts, constraints.maxWidth, content)
+        }
+    }
+}
+
 private fun AssistantMarkdownMathContent.textComponent(fallback: MarkdownComponent): MarkdownComponent = { model ->
     val textHost = model.node.findChildOfType(MarkdownTokenTypes.ATX_CONTENT)
         ?: model.node.findChildOfType(MarkdownTokenTypes.SETEXT_CONTENT)
         ?: model.node
     val items = inlineByHost[textHost].orEmpty()
-    when {
-        items.none { it.spec in layouts } -> fallback(model)
-        else -> BoxWithConstraints {
-            WithAssistantInlineMath(items, layouts, constraints.maxWidth) { fallback(model) }
-        }
-    }
+    RenderTextWithInlineMath(items, layouts) { fallback(model) }
 }
 
 @Composable
-private fun rememberAssistantMarkdownComponents(math: AssistantMarkdownMathContent): MarkdownComponents {
-    return remember(math) {
+private fun rememberAssistantMarkdownComponents(
+    math: AssistantMarkdownMathContent,
+    images: Map<ASTNode, MarkdownImage>,
+): MarkdownComponents {
+    return remember(math, images) {
         markdownComponents(
-            paragraph = math.textComponent { model ->
-                val image = model.node.children.singleOrNull { it.type == MarkdownElementTypes.IMAGE }
-                if (image != null && model.node.children.all { it === image ||
-                        it.getTextInNode(model.content).isBlank()
+            paragraph = { model ->
+                val segments = remember(model.node, model.content, images) {
+                    splitParagraphSegments(model.node, model.content, images)
+                }
+                val paragraphMath = math.inlineByHost[model.node].orEmpty()
+                when {
+                    segments == null -> RenderTextWithInlineMath(paragraphMath, math.layouts) {
+                        CurrentComponentsBridge.paragraph(model)
                     }
-                ) {
-                    AssistantMarkdownImageNode(model.content, image)
-                } else {
-                    CurrentComponentsBridge.paragraph(model)
+                    segments.size == 1 && segments[0] is ParagraphSegment.BlockImage -> {
+                        AssistantMarkdownImage((segments[0] as ParagraphSegment.BlockImage).image, inline = false)
+                    }
+                    else -> {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            segments.forEach { segment ->
+                                when (segment) {
+                                    is ParagraphSegment.BlockImage -> key("img", segment.image.startOffset ?: segment.node.startOffset) {
+                                        AssistantMarkdownImage(segment.image, inline = false)
+                                    }
+                                    is ParagraphSegment.TextFragment -> key("txt", segment.node.startOffset) {
+                                        val fragmentMath = remember(paragraphMath, segment.node) {
+                                            paragraphMath.filter {
+                                                it.math.startOffset >= segment.node.startOffset &&
+                                                    it.math.endOffset <= segment.node.endOffset
+                                            }
+                                        }
+                                        RenderTextWithInlineMath(fragmentMath, math.layouts) {
+                                            CurrentComponentsBridge.paragraph(model.copy(node = segment.node))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             },
             image = { model ->
-                AssistantMarkdownImageNode(model.content, model.node)
+                val image = images[model.node]
+                if (image != null) {
+                    AssistantMarkdownImage(image, inline = false)
+                } else {
+                    AssistantMarkdownImageNode(model.content, model.node)
+                }
             },
             heading1 = math.textComponent(CurrentComponentsBridge.heading1),
             heading2 = math.textComponent(CurrentComponentsBridge.heading2),
@@ -419,6 +608,7 @@ private fun rememberAssistantMarkdownComponents(math: AssistantMarkdownMathConte
                     node = model.node,
                     style = model.typography.table,
                     math = math,
+                    images = images,
                 )
             },
             custom = { type, model ->
@@ -488,11 +678,12 @@ internal fun AssistantCodeText(code: String, style: TextStyle) {
 }
 
 @Composable
-private fun IdeaWrappingMarkdownTable(
+internal fun IdeaWrappingMarkdownTable(
     content: String,
     node: ASTNode,
     style: TextStyle,
     math: AssistantMarkdownMathContent,
+    images: Map<ASTNode, MarkdownImage>,
 ) {
     val colors = MaterialTheme.colorScheme
     val headerNode = remember(node) { node.findChildOfType(HEADER) }
@@ -575,6 +766,7 @@ private fun IdeaWrappingMarkdownTable(
                                 cell = cell,
                                 style = tabularStyle.copy(fontWeight = FontWeight.SemiBold),
                                 math = math,
+                                images = images,
                             )
                         }
                     }
@@ -620,6 +812,7 @@ private fun IdeaWrappingMarkdownTable(
                                     cell = cell,
                                     style = tabularStyle,
                                     math = math,
+                                    images = images,
                                 )
                             }
                         }
@@ -630,15 +823,60 @@ private fun IdeaWrappingMarkdownTable(
     }
 }
 
+internal fun pureTableCellImage(
+    cell: ASTNode,
+    source: String,
+    images: Map<ASTNode, MarkdownImage>,
+): MarkdownImage? {
+    if (images.isEmpty()) return null
+    var matched: MarkdownImage? = null
+    for (child in cell.children) {
+        val image = images[child]
+        if (image != null) {
+            if (matched != null) return null
+            matched = image
+        } else if (child.getTextInNode(source).isNotBlank()) {
+            return null
+        }
+    }
+    return matched
+}
+
+internal fun collectTableCellImages(
+    cell: ASTNode,
+    images: Map<ASTNode, MarkdownImage>,
+): List<MarkdownImage> {
+    if (images.isEmpty()) return emptyList()
+    val result = mutableListOf<MarkdownImage>()
+    val pending = ArrayDeque<ASTNode>()
+    cell.children.asReversed().forEach(pending::addLast)
+    while (pending.isNotEmpty()) {
+        val node = pending.removeLast()
+        val image = images[node]
+        if (image != null) {
+            result.add(image)
+        } else {
+            node.children.asReversed().forEach(pending::addLast)
+        }
+    }
+    return result
+}
+
 @Composable
 private fun AssistantMarkdownTableCell(
     content: String,
     cell: ASTNode,
     style: TextStyle,
     math: AssistantMarkdownMathContent,
+    images: Map<ASTNode, MarkdownImage>,
 ) {
     val items = math.inlineByHost[cell].orEmpty()
-    val render: @Composable () -> Unit = {
+    val pureImage = remember(cell, content, images) { pureTableCellImage(cell, content, images) }
+    val mixedImages = remember(cell, images, pureImage) {
+        if (pureImage != null) emptyList() else collectTableCellImages(cell, images)
+    }
+    val hasFittingMath = items.any { it.spec in math.layouts }
+    val renderText: @Composable () -> Unit = {
         MarkdownTableBasicText(
             content = content,
             cell = cell,
@@ -648,14 +886,44 @@ private fun AssistantMarkdownTableCell(
             annotatorSettings = annotatorSettings(),
         )
     }
-    if (items.none { it.spec in math.layouts }) {
-        render()
+    if (pureImage == null && mixedImages.isEmpty() && !hasFittingMath) {
+        renderText()
     } else {
         // Rows use intrinsic height; BoxWithConstraints (subcomposition) cannot answer it.
         // The cell's weighted, padded width does not depend on the content we put inside.
-        var widthPx by remember(cell) { mutableIntStateOf(0) }
+        var widthPx by remember { mutableIntStateOf(0) }
         Box(Modifier.fillMaxWidth().onSizeChanged { widthPx = it.width }) {
-            WithAssistantInlineMath(items, math.layouts, widthPx, render)
+            when {
+                pureImage != null -> {
+                    AssistantMarkdownImage(pureImage, inline = false, tableCellWidthPx = widthPx)
+                }
+                mixedImages.isNotEmpty() -> {
+                    val baseInline = LocalMarkdownInlineContent.current
+                    val density = LocalDensity.current
+                    val cellInlineEntries = remember(baseInline, mixedImages, widthPx, style.fontSize, density) {
+                        val placeholder = tableInlineImagePlaceholder(widthPx, style.fontSize, density)
+                        val cellIds = mixedImages.filter { it.hasInlineSlot }.map { it.id }.toSet()
+                        if (placeholder == null) {
+                            baseInline.inlineContent - cellIds
+                        } else {
+                            val overrides = mixedImages
+                                .filter { it.hasInlineSlot }
+                                .associate { image -> image.id to image.inlineContent(placeholder) }
+                            baseInline.inlineContent + overrides
+                        }
+                    }
+                    CompositionLocalProvider(LocalMarkdownInlineContent provides markdownInlineContent(cellInlineEntries)) {
+                        if (hasFittingMath) {
+                            WithAssistantInlineMath(items, math.layouts, widthPx, renderText)
+                        } else {
+                            renderText()
+                        }
+                    }
+                }
+                else -> {
+                    WithAssistantInlineMath(items, math.layouts, widthPx, renderText)
+                }
+            }
         }
     }
 }

@@ -5,6 +5,7 @@ package io.github.stream29.kodex.app.ui.compose
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material3.MaterialTheme
@@ -12,19 +13,40 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.decodeToImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
 import com.mikepenz.markdown.model.ReferenceLinkHandler
+import com.mikepenz.markdown.utils.getUnescapedTextInNode
 import com.mikepenz.markdown.utils.resolveImageAlt
 import com.mikepenz.markdown.utils.resolveImageLink
 import io.github.stream29.kodex.app.application.contract.EnvironmentFileConflictReason
@@ -39,19 +61,34 @@ import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.utils.images.detectImageInfo
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.await
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.intellij.markdown.MarkdownElementTypes
+import org.intellij.markdown.MarkdownTokenTypes
 import org.intellij.markdown.ast.ASTNode
+import org.intellij.markdown.ast.findChildOfType
+import org.intellij.markdown.ast.getTextInNode
 import kotlin.coroutines.coroutineContext
 import kotlin.io.encoding.Base64
 import kotlin.js.JsAny
 import kotlin.js.Promise
+import kotlin.math.floor
 
-internal data class MarkdownImage(val id: String, val label: String, val source: Source?) {
+internal data class MarkdownImage(
+    val id: String,
+    val label: String,
+    val source: Source?,
+    val navigationTarget: NavigationTarget? = null,
+    val startOffset: Int? = null,
+) {
     sealed interface Source {
         data class EnvironmentFile(val location: EnvironmentFileLocation) : Source
         data class Recorded(val index: Long, val attachmentIndex: Int?) : Source
@@ -59,9 +96,71 @@ internal data class MarkdownImage(val id: String, val label: String, val source:
         data class Embedded(val dataUrl: String) : Source
     }
 
-    fun inlineContent() = InlineTextContent(Placeholder(9.em, 4.em, PlaceholderVerticalAlign.TextCenter)) {
+    sealed interface NavigationTarget {
+        data class ExternalUrl(val url: String) : NavigationTarget
+        data class EnvironmentFile(val location: EnvironmentFileLocation) : NavigationTarget
+    }
+
+    val hasInlineSlot: Boolean
+        get() = source != null || navigationTarget != null
+
+    fun inlineContent(
+        placeholder: Placeholder = Placeholder(9.em, 4.em, PlaceholderVerticalAlign.TextCenter),
+    ) = InlineTextContent(placeholder) {
         AssistantMarkdownImage(this, inline = true)
     }
+}
+
+internal data class TablePureImageBoxSize(
+    val maxWidth: Dp,
+    val maxHeight: Dp,
+    val width: Dp,
+    val height: Dp,
+)
+
+internal fun computeTablePureImageBoxSize(
+    cellWidthDp: Dp,
+    aspectRatio: Float?,
+): TablePureImageBoxSize {
+    val maxW = minOf(cellWidthDp, 640.dp).coerceAtLeast(1.dp)
+    val maxH = minOf(cellWidthDp, 420.dp).coerceAtLeast(1.dp)
+    if (aspectRatio == null || !aspectRatio.isFinite() || aspectRatio <= 0f) {
+        return TablePureImageBoxSize(
+            maxWidth = maxW,
+            maxHeight = maxH,
+            width = maxW,
+            height = minOf(52.dp, maxH).coerceAtLeast(1.dp),
+        )
+    }
+    val fitW = minOf(maxW, maxH * aspectRatio).coerceAtLeast(1.dp)
+    val fitH = (fitW / aspectRatio).coerceAtLeast(1.dp)
+    val minClickableHeight = minOf(28.dp, maxH)
+    val boxH = fitH.coerceAtLeast(minClickableHeight).coerceAtMost(maxH)
+    return TablePureImageBoxSize(
+        maxWidth = maxW,
+        maxHeight = maxH,
+        width = fitW,
+        height = boxH,
+    )
+}
+
+internal fun tableInlineImagePlaceholder(
+    cellWidthPx: Int,
+    fontSize: TextUnit,
+    density: Density,
+): Placeholder? {
+    if (cellWidthPx <= 0) return null
+    val fontSp = if (fontSize.isSp && fontSize.value.isFinite() && fontSize.value > 0f) fontSize.value else 13f
+    val maxEmSp = fontSp * 9f
+    val cellSp = with(density) { cellWidthPx.toSp().value }
+    if (!cellSp.isFinite() || cellSp <= 0f) return null
+    val width = if (cellSp < maxEmSp) {
+        val floored = (floor(cellSp * 100.0) / 100.0).toFloat()
+        (if (floored > 0f) floored else cellSp).sp
+    } else {
+        9.em
+    }
+    return Placeholder(width, 4.em, PlaceholderVerticalAlign.TextCenter)
 }
 
 internal enum class MarkdownImageRetryPolicy {
@@ -296,7 +395,7 @@ private data class RecordedImageKey(val owner: Any, val generation: Long, val in
 private data class EmbeddedImageKey(val dataUrl: String)
 private data class HttpsImageKey(val url: String)
 
-private fun markdownImageSourceKey(
+internal fun markdownImageSourceKey(
     source: MarkdownImage.Source?,
     imageEnvironment: MarkdownImageEnvironment?,
     recorded: MarkdownRecordedImages?,
@@ -310,11 +409,294 @@ private fun markdownImageSourceKey(
     null -> null
 }
 
+internal data class MarkdownImageOccurrenceKey(
+    val imageStartOffset: Int,
+    val sourceKey: Any,
+)
+
+internal fun markdownImageOccurrenceKey(
+    image: MarkdownImage,
+    imageEnvironment: MarkdownImageEnvironment?,
+    recorded: MarkdownRecordedImages?,
+): MarkdownImageOccurrenceKey? {
+    val offset = image.startOffset ?: return null
+    val sourceKey = markdownImageSourceKey(image.source, imageEnvironment, recorded) ?: return null
+    return MarkdownImageOccurrenceKey(offset, sourceKey)
+}
+
+internal val LocalMarkdownImageStateStore = staticCompositionLocalOf<MarkdownImageStateStore?> { null }
+
+internal class MarkdownImageStateStore(private val scope: CoroutineScope) {
+    private val slots = mutableMapOf<MarkdownImageOccurrenceKey, MarkdownImageSlot>()
+
+    fun slotFor(key: MarkdownImageOccurrenceKey, initialAllowed: Boolean): MarkdownImageSlot =
+        slots.getOrPut(key) { MarkdownImageSlot(scope, initialAllowed) }
+
+    fun retainActive(activeKeys: Set<MarkdownImageOccurrenceKey>) {
+        if (slots.isEmpty()) return
+        val iterator = slots.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.key !in activeKeys) {
+                entry.value.dispose()
+                iterator.remove()
+            }
+        }
+    }
+
+    fun disposeAll() {
+        slots.values.forEach(MarkdownImageSlot::dispose)
+        slots.clear()
+    }
+
+    internal fun activeKeys(): Set<MarkdownImageOccurrenceKey> = slots.keys.toSet()
+    internal fun slotIfPresent(key: MarkdownImageOccurrenceKey): MarkdownImageSlot? = slots[key]
+}
+
+internal class MarkdownImageMountHandle {
+    var positioned: Boolean = false
+    var isVisible: Boolean = false
+    var onBeforeResize: (() -> Unit)? = null
+}
+
+internal class MarkdownImageSlot(
+    private val scope: CoroutineScope,
+    initialAllowed: Boolean,
+) {
+    var allowed by mutableStateOf(initialAllowed)
+        private set
+    var loadState by mutableStateOf<MarkdownImageLoadState>(MarkdownImageLoadState.Idle)
+        private set
+    var aspectRatio by mutableStateOf<Float?>(null)
+        private set
+
+    private var activeMount: MarkdownImageMountHandle? = null
+    private var observerJob: Job? = null
+    private var observerRefresh: Boolean? = null
+    private var settledForRefresh: Boolean? = null
+    private var disposed = false
+
+    private var source: MarkdownImage.Source? = null
+    private var environment: MarkdownImageEnvironment? = null
+    private var recorded: MarkdownRecordedImages? = null
+    private var timing: MarkdownImageTiming = MarkdownImageTiming()
+    private var canLoadSource: Boolean = false
+    private var currentRefresh: Boolean = false
+
+    val isObserving: Boolean
+        get() = observerJob?.isActive == true
+
+    fun attach(mount: MarkdownImageMountHandle) {
+        if (disposed) return
+        activeMount = mount
+    }
+
+    fun detach(mount: MarkdownImageMountHandle) {
+        if (activeMount === mount) {
+            activeMount = null
+        }
+    }
+
+    fun updateInputs(
+        mount: MarkdownImageMountHandle,
+        source: MarkdownImage.Source?,
+        environment: MarkdownImageEnvironment?,
+        recorded: MarkdownRecordedImages?,
+        timing: MarkdownImageTiming,
+        canLoadSource: Boolean,
+        refresh: Boolean,
+        onBeforeResize: (() -> Unit)?,
+    ) {
+        if (disposed || activeMount !== mount) return
+        this.source = source
+        this.environment = environment
+        this.recorded = recorded
+        this.timing = timing
+        this.canLoadSource = canLoadSource
+        this.currentRefresh = refresh
+        mount.onBeforeResize = onBeforeResize
+        if (!canLoadSource || source == null) {
+            observerJob?.cancel()
+            observerJob = null
+            observerRefresh = null
+        }
+    }
+
+    fun onVisibilityUpdated(mount: MarkdownImageMountHandle, positioned: Boolean, visible: Boolean) {
+        if (disposed || activeMount !== mount) return
+        mount.positioned = positioned
+        mount.isVisible = visible
+        if (!positioned) return
+        if (visible) {
+            ensureObserving()
+        } else {
+            observerJob?.cancel()
+            observerJob = null
+            observerRefresh = null
+            settledForRefresh = null
+            val next = loadState.onOffscreen()
+            if (next != loadState) loadState = next
+        }
+    }
+
+    fun allow() {
+        if (disposed || allowed) return
+        allowed = true
+        settledForRefresh = null
+        val mount = activeMount
+        if (mount != null && mount.positioned && mount.isVisible) {
+            ensureObserving()
+        }
+    }
+
+    fun triggerRetry() {
+        if (disposed || source == null || !canLoadSource || !allowed) return
+        loadState = MarkdownImageLoadState.Loading(loadState.retainedReady())
+        startObserver(refresh = currentRefresh, forceFresh = true)
+    }
+
+    fun dispose() {
+        disposed = true
+        activeMount = null
+        observerJob?.cancel()
+        observerJob = null
+        observerRefresh = null
+        settledForRefresh = null
+        loadState = MarkdownImageLoadState.Idle
+    }
+
+    private fun ensureObserving() {
+        val currentSource = source ?: return
+        if (!canLoadSource || !allowed) return
+        if (observerJob?.isActive == true) {
+            if (observerRefresh == currentRefresh) return
+            startObserver(refresh = currentRefresh, forceFresh = false)
+            return
+        }
+        if (settledForRefresh == currentRefresh) return
+        if (!loadState.canStartLoad()) return
+        if (currentSource is MarkdownImage.Source.EnvironmentFile && environment == null) return
+        startObserver(refresh = currentRefresh, forceFresh = false)
+    }
+
+    private fun startObserver(refresh: Boolean, forceFresh: Boolean) {
+        val currentSource = source ?: return
+        val file = currentSource as? MarkdownImage.Source.EnvironmentFile
+        observerJob?.cancel()
+        observerRefresh = refresh
+        settledForRefresh = null
+        lateinit var launched: Job
+        launched = scope.launch(start = CoroutineStart.LAZY) {
+            var completedNormally = false
+            try {
+                runMarkdownImageObserver(
+                    isEnvironmentFile = file != null,
+                    refreshVisibleImages = refresh,
+                    initialPrevious = loadState.retainedReady(),
+                    forceFreshInitial = forceFresh,
+                    timing = timing,
+                    readEnvironment = { condition ->
+                        val env = checkNotNull(environment)
+                        env.read(checkNotNull(file).location, condition)
+                    },
+                    loadNonEnvironment = {
+                        loadMarkdownBitmap(currentSource, recorded)
+                    },
+                    onState = { next ->
+                        if (!disposed && observerJob === launched) {
+                            loadState = next
+                        }
+                    },
+                    onBitmapReady = { loaded ->
+                        if (!disposed && observerJob === launched) {
+                            val ratio = loaded.width.toFloat() / loaded.height
+                            if (aspectRatio != ratio) activeMount?.onBeforeResize?.invoke()
+                            aspectRatio = ratio
+                        }
+                    },
+                )
+                completedNormally = true
+            } finally {
+                if (observerJob === launched) {
+                    observerJob = null
+                    observerRefresh = null
+                    if (completedNormally && !disposed) {
+                        settledForRefresh = refresh
+                    }
+                }
+            }
+        }
+        observerJob = launched
+        launched.start()
+    }
+}
+
+internal fun pureLinkedImage(node: ASTNode, source: String): ASTNode? {
+    val container = when (node.type) {
+        MarkdownElementTypes.INLINE_LINK,
+        MarkdownElementTypes.FULL_REFERENCE_LINK ->
+            node.findChildOfType(MarkdownElementTypes.LINK_TEXT)
+        MarkdownElementTypes.SHORT_REFERENCE_LINK ->
+            node.findChildOfType(MarkdownElementTypes.LINK_TEXT)
+                ?: node.findChildOfType(MarkdownElementTypes.LINK_LABEL)
+        else -> null
+    } ?: return null
+    val children = container.children
+    val start = if (children.firstOrNull()?.type == MarkdownTokenTypes.LBRACKET) 1 else 0
+    val end = if (children.lastOrNull()?.type == MarkdownTokenTypes.RBRACKET && children.size > start) {
+        children.lastIndex
+    } else {
+        children.size
+    }
+    var image: ASTNode? = null
+    for (i in start until end) {
+        val child = children[i]
+        if (child.type == MarkdownElementTypes.IMAGE) {
+            if (image != null) return null
+            image = child
+        } else if (child.getTextInNode(source).isNotBlank()) {
+            return null
+        }
+    }
+    return image
+}
+
+internal fun resolveOuterLinkNavigationTarget(
+    linkNode: ASTNode,
+    source: String,
+    linkDefinitions: Map<String, String>,
+    imageEnvironment: MarkdownImageEnvironment?,
+): MarkdownImage.NavigationTarget? {
+    val rawDestination = when (linkNode.type) {
+        MarkdownElementTypes.INLINE_LINK ->
+            (linkNode.findChildOfType(MarkdownElementTypes.LINK_DESTINATION)
+                ?: linkNode.findChildOfType(MarkdownElementTypes.AUTOLINK))
+                ?.getUnescapedTextInNode(source)
+                ?.removeSurrounding("<", ">")
+        MarkdownElementTypes.FULL_REFERENCE_LINK,
+        MarkdownElementTypes.SHORT_REFERENCE_LINK -> {
+            val rawLabel = linkNode.findChildOfType(MarkdownElementTypes.LINK_LABEL)?.getTextInNode(source)
+            val key = rawLabel?.let(::normalizeReferenceLinkLabel)?.takeIf(String::isNotEmpty)
+            key?.let { linkDefinitions[it] }
+        }
+        else -> null
+    }?.trim()?.takeIf(String::isNotEmpty) ?: return null
+
+    return if (isSafeAssistantMarkdownUrl(rawDestination)) {
+        MarkdownImage.NavigationTarget.ExternalUrl(rawDestination)
+    } else {
+        imageEnvironment?.resolve?.invoke(rawDestination)?.let {
+            MarkdownImage.NavigationTarget.EnvironmentFile(it)
+        }
+    }
+}
+
 internal fun ASTNode.assistantMarkdownImage(
     content: String,
     links: ReferenceLinkHandler,
     imageEnvironment: MarkdownImageEnvironment?,
     recorded: MarkdownRecordedImages?,
+    navigationTarget: MarkdownImage.NavigationTarget? = null,
 ): MarkdownImage {
     val target = resolveImageLink(content, links)?.removeSurrounding("<", ">")
     val source = when {
@@ -334,7 +716,13 @@ internal fun ASTNode.assistantMarkdownImage(
             null -> target?.takeUnless { it.startsWith("data:", ignoreCase = true) }
                 ?.substringBefore('#')?.substringBefore('?')?.let(::environmentFileName)?.takeIf { it.isNotBlank() } ?: "Image"
         }
-    return MarkdownImage("kodex-image-$startOffset", label, source)
+    return MarkdownImage(
+        id = "kodex-image-$startOffset",
+        label = label,
+        source = source,
+        navigationTarget = navigationTarget,
+        startOffset = startOffset,
+    )
 }
 
 private fun String.recordedImageReference(): MarkdownImage.Source.Recorded? {
@@ -358,40 +746,172 @@ internal fun markdownImages(
     pending.add(frame.markdownState.node)
     while (pending.isNotEmpty()) {
         val node = pending.removeLast()
-        if (node.type == MarkdownElementTypes.IMAGE) {
-            put(node, node.assistantMarkdownImage(frame.source, frame.markdownState.referenceLinkHandler, imageEnvironment, recorded))
+        val wrapped = pureLinkedImage(node, frame.source)
+        if (wrapped != null) {
+            val navigationTarget = resolveOuterLinkNavigationTarget(
+                linkNode = node,
+                source = frame.source,
+                linkDefinitions = frame.linkDefinitions,
+                imageEnvironment = imageEnvironment,
+            )
+            put(
+                node,
+                wrapped.assistantMarkdownImage(
+                    content = frame.source,
+                    links = frame.markdownState.referenceLinkHandler,
+                    imageEnvironment = imageEnvironment,
+                    recorded = recorded,
+                    navigationTarget = navigationTarget,
+                ),
+            )
+        } else if (node.type == MarkdownElementTypes.IMAGE) {
+            put(
+                node,
+                node.assistantMarkdownImage(
+                    content = frame.source,
+                    links = frame.markdownState.referenceLinkHandler,
+                    imageEnvironment = imageEnvironment,
+                    recorded = recorded,
+                ),
+            )
         } else {
-            node.children.forEach(pending::addLast)
+            node.children.asReversed().forEach(pending::addLast)
+        }
+    }
+}
+
+private data class MarkdownImageAction(
+    val label: String,
+    val onClick: () -> Unit,
+)
+
+@Composable
+private fun ImageActionsMenuButton(
+    actions: List<MarkdownImageAction>,
+    modifier: Modifier = Modifier,
+) {
+    if (actions.isEmpty()) return
+    var expanded by remember { mutableStateOf(false) }
+    var restoreFocus by remember { mutableStateOf(false) }
+    val triggerFocus = remember { FocusRequester() }
+    val scene = LocalSceneFocusScope.current
+    val shape = RoundedCornerShape(6.dp)
+    val colors = MaterialTheme.colorScheme
+    LaunchedEffect(restoreFocus, expanded) {
+        if (restoreFocus && !expanded) {
+            if (scene != null) {
+                snapshotFlow { scene.isTop }.first { it }
+            }
+            withFrameNanos { }
+            restoreFocus = false
+            if (scene == null || !scene.hasFocus) {
+                try { triggerFocus.requestFocus() } catch (_: IllegalStateException) { }
+            }
+        }
+    }
+    Box(modifier) {
+        Box(
+            Modifier
+                .focusRequester(triggerFocus)
+                .defaultMinSize(minWidth = 24.dp, minHeight = 24.dp)
+                .clip(shape)
+                .kodexFocusRing(shape)
+                .semantics { contentDescription = "Image actions" }
+                .clickable(role = Role.Button, onClickLabel = "Image actions") {
+                    restoreFocus = false
+                    expanded = true
+                }
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                "…",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        EditorDropdownMenu(
+            expanded = expanded,
+            onDismissRequest = {
+                expanded = false
+                restoreFocus = true
+            },
+            modifier = Modifier.onPreviewKeyEvent { event ->
+                if (expanded && event.type == KeyEventType.KeyDown && event.key == Key.Escape &&
+                    !event.isShiftPressed && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed
+                ) {
+                    expanded = false
+                    restoreFocus = true
+                    true
+                } else {
+                    false
+                }
+            },
+        ) {
+            actions.forEachIndexed { index, action ->
+                key(action.label) {
+                    CompactChoiceMenuItem(
+                        label = action.label,
+                        selected = false,
+                        enabled = expanded,
+                        autoFocus = index == 0,
+                        onClick = {
+                            if (expanded) {
+                                expanded = false
+                                action.onClick()
+                            }
+                        },
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
-internal fun AssistantMarkdownImage(image: MarkdownImage, inline: Boolean) {
+internal fun AssistantMarkdownImage(
+    image: MarkdownImage,
+    inline: Boolean,
+    tableCellWidthPx: Int? = null,
+) {
     val imageEnvironment = LocalMarkdownImageEnvironment.current
     val recorded = LocalMarkdownRecordedImages.current
     val timing = LocalMarkdownImageTiming.current
     val uriHandler = LocalUriHandler.current
+    val viewport = LocalMarkdownViewport.current
+    val store = LocalMarkdownImageStateStore.current
+    val density = LocalDensity.current
     val source = image.source
     val remote = source as? MarkdownImage.Source.Https
     val file = source as? MarkdownImage.Source.EnvironmentFile
-    val viewport = LocalMarkdownViewport.current
     val sourceKey = markdownImageSourceKey(source, imageEnvironment, recorded)
-    key(sourceKey) {
+    val occurrenceKey = if (store != null) markdownImageOccurrenceKey(image, imageEnvironment, recorded) else null
+
+    key(occurrenceKey ?: sourceKey) {
         val currentImageEnvironment by rememberUpdatedState(imageEnvironment)
-        val currentRecorded by rememberUpdatedState(recorded)
-        val currentTiming by rememberUpdatedState(timing)
-        var allowed by remember { mutableStateOf(remote == null) }
-        var attempt by remember { mutableIntStateOf(0) }
-        var forceFresh by remember { mutableStateOf(false) }
-        var loadState by remember { mutableStateOf<MarkdownImageLoadState>(MarkdownImageLoadState.Idle) }
-        var aspectRatio by remember { mutableStateOf<Float?>(null) }
+        val localScope = if (occurrenceKey == null && sourceKey != null) rememberCoroutineScope() else null
+        val slot = when {
+            sourceKey == null -> null
+            occurrenceKey != null -> store!!.slotFor(occurrenceKey, initialAllowed = remote == null)
+            else -> remember(sourceKey, localScope) {
+                MarkdownImageSlot(checkNotNull(localScope), initialAllowed = remote == null)
+            }
+        }
+        if (slot != null && occurrenceKey == null) {
+            DisposableEffect(slot) {
+                onDispose { slot.dispose() }
+            }
+        }
+        val mount = remember(slot) { MarkdownImageMountHandle() }
         val position = remember(viewport) { MarkdownDiagramPosition() }
+        var positioned by remember(position) { mutableStateOf(false) }
         DisposableEffect(viewport, position) { onDispose { viewport?.remove(position) } }
-        val visible = position.visibility == MermaidVisibility.Visible
-        DisposableEffect(visible) {
-            onDispose {
-                if (visible) loadState = loadState.onOffscreen()
+        if (slot != null) {
+            DisposableEffect(slot, mount) {
+                slot.attach(mount)
+                onDispose { slot.detach(mount) }
             }
         }
         val canLoadSource = when (source) {
@@ -401,40 +921,30 @@ internal fun AssistantMarkdownImage(image: MarkdownImage, inline: Boolean) {
             null -> false
         }
         val refresh = file != null && imageEnvironment?.refreshVisibleImages == true
-        if (source != null && canLoadSource && visible && allowed && loadState.canStartLoad()) {
-            LaunchedEffect(attempt, refresh) {
-                val fresh = forceFresh
-                forceFresh = false
-                runMarkdownImageObserver(
-                    isEnvironmentFile = file != null,
-                    refreshVisibleImages = refresh,
-                    initialPrevious = loadState.retainedReady(),
-                    forceFreshInitial = fresh,
-                    timing = currentTiming,
-                    readEnvironment = { condition ->
-                        val env = checkNotNull(currentImageEnvironment)
-                        env.read(checkNotNull(file).location, condition)
-                    },
-                    loadNonEnvironment = { loadMarkdownBitmap(source, currentRecorded) },
-                    onState = { loadState = it },
-                    onBitmapReady = { loaded ->
-                        val ratio = loaded.width.toFloat() / loaded.height
-                        if (aspectRatio != ratio) viewport?.beforeResize(position)
-                        aspectRatio = ratio
-                    },
+        val visible = position.visibility == MermaidVisibility.Visible
+        if (slot != null) {
+            SideEffect {
+                slot.updateInputs(
+                    mount = mount,
+                    source = source,
+                    environment = imageEnvironment,
+                    recorded = recorded,
+                    timing = timing,
+                    canLoadSource = canLoadSource,
+                    refresh = refresh,
+                    onBeforeResize = viewport?.let { vp -> { vp.beforeResize(position) } },
                 )
+                slot.onVisibilityUpdated(mount, positioned, visible)
             }
         }
-        fun triggerRetry() {
-            if (source == null || !canLoadSource || !allowed) return
-            forceFresh = true
-            loadState = MarkdownImageLoadState.Loading(loadState.retainedReady())
-            attempt++
-        }
+        val allowed = slot?.allowed ?: (remote == null)
+        val loadState = slot?.loadState ?: MarkdownImageLoadState.Idle
+        val aspectRatio = slot?.aspectRatio
         val picture = loadState.retainedReady()?.bitmap
         val failed = loadState as? MarkdownImageLoadState.Failed
+
         val primaryAction: (() -> Unit)? = when {
-            remote != null && !allowed -> ({ allowed = true })
+            remote != null && !allowed && slot != null -> ({ slot.allow() })
             remote != null && (picture != null || failed != null) -> ({ uriHandler.openUri(remote.url) })
             file != null && imageEnvironment != null -> ({ currentImageEnvironment?.open?.invoke(file.location) })
             else -> null
@@ -445,6 +955,28 @@ internal fun AssistantMarkdownImage(image: MarkdownImage, inline: Boolean) {
             file != null -> "Open file preview"
             else -> null
         }
+        val navigationDuplicatesPrimary = when (val target = image.navigationTarget) {
+            is MarkdownImage.NavigationTarget.EnvironmentFile ->
+                file != null && imageEnvironment != null && file.location == target.location
+            is MarkdownImage.NavigationTarget.ExternalUrl ->
+                remote != null && allowed && (picture != null || failed != null) && remote.url == target.url
+            null -> false
+        }
+        val navigationAction: (() -> Unit)? = when (val target = image.navigationTarget) {
+            is MarkdownImage.NavigationTarget.ExternalUrl ->
+                if (navigationDuplicatesPrimary) null else ({ uriHandler.openUri(target.url) })
+            is MarkdownImage.NavigationTarget.EnvironmentFile ->
+                if (navigationDuplicatesPrimary || imageEnvironment == null) null else ({ currentImageEnvironment?.open?.invoke(target.location) })
+            null -> null
+        }
+        val secondaryActions = buildList {
+            if (failed != null && source != null && canLoadSource && allowed && slot != null) {
+                add(MarkdownImageAction("Retry") { slot.triggerRetry() })
+            }
+            if (navigationAction != null) {
+                add(MarkdownImageAction("Open link", navigationAction))
+            }
+        }
         val interact = if (primaryAction == null) Modifier else Modifier
             .kodexFocusRing(MaterialTheme.shapes.extraSmall)
             .clickable(role = Role.Button, onClickLabel = primaryActionLabel, onClick = primaryAction)
@@ -454,14 +986,17 @@ internal fun AssistantMarkdownImage(image: MarkdownImage, inline: Boolean) {
             source == null || !canLoadSource -> "Image unavailable"
             else -> "Loading image…"
         }
+        val trackVisibility = Modifier.onGloballyPositioned { coordinates ->
+            if (viewport != null) viewport.position(position, coordinates)
+            else position.visibility = if (coordinates.boundsInWindow().isEmpty) MermaidVisibility.Outside
+                else MermaidVisibility.Visible
+            positioned = true
+            slot?.onVisibilityUpdated(mount, positioned = true, visible = position.visibility == MermaidVisibility.Visible)
+        }
         DisableSelection {
             if (inline) {
                 Row(
-                    Modifier.fillMaxSize().onGloballyPositioned { coordinates ->
-                        if (viewport != null) viewport.position(position, coordinates)
-                        else position.visibility = if (coordinates.boundsInWindow().isEmpty) MermaidVisibility.Outside
-                            else MermaidVisibility.Visible
-                    },
+                    Modifier.fillMaxSize().then(trackVisibility),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
@@ -481,31 +1016,29 @@ internal fun AssistantMarkdownImage(image: MarkdownImage, inline: Boolean) {
                             )
                         }
                     }
-                    if (failed != null && source != null && canLoadSource && allowed) {
-                        CompactTextButton(
-                            onClick = ::triggerRetry,
-                            contentPadding = PaddingValues(horizontal = 4.dp),
-                        ) {
-                            Text("Retry", style = MaterialTheme.typography.labelSmall)
-                        }
+                    if (secondaryActions.isNotEmpty()) {
+                        ImageActionsMenuButton(secondaryActions)
                     }
                 }
-            } else {
-                val ratio = aspectRatio
-                val reserve = Modifier
-                    .widthIn(max = 640.dp)
-                    .fillMaxWidth()
-                    .then(
-                        if (ratio != null) Modifier.heightIn(min = 52.dp, max = 420.dp).aspectRatio(ratio)
-                        else Modifier.height(52.dp),
-                    )
-                Column(Modifier.fillMaxWidth()) {
+            } else if (tableCellWidthPx != null) {
+                val boxSize = if (tableCellWidthPx > 0) {
+                    computeTablePureImageBoxSize(with(density) { tableCellWidthPx.toDp() }, aspectRatio)
+                } else {
+                    null
+                }
+                val containerModifier = if (boxSize != null) {
+                    Modifier.widthIn(max = boxSize.maxWidth).fillMaxWidth()
+                } else {
+                    Modifier.fillMaxWidth()
+                }
+                val surfaceModifier = if (boxSize != null) {
+                    Modifier.size(boxSize.width, boxSize.height)
+                } else {
+                    Modifier.fillMaxWidth().height(32.dp)
+                }
+                Column(containerModifier) {
                     Box(
-                        reserve.onGloballyPositioned { coordinates ->
-                            if (viewport != null) viewport.position(position, coordinates)
-                            else position.visibility = if (coordinates.boundsInWindow().isEmpty) MermaidVisibility.Outside
-                                else MermaidVisibility.Visible
-                        }.then(interact),
+                        surfaceModifier.then(trackVisibility).then(interact),
                         contentAlignment = Alignment.CenterStart,
                     ) {
                         if (picture != null) {
@@ -520,24 +1053,93 @@ internal fun AssistantMarkdownImage(image: MarkdownImage, inline: Boolean) {
                             )
                         }
                     }
-                    if (failed != null && source != null && canLoadSource && allowed) {
+                    if (secondaryActions.isNotEmpty()) {
+                        val collapseThreshold = if (secondaryActions.size > 1) 180.dp else 120.dp
+                        val useOverflowMenu = boxSize == null || boxSize.maxWidth < collapseThreshold
                         Row(
-                            Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(top = 2.dp),
+                            containerModifier.padding(top = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(if (useOverflowMenu) 4.dp else 8.dp),
                         ) {
-                            if (picture != null) {
+                            if (failed != null && picture != null) {
                                 Text(
                                     failed.reason,
                                     Modifier.weight(1f, fill = false),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.error,
-                                    maxLines = 2,
+                                    maxLines = if (useOverflowMenu) 1 else 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            CompactTextButton(onClick = ::triggerRetry) {
-                                Text("Retry", style = MaterialTheme.typography.labelSmall)
+                            if (useOverflowMenu) {
+                                ImageActionsMenuButton(
+                                    secondaryActions,
+                                    if (boxSize != null) Modifier.widthIn(max = boxSize.maxWidth) else Modifier,
+                                )
+                            } else {
+                                secondaryActions.forEach { action ->
+                                    CompactTextButton(onClick = action.onClick) {
+                                        Text(action.label, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                var measuredWidthPx by remember { mutableIntStateOf(0) }
+                val ratio = aspectRatio
+                val reserve = Modifier
+                    .widthIn(max = 640.dp)
+                    .fillMaxWidth()
+                    .then(
+                        if (ratio != null) Modifier.heightIn(min = 52.dp, max = 420.dp).aspectRatio(ratio)
+                        else Modifier.height(52.dp),
+                    )
+                Column(Modifier.fillMaxWidth().onSizeChanged { measuredWidthPx = it.width }) {
+                    Box(
+                        reserve.then(trackVisibility).then(interact),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (picture != null) {
+                            Image(picture, image.label, Modifier.fillMaxSize(), contentScale = ContentScale.Inside)
+                        } else {
+                            Text(
+                                "${image.label}\n$statusText",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (failed != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (secondaryActions.isNotEmpty()) {
+                        val availableDp = if (measuredWidthPx > 0) with(density) { measuredWidthPx.toDp() } else null
+                        val collapseThreshold = if (secondaryActions.size > 1) 180.dp else 120.dp
+                        val useOverflowMenu = availableDp != null && availableDp < collapseThreshold
+                        Row(
+                            Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(top = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(if (useOverflowMenu) 4.dp else 8.dp),
+                        ) {
+                            if (failed != null && picture != null) {
+                                Text(
+                                    failed.reason,
+                                    Modifier.weight(1f, fill = false),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    maxLines = if (useOverflowMenu) 1 else 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (useOverflowMenu) {
+                                ImageActionsMenuButton(secondaryActions)
+                            } else {
+                                secondaryActions.forEach { action ->
+                                    CompactTextButton(onClick = action.onClick) {
+                                        Text(action.label, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
                             }
                         }
                     }
