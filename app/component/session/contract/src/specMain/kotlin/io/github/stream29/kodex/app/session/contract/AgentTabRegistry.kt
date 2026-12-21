@@ -23,6 +23,17 @@ public interface AgentTabRegistry {
 
     /** Detach this exact handle. The caller waits for shutdown outside navigation admission. */
     public suspend fun release(target: AgentTabViewModel): Unit
+
+    /**
+     * Detach each exact handle in [targets] order and close it, ignoring stale handles and
+     * duplicate entries within the same batch.
+     *
+     * Does not refresh active queries when [targets] is empty or contains no currently registered
+     * handles. If closing a handle or batch cleanup fails, remaining registered handles are still
+     * closed and query state is updated once before propagating the first failure with subsequent
+     * failures suppressed. Callers wait for each handle's shutdown outside navigation admission.
+     */
+    public suspend fun releaseAll(targets: List<AgentTabViewModel>): Unit
     public suspend fun renameAgent(agentId: AgentId, name: String): Unit
 
     /** Archives the exact persisted root Session without releasing its local tab. */

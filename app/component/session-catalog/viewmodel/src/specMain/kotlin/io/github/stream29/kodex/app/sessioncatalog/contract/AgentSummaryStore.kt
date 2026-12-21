@@ -13,6 +13,7 @@ public interface AgentSummaryStore {
     public fun openTab(owner: Any, seed: AgentSummary): Unit
     public fun missing(owner: Any): Unit
     public fun closeTab(owner: Any): Unit
+    public fun closeTabs(owners: Collection<Any>): Unit
     public fun bind(owner: Any, incarnation: Any): Unit
     public fun live(owner: Any, incarnation: Any, fields: AgentSummary): Unit
     public fun rename(id: AgentId, name: String): Unit

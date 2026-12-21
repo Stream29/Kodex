@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -295,10 +296,53 @@ internal class RpcSessionViews private constructor(
 
     override suspend fun release(target: AgentTabViewModel) {
         mutex.withLock {
-            if (views[target.agentId] !== target) return
+            if (views[target.agentId] !== target) return@withLock
             views.remove(target.agentId)
-            target.close()
-            updateQuery()
+            var primary: Throwable? = null
+            try {
+                target.close()
+            } catch (error: Throwable) {
+                primary = combineFailure(primary, error)
+            }
+            try {
+                updateQuery()
+            } catch (error: Throwable) {
+                primary = combineFailure(primary, error)
+            }
+            primary?.let { throw it }
+        }
+    }
+
+    override suspend fun releaseAll(targets: List<AgentTabViewModel>) {
+        if (targets.isEmpty()) return
+        mutex.withLock {
+            val removed = mutableListOf<RpcAgentTab>()
+            for (target in targets) {
+                val current = views[target.agentId] ?: continue
+                if (current !== target) continue
+                views.remove(target.agentId)
+                removed += current
+            }
+            if (removed.isEmpty()) return@withLock
+            var primary: Throwable? = null
+            try {
+                summaries.closeTabs(removed)
+            } catch (error: Throwable) {
+                primary = combineFailure(primary, error)
+            }
+            for (tab in removed) {
+                try {
+                    tab.close()
+                } catch (error: Throwable) {
+                    primary = combineFailure(primary, error)
+                }
+            }
+            try {
+                updateQuery()
+            } catch (error: Throwable) {
+                primary = combineFailure(primary, error)
+            }
+            primary?.let { throw it }
         }
     }
 
@@ -330,18 +374,50 @@ internal class RpcSessionViews private constructor(
 
     override suspend fun shutdown(): Unit {
         currentCoroutineContext().ensureActive()
+        var primary: Throwable? = null
         val snapshot = mutex.withLock {
             closed = true
-            views.values.toList().also {
-                views.clear()
-                it.forEach(RpcAgentTab::close)
+            val current = views.values.toList()
+            views.clear()
+            try {
+                summaries.closeTabs(current)
+            } catch (error: Throwable) {
+                primary = combineFailure(primary, error)
+            }
+            for (tab in current) {
+                try {
+                    tab.close()
+                } catch (error: Throwable) {
+                    primary = combineFailure(primary, error)
+                }
+            }
+            try {
+                updateQuery()
+            } catch (error: Throwable) {
+                primary = combineFailure(primary, error)
+            }
+            current
+        }
+        try {
+            close()
+        } catch (error: Throwable) {
+            primary = combineFailure(primary, error)
+        }
+        withContext(NonCancellable) {
+            for (tab in snapshot) {
+                try {
+                    tab.join()
+                } catch (error: Throwable) {
+                    primary = combineFailure(primary, error)
+                }
+            }
+            try {
+                join()
+            } catch (error: Throwable) {
+                primary = combineFailure(primary, error)
             }
         }
-        close()
-        withContext(NonCancellable) {
-            snapshot.forEach { it.join() }
-            join()
-        }
+        primary?.let { throw it }
     }
 
     override fun close() { missingRestores.close(); owner.cancel() }
@@ -402,12 +478,20 @@ internal class RpcAgentTab internal constructor(
     init {
         store.openTab(this, AgentSummary(agentId))
         owner.invokeOnCompletion {
-            store.closeTab(this)
-            mutableBinding.value = null
-            mutableAgent.value?.close()
-            mutableAgent.value = null
-            mutableStatus.value = SessionViewStatus.Closed
-            initial.value.cancel()
+            var primary: Throwable? = null
+            fun step(action: () -> Unit) {
+                try {
+                    action()
+                } catch (error: Throwable) {
+                    primary = combineFailure(primary, error)
+                }
+            }
+            step { store.closeTab(this) }
+            step { mutableBinding.value = null }
+            step { mutableAgent.getAndUpdate { null }?.close() }
+            step { mutableStatus.value = SessionViewStatus.Closed }
+            step { initial.value.cancel() }
+            primary?.let { throw it }
         }
     }
 
@@ -572,20 +656,39 @@ internal class RpcAgentTab internal constructor(
     }
 
     override fun close() {
-        store.closeTab(this)
-        owner.cancel()
-        mutableStatus.value = SessionViewStatus.Closed
-        mutableBinding.value = null
-        mutableAgent.value?.close()
-        mutableAgent.value = null
+        var primary: Throwable? = null
+        fun step(action: () -> Unit) {
+            try {
+                action()
+            } catch (error: Throwable) {
+                primary = combineFailure(primary, error)
+            }
+        }
+        step { store.closeTab(this) }
+        step { owner.cancel() }
+        step { mutableStatus.value = SessionViewStatus.Closed }
+        step { mutableBinding.value = null }
+        step { mutableAgent.getAndUpdate { null }?.close() }
+        step { initial.value.cancel() }
+        primary?.let { throw it }
     }
 
     override suspend fun readCreatedAt(): Instant? = current().readCreatedAt()
     override suspend fun readUpdatedAt(): Instant? = current().readUpdatedAt()
 
     override suspend fun shutdown() {
-        close()
-        join()
+        var primary: Throwable? = null
+        try {
+            close()
+        } catch (error: Throwable) {
+            primary = combineFailure(primary, error)
+        }
+        try {
+            join()
+        } catch (error: Throwable) {
+            primary = combineFailure(primary, error)
+        }
+        primary?.let { throw it }
     }
 
     suspend fun join(): Unit = owner.join()
@@ -613,4 +716,10 @@ private fun Throwable.remoteReason(): Throwable {
         value = requireNotNull(value.cause)
     }
     return value.toKnownSessionRejectionOrNull() ?: value
+}
+
+private fun combineFailure(primary: Throwable?, error: Throwable): Throwable {
+    if (primary == null) return error
+    if (primary !== error) primary.addSuppressed(error)
+    return primary
 }

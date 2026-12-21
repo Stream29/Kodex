@@ -84,8 +84,16 @@ internal class MemorySummaries : AgentSummaryStore {
 
     private fun publish(next: Map<AgentId, AgentSummary>) {
         if (table.value == next) return
-        observers.forEach { it(next) }
         table.value = next
+        var primary: Throwable? = null
+        for (observer in observers.toList()) {
+            try {
+                observer(next)
+            } catch (error: Throwable) {
+                if (primary == null) primary = error else if (primary !== error) primary.addSuppressed(error)
+            }
+        }
+        primary?.let { throw it }
     }
 
     private fun publish() {
@@ -111,8 +119,8 @@ internal class MemorySummaries : AgentSummaryStore {
         Unit
     }
 
-    override fun closeTab(owner: Any) = synchronized(lock) {
-        val id = tabs.remove(owner) ?: return@synchronized
+    private fun detachTabLocked(owner: Any): Boolean {
+        val id = tabs.remove(owner) ?: return false
         slots[id]?.let { slot ->
             if (slot.overlay?.running != null) slot.runningFloor = ++globalSeq
             slot.base = slot.effective()
@@ -120,7 +128,22 @@ internal class MemorySummaries : AgentSummaryStore {
             slot.incarnation = null
             slot.missing = false
         }
-        publish()
+        return true
+    }
+
+    override fun closeTab(owner: Any) = synchronized(lock) {
+        if (detachTabLocked(owner)) publish()
+    }
+
+    override fun closeTabs(owners: Collection<Any>) {
+        if (owners.isEmpty()) return
+        synchronized(lock) {
+            var detached = false
+            for (owner in owners) {
+                if (detachTabLocked(owner)) detached = true
+            }
+            if (detached) publish()
+        }
     }
 
     override fun bind(owner: Any, incarnation: Any) = synchronized(lock) {

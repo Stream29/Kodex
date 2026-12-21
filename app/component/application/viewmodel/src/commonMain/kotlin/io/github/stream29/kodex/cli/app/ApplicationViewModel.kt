@@ -256,12 +256,28 @@ internal class ApplicationViewModelImpl(
                     val selection = if (index < 0) ApplicationTabSelection.NewSession else ApplicationTabSelection.SelectedTab(index)
                     publishNavigation(ApplicationNavigationState(tabs, selection))
                 } catch (failure: Throwable) {
-                    withContext(NonCancellable) { tabs.forEach { sessions.release(it) } }
+                    if (tabs.isNotEmpty()) {
+                        withContext(NonCancellable) {
+                            try {
+                                sessions.releaseAll(tabs)
+                            } catch (rollbackError: Throwable) {
+                                if (failure !== rollbackError) failure.addSuppressed(rollbackError)
+                            }
+                        }
+                    }
                     throw failure
                 }
             }
         } catch (failure: Throwable) {
-            withContext(NonCancellable) { tabs.forEach { it.shutdown() } }
+            withContext(NonCancellable) {
+                for (tab in tabs) {
+                    try {
+                        tab.shutdown()
+                    } catch (shutdownError: Throwable) {
+                        if (failure !== shutdownError) failure.addSuppressed(shutdownError)
+                    }
+                }
+            }
             throw failure
         }
     }
@@ -377,18 +393,26 @@ internal class ApplicationViewModelImpl(
     }
 
     override suspend fun closeTab(target: AgentTabViewModel): Boolean =
-        removeTabs { tabs -> tabs.filter { it === target } }
+        removeTabs { tabs -> tabs.partitionRemoval { it === target } }
 
     override suspend fun closeOtherTabs(target: AgentTabViewModel): Boolean =
-        removeTabs { tabs -> if (tabs.any { it === target }) tabs.filter { it !== target } else emptyList() }
+        removeTabs { tabs ->
+            if (tabs.size <= 1 || tabs.indexOfFirst { it === target } < 0) null
+            else tabs.partitionRemoval { it !== target }
+        }
 
     override suspend fun closeTabsToRight(target: AgentTabViewModel): Boolean =
         removeTabs { tabs ->
             val index = tabs.indexOfFirst { it === target }
-            if (index in 0 until tabs.lastIndex) tabs.subList(index + 1, tabs.size) else emptyList()
+            if (index !in 0 until tabs.lastIndex) null
+            else TabPartition(
+                removed = tabs.subList(index + 1, tabs.size).toList(),
+                remaining = tabs.subList(0, index + 1).toList(),
+            )
         }
 
-    override suspend fun closeAllTabs(): Boolean = removeTabs { tabs -> tabs }
+    override suspend fun closeAllTabs(): Boolean =
+        removeTabs { tabs -> if (tabs.isEmpty()) null else TabPartition(removed = tabs, remaining = emptyList()) }
 
     override suspend fun archiveSession(
         target: AgentTabViewModel,
@@ -398,7 +422,12 @@ internal class ApplicationViewModelImpl(
         val binding = target.agent.value
         if (!ownsBinding(target, binding, AgentTabRole.Root)) return false
         sessions.archiveSession(target.agentId)
-        if (closeTab) removeTabs { tabs -> tabs.filter { it === target && ownsBinding(target, binding, AgentTabRole.Root) } }
+        if (closeTab) {
+            removeTabs { tabs ->
+                if (!ownsBinding(target, binding, AgentTabRole.Root)) null
+                else tabs.partitionRemoval { it === target }
+            }
+        }
         return true
     }
 
@@ -571,7 +600,8 @@ internal class ApplicationViewModelImpl(
             withContext(NonCancellable) {
                 if (!closed.value) {
                     removeTabs { tabs ->
-                        tabs.filter { it.agentId == rootAgentId || summaries.value[it.agentId]?.rootAgentId == rootAgentId }
+                        val table = summaries.value
+                        tabs.partitionRemoval { it.agentId == rootAgentId || table[it.agentId]?.rootAgentId == rootAgentId }
                     }
                 }
                 dismissPopup(popup)
@@ -634,35 +664,69 @@ internal class ApplicationViewModelImpl(
         closeOwnedResources()
     }
 
-    private suspend fun removeTabs(selectTargets: (List<AgentTabViewModel>) -> List<AgentTabViewModel>): Boolean {
+    private data class TabPartition(
+        val removed: List<AgentTabViewModel>,
+        val remaining: List<AgentTabViewModel>,
+    )
+
+    private fun List<AgentTabViewModel>.partitionRemoval(
+        shouldRemove: (AgentTabViewModel) -> Boolean,
+    ): TabPartition? {
+        var removed: MutableList<AgentTabViewModel>? = null
+        var remaining: MutableList<AgentTabViewModel>? = null
+        for (index in indices) {
+            val tab = this[index]
+            if (shouldRemove(tab)) {
+                if (removed == null) {
+                    removed = mutableListOf()
+                    remaining = ArrayList(index)
+                    for (prefix in 0 until index) remaining.add(this[prefix])
+                }
+                removed.add(tab)
+            } else {
+                remaining?.add(tab)
+            }
+        }
+        val removedList = removed ?: return null
+        return TabPartition(removed = removedList, remaining = checkNotNull(remaining))
+    }
+
+    private suspend fun removeTabs(partitionTabs: (List<AgentTabViewModel>) -> TabPartition?): Boolean {
+        var primary: Throwable? = null
         val removed = commandMutex.withLock {
             ensureOpen()
             val current = navigation.value
-            val targets = selectTargets(current.tabs)
-            if (targets.isEmpty()) return false
+            val partition = partitionTabs(current.tabs)
+            if (partition == null || partition.removed.isEmpty()) return false
             withContext(NonCancellable) {
-                val next = current.afterRemoval(current.tabs.filterNot { tab -> targets.any { it === tab } })
-                for (tab in targets) {
+                val next = current.afterRemoval(partition.remaining)
+                for (tab in partition.removed) {
                     newSession.detachFirstSubmit(tab.agentId)
                     closePopupTree(tab)
-                    sessions.release(tab)
                 }
-                publishNavigation(next)
+                try {
+                    sessions.releaseAll(partition.removed)
+                } catch (error: Throwable) {
+                    primary = combineFailure(primary, error)
+                }
+                try {
+                    publishNavigation(next)
+                } catch (error: Throwable) {
+                    primary = combineFailure(primary, error)
+                }
             }
-            targets
+            partition.removed
         }
-        val failure = withContext(NonCancellable) {
-            var primary: Throwable? = null
+        withContext(NonCancellable) {
             for (tab in removed) {
                 try {
                     tab.shutdown()
                 } catch (error: Throwable) {
-                    if (primary == null) primary = error else if (primary !== error) primary.addSuppressed(error)
+                    primary = combineFailure(primary, error)
                 }
             }
-            primary
         }
-        if (failure != null) throw failure
+        primary?.let { throw it }
         return true
     }
 
@@ -758,4 +822,10 @@ internal class ApplicationViewModelImpl(
         check(!closed.value) { "Application ViewModel is closed." }
         commandOwner.ensureActive()
     }
+}
+
+private fun combineFailure(primary: Throwable?, error: Throwable): Throwable {
+    if (primary == null) return error
+    if (primary !== error) primary.addSuppressed(error)
+    return primary
 }
