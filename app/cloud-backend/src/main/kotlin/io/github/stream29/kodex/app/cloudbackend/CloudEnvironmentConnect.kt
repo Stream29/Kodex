@@ -3,7 +3,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.EnvironmentCliCore
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
 import io.github.stream29.kodex.env.protocol.EnvironmentCliLauncher
@@ -22,10 +21,8 @@ import io.github.stream29.kodex.environment.host.psSingleQuote
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
-import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.install
 import io.ktor.server.plugins.bodylimit.RequestBodyLimit
-import io.ktor.server.plugins.callid.callId
 import io.ktor.server.request.receive
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
@@ -53,7 +50,6 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.time.Duration as JavaDuration
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.GZIPInputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -421,11 +417,13 @@ internal fun Routing.installCloudEnvironmentConnectRoutes(
 
     get(EnvironmentCliManifestPath) {
         call.trackBusinessDisconnect()
+        val routeLabel = "GET $EnvironmentCliManifestPath"
         val manifest = cliAssets.resolveManifest()
         if (manifest == null) {
-            return@get call.respondManifestPureWrite(HttpStatusCode.NotFound) {
+            call.respondPureWrite(routeLabel, HttpStatusCode.NotFound, environmentConnectLogger) {
                 call.respond(HttpStatusCode.NotFound, CloudErrorResponse("CLI manifest is not staged on this backend."))
             }
+            return@get
         }
         val validators = call.request.headers.getAll(HttpHeaders.IfNoneMatch).orEmpty()
             .flatMap { it.split(',') }
@@ -433,13 +431,13 @@ internal fun Routing.installCloudEnvironmentConnectRoutes(
             it.trim().let { tag -> tag == "*" || tag.removePrefix("W/") == manifest.etag }
         }
         if (notModified) {
-            call.respondManifestPureWrite(HttpStatusCode.NotModified) {
+            call.respondPureWrite(routeLabel, HttpStatusCode.NotModified, environmentConnectLogger) {
                 call.response.header(HttpHeaders.CacheControl, "no-cache")
                 call.response.header(HttpHeaders.ETag, manifest.etag)
                 call.respond(HttpStatusCode.NotModified)
             }
         } else {
-            call.respondManifestPureWrite(HttpStatusCode.OK) {
+            call.respondPureWrite(routeLabel, HttpStatusCode.OK, environmentConnectLogger) {
                 call.response.header(HttpHeaders.CacheControl, "no-cache")
                 call.response.header(HttpHeaders.ETag, manifest.etag)
                 call.respondBytes(manifest.bytes, ContentType.Application.Json.withParameter("charset", "utf-8"))
@@ -515,59 +513,6 @@ internal fun Routing.installCloudEnvironmentConnectRoutes(
                 }
             }
         }
-    }
-}
-
-private suspend fun ApplicationCall.respondManifestPureWrite(
-    status: HttpStatusCode,
-    send: suspend () -> Unit,
-) {
-    val requestId = callId ?: "none"
-    val interrupted = AtomicBoolean(false)
-    val active = AtomicBoolean(true)
-    fun logTransportInterruption(failure: Throwable?) {
-        if (!interrupted.compareAndSet(false, true)) return
-        val detail = failure?.businessDiagnostic()?.singleLineDiagnostic() ?: "peer closed before write"
-        environmentConnectLogger.info {
-            "GET $EnvironmentCliManifestPath response write interrupted " +
-                "(requestId=$requestId, status=${status.value}, committed=${response.isCommitted}, cause=$detail)"
-        }
-    }
-
-    observeJettyWriteFailure { failure ->
-        if (active.get() && isDisconnectedWrite(failure)) {
-            logTransportInterruption(failure)
-        }
-    }
-
-    if (peerClosed()) {
-        logTransportInterruption(null)
-        if (response.isCommitted) return
-        throw pureResponseWriteDisconnect()
-    }
-
-    try {
-        send()
-    } catch (failure: CancellationException) {
-        active.set(false)
-        throw failure
-    } catch (failure: Exception) {
-        val committed = response.isCommitted
-        // After headers commit inside this pure write boundary, only Jetty's response write runs.
-        // If RST_STREAM arrived before trackBusinessDisconnect(), Jetty short-circuits HttpStream.send
-        // and fails write directly with EofException without flipping PeerClosed.
-        val disconnected = if (committed) {
-            isDisconnectedWrite(failure) || failure.isClosedBusinessTransport()
-        } else {
-            isDisconnectedWrite(failure)
-        }
-        if (!disconnected) {
-            active.set(false)
-            throw failure
-        }
-        logTransportInterruption(failure)
-        if (committed) return
-        throw pureResponseWriteDisconnect(failure)
     }
 }
 

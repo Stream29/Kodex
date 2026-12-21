@@ -124,7 +124,7 @@ internal class CliDynamicMcpCommands(
             }
         }
         if (state?.let { it.enabled && it.connection == McpClientState.Healthy } == true) {
-            val tools = backend.listMcpTools().filter { it.serverName == serverName }
+            val tools = backend.listMcpTools(serverName)
             if (tools.isNotEmpty()) return ResolvedMcpServer.Ready(tools)
         }
         return ResolvedMcpServer.Unavailable(

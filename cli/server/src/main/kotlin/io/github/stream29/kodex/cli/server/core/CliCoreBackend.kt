@@ -185,7 +185,7 @@ public interface CliCoreBackend {
     public suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState
     public suspend fun reconnectMcpServer(serverName: String): Unit
     public suspend fun logoutMcpServer(serverName: String): Unit
-    public suspend fun listMcpTools(): List<McpCatalogTool>
+    public suspend fun listMcpTools(serverName: String): List<McpCatalogTool>
     public suspend fun callMcpTool(serverName: String, toolName: String, arguments: JsonObject): CallToolResult
 
     // --- Providers (non-OAuth; masked summaries only) ---

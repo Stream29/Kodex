@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.app.backend.persistence.CloudMcpOAuthCallbackPath
 import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
@@ -11,9 +12,16 @@ import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.OutgoingContent
+import io.ktor.server.application.ApplicationCall
+import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.application.Hook
+import io.ktor.server.application.PipelineCall
+import io.ktor.server.application.createRouteScopedPlugin
 import io.ktor.server.application.install
 import io.ktor.server.plugins.bodylimit.RequestBodyLimit
 import io.ktor.server.request.receive
+import io.ktor.server.response.ApplicationSendPipeline
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
@@ -23,6 +31,8 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.sessions.get
 import io.ktor.server.sessions.sessions
+import io.ktor.util.AttributeKey
+import io.ktor.util.pipeline.PipelineContext
 import io.ktor.util.toMap
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -71,6 +81,114 @@ internal suspend fun runReadinessChecks(
     Triple(failures[0] == null, failures[1] == null, failures[2] == null)
 }
 
+private val httpRoutesLogger = KotlinLogging.logger {}
+
+private val ProbePureWriteScopeKey = AttributeKey<ProbePureWriteScope>("ProbePureWriteScope")
+
+private class ProbePureWriteScope(
+    val routeLabel: String,
+    val expectedStatus: HttpStatusCode,
+)
+
+private object ProbePureWriteHook : Hook<suspend PipelineContext<Any, PipelineCall>.(Any) -> Unit> {
+    override fun install(
+        pipeline: ApplicationCallPipeline,
+        handler: suspend PipelineContext<Any, PipelineCall>.(Any) -> Unit,
+    ) {
+        pipeline.sendPipeline.intercept(ApplicationSendPipeline.After, handler)
+    }
+}
+
+private val ProbePureWritePlugin = createRouteScopedPlugin("ProbePureWrite") {
+    on(ProbePureWriteHook) { subject ->
+        val scope = context.attributes.getOrNull(ProbePureWriteScopeKey) ?: return@on
+        if (subject !is OutgoingContent) return@on
+        context.attributes.remove(ProbePureWriteScopeKey)
+        val status = subject.status ?: context.response.status() ?: scope.expectedStatus
+        val completed = context.respondPureWrite(
+            routeLabel = scope.routeLabel,
+            status = status,
+            logger = httpRoutesLogger,
+        ) {
+            proceed()
+        }
+        if (!completed) finish()
+    }
+}
+
+private suspend inline fun <reified T : Any> ApplicationCall.respondProbe(
+    routeLabel: String,
+    status: HttpStatusCode,
+    payload: T,
+) {
+    attributes.put(ProbePureWriteScopeKey, ProbePureWriteScope(routeLabel, status))
+    try {
+        respond(status, payload)
+    } finally {
+        attributes.remove(ProbePureWriteScopeKey)
+    }
+}
+
+internal fun Routing.installCloudHealthRoutes(
+    protocolVersion: String,
+    backendInstanceId: () -> String,
+    checkPostgresReady: suspend () -> Boolean,
+    checkRedisReady: suspend () -> Boolean,
+    checkTurnWakeupWorkerReady: suspend () -> Boolean,
+    isDraining: () -> Boolean = { false },
+    readinessTimeout: Duration = 2.seconds,
+) {
+    route("/healthz") {
+        install(NoStoreHeadersPlugin)
+        install(ProbePureWritePlugin)
+        get {
+            call.trackBusinessDisconnect()
+            val payload = HealthzResponse(
+                status = "ok",
+                businessProtocol = protocolVersion,
+                backendInstanceId = backendInstanceId(),
+            )
+            call.respondProbe(
+                routeLabel = "GET /healthz",
+                status = HttpStatusCode.OK,
+                payload = payload,
+            )
+        }
+    }
+
+    route("/readyz") {
+        install(NoStoreHeadersPlugin)
+        install(ProbePureWritePlugin)
+        get {
+            call.trackBusinessDisconnect()
+            val failures = linkedMapOf<String, String>()
+            val (pgOk, redisOk, wakeupWorkerOk) = runReadinessChecks(
+                timeout = readinessTimeout,
+                checkPostgres = checkPostgresReady,
+                checkRedis = checkRedisReady,
+                checkTurnWakeupWorker = checkTurnWakeupWorkerReady,
+                onFailure = { component, diagnostic -> failures[component] = diagnostic },
+            )
+            if (isDraining()) failures["backend"] = "Backend is draining."
+            val ready = failures.isEmpty()
+            val status = if (ready) HttpStatusCode.OK else HttpStatusCode.ServiceUnavailable
+            val payload = ReadyzResponse(
+                status = if (ready) "ready" else "not_ready",
+                businessProtocol = protocolVersion,
+                postgres = pgOk,
+                redis = redisOk,
+                turnWakeupWorker = wakeupWorkerOk,
+                failures = failures,
+            )
+            call.respondProbe(
+                routeLabel = "GET /readyz",
+                status = status,
+                payload = payload,
+            )
+        }
+    }
+}
+
 internal fun Routing.installCloudHttpRoutes(
     protocolVersion: String,
     config: CloudBackendServerConfig,
@@ -88,48 +206,16 @@ internal fun Routing.installCloudHttpRoutes(
     webAssets: CloudWebAssetIndex = CloudWebAssetIndex.load(config),
     isDraining: () -> Boolean = { false },
 ) {
-    route("/healthz") {
-        install(NoStoreHeadersPlugin)
-        get {
-            call.respond(
-                HttpStatusCode.OK,
-                HealthzResponse(
-                    status = "ok",
-                    businessProtocol = protocolVersion,
-                    backendInstanceId = activeHub.channel.backendInstanceId.value,
-                ),
-            )
-        }
-    }
-
-    route("/readyz") {
-        install(NoStoreHeadersPlugin)
-        get {
-            val failures = linkedMapOf<String, String>()
-            val (pgOk, redisOk, wakeupWorkerOk) = runReadinessChecks(
-                checkPostgres = {
-                    database.suspendTransaction { exec("SELECT 1") { it.next() } == true }
-                },
-                checkRedis = checkRedisReady,
-                checkTurnWakeupWorker = checkTurnWakeupWorkerReady,
-                onFailure = { component, diagnostic -> failures[component] = diagnostic },
-            )
-            if (isDraining()) failures["backend"] = "Backend is draining."
-            val ready = failures.isEmpty()
-            val status = if (ready) HttpStatusCode.OK else HttpStatusCode.ServiceUnavailable
-            call.respond(
-                status,
-                ReadyzResponse(
-                    status = if (ready) "ready" else "not_ready",
-                    businessProtocol = protocolVersion,
-                    postgres = pgOk,
-                    redis = redisOk,
-                    turnWakeupWorker = wakeupWorkerOk,
-                    failures = failures,
-                ),
-            )
-        }
-    }
+    installCloudHealthRoutes(
+        protocolVersion = protocolVersion,
+        backendInstanceId = { activeHub.channel.backendInstanceId.value },
+        checkPostgresReady = {
+            database.suspendTransaction { exec("SELECT 1") { it.next() } == true }
+        },
+        checkRedisReady = checkRedisReady,
+        checkTurnWakeupWorkerReady = checkTurnWakeupWorkerReady,
+        isDraining = isDraining,
+    )
 
     route("/api/v1") {
         install(NoStoreHeadersPlugin)

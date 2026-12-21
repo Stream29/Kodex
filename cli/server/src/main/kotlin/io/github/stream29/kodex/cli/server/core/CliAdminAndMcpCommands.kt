@@ -193,7 +193,7 @@ private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
         val serverName = args.operand(0, "server").trim().also { if (it.isEmpty()) cliUsage("MCP server name must not be blank.") }
         val state = backend.getMcpServers().firstOrNull { it.serverName == serverName }
             ?: rejectBusiness(BusinessErrorCode.MCP_SERVER_NOT_FOUND)
-        val tools = backend.listMcpTools().filter { it.serverName == serverName }
+        val tools = backend.listMcpTools(serverName)
         cliJson(
             CliMcpServerDetail.serializer(),
             CliMcpServerDetail(

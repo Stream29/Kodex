@@ -61,6 +61,7 @@ import io.github.stream29.kodex.env.protocol.matchCwdEnvironment
 import io.github.stream29.kodex.env.protocol.parseQualifiedCwd
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.cloud.RemoteMcpService
 import io.github.stream29.kodex.mcp.contract.McpLogin
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
@@ -421,22 +422,8 @@ internal class CloudCliBackend(
         globalOutcome { admission.run { mcp.reconnect(serverName) } }
     override suspend fun logoutMcpServer(serverName: String) =
         globalOutcome { admission.run { login.logout(serverName, oauthStore) } }
-    override suspend fun listMcpTools(): List<McpCatalogTool> = admission.read {
-        remote.clients.value
-            .entries
-            .sortedBy { it.key }
-            .flatMap { (_, client) ->
-                client.listTools().map { tool ->
-                    McpCatalogTool(
-                        serverName = tool.serverName,
-                        serverInstructions = tool.serverInstructions,
-                        toolName = tool.toolName,
-                        description = tool.description,
-                        inputSchema = tool.inputSchema,
-                        outputSchema = tool.outputSchema,
-                    )
-                }
-            }
+    override suspend fun listMcpTools(serverName: String): List<McpCatalogTool> = admission.read {
+        projectMcpCatalogTools(remote.clients.value, serverName)
     }
 
     override suspend fun callMcpTool(serverName: String, toolName: String, arguments: JsonObject) = globalOutcome {
@@ -513,4 +500,18 @@ internal class CloudCliBackend(
     override suspend fun getOAuthAttempt(ref: AttemptRef) = oauthStore.readAttempt(ref)
     override fun observeOAuthAttempt(ref: AttemptRef) = oauthStore.observeAttempt(ref)
     override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = oauthStore.releasePending(ref)
+}
+
+internal fun projectMcpCatalogTools(
+    clients: Map<String, McpClient>,
+    serverName: String,
+): List<McpCatalogTool> = clients[serverName]?.listTools().orEmpty().map { tool ->
+    McpCatalogTool(
+        serverName = tool.serverName,
+        serverInstructions = tool.serverInstructions,
+        toolName = tool.toolName,
+        description = tool.description,
+        inputSchema = tool.inputSchema,
+        outputSchema = tool.outputSchema,
+    )
 }

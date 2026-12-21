@@ -2,13 +2,16 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.oshai.kotlinlogging.KLogger
 import io.github.stream29.kodex.auth.loadPemKeyStore
-
+import io.github.stream29.kodex.backend.http.singleLineDiagnostic
+import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.engine.connector
 import io.ktor.server.engine.sslConnector
 import io.ktor.server.jetty.jakarta.JettyApplicationCall
 import io.ktor.server.jetty.jakarta.JettyApplicationEngineBase
+import io.ktor.server.plugins.callid.callId
 import io.ktor.server.routing.RoutingCall
 import io.ktor.server.routing.RoutingPipelineCall
 import io.ktor.util.AttributeKey
@@ -219,6 +222,68 @@ internal fun ApplicationCall.observeJettyWriteFailure(observe: (Throwable) -> Un
             override fun cancelSend(cause: Throwable, appCallback: Callback): Runnable? =
                 super.cancelSend(cause, observeFailure(appCallback))
         }
+    }
+}
+
+/**
+ * Isolates a pure response-write boundary after payload construction and serialization have completed.
+ *
+ * Returns `true` when [send] completed normally, or `false` when a post-commit client disconnect was
+ * logged and swallowed so pipeline interceptors can explicitly finish without re-entering downstream phases.
+ */
+internal suspend fun ApplicationCall.respondPureWrite(
+    routeLabel: String,
+    status: HttpStatusCode,
+    logger: KLogger,
+    send: suspend () -> Unit,
+): Boolean {
+    val requestId = callId ?: "none"
+    val interrupted = AtomicBoolean(false)
+    val active = AtomicBoolean(true)
+    fun logTransportInterruption(failure: Throwable?) {
+        if (!interrupted.compareAndSet(false, true)) return
+        val detail = failure?.businessDiagnostic()?.singleLineDiagnostic() ?: "peer closed before write"
+        logger.info {
+            "$routeLabel response write interrupted " +
+                "(requestId=$requestId, status=${status.value}, committed=${response.isCommitted}, cause=$detail)"
+        }
+    }
+
+    observeJettyWriteFailure { failure ->
+        if (active.get() && isDisconnectedWrite(failure)) {
+            logTransportInterruption(failure)
+        }
+    }
+
+    if (peerClosed()) {
+        logTransportInterruption(null)
+        if (response.isCommitted) return false
+        throw pureResponseWriteDisconnect()
+    }
+
+    try {
+        send()
+        return true
+    } catch (failure: CancellationException) {
+        active.set(false)
+        throw failure
+    } catch (failure: Exception) {
+        val committed = response.isCommitted
+        // After headers commit inside this pure write boundary, only Jetty's response write runs.
+        // If RST_STREAM arrived before trackBusinessDisconnect(), Jetty short-circuits HttpStream.send
+        // and fails write directly with EofException without flipping PeerClosed.
+        val disconnected = if (committed) {
+            isDisconnectedWrite(failure) || failure.isClosedBusinessTransport()
+        } else {
+            isDisconnectedWrite(failure)
+        }
+        if (!disconnected) {
+            active.set(false)
+            throw failure
+        }
+        logTransportInterruption(failure)
+        if (committed) return false
+        throw pureResponseWriteDisconnect(failure)
     }
 }
 
