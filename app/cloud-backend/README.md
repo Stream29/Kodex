@@ -3,7 +3,7 @@
 This guide covers building, deploying, migrating, and connecting clients to the **Kodex Cloud JVM Backend** (`kodex-cloud-backend`), a Ktor Netty service hosting:
 
 - Direct TLS HTTPS/WSS or reverse-proxy-terminated HTTP/WS
-- Pre-compressed same-origin Wasm Web UI (`static/web` with `.br` and `.gz`)
+- Pre-compressed same-origin Wasm Web UI (`static/web` stored as `.gz` with streaming identity fallback)
 - PostgreSQL 17 persistence (read/write `kodex_app` + read-only `kodex_sql_ro`)
 - Redis 7 (`RedisTurnStore` Turn leases, per-Agent control queues, and Redis Streams `kodex:turn:wakeups` competing workers)
 - `TurnWatchdog` background reconciliation (expired lease recovery + undelivered `ask_user` PostgreSQL fallback)
@@ -19,7 +19,6 @@ This guide covers building, deploying, migrating, and connecting clients to the 
   - `kodex_app`: owns schema and application tables
   - `kodex_sql_ro`: strictly read-only role (`default_transaction_read_only = on`) for `kodex agent sql`
 - **Redis 7** with **AOF persistence enabled (`--appendonly yes`)** and **`maxmemory-policy noeviction`** (required so per-Agent control queues, wakeup streams, and active Turn leases are never silently evicted)
-- **Node.js** (build time only, for Brotli pre-compression of Wasm static assets)
 
 ### Docker Compose Quickstart
 

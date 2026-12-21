@@ -25,6 +25,7 @@ import java.security.MessageDigest
 import java.util.HexFormat
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.GZIPInputStream
 
 internal const val KodexWebReleaseHeader: String = "X-Kodex-Web-Release"
 internal const val WebAssetManifestPath: String = "asset-manifest.json"
@@ -104,15 +105,24 @@ internal sealed interface CloudWebAssetIndex {
                 require(rootDir.isDirectory) { "Static web directory does not exist: $configuredStaticDir" }
                 val source = FileStaticSource(rootDir)
                 val manifestFile = File(rootDir, WebAssetManifestPath)
-                return if (manifestFile.exists()) {
-                    require(manifestFile.isFile) { "Static web manifest is not a regular file: ${manifestFile.path}" }
-                    loadManifestIndex(source, manifestFile.readBytes())
-                } else {
-                    DevDirectoryIndex(source)
+                val manifestGzFile = File(rootDir, "$WebAssetManifestPath${CloudWebContentEncoding.Gzip.suffix}")
+                return when {
+                    manifestFile.exists() -> {
+                        require(manifestFile.isFile) { "Static web manifest is not a regular file: ${manifestFile.path}" }
+                        loadManifestIndex(source, manifestFile.readBytes())
+                    }
+                    manifestGzFile.exists() -> {
+                        require(manifestGzFile.isFile) { "Static web manifest is not a regular file: ${manifestGzFile.path}" }
+                        val manifestBytes = manifestGzFile.inputStream().buffered().use { raw ->
+                            GZIPInputStream(raw).use { it.readBytes() }
+                        }
+                        loadManifestIndex(source, manifestBytes)
+                    }
+                    else -> DevDirectoryIndex(source)
                 }
             }
             val classpathSource = ClasspathStaticSource(classLoader, ClasspathWebRootPrefix)
-            val manifestBytes = classpathSource.readBytesOrNull(WebAssetManifestPath)
+            val manifestBytes = readIdentityBytesOrNull(classpathSource, WebAssetManifestPath)
             return if (manifestBytes != null) {
                 loadManifestIndex(classpathSource, manifestBytes)
             } else {
@@ -728,16 +738,25 @@ private class ManifestIndex(
 
             override suspend fun materialize(encoding: CloudWebContentEncoding): SelectedStaticRepresentation? {
                 if (encoding !in entry.availableEncodings) return null
-                val representationPath = "${entry.path}${encoding.suffix}"
-                val digest = if (encoding == CloudWebContentEncoding.Identity) {
-                    entry.identityDigest
-                } else {
-                    representationDigests[representationPath] ?: withContext(Dispatchers.IO) {
-                        val computed = source.openStream(representationPath)?.use(::digestStream)
-                            ?: return@withContext null
-                        representationDigests.putIfAbsent(representationPath, computed) ?: computed
-                    } ?: return null
+                if (encoding == CloudWebContentEncoding.Identity) {
+                    return SelectedStaticRepresentation(
+                        encoding = encoding,
+                        contentType = entry.contentType,
+                        contentLength = entry.identityDigest.bytes,
+                        strongEtag = "\"${entry.identityDigest.sha256}\"",
+                        body = StaticByteBody.Stream {
+                            checkNotNull(openIdentityStream(source, entry.path)) {
+                                "Static web identity representation disappeared after index verification: ${entry.path}"
+                            }
+                        },
+                    )
                 }
+                val representationPath = "${entry.path}${encoding.suffix}"
+                val digest = representationDigests[representationPath] ?: withContext(Dispatchers.IO) {
+                    val computed = source.openStream(representationPath)?.use(::digestStream)
+                        ?: return@withContext null
+                    representationDigests.putIfAbsent(representationPath, computed) ?: computed
+                } ?: return null
                 return SelectedStaticRepresentation(
                     encoding = encoding,
                     contentType = entry.contentType,
@@ -800,7 +819,7 @@ private fun loadManifestIndex(source: StaticAssetSource, manifestBytes: ByteArra
         previous = asset
 
         val cacheKind = classifyManifestAsset(asset)
-        val actualDigest = source.openStream(asset.path)?.use(::digestStream)
+        val actualDigest = openIdentityStream(source, asset.path)?.use(::digestStream)
             ?: error("Manifest asset is missing from static source: '${asset.path}'")
         require(actualDigest.bytes == asset.bytes && actualDigest.sha256 == asset.sha256) {
             "Manifest digest mismatch for '${asset.path}': expected (${asset.bytes}, ${asset.sha256}), got (${actualDigest.bytes}, ${actualDigest.sha256})"
@@ -820,7 +839,7 @@ private fun loadManifestIndex(source: StaticAssetSource, manifestBytes: ByteArra
         "Manifest release digest mismatch: expected $computedRelease, got ${manifest.release}"
     }
 
-    val indexDigest = source.openStream(IndexHtmlPath)?.use(::digestStream)
+    val indexDigest = openIdentityStream(source, IndexHtmlPath)?.use(::digestStream)
         ?: error("Missing required $IndexHtmlPath in static web source.")
     require(indexDigest.sha256 == manifest.indexSha256) {
         "$IndexHtmlPath SHA-256 mismatch: expected ${manifest.indexSha256}, got ${indexDigest.sha256}"
@@ -874,12 +893,30 @@ private fun classifyManifestAsset(asset: CloudWebAssetEntry): StaticCacheKind = 
     else -> error("Unsupported manifest asset policy '${asset.policy}' for '${asset.path}'")
 }
 
+private fun openIdentityStream(source: StaticAssetSource, path: String): InputStream? {
+    source.openStream(path)?.let { return it }
+    val gzipPath = "$path${CloudWebContentEncoding.Gzip.suffix}"
+    val compressed = source.openStream(gzipPath) ?: return null
+    return try {
+        GZIPInputStream(compressed.buffered())
+    } catch (failure: Throwable) {
+        runCatching { compressed.close() }
+        throw failure
+    }
+}
+
+private fun readIdentityBytesOrNull(source: StaticAssetSource, path: String): ByteArray? =
+    openIdentityStream(source, path)?.use { it.readBytes() }
+
 private fun discoverAvailableEncodings(
     source: StaticAssetSource,
     path: String,
 ): Set<CloudWebContentEncoding> = buildSet {
-    add(CloudWebContentEncoding.Identity)
-    if (source.exists("$path${CloudWebContentEncoding.Gzip.suffix}")) {
+    val hasGzip = source.exists("$path${CloudWebContentEncoding.Gzip.suffix}")
+    if (source.exists(path) || hasGzip) {
+        add(CloudWebContentEncoding.Identity)
+    }
+    if (hasGzip) {
         add(CloudWebContentEncoding.Gzip)
     }
     if (source.exists("$path${CloudWebContentEncoding.Brotli.suffix}")) {

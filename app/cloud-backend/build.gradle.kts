@@ -1,6 +1,8 @@
 import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
+import java.util.zip.Deflater
 import java.util.zip.GZIPOutputStream
 import javax.inject.Inject
 import org.gradle.api.DefaultTask
@@ -16,7 +18,6 @@ import org.gradle.api.tasks.CacheableTask
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.InputFiles
-import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
@@ -26,7 +27,6 @@ import org.gradle.api.tasks.bundling.AbstractArchiveTask
 import org.gradle.api.tasks.bundling.Compression
 import org.gradle.api.tasks.bundling.Tar
 import org.gradle.api.tasks.bundling.Zip
-import org.gradle.process.ExecOperations
 import org.gradle.process.CommandLineArgumentProvider
 
 plugins {
@@ -56,6 +56,7 @@ dependencies {
     add(cliPackaging.implementationConfigurationName, project(":app-rpc-protocol"))
     add(cliPackaging.implementationConfigurationName, project(":environment-protocol"))
     add(cliPackaging.implementationConfigurationName, libs.kotlinx.serialization.json)
+    add(cliPackaging.implementationConfigurationName, libs.zstd.jni)
 }
 
 private fun Project.nativeRelease(role: String, target: String, producer: String) =
@@ -154,6 +155,12 @@ val generateCloudVersion = tasks.register<GenerateCloudVersionTask>("generateClo
     outputDirectory.set(layout.buildDirectory.dir("generated/cloud-version"))
 }
 
+private class BestCompressionGzipOutputStream(out: OutputStream) : GZIPOutputStream(out) {
+    init {
+        def.setLevel(Deflater.BEST_COMPRESSION)
+    }
+}
+
 @CacheableTask
 abstract class PrecompressWebSliceTask : DefaultTask() {
     @get:InputDirectory
@@ -167,28 +174,16 @@ abstract class PrecompressWebSliceTask : DefaultTask() {
     abstract val compressibleExtensions: ListProperty<String>
 
     @get:Input
-    abstract val brotliQuality: Property<Int>
-
-    @get:Input
     abstract val gzipCompressorVersion: Property<String>
 
     @get:Input
-    abstract val brotliCompressorVersion: Property<String>
-
-    @get:Input
     abstract val algorithmVersion: Property<String>
-
-    @get:Internal
-    abstract val nodeCommand: Property<String>
 
     @get:OutputDirectory
     abstract val outputDirectory: DirectoryProperty
 
     @get:Inject
     abstract val files: FileSystemOperations
-
-    @get:Inject
-    abstract val execOps: ExecOperations
 
     @TaskAction
     fun precompress() {
@@ -205,63 +200,18 @@ abstract class PrecompressWebSliceTask : DefaultTask() {
 
         for (file in targetFiles) {
             val gzFile = File(file.parentFile, "${file.name}.gz")
-            FileOutputStream(gzFile).use { fos ->
-                GZIPOutputStream(fos).use { gzip ->
-                    file.inputStream().use { input -> input.copyTo(gzip) }
+            FileOutputStream(gzFile).buffered().use { fos ->
+                BestCompressionGzipOutputStream(fos).use { gzip ->
+                    file.inputStream().buffered().use { input -> input.copyTo(gzip) }
                 }
             }
-        }
-
-        if (targetFiles.isNotEmpty()) {
-            val brotliScript = """
-                const fs = require('fs');
-                const path = require('path');
-                const zlib = require('zlib');
-                const root = process.argv[1];
-                const quality = Number(process.argv[2]);
-                const exts = new Set(process.argv[3].split(',').filter(Boolean));
-                if (!Number.isInteger(quality) || quality < 0 || quality > 11) {
-                  throw new Error('Invalid Brotli quality: ' + process.argv[2]);
-                }
-                function walk(dir) {
-                  const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-                  for (const entry of entries) {
-                    const full = path.join(dir, entry.name);
-                    if (entry.isDirectory()) {
-                      walk(full);
-                    } else if (
-                      entry.isFile() &&
-                      !entry.name.endsWith('.gz') &&
-                      !entry.name.endsWith('.br') &&
-                      exts.has(path.extname(entry.name).toLowerCase())
-                    ) {
-                      const data = fs.readFileSync(full);
-                      const compressed = zlib.brotliCompressSync(data, {
-                        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: quality }
-                      });
-                      fs.writeFileSync(full + '.br', compressed);
-                    }
-                  }
-                }
-                walk(root);
-            """.trimIndent()
-            execOps.exec {
-                commandLine(
-                    nodeCommand.get(),
-                    "-e",
-                    brotliScript,
-                    outDir.absolutePath,
-                    brotliQuality.get().toString(),
-                    extensions.sorted().joinToString(",") { ".$it" },
-                )
-            }
+            check(file.delete()) { "Failed to remove uncompressed web asset after gzip precompression: $file" }
         }
     }
 }
 
-val nodeCommandProvider = providers.gradleProperty("kodex.nodeCommand").orElse("node")
 val webCompressibleExtensions = listOf("css", "html", "js", "json", "map", "svg", "ttf", "txt", "wasm")
-val webGzipCompressorVersion = "jdk-gzip:default:${Runtime.version()}:${System.getProperty("java.vm.version")}"
+val webGzipCompressorVersion = "jdk-gzip:level9:${Runtime.version()}:${System.getProperty("java.vm.version")}"
 
 val stableWebAssetPatterns = listOf("**/*.ttf", "kodex-mermaid.js")
 val webFontsStageDir = layout.buildDirectory.dir("generated/web-static-stage/fonts")
@@ -287,23 +237,11 @@ fun PrecompressWebSliceTask.configurePrecompressCommon(
     stageDirProvider: Provider<Directory>,
     outDirProvider: Provider<Directory>,
 ) {
-    val cmd = nodeCommandProvider.get()
     sourceDirectory.set(stageDirProvider)
     sliceName.set(slice)
     compressibleExtensions.set(webCompressibleExtensions)
-    brotliQuality.set(6)
     gzipCompressorVersion.set(webGzipCompressorVersion)
-    brotliCompressorVersion.set(
-        providers.exec {
-            commandLine(
-                cmd,
-                "-e",
-                "process.stdout.write(JSON.stringify({node:process.version,brotli:process.versions.brotli||null,zlib:process.versions.zlib||null}))",
-            )
-        }.standardOutput.asText.map(String::trim),
-    )
-    algorithmVersion.set("precompress-v2")
-    nodeCommand.set(cmd)
+    algorithmVersion.set("precompress-gzip-only-v3")
     outputDirectory.set(outDirProvider)
 }
 
@@ -441,6 +379,7 @@ dependencies {
     implementation(libs.opentelemetry.sdk)
     implementation(libs.opentelemetry.exporter.otlp)
     implementation(libs.opentelemetry.extension.kotlin)
+    implementation(libs.zstd.jni)
 }
 
 private fun ShadowJar.configureCloudBackendFatJar(classifier: String, releaseVersion: Provider<String>) {
@@ -459,6 +398,19 @@ private fun ShadowJar.configureCloudBackendFatJar(classifier: String, releaseVer
         "META-INF/*.RSA",
         "META-INF/*.EC",
         "META-INF/INDEX.LIST",
+        // Keep zstd-jni native libs only for supported cloud/dev hosts (linux/amd64, linux/aarch64, darwin/aarch64).
+        "aix/**/libzstd-jni-*",
+        "freebsd/**/libzstd-jni-*",
+        "win/**/libzstd-jni-*",
+        "darwin/x86_64/libzstd-jni-*",
+        "linux/arm/libzstd-jni-*",
+        "linux/i386/libzstd-jni-*",
+        "linux/loongarch64/libzstd-jni-*",
+        "linux/mips64/libzstd-jni-*",
+        "linux/ppc64/libzstd-jni-*",
+        "linux/ppc64le/libzstd-jni-*",
+        "linux/riscv64/libzstd-jni-*",
+        "linux/s390x/libzstd-jni-*",
     )
     manifest {
         attributes(

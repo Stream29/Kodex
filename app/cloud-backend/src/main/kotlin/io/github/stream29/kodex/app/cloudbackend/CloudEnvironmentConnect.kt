@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import com.github.luben.zstd.ZstdInputStream
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.env.protocol.EnvironmentCliCore
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
@@ -35,7 +36,9 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import java.io.File
+import java.io.FilterOutputStream
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.URI
 import java.net.URISyntaxException
 import java.net.http.HttpClient
@@ -50,7 +53,9 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.time.Duration as JavaDuration
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.Deflater
 import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
@@ -103,7 +108,12 @@ internal class CloudCliAssetService(
         .build(),
     private val assetClassLoader: ClassLoader = CloudCliAssetService::class.java.classLoader,
 ) {
-    internal data class CoreAsset(val open: () -> InputStream, val gzip: Boolean, val inflate: Boolean)
+    internal enum class CoreSourceEncoding { Raw, Gzip, Zstd }
+    internal data class CoreAsset(
+        val open: () -> InputStream,
+        val sourceEncoding: CoreSourceEncoding,
+        val responseGzip: Boolean,
+    )
     internal data class Manifest(val bytes: ByteArray) {
         val etag: String = "\"${MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()}\""
     }
@@ -123,7 +133,7 @@ internal class CloudCliAssetService(
         manifestLock.withLock {
             val files = ArchiveSuffixes.flatMap { (target, suffix) ->
                 val core = coreName(target)
-                listOf(core, "$core.gz", "kodex-$version-$suffix", "kodex-$suffix")
+                listOf(core, "$core.gz", "$core.zst", "kodex-$version-$suffix", "kodex-$suffix")
             }.mapNotNull { name ->
                 val file = File(dir, name)
                 val attrs = try {
@@ -139,17 +149,24 @@ internal class CloudCliAssetService(
                 for ((target, suffix) in ArchiveSuffixes) {
                     val name = coreName(target)
                     val gzip = "$name.gz" in files
-                    val stagedCore = name in files || gzip
+                    val zstd = "$name.zst" in files
+                    val stagedCore = name in files || gzip || zstd
                     val archive = "kodex-$version-$suffix"
                     val stagedArchive = listOf(archive, "kodex-$suffix").firstOrNull { it in files }
                     if (!stagedCore && stagedArchive == null) continue
                     val embedded = embeddedTargets[target]
                     if (embedded == null && (!stagedCore || stagedArchive == null)) continue
                     val core = if (stagedCore) {
-                        val (sha, size) = if (gzip) File(dir, "$name.gz").inputStream().use { input ->
-                            GZIPInputStream(input).use(::sha256Stream)
-                        } else File(dir, name).inputStream().use(::sha256Stream)
-                        EnvironmentCliCore("$EnvironmentCliDownloadPrefix/$name", sha, size, gzip)
+                        val (sha, size) = when {
+                            gzip -> File(dir, "$name.gz").inputStream().buffered().use { input ->
+                                GZIPInputStream(input).use(::sha256Stream)
+                            }
+                            zstd -> File(dir, "$name.zst").inputStream().buffered().use { input ->
+                                ZstdInputStream(input).use(::sha256Stream)
+                            }
+                            else -> File(dir, name).inputStream().buffered().use(::sha256Stream)
+                        }
+                        EnvironmentCliCore("$EnvironmentCliDownloadPrefix/$name", sha, size, gzipAvailable = gzip || zstd)
                     } else checkNotNull(embedded).core
                     val launcher = if (stagedArchive != null) {
                         EnvironmentCliLauncher("$EnvironmentCliDownloadPrefix/$archive", sha256File(File(dir, stagedArchive)))
@@ -172,17 +189,18 @@ internal class CloudCliAssetService(
 
     fun resolveCore(name: String, acceptGzip: Boolean): CoreAsset? {
         if (!isCoreName(name)) return null
-        // Gzip is the authoritative representation when both are staged.
+        // Compressed representations take priority over raw when staged alongside it.
         fun select(has: (String) -> Boolean, open: (String) -> InputStream): CoreAsset? =
             when {
-                has("$name.gz") -> CoreAsset({ open("$name.gz") }, acceptGzip, !acceptGzip)
-                has(name) -> CoreAsset({ open(name) }, gzip = false, inflate = false)
+                has("$name.gz") -> CoreAsset({ open("$name.gz") }, CoreSourceEncoding.Gzip, responseGzip = acceptGzip)
+                has("$name.zst") -> CoreAsset({ open("$name.zst") }, CoreSourceEncoding.Zstd, responseGzip = acceptGzip)
+                has(name) -> CoreAsset({ open(name) }, CoreSourceEncoding.Raw, responseGzip = false)
                 else -> null
             }
         val local = cliAssetsDir?.let { dir ->
-            select({ File(dir, it).isStagedFile() }, { File(dir, it).inputStream() })
+            select({ File(dir, it).isStagedFile() }, { File(dir, it).inputStream().buffered() })
         }
-        return local ?: select({ resourceUrl(it) != null }, { checkNotNull(resource(it)) })
+        return local ?: select({ resourceUrl(it) != null }, { checkNotNull(resource(it)).buffered() })
     }
 
     private data class FileStamp(val key: Any?, val size: Long, val modified: java.nio.file.attribute.FileTime)
@@ -453,12 +471,29 @@ internal fun Routing.installCloudEnvironmentConnectRoutes(
                 val core = cliAssets.resolveCore(asset, acceptsCliGzip(call.request.headers.getAll(HttpHeaders.AcceptEncoding).orEmpty()))
                     ?: return@get call.respond(HttpStatusCode.NotFound, CloudErrorResponse("CLI core '$asset' is not staged on this backend."))
                 call.response.header(HttpHeaders.Vary, HttpHeaders.AcceptEncoding)
-                if (core.gzip) call.response.header(HttpHeaders.ContentEncoding, "gzip")
+                if (core.responseGzip) call.response.header(HttpHeaders.ContentEncoding, "gzip")
                 return@get call.respondOutputStream(ContentType.Application.OctetStream) {
                     withContext(Dispatchers.IO) {
                         core.open().use { input ->
-                            if (core.inflate) GZIPInputStream(input).use { it.copyTo(this@respondOutputStream) }
-                            else input.copyTo(this@respondOutputStream)
+                            when (core.sourceEncoding) {
+                                CloudCliAssetService.CoreSourceEncoding.Raw ->
+                                    input.copyTo(this@respondOutputStream)
+                                CloudCliAssetService.CoreSourceEncoding.Gzip -> {
+                                    if (core.responseGzip) input.copyTo(this@respondOutputStream)
+                                    else GZIPInputStream(input).use { it.copyTo(this@respondOutputStream) }
+                                }
+                                CloudCliAssetService.CoreSourceEncoding.Zstd -> {
+                                    ZstdInputStream(input).use { decoded ->
+                                        if (core.responseGzip) {
+                                            FastGzipOutputStream(NonClosingOutputStream(this@respondOutputStream)).use { gzipOut ->
+                                                decoded.copyTo(gzipOut)
+                                            }
+                                        } else {
+                                            decoded.copyTo(this@respondOutputStream)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -723,4 +758,15 @@ internal fun renderWindowsConnectScript(backendUrl: String, cliVersion: String):
             Remove-Item -Recurse -Force ${'$'}tmp -ErrorAction SilentlyContinue
         }
     """.trimIndent() + "\n"
+}
+
+private class NonClosingOutputStream(out: OutputStream) : FilterOutputStream(out) {
+    override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
+    override fun close() = flush()
+}
+
+private class FastGzipOutputStream(out: OutputStream) : GZIPOutputStream(out, 16 * 1024) {
+    init {
+        def.setLevel(Deflater.BEST_SPEED)
+    }
 }
