@@ -100,21 +100,86 @@ val inMemoryKodexAgentStorageTest by testSuite {
         // WorkSpan includes W and P, excludes FailureNotice.
         val summary = db.summarizeWorkIntervals(
             listOf(
-                WorkIntervalRange(u1 + 1, failureIdx),
-                WorkIntervalRange(noteIndexes.first(), failureIdx),
-                WorkIntervalRange(failureIdx, failureIdx),
+                PositionSpan.ofCommits(u1 + 1, failureIdx),
+                PositionSpan.ofCommits(noteIndexes.first(), failureIdx),
+                PositionSpan.ofCommit(failureIdx),
             ),
+            expectedRevertClock = head.revertClock,
         )
         assertEquals(
             listOf(
-                WorkIntervalSummary(w1, noteIndexes.last(), itemCount = 1, lastCreatedAt = timestamp(82), progressNoteCount = 70),
-                WorkIntervalSummary(noteIndexes.first(), noteIndexes.last(), itemCount = 0, lastCreatedAt = timestamp(82), progressNoteCount = 70),
+                WorkIntervalSummary(
+                    HistoryPosition(w1, 0),
+                    HistoryPosition(noteIndexes.last(), 0),
+                    itemCount = 1,
+                    lastCreatedAt = timestamp(82),
+                    progressNoteCount = 70,
+                ),
+                WorkIntervalSummary(
+                    HistoryPosition(noteIndexes.first(), 0),
+                    HistoryPosition(noteIndexes.last(), 0),
+                    itemCount = 0,
+                    lastCreatedAt = timestamp(82),
+                    progressNoteCount = 70,
+                ),
                 WorkIntervalSummary(),
             ),
             summary,
         )
+        // PositionSpan filtering isolates parts within one commit across all scopes.
+        val mixedIdx = db.commitIfAt(
+            f1.revertClock,
+            f1.turnClock,
+            w1,
+            listOf(
+                AssistantMessage.Commentary(listOf(ContentItem.OutputText("A"))),
+                StableWebSearchCall(ResponseItem.WebSearchCall(status = "completed")),
+                IndexEvent.NoSteer.ProgressNote("mid-note"),
+                AssistantMessage.Commentary(listOf(ContentItem.OutputText("B"))),
+            ),
+            timestamp(95),
+        )
+        val head2 = db.currentHead()
+        assertEquals(
+            listOf(HistoryPosition(mixedIdx, 1)),
+            db.getFirstHistoryCommitsIn(
+                PositionSpan(HistoryPosition(mixedIdx, 1), HistoryPosition(mixedIdx, 2)),
+                HistoryProjectionScope.WorkItems,
+                expectedRevertClock = head2.revertClock,
+            ).map { it.position },
+        )
+        assertEquals(
+            listOf(HistoryPosition(mixedIdx, 0), HistoryPosition(mixedIdx, 2)),
+            db.getLastHistoryCommitsIn(
+                PositionSpan(HistoryPosition(1L, 0), HistoryPosition(mixedIdx, 2)),
+                HistoryProjectionScope.IndexCommits,
+                limit = 1,
+                expectedRevertClock = head2.revertClock,
+            ).map { it.position },
+        )
+        assertEquals(
+            listOf(
+                WorkIntervalSummary(
+                    firstPosition = HistoryPosition(mixedIdx, 1),
+                    lastPosition = HistoryPosition(mixedIdx, 2),
+                    itemCount = 1,
+                    lastCreatedAt = timestamp(95),
+                    progressNoteCount = 1,
+                ),
+            ),
+            db.summarizeWorkIntervals(
+                listOf(PositionSpan(HistoryPosition(mixedIdx, 1), HistoryPosition(mixedIdx, 2))),
+                expectedRevertClock = head2.revertClock,
+            ),
+        )
         assertFailsWith<RevertClockMismatchException> {
-            db.getLastHistoryCommitsIn(1L..head.headIndex, HistoryProjectionScope.OuterAnchors, limit = 1, RevertClock(99))
+            db.getLastHistoryCommitsIn(1L..head2.headIndex, HistoryProjectionScope.OuterAnchors, limit = 1, RevertClock(99))
+        }
+        assertFailsWith<RevertClockMismatchException> {
+            db.summarizeWorkIntervals(listOf(PositionSpan.ofCommit(mixedIdx)), expectedRevertClock = RevertClock(99))
+        }
+        assertFailsWith<RevertClockMismatchException> {
+            db.summarizeWorkIntervals(emptyList(), expectedRevertClock = RevertClock(99))
         }
     }
 

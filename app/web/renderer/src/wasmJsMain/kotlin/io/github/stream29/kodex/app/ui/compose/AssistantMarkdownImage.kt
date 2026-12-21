@@ -780,10 +780,139 @@ internal fun markdownImages(
     }
 }
 
+internal enum class MarkdownImagePrimaryKind {
+    LoadExternalImage,
+    Enlarge,
+    OpenExternalImage,
+    OpenFilePreview,
+}
+
+internal enum class MarkdownImageSecondaryKind {
+    OpenFilePreview,
+    OpenExternalImage,
+    OpenLink,
+    Retry,
+}
+
+internal data class MarkdownImageActionSpec(
+    val primary: MarkdownImagePrimaryKind?,
+    val secondaries: List<MarkdownImageSecondaryKind>,
+    val viewerActions: List<EnlargedImageAction>,
+)
+
+internal fun deriveMarkdownImageActionSpec(
+    source: MarkdownImage.Source?,
+    navigationTarget: MarkdownImage.NavigationTarget?,
+    allowed: Boolean,
+    hasBitmap: Boolean,
+    hasFailed: Boolean,
+    canLoadSource: Boolean,
+    hasSlot: Boolean,
+    hasEnlargeProvider: Boolean,
+    hasImageEnvironment: Boolean,
+    htmlBundleRootFor: (EnvironmentFileLocation) -> String? = { null },
+): MarkdownImageActionSpec {
+    val file = source as? MarkdownImage.Source.EnvironmentFile
+    val remote = source as? MarkdownImage.Source.Https
+    // Authorization precedes bitmap availability so AwaitingConsent never bypasses consent.
+    val awaitingConsent = remote != null && !allowed
+    val canEnlarge = !awaitingConsent && hasBitmap && hasEnlargeProvider
+
+    val primary: MarkdownImagePrimaryKind?
+    val navigationDuplicatesSourceOrPrimary: Boolean
+    when {
+        awaitingConsent -> {
+            primary = if (hasSlot) MarkdownImagePrimaryKind.LoadExternalImage else null
+            navigationDuplicatesSourceOrPrimary = false
+        }
+        canEnlarge -> {
+            primary = MarkdownImagePrimaryKind.Enlarge
+            navigationDuplicatesSourceOrPrimary = when (navigationTarget) {
+                is MarkdownImage.NavigationTarget.EnvironmentFile ->
+                    file != null && hasImageEnvironment && file.location == navigationTarget.location
+                is MarkdownImage.NavigationTarget.ExternalUrl ->
+                    remote != null && allowed && remote.url == navigationTarget.url
+                null -> false
+            }
+        }
+        remote != null && (hasBitmap || hasFailed) -> {
+            primary = MarkdownImagePrimaryKind.OpenExternalImage
+            navigationDuplicatesSourceOrPrimary =
+                (navigationTarget as? MarkdownImage.NavigationTarget.ExternalUrl)?.url == remote.url
+        }
+        file != null && hasImageEnvironment -> {
+            primary = MarkdownImagePrimaryKind.OpenFilePreview
+            navigationDuplicatesSourceOrPrimary =
+                (navigationTarget as? MarkdownImage.NavigationTarget.EnvironmentFile)?.location == file.location
+        }
+        else -> {
+            primary = null
+            navigationDuplicatesSourceOrPrimary = false
+        }
+    }
+
+    val hasNavigationAction = when (navigationTarget) {
+        is MarkdownImage.NavigationTarget.ExternalUrl -> !navigationDuplicatesSourceOrPrimary
+        is MarkdownImage.NavigationTarget.EnvironmentFile -> !navigationDuplicatesSourceOrPrimary && hasImageEnvironment
+        null -> false
+    }
+    val hasRetry = hasFailed && source != null && canLoadSource && allowed && hasSlot
+
+    val secondaries = buildList {
+        if (canEnlarge) {
+            if (file != null && hasImageEnvironment) add(MarkdownImageSecondaryKind.OpenFilePreview)
+            else if (remote != null && allowed) add(MarkdownImageSecondaryKind.OpenExternalImage)
+            if (hasNavigationAction) add(MarkdownImageSecondaryKind.OpenLink)
+            if (hasRetry) add(MarkdownImageSecondaryKind.Retry)
+        } else {
+            if (hasRetry) add(MarkdownImageSecondaryKind.Retry)
+            if (hasNavigationAction) add(MarkdownImageSecondaryKind.OpenLink)
+        }
+    }
+
+    val viewerActions = if (canEnlarge) {
+        buildList {
+            if (file != null && hasImageEnvironment) {
+                add(EnlargedImageAction.OpenFile("Open file preview", file.location, htmlBundleRootFor(file.location)))
+            } else if (remote != null && allowed) {
+                add(EnlargedImageAction.OpenExternalUrl("Open external image", remote.url))
+            }
+            if (hasNavigationAction) {
+                when (navigationTarget) {
+                    is MarkdownImage.NavigationTarget.ExternalUrl ->
+                        add(EnlargedImageAction.OpenExternalUrl("Open link", navigationTarget.url))
+                    is MarkdownImage.NavigationTarget.EnvironmentFile ->
+                        add(
+                            EnlargedImageAction.OpenFile(
+                                "Open link",
+                                navigationTarget.location,
+                                htmlBundleRootFor(navigationTarget.location),
+                            ),
+                        )
+                    null -> Unit
+                }
+            }
+        }
+    } else {
+        emptyList()
+    }
+
+    return MarkdownImageActionSpec(primary, secondaries, viewerActions)
+}
+
 private data class MarkdownImageAction(
     val label: String,
-    val onClick: () -> Unit,
+    val waitForMenuExit: Boolean = false,
+    val onClick: (FocusRequester) -> Unit,
 )
+
+private fun secondaryActionsCollapseThreshold(actionCount: Int): Dp = when {
+    actionCount >= 3 -> 340.dp
+    actionCount == 2 -> 260.dp
+    else -> 160.dp
+}
+
+private val InlineOverlayMenuThreshold = 52.dp
 
 @Composable
 private fun ImageActionsMenuButton(
@@ -795,8 +924,14 @@ private fun ImageActionsMenuButton(
     var restoreFocus by remember { mutableStateOf(false) }
     val triggerFocus = remember { FocusRequester() }
     val scene = LocalSceneFocusScope.current
+    val scope = rememberCoroutineScope()
+    var pendingHandoff by remember { mutableStateOf<Job?>(null) }
+    val latestActions by rememberUpdatedState(actions)
     val shape = RoundedCornerShape(6.dp)
     val colors = MaterialTheme.colorScheme
+    DisposableEffect(Unit) {
+        onDispose { pendingHandoff?.cancel() }
+    }
     LaunchedEffect(restoreFocus, expanded) {
         if (restoreFocus && !expanded) {
             if (scene != null) {
@@ -818,6 +953,8 @@ private fun ImageActionsMenuButton(
                 .kodexFocusRing(shape)
                 .semantics { contentDescription = "Image actions" }
                 .clickable(role = Role.Button, onClickLabel = "Image actions") {
+                    pendingHandoff?.cancel()
+                    pendingHandoff = null
                     restoreFocus = false
                     expanded = true
                 }
@@ -860,7 +997,21 @@ private fun ImageActionsMenuButton(
                         onClick = {
                             if (expanded) {
                                 expanded = false
-                                action.onClick()
+                                restoreFocus = false
+                                pendingHandoff?.cancel()
+                                if (action.waitForMenuExit && scene != null) {
+                                    val targetLabel = action.label
+                                    pendingHandoff = scope.launch {
+                                        snapshotFlow { scene.isTop }.first { it }
+                                        val liveAction = latestActions.firstOrNull {
+                                            it.label == targetLabel && it.waitForMenuExit
+                                        }
+                                        liveAction?.onClick?.invoke(triggerFocus)
+                                    }
+                                } else {
+                                    pendingHandoff = null
+                                    action.onClick(triggerFocus)
+                                }
                             }
                         },
                     )
@@ -882,6 +1033,7 @@ internal fun AssistantMarkdownImage(
     val uriHandler = LocalUriHandler.current
     val viewport = LocalMarkdownViewport.current
     val store = LocalMarkdownImageStateStore.current
+    val enlargeImage = LocalEnlargeImage.current
     val density = LocalDensity.current
     val source = image.source
     val remote = source as? MarkdownImage.Source.Https
@@ -891,6 +1043,8 @@ internal fun AssistantMarkdownImage(
 
     key(occurrenceKey ?: sourceKey) {
         val currentImageEnvironment by rememberUpdatedState(imageEnvironment)
+        val currentEnlargeImage by rememberUpdatedState(enlargeImage)
+        val surfaceFocus = remember { FocusRequester() }
         val localScope = if (occurrenceKey == null && sourceKey != null) rememberCoroutineScope() else null
         val slot = when {
             sourceKey == null -> null
@@ -943,41 +1097,89 @@ internal fun AssistantMarkdownImage(
         val picture = loadState.retainedReady()?.bitmap
         val failed = loadState as? MarkdownImageLoadState.Failed
 
-        val primaryAction: (() -> Unit)? = when {
-            remote != null && !allowed && slot != null -> ({ slot.allow() })
-            remote != null && (picture != null || failed != null) -> ({ uriHandler.openUri(remote.url) })
-            file != null && imageEnvironment != null -> ({ currentImageEnvironment?.open?.invoke(file.location) })
-            else -> null
+        val actionSpec = deriveMarkdownImageActionSpec(
+            source = source,
+            navigationTarget = image.navigationTarget,
+            allowed = allowed,
+            hasBitmap = picture != null,
+            hasFailed = failed != null,
+            canLoadSource = canLoadSource,
+            hasSlot = slot != null,
+            hasEnlargeProvider = enlargeImage != null,
+            hasImageEnvironment = imageEnvironment != null,
+            htmlBundleRootFor = { loc -> imageEnvironment?.htmlBundleRootFor?.invoke(loc) },
+        )
+        val canEnlarge = actionSpec.primary == MarkdownImagePrimaryKind.Enlarge
+
+        val invokeEnlarge: (FocusRequester) -> Unit = { requester ->
+            val currentEnlarge = currentEnlargeImage
+            val currentEnv = currentImageEnvironment
+            val currentAllowed = slot?.allowed ?: (remote == null)
+            val currentLoad = slot?.loadState ?: MarkdownImageLoadState.Idle
+            val currentBitmap = currentLoad.retainedReady()?.bitmap
+            val liveSpec = deriveMarkdownImageActionSpec(
+                source = source,
+                navigationTarget = image.navigationTarget,
+                allowed = currentAllowed,
+                hasBitmap = currentBitmap != null,
+                hasFailed = currentLoad is MarkdownImageLoadState.Failed,
+                canLoadSource = canLoadSource,
+                hasSlot = slot != null,
+                hasEnlargeProvider = currentEnlarge != null,
+                hasImageEnvironment = currentEnv != null,
+                htmlBundleRootFor = { loc -> currentEnv?.htmlBundleRootFor?.invoke(loc) },
+            )
+            if (currentEnlarge != null && liveSpec.primary == MarkdownImagePrimaryKind.Enlarge && currentBitmap != null) {
+                currentEnlarge(currentBitmap, image.label, liveSpec.viewerActions, requester)
+            }
         }
-        val primaryActionLabel = when {
-            remote != null && !allowed -> "Load external image"
-            remote != null -> "Open external image"
-            file != null -> "Open file preview"
-            else -> null
-        }
-        val navigationDuplicatesPrimary = when (val target = image.navigationTarget) {
-            is MarkdownImage.NavigationTarget.EnvironmentFile ->
-                file != null && imageEnvironment != null && file.location == target.location
-            is MarkdownImage.NavigationTarget.ExternalUrl ->
-                remote != null && allowed && (picture != null || failed != null) && remote.url == target.url
-            null -> false
-        }
-        val navigationAction: (() -> Unit)? = when (val target = image.navigationTarget) {
-            is MarkdownImage.NavigationTarget.ExternalUrl ->
-                if (navigationDuplicatesPrimary) null else ({ uriHandler.openUri(target.url) })
-            is MarkdownImage.NavigationTarget.EnvironmentFile ->
-                if (navigationDuplicatesPrimary || imageEnvironment == null) null else ({ currentImageEnvironment?.open?.invoke(target.location) })
+
+        val primaryAction: (() -> Unit)? = when (actionSpec.primary) {
+            MarkdownImagePrimaryKind.LoadExternalImage -> slot?.let { s -> { s.allow() } }
+            MarkdownImagePrimaryKind.Enlarge -> ({ invokeEnlarge(surfaceFocus) })
+            MarkdownImagePrimaryKind.OpenExternalImage -> remote?.let { r -> { uriHandler.openUri(r.url) } }
+            MarkdownImagePrimaryKind.OpenFilePreview -> file?.let { f -> { currentImageEnvironment?.open?.invoke(f.location) } }
             null -> null
         }
+        val primaryActionLabel: String? = when (actionSpec.primary) {
+            MarkdownImagePrimaryKind.LoadExternalImage -> "Load external image"
+            MarkdownImagePrimaryKind.Enlarge -> "Enlarge"
+            MarkdownImagePrimaryKind.OpenExternalImage -> "Open external image"
+            MarkdownImagePrimaryKind.OpenFilePreview -> "Open file preview"
+            null -> null
+        }
+        val navigationAction: (() -> Unit)? = when (val target = image.navigationTarget) {
+            is MarkdownImage.NavigationTarget.ExternalUrl -> ({ uriHandler.openUri(target.url) })
+            is MarkdownImage.NavigationTarget.EnvironmentFile ->
+                if (imageEnvironment == null) null else ({ currentImageEnvironment?.open?.invoke(target.location) })
+            null -> null
+        }
+
         val secondaryActions = buildList {
-            if (failed != null && source != null && canLoadSource && allowed && slot != null) {
-                add(MarkdownImageAction("Retry") { slot.triggerRetry() })
-            }
-            if (navigationAction != null) {
-                add(MarkdownImageAction("Open link", navigationAction))
+            for (kind in actionSpec.secondaries) {
+                when (kind) {
+                    MarkdownImageSecondaryKind.OpenFilePreview ->
+                        if (file != null && imageEnvironment != null) {
+                            add(MarkdownImageAction("Open file preview") { currentImageEnvironment?.open?.invoke(file.location) })
+                        }
+                    MarkdownImageSecondaryKind.OpenExternalImage ->
+                        if (remote != null) {
+                            add(MarkdownImageAction("Open external image") { uriHandler.openUri(remote.url) })
+                        }
+                    MarkdownImageSecondaryKind.OpenLink ->
+                        if (navigationAction != null) {
+                            add(MarkdownImageAction("Open link") { navigationAction() })
+                        }
+                    MarkdownImageSecondaryKind.Retry ->
+                        if (slot != null) {
+                            add(MarkdownImageAction("Retry") { slot.triggerRetry() })
+                        }
+                }
             }
         }
+
         val interact = if (primaryAction == null) Modifier else Modifier
+            .focusRequester(surfaceFocus)
             .kodexFocusRing(MaterialTheme.shapes.extraSmall)
             .clickable(role = Role.Button, onClickLabel = primaryActionLabel, onClick = primaryAction)
         val statusText = when {
@@ -995,29 +1197,68 @@ internal fun AssistantMarkdownImage(
         }
         DisableSelection {
             if (inline) {
-                Row(
-                    Modifier.fillMaxSize().then(trackVisibility),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Box(
-                        Modifier.weight(1f).fillMaxHeight().then(interact),
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        if (picture != null) {
-                            Image(picture, image.label, Modifier.fillMaxSize(), contentScale = ContentScale.Inside)
-                        } else {
-                            Text(
-                                "${image.label}\n$statusText",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (failed != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                var inlineWidthPx by remember { mutableIntStateOf(0) }
+                val inlineOverlayMenu = inlineWidthPx > 0 && with(density) { inlineWidthPx.toDp() } < InlineOverlayMenuThreshold
+                val inlineMenuActions = if (inlineOverlayMenu && canEnlarge) {
+                    buildList {
+                        add(MarkdownImageAction("Enlarge", waitForMenuExit = true, onClick = invokeEnlarge))
+                        addAll(secondaryActions)
                     }
-                    if (secondaryActions.isNotEmpty()) {
-                        ImageActionsMenuButton(secondaryActions)
+                } else {
+                    secondaryActions
+                }
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .onSizeChanged { inlineWidthPx = it.width }
+                        .then(trackVisibility),
+                ) {
+                    if (inlineOverlayMenu) {
+                        Box(
+                            Modifier.fillMaxSize().then(interact),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (picture != null) {
+                                Image(picture, image.label, Modifier.fillMaxSize(), contentScale = ContentScale.Inside)
+                            } else {
+                                Text(
+                                    "${image.label}\n$statusText",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (failed != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (inlineMenuActions.isNotEmpty()) {
+                            ImageActionsMenuButton(inlineMenuActions, Modifier.align(Alignment.CenterEnd))
+                        }
+                    } else {
+                        Row(
+                            Modifier.fillMaxSize(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Box(
+                                Modifier.weight(1f).fillMaxHeight().then(interact),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                if (picture != null) {
+                                    Image(picture, image.label, Modifier.fillMaxSize(), contentScale = ContentScale.Inside)
+                                } else {
+                                    Text(
+                                        "${image.label}\n$statusText",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (failed != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            if (inlineMenuActions.isNotEmpty()) {
+                                ImageActionsMenuButton(inlineMenuActions)
+                            }
+                        }
                     }
                 }
             } else if (tableCellWidthPx != null) {
@@ -1054,7 +1295,7 @@ internal fun AssistantMarkdownImage(
                         }
                     }
                     if (secondaryActions.isNotEmpty()) {
-                        val collapseThreshold = if (secondaryActions.size > 1) 180.dp else 120.dp
+                        val collapseThreshold = secondaryActionsCollapseThreshold(secondaryActions.size)
                         val useOverflowMenu = boxSize == null || boxSize.maxWidth < collapseThreshold
                         Row(
                             containerModifier.padding(top = 2.dp),
@@ -1078,7 +1319,7 @@ internal fun AssistantMarkdownImage(
                                 )
                             } else {
                                 secondaryActions.forEach { action ->
-                                    CompactTextButton(onClick = action.onClick) {
+                                    CompactTextButton(onClick = { action.onClick(surfaceFocus) }) {
                                         Text(action.label, style = MaterialTheme.typography.labelSmall)
                                     }
                                 }
@@ -1115,7 +1356,7 @@ internal fun AssistantMarkdownImage(
                     }
                     if (secondaryActions.isNotEmpty()) {
                         val availableDp = if (measuredWidthPx > 0) with(density) { measuredWidthPx.toDp() } else null
-                        val collapseThreshold = if (secondaryActions.size > 1) 180.dp else 120.dp
+                        val collapseThreshold = secondaryActionsCollapseThreshold(secondaryActions.size)
                         val useOverflowMenu = availableDp != null && availableDp < collapseThreshold
                         Row(
                             Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(top = 2.dp),
@@ -1136,7 +1377,7 @@ internal fun AssistantMarkdownImage(
                                 ImageActionsMenuButton(secondaryActions)
                             } else {
                                 secondaryActions.forEach { action ->
-                                    CompactTextButton(onClick = action.onClick) {
+                                    CompactTextButton(onClick = { action.onClick(surfaceFocus) }) {
                                         Text(action.label, style = MaterialTheme.typography.labelSmall)
                                     }
                                 }

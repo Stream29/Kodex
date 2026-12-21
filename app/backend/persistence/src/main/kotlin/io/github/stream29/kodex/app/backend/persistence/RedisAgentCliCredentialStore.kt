@@ -3,12 +3,10 @@
 package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
-import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.readAgentState
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.auth.ActiveAgentCliCredential
@@ -24,7 +22,6 @@ import io.github.stream29.kodex.utils.redis.RedisLuaScript
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.evalLuaScript
 import io.lettuce.core.ScriptOutputType
-import java.sql.Connection
 import kotlin.time.Duration
 import kotlin.time.Instant
 import org.jetbrains.exposed.v1.core.eq
@@ -34,7 +31,7 @@ public suspend fun AgentCliCredentialRegistry.revokeByEnvironment(
     environmentId: EnvironmentId, generation: ConnectionGeneration? = null,
 ): Set<String> = revokeByEnvironment(environmentId.value, generation?.value)
 
-internal data class AgentCliHostAgent(val completed: Boolean, val environmentId: String, val acp: Boolean = false)
+internal data class AgentCliHostAgent(val environmentId: String, val acp: Boolean = false)
 
 /** Reads current host state without loading the Agent or acquiring an execution lease. */
 public class CloudAgentCliHostLiveness internal constructor(
@@ -58,7 +55,6 @@ public class CloudAgentCliHostLiveness internal constructor(
                     .singleOrNull()
                     ?.let {
                         AgentCliHostAgent(
-                            (connection.connection as Connection).readAgentState(agentId) is AgentState.Completed,
                             it[AgentsTable.cwdEnvironment],
                             it[AgentsTable.providerConfig] is AgentProviderConfig.Acp,
                         )

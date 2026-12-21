@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.semantics.SemanticsActions
@@ -588,6 +589,280 @@ val assistantMarkdownImageTest by testSuite {
                     node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == "README.md" } == true
                 }
                 assertEquals(true, readmeNode.config.getOrNull(SemanticsProperties.Selected))
+            } finally {
+                scene.close()
+            }
+        }
+    }
+
+    test("action spec enforces auth-before-bitmap, four-source Enlarge with provider, deduplication, htmlBundleRoot, and no-provider fallback") {
+        val envLoc = EnvironmentFileLocation("env-linux", "/repo/assets/thumb.png")
+        val htmlLoc = EnvironmentFileLocation("env-linux", "/repo/report.html")
+        val crossEnvLoc = EnvironmentFileLocation("env-win", "C:\\out\\report.html")
+        val rootResolver: (EnvironmentFileLocation) -> String? = { loc ->
+            "/repo".takeIf { loc.environmentId == "env-linux" }
+        }
+
+        // 1. HTTPS AwaitingConsent ALWAYS yields LoadExternalImage even if hasBitmap were hypothetically true; Open link kept even on same URL.
+        val consentSpec = deriveMarkdownImageActionSpec(
+            source = MarkdownImage.Source.Https("https://example.test/same.png"),
+            navigationTarget = MarkdownImage.NavigationTarget.ExternalUrl("https://example.test/same.png"),
+            allowed = false,
+            hasBitmap = true,
+            hasFailed = false,
+            canLoadSource = true,
+            hasSlot = true,
+            hasEnlargeProvider = true,
+            hasImageEnvironment = false,
+        )
+        assertEquals(MarkdownImagePrimaryKind.LoadExternalImage, consentSpec.primary)
+        assertEquals(listOf(MarkdownImageSecondaryKind.OpenLink), consentSpec.secondaries)
+        assertTrue(consentSpec.viewerActions.isEmpty())
+
+        // 2. Authorized HTTPS with bitmap + provider -> primary Enlarge, secondary Open external image, deduplicated same URL, distinct URL kept.
+        val httpsSame = deriveMarkdownImageActionSpec(
+            source = MarkdownImage.Source.Https("https://example.test/same.png"),
+            navigationTarget = MarkdownImage.NavigationTarget.ExternalUrl("https://example.test/same.png"),
+            allowed = true,
+            hasBitmap = true,
+            hasFailed = false,
+            canLoadSource = true,
+            hasSlot = true,
+            hasEnlargeProvider = true,
+            hasImageEnvironment = false,
+        )
+        assertEquals(MarkdownImagePrimaryKind.Enlarge, httpsSame.primary)
+        assertEquals(listOf(MarkdownImageSecondaryKind.OpenExternalImage), httpsSame.secondaries)
+        assertEquals(
+            listOf(EnlargedImageAction.OpenExternalUrl("Open external image", "https://example.test/same.png")),
+            httpsSame.viewerActions,
+        )
+
+        val httpsDiff = deriveMarkdownImageActionSpec(
+            source = MarkdownImage.Source.Https("https://example.test/thumb.png"),
+            navigationTarget = MarkdownImage.NavigationTarget.ExternalUrl("https://example.test/full.png"),
+            allowed = true,
+            hasBitmap = true,
+            hasFailed = true,
+            canLoadSource = true,
+            hasSlot = true,
+            hasEnlargeProvider = true,
+            hasImageEnvironment = false,
+        )
+        assertEquals(MarkdownImagePrimaryKind.Enlarge, httpsDiff.primary)
+        assertEquals(
+            listOf(
+                MarkdownImageSecondaryKind.OpenExternalImage,
+                MarkdownImageSecondaryKind.OpenLink,
+                MarkdownImageSecondaryKind.Retry,
+            ),
+            httpsDiff.secondaries,
+        )
+        assertEquals(
+            listOf(
+                EnlargedImageAction.OpenExternalUrl("Open external image", "https://example.test/thumb.png"),
+                EnlargedImageAction.OpenExternalUrl("Open link", "https://example.test/full.png"),
+            ),
+            httpsDiff.viewerActions,
+        )
+
+        // 3. EnvironmentFile with provider preserves htmlBundleRoot on same-env report.html and passes null on cross-env target.
+        val envWrappedHtml = deriveMarkdownImageActionSpec(
+            source = MarkdownImage.Source.EnvironmentFile(envLoc),
+            navigationTarget = MarkdownImage.NavigationTarget.EnvironmentFile(htmlLoc),
+            allowed = true,
+            hasBitmap = true,
+            hasFailed = false,
+            canLoadSource = true,
+            hasSlot = true,
+            hasEnlargeProvider = true,
+            hasImageEnvironment = true,
+            htmlBundleRootFor = rootResolver,
+        )
+        assertEquals(MarkdownImagePrimaryKind.Enlarge, envWrappedHtml.primary)
+        assertEquals(
+            listOf(MarkdownImageSecondaryKind.OpenFilePreview, MarkdownImageSecondaryKind.OpenLink),
+            envWrappedHtml.secondaries,
+        )
+        assertEquals(
+            listOf(
+                EnlargedImageAction.OpenFile("Open file preview", envLoc, "/repo"),
+                EnlargedImageAction.OpenFile("Open link", htmlLoc, "/repo"),
+            ),
+            envWrappedHtml.viewerActions,
+        )
+
+        val envCrossLink = deriveMarkdownImageActionSpec(
+            source = MarkdownImage.Source.EnvironmentFile(envLoc),
+            navigationTarget = MarkdownImage.NavigationTarget.EnvironmentFile(crossEnvLoc),
+            allowed = true,
+            hasBitmap = true,
+            hasFailed = false,
+            canLoadSource = true,
+            hasSlot = true,
+            hasEnlargeProvider = true,
+            hasImageEnvironment = true,
+            htmlBundleRootFor = rootResolver,
+        )
+        assertEquals(
+            listOf(
+                EnlargedImageAction.OpenFile("Open file preview", envLoc, "/repo"),
+                EnlargedImageAction.OpenFile("Open link", crossEnvLoc, null),
+            ),
+            envCrossLink.viewerActions,
+        )
+
+        // 4. Recorded & Embedded with provider -> primary Enlarge and NO fabricated source action.
+        for (src in listOf(
+            MarkdownImage.Source.Recorded(12L, 0),
+            MarkdownImage.Source.Embedded("data:image/png;base64,AA=="),
+        )) {
+            val spec = deriveMarkdownImageActionSpec(
+                source = src,
+                navigationTarget = null,
+                allowed = true,
+                hasBitmap = true,
+                hasFailed = false,
+                canLoadSource = true,
+                hasSlot = true,
+                hasEnlargeProvider = true,
+                hasImageEnvironment = true,
+                htmlBundleRootFor = rootResolver,
+            )
+            assertEquals(MarkdownImagePrimaryKind.Enlarge, spec.primary)
+            assertTrue(spec.secondaries.isEmpty())
+            assertTrue(spec.viewerActions.isEmpty())
+        }
+
+        // 5. Failed without bitmap does NOT enlarge and falls back to source navigation + Retry + distinct Open link.
+        val failedNoBitmap = deriveMarkdownImageActionSpec(
+            source = MarkdownImage.Source.EnvironmentFile(envLoc),
+            navigationTarget = MarkdownImage.NavigationTarget.EnvironmentFile(htmlLoc),
+            allowed = true,
+            hasBitmap = false,
+            hasFailed = true,
+            canLoadSource = true,
+            hasSlot = true,
+            hasEnlargeProvider = true,
+            hasImageEnvironment = true,
+            htmlBundleRootFor = rootResolver,
+        )
+        assertEquals(MarkdownImagePrimaryKind.OpenFilePreview, failedNoBitmap.primary)
+        assertEquals(listOf(MarkdownImageSecondaryKind.Retry, MarkdownImageSecondaryKind.OpenLink), failedNoBitmap.secondaries)
+        assertTrue(failedNoBitmap.viewerActions.isEmpty())
+
+        // 6. Without provider, loaded image keeps original navigation primary and never emits Enlarge.
+        val noProvider = deriveMarkdownImageActionSpec(
+            source = MarkdownImage.Source.EnvironmentFile(envLoc),
+            navigationTarget = MarkdownImage.NavigationTarget.EnvironmentFile(envLoc),
+            allowed = true,
+            hasBitmap = true,
+            hasFailed = false,
+            canLoadSource = true,
+            hasSlot = true,
+            hasEnlargeProvider = false,
+            hasImageEnvironment = true,
+            htmlBundleRootFor = rootResolver,
+        )
+        assertEquals(MarkdownImagePrimaryKind.OpenFilePreview, noProvider.primary)
+        assertTrue(noProvider.secondaries.isEmpty())
+        assertTrue(noProvider.viewerActions.isEmpty())
+    }
+
+    test("with LocalEnlargeImage provider, loaded EnvironmentFile, Recorded, and Embedded images enlarge with htmlBundleRoot and survive offscreen release") {
+        withContext(Dispatchers.Default) {
+            awaitWasmReady()
+            val validDataUrl = "data:image/png;base64,${Base64.encode(ValidPngBytes)}"
+            val referenceEnvs = listOf(ReferenceEnvironment("env-linux", "linux-box", OsPlatform.Linux))
+            val reader = object : EnvironmentFileReader {
+                override suspend fun read(
+                    location: EnvironmentFileLocation,
+                    maxBytes: Long?,
+                    condition: FileReadCondition,
+                ): EnvironmentFileRead = EnvironmentFileRead.Content(imagePayload(location.path), version = Version0)
+            }
+            val openedFiles = mutableListOf<EnvironmentFileLocation>()
+            val env = markdownImageEnvironment(
+                reader = reader,
+                environments = referenceEnvs,
+                defaultEnvironmentId = "env-linux",
+                baseDirectory = "/repo",
+                open = { openedFiles += it },
+                refreshVisibleImages = true,
+                htmlBundleRootFor = { loc -> "/repo".takeIf { loc.environmentId == "env-linux" } },
+            )
+            val enlarged = mutableListOf<Triple<ImageBitmap, String, List<EnlargedImageAction>>>()
+            var viewport: MarkdownViewport? = null
+            val md = """
+                [![thumb-html](assets/thumb.png)](report.html)
+
+                ![rec](kodex-media:7/0)
+
+                ![emb]($validDataUrl)
+            """.trimIndent()
+
+            val scene = ImageComposeScene(width = 720, height = 640, density = Density(1f)) {
+                MaterialTheme {
+                    val scroll = androidx.compose.foundation.rememberScrollState()
+                    val scope = androidx.compose.runtime.rememberCoroutineScope()
+                    val vp = androidx.compose.runtime.remember(scroll, scope) { MarkdownViewport(scroll, scope) }
+                    viewport = vp
+                    CompositionLocalProvider(
+                        LocalMarkdownImageEnvironment provides env,
+                        LocalMarkdownRecordedImages provides MarkdownRecordedImages("h", 1L) { _, _, _ -> validDataUrl },
+                        LocalMarkdownViewport provides vp,
+                        LocalMarkdownImageTiming provides MarkdownImageTiming(pollIntervalMs = 60_000L),
+                        LocalEnlargeImage provides { bitmap, title, actions, _ ->
+                            enlarged += Triple(bitmap, title, actions)
+                        },
+                    ) {
+                        Box(Modifier.fillMaxSize()) {
+                            AssistantMarkdownText(md)
+                        }
+                    }
+                }
+            }
+            try {
+                scene.pumpFrames(4)
+                viewport!!.clip(androidx.compose.ui.geometry.Rect(0f, 0f, 720f, 640f))
+                scene.pumpFrames(12, 100_000_000L)
+
+                val merged = scene.mergedNodes()
+                val enlargeButtons = merged.filter { it.config.getOrNull(SemanticsActions.OnClick)?.label == "Enlarge" }
+                assertEquals(3, enlargeButtons.size, "All 3 loaded sources must expose Enlarge primary action")
+                enlargeButtons.forEach { it.config[SemanticsActions.OnClick].action?.invoke() }
+
+                assertEquals(3, enlarged.size)
+                val envCall = enlarged.first { it.second == "thumb-html" }
+                assertEquals(
+                    listOf(
+                        EnlargedImageAction.OpenFile("Open file preview", EnvironmentFileLocation("env-linux", "/repo/assets/thumb.png"), "/repo"),
+                        EnlargedImageAction.OpenFile("Open link", EnvironmentFileLocation("env-linux", "/repo/report.html"), "/repo"),
+                    ),
+                    envCall.third,
+                )
+                assertTrue(enlarged.first { it.second == "rec" }.third.isEmpty())
+                assertTrue(enlarged.first { it.second == "emb" }.third.isEmpty())
+
+                // Secondary actions below EnvironmentFile image still open preview/link directly without enlarging
+                merged.clickButtonWithText("Open file preview")
+                merged.clickButtonWithText("Open link")
+                assertEquals(
+                    listOf(
+                        EnvironmentFileLocation("env-linux", "/repo/assets/thumb.png"),
+                        EnvironmentFileLocation("env-linux", "/repo/report.html"),
+                    ),
+                    openedFiles,
+                )
+
+                // Moving viewport clip offscreen releases MarkdownImageSlot bitmap, while captured EnlargedImage snapshot remains displayable!
+                val snapshotBitmap = envCall.first
+                viewport.clip(androidx.compose.ui.geometry.Rect(0f, 3000f, 720f, 3640f))
+                scene.pumpFrames(8, 350_000_000L)
+                assertFalse("thumb-html" in scene.unmergedNodes().allDescriptions())
+                snapshotBitmap.requireDisplayable()
+                assertEquals(2, snapshotBitmap.width)
+                assertEquals(1, snapshotBitmap.height)
             } finally {
                 scene.close()
             }

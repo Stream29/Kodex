@@ -123,6 +123,8 @@ internal class CloudCliBackend(
     override val publicBackendUrl: String? get() = backendUrl().takeIf(String::isNotEmpty)
 
     override suspend fun getEnvironments() = admission.read { environmentBridge.getEnvironments() }
+    override suspend fun getEnvironmentsForCwdDisplay() =
+        admission.read { environmentBridge.currentMount()?.environments.orEmpty() }
     override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest) =
         globalOutcome {
             connectStore.createConnectCommand(publicBackendUrl ?: rejectBusiness(BusinessErrorCode.UNAVAILABLE), request)

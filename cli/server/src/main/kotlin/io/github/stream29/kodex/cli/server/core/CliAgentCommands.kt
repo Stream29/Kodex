@@ -75,10 +75,14 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         )
         executeSessionAgentEnvelope(initialPhase = "list") {
             val page = backend.listAgents(query)
-            val environments = if (page.items.isEmpty()) emptyList() else backend.getEnvironments()
+            val environments = if (page.items.isEmpty()) emptyList() else backend.getEnvironmentsForCwdDisplay()
+            val environmentPrefixes = mutableMapOf<String, String>()
             buildJsonObject {
                 put("has_more", page.hasMore)
                 put("items", JsonArray(page.items.map { item ->
+                    val prefix = environmentPrefixes.getOrPut(item.cwd.environmentId) {
+                        resolveAgentCwdPrefix(environments, item.cwd.environmentId)
+                    }
                     buildJsonObject {
                         put("agent_id", item.agentId.value)
                         put("root_agent_id", item.rootAgentId.value)
@@ -87,7 +91,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
                         put("name", item.name)
                         put("state", CliJson.encodeToJsonElement(AgentStateValue.serializer(), item.state.toAgentStateValue()))
                         put("running", item.running)
-                        put("cwd", displayAgentCwd(environments, item.cwd))
+                        put("cwd", "$prefix:${item.cwd.path}")
                         put("created_at", item.createdAt?.toString())
                         put("updated_at", item.updatedAt?.toString())
                     }
@@ -485,8 +489,10 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
 
 private fun CliArguments.intOption(name: String): Int? = option(name)?.trim()?.toInt()
 
-private fun displayAgentCwd(environments: List<EnvironmentDescriptor>, cwd: AgentCwd): String {
-    val name = environments.singleOrNull { it.environmentId.value == cwd.environmentId && !isTombstoneEnvironment(it) }
+internal fun resolveAgentCwdPrefix(environments: List<EnvironmentDescriptor>, environmentId: String): String =
+    environments.singleOrNull { it.environmentId.value == environmentId && !isTombstoneEnvironment(it) }
         ?.displayName?.takeIf(::isCwdEnvironmentName)
-    return "${name ?: "<unavailable environment>"}:${cwd.path}"
-}
+        ?: "<unavailable environment>"
+
+private fun displayAgentCwd(environments: List<EnvironmentDescriptor>, cwd: AgentCwd): String =
+    "${resolveAgentCwdPrefix(environments, cwd.environmentId)}:${cwd.path}"

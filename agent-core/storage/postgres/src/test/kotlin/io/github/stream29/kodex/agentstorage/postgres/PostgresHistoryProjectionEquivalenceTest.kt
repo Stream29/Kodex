@@ -17,6 +17,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import org.jetbrains.exposed.v1.jdbc.insert
 import java.util.UUID
 import kotlin.test.*
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 private fun pgEnv(key: String): String? = System.getenv("KODEX_TEST_PG_$key")
@@ -28,6 +29,16 @@ private fun userMsg(text: String): StableUserMessage =
 
 private fun finalMsg(text: String): AssistantMessage.Final =
     AssistantMessage.Final(listOf(ContentItem.OutputText(text)))
+
+private fun commentaryMsg(text: String): AssistantMessage.Commentary =
+    AssistantMessage.Commentary(listOf(ContentItem.OutputText(text)))
+
+private fun reasoningWork(text: String): StableReasoning =
+    StableReasoning(
+        ResponseItem.Reasoning(
+            summary = listOf(ReasoningItemReasoningSummary.SummaryText(text)),
+        ),
+    )
 
 private fun toolWork(callId: String): StableFallbackJsonTool =
     StableFallbackJsonTool(
@@ -189,6 +200,56 @@ internal val postgresHistoryProjectionEquivalenceTest by testSuite(
                 sec += 2
                 val finalAnchor = onBoth { appendCommits(listOf(finalMsg("sealed turn")), ts(sec)) }
 
+                // Within-commit multi-anchor & note interleaving:
+                // 1) Work0 -> Commentary A -> Reasoning -> Commentary B (Agent 3789 case 1 + leading work).
+                sec += 2
+                val interleavedBatch = onBoth {
+                    appendCommits(
+                        listOf(
+                            toolWork("same-commit-lead"),
+                            commentaryMsg("same-commit-A"),
+                            reasoningWork("between-A-and-B"),
+                            commentaryMsg("same-commit-B"),
+                        ),
+                        ts(sec),
+                    )
+                }
+                // 2) Commentary C -> ProgressNote -> Work -> Commentary D (same-commit sealed note targeting right anchor D).
+                sec += 2
+                val sameCommitNoteBatch = onBoth {
+                    appendCommits(
+                        listOf(
+                            commentaryMsg("same-commit-C"),
+                            note("sealed-between-C-and-D"),
+                            acpWork("same-commit-nested-call"),
+                            commentaryMsg("same-commit-D"),
+                        ),
+                        ts(sec),
+                    )
+                }
+                // 3) Cross-commit span where earliest matching partIndex (2) > latest matching partIndex (0)
+                // to verify PG ORDER BY (commit_index, part_index) ASC/DESC LIMIT 1 (not independent MIN/MAX).
+                sec += 2
+                val highPartFirstIdx = onBoth {
+                    appendCommits(
+                        listOf(
+                            commentaryMsg("anchor-before-high-part"),
+                            commentaryMsg("anchor-adjacent"),
+                            reasoningWork("high-part-2"),
+                        ),
+                        ts(sec),
+                    )
+                }
+                sec += 3
+                val lowPartLastIdx = onBoth {
+                    appendCommits(
+                        listOf(
+                            toolWork("low-part-0"),
+                        ),
+                        ts(sec),
+                    )
+                }
+
                 // Open interval with leading work + multi-part settlePending ProgressNote (partIndex = 1) + work + active ProgressNote + work.
                 sec += 2
                 onBoth { appendCommits(listOf(toolWork("open-lead")), ts(sec)) }
@@ -223,7 +284,7 @@ internal val postgresHistoryProjectionEquivalenceTest by testSuite(
                 val head = pg.currentHead()
                 assertEquals(head, mem.currentHead())
 
-                // 1. Narrow scope reads with small limit (including skipping 70 consecutive ProgressNotes!).
+                // 1. Narrow scope reads with small limit (including skipping 70 consecutive ProgressNotes & PositionSpan bounds!).
                 for (scope in HistoryProjectionScope.entries) {
                     for (limit in listOf(1, 2, 3, Int.MAX_VALUE)) {
                         assertEquals(
@@ -237,6 +298,26 @@ internal val postgresHistoryProjectionEquivalenceTest by testSuite(
                             "getLastHistoryCommitsIn mismatch for scope=$scope limit=$limit",
                         )
                     }
+                    val subSpans = listOf(
+                        PositionSpan(HistoryPosition(interleavedBatch, 1), HistoryPosition(interleavedBatch, 3)),
+                        PositionSpan(HistoryPosition(sameCommitNoteBatch, 1), HistoryPosition(sameCommitNoteBatch, 2)),
+                        PositionSpan(HistoryPosition(highPartFirstIdx, 2), HistoryPosition(lowPartLastIdx, 0)),
+                        PositionSpan(HistoryPosition(1L, 0), HistoryPosition(sameCommitNoteBatch, 2)),
+                    )
+                    for (span in subSpans) {
+                        for (limit in listOf(1, 2, Int.MAX_VALUE)) {
+                            assertEquals(
+                                mem.getFirstHistoryCommitsIn(span, scope, limit, head.revertClock),
+                                pg.getFirstHistoryCommitsIn(span, scope, limit, head.revertClock),
+                                "getFirstHistoryCommitsIn(PositionSpan) mismatch for scope=$scope span=$span limit=$limit",
+                            )
+                            assertEquals(
+                                mem.getLastHistoryCommitsIn(span, scope, limit, head.revertClock),
+                                pg.getLastHistoryCommitsIn(span, scope, limit, head.revertClock),
+                                "getLastHistoryCommitsIn(PositionSpan) mismatch for scope=$scope span=$span limit=$limit",
+                            )
+                        }
+                    }
                 }
                 assertEquals(
                     listOf(failureAnchor),
@@ -249,15 +330,31 @@ internal val postgresHistoryProjectionEquivalenceTest by testSuite(
                         .map { it.commitIndex },
                 )
 
-                // 2. Batch summarizeWorkIntervals equivalence across empty, work-only, note-only and mixed ranges.
+                // 2. Batch summarizeWorkIntervals equivalence across empty, work-only, note-only, mixed, and within-commit ranges.
                 val summaryRanges = listOf(
-                    WorkIntervalRange(u1 + 1, failureAnchor),
-                    WorkIntervalRange(failureAnchor + 1, planAnchor),
-                    WorkIntervalRange(planAnchor, planAnchor),
-                    WorkIntervalRange(legacyDevAnchor + 1, finalAnchor),
-                    WorkIntervalRange(activeOpenNoteIdx + 1, head.headIndex),
+                    PositionSpan.ofCommits(u1 + 1, failureAnchor),
+                    PositionSpan.ofCommits(failureAnchor + 1, planAnchor),
+                    PositionSpan.ofCommit(planAnchor),
+                    PositionSpan.ofCommits(legacyDevAnchor + 1, finalAnchor),
+                    PositionSpan(HistoryPosition(interleavedBatch, 2), HistoryPosition(interleavedBatch, 2)),
+                    PositionSpan(HistoryPosition(sameCommitNoteBatch, 1), HistoryPosition(sameCommitNoteBatch, 2)),
+                    PositionSpan(HistoryPosition(highPartFirstIdx, 2), HistoryPosition(lowPartLastIdx, 0)),
+                    PositionSpan.ofCommits(activeOpenNoteIdx + 1, head.headIndex),
                 )
-                assertEquals(mem.summarizeWorkIntervals(summaryRanges), pg.summarizeWorkIntervals(summaryRanges))
+                val memSummaries = mem.summarizeWorkIntervals(summaryRanges, head.revertClock)
+                val pgSummaries = pg.summarizeWorkIntervals(summaryRanges, head.revertClock)
+                assertEquals(memSummaries, pgSummaries)
+                // Explicitly assert real first/last positions when firstPart (2) > lastPart (0).
+                val crossSummary = pgSummaries[6]
+                assertEquals(HistoryPosition(highPartFirstIdx, 2), crossSummary.firstPosition)
+                assertEquals(HistoryPosition(lowPartLastIdx, 0), crossSummary.lastPosition)
+                assertEquals(2, crossSummary.itemCount)
+                assertFailsWith<RevertClockMismatchException> {
+                    pg.summarizeWorkIntervals(summaryRanges, RevertClock(head.revertClock.value + 1))
+                }
+                assertFailsWith<RevertClockMismatchException> {
+                    pg.summarizeWorkIntervals(emptyList(), RevertClock(head.revertClock.value + 1))
+                }
 
                 // 3. Full window, bidirectional multi-page scans, Tail/Newer rewind & expandCallIds equivalence.
                 assertEquals(
@@ -290,17 +387,30 @@ internal val postgresHistoryProjectionEquivalenceTest by testSuite(
                 )
                 assertEquals(mem.readHistoryWindow(newerQuery, head), pg.readHistoryWindow(newerQuery, head))
 
-                // Tail with expandCallIds hitting a tool nested inside a sealed ProgressNote.
-                val expandTail = WindowQuery.Tail(head, u1, size = 64, expandCallIds = listOf("nested-call-1"))
+                // Tail with expandCallIds hitting tools nested inside sealed ProgressNotes (cross-commit and same-commit).
+                val expandTail = WindowQuery.Tail(
+                    head,
+                    u1,
+                    size = 64,
+                    expandCallIds = listOf("nested-call-1", "same-commit-nested-call"),
+                )
                 val memExpand = mem.readHistoryWindow(expandTail, head)
                 val pgExpand = pg.readHistoryWindow(expandTail, head)
                 assertEquals(memExpand, pgExpand)
-                assertEquals(listOf(Row(sealedNoteWithWork, 0)), pgExpand.expandedGroups.single().expandedProgressNotes.map { it.row })
+                assertEquals(
+                    listOf(HistoryPosition(sameCommitNoteBatch, 3), HistoryPosition(failureAnchor, 0)),
+                    pgExpand.expandedGroups.map { it.anchorPosition },
+                )
+                assertEquals(
+                    listOf(Row(sameCommitNoteBatch, 1), Row(sealedNoteWithWork, 0)),
+                    pgExpand.expandedGroups.flatMap { it.expandedProgressNotes }.map { it.row },
+                )
 
-                // 4. Around targeting sealed ProgressNote (with work), sealed ProgressNote (0-work), folded open (partIndex=1), active open, outer anchor.
+                // 4. Around targeting sealed ProgressNote (with work, 0-work, same-commit), folded open (partIndex=1), active open, outer anchor.
                 val aroundTargets = listOf(
                     Target.ByRow(sealedNoteWithWork, 0, exactAnchor = true),
                     Target.ByRow(sealedNoteEmpty, 0, exactAnchor = true),
+                    Target.ByRow(sameCommitNoteBatch, 1, exactAnchor = true),
                     Target.ByRow(firstBulkNote, 0, exactAnchor = true),
                     Target.ByRow(lastBulkNote, 0, exactAnchor = true),
                     Target.ByRow(openPart1NoteIdx, 1, exactAnchor = true),
@@ -312,13 +422,29 @@ internal val postgresHistoryProjectionEquivalenceTest by testSuite(
                     assertEquals(mem.readHistoryWindow(q, head), pg.readHistoryWindow(q, head), "Around mismatch for $target")
                 }
 
-                // 5. Group outer & secondary expand + IndexPage (still contains all ProgressNotes!).
-                val outerGroupQuery = AgentHistoryQuery.Group(head, Span(leadWorkIdx, sealedNoteEmpty))
+                // 5. Group outer & secondary expand (cross-commit & same-commit) + IndexPage (still contains all ProgressNotes!).
+                val outerGroupQuery = AgentHistoryQuery.Group(
+                    head,
+                    PositionSpan(HistoryPosition(leadWorkIdx, 0), HistoryPosition(sealedNoteEmpty, 0)),
+                )
                 val memGroup = assertIs<AgentHistoryResult.Group>(mem.readHistory(outerGroupQuery, head))
                 val pgGroup = assertIs<AgentHistoryResult.Group>(pg.readHistory(outerGroupQuery, head))
                 assertEquals(memGroup, pgGroup)
-                val secondaryQuery = AgentHistoryQuery.Group(head, Span(nestedWorkIdx, nestedWorkIdx))
+                val secondaryQuery = AgentHistoryQuery.Group(
+                    head,
+                    PositionSpan(HistoryPosition(nestedWorkIdx, 0), HistoryPosition(nestedWorkIdx, 0)),
+                )
                 assertEquals(mem.readHistory(secondaryQuery, head), pg.readHistory(secondaryQuery, head))
+                val sameCommitGroupQuery = AgentHistoryQuery.Group(
+                    head,
+                    PositionSpan(HistoryPosition(sameCommitNoteBatch, 1), HistoryPosition(sameCommitNoteBatch, 2)),
+                )
+                assertEquals(mem.readHistory(sameCommitGroupQuery, head), pg.readHistory(sameCommitGroupQuery, head))
+                val sameCommitSecondaryQuery = AgentHistoryQuery.Group(
+                    head,
+                    PositionSpan(HistoryPosition(sameCommitNoteBatch, 2), HistoryPosition(sameCommitNoteBatch, 2)),
+                )
+                assertEquals(mem.readHistory(sameCommitSecondaryQuery, head), pg.readHistory(sameCommitSecondaryQuery, head))
 
                 val indexQuery = AgentHistoryQuery.IndexPage(head, Span(1L, head.headIndex), limit = null)
                 assertEquals(mem.readHistory(indexQuery, head), pg.readHistory(indexQuery, head))
@@ -332,6 +458,20 @@ internal val postgresHistoryProjectionEquivalenceTest by testSuite(
                             mem.readHistoryWindow(InitialWindow.Latest(64), head),
                             snap.readHistoryWindow(InitialWindow.Latest(64), head),
                         )
+                        assertEquals(
+                            memSummaries,
+                            snap.summarizeWorkIntervals(summaryRanges, head.revertClock),
+                        )
+                        val aroundSameCommitNote = InitialWindow.Around(
+                            head.revertClock,
+                            Target.ByRow(sameCommitNoteBatch, 1, exactAnchor = true),
+                            olderSize = 4,
+                            newerSize = 4,
+                        )
+                        assertEquals(
+                            mem.readHistoryWindow(aroundSameCommitNote, head),
+                            snap.readHistoryWindow(aroundSameCommitNote, head),
+                        )
                         val aroundBulk = InitialWindow.Around(
                             head.revertClock,
                             Target.ByRow(firstBulkNote, 0, exactAnchor = true),
@@ -342,6 +482,215 @@ internal val postgresHistoryProjectionEquivalenceTest by testSuite(
                             mem.readHistoryWindow(aroundBulk, head),
                             snap.readHistoryWindow(aroundBulk, head),
                         )
+                    }
+                }
+            } finally {
+                db.transaction { exec("DROP SCHEMA $schema CASCADE") }
+            }
+        }
+    }
+
+    test("PostgresStorage and InMemoryKodexAgentStorage produce identical OpenWorkGroupSummary and openPendingCount across all WindowQuery modes") {
+        val schema = "histopen_${UUID.randomUUID().toString().replace("-", "")}"
+        val config = PostgresConfig(
+            host = pgEnv("HOST") ?: "127.0.0.1",
+            port = pgEnv("PORT")?.toInt() ?: 5432,
+            database = checkNotNull(pgEnv("DATABASE")),
+            schema = schema,
+            sslMode = PostgresSslMode.Disable,
+        )
+        val credentials = PostgresCredentials(pgEnv("USER") ?: System.getProperty("user.name"), pgEnv("PASSWORD").orEmpty())
+        PostgresDatabase.open(config, credentials).use { db ->
+            db.transaction { exec("CREATE SCHEMA $schema") }
+            try {
+                ensureKodexPostgresSchema(db)
+                val root = AgentId(1)
+                val settings = KodexAgentSettings(
+                    cwd = AgentCwd("test-env", "/test"),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("test", OpenAiModelId("test"))),
+                )
+                db.transaction {
+                    AgentsTable.insert {
+                        it[agentId] = root.value
+                        it[sessionType] = PostgresSessionType.Active.wireName
+                        it[cwdEnvironment] = settings.cwd.environmentId
+                        it[cwdPath] = settings.cwd.path
+                        it[providerConfig] = settings.runner.providerConfig
+                    }
+                }
+                val pg = PostgresAgentStorage.open(db, root)
+                val mem = InMemoryKodexAgentStorage.empty(root)
+                val both = listOf<MutableKodexAgentStorage>(pg, mem)
+
+                suspend fun onBoth(block: suspend MutableKodexAgentStorage.() -> Long): Long {
+                    val results = both.map { it.block() }
+                    assertEquals(results[0], results[1])
+                    return results[0]
+                }
+
+                for (store in both) {
+                    store.commitInitial(store.currentHead().revertClock, listOf(settings), ts(0))
+                }
+
+                var sec = 10L
+                // 1. Mixed open interval (leading work + folded note with work + active open note + work) with 2 active pending tools.
+                onBoth { appendCommits(listOf(userMsg("mixed-anchor")), ts(sec)) }
+                val mixedAnchorSec = sec
+                sec += 2
+                val mixedFirst = onBoth { appendCommits(listOf(toolWork("open-lead")), ts(sec)) }
+                sec += 2
+                onBoth { appendMessageCommit("folded-note", ts(sec)).commitIndex }
+                sec += 2
+                onBoth { appendCommits(listOf(toolWork("folded-work")), ts(sec)) }
+                sec += 2
+                onBoth { appendMessageCommit("active-note", ts(sec)).commitIndex }
+                sec += 2
+                val mixedLastWork = onBoth { appendCommits(listOf(toolWork("active-w1"), toolWork("active-w2")), ts(sec)) }
+                val mixedLastSec = sec
+                val livePending1 = PendingAcpToolCall(toolCallId = "pg-p1", title = "Compile")
+                val livePending2 = PendingAcpToolCall(toolCallId = "pg-p2", title = "Test")
+                sec += 2
+                onBoth {
+                    val (_, f) = beginTurn()
+                    addPendingIfAt(f.revertClock, f.turnClock, livePending1, ts(sec))
+                }
+                sec += 1
+                onBoth {
+                    val (_, f) = beginTurn()
+                    addPendingIfAt(f.revertClock, f.turnClock, livePending2, ts(sec))
+                }
+                val pendingHead = pg.currentHead()
+                assertEquals(pendingHead, mem.currentHead())
+                val pendingLatestPg = pg.readHistoryWindow(InitialWindow.Latest(64), pendingHead)
+                assertEquals(mem.readHistoryWindow(InitialWindow.Latest(64), pendingHead), pendingLatestPg)
+                assertEquals(2, pendingLatestPg.openBoundary.openPendingCount)
+                assertEquals(
+                    OpenWorkGroupSummary(
+                        positionRange = PositionSpan(HistoryPosition(mixedFirst, 0), HistoryPosition(mixedLastWork, 1)),
+                        itemCount = 4,
+                        progressNoteCount = 2,
+                        elapsed = (mixedLastSec - mixedAnchorSec).seconds,
+                    ),
+                    pendingLatestPg.openBoundary.openWorkGroupSummary,
+                )
+                assertEquals(
+                    pendingLatestPg,
+                    pg.readHistoryWindow(InitialWindow.Latest(64), pendingHead, knownPendingCount = 2),
+                )
+
+                // Settle both pending tools and verify atomic openPendingCount -> 0.
+                sec += 2
+                onBoth {
+                    val (_, f) = beginTurn()
+                    settlePendingIfAt(f.revertClock, f.turnClock, livePending1, completed = toolWork("settled-p1"), timestamp = ts(sec))
+                }
+                sec += 2
+                onBoth {
+                    val (_, f) = beginTurn()
+                    settlePendingIfAt(f.revertClock, f.turnClock, livePending2, completed = toolWork("settled-p2"), timestamp = ts(sec))
+                }
+                val settledHead = pg.currentHead()
+                val settledPg = pg.readHistoryWindow(InitialWindow.Latest(64), settledHead)
+                assertEquals(mem.readHistoryWindow(InitialWindow.Latest(64), settledHead), settledPg)
+                assertEquals(0, settledPg.openBoundary.openPendingCount)
+                assertEquals(6, settledPg.openBoundary.openWorkGroupSummary?.itemCount)
+
+                // 2. Pure progress-note open group (0 work, 2 notes).
+                sec += 2
+                onBoth { appendCommits(listOf(finalMsg("seal-before-pure-notes")), ts(sec)) }
+                sec += 2
+                val pureNote1 = onBoth { appendMessageCommit("pure-note-1", ts(sec)).commitIndex }
+                sec += 3
+                val pureNote2 = onBoth { appendMessageCommit("pure-note-2", ts(sec)).commitIndex }
+                val pureHead = pg.currentHead()
+                val purePg = pg.readHistoryWindow(InitialWindow.Latest(64), pureHead)
+                assertEquals(mem.readHistoryWindow(InitialWindow.Latest(64), pureHead), purePg)
+                assertEquals(
+                    OpenWorkGroupSummary(
+                        positionRange = PositionSpan(HistoryPosition(pureNote1, 0), HistoryPosition(pureNote2, 0)),
+                        itemCount = 0,
+                        progressNoteCount = 2,
+                        elapsed = 5.seconds,
+                    ),
+                    purePg.openBoundary.openWorkGroupSummary,
+                )
+
+                // 3. Same-commit open suffix after last outer anchor.
+                sec += 2
+                val suffixBatch = onBoth {
+                    appendCommits(listOf(commentaryMsg("suffix-anchor"), toolWork("suffix-tool")), ts(sec))
+                }
+                val suffixHead = pg.currentHead()
+                val suffixPg = pg.readHistoryWindow(InitialWindow.Latest(64), suffixHead)
+                assertEquals(mem.readHistoryWindow(InitialWindow.Latest(64), suffixHead), suffixPg)
+                assertEquals(
+                    OpenWorkGroupSummary(
+                        positionRange = PositionSpan(HistoryPosition(suffixBatch, 1), HistoryPosition(suffixBatch, 1)),
+                        itemCount = 1,
+                        progressNoteCount = 0,
+                        elapsed = kotlin.time.Duration.ZERO,
+                    ),
+                    suffixPg.openBoundary.openWorkGroupSummary,
+                )
+
+                // 4. 200 completed open tools (> InitialLoadSize = 192) + 1 active pending across all 5 WindowQuery types & repeatable-read snap.
+                sec += 2
+                val largeAnchorIdx = onBoth { appendCommits(listOf(userMsg("large-open-anchor")), ts(sec)) }
+                val largeAnchorSec = sec
+                var firstLargeTool = 0L
+                var lastLargeTool = 0L
+                for (i in 1..200) {
+                    sec += 1
+                    val idx = onBoth { appendCommits(listOf(toolWork("bulk-open-$i")), ts(sec)) }
+                    if (i == 1) firstLargeTool = idx
+                    lastLargeTool = idx
+                }
+                val lastLargeToolSec = sec
+                val bulkPending = PendingAcpToolCall(toolCallId = "bulk-p1", title = "Finishing")
+                sec += 1
+                onBoth {
+                    val (_, f) = beginTurn()
+                    addPendingIfAt(f.revertClock, f.turnClock, bulkPending, ts(sec))
+                }
+                val largeHead = pg.currentHead()
+                assertEquals(largeHead, mem.currentHead())
+                val expectedLargeSummary = OpenWorkGroupSummary(
+                    positionRange = PositionSpan(HistoryPosition(firstLargeTool, 0), HistoryPosition(lastLargeTool, 0)),
+                    itemCount = 200,
+                    progressNoteCount = 0,
+                    elapsed = (lastLargeToolSec - largeAnchorSec).seconds,
+                )
+                val largeQueries: List<WindowQuery> = listOf(
+                    InitialWindow.Latest(HistoryPaging.InitialLoadSize),
+                    WindowQuery.Older(largeHead, firstLargeTool + 40, size = 64),
+                    WindowQuery.Newer(largeHead, largeAnchorIdx, size = 64),
+                    WindowQuery.Tail(largeHead, lastLargeTool - 10, size = 64),
+                    InitialWindow.Around(
+                        largeHead.revertClock,
+                        Target.ByRow(largeAnchorIdx, 0, exactAnchor = true),
+                        olderSize = 8,
+                        newerSize = 8,
+                    ),
+                )
+                for (q in largeQueries) {
+                    val memView = mem.readHistoryWindow(q, largeHead)
+                    val pgView = pg.readHistoryWindow(q, largeHead)
+                    assertEquals(memView, pgView, "PG vs InMemory mismatch for large open query $q")
+                    assertEquals(expectedLargeSummary, pgView.openBoundary.openWorkGroupSummary)
+                    assertEquals(1, pgView.openBoundary.openPendingCount)
+                    assertEquals(pgView, pg.readHistoryWindow(q, largeHead, knownPendingCount = 1))
+                }
+                db.suspendTransaction {
+                    exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    val snap = checkNotNull(agentSnapshotStorage(root) {})
+                    runBlocking {
+                        for (q in largeQueries) {
+                            assertEquals(
+                                mem.readHistoryWindow(q, largeHead),
+                                snap.readHistoryWindow(q, largeHead),
+                                "PG repeatable-read snapshot mismatch for $q",
+                            )
+                        }
                     }
                 }
             } finally {

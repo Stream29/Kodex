@@ -51,22 +51,28 @@ val agentStorageContractExtTest by testSuite {
         val group = view.items.filterIsInstance<UnitRow.WorkGroup>().single()
         assertEquals(2, group.itemCount)
         assertEquals(1, group.progressNoteCount)
-        assertEquals(Span(index, noteIndex), group.indexRange)
-        assertEquals(doneIndex, group.anchorIndex)
+        assertEquals(PositionSpan(HistoryPosition(index, 0), HistoryPosition(noteIndex, 0)), group.positionRange)
+        assertEquals(HistoryPosition(doneIndex, 0), group.anchorPosition)
         assertTrue(view.items.filterIsInstance<UnitRow.Stable>().none { it.row.commit == note })
-        val expanded = assertIs<AgentHistoryResult.Group>(db.readHistory(AgentHistoryQuery.Group(head, group.indexRange), head))
+        val expanded = assertIs<AgentHistoryResult.Group>(db.readHistory(AgentHistoryQuery.Group(head, group.positionRange), head))
         assertEquals(work, expanded.items.map { it.row.commit })
         assertEquals(listOf(0, 1), expanded.items.map { it.row.partIndex })
         val projectedNote = expanded.progressNotes.single()
         assertEquals(note, projectedNote.row.commit)
         assertEquals(noteIndex, projectedNote.row.commitIndex)
-        assertNull(projectedNote.workIndexRange)
+        assertNull(projectedNote.workPositionRange)
         assertEquals(0, projectedNote.itemCount)
-        val summary = db.summarizeWorkIntervals(listOf(WorkIntervalRange(index, head.headIndex))).single()
+        val summary = db.summarizeWorkIntervals(
+            listOf(PositionSpan.ofCommits(index, head.headIndex)),
+            expectedRevertClock = head.revertClock,
+        ).single()
         assertEquals(2, summary.itemCount)
         assertEquals(1, summary.progressNoteCount)
-        assertEquals(index, summary.firstIndex)
-        assertEquals(noteIndex, summary.lastIndex)
+        assertEquals(HistoryPosition(index, 0), summary.firstPosition)
+        assertEquals(HistoryPosition(noteIndex, 0), summary.lastPosition)
+        assertFailsWith<RevertClockMismatchException> {
+            db.summarizeWorkIntervals(listOf(PositionSpan.ofCommits(index, head.headIndex)), expectedRevertClock = RevertClock(99))
+        }
     }
 
     test("page limits count matching groups, not parts") {

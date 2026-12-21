@@ -38,6 +38,7 @@ public data class TerminalRecord(
         totalByteCount = totalByteCount,
         retainedStartOffset = retainedStartOffset,
         hardDeadlineAt = summary.hardDeadlineAt,
+        exitedEventId = summary.exitedEventId,
     )
 }
 

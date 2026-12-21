@@ -1,6 +1,7 @@
 plugins {
     id("kodex.jvm")
     alias(libs.plugins.kotlin.serialization)
+    id("kodex.jvm-tests")
 }
 
 dependencies {

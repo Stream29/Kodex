@@ -49,7 +49,7 @@ public actual class RuntimeConfigurationDropdowns private constructor(
         @Composable
         public actual fun remember(owner: Any?, onOpenInteractiveOverlay: () -> Unit): RuntimeConfigurationDropdowns = key(owner) {
             val model = rememberTuiDropdownState(onOpenInteractiveOverlay)
-            remember(model) { RuntimeConfigurationDropdowns(model) }
+            androidx.compose.runtime.remember(model) { RuntimeConfigurationDropdowns(model) }
         }
     }
 }

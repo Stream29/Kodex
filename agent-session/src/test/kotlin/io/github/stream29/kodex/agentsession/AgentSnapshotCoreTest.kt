@@ -18,21 +18,29 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.InitialWindow
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.OpenWorkGroupSummary
+import io.github.stream29.kodex.agentstorage.contract.PositionSpan
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.Target
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.WindowQuery
 import io.github.stream29.kodex.agentturn.contract.ParkedStopLeasePrefix
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
@@ -63,6 +71,8 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.lang.reflect.Proxy
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -83,6 +93,12 @@ private class SnapshotTestStorage(
     private val revertClock: RevertClock = RevertClock(0),
 ) : KodexAgentStorage {
     private val head = TimelineHead(revertClock, groups.size.toLong())
+    var pendingSnapshotReadCount: Int = 0
+        private set
+
+    fun resetPendingSnapshotReadCount() {
+        pendingSnapshotReadCount = 0
+    }
 
     override suspend fun currentHead(): TimelineHead = head
 
@@ -101,6 +117,7 @@ private class SnapshotTestStorage(
         limit: Int,
         reverse: Boolean,
     ): List<IndexedAgentCommit> {
+        if (types == setOf(CommitType.SnapshotPendingTools)) pendingSnapshotReadCount++
         if (range.isEmpty() || groups.isEmpty() || limit <= 0) return emptyList()
         val bounded = maxOf(1L, range.first)..minOf(groups.size.toLong(), range.last)
         if (bounded.isEmpty()) return emptyList()
@@ -603,5 +620,145 @@ val agentSnapshotCoreTest by testSuite {
             StopResult.TargetChanged,
             operations.stop(root, AgentControlStopRequest(epoch = RevertClock(2L), pendingSnapshotIndex = 3L)),
         )
+    }
+
+    test("Open snapshot reuses core pending count without duplicate pending query and history window queries same-head pending") {
+        fun completedTool(callId: String) = StableFallbackJsonTool(
+            callId = callId,
+            name = "tool_$callId",
+            arguments = JsonObject(emptyMap()),
+            result = JsonPrimitive("ok"),
+            success = true,
+        )
+
+        val p1 = PendingAcpToolCall("call-1", "read")
+        val p2 = PendingAcpToolCall("call-2", "write")
+        val pendingGroups = listOf(
+            listOf(IndexedAgentCommit(1L, settings, timestamp, 0)),
+            listOf(IndexedAgentCommit(2L, StableUserMessage(listOf(ContentItem.InputText("go"))), timestamp + 1.seconds, 0)),
+            listOf(IndexedAgentCommit(3L, completedTool("t1"), timestamp + 3.seconds, 0)),
+            listOf(IndexedAgentCommit(4L, completedTool("t2"), timestamp + 5.seconds, 0)),
+            listOf(IndexedAgentCommit(5L, Snapshot.PendingTools(listOf(p1, p2)), timestamp + 6.seconds, 0)),
+        )
+        val pendingStorage = SnapshotTestStorage(pendingGroups)
+        fun createWithStorage(
+            storage: SnapshotTestStorage,
+            durableState: AgentState,
+        ): AgentControlOperations {
+            val sessions = object : SessionApplicationService by unusedSnapshotPort<SessionApplicationService>() {
+                override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? =
+                    StoredAgent(root, root, null).takeIf { agentId == root }
+
+                override suspend fun <T> withAgentReadSnapshot(
+                    agentId: AgentId,
+                    block: suspend AgentSnapshotReadScope.() -> T,
+                ): T? {
+                    if (agentId != root) return null
+                    return object : AgentSnapshotReadScope {
+                        override val storage: KodexAgentStorage = storage
+
+                        override suspend fun readNeighborhood(
+                            agentId: AgentId,
+                            includeChildren: Boolean,
+                            activeAgentIds: Set<AgentId>,
+                        ): AgentNeighborhood = AgentNeighborhood(
+                            children = emptyList(),
+                            parent = null,
+                            selected = StoredAgentSummary(
+                                identity = StoredAgent(root, root, null),
+                                name = "Session",
+                                cwd = settings.cwd,
+                                providerConfig = settings.runner.providerConfig,
+                                updatedAt = timestamp,
+                                createdAt = timestamp,
+                                state = durableState,
+                            ),
+                            selectedSessionLifecycle = SessionLifecycle.Active,
+                        )
+                    }.block()
+                }
+            }
+            val turnStore = object : TurnStore by unusedSnapshotPort<TurnStore>() {
+                override suspend fun listActiveAgents(agentIds: Collection<AgentId>?): Set<AgentId> = setOf(root)
+            }
+            return AgentControlOperations(
+                sessions = sessions,
+                turnStore = turnStore,
+                controls = AgentControlSubmission(unusedSnapshotPort<AgentControlTargetPort>(), turnStore),
+                streaming = StreamingContentReader { _, _ -> error("Unexpected stream read") },
+                invocations = InvocationVerifierPort { _, _ -> false },
+            )
+        }
+
+        val pendingOps = createWithStorage(pendingStorage, AgentState.ToolPending(listOf(p1, p2)))
+        pendingStorage.resetPendingSnapshotReadCount()
+        val openResult = assertIs<AgentSnapshotResult.Open>(
+            pendingOps.snapshot(root, AgentSnapshotQuery.Open(InitialWindow.Latest(16))),
+        )
+        assertEquals(
+            1,
+            pendingStorage.pendingSnapshotReadCount,
+            "AgentSnapshotQuery.Open must reuse core.state.pending.size without re-querying Snapshot.PendingTools.",
+        )
+        assertEquals(2, openResult.core.state.pending.size)
+        assertEquals(2, openResult.window.openBoundary.openPendingCount)
+        assertEquals(
+            OpenWorkGroupSummary(
+                positionRange = PositionSpan(HistoryPosition(3L, 0), HistoryPosition(4L, 0)),
+                itemCount = 2,
+                progressNoteCount = 0,
+                elapsed = 4.seconds,
+            ),
+            openResult.window.openBoundary.openWorkGroupSummary,
+        )
+
+        // Subsequent history Window queries read effective pending at their requested head.
+        val settledGroups = pendingGroups + listOf(
+            listOf(
+                IndexedAgentCommit(6L, completedTool("t3"), timestamp + 8.seconds, 0),
+                IndexedAgentCommit(6L, Snapshot.PendingTools(emptyList()), timestamp + 8.seconds, 1),
+            ),
+        )
+        val settledStorage = SnapshotTestStorage(settledGroups)
+        val settledOps = createWithStorage(settledStorage, AgentState.ToolCompleted)
+        val head5 = TimelineHead(RevertClock(0), 5L)
+        val head6 = TimelineHead(RevertClock(0), 6L)
+
+        settledStorage.resetPendingSnapshotReadCount()
+        val latestAt6 = assertIs<AgentHistoryResult.Window>(
+            settledOps.history(root, AgentHistoryQuery.Window(InitialWindow.Latest(16))),
+        )
+        assertEquals(1, settledStorage.pendingSnapshotReadCount)
+        assertEquals(0, latestAt6.window.openBoundary.openPendingCount)
+        assertEquals(3, latestAt6.window.openBoundary.openWorkGroupSummary?.itemCount)
+
+        val olderAt5 = assertIs<AgentHistoryResult.Window>(
+            settledOps.history(root, AgentHistoryQuery.Window(WindowQuery.Older(head5, beforeInclusive = 5L, size = 16))),
+        )
+        assertEquals(2, olderAt5.window.openBoundary.openPendingCount)
+        assertEquals(2, olderAt5.window.openBoundary.openWorkGroupSummary?.itemCount)
+
+        val tailAt6 = assertIs<AgentHistoryResult.Window>(
+            settledOps.history(root, AgentHistoryQuery.Window(WindowQuery.Tail(head6, newestLoaded = 4L, size = 16))),
+        )
+        assertEquals(0, tailAt6.window.openBoundary.openPendingCount)
+        assertEquals(3, tailAt6.window.openBoundary.openWorkGroupSummary?.itemCount)
+
+        val newerAt5 = assertIs<AgentHistoryResult.Window>(
+            settledOps.history(root, AgentHistoryQuery.Window(WindowQuery.Newer(head5, afterExclusive = 2L, size = 16))),
+        )
+        assertEquals(2, newerAt5.window.openBoundary.openPendingCount)
+        assertEquals(2, newerAt5.window.openBoundary.openWorkGroupSummary?.itemCount)
+
+        val aroundAt6 = assertIs<AgentHistoryResult.Window>(
+            settledOps.history(
+                root,
+                AgentHistoryQuery.Window(
+                    InitialWindow.Around(head6.revertClock, Target.ByRow(2L, 0, exactAnchor = true), olderSize = 8, newerSize = 8),
+                ),
+            ),
+        )
+        assertEquals(0, aroundAt6.window.openBoundary.openPendingCount)
+        assertEquals(3, aroundAt6.window.openBoundary.openWorkGroupSummary?.itemCount)
     }
 }

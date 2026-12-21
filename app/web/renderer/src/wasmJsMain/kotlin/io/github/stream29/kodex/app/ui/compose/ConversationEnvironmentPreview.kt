@@ -62,6 +62,7 @@ internal class MarkdownImageEnvironment(
     val read: suspend (EnvironmentFileLocation, FileReadCondition) -> EnvironmentFileRead,
     val open: (EnvironmentFileLocation) -> Unit,
     val refreshVisibleImages: Boolean,
+    val htmlBundleRootFor: (EnvironmentFileLocation) -> String? = { null },
 )
 
 internal fun markdownImageEnvironment(
@@ -71,12 +72,14 @@ internal fun markdownImageEnvironment(
     baseDirectory: String,
     open: (EnvironmentFileLocation) -> Unit,
     refreshVisibleImages: Boolean = false,
+    htmlBundleRootFor: (EnvironmentFileLocation) -> String? = { null },
 ): MarkdownImageEnvironment = MarkdownImageEnvironment(
     readerOwner = reader,
     resolve = { reference -> environments.resolveReference(defaultEnvironmentId, baseDirectory, reference) },
     read = { location, condition -> reader.read(location, condition = condition) },
     open = open,
     refreshVisibleImages = refreshVisibleImages,
+    htmlBundleRootFor = htmlBundleRootFor,
 )
 
 internal data class MarkdownRecordedImages(
@@ -202,6 +205,7 @@ internal fun WithEnvironmentConversationPreview(
                 baseDirectory = cwd.path,
                 open = { location -> openFromWorkspace(location, cwd.environmentId, cwd.path) },
                 refreshVisibleImages = true,
+                htmlBundleRootFor = { location -> cwd.path.takeIf { location.environmentId == cwd.environmentId } },
             )
         }
     }

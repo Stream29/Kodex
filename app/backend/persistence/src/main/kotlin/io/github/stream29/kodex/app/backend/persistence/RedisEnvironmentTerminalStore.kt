@@ -30,6 +30,7 @@ import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.redis.evalLuaScript
 import io.github.stream29.kodex.utils.shellclient.StdoutBufferHeadTailRetentionPercent
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import io.lettuce.core.KeyValue
 import io.lettuce.core.Limit
 import io.lettuce.core.Range
 import io.lettuce.core.ScanArgs
@@ -77,6 +78,98 @@ private const val TerminalFollowChunkBytes: Int = 16 * 1024
 private val TerminalOutboxJson: Json = Json {
     ignoreUnknownKeys = true
     explicitNulls = false
+}
+
+internal enum class TerminalMetaProjection(val fields: List<String>) {
+    Liveness(
+        listOf(
+            "status",
+            "environmentId",
+            "agentId",
+        ),
+    ),
+    Record(
+        listOf(
+            "ref",
+            "environmentId",
+            "agentId",
+            "name",
+            "command",
+            "cwd",
+            "shell",
+            "status",
+            "exitCode",
+            "totalByteCount",
+            "retainedStartOffset",
+            "createdAtMs",
+            "updatedAtMs",
+            "expiresAtMs",
+            "hardDeadlineMs",
+        ),
+    ),
+    ;
+
+    val encodedKeys: Array<ByteArray> = Array(fields.size) { fields[it].encodeToByteArray() }
+}
+
+internal fun decodeTerminalMeta(
+    fields: List<String>,
+    values: List<KeyValue<ByteArray, ByteArray>>,
+): Map<String, String> {
+    if (values.size != fields.size) return emptyMap()
+    return buildMap(fields.size) {
+        for (index in fields.indices) {
+            val entry = values[index]
+            if (entry.hasValue()) {
+                put(fields[index], entry.value.decodeToString())
+            }
+        }
+    }
+}
+
+internal fun isTerminalRunningMeta(
+    fields: Map<String, String>,
+    environmentId: EnvironmentId,
+    agentId: AgentId?,
+): Boolean {
+    if (fields["status"] != "running") return false
+    if (fields["environmentId"] != environmentId.value) return false
+    if (agentId != null && fields["agentId"] != agentId.value.toString()) return false
+    return true
+}
+
+internal fun parseTerminalMeta(
+    m: Map<String, String>,
+    resolveEnvironmentName: (String) -> String,
+): TerminalRecord? {
+    val ref = runCatching { EnvironmentTerminalRef(m["ref"] ?: return null) }.getOrNull() ?: return null
+    val envId = m["environmentId"] ?: return null
+    val command = m["command"] ?: ""
+    val lifecycle = when (m["status"]) {
+        "running" -> TerminalLifecycle.Running
+        "exited" -> TerminalLifecycle.Exited(m["exitCode"]?.toIntOrNull() ?: return null)
+        "killed" -> TerminalLifecycle.Killed
+        else -> return null
+    }
+    return TerminalRecord(
+        summary = EnvironmentTerminalSummary(
+            ref = ref,
+            environmentId = envId,
+            environmentName = resolveEnvironmentName(envId),
+            agentId = m["agentId"]?.toIntOrNull()?.let(::AgentId),
+            name = m["name"]?.takeIf { it.isNotEmpty() } ?: command,
+            command = command,
+            cwd = m["cwd"] ?: "~",
+            shell = m["shell"]?.takeIf { it.isNotEmpty() },
+            lifecycle = lifecycle,
+            createdAt = Instant.fromEpochMilliseconds(m["createdAtMs"]?.toLongOrNull() ?: 0L),
+            hardDeadlineAt = m["hardDeadlineMs"]?.toLongOrNull()?.let { Instant.fromEpochMilliseconds(it) },
+        ),
+        totalByteCount = m["totalByteCount"]?.toULongOrNull() ?: 0uL,
+        retainedStartOffset = m["retainedStartOffset"]?.toULongOrNull() ?: 0uL,
+        updatedAt = Instant.fromEpochMilliseconds(m["updatedAtMs"]?.toLongOrNull() ?: 0L),
+        storageExpireAt = Instant.fromEpochMilliseconds(m["expiresAtMs"]?.toLongOrNull() ?: return null),
+    )
 }
 
 /**
@@ -546,13 +639,11 @@ public class RedisEnvironmentTerminalStore(
         ref: EnvironmentTerminalRef,
         environmentId: EnvironmentId,
         agentId: AgentId?,
-    ): Boolean {
-        val fields = readMeta(ref)
-        if (fields["status"] != "running") return false
-        if (fields["environmentId"] != environmentId.value) return false
-        if (agentId != null && fields["agentId"] != agentId.value.toString()) return false
-        return true
-    }
+    ): Boolean = isTerminalRunningMeta(
+        fields = readMeta(ref, TerminalMetaProjection.Liveness),
+        environmentId = environmentId,
+        agentId = agentId,
+    )
 
     public suspend fun hasPendingExit(ref: EnvironmentTerminalRef): Boolean =
         conn().async().hexists(provenanceKey(), ref.value.encodeToByteArray()).awaitRedisCancellable() == true
@@ -709,14 +800,20 @@ public class RedisEnvironmentTerminalStore(
         )
     }
 
-    private suspend fun readMeta(ref: EnvironmentTerminalRef): Map<String, String> =
-        conn().async().hgetall(metaKey(ref)).awaitRedisCancellable().orEmpty().decodeFields()
+    private suspend fun readMeta(
+        ref: EnvironmentTerminalRef,
+        projection: TerminalMetaProjection,
+    ): Map<String, String> =
+        decodeTerminalMeta(
+            projection.fields,
+            conn().async().hmget(metaKey(ref), *projection.encodedKeys).awaitRedisCancellable().orEmpty(),
+        )
 
     override suspend fun get(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary? =
         getRecord(ref)?.summary
 
     override suspend fun getRecord(ref: EnvironmentTerminalRef): TerminalRecord? =
-        parseMeta(readMeta(ref))
+        parseMeta(readMeta(ref, TerminalMetaProjection.Record))
 
     override suspend fun getDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalDetails? =
         getRecord(ref)?.toDetails()
@@ -871,36 +968,10 @@ public class RedisEnvironmentTerminalStore(
     private fun Map<ByteArray, ByteArray>.decodeFields(): Map<String, String> =
         entries.associate { it.key.decodeToString() to it.value.decodeToString() }
 
-    private fun parseMeta(m: Map<String, String>, names: Map<String, String>? = null): TerminalRecord? {
-        val ref = runCatching { EnvironmentTerminalRef(m["ref"] ?: return null) }.getOrNull() ?: return null
-        val envId = m["environmentId"] ?: return null
-        val command = m["command"] ?: ""
-        val lifecycle = when (m["status"]) {
-            "running" -> TerminalLifecycle.Running
-            "exited" -> TerminalLifecycle.Exited(m["exitCode"]?.toIntOrNull() ?: return null)
-            "killed" -> TerminalLifecycle.Killed
-            else -> return null
+    private fun parseMeta(m: Map<String, String>, names: Map<String, String>? = null): TerminalRecord? =
+        parseTerminalMeta(m) { envId ->
+            if (names == null) environmentName(envId) else names[envId] ?: envId
         }
-        return TerminalRecord(
-            summary = EnvironmentTerminalSummary(
-                ref = ref,
-                environmentId = envId,
-                environmentName = if (names == null) environmentName(envId) else names[envId] ?: envId,
-                agentId = m["agentId"]?.toIntOrNull()?.let(::AgentId),
-                name = m["name"]?.takeIf { it.isNotEmpty() } ?: command,
-                command = command,
-                cwd = m["cwd"] ?: "~",
-                shell = m["shell"]?.takeIf { it.isNotEmpty() },
-                lifecycle = lifecycle,
-                createdAt = Instant.fromEpochMilliseconds(m["createdAtMs"]?.toLongOrNull() ?: 0L),
-                hardDeadlineAt = m["hardDeadlineMs"]?.toLongOrNull()?.let { Instant.fromEpochMilliseconds(it) },
-            ),
-            totalByteCount = m["totalByteCount"]?.toULongOrNull() ?: 0uL,
-            retainedStartOffset = m["retainedStartOffset"]?.toULongOrNull() ?: 0uL,
-            updatedAt = Instant.fromEpochMilliseconds(m["updatedAtMs"]?.toLongOrNull() ?: 0L),
-            storageExpireAt = Instant.fromEpochMilliseconds(m["expiresAtMs"]?.toLongOrNull() ?: return null),
-        )
-    }
 
     private companion object {
         private val LUA_PUBLISH_CHANGES = """

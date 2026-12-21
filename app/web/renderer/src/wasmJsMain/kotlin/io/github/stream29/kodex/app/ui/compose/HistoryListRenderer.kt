@@ -14,11 +14,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -39,6 +41,8 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.app.history.contract.*
 import io.github.stream29.kodex.app.history.contract.item.*
 import io.github.stream29.kodex.cli.history.*
@@ -430,6 +434,25 @@ private class ComposeHistoryListRenderer(
             ) { content() }
         }
     }
+    @Composable override fun StreamingWorkGroupHeading(
+        title: String, expanded: Boolean, onToggle: () -> Unit,
+    ) {
+        val colors = MaterialTheme.colorScheme
+        val disclosure = if (expanded) HistoryDisclosureState.Expanded else HistoryDisclosureState.Collapsed
+        CompactTextButton(
+            onToggle,
+            Modifier.fillMaxWidth().semantics {
+                contentDescription = "History group: $title"
+                stateDescription = disclosure.name
+            },
+            colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurfaceVariant),
+        ) {
+            HistoryDisclosureIndicator(disclosure, colors.onSurfaceVariant)
+            CompositionLocalProvider(LocalInsideGroupHeading provides true) {
+                Box(Modifier.weight(1f).padding(start = 4.dp)) { Heading(title, HistoryTextStyle.Dim) }
+            }
+        }
+    }
     @Composable override fun StreamingItem(
         model: AgentHistoryViewModel, generation: Long, item: HistoryStreamingItem,
         content: @Composable () -> Unit,
@@ -536,14 +559,21 @@ private class HistoryReadingPosition {
     var measuredAnchor: LazyListItemInfo? = null
 }
 
-private fun HistoryItemWindow.closestReadingPosition(key: Any): Int? {
-    val commitIndex = (key as? HistoryRowKey)?.commitIndex ?: return null
+internal fun HistoryItemWindow.closestReadingPosition(key: Any): Int? {
+    val rowKey = key as? HistoryRowKey ?: return null
+    val committedPos = if (rowKey.kind == HistoryRowKind.Committed && rowKey.commitIndex > 0L && rowKey.partIndex >= 0) {
+        HistoryPosition(rowKey.commitIndex, rowKey.partIndex)
+    } else null
+    if (committedPos != null) {
+        (0 until size).firstOrNull {
+            val item = peek(it)
+            item is WorkGroupHistoryItemViewModel && committedPos in item.positionRange
+        }?.let { return it }
+    }
     return (0 until size).firstOrNull {
-        val item = peek(it)
-        item is WorkGroupHistoryItemViewModel && commitIndex in item.indexRange
-    } ?: (0 until size).firstOrNull {
         val row = keyAt(it) as? HistoryRowKey
-        row != null && row.commitIndex <= commitIndex
+        row != null && (row.commitIndex < rowKey.commitIndex ||
+            (row.commitIndex == rowKey.commitIndex && row.partIndex <= rowKey.partIndex))
     } ?: (size - 1).takeIf { it >= 0 }
 }
 

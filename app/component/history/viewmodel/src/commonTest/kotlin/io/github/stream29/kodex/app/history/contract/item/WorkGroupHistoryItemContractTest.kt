@@ -2,16 +2,22 @@ package io.github.stream29.kodex.app.history.contract.item
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
+import io.github.stream29.kodex.agentstorage.contract.PositionSpan
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.app.history.contract.HistoryLiveTailState
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
+import io.github.stream29.kodex.app.history.contract.HistoryRowKind
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingKind
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingOutput
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingPart
-import io.github.stream29.kodex.app.history.contract.belongsToOpenWorkGroup
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingSegment
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingWorkGroupKey
+import io.github.stream29.kodex.app.history.contract.hasLeadingOpenWork
+import io.github.stream29.kodex.app.history.contract.projectSegments
 import io.github.stream29.kodex.openai.MessagePhase
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,8 +36,36 @@ val workGroupHistoryItemContractTest by testSuite {
         val keys = listOf(HistoryRowKey(index, 1), HistoryRowKey(index, 0))
         assertEquals(keys, WorkGroupHistoryItemState.Expanded(children, Duration.ZERO, keys).childKeys)
         assertFailsWith<IllegalArgumentException> { WorkGroupHistoryItemState.Expanded(children, Duration.ZERO, keys.reversed()) }
+        assertFailsWith<IllegalArgumentException> {
+            WorkGroupHistoryItemState.Expanded(
+                children,
+                Duration.ZERO,
+                listOf(HistoryRowKey.sealedWorkGroup(HistoryPosition(index, 1)), HistoryRowKey(index, 0)),
+            )
+        }
         assertFailsWith<IllegalArgumentException> { WorkGroupHistoryItemState.Expanded(children, Duration.ZERO) }
         assertFailsWith<IllegalArgumentException> { ReasoningHistoryItemViewModel(0L, Duration.ZERO) }
+
+        val posA = HistoryPosition(238L, 0)
+        val posB = HistoryPosition(238L, 2)
+        val committedB = HistoryRowKey(238L, 2)
+        val sealedA = HistoryRowKey.sealedWorkGroup(posA)
+        val sealedB = HistoryRowKey.sealedWorkGroup(posB)
+        val openNull = HistoryRowKey.openWorkGroup(null)
+        val openAfterB = HistoryRowKey.openWorkGroup(posB)
+        assertEquals(HistoryRowKind.Committed, committedB.kind)
+        assertEquals(HistoryRowKind.SealedWorkGroup, sealedB.kind)
+        assertEquals(HistoryRowKind.OpenWorkGroup, openAfterB.kind)
+        assertEquals(5, setOf(committedB, sealedA, sealedB, openNull, openAfterB).size)
+
+        val stubGroup = object : WorkGroupHistoryItemViewModel {
+            override val indexRange = 5L..8L
+            override val itemCount = 1
+            override val state = MutableStateFlow<WorkGroupHistoryItemState>(WorkGroupHistoryItemState.Collapsed(Duration.ZERO))
+            override fun expand() = Unit
+            override fun collapse() = Unit
+        }
+        assertEquals(PositionSpan.ofCommits(5L, 8L), stubGroup.positionRange)
     }
 
     test("expandedStateAcceptsAnyNonEmptyNewestFirstChildren") {
@@ -124,7 +158,7 @@ val workGroupHistoryItemContractTest by testSuite {
         assertFailsWith<IllegalArgumentException> { ProgressNoteHistoryItemState.Expanded(listOf(note)) }
     }
 
-    test("live tail state and open work group streaming ownership enforce three-level bounds") {
+    test("live tail state and segmented streaming projection separate leading work, top-level messages, and post-message work") {
         assertEquals(HistoryLiveTailState(visible = true, depth = 0), HistoryLiveTailState.Unowned)
         assertEquals(1, HistoryLiveTailState(visible = false, depth = 1).depth)
         assertEquals(2, HistoryLiveTailState(visible = false, depth = 2).depth)
@@ -134,49 +168,114 @@ val workGroupHistoryItemContractTest by testSuite {
 
         val events = MutableSharedFlow<AgentStreamEvent>()
         val stream = TurnStream(RevertClock(0), TurnClock(1), "flow-1", 0L)
-        assertTrue(HistoryStreamingItem.Started.belongsToOpenWorkGroup())
-        assertTrue(HistoryStreamingItem.Compacting.belongsToOpenWorkGroup())
-        assertTrue(
-            HistoryStreamingItem.Output(
-                HistoryStreamingKind.Reasoning,
-                events,
-                HistoryStreamingOutput(stream, listOf(HistoryStreamingPart.Reasoning(0u, "think"))),
-            ).belongsToOpenWorkGroup(),
+        fun typed(kind: HistoryStreamingKind, vararg parts: HistoryStreamingPart) =
+            HistoryStreamingItem.Output(kind, events, HistoryStreamingOutput(stream, parts.toList()))
+
+        // Segment invariants reject invalid constructions.
+        assertFailsWith<IllegalArgumentException> {
+            HistoryStreamingSegment.LeadingStatus(typed(HistoryStreamingKind.Reasoning))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            HistoryStreamingSegment.Work(
+                listOf(HistoryStreamingPart.Message(0u, MessagePhase.Commentary, "msg")),
+                afterMessagePartIndex = null,
+            )
+        }
+
+        // Started and Compacting are LeadingStatus with hasLeadingOpenWork = true.
+        assertEquals(listOf(HistoryStreamingSegment.LeadingStatus(HistoryStreamingItem.Started)), HistoryStreamingItem.Started.projectSegments())
+        assertTrue(HistoryStreamingItem.Started.hasLeadingOpenWork())
+        assertEquals(listOf(HistoryStreamingSegment.LeadingStatus(HistoryStreamingItem.Compacting)), HistoryStreamingItem.Compacting.projectSegments())
+        assertTrue(HistoryStreamingItem.Compacting.hasLeadingOpenWork())
+
+        // Empty typed output projects to no segments.
+        val emptyTyped = typed(HistoryStreamingKind.Unknown)
+        assertEquals(emptyList(), emptyTyped.projectSegments())
+        assertFalse(emptyTyped.hasLeadingOpenWork())
+
+        // Pure Commentary, pure FinalAnswer, and Commentary -> FinalAnswer are top-level messages with hasLeadingOpenWork = false.
+        val commentary = HistoryStreamingPart.Message(0u, MessagePhase.Commentary, "step")
+        val finalAnswer = HistoryStreamingPart.Message(0u, MessagePhase.FinalAnswer, "done")
+        val pureCommentary = typed(HistoryStreamingKind.Message, commentary)
+        assertEquals(listOf(HistoryStreamingSegment.Message(commentary, showHeading = true)), pureCommentary.projectSegments())
+        assertFalse(pureCommentary.hasLeadingOpenWork())
+
+        val pureFinal = typed(HistoryStreamingKind.Message, finalAnswer)
+        assertEquals(listOf(HistoryStreamingSegment.Message(finalAnswer, showHeading = true)), pureFinal.projectSegments())
+        assertFalse(pureFinal.hasLeadingOpenWork())
+
+        val secondFinal = HistoryStreamingPart.Message(1u, MessagePhase.FinalAnswer, "done")
+        val consecutiveMessages = typed(HistoryStreamingKind.Message, commentary, secondFinal)
+        assertEquals(
+            listOf(
+                HistoryStreamingSegment.Message(commentary, showHeading = true),
+                HistoryStreamingSegment.Message(secondFinal, showHeading = false),
+            ),
+            consecutiveMessages.projectSegments(),
         )
-        assertTrue(
-            HistoryStreamingItem.Output(
-                HistoryStreamingKind.ToolCall,
-                events,
-                HistoryStreamingOutput(stream, listOf(HistoryStreamingPart.ToolCall(0u, "c1", "run", "{}"))),
-            ).belongsToOpenWorkGroup(),
+        assertFalse(consecutiveMessages.hasLeadingOpenWork())
+
+        // Commentary -> Reasoning has no leading open work; trailing reasoning starts after part 0.
+        val trailingReason = HistoryStreamingPart.Reasoning(1u, "after commentary")
+        val commentaryThenWork = typed(HistoryStreamingKind.Reasoning, commentary, trailingReason)
+        assertEquals(
+            listOf(
+                HistoryStreamingSegment.Message(commentary, showHeading = true),
+                HistoryStreamingSegment.Work(listOf(trailingReason), afterMessagePartIndex = 0u),
+            ),
+            commentaryThenWork.projectSegments(),
         )
-        assertTrue(
-            HistoryStreamingItem.Output(
-                HistoryStreamingKind.Message,
-                events,
-                HistoryStreamingOutput(stream, listOf(HistoryStreamingPart.Message(0u, MessagePhase.Commentary, "step"))),
-            ).belongsToOpenWorkGroup(),
+        assertFalse(commentaryThenWork.hasLeadingOpenWork())
+
+        // Contiguous leading work + Commentary + post-message work + Final (even if input parts are unsorted).
+        val r1 = HistoryStreamingPart.Reasoning(0u, "think-1")
+        val t1 = HistoryStreamingPart.ToolCall(1u, "c1", "run", "{}")
+        val c1 = HistoryStreamingPart.Message(2u, MessagePhase.Commentary, "progress")
+        val r2 = HistoryStreamingPart.Reasoning(3u, "think-2")
+        val f1 = HistoryStreamingPart.Message(4u, MessagePhase.FinalAnswer, "final")
+        val multiSegment = typed(HistoryStreamingKind.Message, f1, r1, r2, t1, c1)
+        assertEquals(
+            listOf(
+                HistoryStreamingSegment.Work(listOf(r1, t1), afterMessagePartIndex = null),
+                HistoryStreamingSegment.Message(c1, showHeading = true),
+                HistoryStreamingSegment.Work(listOf(r2), afterMessagePartIndex = 2u),
+                HistoryStreamingSegment.Message(f1, showHeading = true),
+            ),
+            multiSegment.projectSegments(),
         )
-        assertFalse(
-            HistoryStreamingItem.Output(
-                HistoryStreamingKind.Message,
-                events,
-                HistoryStreamingOutput(stream, listOf(HistoryStreamingPart.Message(0u, MessagePhase.FinalAnswer, "done"))),
-            ).belongsToOpenWorkGroup(),
+        assertTrue(multiSegment.hasLeadingOpenWork())
+
+        // Reverse case: Reasoning -> Final still has leading open work before the top-level Final message.
+        val rOnly = HistoryStreamingPart.Reasoning(0u, "think")
+        val fOnly = HistoryStreamingPart.Message(1u, MessagePhase.FinalAnswer, "done")
+        val reasoningThenFinal = typed(HistoryStreamingKind.Message, rOnly, fOnly)
+        assertEquals(
+            listOf(
+                HistoryStreamingSegment.Work(listOf(rOnly), afterMessagePartIndex = null),
+                HistoryStreamingSegment.Message(fOnly, showHeading = true),
+            ),
+            reasoningThenFinal.projectSegments(),
         )
-        assertFalse(
-            HistoryStreamingItem.Output(
-                HistoryStreamingKind.Message,
-                events,
-                HistoryStreamingOutput(
-                    stream,
-                    listOf(
-                        HistoryStreamingPart.Reasoning(0u, "think"),
-                        HistoryStreamingPart.Message(1u, MessagePhase.FinalAnswer, "done"),
-                    ),
-                ),
-            ).belongsToOpenWorkGroup(),
+        assertTrue(reasoningThenFinal.hasLeadingOpenWork())
+
+        // Legacy untyped outputs map non-message streams to leading work and message streams to top-level messages.
+        val legacyWork = HistoryStreamingItem.Output(HistoryStreamingKind.Reasoning, events, typed = null)
+        assertEquals(listOf(HistoryStreamingSegment.Work(emptyList(), afterMessagePartIndex = null)), legacyWork.projectSegments())
+        assertTrue(legacyWork.hasLeadingOpenWork())
+
+        val legacyMessage = HistoryStreamingItem.Output(HistoryStreamingKind.Message, events, typed = null)
+        assertEquals(listOf(HistoryStreamingSegment.Message(part = null, showHeading = true)), legacyMessage.projectSegments())
+        assertFalse(legacyMessage.hasLeadingOpenWork())
+
+        // HistoryStreamingWorkGroupKey distinguishes generation, stream identity, and message boundary.
+        val stream2 = TurnStream(RevertClock(0), TurnClock(1), "flow-2", 0L)
+        val keys = setOf(
+            HistoryStreamingWorkGroupKey(0L, stream, null),
+            HistoryStreamingWorkGroupKey(0L, stream, 2u),
+            HistoryStreamingWorkGroupKey(1L, stream, null),
+            HistoryStreamingWorkGroupKey(0L, stream2, null),
         )
+        assertEquals(4, keys.size)
     }
 }
 

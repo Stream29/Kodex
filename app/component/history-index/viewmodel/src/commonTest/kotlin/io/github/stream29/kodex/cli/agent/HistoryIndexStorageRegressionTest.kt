@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
@@ -264,6 +265,75 @@ val historyIndexProjectionTest by testSuite {
                         windowAfterOpenJump.keyAt(it) == HistoryRowKey(openWork1, 0)
                     })
                     historyModel.acknowledgeScrollEffect(openEffect)
+                }
+            }
+        } finally {
+            indexModel.close()
+            historyModel.close()
+            historyScope.cancelAndJoin()
+            scope.cancelAndJoin()
+        }
+    }
+
+    test("checking out a same-commit sealed progress note between two anchors expands only the right anchor work group") {
+        val storage = HistoryTestStorage(testIndexSettings("same-commit-note-jump"))
+        val work = StableWebSearchCall(ResponseItem.WebSearchCall(status = "completed"))
+        val commentaryA = AssistantMessage.Commentary(listOf(ContentItem.OutputText("A")))
+        val commentaryB = AssistantMessage.Commentary(listOf(ContentItem.OutputText("B")))
+        val u1 = storage.commit(StableUserMessage(listOf(ContentItem.InputText("u1"))))
+        val batch = storage.commit(
+            listOf(
+                work,
+                commentaryA,
+                IndexEvent.NoSteer.ProgressNote("between A and B"),
+                work,
+                commentaryB,
+            ),
+        )
+
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val historyScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val historyModel = createAgentHistoryViewModel(
+            AgentHistorySource(storage.projection),
+            historyScope,
+            MutableStateFlow(false),
+        )
+        val indexModel = createHistoryIndexViewModel(
+            object : HistoryIndexDependencies {
+                override val projection = storage.projection
+                override fun requestScrollToStorageIndex(index: Long) = historyModel.requestScrollToStorageIndex(index)
+                override fun requestScrollToStorageRow(index: Long, partIndex: Int) =
+                    historyModel.requestScrollToRow(HistoryRowKey(index, partIndex))
+            },
+            scope,
+        )
+        try {
+            withContext(Dispatchers.Default) {
+                withTimeout(5.seconds) {
+                    historyModel.loadState.first { it == AgentHistoryLoadState.Ready }
+                    val indexWindow = indexModel.awaitIndexes(listOf(u1, batch))
+                    val batchEntries = indexWindow.entriesAt(batch)
+                    assertEquals(listOf(1, 2, 4), batchEntries.map { it.partIndex })
+                    assertEquals(HistoryIndexEntryKind.ProgressNote, batchEntries[1].kind)
+
+                    assertTrue(indexModel.checkOut(indexWindow.generation, batch, 2))
+                    val effect = assertNotNull(historyModel.pendingScrollEffect.first { it != null })
+                    val target = assertIs<ProgressNoteHistoryItemViewModel>(
+                        assertIs<HistoryScrollTarget.Item>(effect.target).item,
+                    )
+                    assertEquals(HistoryRowKey(batch, 2), target.rowKey)
+                    assertIs<ProgressNoteHistoryItemState.Collapsed>(target.state.value)
+                    val window = historyModel.historyItems.value
+                    val keys = List(window.size) { window.keyAt(it) as HistoryRowKey }
+                    val notePos = keys.indexOf(HistoryRowKey(batch, 2))
+                    assertTrue(notePos >= 0)
+                    assertEquals(1, window.nestingDepthAt(notePos))
+                    // Left anchor A's work group (batch:0) stays collapsed; inner work (batch:3) stays collapsed.
+                    assertFalse(HistoryRowKey(batch, 0) in keys)
+                    assertFalse(HistoryRowKey(batch, 3) in keys)
+                    assertTrue(HistoryRowKey.sealedWorkGroup(HistoryPosition(batch, 1)) in keys)
+                    assertTrue(HistoryRowKey.sealedWorkGroup(HistoryPosition(batch, 4)) in keys)
+                    historyModel.acknowledgeScrollEffect(effect)
                 }
             }
         } finally {

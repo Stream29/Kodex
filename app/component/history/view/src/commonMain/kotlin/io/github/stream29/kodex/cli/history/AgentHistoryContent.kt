@@ -17,6 +17,7 @@ public actual fun AgentHistoryContent(
     val pendingTools = model.pendingTools.collectAsState().value
     val pendingFailure = model.pendingToolsFailure?.collectAsState()?.value
     val streaming = if (frame != null) frame.streaming else model.streamingItem.collectAsState().value
+    val collapsedStreamingWorkGroups = model.collapsedStreamingWorkGroups?.collectAsState()?.value ?: emptySet()
     val follows = model.followsLatest.collectAsState().value
     val effect = model.pendingScrollEffect.collectAsState().value
     // The live tail belongs after the newest committed item, not before a bounded
@@ -25,15 +26,21 @@ public actual fun AgentHistoryContent(
     val tailState = if (showLiveTail) window.liveTailState else HistoryLiveTailState.Unowned
     val hideOwnedLiveTail = !tailState.visible
     val liveTailDepth = if (tailState.visible) tailState.depth else 0
-    val ownedStream = streaming?.belongsToOpenWorkGroup() == true
-    val visibleStreaming = streaming.takeIf { showLiveTail && !(hideOwnedLiveTail && ownedStream) }
+    val visibleStreamingRows = projectVisibleStreamingRows(
+        generation = window.generation,
+        streaming = streaming,
+        showLiveTail = showLiveTail,
+        tailState = tailState,
+        collapsedWorkGroups = collapsedStreamingWorkGroups,
+    )
     val pending = if (showLiveTail && !hideOwnedLiveTail) pendingTools.asReversed() else emptyList()
     val visiblePendingFailure = pendingFailure.takeIf { showLiveTail }
     val pendingFailureKey = visiblePendingFailure?.let {
         HistoryMarkerKey(window.generation, HistoryMarker.PendingFailure)
     }
-    val prefix = pending.size + (if (visibleStreaming == null) 0 else 1) +
-        (if (pendingFailureKey == null) 0 else 1)
+    val prefix = visibleStreamingRows.size +
+        (if (pendingFailureKey == null) 0 else 1) +
+        pending.size
     val marker = when (load) {
         AgentHistoryLoadState.Initializing -> HistoryMarker.Loading
         is AgentHistoryLoadState.Failed -> HistoryMarker.Failure
@@ -41,17 +48,26 @@ public actual fun AgentHistoryContent(
         else -> null
     }
     val markerKey = marker?.let { HistoryMarkerKey(window.generation, it) }
-    val latestKey = visibleStreaming?.historyIdentity()
+    val latestKey = visibleStreamingRows.firstOrNull()?.key
         ?: pendingFailureKey
         ?: pending.firstOrNull()?.let { PendingHistoryKey(window.generation, it.historyIdentity(0)) }
         ?: window.takeIf { it.size > 0 }?.peek(0)
         ?: markerKey
     renderer.List(model, window, follows, effect, prefix, latestKey) { list ->
-        visibleStreaming?.let { output ->
-            list.Row(output.historyIdentity(), output.historyContentType()) {
-                renderer.NestedRow(if (ownedStream) liveTailDepth else 0) {
-                    renderer.StreamingItem(model, window.generation, output) {
-                        HistoryStreamingContent(output, renderer) { renderer.streamingContentChanged(model) }
+        visibleStreamingRows.forEach { row ->
+            list.Row(row.key, row.contentType) {
+                when (row) {
+                    is ProjectedStreamingRow.WorkGroupHeading -> renderer.StreamingWorkGroupHeading(
+                        title = row.title,
+                        expanded = row.expanded,
+                        onToggle = { model.setStreamingWorkGroupCollapsed(row.groupKey, collapsed = row.expanded) },
+                    )
+                    is ProjectedStreamingRow.Segment -> renderer.NestedRow(row.depth) {
+                        renderer.StreamingItem(model, window.generation, row.item) {
+                            HistoryStreamingSegmentContent(row.segment, row.item, renderer) {
+                                renderer.streamingContentChanged(model)
+                            }
+                        }
                     }
                 }
             }
@@ -88,7 +104,7 @@ public actual fun AgentHistoryContent(
             is AgentHistoryLoadState.Failed -> list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
                 renderer.Marker("History error: ${load.message}", true, model::retry)
             }
-            AgentHistoryLoadState.Ready -> if (visibleStreaming == null && pending.isEmpty() && visiblePendingFailure == null &&
+            AgentHistoryLoadState.Ready -> if (visibleStreamingRows.isEmpty() && pending.isEmpty() && visiblePendingFailure == null &&
                 marker == HistoryMarker.Empty
             ) {
                 list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
@@ -97,6 +113,147 @@ public actual fun AgentHistoryContent(
             }
         }
     }
+}
+
+internal sealed interface ProjectedStreamingRow {
+    val key: Any
+    val contentType: Any
+    val depth: Int
+
+    data class WorkGroupHeading(
+        override val key: Any,
+        val groupKey: HistoryStreamingWorkGroupKey,
+        val title: String,
+        val expanded: Boolean,
+    ) : ProjectedStreamingRow {
+        override val contentType: Any = HistoryContentType.StreamingWorkGroupHeading
+        override val depth: Int = 0
+    }
+
+    data class Segment(
+        override val key: Any,
+        override val contentType: Any,
+        override val depth: Int,
+        val segment: HistoryStreamingSegment,
+        val item: HistoryStreamingItem,
+    ) : ProjectedStreamingRow
+}
+
+/** Projects newest-first visible rows for reverse-layout lists without fabricating committed work groups. */
+internal fun projectVisibleStreamingRows(
+    generation: Long,
+    streaming: HistoryStreamingItem?,
+    showLiveTail: Boolean,
+    tailState: HistoryLiveTailState,
+    collapsedWorkGroups: Set<HistoryStreamingWorkGroupKey>,
+): List<ProjectedStreamingRow> {
+    if (!showLiveTail || streaming == null) return emptyList()
+    val segments = streaming.projectSegments()
+    if (segments.isEmpty()) return emptyList()
+    return buildList {
+        for (segment in segments.asReversed()) {
+            when (segment) {
+                is HistoryStreamingSegment.LeadingStatus -> {
+                    if (tailState.visible) {
+                        add(
+                            ProjectedStreamingRow.Segment(
+                                key = StreamingStatusRowKey(generation, segment.item),
+                                contentType = HistoryContentType.StreamingStatus,
+                                depth = tailState.depth,
+                                segment = segment,
+                                item = segment.item,
+                            ),
+                        )
+                    }
+                }
+                is HistoryStreamingSegment.Work -> {
+                    val output = streaming as HistoryStreamingItem.Output
+                    val streamIdentity = output.streamingRowIdentity()
+                    val segmentOutput = output.forWorkSegment(segment)
+                    val groupKey = HistoryStreamingWorkGroupKey(generation, streamIdentity, segment.afterMessagePartIndex)
+                    val attachesToCommittedOpenGroup = segment.afterMessagePartIndex == null && tailState.depth > 0
+                    if (attachesToCommittedOpenGroup) {
+                        if (tailState.visible) {
+                            add(
+                                ProjectedStreamingRow.Segment(
+                                    key = StreamingWorkSegmentRowKey(groupKey),
+                                    contentType = segmentOutput.historyContentType(),
+                                    depth = tailState.depth,
+                                    segment = segment,
+                                    item = segmentOutput,
+                                ),
+                            )
+                        }
+                    } else {
+                        val expanded = groupKey !in collapsedWorkGroups
+                        if (expanded) {
+                            add(
+                                ProjectedStreamingRow.Segment(
+                                    key = StreamingWorkSegmentRowKey(groupKey),
+                                    contentType = segmentOutput.historyContentType(),
+                                    depth = 1,
+                                    segment = segment,
+                                    item = segmentOutput,
+                                ),
+                            )
+                        }
+                        add(
+                            ProjectedStreamingRow.WorkGroupHeading(
+                                key = StreamingWorkGroupHeadingRowKey(groupKey),
+                                groupKey = groupKey,
+                                title = workGroupTitle(segment.parts.size.coerceAtLeast(1)),
+                                expanded = expanded,
+                            ),
+                        )
+                    }
+                }
+                is HistoryStreamingSegment.Message -> {
+                    val output = streaming as HistoryStreamingItem.Output
+                    val streamIdentity = output.streamingRowIdentity()
+                    val segmentOutput = output.forMessageSegment(segment)
+                    add(
+                        ProjectedStreamingRow.Segment(
+                            key = StreamingMessageRowKey(generation, streamIdentity, segment.part?.partIndex),
+                            contentType = HistoryContentType.StreamingMessage,
+                            depth = 0,
+                            segment = segment,
+                            item = segmentOutput,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun HistoryStreamingItem.Output.streamingRowIdentity(): Any = typed?.stream ?: events
+
+private fun HistoryStreamingItem.Output.forWorkSegment(
+    segment: HistoryStreamingSegment.Work,
+): HistoryStreamingItem.Output {
+    val currentTyped = typed ?: return this
+    val segmentKind = when (segment.parts.lastOrNull()) {
+        is HistoryStreamingPart.Reasoning -> HistoryStreamingKind.Reasoning
+        is HistoryStreamingPart.ToolCall -> HistoryStreamingKind.ToolCall
+        else -> HistoryStreamingKind.Unknown
+    }
+    return HistoryStreamingItem.Output(
+        kind = segmentKind,
+        events = events,
+        typed = currentTyped.copy(parts = segment.parts),
+    )
+}
+
+private fun HistoryStreamingItem.Output.forMessageSegment(
+    segment: HistoryStreamingSegment.Message,
+): HistoryStreamingItem.Output {
+    val part = segment.part ?: return this
+    val currentTyped = typed ?: return this
+    return HistoryStreamingItem.Output(
+        kind = HistoryStreamingKind.Message,
+        events = events,
+        typed = currentTyped.copy(parts = listOf(part)),
+    )
 }
 
 private fun HistoryItemViewModel.historyContentType(): HistoryContentType = when (this) {
@@ -123,12 +280,6 @@ private fun PendingRecord.historyIdentity(position: Int): String = when (this) {
     is PendingAcpToolCall -> "acp:$toolCallId"
 }
 
-private fun HistoryStreamingItem.historyIdentity(): Any = when (this) {
-    HistoryStreamingItem.Started -> StreamingStartedHistoryKey
-    is HistoryStreamingItem.Output -> typed?.stream ?: StreamingHistoryKey(events)
-    HistoryStreamingItem.Compacting -> CompactingHistoryKey
-}
-
 private fun HistoryStreamingItem.historyContentType(): HistoryContentType = when (this) {
     HistoryStreamingItem.Started, HistoryStreamingItem.Compacting -> HistoryContentType.StreamingStatus
     is HistoryStreamingItem.Output -> when (kind) {
@@ -139,15 +290,13 @@ private fun HistoryStreamingItem.historyContentType(): HistoryContentType = when
 }
 
 private data class PendingHistoryKey(val generation: Long, val identity: String)
-private class StreamingHistoryKey(private val events: Any) {
-    override fun equals(other: Any?): Boolean = other is StreamingHistoryKey && other.events === events
-    override fun hashCode(): Int = 0
-}
+private data class StreamingStatusRowKey(val generation: Long, val item: HistoryStreamingItem)
+private data class StreamingWorkGroupHeadingRowKey(val groupKey: HistoryStreamingWorkGroupKey)
+private data class StreamingWorkSegmentRowKey(val groupKey: HistoryStreamingWorkGroupKey)
+private data class StreamingMessageRowKey(val generation: Long, val streamIdentity: Any, val partIndex: UInt?)
 private data class HistoryMarkerKey(val generation: Long, val marker: HistoryMarker)
-private data object StreamingStartedHistoryKey
-private data object CompactingHistoryKey
 private enum class HistoryMarker { Loading, Failure, PendingFailure, Empty }
 private enum class HistoryContentType {
-    StreamingStatus, StreamingMessage, StreamingReasoning, StreamingTool, Message, Reasoning,
+    StreamingStatus, StreamingWorkGroupHeading, StreamingMessage, StreamingReasoning, StreamingTool, Message, Reasoning,
     CompletedTool, PendingTool, Patch, Context, TurnStatus, WorkGroup, ProgressNote, Marker,
 }

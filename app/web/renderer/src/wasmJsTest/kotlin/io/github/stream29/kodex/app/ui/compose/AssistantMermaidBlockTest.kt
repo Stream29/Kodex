@@ -390,7 +390,7 @@ val assistantMermaidBlockTest by testSuite {
                 val cache = MermaidCache(this) { _, _, _ ->
                     MermaidPng(ImageBitmap(12, 12), 120f, 60f, simplifiedFlag)
                 }
-                val viewer = EnlargedMermaid(originalSource, FocusRequester(), null)
+                val viewer = EnlargedMermaid(originalSource, FocusRequester(), EnlargedPreviewOrigin.Conversation(GraphicalRootOwnerKey(Any())))
                 try {
                     withWasmScene(
                         content = {

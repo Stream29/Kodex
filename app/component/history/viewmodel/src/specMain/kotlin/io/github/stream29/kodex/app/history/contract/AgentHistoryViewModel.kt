@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.history.contract
 
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.contract.ChildKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -17,10 +18,33 @@ import kotlin.time.Duration
 /** Default revert/fork capability flow used by callers and fakes that do not gate on runner kind. */
 public expect fun defaultHistoryCanRevertAndForkState(): StateFlow<Boolean>
 
-/** Stable committed-row identity within a history generation. Part -1 denotes a virtual Work Group. */
-public data class HistoryRowKey(public val commitIndex: Long, public val partIndex: Int)
+/** Structural kind of a projected history row key within a history generation. */
+public enum class HistoryRowKind {
+    Committed,
+    SealedWorkGroup,
+    OpenWorkGroup,
+}
 
-/** Ownership, visibility, and nesting depth of live tail rows (pending tools and non-final streaming) at the newest edge. */
+/** Stable projected-row identity within a history generation. */
+public data class HistoryRowKey(
+    public val commitIndex: Long,
+    public val partIndex: Int,
+    public val kind: HistoryRowKind = HistoryRowKind.Committed,
+) {
+    public companion object {
+        public fun sealedWorkGroup(anchor: HistoryPosition): HistoryRowKey =
+            HistoryRowKey(anchor.commitIndex, anchor.partIndex, HistoryRowKind.SealedWorkGroup)
+
+        public fun openWorkGroup(sealedThrough: HistoryPosition?): HistoryRowKey =
+            HistoryRowKey(
+                sealedThrough?.commitIndex ?: 0L,
+                sealedThrough?.partIndex ?: 0,
+                HistoryRowKind.OpenWorkGroup,
+            )
+    }
+}
+
+/** Ownership, visibility, and nesting depth of live tail rows (pending tools and leading streaming work/status) at the newest edge. */
 public data class HistoryLiveTailState(
     /** Whether live tail rows owned by the open work group or progress note are visible (false when hidden by collapse). */
     public val visible: Boolean = true,
@@ -166,8 +190,65 @@ public sealed interface HistoryStreamingItem {
     public data object Compacting : HistoryStreamingItem
 }
 
-/** Whether this stream belongs inside the open work group or progress note rather than to a top-level final reply. */
-public expect fun HistoryStreamingItem.belongsToOpenWorkGroup(): Boolean
+/**
+ * Generation- and stream-scoped identity of one standalone transient work group projected from a live stream.
+ *
+ * [afterMessagePartIndex] is `null` for a leading work segment (standalone only when no committed open work group
+ * exists), or the `partIndex` of the immediately preceding streaming `Message` part.
+ */
+public data class HistoryStreamingWorkGroupKey(
+    public val generation: Long,
+    public val streamIdentity: Any,
+    public val afterMessagePartIndex: UInt?,
+)
+
+/** One ordered presentation segment projected from a live [HistoryStreamingItem] in ascending `partIndex` order. */
+public sealed interface HistoryStreamingSegment {
+    /** Leading status indicator (`Started` or `Compacting`). */
+    public data class LeadingStatus(
+        public val item: HistoryStreamingItem,
+    ) : HistoryStreamingSegment {
+        init {
+            require(item is HistoryStreamingItem.Started || item is HistoryStreamingItem.Compacting) {
+                "LeadingStatus segment requires Started or Compacting, was $item."
+            }
+        }
+    }
+
+    /**
+     * Contiguous work parts (`Reasoning` / `ToolCall`), or empty for a legacy non-message stream.
+     *
+     * When [afterMessagePartIndex] is `null` and a committed open work group exists (`liveTailState.depth > 0`),
+     * this segment continues that open group; otherwise it forms a standalone transient work group.
+     */
+    public data class Work(
+        public val parts: List<HistoryStreamingPart>,
+        public val afterMessagePartIndex: UInt?,
+    ) : HistoryStreamingSegment {
+        init {
+            require(parts.all { it !is HistoryStreamingPart.Message }) {
+                "Streaming work segment must not contain message parts."
+            }
+        }
+    }
+
+    /**
+     * Top-level assistant message segment (`Commentary` or `FinalAnswer`), always rendered at depth 0.
+     *
+     * [part] is `null` only for legacy untyped message streams; [showHeading] is `true` iff the immediately
+     * preceding part was not a `Message`.
+     */
+    public data class Message(
+        public val part: HistoryStreamingPart.Message?,
+        public val showHeading: Boolean,
+    ) : HistoryStreamingSegment
+}
+
+/** Projects this live stream into ordered segments separating leading/post-message work from top-level messages. */
+public expect fun HistoryStreamingItem.projectSegments(): List<HistoryStreamingSegment>
+
+/** Whether this live stream starts with work or status that can attach to an existing committed open work group or progress note. */
+public expect fun HistoryStreamingItem.hasLeadingOpenWork(): Boolean
 
 /** Complete accumulated parts of one flow, in part-index order. */
 public data class HistoryStreamingOutput(public val stream: TurnStream, public val parts: List<HistoryStreamingPart>)
@@ -245,6 +326,10 @@ public interface AgentHistoryViewModel : AutoCloseable {
     /** Live disclosure intent, scoped to one history generation. */
     public val pendingAcpExpansion: StateFlow<Set<String>>? get() = null
     public fun setPendingAcpExpanded(generation: Long, toolCallId: String, expanded: Boolean): Unit {}
+    /** Generation- and stream-scoped manual collapse state for standalone transient streaming work groups. */
+    public val collapsedStreamingWorkGroups: StateFlow<Set<HistoryStreamingWorkGroupKey>>? get() = null
+    /** Updates manual collapse state for one standalone streaming work group while its generation and stream stay active. */
+    public fun setStreamingWorkGroupCollapsed(key: HistoryStreamingWorkGroupKey, collapsed: Boolean): Unit {}
     /** Atomically published materialized history items. */
     public val historyItems: StateFlow<HistoryItemWindow>
 

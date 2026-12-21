@@ -14,7 +14,9 @@ import androidx.compose.ui.semantics.getAllSemanticsNodes
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.Density
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.contract.PositionSpan
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
@@ -209,7 +211,7 @@ val historyMessageTodoTest by testSuite {
         )
         val projectedWindow = ProjectedTestWindow(
             items = listOf(child, note, group),
-            keys = listOf(HistoryRowKey(3L, 0), HistoryRowKey(2L, 0), HistoryRowKey(2L, -1)),
+            keys = listOf(HistoryRowKey(3L, 0), HistoryRowKey(2L, 0), HistoryRowKey.sealedWorkGroup(HistoryPosition(4L, 0))),
             depths = listOf(2, 1, 0),
         )
         val model = FakeHistoryModel(projectedWindow)
@@ -231,6 +233,37 @@ val historyMessageTodoTest by testSuite {
         assertEquals(24f, groupLeft)
         assertEquals(40f, noteLeft)
         assertEquals(56f, childLeft)
+    }
+
+    test("closestReadingPosition matches exact within-commit work group by positionRange and falls back by partIndex") {
+        val groupB = fakeWorkGroup(
+            itemCount = 1,
+            progressNoteCount = 0,
+            state = WorkGroupHistoryItemState.Collapsed(1.seconds),
+            positionRange = PositionSpan(HistoryPosition(238L, 2), HistoryPosition(238L, 2)),
+        )
+        val groupA = fakeWorkGroup(
+            itemCount = 1,
+            progressNoteCount = 0,
+            state = WorkGroupHistoryItemState.Collapsed(1.seconds),
+            positionRange = PositionSpan(HistoryPosition(238L, 0), HistoryPosition(238L, 0)),
+        )
+        val msgB = ReasoningHistoryItemViewModel(238L, Duration.ZERO, "B")
+        val msgA = ReasoningHistoryItemViewModel(238L, Duration.ZERO, "A")
+        val window = ProjectedTestWindow(
+            items = listOf(msgB, groupB, msgA, groupA),
+            keys = listOf(
+                HistoryRowKey(238L, 3),
+                HistoryRowKey.sealedWorkGroup(HistoryPosition(238L, 3)),
+                HistoryRowKey(238L, 1),
+                HistoryRowKey.sealedWorkGroup(HistoryPosition(238L, 1)),
+            ),
+            depths = listOf(0, 0, 0, 0),
+        )
+        assertEquals(1, window.closestReadingPosition(HistoryRowKey(238L, 2)))
+        assertEquals(3, window.closestReadingPosition(HistoryRowKey(238L, 0)))
+        assertEquals(2, window.closestReadingPosition(HistoryRowKey(238L, 1)))
+        assertEquals(0, window.closestReadingPosition(HistoryRowKey.openWorkGroup(HistoryPosition(238L, 3))))
     }
 }
 
@@ -274,8 +307,10 @@ private fun fakeWorkGroup(
     itemCount: Int,
     progressNoteCount: Int,
     state: WorkGroupHistoryItemState,
+    positionRange: PositionSpan = PositionSpan.ofCommits(1L, 3L),
 ): WorkGroupHistoryItemViewModel = object : WorkGroupHistoryItemViewModel {
-    override val indexRange = 1L..3L
+    override val indexRange = positionRange.commitSpan.toLongRange()
+    override val positionRange = positionRange
     override val itemCount = itemCount
     override val progressNoteCount = progressNoteCount
     override val state = MutableStateFlow(state)

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.history
 
+import io.github.stream29.kodex.agentstorage.contract.PositionSpan
 import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
@@ -25,7 +26,7 @@ import kotlin.time.Duration
  * nested VMs are created only on explicit expansion, then released when the group closes.
  */
 internal class WorkGroupHistoryItemViewModelImpl(
-    override val indexRange: LongRange,
+    override val positionRange: PositionSpan,
     override val itemCount: Int,
     groupElapsed: Duration,
     private val context: HistoryItemLoadContext,
@@ -36,9 +37,11 @@ internal class WorkGroupHistoryItemViewModelImpl(
     private val recoveryScope: CoroutineScope? = null,
 ) : WorkGroupHistoryItemViewModel {
     init {
-        require(!indexRange.isEmpty() && indexRange.first > 0)
         require(itemCount >= 0 && progressNoteCount >= 0 && (itemCount > 0 || progressNoteCount > 0))
     }
+
+    override val indexRange: LongRange
+        get() = positionRange.commitSpan.toLongRange()
 
     private val mutableState: MutableStateFlow<WorkGroupHistoryItemState> =
         MutableStateFlow(WorkGroupHistoryItemState.Collapsed(groupElapsed))
@@ -205,32 +208,28 @@ internal class WorkGroupHistoryItemViewModelImpl(
  * toggling [expand]/[collapse] routes back to the history actor to show or hide open rows and live tail.
  */
 internal class OpenWorkGroupHistoryItemViewModelImpl(
-    initialRange: LongRange,
+    initialRange: PositionSpan,
     initialState: WorkGroupHistoryItemState.Open,
     private val context: HistoryItemLoadContext,
     private val onSetExpanded: (Boolean) -> Unit,
 ) : WorkGroupHistoryItemViewModel, ReleasableHistoryItem {
-    init {
-        require(!initialRange.isEmpty() && initialRange.first > 0)
-    }
-
-    private var currentRange: LongRange = initialRange
+    private var currentRange: PositionSpan = initialRange
     private val mutableState = MutableStateFlow(initialState)
 
-    override val indexRange: LongRange get() = currentRange
+    override val positionRange: PositionSpan get() = currentRange
+    override val indexRange: LongRange get() = currentRange.commitSpan.toLongRange()
     override val itemCount: Int get() = mutableState.value.committedWorkCount
     override val progressNoteCount: Int get() = mutableState.value.progressNoteCount
     override val state: StateFlow<WorkGroupHistoryItemState> = mutableState.asStateFlow()
 
     fun updateOpenState(
-        range: LongRange,
+        range: PositionSpan,
         expanded: Boolean,
         committedWorkCount: Int,
         pendingWorkCount: Int,
         progressNoteCount: Int,
         elapsed: Duration,
     ) {
-        require(!range.isEmpty() && range.first > 0)
         currentRange = range
         mutableState.value = WorkGroupHistoryItemState.Open(
             expanded = expanded,

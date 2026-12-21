@@ -29,6 +29,12 @@ public interface HistoryListRenderer : HistoryContentRenderer {
     )
     /** Wraps one virtualized live-tail row in [depth] structural guides. */
     @Composable public fun NestedRow(depth: Int, content: @Composable () -> Unit) { content() }
+    /** Heading for a standalone transient streaming work group without fabricating a committed work group item. */
+    @Composable public fun StreamingWorkGroupHeading(
+        title: String, expanded: Boolean, onToggle: () -> Unit,
+    ) {
+        Heading("${if (expanded) "v" else ">"} $title", HistoryTextStyle.Dim)
+    }
     /** An optional frontend-only wrapper for one exact streaming row. */
     @Composable public fun StreamingItem(
         model: AgentHistoryViewModel, generation: Long, item: HistoryStreamingItem,

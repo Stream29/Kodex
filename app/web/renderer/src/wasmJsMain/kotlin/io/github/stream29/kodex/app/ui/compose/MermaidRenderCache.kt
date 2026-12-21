@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.runtime.*
-import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Size
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -11,7 +10,6 @@ import kotlinx.coroutines.launch
 import kotlin.math.sqrt
 
 internal val LocalMermaidCache = staticCompositionLocalOf<MermaidCache?> { null }
-internal val LocalEnlargeMermaid = compositionLocalOf<((String, FocusRequester) -> Unit)?> { null }
 
 @Composable
 internal fun rememberMermaidCache(): MermaidCache {

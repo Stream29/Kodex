@@ -74,6 +74,11 @@ public interface CliCoreBackend {
 
     // --- Environments ---
     public suspend fun getEnvironments(): List<EnvironmentDescriptor>
+    /**
+     * Returns the registered environment inventory for working-directory name display only,
+     * without refreshing live online leases.
+     */
+    public suspend fun getEnvironmentsForCwdDisplay(): List<EnvironmentDescriptor>
     public suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand
     public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor
     public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean

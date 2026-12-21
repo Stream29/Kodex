@@ -219,16 +219,30 @@ public suspend fun BoundedByteStream.abortFileTransfer(cause: Throwable) {
     runCatching { cancel() }.onFailure(cause::addSuppressed)
 }
 
-public suspend fun BoundedByteStream.sendFile(input: ByteReadChannel, maxBytes: Long?, contentLength: Long?) {
+public suspend fun BoundedByteStream.sendFile(
+    input: ByteReadChannel,
+    maxBytes: Long?,
+    contentLength: Long?,
+    mapReadFailure: (Throwable) -> Throwable = { it },
+) {
     if (maxBytes != null && contentLength != null && contentLength > maxBytes) throw FileTransferLimitExceeded(maxBytes)
     val digest = MessageDigest.getInstance("SHA-256")
     val buffer = ByteArray(chunkBytes)
     var transferred = 0L
     while (true) {
         val remaining = (contentLength ?: maxBytes ?: Long.MAX_VALUE) - transferred
-        val read = input.readAvailable(buffer, 0, minOf(buffer.size.toLong() - 1, remaining).toInt() + 1)
+        val read = try {
+            input.readAvailable(buffer, 0, minOf(buffer.size.toLong() - 1, remaining).toInt() + 1)
+        } catch (cause: CancellationException) {
+            throw cause
+        } catch (cause: Exception) {
+            throw mapReadFailure(cause)
+        }
         if (read < 0) {
-            input.closedCause?.let { throw it }
+            input.closedCause?.let { cause ->
+                if (cause is CancellationException || cause !is Exception) throw cause
+                throw mapReadFailure(cause)
+            }
             break
         }
         if (read == 0) continue

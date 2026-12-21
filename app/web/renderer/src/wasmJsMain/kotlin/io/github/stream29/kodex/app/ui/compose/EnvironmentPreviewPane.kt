@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.ui.compose
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -13,6 +14,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.decodeToImageBitmap
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.ContentScale
@@ -20,6 +22,7 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
@@ -48,10 +51,17 @@ internal fun EnvironmentPreviewPane(
     focusExpansionButton: Boolean,
     onExpansionButtonFocused: () -> Unit,
     onDocumentBack: () -> (() -> Unit)? = { null },
+    onEnlargeImageFile: ((ImageBitmap, String, FocusRequester) -> Unit)? = null,
 ) {
     val file = state as? EnvironmentPreviewState.File
     val review = state as? EnvironmentPreviewState.Review
     val payload = (file?.loadState as? EnvironmentFileLoadState.Loaded)?.payload
+    val imagePayload = payload?.takeIf { it.kind == EnvironmentFileKind.Image }
+    val decodedImageBitmap = remember(imagePayload) {
+        imagePayload?.binaryContent?.let { bytes ->
+            runCatching { bytes.decodeToImageBitmap().requireDisplayable() }.getOrNull()
+        }
+    }
     val patch = review?.patches?.getOrNull(review.selectedIndex)
     val title = when (state) {
         EnvironmentPreviewState.Empty -> "Preview"
@@ -149,6 +159,16 @@ internal fun EnvironmentPreviewPane(
                     onToggleExpanded, modifier = Modifier.focusRequester(focus), size = 26.dp,
                 )
             }
+            if (session == null && file != null && decodedImageBitmap != null && onEnlargeImageFile != null) {
+                val imageFocus = remember(file.location) { FocusRequester() }
+                ToolWindowIconButton(
+                    "Enlarge preview",
+                    ToolWindowIcon.Enlarge,
+                    { onEnlargeImageFile(decodedImageBitmap, title, imageFocus) },
+                    modifier = Modifier.focusRequester(imageFocus),
+                    size = 26.dp,
+                )
+            }
             if (file != null && html) {
                 val label = device?.let { "Open at $it" } ?: "Open on device"
                 CompactTextButton(
@@ -220,7 +240,15 @@ internal fun EnvironmentPreviewPane(
             } else {
                 state.readOnlyReason?.let { EnvironmentPaneMessage(it) }
                 key(state.location, state.documentMode) {
-                    EnvironmentFileBody(state, viewModel, fileReader, referenceEnvironments, htmlPlacement)
+                    EnvironmentFileBody(
+                        file = state,
+                        viewModel = viewModel,
+                        fileReader = fileReader,
+                        referenceEnvironments = referenceEnvironments,
+                        htmlPlacement = htmlPlacement,
+                        decodedImageBitmap = decodedImageBitmap,
+                        onEnlargeImageFile = onEnlargeImageFile,
+                    )
                 }
             }
             is EnvironmentPreviewState.Review -> if (patch == null) {
@@ -434,6 +462,8 @@ private fun EnvironmentFileBody(
     fileReader: EnvironmentFileReader?,
     referenceEnvironments: List<ReferenceEnvironment>,
     htmlPlacement: EnvironmentHtmlPlacement,
+    decodedImageBitmap: ImageBitmap?,
+    onEnlargeImageFile: ((ImageBitmap, String, FocusRequester) -> Unit)?,
 ) {
     when (val load = file.loadState) {
         EnvironmentFileLoadState.Loading -> EnvironmentPaneMessage("Loading file…")
@@ -473,6 +503,7 @@ private fun EnvironmentFileBody(
                             fileReader,
                             referenceEnvironments,
                             file.location.environmentId,
+                            file.htmlBundleRoot,
                             baseDirectory,
                             openLocation,
                         ) {
@@ -484,6 +515,9 @@ private fun EnvironmentFileBody(
                                     baseDirectory = baseDirectory,
                                     open = openLocation,
                                     refreshVisibleImages = false,
+                                    htmlBundleRootFor = { location ->
+                                        file.htmlBundleRoot?.takeIf { location.environmentId == file.location.environmentId }
+                                    },
                                 )
                             }
                         }
@@ -506,7 +540,11 @@ private fun EnvironmentFileBody(
                         is EnvironmentHtmlBundleState.Loaded -> EnvironmentHtmlPlaceholder(htmlPlacement, Modifier.fillMaxSize())
                     }
                 }
-                EnvironmentFileKind.Image -> EnvironmentImagePreview(payload, environmentFileName(file.location.path))
+                EnvironmentFileKind.Image -> EnvironmentImagePreview(
+                    bitmap = decodedImageBitmap,
+                    title = environmentFileName(file.location.path),
+                    onEnlarge = onEnlargeImageFile,
+                )
                 EnvironmentFileKind.TooLarge -> EnvironmentPaneMessage(payload.reason ?: "This file is too large to preview.")
                 EnvironmentFileKind.UnsupportedBinary ->
                     EnvironmentPaneMessage(payload.reason ?: "Preview is not supported for this file type.")
@@ -601,17 +639,37 @@ private fun EnvironmentTextPreview(text: String?) {
 }
 
 @Composable
-private fun EnvironmentImagePreview(payload: EnvironmentFilePayload, title: String) {
-    val bitmap = remember(payload.binaryContent) {
-        payload.binaryContent?.let { bytes ->
-            runCatching { bytes.decodeToImageBitmap().requireDisplayable() }.getOrNull()
+private fun EnvironmentImagePreview(
+    bitmap: ImageBitmap?,
+    title: String,
+    onEnlarge: ((ImageBitmap, String, FocusRequester) -> Unit)? = null,
+) {
+    if (bitmap == null) {
+        EnvironmentPaneMessage("This image could not be displayed.", error = true)
+    } else {
+        val bodyFocus = remember { FocusRequester() }
+        val interact = if (onEnlarge == null) {
+            Modifier
+        } else {
+            Modifier
+                .focusRequester(bodyFocus)
+                .kodexFocusRing(MaterialTheme.shapes.extraSmall)
+                .clickable(role = Role.Button, onClickLabel = "Enlarge") {
+                    onEnlarge(bitmap, title, bodyFocus)
+                }
+        }
+        Box(
+            Modifier.fillMaxSize().padding(10.dp).then(interact),
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(
+                bitmap,
+                contentDescription = title,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Inside,
+            )
         }
     }
-    if (bitmap == null) EnvironmentPaneMessage("This image could not be displayed.", error = true)
-    else Image(
-        bitmap, contentDescription = title, modifier = Modifier.fillMaxSize().padding(10.dp),
-        contentScale = ContentScale.Inside,
-    )
 }
 
 internal fun environmentFileName(path: String): String =

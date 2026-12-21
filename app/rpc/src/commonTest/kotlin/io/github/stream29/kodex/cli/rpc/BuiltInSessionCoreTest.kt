@@ -36,7 +36,7 @@ private val question = AskUserEntry(
     createdAt = Instant.fromEpochSeconds(1),
 )
 private val window = WindowView(
-    emptyList(), null, PageContinuation.Exhausted, PageContinuation.Exhausted, Boundary(0), null,
+    emptyList(), null, PageContinuation.Exhausted, PageContinuation.Exhausted, Boundary(null), null,
     emptyList(), emptyList(),
 )
 

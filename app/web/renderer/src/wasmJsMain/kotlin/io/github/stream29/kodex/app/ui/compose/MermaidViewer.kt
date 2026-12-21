@@ -2,7 +2,6 @@
 
 package io.github.stream29.kodex.app.ui.compose
 
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -11,16 +10,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.HtmlElementView
-import io.github.stream29.kodex.app.application.contract.DocumentPreviewMode
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileLocation
-import io.github.stream29.kodex.app.application.contract.EnvironmentPreviewState
+import io.github.stream29.kodex.app.ui.BrowserFocusHost
+import io.github.stream29.kodex.app.ui.LocalBrowserFocusHost
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import kotlin.js.JsAny
 import kotlinx.coroutines.CancellationException
@@ -30,24 +26,15 @@ import org.w3c.dom.HTMLElement
 import org.w3c.dom.HTMLIFrameElement
 import org.w3c.dom.events.KeyboardEvent
 
-internal sealed interface EnlargedPreview
-internal object EnlargedHtml : EnlargedPreview
-
-internal class MermaidPreviewOrigin(private val location: EnvironmentFileLocation, private val activation: Long) {
-    fun isCurrent(file: EnvironmentPreviewState.File?, currentActivation: Long?): Boolean =
-        file != null && file.location == location && file.documentMode == DocumentPreviewMode.Render &&
-            currentActivation == activation
-}
-
 /** Source and origin are snapshots of one fence, independent of cache entries and drawer layout. */
 internal class EnlargedMermaid(
     val source: String,
-    val origin: FocusRequester,
-    val previewOrigin: MermaidPreviewOrigin?,
-) : EnlargedPreview {
+    override val triggerFocus: FocusRequester,
+    override val origin: EnlargedPreviewOrigin,
+) : EnlargedMedia {
     val placement = EnvironmentHtmlPlacement()
     var sourceMode by mutableStateOf(false)
-    var needsFocus by mutableStateOf(true)
+    override var needsFocus by mutableStateOf(true)
     var retry by mutableIntStateOf(0)
     var error by mutableStateOf<String?>(null)
     var displayed by mutableStateOf(false)
@@ -55,6 +42,7 @@ internal class EnlargedMermaid(
     var actionsReady by mutableStateOf(false)
         private set
     var bridge: MermaidViewerPort? = null
+    var focusHost: BrowserFocusHost? = null
     val diagramVisible get() = !sourceMode && error == null
 
     fun begin(port: MermaidViewerPort, background: String): Double {
@@ -69,43 +57,38 @@ internal class EnlargedMermaid(
         actionsReady = displayed
     }
 
-    fun dismiss() {
-        bridge?.frame?.releaseEnvironmentFocus()
+    override fun dismiss() {
+        bridge?.frame?.releaseEnvironmentFocus(focusHost)
     }
 }
 
 @Composable
 internal fun MermaidViewer(viewer: EnlargedMermaid, enabled: Boolean, onClose: () -> Unit) {
-    val close = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     var copied by remember { mutableStateOf<Boolean?>(null) }
-    var placed by remember { mutableStateOf(false) }
-    LaunchedEffect(viewer, enabled, placed) {
-        if (enabled && placed && viewer.needsFocus && close.requestFocus()) viewer.needsFocus = false
-    }
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            CompactTextButton(onClose, Modifier.focusRequester(close).onPlaced { placed = true }) { Text("Close") }
-            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                val ready = enabled && viewer.actionsReady && viewer.diagramVisible
-                if (viewer.diagramVisible) {
-                    CompactTextButton({ viewer.bridge?.view("fit") }, enabled = ready) { Text("Fit") }
-                    CompactTextButton({ viewer.bridge?.view("actual") }, enabled = ready) { Text("100%") }
-                    CompactTextButton({ viewer.bridge?.view("zoomOut") }, enabled = ready) { Text("Zoom out") }
-                    CompactTextButton({ viewer.bridge?.view("zoomIn") }, enabled = ready) { Text("Zoom in") }
-                }
-                val diagram = viewer.diagramVisible
-                if (viewer.error == null) {
-                    CompactTextButton({
-                        viewer.sourceMode = diagram
-                        if (diagram) viewer.dismiss()
-                    }) { Text(if (diagram) "Source" else "Diagram") }
-                }
+        MediaViewerToolbar(
+            viewer = viewer,
+            enabled = enabled,
+            showViewportActions = viewer.diagramVisible,
+            viewportActionsEnabled = viewer.actionsReady && viewer.diagramVisible,
+            onClose = onClose,
+            onFit = { viewer.bridge?.view("fit") },
+            onActualSize = { viewer.bridge?.view("actual") },
+            onZoomOut = { viewer.bridge?.view("zoomOut") },
+            onZoomIn = { viewer.bridge?.view("zoomIn") },
+        ) {
+            val diagram = viewer.diagramVisible
+            if (viewer.error == null) {
                 CompactTextButton({
-                    scope.launch(start = CoroutineStart.UNDISPATCHED) { copied = copyBrowserText(viewer.source) }
-                }) { Text("Copy source") }
-                copied?.let { Text(if (it) "Copied" else "Clipboard unavailable", style = MaterialTheme.typography.labelSmall) }
+                    viewer.sourceMode = diagram
+                    if (diagram) viewer.dismiss()
+                }) { Text(if (diagram) "Source" else "Diagram") }
             }
+            CompactTextButton({
+                scope.launch(start = CoroutineStart.UNDISPATCHED) { copied = copyBrowserText(viewer.source) }
+            }) { Text("Copy source") }
+            copied?.let { Text(if (it) "Copied" else "Clipboard unavailable", style = MaterialTheme.typography.labelSmall) }
         }
         HorizontalDivider()
         val failure = viewer.error
@@ -141,6 +124,7 @@ internal fun MermaidViewer(viewer: EnlargedMermaid, enabled: Boolean, onClose: (
 /** Kept outside the drawer key so relocating the toolbar never detaches the live vector document. */
 @Composable
 internal fun MermaidViewerFrame(viewer: EnlargedMermaid, origin: Offset, uncovered: Boolean, onClose: () -> Unit) {
+    val host = LocalBrowserFocusHost.current
     val surface = MaterialTheme.colorScheme.surface
     val dark = surface.luminance() < 0.5f
     val background = "#" + (surface.toArgb() and 0xffffff).toString(16).padStart(6, '0')
@@ -156,11 +140,13 @@ internal fun MermaidViewerFrame(viewer: EnlargedMermaid, origin: Offset, uncover
                 if (active[0]) viewer.rendered(code)
             })
         }
-        DisposableEffect(port) {
+        DisposableEffect(port, host) {
             viewer.bridge = port
+            viewer.focusHost = host
             onDispose {
                 active[0] = false
                 if (viewer.bridge === port) viewer.bridge = null
+                if (viewer.focusHost === host) viewer.focusHost = null
                 port.close()
             }
         }
@@ -180,10 +166,10 @@ internal fun MermaidViewerFrame(viewer: EnlargedMermaid, origin: Offset, uncover
             factory = { port.frame },
             modifier = environmentFrameModifier(bounds, origin),
             update = { frame ->
-                frame.showEnvironmentFrame(bounds != null && viewer.displayed)
+                frame.showEnvironmentFrame(bounds != null && viewer.displayed, host)
                 port.setVisible(bounds != null)
             },
-            onRelease = { it.releaseEnvironmentFocus() },
+            onRelease = { it.releaseEnvironmentFocus(host) },
         )
     }
 }

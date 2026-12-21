@@ -197,6 +197,9 @@ internal fun Application.installCloudJsonAndStatusPages() {
         exception<Throwable> { call, cause ->
             if (cause is CancellationException) throw cause
             if (call.response.isCommitted && call.isDisconnectedWrite(cause)) return@exception
+            if (!call.response.isCommitted && cause is FileTransferRequestReadDisconnectException) {
+                throw cause
+            }
             if (!call.response.isCommitted && cause.isPureResponseWriteDisconnect() && call.isDisconnectedWrite(cause)) {
                 throw (cause as? ChannelIOException
                     ?: ChannelWriteException("Response write interrupted by client disconnect", cause))

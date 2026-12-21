@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
@@ -21,7 +22,7 @@ import io.github.stream29.kodex.agentstorage.contract.CreationLookup
 import io.github.stream29.kodex.agentstorage.contract.ExpandedProgressNote
 import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
 import io.github.stream29.kodex.agentstorage.contract.InitialWindow
-import io.github.stream29.kodex.agentstorage.contract.ProgressNoteSummary
+import io.github.stream29.kodex.agentstorage.contract.PositionSpan
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.Row
 import io.github.stream29.kodex.agentstorage.contract.Span
@@ -31,7 +32,6 @@ import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.UnitRow
 import io.github.stream29.kodex.agentstorage.contract.WindowQuery
 import io.github.stream29.kodex.agentstorage.contract.WorkItem
-import io.github.stream29.kodex.agentstorage.contract.elapsedBetween
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
@@ -45,7 +45,10 @@ import io.github.stream29.kodex.app.history.contract.HistoryScrollEffect
 import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingOutput
-import io.github.stream29.kodex.app.history.contract.belongsToOpenWorkGroup
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingSegment
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingWorkGroupKey
+import io.github.stream29.kodex.app.history.contract.hasLeadingOpenWork
+import io.github.stream29.kodex.app.history.contract.projectSegments
 import io.github.stream29.kodex.app.history.contract.item.ContextCompactionHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryMessageEvent
@@ -69,13 +72,14 @@ import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.utils.coroutines.observeReadRecovery
 import kotlin.time.Clock
 import kotlin.time.Duration
-import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -123,7 +127,7 @@ internal class AgentHistoryViewModelImpl(
     private val itemCache = mutableMapOf<HistoryRowKey, HistoryItemViewModel>()
     private val groupCache = mutableMapOf<GroupKey, WorkGroupHistoryItemViewModelImpl>()
     private val progressNoteGroupCache = mutableMapOf<ProgressNoteGroupKey, ProgressNoteHistoryItemViewModelImpl>()
-    private val openWorkGroupCache = mutableMapOf<Long, OpenWorkGroupHistoryItemViewModelImpl>()
+    private val openWorkGroupCache = mutableMapOf<HistoryPosition?, OpenWorkGroupHistoryItemViewModelImpl>()
     private val mutableHistoryItems = MutableStateFlow(
         HistoryItemWindowImpl(
             generation = activeGeneration,
@@ -138,6 +142,80 @@ internal class AgentHistoryViewModelImpl(
     private val mutablePendingTools = MutableStateFlow<List<PendingRecord>>(emptyList())
     private val mutablePendingAcpExpansion = MutableStateFlow<Set<String>>(emptySet())
     override val pendingAcpExpansion: StateFlow<Set<String>> = mutablePendingAcpExpansion.asStateFlow()
+
+    private val mutableStreamingCollapseScope = MutableStateFlow(StreamingCollapseScope(generation = activeGeneration))
+
+    @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
+    override val collapsedStreamingWorkGroups: StateFlow<Set<HistoryStreamingWorkGroupKey>> =
+        object : StateFlow<Set<HistoryStreamingWorkGroupKey>> {
+            override val value: Set<HistoryStreamingWorkGroupKey>
+                get() = mutableStreamingCollapseScope.value.collapsed
+            override val replayCache: List<Set<HistoryStreamingWorkGroupKey>>
+                get() = listOf(value)
+            override suspend fun collect(collector: FlowCollector<Set<HistoryStreamingWorkGroupKey>>): Nothing {
+                mutableStreamingCollapseScope.map { it.collapsed }.distinctUntilChanged().collect(collector)
+                error("Streaming work group collapse state cannot complete")
+            }
+        }
+
+    override fun setStreamingWorkGroupCollapsed(key: HistoryStreamingWorkGroupKey, collapsed: Boolean) {
+        if (closed || sourceGeneration != key.generation) return
+        mutableStreamingCollapseScope.update { current ->
+            if (closed ||
+                sourceGeneration != key.generation ||
+                current.generation != key.generation ||
+                current.streamIdentity == null ||
+                current.streamIdentity != key.streamIdentity
+            ) {
+                current
+            } else if (collapsed) {
+                if (key.afterMessagePartIndex !in current.standaloneWorkSegments || key in current.collapsed) current
+                else current.copy(collapsed = current.collapsed + key)
+            } else {
+                if (key !in current.collapsed) current
+                else current.copy(collapsed = current.collapsed - key)
+            }
+        }
+    }
+
+    private fun syncStreamingCollapseScope(
+        generation: Long,
+        streaming: HistoryStreamingItem?,
+        liveTailDepth: Int,
+    ) {
+        val output = streaming as? HistoryStreamingItem.Output
+        val identity = output?.streamingScopeIdentity()
+        val standaloneWorkSegments = buildSet<UInt?> {
+            output?.projectSegments()?.forEach { segment ->
+                if (segment is HistoryStreamingSegment.Work &&
+                    (segment.afterMessagePartIndex != null || liveTailDepth == 0)
+                ) {
+                    add(segment.afterMessagePartIndex)
+                }
+            }
+        }
+        mutableStreamingCollapseScope.update { current ->
+            if (identity == null || current.generation != generation || current.streamIdentity != identity) {
+                StreamingCollapseScope(
+                    generation = generation,
+                    streamIdentity = identity,
+                    standaloneWorkSegments = standaloneWorkSegments,
+                    collapsed = emptySet(),
+                )
+            } else {
+                val retained = if (current.collapsed.isEmpty()) {
+                    current.collapsed
+                } else {
+                    current.collapsed.filterTo(mutableSetOf()) { it.afterMessagePartIndex in standaloneWorkSegments }
+                }
+                if (current.standaloneWorkSegments == standaloneWorkSegments && current.collapsed == retained) {
+                    current
+                } else {
+                    current.copy(standaloneWorkSegments = standaloneWorkSegments, collapsed = retained)
+                }
+            }
+        }
+    }
 
     override fun setPendingAcpExpanded(generation: Long, toolCallId: String, expanded: Boolean) {
         if (closed || activeGeneration != generation || sourceGeneration != generation) return
@@ -287,7 +365,7 @@ internal class AgentHistoryViewModelImpl(
     private fun accessRangeInChunks(
         items: List<HistoryItemViewModel>,
         projections: List<UnitRow>,
-        sealedThrough: Long,
+        sealedThrough: HistoryPosition?,
         openWorkGroup: OpenWorkGroupHistoryItemViewModelImpl?,
     ): IntRange? {
         val accessed = accessedItem.value
@@ -296,7 +374,7 @@ internal class AgentHistoryViewModelImpl(
         fun matchesTarget(position: Int, target: HistoryItemViewModel): Boolean {
             val item = items[position]
             if (item === target) return true
-            if (openWorkGroup != null && target === openWorkGroup && projections[position].rowKey.commitIndex > sealedThrough) {
+            if (openWorkGroup != null && target === openWorkGroup && projections[position].isInOpenSpan(sealedThrough)) {
                 return true
             }
             return when (item) {
@@ -353,13 +431,16 @@ internal class AgentHistoryViewModelImpl(
         if (!isCurrent() || commitIndex <= 0) return null
         val head = projection.currentHead()
         if (!isCurrent() || head.revertClock.value != generation || commitIndex > head.headIndex) return null
-        val range = Span(commitIndex, commitIndex)
         val image = if (attachmentIndex == null) {
-            val result = projection.readAt(AgentHistoryQuery.Group(head, range)) as AgentHistoryResult.Group
+            val result = projection.readAt(
+                AgentHistoryQuery.Group(head, PositionSpan.ofCommit(commitIndex)),
+            ) as AgentHistoryResult.Group
             val record = result.items.singleOrNull()?.row?.commit as? StableReadMedia
             (record?.result as? StableReadMediaResult.Success)?.output?.imageUrl
         } else {
-            val result = projection.readAt(AgentHistoryQuery.IndexPage(head, range, limit = 1)) as AgentHistoryResult.IndexPage
+            val result = projection.readAt(
+                AgentHistoryQuery.IndexPage(head, Span(commitIndex, commitIndex), limit = 1),
+            ) as AgentHistoryResult.IndexPage
             val record = result.commits.singleOrNull()?.commit as? StableUserMessage
             (record?.content?.getOrNull(attachmentIndex) as? ContentItem.InputImage)?.imageUrl
         }
@@ -466,6 +547,9 @@ internal class AgentHistoryViewModelImpl(
         withdrawNavigation()
         mutableVisibleItems.value = emptyList()
         accessedItem.value = null
+        mutableStreamingCollapseScope.update {
+            it.copy(streamIdentity = null, standaloneWorkSegments = emptySet(), collapsed = emptySet())
+        }
         scope.cancel()
         commands.close()
         previews.close()
@@ -591,13 +675,13 @@ internal class AgentHistoryViewModelImpl(
             workItemCount = note.itemCount,
             elapsed = note.elapsed,
             context = itemContext(generation, head),
-            workIndexRange = note.workIndexRange?.toLongRange() ?: LongRange.EMPTY,
+            workPositionRange = note.workPositionRange,
             onStructureChanged = { structureChanges.trySend(Unit) },
             todo = commit.todo,
             recoverySource = agentState,
             recoveryScope = scope,
             childFactory = {
-                val range = checkNotNull(note.workIndexRange)
+                val range = checkNotNull(note.workPositionRange)
                 val result = projection.readAt(AgentHistoryQuery.Group(head, range)) as AgentHistoryResult.Group
                 materializeWorkItems(result.items, generation)
             },
@@ -661,7 +745,7 @@ internal class AgentHistoryViewModelImpl(
             }
             is UnitRow.WorkGroup -> groupCache.getOrPut(item.cacheKey()) {
                 WorkGroupHistoryItemViewModelImpl(
-                    indexRange = item.indexRange.toLongRange(),
+                    positionRange = item.positionRange,
                     itemCount = item.itemCount,
                     progressNoteCount = item.progressNoteCount,
                     groupElapsed = item.elapsed,
@@ -670,7 +754,7 @@ internal class AgentHistoryViewModelImpl(
                     recoverySource = agentState,
                     recoveryScope = scope,
                     childFactory = {
-                        val result = projection.readAt(AgentHistoryQuery.Group(head, item.indexRange))
+                        val result = projection.readAt(AgentHistoryQuery.Group(head, item.positionRange))
                         materializeGroupChildren(result as AgentHistoryResult.Group)
                     },
                 )
@@ -698,13 +782,13 @@ internal class AgentHistoryViewModelImpl(
     private fun materializePages(result: AgentHistoryResult.Window): List<HistoryWindowChunk> {
         val page = result.window
         val creations = page.subagentCreations.associate { it.completion.toHistoryRowKey() to it.lookup }
-        val expandedByAnchor = page.expandedGroups.associateBy { it.anchorIndex }
+        val expandedByAnchor = page.expandedGroups.associateBy { it.anchorPosition }
         return page.items.distinctBy { it.rowKey }.groupBy { it.rowKey.commitIndex }.values.toList().chunked(HistoryPaging.PageSize).map { groups ->
             val rows = groups.flatten()
             val items = rows.map { row ->
                 val item = materializeProjection(row, result.head, creations)
                 if (row is UnitRow.WorkGroup && item is WorkGroupHistoryItemViewModelImpl) {
-                    expandedByAnchor[row.anchorIndex]?.let { expanded ->
+                    expandedByAnchor[row.anchorPosition]?.let { expanded ->
                         check(expanded.group.head == result.head)
                         if (item.state.value is WorkGroupHistoryItemState.Expanded) {
                             applyExpandedProgressNotes(item, expanded.expandedProgressNotes, result.head.revertClock.value)
@@ -726,24 +810,28 @@ internal class AgentHistoryViewModelImpl(
     private fun List<HistoryWindowChunk>.excluding(
         pages: List<HistoryWindowChunk>,
         batch: Boundary? = null,
-        previousSeal: Long = 0L,
+        previousSeal: HistoryPosition? = null,
         previousOpenProgressNote: Row? = null,
     ): List<HistoryWindowChunk> {
         val loadedRows = pages.flatMap { it.projections }
         val replaced = loadedRows.mapTo(mutableSetOf()) { it.rowKey }
-        val loadedNoteRanges = loadedRows.mapNotNull { (it as? UnitRow.ProgressNote)?.workIndexRange?.toLongRange() }
-        val sealedThrough = batch?.sealedThrough ?: 0L
+        val loadedNoteRanges = loadedRows.mapNotNull { (it as? UnitRow.ProgressNote)?.workPositionRange }
+        val nextSeal = batch?.sealedThrough
         val newlyFoldedNote = previousOpenProgressNote?.takeIf { prev ->
-            prev.commitIndex > sealedThrough &&
-                batch?.openProgressNote?.let { latest -> prev.isBefore(latest) } == true
-        }?.toHistoryRowKey()
+            (nextSeal == null || prev.position > nextSeal) &&
+                batch?.openProgressNote?.let { latest -> prev.position < latest.position } == true
+        }?.position
         return mapNotNull { chunk ->
             val retained = chunk.projections.indices.filter { position ->
                 val row = chunk.projections[position]
                 val key = row.rowKey
-                val sealed = batch != null && key.commitIndex > previousSeal && key.commitIndex <= sealedThrough
-                val coveredByLoadedNote = row.isWork && loadedNoteRanges.any { key.commitIndex in it }
-                val foldedAfterPreviousNote = newlyFoldedNote != null && row.isWork && key.isAfter(newlyFoldedNote)
+                val rowPos = row.position
+                val sealed = batch != null &&
+                    nextSeal != null &&
+                    (previousSeal == null || rowPos > previousSeal) &&
+                    rowPos <= nextSeal
+                val coveredByLoadedNote = row.isWork && loadedNoteRanges.any { rowPos in it }
+                val foldedAfterPreviousNote = newlyFoldedNote != null && row.isWork && rowPos > newlyFoldedNote
                 key !in replaced &&
                     !(sealed && (row.isOpenSpanMember || row is UnitRow.WorkGroup)) &&
                     !coveredByLoadedNote &&
@@ -759,12 +847,12 @@ internal class AgentHistoryViewModelImpl(
     private fun trimPages(
         pages: List<HistoryWindowChunk>,
         dropNewer: Boolean,
-        sealedThrough: Long,
+        sealedThrough: HistoryPosition?,
         openWorkGroup: OpenWorkGroupHistoryItemViewModelImpl?,
     ): List<HistoryWindowChunk> {
         var retained = pages
         while (retained.size > 2) {
-            val hasOpen = retained.any { chunk -> chunk.projections.any { it.rowKey.commitIndex > sealedThrough } }
+            val hasOpen = retained.any { chunk -> chunk.projections.any { it.isInOpenSpan(sealedThrough) } }
             val extra = if (hasOpen) 1 else 0
             if (retained.sumOf { it.items.size } + extra <= HistoryPaging.MaxSize) break
             val items = retained.flatMap { it.items }
@@ -850,12 +938,13 @@ internal class AgentHistoryViewModelImpl(
             val streaming = visibleStream()
             val hasOlder = olderCursor != null
             val hasNewer = newerCursor != null
-            val sealedThrough = boundary?.sealedThrough ?: 0L
+            val sealedThrough = boundary?.sealedThrough
             val openNoteKey = boundary?.openProgressNote?.toHistoryRowKey()
             val openNoteSummary = boundary?.openProgressNoteSummary
+            val openWorkGroupSummary = boundary?.openWorkGroupSummary
+            val openPendingCount = boundary?.openPendingCount ?: 0
             val openNoteCollapsed = openNoteKey != null && collapsedOpenProgressNote == openNoteKey
-            val pendingCount = if (hasNewer) 0 else mutablePendingTools.value.size
-            val ownsStream = !hasNewer && streaming?.belongsToOpenWorkGroup() == true
+            val hasLeadingStreamWork = !hasNewer && streaming?.hasLeadingOpenWork() == true
 
             val openPairs = collectOpenPairs(chunks, sealedThrough)
             if (openNoteKey != null) {
@@ -868,31 +957,28 @@ internal class AgentHistoryViewModelImpl(
                 openItem?.updateOpenState(
                     expanded = !openNoteCollapsed,
                     committedWorkCount = openNoteSummary?.itemCount ?: 0,
-                    pendingWorkCount = pendingCount,
-                    hasLiveTail = pendingCount > 0 || ownsStream,
+                    pendingWorkCount = openPendingCount,
+                    hasLiveTail = !hasNewer && (openPendingCount > 0 || hasLeadingStreamWork),
                     elapsed = openNoteSummary?.elapsed ?: Duration.ZERO,
                     snapshotIndex = snapshotIndex,
                 )
             }
-            val openWorkGroup = if (openPairs.isEmpty()) {
+            val openWorkGroup = if (openPairs.isEmpty() || openWorkGroupSummary == null) {
                 if (openWorkGroupCache.isNotEmpty()) {
                     openWorkGroupCache.values.forEach(OpenWorkGroupHistoryItemViewModelImpl::release)
                     openWorkGroupCache.clear()
                 }
                 null
             } else {
-                val openRange = computeOpenRange(openPairs)
-                val (committedWorkCount, progressNoteCount) = computeOpenCounts(openPairs, openNoteKey, openNoteSummary)
-                val openElapsed = computeOpenElapsed(chunks, openPairs, sealedThrough, openNoteKey, openNoteSummary)
                 val existing = openWorkGroupCache[sealedThrough]
                 if (existing != null) {
                     existing.updateOpenState(
-                        range = openRange,
+                        range = openWorkGroupSummary.positionRange,
                         expanded = !openWorkGroupCollapsed,
-                        committedWorkCount = committedWorkCount,
-                        pendingWorkCount = pendingCount,
-                        progressNoteCount = progressNoteCount,
-                        elapsed = openElapsed,
+                        committedWorkCount = openWorkGroupSummary.itemCount,
+                        pendingWorkCount = openPendingCount,
+                        progressNoteCount = openWorkGroupSummary.progressNoteCount,
+                        elapsed = openWorkGroupSummary.elapsed,
                     )
                     existing
                 } else {
@@ -900,13 +986,13 @@ internal class AgentHistoryViewModelImpl(
                     openWorkGroupCache.clear()
                     val initial = WorkGroupHistoryItemState.Open(
                         expanded = !openWorkGroupCollapsed,
-                        committedWorkCount = committedWorkCount,
-                        pendingWorkCount = pendingCount,
-                        progressNoteCount = progressNoteCount,
-                        elapsed = openElapsed,
+                        committedWorkCount = openWorkGroupSummary.itemCount,
+                        pendingWorkCount = openPendingCount,
+                        progressNoteCount = openWorkGroupSummary.progressNoteCount,
+                        elapsed = openWorkGroupSummary.elapsed,
                     )
                     OpenWorkGroupHistoryItemViewModelImpl(
-                        initialRange = openRange,
+                        initialRange = openWorkGroupSummary.positionRange,
                         initialState = initial,
                         context = itemContext(generation),
                         onSetExpanded = { expanded ->
@@ -936,7 +1022,7 @@ internal class AgentHistoryViewModelImpl(
             )
             // Stream tokens and pending count updates refresh heading flows without walking virtualized rows.
             if (structure == publishedStructure) {
-                publishStreamingItem(streaming)
+                publishStreamingItem(generation, streaming, structure.liveTailState.depth)
             } else {
                 publishHistoryItems(structure, openWorkGroup, streaming)
                 publishedStructure = structure
@@ -996,7 +1082,9 @@ internal class AgentHistoryViewModelImpl(
                 return
             }
             val loaded = materializePages(result)
-            if (target != null && target.commitIndex > page.openBoundary.sealedThrough) {
+            val targetPos = target?.toPositionOrNull()
+            val nextSeal = page.openBoundary.sealedThrough
+            if (targetPos != null && (nextSeal == null || targetPos > nextSeal)) {
                 openWorkGroupCollapsed = false
             }
             accessedItem.value = null
@@ -1040,7 +1128,7 @@ internal class AgentHistoryViewModelImpl(
         }
 
         suspend fun append(head: TimelineHead, cursor: Long, tail: Boolean) {
-            val previousSeal = boundary?.sealedThrough ?: 0L
+            val previousSeal = boundary?.sealedThrough
             val previousOpenNote = boundary?.openProgressNote?.takeIf { it.commitIndex <= cursor }
             val expand = mutablePendingAcpExpansion.value.toList()
             val query = if (tail) {
@@ -1145,6 +1233,7 @@ internal class AgentHistoryViewModelImpl(
             mutableVisibleItems.value = emptyList()
             accessedItem.value = null
             mutablePendingAcpExpansion.value = emptySet()
+            syncStreamingCollapseScope(generation, streaming = null, liveTailDepth = 0)
             releaseAllCachedItems()
             mutableLoadState.value = AgentHistoryLoadState.Initializing
             publish()
@@ -1183,7 +1272,7 @@ internal class AgentHistoryViewModelImpl(
                         if (lastFailedAction == null && isCurrent(command.window) && needsNewer(command.window)) loadNewer()
                     }
                     is HistoryCommand.SetOpenWorkGroupExpanded -> {
-                        val currentSeal = boundary?.sealedThrough ?: 0L
+                        val currentSeal = boundary?.sealedThrough
                         if (command.generation == generation &&
                             command.sealedThrough == currentSeal &&
                             openWorkGroupCache[currentSeal] != null
@@ -1298,10 +1387,11 @@ internal class AgentHistoryViewModelImpl(
             current.depths == depths &&
             current.liveTailState == structure.liveTailState
         ) {
-            publishStreamingItem(streaming)
+            publishStreamingItem(generation, streaming, structure.liveTailState.depth)
             return
         }
         activeGeneration = generation
+        syncStreamingCollapseScope(generation, streaming, structure.liveTailState.depth)
         mutableHistoryItems.value = HistoryItemWindowImpl(
             generation = generation,
             items = items,
@@ -1330,8 +1420,13 @@ internal class AgentHistoryViewModelImpl(
         }
     }
 
-    private fun publishStreamingItem(item: HistoryStreamingItem?) {
+    private fun publishStreamingItem(
+        generation: Long,
+        item: HistoryStreamingItem?,
+        liveTailDepth: Int,
+    ) {
         if (closed) return
+        syncStreamingCollapseScope(generation, item, liveTailDepth)
         mutablePresentation.update { it.copy(streaming = item) }
         if (mutableStreamingItem.value == item) return
         mutableStreamingItem.value = item
@@ -1347,13 +1442,13 @@ public actual fun createAgentHistoryViewModel(
 
 private fun collectOpenPairs(
     chunks: List<HistoryWindowChunk>,
-    sealedThrough: Long,
+    sealedThrough: HistoryPosition?,
 ): List<Pair<UnitRow, HistoryItemViewModel>> {
     val openPairs = mutableListOf<Pair<UnitRow, HistoryItemViewModel>>()
     for (chunk in chunks) {
         for (position in chunk.projections.indices) {
             val row = chunk.projections[position]
-            if (row.rowKey.commitIndex > sealedThrough) {
+            if (row.isInOpenSpan(sealedThrough)) {
                 openPairs += row to chunk.items[position]
             } else {
                 return openPairs
@@ -1361,105 +1456,6 @@ private fun collectOpenPairs(
         }
     }
     return openPairs
-}
-
-private fun computeOpenRange(openPairs: List<Pair<UnitRow, HistoryItemViewModel>>): LongRange {
-    var minIndex = Long.MAX_VALUE
-    var maxIndex = Long.MIN_VALUE
-    for ((row, _) in openPairs) {
-        val rowIndex = row.rowKey.commitIndex
-        minIndex = minOf(minIndex, rowIndex)
-        maxIndex = maxOf(maxIndex, rowIndex)
-        if (row is UnitRow.ProgressNote) {
-            row.workIndexRange?.let { span ->
-                minIndex = minOf(minIndex, span.firstInclusive)
-                maxIndex = maxOf(maxIndex, span.lastInclusive)
-            }
-        }
-    }
-    return minIndex..maxIndex
-}
-
-private fun computeOpenCounts(
-    openPairs: List<Pair<UnitRow, HistoryItemViewModel>>,
-    openNoteKey: HistoryRowKey?,
-    openNoteSummary: ProgressNoteSummary?,
-): Pair<Int, Int> {
-    var committedWork = 0
-    var noteCount = 0
-    var sawOpenNoteRegion = false
-    for ((row, _) in openPairs) {
-        when (row) {
-            is UnitRow.ProgressNote -> {
-                committedWork += row.itemCount
-                noteCount++
-            }
-            is UnitRow.Stable -> when {
-                openNoteKey != null && row.rowKey == openNoteKey -> {
-                    noteCount++
-                    sawOpenNoteRegion = true
-                }
-                openNoteKey != null && row.isWork && row.rowKey.isAfter(openNoteKey) -> {
-                    sawOpenNoteRegion = true
-                    if (openNoteSummary == null) committedWork++
-                }
-                row.isWork -> committedWork++
-                row.isProgressNote -> noteCount++
-            }
-            is UnitRow.WorkGroup -> Unit
-        }
-    }
-    if (sawOpenNoteRegion && openNoteSummary != null) {
-        committedWork += openNoteSummary.itemCount
-    }
-    return committedWork to noteCount
-}
-
-private fun computeOpenElapsed(
-    chunks: List<HistoryWindowChunk>,
-    openPairs: List<Pair<UnitRow, HistoryItemViewModel>>,
-    sealedThrough: Long,
-    openNoteKey: HistoryRowKey?,
-    openNoteSummary: ProgressNoteSummary?,
-): Duration {
-    val anchorCreatedAt = if (sealedThrough > 0L) {
-        chunks.asSequence()
-            .flatMap { it.projections.asSequence() }
-            .filterIsInstance<UnitRow.Stable>()
-            .firstOrNull { it.row.commitIndex == sealedThrough }
-            ?.row?.createdAt
-    } else null
-    val newestCreatedAt = when (val newest = openPairs.first().first) {
-        is UnitRow.Stable -> newest.row.createdAt
-        is UnitRow.ProgressNote -> {
-            val base = newest.row.createdAt
-            if (base != Instant.DISTANT_PAST) base + newest.elapsed else Instant.DISTANT_PAST
-        }
-        is UnitRow.WorkGroup -> Instant.DISTANT_PAST
-    }
-    if (anchorCreatedAt != null && anchorCreatedAt != Instant.DISTANT_PAST && newestCreatedAt != Instant.DISTANT_PAST) {
-        return elapsedBetween(anchorCreatedAt, newestCreatedAt)
-    }
-    var total = Duration.ZERO
-    var sawOpenNoteRegion = false
-    for ((row, _) in openPairs) {
-        when (row) {
-            is UnitRow.ProgressNote -> total += row.elapsed
-            is UnitRow.Stable -> when {
-                openNoteKey != null && row.rowKey == openNoteKey -> sawOpenNoteRegion = true
-                openNoteKey != null && row.isWork && row.rowKey.isAfter(openNoteKey) -> {
-                    sawOpenNoteRegion = true
-                    if (openNoteSummary == null) total += row.elapsed
-                }
-                row.isWork -> total += row.elapsed
-            }
-            is UnitRow.WorkGroup -> Unit
-        }
-    }
-    if (sawOpenNoteRegion && openNoteSummary != null) {
-        total += openNoteSummary.elapsed
-    }
-    return total
 }
 
 private data class ProjectedHistoryRows(
@@ -1470,7 +1466,7 @@ private data class ProjectedHistoryRows(
 
 private fun projectVisibleRows(
     chunks: List<HistoryWindowChunk>,
-    sealedThrough: Long,
+    sealedThrough: HistoryPosition?,
     openWorkGroup: OpenWorkGroupHistoryItemViewModelImpl?,
     openWorkGroupCollapsed: Boolean,
     openNoteKey: HistoryRowKey?,
@@ -1508,7 +1504,7 @@ private fun projectVisibleRows(
     var emittedOpenGroupHeading = false
     fun closeOpenGroupIfNeeded() {
         if (!emittedOpenGroupHeading && openWorkGroup != null) {
-            emit(openWorkGroup, HistoryRowKey(sealedThrough + 1L, -1), 0)
+            emit(openWorkGroup, HistoryRowKey.openWorkGroup(sealedThrough), 0)
             emittedOpenGroupHeading = true
         }
     }
@@ -1518,7 +1514,7 @@ private fun projectVisibleRows(
             val row = chunk.projections[position]
             val item = chunk.items[position]
             val key = row.rowKey
-            if (key.commitIndex > sealedThrough) {
+            if (row.isInOpenSpan(sealedThrough)) {
                 if (openWorkGroupCollapsed) continue
                 val ownedByOpenNote = openNoteKey != null && row.isWork && key.isAfter(openNoteKey)
                 when {
@@ -1563,28 +1559,28 @@ private val HistoryItemViewModel.storageIndex: Long
     }
 
 private data class GroupKey(
-    val anchorIndex: Long,
-    val range: Span,
+    val anchorPosition: HistoryPosition,
+    val range: PositionSpan,
     val itemCount: Int,
     val progressNoteCount: Int,
 )
 
-private fun UnitRow.WorkGroup.cacheKey() = GroupKey(anchorIndex, indexRange, itemCount, progressNoteCount)
+private fun UnitRow.WorkGroup.cacheKey() = GroupKey(anchorPosition, positionRange, itemCount, progressNoteCount)
 
 private data class ProgressNoteGroupKey(
     val rowKey: HistoryRowKey,
-    val workRange: Span?,
+    val workRange: PositionSpan?,
     val itemCount: Int,
 )
 
-private fun UnitRow.ProgressNote.cacheKey() = ProgressNoteGroupKey(rowKey, workIndexRange, itemCount)
+private fun UnitRow.ProgressNote.cacheKey() = ProgressNoteGroupKey(rowKey, workPositionRange, itemCount)
 
 private sealed interface HistoryCommand {
     data object Refresh : HistoryCommand
     data object CoreChanged : HistoryCommand
     data class LoadOlder(val window: HistoryItemWindowImpl) : HistoryCommand
     data class LoadNewer(val window: HistoryItemWindowImpl) : HistoryCommand
-    data class SetOpenWorkGroupExpanded(val sealedThrough: Long, val generation: Long, val expanded: Boolean) : HistoryCommand
+    data class SetOpenWorkGroupExpanded(val sealedThrough: HistoryPosition?, val generation: Long, val expanded: Boolean) : HistoryCommand
     data class ToggleOpenProgressNote(val key: HistoryRowKey, val generation: Long) : HistoryCommand
     data object StructureChanged : HistoryCommand
     data object Navigate : HistoryCommand
@@ -1669,9 +1665,18 @@ private data class HistoryWindowChunk(
     }
 
     val newestStorageIndex: Long = projections.first().let { row ->
-        (row as? UnitRow.ProgressNote)?.workIndexRange?.lastInclusive ?: row.rowKey.commitIndex
+        (row as? UnitRow.ProgressNote)?.workPositionRange?.lastInclusive?.commitIndex ?: row.rowKey.commitIndex
     }
 }
+
+private data class StreamingCollapseScope(
+    val generation: Long,
+    val streamIdentity: Any? = null,
+    val standaloneWorkSegments: Set<UInt?> = emptySet(),
+    val collapsed: Set<HistoryStreamingWorkGroupKey> = emptySet(),
+)
+
+private fun HistoryStreamingItem.Output.streamingScopeIdentity(): Any = typed?.stream ?: events
 
 private data class HistoryWindowStructure(
     val chunks: List<HistoryWindowChunk>,
@@ -1679,7 +1684,7 @@ private data class HistoryWindowStructure(
     val hasOlder: Boolean,
     val hasNewer: Boolean,
     val structureVersion: Long,
-    val sealedThrough: Long,
+    val sealedThrough: HistoryPosition?,
     val openWorkGroupCollapsed: Boolean,
     val openNoteKey: HistoryRowKey?,
     val openNoteCollapsed: Boolean,

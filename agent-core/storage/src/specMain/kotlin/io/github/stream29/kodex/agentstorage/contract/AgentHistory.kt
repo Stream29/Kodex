@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentstorage.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
@@ -22,6 +23,9 @@ public data class Row(public val commitIndex: Long, public val partIndex: Int) {
     init {
         require(commitIndex > 0 && partIndex >= 0) { "Invalid history row: $commitIndex:$partIndex." }
     }
+
+    public val position: HistoryPosition
+        get() = HistoryPosition(commitIndex, partIndex)
 }
 
 @Serializable
@@ -35,6 +39,49 @@ public data class Span(public val firstInclusive: Long, public val lastInclusive
     public fun toLongRange(): LongRange = firstInclusive..lastInclusive
 }
 
+/** Overflow-safe successor of this [HistoryPosition]. */
+public fun HistoryPosition.nextPosition(): HistoryPosition =
+    if (partIndex < Int.MAX_VALUE) {
+        HistoryPosition(commitIndex, partIndex + 1)
+    } else {
+        check(commitIndex < Long.MAX_VALUE) { "History position overflow at $this." }
+        HistoryPosition(commitIndex + 1L, 0)
+    }
+
+/** Overflow-safe predecessor of this [HistoryPosition], or null at history start `(1, 0)`. */
+public fun HistoryPosition.previousPositionOrNull(): HistoryPosition? = when {
+    partIndex > 0 -> HistoryPosition(commitIndex, partIndex - 1)
+    commitIndex > 1L -> HistoryPosition(commitIndex - 1L, Int.MAX_VALUE)
+    else -> null
+}
+
+/** Inclusive total-order span over [HistoryPosition] within one revert generation. */
+@Serializable
+public data class PositionSpan(
+    public val firstInclusive: HistoryPosition,
+    public val lastInclusive: HistoryPosition,
+) {
+    init {
+        require(firstInclusive <= lastInclusive) {
+            "Invalid history position interval: $firstInclusive..$lastInclusive."
+        }
+    }
+
+    public val commitSpan: Span
+        get() = Span(firstInclusive.commitIndex, lastInclusive.commitIndex)
+
+    public operator fun contains(position: HistoryPosition): Boolean =
+        position >= firstInclusive && position <= lastInclusive
+
+    public companion object {
+        public fun ofCommit(commitIndex: Long): PositionSpan =
+            PositionSpan(HistoryPosition(commitIndex, 0), HistoryPosition(commitIndex, Int.MAX_VALUE))
+
+        public fun ofCommits(firstInclusive: Long, lastInclusive: Long): PositionSpan =
+            PositionSpan(HistoryPosition(firstInclusive, 0), HistoryPosition(lastInclusive, Int.MAX_VALUE))
+    }
+}
+
 @Serializable
 public sealed interface AgentHistoryQuery {
     public val atHead: TimelineHead?
@@ -45,7 +92,7 @@ public sealed interface AgentHistoryQuery {
     }
 
     @Serializable @SerialName("group")
-    public data class Group(override val atHead: TimelineHead, public val groupRange: Span) : AgentHistoryQuery
+    public data class Group(override val atHead: TimelineHead, public val groupRange: PositionSpan) : AgentHistoryQuery
 
     @Serializable @SerialName("turn_patches")
     public data class TurnPatches(override val atHead: TimelineHead, public val patchIndex: Long) : AgentHistoryQuery
@@ -213,11 +260,34 @@ public data class ProgressNoteSummary(
 }
 
 @Serializable
+public data class OpenWorkGroupSummary(
+    public val positionRange: PositionSpan,
+    public val itemCount: Int,
+    public val progressNoteCount: Int,
+    public val elapsed: Duration,
+) {
+    init {
+        require(itemCount >= 0 && progressNoteCount >= 0 && (itemCount > 0 || progressNoteCount > 0)) {
+            "Invalid open work group summary counts: itemCount=$itemCount, progressNoteCount=$progressNoteCount."
+        }
+        require(!elapsed.isNegative() && elapsed.isFinite()) {
+            "Invalid open work group summary elapsed duration: $elapsed."
+        }
+    }
+}
+
+@Serializable
 public data class Boundary(
-    public val sealedThrough: Long,
+    public val sealedThrough: HistoryPosition?,
     public val openProgressNote: Row? = null,
     public val openProgressNoteSummary: ProgressNoteSummary? = null,
-)
+    public val openWorkGroupSummary: OpenWorkGroupSummary? = null,
+    public val openPendingCount: Int = 0,
+) {
+    init {
+        require(openPendingCount >= 0) { "Invalid open pending count: $openPendingCount." }
+    }
+}
 
 @Serializable
 public data class WorkItem(public val row: IndexedAgentCommit, public val elapsed: Duration)
@@ -231,10 +301,10 @@ public sealed interface UnitRow {
 
     @Serializable @SerialName("work_group")
     public data class WorkGroup(
-        public val indexRange: Span,
+        public val positionRange: PositionSpan,
         public val itemCount: Int,
         public val elapsed: Duration,
-        public val anchorIndex: Long,
+        public val anchorPosition: HistoryPosition,
         public val progressNoteCount: Int = 0,
     ) : UnitRow {
         init {
@@ -247,7 +317,7 @@ public sealed interface UnitRow {
     @Serializable @SerialName("progress_note")
     public data class ProgressNote(
         public val row: IndexedAgentCommit,
-        public val workIndexRange: Span?,
+        public val workPositionRange: PositionSpan?,
         public val itemCount: Int,
         public val elapsed: Duration,
     ) : UnitRow {
@@ -271,7 +341,7 @@ public data class ExpandedProgressNote(
 
 @Serializable
 public data class ExpandedGroup(
-    public val anchorIndex: Long,
+    public val anchorPosition: HistoryPosition,
     public val group: AgentHistoryResult.Group,
     public val expandedProgressNotes: List<ExpandedProgressNote> = emptyList(),
 )
@@ -295,7 +365,16 @@ public expect fun TimelineHead.requireHistoryBoundary(atHead: TimelineHead)
 
 public expect suspend fun KodexAgentStorage.readHistory(query: AgentHistoryQuery, currentHead: TimelineHead): AgentHistoryResult
 
-public expect suspend fun KodexAgentStorage.readHistoryWindow(query: WindowQuery, currentHead: TimelineHead): WindowView
+/**
+ * Projects one bounded history window at [WindowQuery.atHead] (or [currentHead] when omitted).
+ * When [knownPendingCount] is non-null, it supplies the caller's already-read effective
+ * `Snapshot.PendingTools` item count at that same head without re-querying pending tools.
+ */
+public expect suspend fun KodexAgentStorage.readHistoryWindow(
+    query: WindowQuery,
+    currentHead: TimelineHead,
+    knownPendingCount: Int? = null,
+): WindowView
 
 public expect suspend fun KodexAgentStorage.lastStreamInvalidatingIndex(head: TimelineHead): Long?
 

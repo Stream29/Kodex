@@ -17,6 +17,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -39,6 +40,7 @@ import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
+import io.github.stream29.kodex.app.ui.LocalBrowserFocusHost
 import io.github.stream29.kodex.app.ui.UiEditorOverlay
 import io.github.stream29.kodex.app.ui.isUiEditorObscured
 import io.github.stream29.kodex.app.ui.rememberUiEditorFocusHandle
@@ -107,11 +109,17 @@ private fun GraphicalApplication(
     val workspaceAvailable = files != null && preview != null
     val filesState = files?.state?.collectAsState()?.value
     val previewState = preview?.state?.collectAsState()?.value ?: EnvironmentPreviewState.Empty
+    val previewActivation = preview?.activationRequests?.collectAsState()?.value
     val pendingPreviewReplacement = preview?.pendingReplacement?.collectAsState()?.value == true
     val previewFile = previewState as? EnvironmentPreviewState.File
     val htmlBundle = (previewFile?.htmlBundleState as? EnvironmentHtmlBundleState.Loaded)?.bundle
     val htmlPlacement = remember { EnvironmentHtmlPlacement() }
     val mermaidCache = rememberMermaidCache()
+    val enlargedController = remember { EnlargedPreviewController() }
+    DisposableEffect(enlargedController) {
+        onDispose { enlargedController.dispose() }
+    }
+    val browserFocusHost = LocalBrowserFocusHost.current
     val environments = if (workspaceAvailable) viewModel.newSession.environments.collectAsState().value else emptyList()
     val referenceEnvironmentsHolder = remember { arrayOf<List<ReferenceEnvironment>>(emptyList()) }
     val projectedReferenceEnvironments = environments.mapNotNull { env ->
@@ -289,12 +297,36 @@ private fun GraphicalApplication(
                     val previewShown = rightShown && rightTool == ToolWindowId.Preview
                     val htmlPreviewShown = previewShown && previewFile?.documentMode == DocumentPreviewMode.Render && htmlBundle != null
                     val enlargedHtml = htmlPreviewShown && previewFile.expandedInApp
-                    val tab = frame.navigation.selectedTab
-                    var mermaid by remember(GraphicalRootOwnerKey(tab), enlargedHtml) {
-                        mutableStateOf<EnlargedMermaid?>(null)
-                    }
-                    val activeEnlarged: EnlargedPreview? = if (enlargedHtml) EnlargedHtml else mermaid
+                    val currentRightShown by rememberUpdatedState(rightShown)
+                    val composeEnlargedSnapshot = EnlargedPreviewHostSnapshot(
+                        popupClosed = frame.popup == ApplicationPopupState.Closed,
+                        menuClosed = overlays.menu == null,
+                        pendingPreviewReplacement = pendingPreviewReplacement,
+                        sceneIsTop = scene?.isTop != false,
+                        selectedTabOwner = frame.navigation.selectedTab?.let(::GraphicalRootOwnerKey),
+                        previewVmOwner = preview?.let(::GraphicalRootOwnerKey),
+                        activeRightTool = rightTool,
+                        rightShown = rightShown,
+                        previewFile = previewFile,
+                        previewActivation = previewActivation,
+                    )
+                    fun liveEnlargedSnapshot(): EnlargedPreviewHostSnapshot = EnlargedPreviewHostSnapshot(
+                        popupClosed = viewModel.popup.value == ApplicationPopupState.Closed,
+                        menuClosed = overlays.menu == null,
+                        pendingPreviewReplacement = preview?.pendingReplacement?.value == true,
+                        sceneIsTop = scene?.isTop != false,
+                        selectedTabOwner = viewModel.navigation.value.selectedTab?.let(::GraphicalRootOwnerKey),
+                        previewVmOwner = preview?.let(::GraphicalRootOwnerKey),
+                        activeRightTool = sidebarSettings.state.value.activeRight,
+                        rightShown = currentRightShown && sidebarSettings.state.value.activeRight != null,
+                        previewFile = preview?.state?.value as? EnvironmentPreviewState.File,
+                        previewActivation = preview?.activationRequests?.value,
+                    )
+                    val activeEnlarged = enlargedController.activePreview(composeEnlargedSnapshot)
                     val hasEnlargedPreview = activeEnlarged != null
+                    SideEffect {
+                        enlargedController.reconcile(liveEnlargedSnapshot())
+                    }
                     val workspaceFocused = remember { mutableStateOf(false) }
                     val pageFocused = remember { mutableStateOf(false) }
                     // The button is remounted at a different call site when the preview moves.
@@ -325,14 +357,16 @@ private fun GraphicalApplication(
                     val rightPreview = remember(layout, resizeEnabled) { mutableStateOf<Int?>(null) }
                     val leftPixels = leftPreview.value ?: layout.left
                     val rightPixels = rightPreview.value ?: layout.right
-                    fun resizeAllowed(): Boolean =
-                        !hasEnlargedPreview && mermaid == null &&
-                            viewModel.popup.value == ApplicationPopupState.Closed && overlays.menu == null &&
-                            preview?.pendingReplacement?.value != true &&
+                    fun resizeAllowed(): Boolean {
+                        val live = liveEnlargedSnapshot()
+                        return !hasEnlargedPreview &&
+                            enlargedController.activePreview(live) == null &&
+                            live.popupClosed && live.menuClosed && !live.pendingPreviewReplacement &&
                             sidebarSettings.requestedWidths.value == requests &&
                             sidebarSettings.state.value.let {
                                 it.activeLeft == configuration.activeLeft && it.activeRight == configuration.activeRight
                             }
+                    }
                     fun commitWidth(side: ToolWindowSide, pixels: Int) {
                         try { sidebarSettings.resizeRequestedWidth(side, pixels.toDouble() / columnPixels) }
                         catch (cancelled: CancellationException) { throw cancelled }
@@ -359,7 +393,9 @@ private fun GraphicalApplication(
                         collapse(side)
                     }
                     fun togglePreviewExpansion() {
-                        if (mermaid != null) return
+                        val live = liveEnlargedSnapshot()
+                        enlargedController.reconcile(live)
+                        if (enlargedController.validMedia(live) != null) return
                         val model = preview ?: return
                         val current = model.state.value as? EnvironmentPreviewState.File ?: return
                         if (current.location != previewFile?.location || current.expandedInApp != enlargedHtml ||
@@ -369,59 +405,137 @@ private fun GraphicalApplication(
                         previewFocusPending.value = true
                     }
                     val modalCovered = scene?.isTop == false
-                    fun stillCurrent(): Boolean = viewModel.navigation.value.selectedTab === tab &&
-                        viewModel.popup.value == ApplicationPopupState.Closed && overlays.menu == null &&
-                        preview?.pendingReplacement?.value != true && scene?.isTop != false
-                    var restore by remember(GraphicalRootOwnerKey(tab), enlargedHtml) {
-                        mutableStateOf<Pair<EnlargedMermaid, HTMLElement>?>(null)
+                    fun openEnlargedMermaid(
+                        origin: EnlargedPreviewOrigin,
+                        source: String,
+                        requester: FocusRequester,
+                        expectedLoadState: EnvironmentFileLoadState? = null,
+                    ) {
+                        enlargedController.open(origin, liveEnlargedSnapshot(), expectedLoadState) {
+                            EnlargedMermaid(source, requester, origin)
+                        }
                     }
-                    fun enlarge(source: String, requester: FocusRequester, fromPreview: Boolean) {
-                        if (!stillCurrent() || hasEnlargedPreview || mermaid != null) return
-                        val file = preview?.state?.value as? EnvironmentPreviewState.File
-                        if (previewShown && file?.expandedInApp == true && file.documentMode == DocumentPreviewMode.Render &&
-                            file.htmlBundleState is EnvironmentHtmlBundleState.Loaded
-                        ) return
-                        val previewOrigin = if (fromPreview) {
-                            if (!previewShown || previewFile == null || preview == null || file == null) return
-                            if (file.location != previewFile.location || file.documentMode != DocumentPreviewMode.Render ||
-                                file.loadState !== previewFile.loadState) return
-                            MermaidPreviewOrigin(previewFile.location, preview.activationRequests.value)
-                        } else null
-                        restore = null
-                        mermaid = EnlargedMermaid(source, requester, previewOrigin)
+                    fun openEnlargedImage(
+                        origin: EnlargedPreviewOrigin,
+                        bitmap: ImageBitmap,
+                        title: String,
+                        imageActions: List<EnlargedImageAction>,
+                        requester: FocusRequester,
+                        expectedLoadState: EnvironmentFileLoadState? = null,
+                    ) {
+                        enlargedController.open(origin, liveEnlargedSnapshot(), expectedLoadState) {
+                            runCatching { bitmap.requireDisplayable() }.getOrNull()?.let { valid ->
+                                EnlargedImage(valid, title, imageActions, requester, origin)
+                            }
+                        }
                     }
-                    fun closeViewer(viewer: EnlargedMermaid) {
-                        if (mermaid !== viewer || !stillCurrent()) return
-                        viewer.dismiss()
-                        mermaid = null
-                        restore = environmentFocusHost()?.let { viewer to it }
+                    fun closeViewer(viewer: EnlargedMedia, restoreFocus: Boolean): Boolean =
+                        enlargedController.close(
+                            expected = viewer,
+                            snapshot = liveEnlargedSnapshot(),
+                            restoreFocus = restoreFocus,
+                            requireBrowserFocusHost = browserFocusHost != null,
+                            captureFocusHost = { environmentFocusHost() },
+                            captureSceneGeneration = { scene?.generation },
+                        )
+                    fun openFileFromImageViewer(
+                        viewer: EnlargedImage,
+                        location: EnvironmentFileLocation,
+                        htmlBundleRoot: String?,
+                    ) {
+                        val model = preview ?: return
+                        val live = liveEnlargedSnapshot()
+                        if (!live.overlayInteractive || model.pendingReplacement.value || model.state.value.isSavingOrReconciling()) {
+                            return
+                        }
+                        if (closeViewer(viewer, restoreFocus = false)) {
+                            model.openFile(location, htmlBundleRoot)
+                        }
                     }
-                    LaunchedEffect(restore) {
-                        val pending = restore ?: return@LaunchedEffect
+                    LaunchedEffect(enlargedController.pendingRestore) {
+                        val pending = enlargedController.pendingRestore ?: return@LaunchedEffect
                         withFrameNanos { }
-                        if (restore !== pending) return@LaunchedEffect
-                        restore = null
-                        // A new Compose target can own the very same canvas after the viewer detaches.
-                        val (returning, host) = pending
-                        if (!stillCurrent() || mermaid != null || scene?.hasFocus == true || environmentFocusHost() !== host) {
-                            return@LaunchedEffect
-                        }
-                        val origin = returning.previewOrigin
-                        if (origin != null) {
-                            val file = preview?.state?.value as? EnvironmentPreviewState.File
-                            if (!origin.isCurrent(file, preview?.activationRequests?.value)) return@LaunchedEffect
-                        }
-                        val focused = try { returning.origin.requestFocus() } catch (_: IllegalStateException) { false }
-                        if (!focused) {
-                            if (origin != null) focusRail(ToolWindowSide.Right, ToolWindowId.Preview)
-                            else if (!composerFocus.requestFocus()) focusRail(ToolWindowSide.Left)
+                        val outcome = enlargedController.consumeRestorePlan(
+                            request = pending,
+                            snapshot = liveEnlargedSnapshot(),
+                            currentSceneGeneration = scene?.generation,
+                            sceneHasFocus = scene?.hasFocus == true,
+                            currentFocusHost = { environmentFocusHost() },
+                            browserHostAllowsRecovery = browserFocusHost?.allowsRecovery != false,
+                        )
+                        when (outcome) {
+                            EnlargedPreviewRestoreOutcome.Skipped -> Unit
+                            EnlargedPreviewRestoreOutcome.ExactTrigger -> {
+                                val focused = try {
+                                    pending.triggerFocus.requestFocus()
+                                } catch (_: IllegalStateException) {
+                                    false
+                                }
+                                if (!focused) {
+                                    when (pending.origin) {
+                                        is EnlargedPreviewOrigin.Preview -> focusRail(ToolWindowSide.Right, ToolWindowId.Preview)
+                                        is EnlargedPreviewOrigin.Conversation ->
+                                            if (!composerFocus.requestFocus()) focusRail(ToolWindowSide.Left)
+                                    }
+                                }
+                            }
+                            EnlargedPreviewRestoreOutcome.FallbackPreviewRail ->
+                                focusRail(ToolWindowSide.Right, ToolWindowId.Preview)
+                            EnlargedPreviewRestoreOutcome.FallbackConversation ->
+                                if (!composerFocus.requestFocus()) focusRail(ToolWindowSide.Left)
                         }
                     }
                     val previewPanel: @Composable () -> Unit = {
                         if (preview != null) {
-                            CompositionLocalProvider(LocalEnlargeMermaid provides { source, requester ->
-                                enlarge(source, requester, true)
-                            }) {
+                            val capturedPreviewFile = previewFile
+                            val capturedActivation = previewActivation
+                            val previewMermaidEnlarge: ((String, FocusRequester) -> Unit)? =
+                                if (capturedPreviewFile != null && capturedActivation != null) {
+                                    val origin = EnlargedPreviewOrigin.Preview(
+                                        vmOwner = GraphicalRootOwnerKey(preview),
+                                        location = capturedPreviewFile.location,
+                                        activation = capturedActivation,
+                                        contentKind = PreviewMediaKind.MarkdownRender,
+                                    )
+                                    val expectedLoad = capturedPreviewFile.loadState
+                                    { source, requester -> openEnlargedMermaid(origin, source, requester, expectedLoad) }
+                                } else {
+                                    null
+                                }
+                            val previewMarkdownImageEnlarge: ((ImageBitmap, String, List<EnlargedImageAction>, FocusRequester) -> Unit)? =
+                                if (capturedPreviewFile != null && capturedActivation != null) {
+                                    val origin = EnlargedPreviewOrigin.Preview(
+                                        vmOwner = GraphicalRootOwnerKey(preview),
+                                        location = capturedPreviewFile.location,
+                                        activation = capturedActivation,
+                                        contentKind = PreviewMediaKind.MarkdownRender,
+                                    )
+                                    val expectedLoad = capturedPreviewFile.loadState
+                                    { bitmap, title, imageActions, requester ->
+                                        openEnlargedImage(origin, bitmap, title, imageActions, requester, expectedLoad)
+                                    }
+                                } else {
+                                    null
+                                }
+                            val previewDirectImageEnlarge: ((ImageBitmap, String, FocusRequester) -> Unit)? =
+                                if (capturedPreviewFile != null && capturedActivation != null) {
+                                    val origin = EnlargedPreviewOrigin.Preview(
+                                        vmOwner = GraphicalRootOwnerKey(preview),
+                                        location = capturedPreviewFile.location,
+                                        activation = capturedActivation,
+                                        contentKind = PreviewMediaKind.DirectImage,
+                                    )
+                                    val expectedLoad = capturedPreviewFile.loadState
+                                    { bitmap, title, requester ->
+                                        openEnlargedImage(origin, bitmap, title, emptyList(), requester, expectedLoad)
+                                    }
+                                } else {
+                                    null
+                                }
+                            CompositionLocalProvider(
+                                LocalEnlargeMermaid provides previewMermaidEnlarge,
+                                LocalEnlargeImage provides previewMarkdownImageEnlarge,
+                            ) {
                                 EnvironmentPreviewPane(
                                     previewState, preview, fileReader, referenceEnvironments, htmlPlacement,
                                     previewEnvironment?.displayName,
@@ -430,10 +544,11 @@ private fun GraphicalApplication(
                                         else collapsePanel(ToolWindowSide.Right)
                                     },
                                     onToggleExpanded = ::togglePreviewExpansion,
-                                    focusExpansionButton = activeEnlarged !is EnlargedMermaid && overlaysUncovered && !modalCovered &&
+                                    focusExpansionButton = activeEnlarged !is EnlargedMedia && overlaysUncovered && !modalCovered &&
                                         (previewFocusPending.value || enlargedHtml && (workspaceFocused.value || scene?.hasFocus != true)),
                                     onExpansionButtonFocused = { previewFocusPending.value = false },
                                     onDocumentBack = overlayBack::activeAction,
+                                    onEnlargeImageFile = previewDirectImageEnlarge,
                                 )
                             }
                         } else {
@@ -659,9 +774,15 @@ private fun GraphicalApplication(
                                                     Text(label, maxLines = 1)
                                                 }
                                             }
-                                        CompositionLocalProvider(LocalEnlargeMermaid provides { source, requester ->
-                                            enlarge(source, requester, false)
-                                        }) {
+                                        val conversationOrigin = EnlargedPreviewOrigin.Conversation(GraphicalRootOwnerKey(selected))
+                                        CompositionLocalProvider(
+                                            LocalEnlargeMermaid provides { source, requester ->
+                                                openEnlargedMermaid(conversationOrigin, source, requester)
+                                            },
+                                            LocalEnlargeImage provides { bitmap, title, imageActions, requester ->
+                                                openEnlargedImage(conversationOrigin, bitmap, title, imageActions, requester)
+                                            },
+                                        ) {
                                             WithEnvironmentConversationPreview(viewModel, selected, agent, referenceEnvironments) {
                                                 AgentPageContent(
                                                     agent, currentNewLineKey, renderer,
@@ -710,8 +831,15 @@ private fun GraphicalApplication(
                                         onClose = { collapsePanel(drawerSide) },
                                     )
                                     val active = if (isLeft) configuration.activeLeft else configuration.activeRight
-                                    fun shouldTransfer() = enabled && restore == null && mermaid == null &&
-                                        stillCurrent() && (pageFocused.value || scene?.hasFocus != true)
+                                    fun shouldTransfer(): Boolean {
+                                        val live = liveEnlargedSnapshot()
+                                        return enabled &&
+                                            enlargedController.pendingRestore == null &&
+                                            enlargedController.activePreview(live) == null &&
+                                            live.overlayInteractive &&
+                                            live.selectedTabOwner == frame.navigation.selectedTab?.let(::GraphicalRootOwnerKey) &&
+                                            (pageFocused.value || scene?.hasFocus != true)
+                                    }
                                     val transfer = shouldTransfer()
                                     LaunchedEffect(transfer, drawerSide, active) {
                                         if (transfer) {
@@ -784,7 +912,7 @@ private fun GraphicalApplication(
                                 val close: () -> Unit = {
                                     when (activeEnlarged) {
                                         EnlargedHtml -> togglePreviewExpansion()
-                                        is EnlargedMermaid -> closeViewer(activeEnlarged)
+                                        is EnlargedMedia -> closeViewer(activeEnlarged, restoreFocus = true)
                                     }
                                 }
                                 overlayBack.Handler(
@@ -799,6 +927,17 @@ private fun GraphicalApplication(
                                     when (activeEnlarged) {
                                         EnlargedHtml -> previewPanel()
                                         is EnlargedMermaid -> MermaidViewer(activeEnlarged, enabled, close)
+                                        is EnlargedImage -> ImageViewer(
+                                            viewer = activeEnlarged,
+                                            enabled = enabled,
+                                            onClose = close,
+                                            canOpenFile = preview != null &&
+                                                !pendingPreviewReplacement &&
+                                                !previewState.isSavingOrReconciling(),
+                                            onOpenFile = { location, htmlBundleRoot ->
+                                                openFileFromImageViewer(activeEnlarged, location, htmlBundleRoot)
+                                            },
+                                        )
                                     }
                                 }
                             }
@@ -811,7 +950,7 @@ private fun GraphicalApplication(
                                 title = environmentFileName(previewFile.location.path),
                                 placement = htmlPlacement,
                                 visible = rightShown && rightTool == ToolWindowId.Preview &&
-                                    activeEnlarged !is EnlargedMermaid &&
+                                    activeEnlarged !is EnlargedMedia &&
                                     previewFile.documentMode == DocumentPreviewMode.Render &&
                                     overlaysUncovered,
                             )
@@ -819,7 +958,7 @@ private fun GraphicalApplication(
                     }
                     if (activeEnlarged is EnlargedMermaid) {
                         MermaidViewerFrame(activeEnlarged, htmlPlacement.environmentOrigin, overlaysUncovered && !modalCovered) {
-                            closeViewer(activeEnlarged)
+                            closeViewer(activeEnlarged, restoreFocus = true)
                         }
                     }
                 }
@@ -940,10 +1079,6 @@ private class InSceneOverlayBack {
 }
 
 private class DockedLayoutHistory(var previous: DockedSidebarLayout? = null)
-private class GraphicalRootOwnerKey(private val owner: Any?) {
-    override fun equals(other: Any?): Boolean = other is GraphicalRootOwnerKey && other.owner === owner
-    override fun hashCode(): Int = 0
-}
 
 private val GraphicalSidebarSplitterWidth = 8.dp
 private val MinimumGraphicalBodyWidth = 320.dp

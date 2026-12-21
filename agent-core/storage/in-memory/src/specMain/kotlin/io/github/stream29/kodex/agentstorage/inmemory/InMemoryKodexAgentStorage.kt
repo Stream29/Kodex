@@ -22,11 +22,11 @@ import io.github.stream29.kodex.agentstorage.contract.HistoryProjectionScope
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.PositionSpan
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnStopSnapshot
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
@@ -80,7 +80,22 @@ public expect class InMemoryKodexAgentStorage(
         limit: Int,
         expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit>
-    override suspend fun summarizeWorkIntervals(ranges: List<WorkIntervalRange>): List<WorkIntervalSummary>
+    override suspend fun getFirstHistoryCommitsIn(
+        span: PositionSpan,
+        scope: HistoryProjectionScope,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit>
+    override suspend fun getLastHistoryCommitsIn(
+        span: PositionSpan,
+        scope: HistoryProjectionScope,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit>
+    override suspend fun summarizeWorkIntervals(
+        ranges: List<PositionSpan>,
+        expectedRevertClock: RevertClock?,
+    ): List<WorkIntervalSummary>
     override suspend fun commitInitial(expectedRevertClock: RevertClock, commits: List<AgentCommit>, timestamp: Instant)
     override suspend fun commitIfAt(
         revertClock: RevertClock,

@@ -202,6 +202,7 @@ private fun PostgresKodexSessionRepository.cli(): CliEngine {
     return object : CliCoreBackend by unusedPorts {
         override val clock: Clock get() = Clock.System
         override suspend fun getEnvironments() = emptyList<EnvironmentDescriptor>()
+        override suspend fun getEnvironmentsForCwdDisplay() = emptyList<EnvironmentDescriptor>()
         override suspend fun getProviderCatalogs() = emptyList<io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry>()
         override suspend fun listProviders() = emptyList<io.github.stream29.kodex.app.settings.contract.ProviderSummary>()
         override suspend fun listAgents(query: AgentCatalogQuery) = sessions.listAgents(query)

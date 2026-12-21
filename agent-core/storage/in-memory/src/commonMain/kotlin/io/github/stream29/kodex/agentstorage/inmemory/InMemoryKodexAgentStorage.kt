@@ -444,24 +444,46 @@ public actual class InMemoryKodexAgentStorage private constructor(
     ): List<IndexedAgentCommit> =
         pageByPredicate(range, limit, expectedRevertClock, newest = true) { scope.matches(it.commit) }
 
+    public actual override suspend fun getFirstHistoryCommitsIn(
+        span: PositionSpan,
+        scope: HistoryProjectionScope,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> =
+        pageBySpanPredicate(span, limit, expectedRevertClock, newest = false) { scope.matches(it.commit) }
+
+    public actual override suspend fun getLastHistoryCommitsIn(
+        span: PositionSpan,
+        scope: HistoryProjectionScope,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> =
+        pageBySpanPredicate(span, limit, expectedRevertClock, newest = true) { scope.matches(it.commit) }
+
     public actual override suspend fun summarizeWorkIntervals(
-        ranges: List<WorkIntervalRange>,
+        ranges: List<PositionSpan>,
+        expectedRevertClock: RevertClock?,
     ): List<WorkIntervalSummary> {
-        if (ranges.isEmpty()) return emptyList()
+        if (ranges.isEmpty()) {
+            if (expectedRevertClock != null) access { requireRevertClock(expectedRevertClock) }
+            return emptyList()
+        }
         return access {
+            requireRevertClock(expectedRevertClock)
             ranges.map { range ->
-                var firstIndex: Long? = null
-                var lastIndex: Long? = null
+                var firstPosition: HistoryPosition? = null
+                var lastPosition: HistoryPosition? = null
                 var itemCount = 0
                 var progressNoteCount = 0
                 var lastCreatedAt: Instant? = null
-                for (position in positionsIn(range.toLongRange())) {
+                for (position in positionsIn(range.firstInclusive.commitIndex..range.lastInclusive.commitIndex)) {
                     for (record in groups[position].records) {
+                        if (record.position !in range) continue
                         val isWork = record.commit.commitType in CommitType.WorkCommitTypes
                         val isNote = record.commit is IndexEvent.NoSteer.ProgressNote
                         if (!isWork && !isNote) continue
-                        if (firstIndex == null) firstIndex = record.commitIndex
-                        lastIndex = record.commitIndex
+                        if (firstPosition == null) firstPosition = record.position
+                        lastPosition = record.position
                         if (isWork) itemCount++
                         if (isNote) progressNoteCount++
                         val current = lastCreatedAt
@@ -472,8 +494,8 @@ public actual class InMemoryKodexAgentStorage private constructor(
                     WorkIntervalSummary()
                 } else {
                     WorkIntervalSummary(
-                        firstIndex = firstIndex,
-                        lastIndex = lastIndex,
+                        firstPosition = firstPosition,
+                        lastPosition = lastPosition,
                         itemCount = itemCount,
                         lastCreatedAt = lastCreatedAt,
                         progressNoteCount = progressNoteCount,
@@ -514,6 +536,25 @@ public actual class InMemoryKodexAgentStorage private constructor(
         val positions = positionsIn(range)
         val matchingGroups = (if (newest) positions.reversed() else positions).asSequence()
             .map { position -> groups[position].records.filter(predicate) }
+            .filter { it.isNotEmpty() }
+            .take(limit)
+            .toList()
+        (if (newest) matchingGroups.asReversed() else matchingGroups).flatten()
+    }
+
+    private suspend fun pageBySpanPredicate(
+        span: PositionSpan,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+        newest: Boolean,
+        predicate: (IndexedAgentCommit) -> Boolean,
+    ): List<IndexedAgentCommit> = access {
+        requireRevertClock(expectedRevertClock)
+        require(limit >= 0) { "Limit $limit must be non-negative." }
+        if (limit == 0) return@access emptyList()
+        val positions = positionsIn(span.firstInclusive.commitIndex..span.lastInclusive.commitIndex)
+        val matchingGroups = (if (newest) positions.reversed() else positions).asSequence()
+            .map { position -> groups[position].records.filter { it.position in span && predicate(it) } }
             .filter { it.isNotEmpty() }
             .take(limit)
             .toList()

@@ -154,13 +154,14 @@ public class AgentControlOperations(
                         ?: throw AgentNotFound()
                     val summary = checkNotNull(neighbors.selected)
                     val selected = summary.toSubagentSummary(active, online)
+                    val core = storage.readCore(
+                        head, selected.updatedAt, userAnswers = summary.identity.parentAgentId == null,
+                        running = agentId in active,
+                    )
                     AgentSnapshotResult.Open(
                         head = head,
-                        core = storage.readCore(
-                            head, selected.updatedAt, userAnswers = summary.identity.parentAgentId == null,
-                            running = agentId in active,
-                        ),
-                        window = storage.readHistoryWindow(query.window, head),
+                        core = core,
+                        window = storage.readHistoryWindow(query.window, head, knownPendingCount = core.state.pending.size),
                         metadata = Metadata(
                             selected, neighbors.parent?.toSubagentSummary(active, online), neighbors.selectedSessionLifecycle,
                         ),

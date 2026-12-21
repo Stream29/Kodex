@@ -30,7 +30,7 @@ main{position:absolute;left:0;top:0;transform-origin:0 0;pointer-events:none;ove
             type, viewerGen:v.viewerGen, renderSeq:v.renderSeq, themeBg:v.themeBg,
             preserveViewport:v.preserveViewport, scale, code:type === 'viewerError' ? 'INVALID_OUTPUT' : undefined
         });
-        const usable = () => visible && innerWidth > 16 && innerHeight > 16;
+        const usable = () => visible && innerWidth > ${MediaViewportConstants.MinUsableViewportCssPx} && innerHeight > ${MediaViewportConstants.MinUsableViewportCssPx};
         function release() {
             for (const id of pointers.keys()) if (document.body.hasPointerCapture(id)) document.body.releasePointerCapture(id);
             pointers.clear();
@@ -51,8 +51,12 @@ main{position:absolute;left:0;top:0;transform-origin:0 0;pointer-events:none;ove
         }
         function transform(next, ax, ay, bx = ax, by = ay) {
             if (!usable() || !shown) return;
+            if (!Number.isFinite(next) || next <= 0 ||
+                !Number.isFinite(scale) || scale <= 0 ||
+                !Number.isFinite(ax) || !Number.isFinite(ay) ||
+                !Number.isFinite(bx) || !Number.isFinite(by)) return;
             fit = false;
-            next = Math.max(Math.min(0.05, scale), Math.min(Math.max(32, scale), next));
+            next = Math.max(Math.min(${MediaViewportConstants.MinScale}, scale), Math.min(Math.max(${MediaViewportConstants.MaxScale}, scale), next));
             x = bx + (x - ax) * next / scale;
             y = by + (y - ay) * next / scale;
             const changed = scale !== next;
@@ -62,14 +66,16 @@ main{position:absolute;left:0;top:0;transform-origin:0 0;pointer-events:none;ove
         }
         const resize = new ResizeObserver(() => {
             if (!usable()) return release();
+            if (vw != null && vh != null && (innerWidth !== vw || innerHeight !== vh)) release();
             const old = scale;
             paint();
             if (old !== scale) send('scaleChanged');
         });
         addEventListener('wheel', e => {
             e.preventDefault();
-            const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerHeight : 1;
-            transform(scale * Math.exp(-e.deltaY * unit / 500), e.clientX, e.clientY);
+            if (!usable() || !shown || !Number.isFinite(e.deltaY) || e.deltaY === 0) return;
+            const unit = e.deltaMode === 1 ? ${MediaViewportConstants.WheelLinePx} : e.deltaMode === 2 ? innerHeight : 1;
+            transform(scale * Math.exp(-e.deltaY * unit / ${MediaViewportConstants.WheelDecay}), e.clientX, e.clientY);
         }, {passive:false});
         function gesture() {
             const [a, b = a] = pointers.values();
@@ -85,10 +91,12 @@ main{position:absolute;left:0;top:0;transform-origin:0 0;pointer-events:none;ove
             const [ax,ay,a] = gesture();
             pointers.set(e.pointerId,e);
             const [bx,by,b] = gesture();
+            if (ax === bx && ay === by && a === b) return;
             transform(a && b ? scale*b/a : scale, ax, ay, bx, by);
         });
-        for (const event of ['pointerup','pointercancel','lostpointercapture'])
+        for (const event of ['pointerup','lostpointercapture'])
             addEventListener(event, e => pointers.delete(e.pointerId));
+        addEventListener('pointercancel', release);
         addEventListener('blur', release);
         addEventListener('pagehide', release);
         addEventListener('keydown', e => {
@@ -127,7 +135,7 @@ main{position:absolute;left:0;top:0;transform-origin:0 0;pointer-events:none;ove
             } else if (v.type === 'view' && shown === v.renderSeq && usable()) {
                 if (v.action === 'fit') { fit = true; paint(); send('scaleChanged'); }
                 else {
-                    const next = {actual:1, zoomIn:scale*1.25, zoomOut:scale/1.25}[v.action];
+                    const next = {actual:1, zoomIn:scale*${MediaViewportConstants.StepFactor}, zoomOut:scale/${MediaViewportConstants.StepFactor}}[v.action];
                     if (Number.isFinite(next)) transform(next, innerWidth/2, innerHeight/2);
                 }
             }

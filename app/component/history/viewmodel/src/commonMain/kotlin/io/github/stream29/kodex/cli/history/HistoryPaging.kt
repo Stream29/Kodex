@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
@@ -9,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.contract.Row
 import io.github.stream29.kodex.agentstorage.contract.UnitRow
 import io.github.stream29.kodex.agentstorage.contract.requireHistoryBoundary
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
+import io.github.stream29.kodex.app.history.contract.HistoryRowKind
 
 internal suspend fun HistoryProjectionPort.readAt(query: AgentHistoryQuery): AgentHistoryResult {
     val head = checkNotNull(query.atHead)
@@ -28,8 +30,12 @@ internal val PageContinuation.cursorOrNull: Long?
 
 internal fun Row.toHistoryRowKey(): HistoryRowKey = HistoryRowKey(commitIndex, partIndex)
 
-internal fun Row.isBefore(other: Row): Boolean =
-    commitIndex < other.commitIndex || (commitIndex == other.commitIndex && partIndex < other.partIndex)
+internal fun HistoryRowKey.toPositionOrNull(): HistoryPosition? =
+    if (kind == HistoryRowKind.Committed && commitIndex > 0L && partIndex >= 0) {
+        HistoryPosition(commitIndex, partIndex)
+    } else null
+
+internal fun Row.isBefore(other: Row): Boolean = position < other.position
 
 internal fun HistoryRowKey.isAfter(other: HistoryRowKey): Boolean =
     commitIndex > other.commitIndex || (commitIndex == other.commitIndex && partIndex > other.partIndex)
@@ -38,8 +44,21 @@ internal val UnitRow.rowKey: HistoryRowKey
     get() = when (this) {
         is UnitRow.Stable -> HistoryRowKey(row.commitIndex, row.partIndex)
         is UnitRow.ProgressNote -> HistoryRowKey(row.commitIndex, row.partIndex)
-        is UnitRow.WorkGroup -> HistoryRowKey(anchorIndex, -1)
+        is UnitRow.WorkGroup -> HistoryRowKey.sealedWorkGroup(anchorPosition)
     }
+
+internal val UnitRow.position: HistoryPosition
+    get() = when (this) {
+        is UnitRow.Stable -> row.position
+        is UnitRow.ProgressNote -> row.position
+        is UnitRow.WorkGroup -> anchorPosition
+    }
+
+internal fun UnitRow.isInOpenSpan(sealedThrough: HistoryPosition?): Boolean = when (this) {
+    is UnitRow.WorkGroup -> false
+    is UnitRow.Stable -> sealedThrough == null || row.position > sealedThrough
+    is UnitRow.ProgressNote -> sealedThrough == null || row.position > sealedThrough
+}
 
 internal val UnitRow.isWork: Boolean
     get() = this is UnitRow.Stable && row.commit.commitType in CommitType.WorkCommitTypes

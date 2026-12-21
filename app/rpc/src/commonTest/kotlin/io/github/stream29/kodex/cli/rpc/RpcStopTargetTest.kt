@@ -80,7 +80,7 @@ private val stopTestAnsweredAsk = stopTestAsk.copy(
     ),
 )
 private val stopTestWindow = WindowView(
-    emptyList(), null, PageContinuation.Exhausted, PageContinuation.Exhausted, Boundary(0), null,
+    emptyList(), null, PageContinuation.Exhausted, PageContinuation.Exhausted, Boundary(null), null,
     emptyList(), emptyList(),
 )
 

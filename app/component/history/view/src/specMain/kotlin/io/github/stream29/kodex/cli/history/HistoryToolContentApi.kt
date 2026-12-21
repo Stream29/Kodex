@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpd
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingSegment
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.applypatch.Patch
 import kotlin.time.Duration
@@ -137,6 +138,15 @@ public expect fun HistoryEventContent(
 @Composable
 public expect fun HistoryStreamingContent(
     item: HistoryStreamingItem, renderer: HistoryContentRenderer, onContentChange: () -> Unit = {},
+)
+
+/** Renders one projected streaming segment while preserving stream-scoped keys and content-change notifications. */
+@Composable
+public expect fun HistoryStreamingSegmentContent(
+    segment: HistoryStreamingSegment,
+    item: HistoryStreamingItem,
+    renderer: HistoryContentRenderer,
+    onContentChange: () -> Unit = {},
 )
 
 @Composable

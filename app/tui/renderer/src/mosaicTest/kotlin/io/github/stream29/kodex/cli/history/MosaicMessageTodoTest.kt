@@ -7,6 +7,7 @@ import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Box
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
@@ -139,7 +140,7 @@ val mosaicMessageTodoTest by testSuite {
         )
         val window = ProjectedMosaicWindow(
             items = listOf(child, note, group),
-            keys = listOf(HistoryRowKey(3L, 0), HistoryRowKey(2L, 0), HistoryRowKey(2L, -1)),
+            keys = listOf(HistoryRowKey(3L, 0), HistoryRowKey(2L, 0), HistoryRowKey.sealedWorkGroup(HistoryPosition(4L, 0))),
             depths = listOf(2, 1, 0),
         )
         val model = FakeMosaicHistoryModel(window)

@@ -188,6 +188,19 @@ internal class MosaicHistoryListRenderer(
     @Composable override fun NestedRow(depth: Int, content: @Composable () -> Unit) {
         HistoryNestedRow(depth, content)
     }
+    @Composable override fun StreamingWorkGroupHeading(
+        title: String, expanded: Boolean, onToggle: () -> Unit,
+    ) {
+        TuiPressable(onToggle, Modifier.fillMaxWidth()) { focused, hovered, pressed ->
+            val marker = if (expanded) "v" else ">"
+            HistoryItemHeader(
+                "$marker $title",
+                elapsed = null,
+                modifier = Modifier.fillMaxWidth(),
+                textStyle = tuiInteractionTextStyle(selected = focused, hovered = hovered, pressed = pressed),
+            )
+        }
+    }
     @Composable override fun Marker(value: String, failed: Boolean) {
         WrappedHistoryText(
             if (failed) value.terminalDiagnosticText() else value,

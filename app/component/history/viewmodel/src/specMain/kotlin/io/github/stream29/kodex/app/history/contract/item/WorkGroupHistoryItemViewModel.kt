@@ -1,8 +1,9 @@
 package io.github.stream29.kodex.app.history.contract.item
 
+import io.github.stream29.kodex.agentstorage.contract.PositionSpan
 import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
-
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
+import io.github.stream29.kodex.app.history.contract.HistoryRowKind
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
@@ -18,6 +19,10 @@ import kotlin.time.Duration
 public interface WorkGroupHistoryItemViewModel : HistoryItemViewModel {
     /** Non-empty sparse storage span covered by this group, with a positive first index. */
     public val indexRange: LongRange
+
+    /** Exact inclusive position span covered by this group. */
+    public val positionRange: PositionSpan
+        get() = PositionSpan.ofCommits(indexRange.first, indexRange.last)
 
     /** Number of work items, including those nested under progress notes. */
     public val itemCount: Int
@@ -124,7 +129,9 @@ internal fun requireNewestFirstChildren(
     children: List<WorkGroupChildHistoryItemViewModel>,
     childKeys: List<HistoryRowKey>,
 ) {
-    require(childKeys.size == children.size && childKeys.indices.all { childKeys[it].commitIndex == children[it].index })
+    require(childKeys.size == children.size && childKeys.indices.all {
+        childKeys[it].kind == HistoryRowKind.Committed && childKeys[it].commitIndex == children[it].index
+    })
     require(childKeys.zipWithNext().all { (newer, older) ->
         newer.commitIndex > older.commitIndex ||
             (newer.commitIndex == older.commitIndex && newer.partIndex > older.partIndex)

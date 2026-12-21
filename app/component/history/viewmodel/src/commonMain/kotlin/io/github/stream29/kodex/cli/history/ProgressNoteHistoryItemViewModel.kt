@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.history
 
+import io.github.stream29.kodex.agentstorage.contract.PositionSpan
 import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
@@ -29,7 +30,7 @@ internal class ProgressNoteHistoryItemViewModelImpl(
     override val workItemCount: Int,
     override val elapsed: Duration,
     private val context: HistoryItemLoadContext,
-    private val workIndexRange: LongRange = LongRange.EMPTY,
+    private val workPositionRange: PositionSpan? = null,
     private val onToggleOpen: (() -> Unit)? = null,
     private val onStructureChanged: (() -> Unit)? = null,
     override val todo: List<PlanItemArg>? = null,
@@ -52,7 +53,8 @@ internal class ProgressNoteHistoryItemViewModelImpl(
     private var openThrough: Long = commitIndex
 
     fun containsStableIndex(index: Long): Boolean =
-        index in commitIndex..openThrough || (workItemCount > 0 && index in workIndexRange)
+        index in commitIndex..openThrough ||
+            (workItemCount > 0 && workPositionRange != null && index in workPositionRange.commitSpan.toLongRange())
 
     fun containsMaterializedChild(target: HistoryItemViewModel): Boolean {
         val expanded = mutableState.value as? ProgressNoteHistoryItemState.Expanded ?: return false

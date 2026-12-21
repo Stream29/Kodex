@@ -4,6 +4,7 @@ package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.MaterialTheme
@@ -13,6 +14,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.key.Key
@@ -1308,6 +1310,175 @@ val assistantMarkdownImageLayoutTest by testSuite {
                     scene.pumpLayoutFrames(6, startNanos = 1_000_000_000L)
                     assertTrue(openedFiles.isEmpty())
                     assertEquals(listOf("https://example.test/narrow-full"), openedUrls)
+                } finally {
+                    scene.close()
+                }
+            }
+        }
+    }
+
+    test("P6: raised collapse thresholds for 2-3 actions, <52.dp inline anti-crush overlay menu, and post-menu-exit Enlarge focus handoff") {
+        withContext(Dispatchers.Default) {
+            awaitLayoutWasmReady()
+            val validDataUrl = "data:image/png;base64,${Base64.encode(TestPng2x1Bytes)}"
+
+            // 1. Collapse thresholds: 2 actions collapse at 240.dp (<260.dp), 3 actions collapse at 300.dp (<340.dp) and expand at 380.dp
+            run {
+                var failRefresh = false
+                var readCount = 0
+                val reader = object : EnvironmentFileReader {
+                    override suspend fun read(
+                        location: EnvironmentFileLocation,
+                        maxBytes: Long?,
+                        condition: FileReadCondition,
+                    ): EnvironmentFileRead {
+                        readCount++
+                        if (failRefresh) {
+                            return EnvironmentFileRead.Content(
+                                EnvironmentFilePayload(location.path, "image/png", EnvironmentFileKind.TooLarge, 9_000_000L, reason = "Too large"),
+                                TestVersion0,
+                            )
+                        }
+                        return EnvironmentFileRead.Content(testImagePayload(location.path), version = TestVersion0)
+                    }
+                }
+                val env = markdownImageEnvironment(
+                    reader = reader,
+                    environments = TestReferenceEnvs,
+                    defaultEnvironmentId = "env-linux",
+                    baseDirectory = "/repo",
+                    open = {},
+                    refreshVisibleImages = true,
+                    htmlBundleRootFor = { loc -> "/repo".takeIf { loc.environmentId == "env-linux" } },
+                )
+                var boxWidth by mutableStateOf(240.dp)
+                val md = "[![thumb](assets/t.png)](assets/full.png)"
+                val scene = ImageComposeScene(width = 480, height = 320, density = Density(1f)) {
+                    MaterialTheme {
+                        CompositionLocalProvider(
+                            LocalMarkdownImageEnvironment provides env,
+                            LocalMarkdownImageTiming provides MarkdownImageTiming(pollIntervalMs = 20L),
+                            LocalEnlargeImage provides { _, _, _, _ -> },
+                        ) {
+                            Box(Modifier.width(boxWidth)) {
+                                AssistantMarkdownText(md)
+                            }
+                        }
+                    }
+                }
+                try {
+                    scene.pumpLayoutFrames(10)
+                    // At 240.dp with 2 secondary actions (Open file preview + Open link), collapses into Image actions!
+                    assertTrue(
+                        scene.mergedSemantics().any {
+                            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Image actions") == true
+                        },
+                        "2 actions at 240.dp must collapse into overflow menu",
+                    )
+
+                    // Trigger refresh failure while retaining old bitmap -> now 3 secondary actions (Open file preview, Open link, Retry)
+                    failRefresh = true
+                    delay(40)
+                    scene.pumpLayoutFrames(10, 200_000_000L)
+                    assertTrue(readCount >= 2)
+
+                    // At 300.dp (<340.dp) with 3 actions -> still collapses into Image actions!
+                    boxWidth = 300.dp
+                    scene.pumpLayoutFrames(8, 400_000_000L)
+                    assertTrue(
+                        scene.mergedSemantics().any {
+                            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Image actions") == true
+                        },
+                        "3 actions at 300.dp must collapse into overflow menu",
+                    )
+
+                    // At 380.dp (>=340.dp) with 3 actions -> shows all 3 inline buttons!
+                    boxWidth = 380.dp
+                    scene.pumpLayoutFrames(8, 600_000_000L)
+                    val expandedTexts = scene.mergedSemantics().texts()
+                    assertTrue("Open file preview" in expandedTexts, "$expandedTexts")
+                    assertTrue("Open link" in expandedTexts, "$expandedTexts")
+                    assertTrue("Retry" in expandedTexts, "$expandedTexts")
+                } finally {
+                    scene.close()
+                }
+            }
+
+            // 2. <52.dp ultra-narrow inline image keeps non-zero image width, overlays menu with Enlarge first,
+            //    waits for EditorDropdownMenu exit (scene.isTop), suppresses menu refocus, and hands focus to ImageViewer Close!
+            run {
+                val enlargedRequests = mutableListOf<Triple<ImageBitmap, String, FocusRequester>>()
+                var activeViewer by mutableStateOf<EnlargedImage?>(null)
+                var sceneTopDuringEnlarge: Boolean? = null
+                val inlineImage = MarkdownImage(
+                    id = "narrow-inline",
+                    label = "tiny-inline",
+                    source = MarkdownImage.Source.Embedded(validDataUrl),
+                    navigationTarget = MarkdownImage.NavigationTarget.ExternalUrl("https://example.test/full"),
+                )
+                val scene = ImageComposeScene(width = 480, height = 320, density = Density(1f)) {
+                    MaterialTheme {
+                        DirectionalFocusBoundary {
+                            val currentScene = LocalSceneFocusScope.current
+                            Box(Modifier.fillMaxSize()) {
+                                CompositionLocalProvider(
+                                    LocalEnlargeImage provides { bitmap, title, actions, requester ->
+                                        sceneTopDuringEnlarge = currentScene?.isTop
+                                        enlargedRequests += Triple(bitmap, title, requester)
+                                        activeViewer = EnlargedImage(
+                                            bitmap = bitmap,
+                                            title = title,
+                                            actions = actions,
+                                            triggerFocus = requester,
+                                            origin = EnlargedPreviewOrigin.Conversation(GraphicalRootOwnerKey(Any())),
+                                        )
+                                    },
+                                ) {
+                                    Box(Modifier.size(44.dp, 40.dp)) {
+                                        AssistantMarkdownImage(inlineImage, inline = true)
+                                    }
+                                }
+                                activeViewer?.let { viewer ->
+                                    ImageViewer(
+                                        viewer = viewer,
+                                        enabled = currentScene?.isTop != false,
+                                        onClose = { activeViewer = null },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                try {
+                    scene.pumpLayoutFrames(10)
+                    val unmerged = scene.unmergedSemantics()
+                    val imgNode = unmerged.first {
+                        it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("tiny-inline") == true
+                    }
+                    assertTrue(imgNode.boundsInRoot.width >= 40f, "Narrow inline image must not be crushed: ${imgNode.boundsInRoot}")
+
+                    // Open overlay Image actions menu -> Enlarge is the first item!
+                    scene.mergedSemantics().clickByActionLabel("Image actions")
+                    scene.pumpLayoutFrames(8, 200_000_000L)
+                    val menuItems = scene.mergedSemantics().filter {
+                        it.config.getOrNull(SemanticsActions.OnClick) != null &&
+                            it.config.getOrNull(SemanticsProperties.Text)?.any { t -> t.text == "Enlarge" || t.text == "Open link" } == true
+                    }
+                    assertEquals(listOf("Enlarge", "Open link"), menuItems.map { it.config[SemanticsProperties.Text].first().text })
+
+                    // Choose Enlarge -> waits for EditorDropdownMenu exit (scene.isTop == true), opens viewer, Close owns focus!
+                    menuItems.first().config[SemanticsActions.OnClick].action?.invoke()
+                    scene.pumpLayoutFrames(20, 400_000_000L)
+
+                    assertEquals(1, enlargedRequests.size)
+                    assertEquals(true, sceneTopDuringEnlarge, "Enlarge must fire only after EditorDropdownMenu exits and scene.isTop is true")
+                    assertNotNull(activeViewer)
+
+                    val closeBtn = scene.mergedSemantics().first {
+                        it.config.getOrNull(SemanticsActions.OnClick) != null &&
+                            it.config.getOrNull(SemanticsProperties.Text)?.any { t -> t.text == "Close" } == true
+                    }
+                    assertEquals(true, closeBtn.config.getOrNull(SemanticsProperties.Focused), "Close must own focus without menu refocus stealing it")
                 } finally {
                     scene.close()
                 }
