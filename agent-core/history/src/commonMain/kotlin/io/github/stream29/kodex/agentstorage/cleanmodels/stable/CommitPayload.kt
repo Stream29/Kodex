@@ -15,11 +15,14 @@ private fun JsonElement.sanitized(): JsonElement = when (this) {
     is JsonObject -> JsonObject(entries.associate { it.key.sanitizePostgresText() to it.value.sanitized() })
 }
 
-public actual fun AgentCommit.encodePayloadJson(json: Json): String {
+public actual fun AgentCommit.encodePayloadJsonElement(json: Json): JsonElement {
     val fields = json.encodeToJsonElement(AgentCommit.serializer(), this).jsonObject
     val payload = if (this is KodexAgentSettings) JsonObject(fields - "name") else fields
-    return payload.sanitized().toString()
+    return payload.sanitized()
 }
+
+public actual fun AgentCommit.encodePayloadJson(json: Json): String =
+    encodePayloadJsonElement(json).toString()
 
 public actual fun CommitType.decodePayloadJson(payloadJson: String, json: Json): AgentCommit =
     json.decodeFromString(AgentCommit.serializer(), payloadJson).also {

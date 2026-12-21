@@ -4,6 +4,7 @@ import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlin.time.Instant
 
 /** PostgreSQL commit_type. Leaf names belong to the payload discriminator. */
@@ -106,3 +107,11 @@ public data class HistoryPosition(public val commitIndex: Long, public val partI
 public expect fun AgentCommit.encodePayloadJson(json: Json = OpenAiJsonCodec): String
 public expect fun CommitType.decodePayloadJson(payloadJson: String, json: Json = OpenAiJsonCodec): AgentCommit
 public expect fun String.sanitizePostgresText(): String
+
+/**
+ * Encodes this commit payload as a sanitized JSON tree using [json] (defaulting to [OpenAiJsonCodec]).
+ *
+ * Strips the top-level `"name"` field for [KodexAgentSettings] and recursively replaces real NUL
+ * (`\u0000`) characters with `\uFFFD` in object keys and string values.
+ */
+public expect fun AgentCommit.encodePayloadJsonElement(json: Json = OpenAiJsonCodec): JsonElement

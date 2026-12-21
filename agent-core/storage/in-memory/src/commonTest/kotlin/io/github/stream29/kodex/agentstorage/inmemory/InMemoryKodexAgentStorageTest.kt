@@ -349,4 +349,142 @@ val inMemoryKodexAgentStorageTest by testSuite {
         assertNull(db.settleParkedAwaitStopIfAt(f2.revertClock, mixedIdx, f2.turnClock))
         assertEquals(mixedIdx, db.latestIndex())
     }
+
+    test("readCommitGroupPage matches reference model across bidirectional paging, part order, probe-only limit=0, empty bounds, and revert clock checks") {
+        fun referencePage(
+            allGroups: List<List<IndexedAgentCommit>>,
+            range: LongRange,
+            types: Set<CommitType>,
+            limit: Int,
+            direction: CommitGroupPageDirection,
+        ): CommitGroupPage {
+            if (range.isEmpty() || types.isEmpty()) return CommitGroupPage(emptyList(), hasMore = false)
+            val matching = allGroups
+                .filter { group -> group.first().commitIndex in range }
+                .mapNotNull { group -> group.filter { it.commit.commitType in types }.takeIf { it.isNotEmpty() } }
+            val hasMore = matching.size > limit
+            val visible = when {
+                limit == 0 -> emptyList()
+                direction == CommitGroupPageDirection.First -> matching.take(limit)
+                else -> matching.takeLast(limit)
+            }
+            return CommitGroupPage(visible, hasMore)
+        }
+
+        val initialSettings = settings()
+        val rawRows = listOf(
+            IndexedAgentCommit(1L, initialSettings, timestamp(1), 0),
+            // Group A (index 2): 1 matching IndexEventSteer part + 1 non-matching work part.
+            IndexedAgentCommit(2L, userMessage("A-0"), timestamp(2), 0),
+            IndexedAgentCommit(2L, StableWebSearchCall(ResponseItem.WebSearchCall(status = "done")), timestamp(2), 1),
+            // Non-matching group (index 3) between A and B.
+            IndexedAgentCommit(3L, IndexEvent.NoSteer.ProgressNote("between"), timestamp(3), 0),
+            // Group B (index 4): 3 matching IndexEventSteer parts (with interleaved non-matching part) to verify partIndex order under Last.
+            IndexedAgentCommit(4L, userMessage("B-0"), timestamp(4), 0),
+            IndexedAgentCommit(4L, StableWebSearchCall(ResponseItem.WebSearchCall(status = "mid")), timestamp(4), 1),
+            IndexedAgentCommit(4L, userMessage("B-2"), timestamp(4), 2),
+            IndexedAgentCommit(4L, userMessage("B-3"), timestamp(4), 3),
+            // Group C (index 6, sparse gap at 5): 2 matching IndexEventSteer parts + ProgressNote.
+            IndexedAgentCommit(6L, userMessage("C-0"), timestamp(6), 0),
+            IndexedAgentCommit(6L, IndexEvent.NoSteer.ProgressNote("note-c"), timestamp(6), 1),
+            IndexedAgentCommit(6L, userMessage("C-2"), timestamp(6), 2),
+        )
+        val allGroups = rawRows.groupBy { it.commitIndex }.values.toList()
+        val db = InMemoryKodexAgentStorage.importCommits(agentId = null, commits = rawRows)
+        val head = db.currentHead()
+        assertEquals(6L, head.headIndex)
+
+        // Focused A (1 matching part) / B (3 matching parts) range checks.
+        val steerOnly = setOf(CommitType.IndexEventSteer)
+        val firstOneAB = db.readCommitGroupPage(2L..4L, steerOnly, limit = 1, CommitGroupPageDirection.First, head.revertClock)
+        assertTrue(firstOneAB.hasMore)
+        assertEquals(listOf(listOf(2L to 0)), firstOneAB.groups.map { g -> g.map { it.commitIndex to it.partIndex } })
+
+        val lastOneAB = db.readCommitGroupPage(2L..4L, steerOnly, limit = 1, CommitGroupPageDirection.Last, head.revertClock)
+        assertTrue(lastOneAB.hasMore)
+        assertEquals(
+            listOf(listOf(4L to 0, 4L to 2, 4L to 3)),
+            lastOneAB.groups.map { g -> g.map { it.commitIndex to it.partIndex } },
+        )
+
+        val lastTwoABC = db.readCommitGroupPage(2L..6L, steerOnly, limit = 2, CommitGroupPageDirection.Last, head.revertClock)
+        assertTrue(lastTwoABC.hasMore)
+        assertEquals(
+            listOf(listOf(4L to 0, 4L to 2, 4L to 3), listOf(6L to 0, 6L to 2)),
+            lastTwoABC.groups.map { g -> g.map { it.commitIndex to it.partIndex } },
+        )
+
+        // Probe-only limit=0 reports hasMore without returning visible groups.
+        for (dir in CommitGroupPageDirection.entries) {
+            assertEquals(
+                CommitGroupPage(emptyList(), hasMore = true),
+                db.readCommitGroupPage(2L..4L, steerOnly, limit = 0, dir, head.revertClock),
+            )
+            assertEquals(
+                CommitGroupPage(emptyList(), hasMore = false),
+                db.readCommitGroupPage(3L..3L, steerOnly, limit = 0, dir, head.revertClock),
+            )
+        }
+
+        // Exhaustive matrix equivalence against independent reference model.
+        val ranges = listOf(
+            LongRange.EMPTY,
+            5L..2L,
+            0L..0L,
+            1L..1L,
+            2L..4L,
+            3L..5L,
+            1L..6L,
+            1L..Long.MAX_VALUE,
+            7L..10L,
+        )
+        val typeSets = listOf(
+            emptySet(),
+            setOf(CommitType.IndexEventSteer),
+            setOf(CommitType.IndexEventNoSteer),
+            setOf(CommitType.IndexEventSteer, CommitType.IndexEventNoSteer),
+            setOf(CommitType.WorkCompletedTool),
+            CommitType.entries.toSet(),
+        )
+        val limits = listOf(0, 1, 2, 3, Int.MAX_VALUE)
+        for (range in ranges) {
+            for (types in typeSets) {
+                for (limit in limits) {
+                    for (direction in CommitGroupPageDirection.entries) {
+                        val expected = referencePage(allGroups, range, types, limit, direction)
+                        val actual = db.readCommitGroupPage(range, types, limit, direction, head.revertClock)
+                        assertEquals(
+                            expected,
+                            actual,
+                            "Mismatch for range=$range types=$types limit=$limit direction=$direction",
+                        )
+                    }
+                }
+            }
+        }
+
+        // Negative arguments are rejected.
+        for (direction in CommitGroupPageDirection.entries) {
+            assertFailsWith<IllegalArgumentException> {
+                db.readCommitGroupPage(1L..6L, steerOnly, limit = -1, direction, head.revertClock)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                db.readCommitGroupPage((-1L)..6L, steerOnly, limit = 1, direction, head.revertClock)
+            }
+        }
+
+        // Mismatched expectedRevertClock fails even on empty range or empty types.
+        val wrongClock = RevertClock(head.revertClock.value + 1)
+        for (direction in CommitGroupPageDirection.entries) {
+            assertFailsWith<RevertClockMismatchException> {
+                db.readCommitGroupPage(1L..6L, steerOnly, limit = 1, direction, wrongClock)
+            }
+            assertFailsWith<RevertClockMismatchException> {
+                db.readCommitGroupPage(LongRange.EMPTY, steerOnly, limit = 1, direction, wrongClock)
+            }
+            assertFailsWith<RevertClockMismatchException> {
+                db.readCommitGroupPage(1L..6L, emptySet(), limit = 1, direction, wrongClock)
+            }
+        }
+    }
 }

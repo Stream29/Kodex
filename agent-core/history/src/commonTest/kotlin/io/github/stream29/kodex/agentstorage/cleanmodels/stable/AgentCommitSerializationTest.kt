@@ -15,9 +15,13 @@ import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.assertEquals
@@ -255,6 +259,164 @@ val agentCommitSerializationTest by testSuite {
         assertTrue("threadName" !in encoded)
         assertEquals(JsonPrimitive("canonical"), OpenAiJsonCodec.encodeToJsonElement(KodexAgentSettings.serializer(), named).jsonObject["name"])
         assertEquals("", OpenAiJsonCodec.decodeFromString(KodexAgentSettings.serializer(), oldJson).name)
+    }
+
+    test("encodePayloadJsonElement matches encodePayloadJson and preserves settings codec rules") {
+        fun containsJsonNull(element: JsonElement): Boolean = when (element) {
+            JsonNull -> true
+            is JsonPrimitive -> false
+            is JsonArray -> element.any(::containsJsonNull)
+            is JsonObject -> element.values.any(::containsJsonNull)
+        }
+
+        val settings = KodexAgentSettings(
+            cwd = AgentCwd("env-mac", "/repo"),
+            name = "Visible Title",
+            runner = AgentRunnerSettings.Responses(
+                providerConfig = AgentProviderConfig.Responses(
+                    providerId = "provider-a",
+                    model = OpenAiModelId("gpt-5"),
+                ),
+            ),
+            previousWindowId = null,
+            autoCompactionTokenLimit = null,
+            goal = null,
+        )
+        val records = listOf(
+            StableUserMessage(listOf(ContentItem.InputText("hello"))),
+            IndexEvent.NoSteer.ProgressNote("note"),
+            AssistantMessage.Commentary(listOf(ContentItem.OutputText("thinking"))),
+            AssistantMessage.Final(listOf(ContentItem.OutputText("done"))),
+            CompactionPoint.Summary("summary"),
+            Continuation.Invalid("revert", 0L),
+            Completed.Success,
+            Completed.Failure("failure"),
+            Resume(ResumeReason.Handoff),
+            StableAcpToolCall("id", "title"),
+            StableTerminalExitedEvent(37, "Run fixture", "fixture", 7),
+            StableReasoning(ResponseItem.Reasoning()),
+            UnknownWork(buildJsonObject { put("flag", true); put("count", 3) }),
+            settings,
+            Snapshot.PendingTools(emptyList()),
+            Snapshot.AskUser(emptyList()),
+            LlmRequestMeta.Usage(2L),
+            StableRetry(1, "retry"),
+        )
+        for (record in records) {
+            assertEquals(Json.parseToJsonElement(record.encodePayloadJson()), record.encodePayloadJsonElement())
+        }
+
+        val settingsObj = assertIs<JsonObject>(settings.encodePayloadJsonElement())
+        assertEquals(JsonPrimitive("Snapshot.LlmSettings"), settingsObj["type"])
+        assertFalse("name" in settingsObj)
+        assertFalse("previousWindowId" in settingsObj)
+        assertFalse("autoCompactionTokenLimit" in settingsObj)
+        assertFalse("goal" in settingsObj)
+        assertEquals(JsonPrimitive(0L), settingsObj["windowNumber"])
+        assertEquals(JsonPrimitive(""), settingsObj["instructions"])
+        assertEquals(JsonPrimitive("auto_approve"), settingsObj["subagentCreationMode"])
+        val runnerObj = settingsObj.getValue("runner").jsonObject
+        assertFalse("promptCacheKey" in runnerObj)
+        assertFalse("installationId" in runnerObj)
+        assertFalse("sessionId" in runnerObj)
+        assertEquals(JsonPrimitive(false), runnerObj["parallelToolCalls"])
+        val providerObj = runnerObj.getValue("providerConfig").jsonObject
+        assertEquals(JsonPrimitive("medium"), providerObj["reasoningEffort"])
+        assertEquals(JsonPrimitive("default"), providerObj["serviceTier"])
+        assertFalse(containsJsonNull(settingsObj))
+    }
+
+    test("encodePayloadJsonElement sanitizes real NUL, preserves literal escape, and keeps key collision overwrite semantics") {
+        val user = StableUserMessage(listOf(ContentItem.InputText("real\u0000nul and literal\\u0000")))
+        val userElement = assertIs<JsonObject>(user.encodePayloadJsonElement())
+        assertEquals(Json.parseToJsonElement(user.encodePayloadJson()), userElement)
+        assertEquals(
+            JsonPrimitive("real\uFFFDnul and literal\\u0000"),
+            userElement.getValue("content").jsonArray.single().jsonObject["text"],
+        )
+
+        val nestedWork = UnknownWork(
+            buildJsonObject {
+                put("key\u0000real", "val\u0000real")
+                put("key\\u0000literal", "val\\u0000literal")
+                put(
+                    "nested",
+                    buildJsonObject {
+                        put(
+                            "inner\u0000k",
+                            JsonArray(
+                                listOf(
+                                    JsonPrimitive("item\u0000a"),
+                                    JsonPrimitive("item\\u0000b"),
+                                    JsonPrimitive(42),
+                                    JsonPrimitive(true),
+                                ),
+                            ),
+                        )
+                    },
+                )
+            },
+        )
+        val nestedElement = assertIs<JsonObject>(nestedWork.encodePayloadJsonElement())
+        assertEquals(Json.parseToJsonElement(nestedWork.encodePayloadJson()), nestedElement)
+        val nestedData = nestedElement.getValue("data").jsonObject
+        assertFalse("key\u0000real" in nestedData)
+        assertEquals(JsonPrimitive("val\uFFFDreal"), nestedData["key\uFFFDreal"])
+        assertEquals(JsonPrimitive("val\\u0000literal"), nestedData["key\\u0000literal"])
+        assertEquals(
+            JsonArray(
+                listOf(
+                    JsonPrimitive("item\uFFFDa"),
+                    JsonPrimitive("item\\u0000b"),
+                    JsonPrimitive(42),
+                    JsonPrimitive(true),
+                ),
+            ),
+            nestedData.getValue("nested").jsonObject["inner\uFFFDk"],
+        )
+
+        val nulFirst = UnknownWork(
+            buildJsonObject {
+                put("a\u0000", "first")
+                put("a\uFFFD", "second")
+            },
+        )
+        val nulFirstElement = assertIs<JsonObject>(nulFirst.encodePayloadJsonElement())
+        assertEquals(Json.parseToJsonElement(nulFirst.encodePayloadJson()), nulFirstElement)
+        assertEquals(
+            JsonObject(mapOf("a\uFFFD" to JsonPrimitive("second"))),
+            nulFirstElement.getValue("data").jsonObject,
+        )
+
+        val replacementFirst = UnknownWork(
+            buildJsonObject {
+                put("a\uFFFD", "first")
+                put("a\u0000", "second")
+            },
+        )
+        val replacementFirstElement = assertIs<JsonObject>(replacementFirst.encodePayloadJsonElement())
+        assertEquals(Json.parseToJsonElement(replacementFirst.encodePayloadJson()), replacementFirstElement)
+        assertEquals(
+            JsonObject(mapOf("a\uFFFD" to JsonPrimitive("second"))),
+            replacementFirstElement.getValue("data").jsonObject,
+        )
+
+        val settingsWithNul = KodexAgentSettings(
+            cwd = AgentCwd("env\u00001", "/repo/path\\u0000"),
+            name = "ignored\u0000name",
+            runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("client", mapOf("k\u0000" to "v\u0000"))),
+            instructions = "inst\u0000\\u0000",
+        )
+        val settingsWithNulElement = assertIs<JsonObject>(settingsWithNul.encodePayloadJsonElement())
+        assertEquals(Json.parseToJsonElement(settingsWithNul.encodePayloadJson()), settingsWithNulElement)
+        assertFalse("name" in settingsWithNulElement)
+        assertEquals(JsonPrimitive("inst\uFFFD\\u0000"), settingsWithNulElement["instructions"])
+        assertEquals(JsonPrimitive("env\uFFFD1"), settingsWithNulElement.getValue("cwd").jsonObject["environmentId"])
+        assertEquals(JsonPrimitive("/repo/path\\u0000"), settingsWithNulElement.getValue("cwd").jsonObject["path"])
+        val overrides = settingsWithNulElement.getValue("runner").jsonObject
+            .getValue("providerConfig").jsonObject
+            .getValue("configOverrides").jsonObject
+        assertEquals(JsonPrimitive("v\uFFFD"), overrides["k\uFFFD"])
     }
 
     test("schedule history projects the exact message or the legacy description") {

@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.contract.Target
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.jetbrains.exposed.v1.jdbc.insert
@@ -691,6 +692,295 @@ internal val postgresHistoryProjectionEquivalenceTest by testSuite(
                                 "PG repeatable-read snapshot mismatch for $q",
                             )
                         }
+                    }
+                }
+            } finally {
+                db.transaction { exec("DROP SCHEMA $schema CASCADE") }
+            }
+        }
+    }
+
+    test("readCommitGroupPage matches InMemoryKodexAgentStorage across PostgresAgentStorage and repeatable-read agentSnapshotStorage") {
+        val schema = "readpageeq_${UUID.randomUUID().toString().replace("-", "")}"
+        val config = PostgresConfig(
+            host = pgEnv("HOST") ?: "127.0.0.1",
+            port = pgEnv("PORT")?.toInt() ?: 5432,
+            database = checkNotNull(pgEnv("DATABASE")),
+            schema = schema,
+            sslMode = PostgresSslMode.Disable,
+        )
+        val credentials = PostgresCredentials(pgEnv("USER") ?: System.getProperty("user.name"), pgEnv("PASSWORD").orEmpty())
+        PostgresDatabase.open(config, credentials).use { db ->
+            db.transaction { exec("CREATE SCHEMA $schema") }
+            try {
+                ensureKodexPostgresSchema(db)
+                val root = AgentId(1)
+                val settings = KodexAgentSettings(
+                    cwd = AgentCwd("test-env", "/test"),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("test", OpenAiModelId("test"))),
+                )
+                db.transaction {
+                    AgentsTable.insert {
+                        it[agentId] = root.value
+                        it[sessionType] = PostgresSessionType.Active.wireName
+                        it[cwdEnvironment] = settings.cwd.environmentId
+                        it[cwdPath] = settings.cwd.path
+                        it[providerConfig] = settings.runner.providerConfig
+                    }
+                }
+                val pg = PostgresAgentStorage.open(db, root)
+                val mem = InMemoryKodexAgentStorage.empty(root)
+                val both = listOf<MutableKodexAgentStorage>(pg, mem)
+
+                suspend fun onBoth(block: suspend MutableKodexAgentStorage.() -> Long): Long {
+                    val results = both.map { it.block() }
+                    assertEquals(results[0], results[1])
+                    return results[0]
+                }
+
+                for (store in both) {
+                    store.commitInitial(store.currentHead().revertClock, listOf(settings), ts(0))
+                }
+
+                // Group A (index 2): 1 matching IndexEventSteer part + 1 work part.
+                val groupA = onBoth { appendCommits(listOf(userMsg("A-0"), toolWork("A-work")), ts(10)) }
+                // Non-steer group (index 3): ProgressNote only.
+                val middleNote = onBoth { appendMessageCommit("middle-note", ts(12)).commitIndex }
+                // Group B (index 4): 3 matching IndexEventSteer parts interleaved with a work part.
+                val groupB = onBoth {
+                    appendCommits(
+                        listOf(userMsg("B-0"), toolWork("B-work"), userMsg("B-2"), userMsg("B-3")),
+                        ts(14),
+                    )
+                }
+                // Group C (index 5): 2 matching IndexEventSteer parts + 1 ProgressNote.
+                val groupC = onBoth {
+                    appendCommits(
+                        listOf(userMsg("C-0"), note("C-note"), userMsg("C-2")),
+                        ts(16),
+                    )
+                }
+                val head = pg.currentHead()
+                assertEquals(head, mem.currentHead())
+                assertEquals(2L, groupA)
+                assertEquals(3L, middleNote)
+                assertEquals(4L, groupB)
+                assertEquals(5L, groupC)
+
+                val ranges = listOf(
+                    LongRange.EMPTY,
+                    4L..2L,
+                    0L..0L,
+                    1L..1L,
+                    groupA..groupB,
+                    middleNote..groupB,
+                    1L..head.headIndex,
+                    1L..Long.MAX_VALUE,
+                    (head.headIndex + 1)..(head.headIndex + 5),
+                )
+                val typeSets = listOf(
+                    emptySet(),
+                    setOf(CommitType.IndexEventSteer),
+                    setOf(CommitType.IndexEventNoSteer),
+                    setOf(CommitType.IndexEventSteer, CommitType.IndexEventNoSteer),
+                    setOf(CommitType.WorkCompletedTool, CommitType.SnapshotLlmSettings),
+                    CommitType.entries.toSet(),
+                )
+                val limits = listOf(0, 1, 2, 3, Int.MAX_VALUE)
+
+                for (range in ranges) {
+                    for (types in typeSets) {
+                        for (limit in limits) {
+                            for (direction in CommitGroupPageDirection.entries) {
+                                val expected = mem.readCommitGroupPage(range, types, limit, direction, head.revertClock)
+                                val actualPg = pg.readCommitGroupPage(range, types, limit, direction, head.revertClock)
+                                assertEquals(
+                                    expected,
+                                    actualPg,
+                                    "PostgresAgentStorage mismatch for range=$range types=$types limit=$limit direction=$direction",
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Verify snapshot equivalence, snapshot upper-bound clamping, and empty-clamped range handling.
+                db.suspendTransaction {
+                    exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    val snap = checkNotNull(agentSnapshotStorage(root) {})
+                    // Insert an extra commit visible inside the same tx beyond snap's captured headIndex
+                    // to verify agentSnapshotStorage strictly clamps upperBound(range.last) to snapshot.headIndex.
+                    AgentCommitsTable.insert {
+                        it[agentId] = root.value
+                        it[commitIndex] = head.headIndex + 1
+                        it[partIndex] = 0
+                        it[commitType] = CommitType.IndexEventSteer.wireName
+                        it[createdAt] = ts(20)
+                        it[payload] = userMsg("after-snapshot").encodePayloadJson()
+                    }
+                    runBlocking {
+                        for (range in ranges) {
+                            for (types in typeSets) {
+                                for (limit in limits) {
+                                    for (direction in CommitGroupPageDirection.entries) {
+                                        val expected = mem.readCommitGroupPage(range, types, limit, direction, head.revertClock)
+                                        val actualSnap = snap.readCommitGroupPage(range, types, limit, direction, head.revertClock)
+                                        assertEquals(
+                                            expected,
+                                            actualSnap,
+                                            "agentSnapshotStorage mismatch for range=$range types=$types limit=$limit direction=$direction",
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        // Mismatched revertClock fails on both normal, empty, and snapshot-clamped empty ranges.
+                        val wrongClock = RevertClock(head.revertClock.value + 1)
+                        assertFailsWith<RevertClockMismatchException> {
+                            snap.readCommitGroupPage(1L..head.headIndex, setOf(CommitType.IndexEventSteer), 1, CommitGroupPageDirection.First, wrongClock)
+                        }
+                        assertFailsWith<RevertClockMismatchException> {
+                            snap.readCommitGroupPage(LongRange.EMPTY, setOf(CommitType.IndexEventSteer), 1, CommitGroupPageDirection.First, wrongClock)
+                        }
+                        assertFailsWith<RevertClockMismatchException> {
+                            snap.readCommitGroupPage((head.headIndex + 1)..(head.headIndex + 5), setOf(CommitType.IndexEventSteer), 1, CommitGroupPageDirection.Last, wrongClock)
+                        }
+                    }
+                    // Roll back the synthetic tx-local row by deleting it before commit.
+                    exec("DELETE FROM agent_commits WHERE agent_id = ${root.value} AND commit_index = ${head.headIndex + 1}")
+                }
+
+                // Standalone expectedRevertClock mismatch and negative argument checks.
+                val wrongClock = RevertClock(head.revertClock.value + 1)
+                for (direction in CommitGroupPageDirection.entries) {
+                    assertFailsWith<RevertClockMismatchException> {
+                        pg.readCommitGroupPage(1L..head.headIndex, setOf(CommitType.IndexEventSteer), 1, direction, wrongClock)
+                    }
+                    assertFailsWith<RevertClockMismatchException> {
+                        pg.readCommitGroupPage(LongRange.EMPTY, setOf(CommitType.IndexEventSteer), 1, direction, wrongClock)
+                    }
+                    assertFailsWith<RevertClockMismatchException> {
+                        pg.readCommitGroupPage(1L..head.headIndex, emptySet(), 1, direction, wrongClock)
+                    }
+                    assertFailsWith<IllegalArgumentException> {
+                        pg.readCommitGroupPage(1L..head.headIndex, setOf(CommitType.IndexEventSteer), -1, direction, head.revertClock)
+                    }
+                    assertFailsWith<IllegalArgumentException> {
+                        pg.readCommitGroupPage((-1L)..head.headIndex, setOf(CommitType.IndexEventSteer), 1, direction, head.revertClock)
+                    }
+                }
+            } finally {
+                db.transaction { exec("DROP SCHEMA $schema CASCADE") }
+            }
+        }
+    }
+
+    test("readCommitGroupPage does not fetch or decode out-of-page probe group payload in PostgreSQL") {
+        val schema = "readpageprobe_${UUID.randomUUID().toString().replace("-", "")}"
+        val config = PostgresConfig(
+            host = pgEnv("HOST") ?: "127.0.0.1",
+            port = pgEnv("PORT")?.toInt() ?: 5432,
+            database = checkNotNull(pgEnv("DATABASE")),
+            schema = schema,
+            sslMode = PostgresSslMode.Disable,
+        )
+        val credentials = PostgresCredentials(pgEnv("USER") ?: System.getProperty("user.name"), pgEnv("PASSWORD").orEmpty())
+        PostgresDatabase.open(config, credentials).use { db ->
+            db.transaction { exec("CREATE SCHEMA $schema") }
+            try {
+                ensureKodexPostgresSchema(db)
+                val root = AgentId(1)
+                val settings = KodexAgentSettings(
+                    cwd = AgentCwd("test-env", "/test"),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("test", OpenAiModelId("test"))),
+                )
+                db.transaction {
+                    AgentsTable.insert {
+                        it[agentId] = root.value
+                        it[sessionType] = PostgresSessionType.Active.wireName
+                        it[cwdEnvironment] = settings.cwd.environmentId
+                        it[cwdPath] = settings.cwd.path
+                        it[providerConfig] = settings.runner.providerConfig
+                    }
+                }
+                val pg = PostgresAgentStorage.open(db, root)
+                pg.commitInitial(pg.currentHead().revertClock, listOf(settings), ts(0))
+                val groupA = pg.appendMessageCommit("visible-group-A", ts(10))
+                assertEquals(2L, groupA.commitIndex)
+
+                // Group B (index 3, 3 parts): satisfies all PG table CHECK constraints, but lacks required "message"
+                // so decodePayloadJson throws SerializationException if fetched and decoded.
+                val badGroupIndex = 3L
+                db.transaction {
+                    for (part in 0..2) {
+                        AgentCommitsTable.insert {
+                            it[agentId] = root.value
+                            it[commitIndex] = badGroupIndex
+                            it[partIndex] = part
+                            it[commitType] = CommitType.IndexEventNoSteer.wireName
+                            it[createdAt] = ts(20)
+                            it[payload] = """{"type":"IndexEvent.NoSteer.ProgressNote"}"""
+                        }
+                    }
+                }
+                val head = pg.currentHead()
+                assertEquals(badGroupIndex, head.headIndex)
+
+                suspend fun verifyProbeIsolation(storage: KodexAgentStorage, label: String) {
+                    val singleType = setOf(CommitType.IndexEventNoSteer)
+                    val multiType = setOf(CommitType.IndexEventNoSteer, CommitType.IndexEventSteer)
+                    for (types in listOf(singleType, multiType)) {
+                        // limit=1 First: only A is visible, B is the probe-only group -> succeeds with [A] and hasMore=true.
+                        val firstOne = storage.readCommitGroupPage(
+                            1L..badGroupIndex,
+                            types,
+                            limit = 1,
+                            direction = CommitGroupPageDirection.First,
+                            expectedRevertClock = head.revertClock,
+                        )
+                        assertTrue(firstOne.hasMore, "$label ($types): expected hasMore=true")
+                        assertEquals(listOf(listOf(groupA)), firstOne.groups, "$label ($types): expected only group A")
+
+                        // limit=0 probe in both directions never decodes B yet still reports hasMore=true.
+                        for (direction in CommitGroupPageDirection.entries) {
+                            val probeOnly = storage.readCommitGroupPage(
+                                1L..badGroupIndex,
+                                types,
+                                limit = 0,
+                                direction = direction,
+                                expectedRevertClock = head.revertClock,
+                            )
+                            assertEquals(CommitGroupPage(emptyList(), hasMore = true), probeOnly, "$label ($types, $direction)")
+                        }
+
+                        // Making B visible (limit=1 Last or limit=2 First) must fetch and strictly decode B -> SerializationException.
+                        assertFailsWith<SerializationException>("$label ($types): limit=1 Last must decode visible group B") {
+                            storage.readCommitGroupPage(
+                                1L..badGroupIndex,
+                                types,
+                                limit = 1,
+                                direction = CommitGroupPageDirection.Last,
+                                expectedRevertClock = head.revertClock,
+                            )
+                        }
+                        assertFailsWith<SerializationException>("$label ($types): limit=2 First must decode visible group B") {
+                            storage.readCommitGroupPage(
+                                1L..badGroupIndex,
+                                types,
+                                limit = 2,
+                                direction = CommitGroupPageDirection.First,
+                                expectedRevertClock = head.revertClock,
+                            )
+                        }
+                    }
+                }
+
+                verifyProbeIsolation(pg, "PostgresAgentStorage")
+                db.suspendTransaction {
+                    exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    val snap = checkNotNull(agentSnapshotStorage(root) {})
+                    runBlocking {
+                        verifyProbeIsolation(snap, "agentSnapshotStorage")
                     }
                 }
             } finally {

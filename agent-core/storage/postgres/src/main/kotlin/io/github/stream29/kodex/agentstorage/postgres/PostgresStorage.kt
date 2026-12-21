@@ -1474,6 +1474,107 @@ private abstract class AgentReads(
         expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit> = readCommitGroups(range, types, limit, expectedRevertClock, SortOrder.DESC)
 
+    override suspend fun readCommitGroupPage(
+        range: LongRange,
+        types: Set<CommitType>,
+        limit: Int,
+        direction: CommitGroupPageDirection,
+        expectedRevertClock: RevertClock?,
+    ): CommitGroupPage {
+        require(limit >= 0) { "Limit $limit must be non-negative." }
+        val (hasMore, rawRows) = read(expectedRevertClock) {
+            if (range.isEmpty() || types.isEmpty()) return@read false to emptyList()
+            require(range.first >= 0) { "Index lower bound ${range.first} must be non-negative." }
+            val upper = upperBound(range.last)
+            if (range.first > upper) return@read false to emptyList()
+            val jdbc = connection.connection as Connection
+            val order = when (direction) {
+                CommitGroupPageDirection.First -> "ASC"
+                CommitGroupPageDirection.Last -> "DESC"
+            }
+            val wireTypes = types.map { it.wireName }
+            val singleType = wireTypes.singleOrNull()
+            val wireTypeArray = if (singleType == null) wireTypes.toTypedArray() else null
+            val typePredicate = if (singleType != null) "commit_type = ?" else "commit_type = ANY(?::text[])"
+            val qualifiedTypePredicate = if (singleType != null) "c.commit_type = ?" else "c.commit_type = ANY(?::text[])"
+            val sql = """
+                WITH probed AS MATERIALIZED (
+                    SELECT DISTINCT commit_index
+                    FROM agent_commits
+                    WHERE agent_id = ?
+                      AND commit_index BETWEEN ? AND ?
+                      AND $typePredicate
+                    ORDER BY commit_index $order
+                    LIMIT ?
+                ),
+                visible AS (
+                    SELECT commit_index
+                    FROM probed
+                    ORDER BY commit_index $order
+                    LIMIT ?
+                )
+                SELECT (SELECT COUNT(*) > ? FROM probed) AS has_more,
+                       c.commit_index,
+                       c.part_index,
+                       c.commit_type,
+                       c.payload,
+                       c.created_at
+                FROM (SELECT 1) AS anchor
+                LEFT JOIN (
+                    SELECT c.commit_index, c.part_index, c.commit_type, c.payload, c.created_at
+                    FROM agent_commits c
+                    JOIN visible v ON v.commit_index = c.commit_index
+                    WHERE c.agent_id = ?
+                      AND $qualifiedTypePredicate
+                ) c ON TRUE
+                ORDER BY c.commit_index ASC, c.part_index ASC
+            """.trimIndent()
+            jdbc.prepareStatement(sql).use { stmt ->
+                var idx = 1
+                stmt.setInt(idx++, sqlAgentId)
+                stmt.setLong(idx++, range.first)
+                stmt.setLong(idx++, upper)
+                if (singleType != null) {
+                    stmt.setString(idx++, singleType)
+                } else {
+                    stmt.setObject(idx++, wireTypeArray)
+                }
+                stmt.setLong(idx++, limit.toLong() + 1L)
+                stmt.setLong(idx++, limit.toLong())
+                stmt.setLong(idx++, limit.toLong())
+                stmt.setInt(idx++, sqlAgentId)
+                if (singleType != null) {
+                    stmt.setString(idx, singleType)
+                } else {
+                    stmt.setObject(idx, wireTypeArray)
+                }
+                stmt.executeQuery().use { rs ->
+                    var hasMoreFlag = false
+                    val rows = buildList {
+                        while (rs.next()) {
+                            hasMoreFlag = rs.getBoolean("has_more")
+                            val commitIndex = rs.getLong("commit_index")
+                            if (!rs.wasNull()) {
+                                add(
+                                    RawIndexedCommitRow(
+                                        index = commitIndex,
+                                        partIndex = rs.getInt("part_index"),
+                                        wireType = rs.getString("commit_type"),
+                                        payloadJson = rs.getString("payload"),
+                                        createdAt = rs.getObject("created_at", OffsetDateTime::class.java).toInstant().toKotlinInstant(),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    hasMoreFlag to rows
+                }
+            }
+        }
+        val groups = decodeIndexedRows(rawRows).groupBy { it.commitIndex }.values.toList()
+        return CommitGroupPage(groups, hasMore)
+    }
+
     override suspend fun getFirstHistoryCommitsIn(
         range: LongRange,
         scope: HistoryProjectionScope,

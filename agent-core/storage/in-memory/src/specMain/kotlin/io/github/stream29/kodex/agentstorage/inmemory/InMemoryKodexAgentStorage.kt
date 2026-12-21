@@ -18,6 +18,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.AskUserCreation
+import io.github.stream29.kodex.agentstorage.contract.CommitGroupPage
+import io.github.stream29.kodex.agentstorage.contract.CommitGroupPageDirection
 import io.github.stream29.kodex.agentstorage.contract.HistoryProjectionScope
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -68,6 +70,13 @@ public expect class InMemoryKodexAgentStorage(
         limit: Int,
         expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit>
+    override suspend fun readCommitGroupPage(
+        range: LongRange,
+        types: Set<CommitType>,
+        limit: Int,
+        direction: CommitGroupPageDirection,
+        expectedRevertClock: RevertClock?,
+    ): CommitGroupPage
     override suspend fun getFirstHistoryCommitsIn(
         range: LongRange,
         scope: HistoryProjectionScope,

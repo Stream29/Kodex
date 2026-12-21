@@ -90,6 +90,16 @@ public enum class HistoryProjectionScope {
 
 private val WorkSpanCoarseCommitTypes: Set<CommitType> = CommitType.WorkCommitTypes + CommitType.IndexEventNoSteer
 
+public enum class CommitGroupPageDirection {
+    First,
+    Last,
+}
+
+public data class CommitGroupPage(
+    public val groups: List<List<IndexedAgentCommit>>,
+    public val hasMore: Boolean,
+)
+
 public interface KodexAgentStorage {
     public val agentId: AgentId?
         get() = null
@@ -131,6 +141,36 @@ public interface KodexAgentStorage {
         limit: Int = Int.MAX_VALUE,
         expectedRevertClock: RevertClock? = null,
     ): List<IndexedAgentCommit>
+
+    public suspend fun readCommitGroupPage(
+        range: LongRange,
+        types: Set<CommitType> = CommitType.entries.toSet(),
+        limit: Int,
+        direction: CommitGroupPageDirection,
+        expectedRevertClock: RevertClock? = null,
+    ): CommitGroupPage {
+        require(limit >= 0) { "Limit $limit must be non-negative." }
+        if (range.isEmpty() || types.isEmpty()) {
+            if (expectedRevertClock != null) {
+                getFirstCommitsIn(LongRange.EMPTY, emptySet(), 0, expectedRevertClock)
+            }
+            return CommitGroupPage(emptyList(), hasMore = false)
+        }
+        require(range.first >= 0) { "Index lower bound ${range.first} must be non-negative." }
+        val probeLimit = if (limit == Int.MAX_VALUE) Int.MAX_VALUE else limit + 1
+        val commits = when (direction) {
+            CommitGroupPageDirection.First -> getFirstCommitsIn(range, types, probeLimit, expectedRevertClock)
+            CommitGroupPageDirection.Last -> getLastCommitsIn(range, types, probeLimit, expectedRevertClock)
+        }
+        val groups = commits.groupBy { it.commitIndex }.values.toList()
+        val hasMore = groups.size > limit
+        val visible = when {
+            limit == 0 -> emptyList()
+            direction == CommitGroupPageDirection.First -> groups.take(limit)
+            else -> groups.takeLast(limit)
+        }
+        return CommitGroupPage(visible, hasMore)
+    }
 
     public suspend fun getFirstHistoryCommitsIn(
         range: LongRange,

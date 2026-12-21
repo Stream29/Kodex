@@ -124,7 +124,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
                             buildJsonObject {
                                 put("part_index", row.partIndex)
                                 put("commit_type", row.commit.commitType.wireName)
-                                put("payload", CliJson.parseToJsonElement(row.commit.encodePayloadJson()))
+                                put("payload", row.commit.encodePayloadJsonElement())
                             }
                         }))
                     }

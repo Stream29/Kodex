@@ -428,6 +428,44 @@ public actual class InMemoryKodexAgentStorage private constructor(
         expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit> = page(range, types, limit, expectedRevertClock, newest = true)
 
+    public actual override suspend fun readCommitGroupPage(
+        range: LongRange,
+        types: Set<CommitType>,
+        limit: Int,
+        direction: CommitGroupPageDirection,
+        expectedRevertClock: RevertClock?,
+    ): CommitGroupPage {
+        require(limit >= 0) { "Limit $limit must be non-negative." }
+        return access {
+            requireRevertClock(expectedRevertClock)
+            if (range.isEmpty() || types.isEmpty()) return@access CommitGroupPage(emptyList(), hasMore = false)
+            require(range.first >= 0) { "Index lower bound ${range.first} must be non-negative." }
+            val positions = positionsIn(range)
+            val orderedPositions = when (direction) {
+                CommitGroupPageDirection.First -> positions
+                CommitGroupPageDirection.Last -> positions.reversed()
+            }
+            val visible = mutableListOf<List<IndexedAgentCommit>>()
+            var hasMore = false
+            for (position in orderedPositions) {
+                val records = groups[position].records
+                if (visible.size < limit) {
+                    val matching = records.filter { it.commit.commitType in types }
+                    if (matching.isNotEmpty()) {
+                        visible += matching
+                    }
+                } else if (records.any { it.commit.commitType in types }) {
+                    hasMore = true
+                    break
+                }
+            }
+            if (direction == CommitGroupPageDirection.Last) {
+                visible.reverse()
+            }
+            CommitGroupPage(visible, hasMore)
+        }
+    }
+
     public actual override suspend fun getFirstHistoryCommitsIn(
         range: LongRange,
         scope: HistoryProjectionScope,

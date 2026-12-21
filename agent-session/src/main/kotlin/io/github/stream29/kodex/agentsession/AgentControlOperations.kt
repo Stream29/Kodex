@@ -32,6 +32,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.CommitGroupPageDirection
 import io.github.stream29.kodex.agentstorage.contract.InvalidHistoryBoundaryException
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -629,14 +630,8 @@ public suspend fun SessionApplicationService.readAgentCommits(
         val range = from..minOf(to ?: head.headIndex, head.headIndex)
         if (range.isEmpty()) return@withAgentReadSnapshot AgentCommitPage(head, range, emptyList(), hasMore = false)
         val limit = first ?: last ?: 20
-        // Storage selects distinct indices after filtering and always returns ascending (index, part_index).
-        val commits = if (first != null) {
-            storage.getFirstCommitsIn(range, types, limit + 1, expectedRevertClock = head.revertClock)
-        } else {
-            storage.getLastCommitsIn(range, types, limit + 1, expectedRevertClock = head.revertClock)
-        }
-        val groups = commits.groupBy { it.commitIndex }.values.toList()
-        val visible = if (first != null) groups.take(limit) else groups.takeLast(limit)
-        AgentCommitPage(head, range, visible, hasMore = groups.size > limit)
+        val direction = if (first != null) CommitGroupPageDirection.First else CommitGroupPageDirection.Last
+        val page = storage.readCommitGroupPage(range, types, limit, direction, expectedRevertClock = head.revertClock)
+        AgentCommitPage(head, range, page.groups, hasMore = page.hasMore)
     } ?: throw AgentNotFound()
 }
