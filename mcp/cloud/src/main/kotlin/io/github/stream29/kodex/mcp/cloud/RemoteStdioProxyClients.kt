@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.mcp.cloud
 
-import io.github.stream29.kodex.env.protocol.StdioMcpDispatchAdmission
 import io.github.stream29.kodex.mcp.contract.McpSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
@@ -32,7 +31,6 @@ import kotlinx.serialization.json.put
 public class RemoteStdioBinding(
     initial: EnvironmentStdioMcpControl?,
     internal val formatFailure: (EnvironmentId, RemoteCallState) -> String,
-    internal val validateResult: (CallToolResult) -> Unit,
 ) {
     private val mounted = MutableStateFlow(initial)
     internal val controls = mounted.asStateFlow()
@@ -111,23 +109,37 @@ internal class RemoteStdioProxyClients(
     }
 
     private suspend fun dispatch(client: RemoteStdioMcpClient, operation: EnvironmentOperation): RemoteCallState {
-        val control = bridge.controls.value
-        val environmentId = client.environmentId
-        val catalog = client.catalog
-        if (control == null || environmentId == null || catalog == null || client.state.value == McpClientState.Closed ||
+        fun unavailable() = RemoteCallState.FailedNotDispatched(
+            NotDispatchedReason.EnvironmentOffline, "The remote MCP environment is unavailable.",
+        )
+        val control = bridge.controls.value ?: return unavailable()
+        val environmentId = client.environmentId ?: return unavailable()
+        val clientState = client.state.value
+        val runtime = control.runtimes.value[client.serverName]
+        val admission = runtime?.admission
+        if (mutableClients.value[client.serverName] !== client || clientState == McpClientState.Closed ||
             settings.value.mcpServers[client.serverName].enabledStdioTarget() != client.target ||
-            control.runtimes.value[client.serverName]?.catalog !== catalog
+            runtime == null || runtime.target != client.target ||
+            admission == null || admission.serverName != client.serverName ||
+            admission.commandHash != client.target.commandHash
         ) {
-            return RemoteCallState.FailedNotDispatched(
-                NotDispatchedReason.EnvironmentOffline, "The remote MCP environment is unavailable.",
-            )
+            return unavailable()
         }
+        val admitted = when (operation) {
+            is EnvironmentOperation.McpReconnect -> true
+            is EnvironmentOperation.McpCallTool -> {
+                val catalog = client.catalog
+                catalog != null && clientState == McpClientState.Healthy &&
+                    runtime.state == McpClientState.Healthy && runtime.catalog === catalog &&
+                    catalog.generation == admission.generation && catalog.remoteGeneration == admission.remoteGeneration
+            }
+            else -> false
+        }
+        if (!admitted) return unavailable()
         return control.transport.dispatch(
             environmentId = environmentId,
             operation = operation,
-            admission = StdioMcpDispatchAdmission(
-                client.serverName, client.target.commandHash, catalog.generation, catalog.remoteGeneration,
-            ),
+            admission = admission,
         )
     }
 
@@ -200,7 +212,6 @@ private class RemoteStdioMcpTool(
 
 internal fun RemoteCallState.toMcpToolResult(environmentId: EnvironmentId, bridge: RemoteStdioBinding): CallToolResult = when (this) {
     is RemoteCallState.Succeeded -> (result as? EnvironmentOperationResult.McpCallToolOutput)?.result
-        ?.also(bridge.validateResult)
         ?: mcpError("Remote MCP tool returned an unexpected result type.")
     is RemoteCallState.CancelledByBackend -> throw CancellationException(reason ?: "Remote MCP tool cancelled.")
     is RemoteCallState.FailedNotDispatched,

@@ -196,7 +196,7 @@ internal class CloudBackendAssembly(
             .also { remoteService = it }
         val mcp = owner.McpManagerImpl(store = configurations, service = remote, loginPreparer = mcpOAuth).also { manager = it }
         val mcpLogin = McpLogin(mcp, mcpOAuth)
-        val edits = CloudSettingsEdits(unified, mcp, remote, environmentStore::isMcpStdioEnvironmentAvailable)
+        val edits = CloudSettingsEdits(unified, mcp, environmentStore::isMcpStdioEnvironmentAvailable)
         owner.launch(start = CoroutineStart.UNDISPATCHED) {
             var previous = unified.settings.value.mcpServers
             unified.settings.collect { next ->

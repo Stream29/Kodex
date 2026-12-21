@@ -73,9 +73,7 @@ public class CloudEnvironmentRuntimeBridge(
     private var attachedDatabase: PostgresDatabase? = database
     private val hubState = MutableStateFlow(initialHub?.let { MountedEnvironmentHub(it) })
     internal val hubs: Flow<EnvironmentConnectionHub?> = hubState.map { it?.hub }.distinctUntilChanged()
-    internal val stdio = RemoteStdioBinding(initialHub?.stdioMcp, ::formatRemoteCallFailureForAgent) {
-        it.validateImagePayloadBudget()
-    }
+    internal val stdio = RemoteStdioBinding(initialHub?.stdioMcp, ::formatRemoteCallFailureForAgent)
 
     internal fun attachDatabase(database: PostgresDatabase?) {
         attachedDatabase = database

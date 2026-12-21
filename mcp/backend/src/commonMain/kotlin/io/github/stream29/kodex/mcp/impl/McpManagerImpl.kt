@@ -19,14 +19,15 @@ import io.github.stream29.kodex.mcp.contract.projectMcpServers
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -40,49 +41,41 @@ public actual class McpManagerImpl internal constructor(
 ) : McpManager {
     private val scope = scope.supervisorChildScope()
     private val commandMutex = Mutex()
+    private val publishMutex = Mutex()
     private val authenticationOverrides =
         MutableStateFlow<Map<String, McpAuthenticationState>>(emptyMap())
-    private val mutableServers = MutableStateFlow<List<McpManagedServerState>>(emptyList())
+    private val mutableServers = MutableStateFlow(projectNow())
     private var closed = false
 
-    actual override val servers: StateFlow<List<McpManagedServerState>> = mutableServers.asStateFlow()
-
-    public actual fun currentAuthenticationStates(): Map<String, McpAuthenticationState> =
-        service.authentication.value + authenticationOverrides.value
+    @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
+    actual override val servers: StateFlow<List<McpManagedServerState>> =
+        object : StateFlow<List<McpManagedServerState>> {
+            override val value: List<McpManagedServerState> get() = projectNow()
+            override val replayCache: List<List<McpManagedServerState>> get() = listOf(value)
+            override suspend fun collect(collector: FlowCollector<List<McpManagedServerState>>): Nothing {
+                publishNow()
+                mutableServers.collect(collector)
+            }
+        }
 
     init {
         this.scope.launch {
-            combine(
-                store.configurations,
-                service.clients,
-                service.authentication,
-                authenticationOverrides,
-            ) { configurations, clients, runtimeAuthentication, overrides ->
-                ManagerSnapshot(
-                    configurations = configurations,
-                    clients = clients,
-                    authentication = runtimeAuthentication + overrides,
-                )
-            }.collectLatest { snapshot ->
-                publish(snapshot)
-                coroutineScope {
-                    snapshot.clients.values.forEach { client ->
-                        launch {
-                            client.state.collect {
-                                publish(
-                                    snapshot.copy(
-                                        configurations = store.configurations.value,
-                                        clients = service.clients.value,
-                                        authentication = service.authentication.value +
-                                            authenticationOverrides.value,
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                    awaitCancellation()
+            @OptIn(ExperimentalCoroutinesApi::class)
+            val clientStates = service.clients.flatMapLatest { clients ->
+                val activeClients = clients.values.toList()
+                if (activeClients.isEmpty()) {
+                    flowOf(emptyList())
+                } else {
+                    combine(activeClients.map(McpClient::state)) { states -> states.toList() }
                 }
             }
+            combine(
+                store.configurations,
+                clientStates,
+                service.authentication,
+                authenticationOverrides,
+            ) { _, _, _, _ -> Unit }
+                .collect { publishNow() }
         }
     }
 
@@ -236,12 +229,17 @@ public actual class McpManagerImpl internal constructor(
         return commandMutex.withLock { block() }
     }
 
-    private fun publish(snapshot: ManagerSnapshot) {
-        mutableServers.value = projectMcpServers(
-            configs = snapshot.configurations,
-            clients = snapshot.clients,
-            authStates = snapshot.authentication,
+    private fun projectNow(): List<McpManagedServerState> =
+        projectMcpServers(
+            configs = store.configurations.value,
+            clients = service.clients.value,
+            authStates = service.authentication.value + authenticationOverrides.value,
         )
+
+    private suspend fun publishNow() {
+        publishMutex.withLock {
+            mutableServers.value = projectNow()
+        }
     }
 }
 
@@ -257,12 +255,6 @@ public actual fun CoroutineScope.McpManagerImpl(
         service = service,
         loginPreparer = loginPreparer,
     )
-
-private data class ManagerSnapshot(
-    val configurations: Map<String, McpServerConfiguration>,
-    val clients: Map<String, McpClient>,
-    val authentication: Map<String, McpAuthenticationState>,
-)
 
 private fun McpOAuthConfiguration.toUninitialized(): McpOAuthConfiguration.Uninitialized =
     McpOAuthConfiguration.Uninitialized(

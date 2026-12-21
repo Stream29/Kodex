@@ -43,6 +43,7 @@ internal data class StdioMcpRuntime(
     public val target: StdioMcpTarget,
     public val state: McpClientState,
     public val catalog: StdioMcpCatalog?,
+    public val admission: StdioMcpDispatchAdmission?,
 )
 
 public fun interface RemoteStdioMcpTransport {
@@ -157,7 +158,8 @@ public class EnvironmentStdioMcpControl(
             live.stdioSync?.servers?.get(name) == target.spec &&
             admission.serverName == name && admission.commandHash == target.commandHash &&
             admission.generation == live.generation && admission.remoteGeneration == remote.catalogGeneration &&
-            (operation !is EnvironmentOperation.McpCallTool || remote.state == McpClientState.Healthy &&
+            (operation !is EnvironmentOperation.McpCallTool ||
+                remote.catalogGeneration > 0L && remote.state == McpClientState.Healthy &&
                 remote.tools.any { it.serverName == name && it.toolName == operation.toolName })
     }
 
@@ -201,8 +203,13 @@ public class EnvironmentStdioMcpControl(
                 remote == null -> McpClientState.Initializing
                 else -> remote.state
             }
+            val admission = if (snapshot != null && remote != null) {
+                StdioMcpDispatchAdmission(name, target.commandHash, snapshot.generation, remote.catalogGeneration)
+            } else {
+                null
+            }
             val previousCatalog = previous[name]?.takeIf { it.target == target }?.catalog
-            val catalog = if (snapshot != null && remote != null) {
+            val catalog = if (snapshot != null && remote != null && remote.catalogGeneration > 0L) {
                 val tools = remote.tools.filter { it.serverName == name }
                 previousCatalog?.takeIf {
                     it.generation == snapshot.generation && it.remoteGeneration == remote.catalogGeneration && it.tools == tools
@@ -210,7 +217,7 @@ public class EnvironmentStdioMcpControl(
             } else {
                 previousCatalog
             }
-            StdioMcpRuntime(target, state, catalog)
+            StdioMcpRuntime(target, state, catalog, admission)
         }
     }
 }

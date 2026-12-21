@@ -155,7 +155,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
         globalOutcome { admission.run { usage.refreshChecked(p.clientId, b.maxAgeSeconds) } }
     }
 
-    stream(G.getMcpServersFlow) { _, _ -> admission.read { edits.projectedMcpServersFlow } }
+    stream(G.getMcpServersFlow) { _, _ -> admission.read { mcp.servers } }
     unary(G.reconnectMcpServer) { _, b -> globalOutcome { admission.run { mcp.reconnect(b.serverName) } } }
     unary(G.logoutMcpServer) { _, b -> globalOutcome { admission.run { login.logout(b.serverName, oauthStore) } } }
 

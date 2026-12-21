@@ -42,9 +42,6 @@ public expect class McpManagerImpl : McpManager {
         initialized: McpOAuthConfiguration.Initialized,
     )
 
-    /** Returns the latest runtime authentication states merged with active manager overrides. */
-    public fun currentAuthenticationStates(): Map<String, McpAuthenticationState>
-
     /**
      * Coordinates a full-value settings commit with manager commands.
      * [commit] must compare/persist at the actual store's write boundary; this

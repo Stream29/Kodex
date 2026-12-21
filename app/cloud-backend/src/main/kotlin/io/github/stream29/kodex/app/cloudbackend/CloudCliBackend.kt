@@ -423,8 +423,8 @@ internal class CloudCliBackend(
     override suspend fun deleteAcpClientConfig(id: String) =
         globalOutcome { admission.run { acp.deleteClientConfig(id) } }
 
-    override suspend fun getMcpServers() = admission.read { edits.projectedMcpServers() }
-    override fun observeMcpServers() = admission.read { edits.projectedMcpServersFlow }
+    override suspend fun getMcpServers() = admission.read { mcp.servers.value }
+    override fun observeMcpServers() = admission.read { mcp.servers }
     override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean) =
         globalOutcome { admission.run { edits.setMcpServerEnabled(serverName, enabled) } }
     override suspend fun reconnectMcpServer(serverName: String) =

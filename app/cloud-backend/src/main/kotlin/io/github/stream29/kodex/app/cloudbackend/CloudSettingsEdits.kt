@@ -10,40 +10,21 @@ import io.github.stream29.kodex.backend.http.globalRejection
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
-import io.github.stream29.kodex.mcp.contract.projectMcpServers
-import io.github.stream29.kodex.mcp.cloud.RemoteMcpService
 import io.github.stream29.kodex.mcp.contract.validateMcpConfigurationUpdate
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.NotificationHook
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
 internal class CloudSettingsEdits(
     private val unified: PostgresUnifiedSettingsStore,
     private val mcpManager: McpManagerImpl,
-    private val mcpService: RemoteMcpService,
     private val isAvailable: suspend (String) -> Boolean,
 ) {
-    private val settings get() = unified.settings
-    /** Synchronously projects configured-not-yet-ready servers in the same generation. */
-    fun projectedMcpServers(snapshot: BackendSettings = settings.value): List<McpManagedServerState> =
-        projectMcpServers(
-            configs = snapshot.mcpServers,
-            clients = mcpService.clients.value,
-            authStates = mcpManager.currentAuthenticationStates(),
-        )
-
-    val projectedMcpServersFlow: Flow<List<McpManagedServerState>> =
-        combine(settings, mcpManager.servers) { currentSettings, _ ->
-            projectedMcpServers(currentSettings)
-        }.distinctUntilChanged()
-
     suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState {
         repeat(3) {
             val snapshot = unified.current
@@ -63,7 +44,7 @@ internal class CloudSettingsEdits(
             if (!compareAndSetSettings(snapshot, updated, stdioRejection = BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)) {
                 return@repeat
             }
-            return projectedMcpServers().firstOrNull { it.serverName == serverName }
+            return mcpManager.servers.value.firstOrNull { it.serverName == serverName }
                 ?: throw globalRejection(
                     BusinessErrorCode.MCP_SERVER_NOT_FOUND, "MCP server '$serverName' is not configured.",
                     BusinessEffect.Unknown,
