@@ -83,14 +83,12 @@ public fun JdbcTransaction.touchAgentTimestamps(
     agentId: AgentId,
     commitIndex: Long,
     timestamp: Instant,
-    clearArchivedAt: Boolean = false,
 ) {
     val updated = AgentsTable.update({ AgentsTable.agentId eq agentId.value }) {
         if (commitIndex == 1L) it[AgentsTable.createdAt] = timestamp
         it[AgentsTable.updatedAt] = timestamp
     }
     check(updated == 1) { "Missing Agent $agentId." }
-    if (clearArchivedAt) unarchiveAgentIfArchived(agentId)
 }
 
 /**

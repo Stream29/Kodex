@@ -322,7 +322,6 @@ private fun <T> JdbcTransaction.appendBatch(
     commits: List<AgentCommit>,
     timestamp: Instant,
     result: T,
-    clearArchivedAt: Boolean = false,
     explicitSourceEventIds: Map<Int, String> = emptyMap(),
 ): WriteOutcome<T> {
     val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
@@ -348,7 +347,7 @@ private fun <T> JdbcTransaction.appendBatch(
             it[providerConfig] = settings.runner.providerConfig
         }
     }
-    touchAgentTimestamps(locked.agentId, commitIndex, normalizedTimestamp, clearArchivedAt = clearArchivedAt && locked.isRoot)
+    touchAgentTimestamps(locked.agentId, commitIndex, normalizedTimestamp)
     return WriteOutcome(
         TimelineHead(locked.revertClock, commitIndex),
         result,
@@ -1202,8 +1201,8 @@ public class PostgresAgentStorage private constructor(
             commits = listOf(AskUserSnapshot(entries)),
             timestamp = normalizedTimestamp,
             result = answered,
-            clearArchivedAt = locked.isRoot,
         )
+        if (locked.isRoot) unarchiveAgentIfArchived(locked.agentId)
         val eventId = DynamicEventId.Resolved(agentId, locked.revertClock, askId).encode()
         PostgresEventLedger(this, schema).emit(
             eventId = eventId,
