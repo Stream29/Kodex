@@ -31,7 +31,6 @@ import io.github.stream29.kodex.app.agent.contract.editableHistoryText
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
-import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.utils.coroutines.observeReadRecovery
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -262,7 +261,6 @@ private fun IndexedAgentCommit.toHistoryIndexEntryOrNull(agentId: AgentId): Hist
         kind = kind,
         content = event.toHistoryIndexDetail(),
         requestUserInput = event as? StableAskUserEvent,
-        plan = event as? IndexEvent.NoSteer.PlanUpdate,
         titleOverride = event.toHistoryIndexTitleOverride(agentId),
     )
     return HistoryIndexEntry(
@@ -288,7 +286,6 @@ private fun IndexCommit.toHistoryIndexEntryKind(): HistoryIndexEntryKind = when 
     is IndexEvent.NoSteer.LegacyDeveloperMessage -> HistoryIndexEntryKind.DeveloperMessage
     is StableAgentMessage, is IndexEvent.NoSteer.SubagentCreated, is StableSubagentCompletedEvent -> HistoryIndexEntryKind.AgentMessage
     is StableAskUserEvent, is StableSubagentAskEvent -> HistoryIndexEntryKind.RequestUserInput
-    is IndexEvent.NoSteer.PlanUpdate -> HistoryIndexEntryKind.PlanUpdate
     is IndexEvent.Steer.TurnAborted -> HistoryIndexEntryKind.TurnAborted
     is IndexEvent.NoSteer.ProgressNote -> HistoryIndexEntryKind.ProgressNote
     is IndexEvent.NoSteer.CompactionRejected -> HistoryIndexEntryKind.CompactionRejected
@@ -332,10 +329,6 @@ private fun IndexCommit.toHistoryIndexSummary(): String = when (this) {
     is IndexEvent.NoSteer.ProgressNote -> message.toSummary()
     is IndexEvent.NoSteer.CompactionRejected -> message.toSummary()
     is IndexEvent.NoSteer.FailureNotice -> message.toSummary()
-    is IndexEvent.NoSteer.PlanUpdate -> {
-        val selected = arguments.plan.lastOrNull { it.status != StepStatus.Pending } ?: arguments.plan.firstOrNull()
-        selected?.step.orEmpty().toSummary()
-    }
     is IndexEvent.Steer.TurnAborted -> buildString {
         append(historyTitle())
         historyDetail()?.let {
@@ -364,16 +357,9 @@ private fun IndexCommit.toHistoryIndexDetail(): String = when (this) {
     is IndexEvent.NoSteer.SubagentCreated -> "Subagent ${subagentIndexIdentity(childAgentId, childName)} created".toDetail()
     is StableSubagentCompletedEvent -> notice
     is StableSubagentAskEvent -> notice
-    is IndexEvent.NoSteer.ProgressNote -> buildList {
-        add(message)
-        todo?.let { steps ->
-            if (steps.isEmpty()) add("Todo cleared")
-            steps.forEach { add("[${it.status}] ${it.step}") }
-        }
-    }.joinToString("\n").toDetail()
+    is IndexEvent.NoSteer.ProgressNote -> message.toDetail()
     is IndexEvent.NoSteer.CompactionRejected -> message.toDetail()
     is IndexEvent.NoSteer.FailureNotice -> message.toDetail()
-    is IndexEvent.NoSteer.PlanUpdate -> toPlanDetail()
     is IndexEvent.Steer.TurnAborted -> buildList {
         add(historyTitle())
         historyDetail()?.let {
@@ -422,21 +408,6 @@ private fun StableAskUserEvent.toRequestUserInputDetail(): String {
     }
     return questions.joinToString("\n\n").toDetail()
 }
-
-private fun IndexEvent.NoSteer.PlanUpdate.toPlanDetail(): String = buildList {
-    arguments.explanation?.takeIf { it.isNotBlank() }?.let(::add)
-    if (arguments.plan.isNotEmpty()) {
-        if (isNotEmpty()) add("")
-        arguments.plan.forEach {
-            val marker = when (it.status) {
-                StepStatus.Pending -> "[ ]"
-                StepStatus.InProgress -> "[>]"
-                StepStatus.Completed -> "[x]"
-            }
-            add("$marker ${it.step.ifBlank { "[empty]" }}")
-        }
-    }
-}.joinToString("\n").toDetail()
 
 private val SummaryWhitespace = Regex("""\s+""")
 private val SummaryBlockPrefixes = Regex("""^[ \t]*(?:(?:#{1,6}|>|[-+*]|[0-9]{1,9}[.)])[ \t]+)+""")

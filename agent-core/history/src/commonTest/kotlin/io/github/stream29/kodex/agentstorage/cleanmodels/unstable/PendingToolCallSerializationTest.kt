@@ -1,15 +1,10 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
-import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ResponseItemId
-import io.github.stream29.kodex.openai.StepStatus
-import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
@@ -57,15 +52,6 @@ val pendingToolEventSerializationTest by testSuite {
         }
     }
 
-    test("failed pending plan_update produces a typed stable tool commit") {
-        val plan = PendingPlanUpdate(
-            callId = "call_plan",
-            arguments = UpdatePlanArgs("exp", listOf(PlanItemArg("s1", StepStatus.Pending))),
-        )
-        val failedPlan = assertIs<StablePlanUpdate>(plan.toFailedToolEvent("interrupted"))
-        assertEquals(StablePlanUpdateResult.Failure("interrupted"), failedPlan.result)
-    }
-
     test("failures in both terminal spawn stages replay as spawn_terminal without losing the started terminal ID") {
         val args = SpawnTerminalArguments(cmd = "echo ready", name = "Run fixture", timeout = 5)
         val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
@@ -104,13 +90,6 @@ val pendingToolEventSerializationTest by testSuite {
                 callId = "call_spawn",
                 arguments = SpawnTerminalArguments(cmd = "pwd", name = "Inspect working directory", timeout = 10),
             ) to ("spawn_terminal" to null),
-            PendingPlanUpdate(
-                callId = "call_update_plan",
-                arguments = UpdatePlanArgs(
-                    explanation = null,
-                    plan = listOf(PlanItemArg("Review", StepStatus.InProgress)),
-                ),
-            ) to ("update_plan" to null),
         )
 
         cases.forEach { (event, identity) ->

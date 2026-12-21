@@ -127,9 +127,6 @@ public expect fun pureHandoffCheckpoint(
     retainedItems: List<CompactionRetainedItem> = emptyList(),
 ): CompactionPoint.Handoff
 
-/** Keeps only non-system progress notes and plan/todo updates for pure-handoff local fallback. */
-public expect fun List<CompactionRetainedItem>.essentialHandoffRetainedItems(): List<CompactionRetainedItem>
-
 /** Frozen no-pending window. Returns one group ready for an atomic settings switch and explicit reuse verdict. */
 public expect fun SwitchCodec.switchCommits(
     source: KodexAgentSettings,

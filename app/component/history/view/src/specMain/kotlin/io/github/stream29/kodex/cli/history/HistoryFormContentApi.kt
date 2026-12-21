@@ -3,7 +3,6 @@ package io.github.stream29.kodex.cli.history
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.openai.PlanItemArg
 import kotlin.time.Duration
 
 /** Read-only presentation shared by History, Index and Sidebar; never an editable draft. */
@@ -18,17 +17,6 @@ public enum class RequestUserInputHistoryRowRole { Header, Body, Supporting }
 
 /** Presentation meaning; the value itself contains no renderer-specific decoration. */
 public enum class HistoryFormValueKind { Plain, SelectedOption, FreeText, OptionDescription }
-
-/** Read-only plan content; renderers own status decoration, never plan state. */
-public data class HistoryPlanModel(
-    public val explanation: String?,
-    public val steps: List<PlanItemArg>,
-    public val pending: Boolean,
-    public val emptyLabel: String?,
-    public val failureMessage: String? = null,
-    /** Steps under an existing message heading, without a separate plan title or explanation. */
-    public val inline: Boolean = false,
-)
 
 /** Shared History/Index elapsed display, rounding nearest-millisecond ties away from zero. */
 public expect fun Duration.roundToMilliseconds(): Duration

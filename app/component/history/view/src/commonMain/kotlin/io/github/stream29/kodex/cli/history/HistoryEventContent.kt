@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnknownWork
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.app.history.contract.item.historyDetail
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -33,7 +32,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
@@ -110,14 +108,12 @@ public actual fun HistoryEventContent(
             }
             is Work.Event -> renderer.Text(notice, TextStyle.Dim)
             is UnknownWork -> renderer.Text(data.toString(), TextStyle.Dim)
-            is StablePlanUpdate -> LegacyToolPlanContent(this, renderer)
             is StablePatch -> renderer.StablePatch(this)
             is StableAwait -> renderAwaitEvent()
             is StableSpawnTerminal -> HistorySpawnTerminalContent(this, renderer)
             is StableFallbackJsonTool -> renderFallbackJsonTool()
             is StableAcpToolCall -> renderAcpToolCall()
             is StableReadMedia -> renderReadMedia()
-            is IndexEvent.NoSteer.PlanUpdate -> HistoryPlanContent(this, renderer)
             else ->
                 throw IllegalArgumentException("Commit ${commitType.wireName} is not a history row.")
         } }
@@ -157,7 +153,6 @@ public actual fun HistoryEventContent(
         }
 
         is PendingPatch -> renderer.PendingPatch(diff)
-        is PendingPlanUpdate -> HistoryPlanContent(this, renderer)
         is PendingAwait -> BuiltInToolEvent(
             summary = arguments.displayMessage,
             firstLine = "await_event",
@@ -633,7 +628,6 @@ internal fun functionToolOngoingSummary(
     "wait_agent" -> "Waiting for an agent"
     "interrupt_agent" -> "Interrupting an agent"
     "list_agents" -> "Listing agents"
-    "update_plan" -> "Updating the plan"
     "get_context_remaining" -> "Checking remaining context"
     "clock.curr_time" -> "Checking the current time"
     else -> "Running ${qualifiedName(name, namespace)}"

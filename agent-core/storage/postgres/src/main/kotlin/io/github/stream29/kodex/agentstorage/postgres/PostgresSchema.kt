@@ -227,7 +227,7 @@ private fun coreDdlForSchema(schema: String): List<String> {
 }
 
 /** Target PostgreSQL schema version for the Cloud JVM Backend store. */
-public const val PostgresSchemaVersion: Int = 18
+public const val PostgresSchemaVersion: Int = 19
 
 /** Creates the core schema on a fresh schema; refuses to overwrite existing Kodex relations. */
 public fun initializeKodexPostgresSchema(database: PostgresDatabase) {
@@ -447,7 +447,7 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
         statement.setLong(1, namespaceOid)
         statement.executeQuery().use { rows ->
             check(rows.next() && rows.getBoolean(1)) {
-                "PostgreSQL agent commit privacy is missing. Run the v17-to-v18 maintenance migration."
+                "PostgreSQL agent commit privacy is missing. Run the applicable maintenance migration before startup."
             }
         }
     }

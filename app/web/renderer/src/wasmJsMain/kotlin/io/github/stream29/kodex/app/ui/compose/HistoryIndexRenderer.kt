@@ -255,13 +255,11 @@ internal fun HistoryIndexMetadata(index: Long, timestamp: String?) {
 @Composable
 private fun HistoryIndexDetailBody(detail: HistoryIndexDetailPresentation) {
     val questions = detail.questionRows
-    val plan = detail.plan
     when {
         questions != null -> {
             val renderer = rememberComposeHistoryFormRenderer()
             questions.forEach { renderer.Row(it) }
         }
-        plan != null -> ComposeHistoryPlanBody(plan, showGuideLine = false)
         else -> KodexSelectionContainer { Text(detail.content) }
     }
 }

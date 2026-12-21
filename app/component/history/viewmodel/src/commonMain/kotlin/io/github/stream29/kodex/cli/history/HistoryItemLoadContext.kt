@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnknownWork
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -67,7 +66,6 @@ internal enum class HistoryItemKind {
     Tool,
     Patch,
     RequestUserInput,
-    PlanUpdate,
     ContextCompaction,
     TurnStatus,
     WorkEvent,
@@ -107,8 +105,7 @@ internal fun AgentCommit.toHistoryItemDescriptor(
         is CompactionPoint -> HistoryItemKind.ContextCompaction
         is IndexEvent.Steer.TurnAborted -> HistoryItemKind.TurnStatus
         is StablePatch -> HistoryItemKind.Patch
-        is IndexEvent.NoSteer.PlanUpdate -> HistoryItemKind.PlanUpdate
-        is StableTerminalExitedEvent, is Work.Event, is UnknownWork, is StablePlanUpdate -> HistoryItemKind.WorkEvent
+        is StableTerminalExitedEvent, is Work.Event, is UnknownWork -> HistoryItemKind.WorkEvent
         is ExpandableToolCommit -> HistoryItemKind.Tool
         else -> throw IllegalArgumentException("Commit ${commitType.wireName} is not a history row.")
     },

@@ -112,9 +112,6 @@ private fun ProgressNoteContent(
                 renderer.Error("Could not load progress note tools: ${current.failure.message}", onRetry = item::toggle)
             }
         }
-        if (current.showsTodoBody) {
-            item.todo?.takeIf { it.isNotEmpty() }?.let { renderer.InlineTodo(it) }
-        }
         if (!projectsExpandedChildren && current is ProgressNoteHistoryItemState.Expanded) renderer.NestedItems {
             for (index in current.children.indices.reversed()) key(current.childKeys[index]) {
                 HistoryItemContent(current.children[index], renderer)
@@ -122,11 +119,6 @@ private fun ProgressNoteContent(
         }
     }
 }
-
-private val ProgressNoteHistoryItemState.showsTodoBody: Boolean
-    get() = this == ProgressNoteHistoryItemState.Leaf ||
-        this is ProgressNoteHistoryItemState.Expanded ||
-        (this is ProgressNoteHistoryItemState.Open && expanded)
 
 @Composable
 public actual fun progressNoteMetadata(
@@ -220,7 +212,6 @@ private fun StoredContent(
             renderer.Text("Ask ${item.agentId.value}:${item.event.askId.value}", HistoryTextStyle.Dim)
             renderer.Event(item.event, item.elapsed, null)
         }
-        is PlanUpdateHistoryItemViewModel -> renderer.Event(item.event, item.elapsed, null)
         is ToolHistoryItemViewModel -> {
             val state by item.state.collectAsState()
             when (val current = state) {
@@ -291,7 +282,6 @@ private fun HistoryItemViewModel.storageIndex(): Long = when (this) {
     is ToolHistoryItemViewModel -> index
     is RequestUserInputHistoryItemViewModel -> index
     is PatchHistoryItemViewModel -> index
-    is PlanUpdateHistoryItemViewModel -> index
     is ContextCompactionHistoryItemViewModel -> index
     is TurnStatusHistoryItemViewModel -> index
     is NoticeHistoryItemViewModel -> index

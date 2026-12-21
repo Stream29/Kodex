@@ -128,7 +128,7 @@ val agentStorageContractExtTest by testSuite {
         db.appendFixture(user("start"))
         val work = listOf(work("first"), work("second"))
         val index = db.appendFixture(work)
-        val note = IndexEvent.NoSteer.ProgressNote("status", todo = emptyList())
+        val note = IndexEvent.NoSteer.ProgressNote("status")
         val noteIndex = db.appendFixture(note)
         val doneIndex = db.appendFixture(assistant("done"))
         val head = db.currentHead()

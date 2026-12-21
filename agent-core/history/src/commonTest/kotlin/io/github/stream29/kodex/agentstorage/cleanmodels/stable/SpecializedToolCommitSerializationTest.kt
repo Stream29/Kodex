@@ -4,11 +4,8 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.FunctionCallOutputBody
 import io.github.stream29.kodex.openai.FunctionCallOutputContentItem
 import io.github.stream29.kodex.openai.ImageDetail
-import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
-import io.github.stream29.kodex.openai.StepStatus
-import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
@@ -77,23 +74,6 @@ val stableSpecializedToolEventSerializationTest by testSuite {
             ),
             mediaOutput.output.body,
         )
-    }
-
-    test("round trips plan update event") {
-        val event = StablePlanUpdate(
-            callId = "call_update_plan",
-            itemId = ResponseItemId("item_update_plan"),
-            arguments = UpdatePlanArgs(
-                explanation = "Current plan",
-                plan = listOf(
-                    PlanItemArg("Migrate clean tools", StepStatus.InProgress),
-                ),
-            ),
-        )
-
-        assertStableToolEventRoundTrip(event)
-        assertIs<WorkCommit>(event)
-        assertEquals("update_plan", event.projectedFunctionName())
     }
 
     test("round trips a completed spawn and replays its function call and output") {

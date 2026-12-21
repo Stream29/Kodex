@@ -708,7 +708,6 @@ public class AcpLlmProvider internal constructor(
         private val cursor = continuation
         private val outputWriteMutex = Mutex()
         @Volatile private var cursorQuarantined = false
-        private val mirrors = NativeTodoMirrors()
         private val toolCalls = linkedMapOf<String, ToolCall>()
         private val settledToolCalls = mutableSetOf<String>()
         private var persistedAskCallIds: Set<String>? = null
@@ -1177,10 +1176,6 @@ public class AcpLlmProvider internal constructor(
             // Keep wire identities intact for correlation; sanitize only persisted payloads.
             val obj = update.updateObject.withoutNul()
             when (update.updateType) {
-                "plan", "tool_call", "tool_call_update" -> Unit
-                else -> mirrors.reset()
-            }
-            when (update.updateType) {
                 "agent_thought_chunk" ->
                     addText(Part.Reasoning, (obj["content"] as? JsonObject)?.stringField("text").orEmpty())
                 "agent_message_chunk", "assistant_message" ->
@@ -1189,10 +1184,7 @@ public class AcpLlmProvider internal constructor(
                     val callId = update.updateObject.stringField("toolCallId") ?: return
                     applyToolUpdate(callId, obj)
                 }
-                "plan" -> {
-                    val note = obj.toNativeTodoCommitOrNull() ?: return mirrors.reset()
-                    persistTodo(note, update.updateObject.stringField("toolCallId"), tool = false, pending = null)
-                }
+                "plan" -> Unit
                 "usage_update" -> {
                     val used = (obj["used"] as? JsonPrimitive)?.longOrNull ?: return
                     val size = (obj["size"] as? JsonPrimitive)?.longOrNull ?: 0L
@@ -1202,14 +1194,6 @@ public class AcpLlmProvider internal constructor(
                     outputWriteMutex.withLock { host.append(emptyList(), patchSettings = patch) }
                 }
             }
-        }
-
-        private suspend fun persistTodo(note: IndexEvent.NoSteer.ProgressNote, id: String?, tool: Boolean, pending: PendingRecord?) {
-            val output = if (mirrors.accept(note, tool, id)) listOf(note) else emptyList()
-            if (pending != null) {
-                outputWriteMutex.withLock { host.settlePending(pending, completed = null, trailingCommits = output) }
-            } else if (output.isNotEmpty()) commitOutput(output)
-            hasPromptProgress = true
         }
 
         private suspend fun applyToolUpdate(callId: String, obj: JsonObject) {
@@ -1230,16 +1214,6 @@ public class AcpLlmProvider internal constructor(
             val merged = JsonObject(call?.payload.orEmpty() + obj)
             val status = merged.stringField("status") ?: "pending"
             val previous = call?.pending
-            val handled = merged.handleNativePlanTool(status,
-                cache = { toolCalls[callId] = ToolCall(merged, previous) },
-                complete = { note ->
-                    persistTodo(note, callId, tool = true, pending = previous)
-                    toolCalls.remove(callId)
-                    settledToolCalls.add(callId)
-                },
-            )
-            if (handled) return
-            mirrors.reset()
             flush(finalMessage = false)
             if (merged.stringField("name") == "ask_question") {
                 val args = merged.toNativeAskArgs()

@@ -6,11 +6,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnknownWork
 
@@ -59,16 +56,6 @@ public actual fun pureHandoffCheckpoint(
     through: HistoryPosition,
     retainedItems: List<CompactionRetainedItem>,
 ): CompactionPoint.Handoff = CompactionPoint.Handoff(through.commitIndex, through.partIndex, retainedItems)
-
-public actual fun List<CompactionRetainedItem>.essentialHandoffRetainedItems(): List<CompactionRetainedItem> =
-    filter { item ->
-        when (item) {
-            is IndexEvent.NoSteer.ProgressNote -> !item.systemNotice
-            is IndexEvent.NoSteer.PlanUpdate -> true
-            is StablePlanUpdate -> item.result == StablePlanUpdateResult.Success
-            else -> false
-        }
-    }
 
 private fun List<AgentCommit>.containsNativeCompaction(): Boolean = any { commit ->
     when (commit) {

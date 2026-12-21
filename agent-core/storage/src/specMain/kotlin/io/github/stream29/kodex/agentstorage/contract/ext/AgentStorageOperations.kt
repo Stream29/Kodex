@@ -58,6 +58,9 @@ public expect suspend fun KodexAgentStorage.buildCompactionRetainedItems(
     requiredInbound: List<CompactionRetainedItem> = emptyList(),
 ): List<CompactionRetainedItem>
 
+/** Keeps only non-system progress notes for pure-handoff local fallback. */
+public expect fun List<CompactionRetainedItem>.essentialHandoffRetainedItems(): List<CompactionRetainedItem>
+
 public val List<AgentCommit>.selectsRetention: Boolean get() = any { it is CompactionPoint }
 
 public expect suspend fun KodexAgentStorage.commitRetainedView(

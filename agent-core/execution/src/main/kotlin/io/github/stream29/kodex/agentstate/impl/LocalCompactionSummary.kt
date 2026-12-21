@@ -92,15 +92,15 @@ public fun projectPlaintextHistoryForCompaction(
 /** The selector carries progress separately; do not let a summary model restate stale snapshots. */
 internal fun List<AgentCommit>.withoutStructuredProgress(): List<AgentCommit> = mapNotNull { commit ->
     when (commit) {
-        is IndexEvent.NoSteer.PlanUpdate, is IndexEvent.NoSteer.ProgressNote -> null
+        is IndexEvent.NoSteer.ProgressNote -> null
         is CompactionPoint.Summary -> commit.copy(retainedItems = commit.retainedItems.filterNot {
-            it is IndexEvent.NoSteer.ProgressNote || it is IndexEvent.NoSteer.PlanUpdate
+            it is IndexEvent.NoSteer.ProgressNote
         })
         is CompactionPoint.Native -> commit.copy(retainedItems = commit.retainedItems.filterNot {
-            it is IndexEvent.NoSteer.ProgressNote || it is IndexEvent.NoSteer.PlanUpdate
+            it is IndexEvent.NoSteer.ProgressNote
         })
         is CompactionPoint.Handoff -> commit.copy(retainedItems = commit.retainedItems.filterNot {
-            it is IndexEvent.NoSteer.ProgressNote || it is IndexEvent.NoSteer.PlanUpdate
+            it is IndexEvent.NoSteer.ProgressNote
         })
         is CompactionPoint.Pruned -> commit.copy(items = commit.items.withoutStructuredProgress())
         is CompactionPoint.Repaired -> commit.copy(items = commit.items.withoutStructuredProgress())

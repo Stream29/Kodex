@@ -354,10 +354,7 @@ public class GeminiLlmProvider(
         val work = persisted.map { it.commit }
         val required = work.filterIsInstance<CompactionRetainedItem>().filter { it.commitType in setOf(CommitType.IndexEventSteer, CommitType.WorkEvent) }
         val retained = storage.buildCompactionRetainedItems(through, epoch, required)
-        val essential = required + retained.filter {
-            it is IndexEvent.NoSteer.ProgressNote && it.todo != null || it is IndexEvent.NoSteer.PlanUpdate ||
-                it is StablePlanUpdate && it.result == StablePlanUpdateResult.Success
-        }
+        val essential = required
         fun fits(checkpoint: CompactionPoint.Summary): Boolean = safeProjection(indexed(listOf(checkpoint)), null)
             ?.let(request::fits) == true
         val actions = persisted.mapNotNull { row ->
@@ -425,7 +422,6 @@ private const val GeminiRecoveryBudgetMessage =
 private data class GeminiRecoveredAction(val fact: String, val result: String?)
 
 private fun AgentCommit.geminiRecoveredAction(position: String): GeminiRecoveredAction? {
-    if (this is IndexEvent.NoSteer.PlanUpdate) return null
     if (this is StableAcpToolCall) {
         return GeminiRecoveredAction(
             "$title [$toolCallId]: ACP status=$status; history $position.",

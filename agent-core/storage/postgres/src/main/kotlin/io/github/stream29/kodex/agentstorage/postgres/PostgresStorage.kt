@@ -3,7 +3,6 @@ package io.github.stream29.kodex.agentstorage.postgres
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
-import io.github.stream29.kodex.openai.PlanItemArg
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -1115,12 +1114,11 @@ public class PostgresAgentStorage private constructor(
         message: String,
         timestamp: Instant,
         expectedRevertClock: RevertClock?,
-        todo: List<PlanItemArg>?,
     ): IndexedAgentCommit = writeTimeline { locked ->
         expectedRevertClock?.let { checkRevertClock(it, locked.revertClock) }
         val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
         val index = nextIndex(tailUnsafe(sqlAgentId))
-        val commit = IndexEvent.NoSteer.ProgressNote(message, todo = todo?.toList())
+        val commit = IndexEvent.NoSteer.ProgressNote(message)
         appendBatch(
             sqlAgentId,
             locked,

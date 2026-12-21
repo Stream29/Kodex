@@ -5,7 +5,6 @@ import androidx.compose.runtime.ProvidableCompositionLocal
 import androidx.compose.runtime.compositionLocalOf
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.*
-import io.github.stream29.kodex.cli.history.HistoryPlanModel
 import io.github.stream29.kodex.cli.history.RequestUserInputHistoryRowModel
 
 /** Placement only, not Agent identity. */
@@ -72,7 +71,6 @@ public data class HistoryIndexDetailPresentation(
     public val title: String,
     public val content: String,
     public val questionRows: List<RequestUserInputHistoryRowModel>?,
-    public val plan: HistoryPlanModel? = null,
 )
 
 public expect fun historyIndexRowPresentation(

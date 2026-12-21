@@ -13,7 +13,6 @@ import io.github.stream29.kodex.cli.app.SessionSidebarSide
 import io.github.stream29.kodex.cli.app.SidebarHoverPopupSurface
 import io.github.stream29.kodex.cli.components.*
 import io.github.stream29.kodex.cli.history.WrappedHistoryText
-import io.github.stream29.kodex.openai.StepStatus
 
 internal open class MosaicHistoryIndexOrigin(
     val request: HistoryIndexInteractionRequest, val clickPosition: IntOffset? = null,
@@ -157,27 +156,12 @@ internal class MosaicHistoryIndexRenderer(
     ) {
         val request = (interaction as MosaicHistoryIndexOrigin).request
         val sidebarSide = if (request.side == HistoryIndexSide.Left) SessionSidebarSide.Left else SessionSidebarSide.Right
-        val content = remember(presentation) {
-            val plan = presentation.plan
-            if (plan == null) presentation.content else buildString {
-                plan.explanation?.let { appendLine(it) }
-                plan.steps.forEach { item ->
-                    val marker = when (item.status) {
-                        StepStatus.Pending -> "[ ]"
-                        StepStatus.InProgress -> "[>]"
-                        StepStatus.Completed -> "[x]"
-                    }
-                    appendLine("$marker ${item.step}")
-                }
-                if (plan.steps.isEmpty()) plan.emptyLabel?.let { append(it) }
-            }.trimEnd('\n')
-        }
         with(checkNotNull(popupScope)) {
             SidebarHoverPopupSurface(
                 anchor = request.anchor,
                 side = sidebarSide,
                 title = presentation.title,
-                content = content,
+                content = presentation.content,
                 contentColumns = columns,
                 contentRows = rows,
                 metadata = buildList {

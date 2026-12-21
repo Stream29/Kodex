@@ -1,7 +1,5 @@
 package io.github.stream29.kodex.agentstorage.contract
 
-import io.github.stream29.kodex.openai.PlanItemArg
-
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -427,7 +425,6 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         message: String,
         timestamp: Instant = Clock.System.now(),
         expectedRevertClock: RevertClock? = null,
-        todo: List<PlanItemArg>? = null,
     ): IndexedAgentCommit
 
     public suspend fun createAskUser(

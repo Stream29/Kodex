@@ -1,49 +1,12 @@
 package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
-import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalDefaultMaxOutputTokens
 import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import kotlin.time.Duration
-
-@Composable
-public actual fun HistoryPlanContent(event: IndexEvent.NoSteer.PlanUpdate, renderer: HistoryContentRenderer) {
-    PlanContent(event.arguments.explanation, event.arguments.plan, false, renderer)
-}
-
-@Composable
-internal fun LegacyToolPlanContent(event: StablePlanUpdate, renderer: HistoryContentRenderer) {
-    val failureMessage = (event.result as? StablePlanUpdateResult.Failure)
-        ?.message?.takeIf(String::isNotBlank)
-    PlanContent(event.arguments.explanation, event.arguments.plan, false, renderer, failureMessage)
-}
-
-@Composable
-public actual fun HistoryPlanContent(event: PendingPlanUpdate, renderer: HistoryContentRenderer) {
-    PlanContent(event.arguments.explanation, event.arguments.plan, true, renderer)
-}
-
-@Composable
-internal fun HistoryContentRenderer.InlineTodo(steps: List<PlanItemArg>) {
-    if (steps.isEmpty()) return
-    Plan(HistoryPlanModel(null, steps, pending = false, emptyLabel = null, inline = true))
-}
-
-@Composable
-private fun PlanContent(
-    explanation: String?, plan: List<PlanItemArg>, pending: Boolean, renderer: HistoryContentRenderer,
-    failureMessage: String? = null,
-) {
-    val note = explanation?.trim()?.takeIf(String::isNotEmpty)
-    renderer.Plan(HistoryPlanModel(note, plan, pending, "(no steps provided)", failureMessage = failureMessage))
-}
 
 @Composable
 public actual fun HistorySpawnTerminalContent(event: StableSpawnTerminal, renderer: HistoryContentRenderer) {

@@ -8,16 +8,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.formatRetainedProgressNote
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.PlanItemArg
-import io.github.stream29.kodex.openai.StepStatus
-import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -40,13 +35,6 @@ public actual suspend fun KodexAgentStorage.buildCompactionRetainedItems(
     upToIndex, expectedRevertClock ?: currentHead().revertClock, requiredInbound,
 )
 
-internal val CompactionRetainedItem.hasTodo: Boolean get() = when (this) {
-    is IndexEvent.NoSteer.ProgressNote -> todo != null && !systemNotice
-    is StablePlanUpdate -> result == StablePlanUpdateResult.Success
-    is IndexEvent.NoSteer.PlanUpdate -> true
-    else -> false
-}
-
 private suspend fun KodexAgentStorage.selectRetention(
     upper: Long,
     epoch: RevertClock,
@@ -62,31 +50,20 @@ private suspend fun KodexAgentStorage.selectRetention(
     val requiredCost = required.sumOf { it.approximateTokenCount().coerceAtLeast(1L) }
     var requiredSlot = required.lastIndex
     val recent = mutableListOf<CompactionRetainedItem>()
-    val reserved = mutableSetOf<Int>()
     var optionalCost = 0L
-    var latest = -1
     var full = requiredCost >= budget
 
     // Slots, not values, identify occurrences. Required inputs are the inbound suffix of unfinished work.
     fun consider(item: CompactionRetainedItem) {
-        if (item is IndexEvent.NoSteer.ProgressNote && (item.systemNotice ||
-                item.todo == null && item.message == "History reverted.")) return
-        if (latest < 0 && item.hasTodo) {
-            latest = recent.size
-            recent += item
-            return
-        }
+        if (item is IndexEvent.NoSteer.ProgressNote && (item.systemNotice || item.message == "History reverted.")) return
         if (requiredSlot >= 0 && item.commitType == CommitType.IndexEventSteer && item == required[requiredSlot]) {
             requiredSlot--
-            reserved += recent.size
             recent += item
             return
         }
         if (full) return
-        val candidate = when {
-            item is IndexEvent.NoSteer.ProgressNote && item.todo != null -> item.copy(todo = null)
-            item.hasTodo -> return
-            item is IndexEvent.NoSteer.SubagentCreated -> item.copy(prompt = "")
+        val candidate = when (item) {
+            is IndexEvent.NoSteer.SubagentCreated -> item.copy(prompt = "")
             else -> item
         }
         val cost = candidate.approximateTokenCount().coerceAtLeast(1L)
@@ -100,9 +77,9 @@ private suspend fun KodexAgentStorage.selectRetention(
 
     var end = upper
     var limit = 32
-    fun complete() = full && latest >= 0 && requiredSlot < 0
+    fun complete() = full && requiredSlot < 0
     while (end >= lower && !complete()) {
-        val types = if (full && requiredSlot < 0) setOf(CommitType.IndexEventNoSteer) else
+        val types = if (full) setOf(CommitType.IndexEventSteer) else
             setOf(CommitType.IndexEventNoSteer, CommitType.IndexEventSteer)
         val page = getLastCommitsIn(lower..end, types, limit, epoch)
         if (page.isEmpty()) break
@@ -117,25 +94,7 @@ private suspend fun KodexAgentStorage.selectRetention(
         if (complete()) break
         consider(item)
     }
-    val snapshot = recent.getOrNull(latest)
-    val snapshotCost = snapshot?.approximateTokenCount()?.coerceAtLeast(1L) ?: 0L
-    require(snapshotCost <= budget) { "The latest todo exceeds the retention budget; read the original history." }
-    var remaining = budget - requiredCost - snapshotCost
-    val selected = mutableListOf<CompactionRetainedItem>()
-    for ((slot, item) in recent.withIndex()) {
-        if (slot == latest) {
-            selected += item
-        } else if (slot in reserved) {
-            selected += item
-        } else {
-            val cost = item.approximateTokenCount().coerceAtLeast(1L)
-            if (cost <= remaining) {
-                remaining -= cost
-                selected += item
-            }
-        }
-    }
-    return required.take(requiredSlot + 1) + selected.asReversed()
+    return required.take(requiredSlot + 1) + recent.asReversed()
 }
 
 private fun CompactionRetainedItem.approximateTokenCount(): Long =
@@ -151,28 +110,7 @@ private fun CompactionRetainedItem.approximateTokenCount(): Long =
                     arguments.approximateTokenCount() +
                     response.approximateTokenCount()
                 )
-        is StablePlanUpdate -> arguments.approximateTokenCount() +
-            ((result as? StablePlanUpdateResult.Failure)?.message ?: PlanUpdatedOutput).approximateTokenCount()
-        is IndexEvent.NoSteer.PlanUpdate ->
-            arguments.approximateTokenCount() +
-                PlanUpdatedOutput.approximateTokenCount()
     }
-
-private fun UpdatePlanArgs.approximateTokenCount(): Long =
-    (
-        16L +
-            (explanation?.approximateTokenCount() ?: 0L) +
-            plan.sumOf(PlanItemArg::approximateTokenCount)
-        )
-
-private fun PlanItemArg.approximateTokenCount(): Long =
-    24L +
-        step.approximateTokenCount() +
-        when (status) {
-            StepStatus.Pending -> 2L
-            StepStatus.InProgress -> 3L
-            StepStatus.Completed -> 3L
-        }
 
 private fun RequestUserInputArgs.approximateTokenCount(): Long =
     (
@@ -236,8 +174,6 @@ private fun Long.decimalDigitCount(): Long {
     return digits
 }
 
-private const val PlanUpdatedOutput: String = "Plan updated"
-
 private fun CompactionPoint.collectRetainedItems(): List<CompactionRetainedItem> = when (this) {
     is CompactionPoint.Pruned -> items.flatMap {
         when (it) {
@@ -256,15 +192,8 @@ private fun CompactionPoint.collectRetainedItems(): List<CompactionRetainedItem>
     else -> retainedItems
 }
 
-private fun List<CompactionRetainedItem>.essentialHandoffRetention(): List<CompactionRetainedItem> =
-    filter { item ->
-        when (item) {
-            is IndexEvent.NoSteer.ProgressNote -> !item.systemNotice
-            is IndexEvent.NoSteer.PlanUpdate -> true
-            is StablePlanUpdate -> item.result == StablePlanUpdateResult.Success
-            else -> false
-        }
-    }
+public actual fun List<CompactionRetainedItem>.essentialHandoffRetainedItems(): List<CompactionRetainedItem> =
+    filter { it is IndexEvent.NoSteer.ProgressNote && !it.systemNotice }
 
 public actual suspend fun KodexAgentStorage.commitRetainedView(
     commits: List<AgentCommit>,
@@ -303,7 +232,7 @@ public actual suspend fun KodexAgentStorage.commitRetainedView(
                             item.copy(
                                 throughCommitIndex = throughPosition?.commitIndex ?: item.throughCommitIndex,
                                 throughPartIndex = throughPosition?.partIndex ?: item.throughPartIndex,
-                                retainedItems = retained.essentialHandoffRetention(),
+                                retainedItems = retained.essentialHandoffRetainedItems(),
                             )
                         }
                         else -> item

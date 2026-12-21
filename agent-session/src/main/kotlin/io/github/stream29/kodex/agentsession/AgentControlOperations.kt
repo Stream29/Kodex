@@ -5,7 +5,6 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getEffectivePendingCommitAt
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.progressNoteProblem
-import io.github.stream29.kodex.openai.PlanItemArg
 
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentsession.contract.AgentSnapshotReadScope
@@ -212,13 +211,13 @@ public class AgentControlOperations(
         )
     }
 
-    public suspend fun appendMessageCommit(agentId: AgentId, message: String, todo: List<PlanItemArg>? = null): IndexedAgentCommit {
+    public suspend fun appendMessageCommit(agentId: AgentId, message: String): IndexedAgentCommit {
         access.record(agentId)
-        val problem = progressNoteProblem(message, todo)
+        val problem = progressNoteProblem(message)
         if (problem != null) throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, problem)
 
         val storage = access.mutableStorage(agentId)
-        val commit = storage.appendMessageCommit(message, timestamp = clock.now(), todo = todo)
+        val commit = storage.appendMessageCommit(message, timestamp = clock.now())
         headBus.notifyLocalWrite(agentId, storage)
         return commit
     }

@@ -203,7 +203,6 @@ public actual fun functionToolSummary(
         "wait_agent" -> "Wait for an agent"
         "interrupt_agent" -> "Interrupt an agent"
         "list_agents" -> "List agents"
-        "update_plan" -> "Update the plan"
         "get_context_remaining" -> "Check remaining context"
         "clock.curr_time" -> "Check the current time"
         else -> qualifiedName
@@ -224,7 +223,6 @@ public actual fun functionToolSummary(
         "wait_agent" -> "Failed to wait for an agent"
         "interrupt_agent" -> "Failed to interrupt an agent"
         "list_agents" -> "Failed to list agents"
-        "update_plan" -> "Failed to update the plan"
         "get_context_remaining" -> "Failed to check remaining context"
         "clock.curr_time" -> "Failed to check the current time"
         else -> qualifiedName.stableToolSummary(failed = true)

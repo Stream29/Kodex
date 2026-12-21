@@ -3,94 +3,19 @@ package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.StepStatus
-import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.jsonPrimitive
 
-private val todoSerializer = ListSerializer(PlanItemArg.serializer())
 private const val ProgressByteLimit = 64 * 1024
 
-public actual fun parseCommitTodo(source: String): List<PlanItemArg> {
-    require(source.encodeToByteArray().size <= ProgressByteLimit) { "Todo must not exceed 64 KiB in UTF-8." }
-    require(source.none { it < ' ' && it != '\r' && it != '\n' && it != '\t' }) { "Invalid control character in todo JSON." }
-    val root = try {
-        Json.parseToJsonElement(source)
-    } catch (_: IllegalArgumentException) {
-        throw IllegalArgumentException("Todo must be valid JSON representing an array of step/status objects.")
-    }
-    val array = root as? JsonArray
-        ?: throw IllegalArgumentException("Todo must be a JSON array of step/status objects.")
-    val items = array.mapIndexed { index, element ->
-        val obj = element as? JsonObject
-            ?: throw IllegalArgumentException("todo[$index] must be a JSON object with string fields step and status.")
-        for (key in obj.keys) {
-            if (key != "step" && key != "status") {
-                throw IllegalArgumentException("todo[$index]: unknown field '$key'; only step and status are allowed.")
-            }
-        }
-        val stepPrimitive = obj["step"] as? JsonPrimitive
-        if (stepPrimitive == null || !stepPrimitive.isString) {
-            throw IllegalArgumentException("todo[$index].step must be a string.")
-        }
-        val statusPrimitive = obj["status"] as? JsonPrimitive
-        if (statusPrimitive == null || !statusPrimitive.isString) {
-            throw IllegalArgumentException("todo[$index].status must be a string (pending, in_progress or completed).")
-        }
-        val status = when (statusPrimitive.content) {
-            "pending" -> StepStatus.Pending
-            "in_progress" -> StepStatus.InProgress
-            "completed" -> StepStatus.Completed
-            else -> throw IllegalArgumentException("todo[$index].status must be pending, in_progress or completed.")
-        }
-        PlanItemArg(step = stepPrimitive.content, status = status)
-    }
-    todoProblem(items, acpNative = false)?.let { throw IllegalArgumentException(it) }
-    return items
-}
-
-private fun todoProblem(todo: List<PlanItemArg>, acpNative: Boolean): String? {
-    var inProgress = false
-    for ((index, item) in todo.withIndex()) {
-        if (item.step.isBlank() || '\u0000' in item.step) return "todo[$index].step must not be blank or contain NUL."
-        if (!acpNative && item.status == StepStatus.InProgress) {
-            if (inProgress) return "todo[$index].status: only one step can be in_progress."
-            inProgress = true
-        }
-    }
-    return null
-}
-
-public actual fun progressNoteProblem(message: String, todo: List<PlanItemArg>?, acpNative: Boolean): String? {
+public actual fun progressNoteProblem(message: String): String? {
     if (message.isBlank()) return "Commit message must not be blank."
     if ('\u0000' in message) return "Commit message must not contain NUL."
     if (message.encodeToByteArray().size > ProgressByteLimit) return "Commit message must not exceed 64 KiB in UTF-8."
-    if (todo == null) return null
-    todoProblem(todo, acpNative)?.let { return it }
-    if (Json.encodeToString(todoSerializer, todo).encodeToByteArray().size > ProgressByteLimit) {
-        return "Todo must not exceed 64 KiB in UTF-8."
-    }
     return null
 }
 
-public actual fun IndexEvent.NoSteer.ProgressNote.formatRetainedProgressNote(): String? {
-    if (systemNotice) return null
-    return buildString {
-        append("[Progress Note] ").append(message)
-        val steps = todo ?: return@buildString
-        append("\n[Todo]")
-        if (steps.isEmpty()) append(" Cleared")
-        for (item in steps) {
-            val status = Json.encodeToJsonElement(StepStatus.serializer(), item.status).jsonPrimitive.content
-            append("\n- [").append(status).append("] ").append(item.step)
-        }
-    }
-}
+public actual fun IndexEvent.NoSteer.ProgressNote.formatRetainedProgressNote(): String? =
+    if (systemNotice) null else "[Progress Note] $message"
 
 public actual fun CompactionRetainedItem.toCompactionRetainedResponseHistoryItems(): List<ResponseItem.HistoryItem> {
     if (this !is IndexEvent.NoSteer.ProgressNote) return toResponseHistoryItems()
@@ -148,8 +73,6 @@ private fun AgentCommit.project(handoff: CompactionPoint.Handoff.() -> String): 
         is AssistantMessage -> toResponseHistoryItems()
         is IndexEvent.NoSteer.LegacyDeveloperMessage -> toResponseHistoryItems()
         is StableAgentMessage -> toResponseHistoryItems()
-        is StablePlanUpdate -> toResponseHistoryItems()
-        is IndexEvent.NoSteer.PlanUpdate -> toResponseHistoryItems()
         is StableReasoning -> toResponseHistoryItems()
         is StableSpawnTerminal -> toResponseHistoryItems()
         is StableAwait -> toResponseHistoryItems()

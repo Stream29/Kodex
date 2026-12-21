@@ -3,12 +3,10 @@ package io.github.stream29.kodex.cli.history
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.staticCompositionLocalOf
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
@@ -105,7 +103,6 @@ public interface HistoryContentRenderer : HistoryFormRenderer {
     @Composable public fun RecordedJson(value: String, style: HistoryTextStyle) {
         Text(value, style)
     }
-    @Composable public fun Plan(value: HistoryPlanModel)
     /** Render an answered History `ask_user` event without changing other read-only form surfaces. */
     @Composable public fun RequestUserInput(event: StableAskUserEvent, elapsed: Duration?) {
         HistoryRequestUserInputContent(event, elapsed, this)
@@ -148,11 +145,6 @@ public expect fun HistoryStreamingSegmentContent(
     renderer: HistoryContentRenderer,
     onContentChange: () -> Unit = {},
 )
-
-@Composable
-public expect fun HistoryPlanContent(event: IndexEvent.NoSteer.PlanUpdate, renderer: HistoryContentRenderer)
-@Composable
-public expect fun HistoryPlanContent(event: PendingPlanUpdate, renderer: HistoryContentRenderer)
 
 /**
  * Recorded command metadata/output only; never opens a process or a live Shell owner.

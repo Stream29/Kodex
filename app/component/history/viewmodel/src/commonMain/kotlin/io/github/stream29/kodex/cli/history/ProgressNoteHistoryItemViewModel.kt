@@ -9,7 +9,6 @@ import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryIte
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupChildHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.requireHistoryItemElapsed
 import io.github.stream29.kodex.app.history.contract.item.requireHistoryItemIndex
-import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.utils.coroutines.observeReadRecovery
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -33,7 +32,6 @@ internal class ProgressNoteHistoryItemViewModelImpl(
     private val workPositionRange: PositionSpan? = null,
     private val onToggleOpen: (() -> Unit)? = null,
     private val onStructureChanged: (() -> Unit)? = null,
-    override val todo: List<PlanItemArg>? = null,
     private val recoverySource: AgentHistorySource? = null,
     private val recoveryScope: CoroutineScope? = null,
     private val childFactory: suspend () -> List<Pair<HistoryRowKey, WorkGroupChildHistoryItemViewModel>>,

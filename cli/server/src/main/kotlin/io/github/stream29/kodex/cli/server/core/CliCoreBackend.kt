@@ -2,8 +2,6 @@
 
 package io.github.stream29.kodex.cli.server.core
 
-import io.github.stream29.kodex.openai.PlanItemArg
-
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
@@ -151,7 +149,7 @@ public interface CliCoreBackend {
     public suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot
     public suspend fun readAgentCwd(agentId: AgentId): AgentCwd? = readAgentSnapshot(agentId).settings.cwd
     public suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange, resume: Boolean): TurnControlAccepted
-    public suspend fun appendMessageCommit(agentId: AgentId, message: String, todo: List<PlanItemArg>? = null): IndexedAgentCommit
+    public suspend fun appendMessageCommit(agentId: AgentId, message: String): IndexedAgentCommit
     public suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult
     public suspend fun submitAgentMessage(
         agentId: AgentId,

@@ -457,7 +457,7 @@ private val SchemaGuide = PostgresAgentSqlSchemaResult(
         "Snapshot.AskUser" to listOf("$.entries[*].ask_id", "$.entries[*].answer"),
         "Snapshot.PendingTools" to listOf("$.items[*].type", "$.items[*].call_id"),
         "Continuation" to listOf("$.type", "$.reason", "$.historyUpperBound", "$.lastDispatchedCommitIndex"),
-        "IndexEvent.NoSteer.ProgressNote" to listOf("$.message", "$.todo", "$.todo[*].step", "$.todo[*].status", "$.system_notice"),
+        "IndexEvent.NoSteer.ProgressNote" to listOf("$.message", "$.system_notice"),
         "Work.Event.TerminalExited" to listOf("$.session_id", "$.exit_code"),
         "IndexEvent.Steer.SubagentAsk" to listOf("$.child_agent_id", "$.ask_id", "$.expected_epoch"),
         "Log.ProviderRequest.Response" to listOf("$.total_tokens", "$.output_tokens", "$.elapsed_ns", "$.ttft_ns", "$.retries") + responsesPaths,
@@ -489,8 +489,8 @@ private val SchemaGuide = PostgresAgentSqlSchemaResult(
             sql = "SELECT payload FROM agent_commits WHERE agent_id = 12 AND commit_index = 42 AND part_index = 1",
         ),
         PostgresAgentSqlExample(
-            title = "Progress notes and todo lists for Agent 12",
-            sql = "SELECT commit_index, part_index, payload->>'message' AS message, payload->'todo' AS todo FROM agent_commits " +
+            title = "Progress notes for Agent 12",
+            sql = "SELECT commit_index, part_index, payload->>'message' AS message, COALESCE((payload->>'system_notice')::boolean, false) AS system_notice FROM agent_commits " +
                 "WHERE agent_id = 12 AND commit_type = 'IndexEvent.NoSteer' AND payload->>'type' = 'IndexEvent.NoSteer.ProgressNote' " +
                 "ORDER BY commit_index DESC, part_index DESC LIMIT 30",
         ),

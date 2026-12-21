@@ -42,7 +42,6 @@ public object AcpSwitchCodec : SwitchCodec {
     ): CompactionPoint.Summary {
         val remaining = retained.groupingBy { it }.eachCount().toMutableMap()
         fun retainedElsewhere(item: AgentCommit): Boolean {
-            if (item is IndexEvent.NoSteer.PlanUpdate) return true
             if (item !is CompactionRetainedItem) return false
             val count = remaining[item] ?: return false
             if (count == 1) remaining.remove(item) else remaining[item] = count - 1

@@ -1,9 +1,7 @@
 package io.github.stream29.kodex.app.ui.compose
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -12,24 +10,12 @@ import androidx.compose.material3.Text as MaterialText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -42,7 +28,6 @@ import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.cli.history.*
 import io.github.stream29.kodex.cli.patch.*
-import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.utils.applypatch.Patch
 import kotlin.math.abs
 import kotlin.math.roundToLong
@@ -308,101 +293,6 @@ private class ComposeHistoryContentRenderer(
     }
     @Composable override fun RequestUserInput(event: StableAskUserEvent, elapsed: Duration?) {
         HistoryRequestUserInputContent(event, elapsed, ComposeAnsweredQuestionHistoryFormRenderer)
-    }
-    @Composable override fun Plan(value: HistoryPlanModel) {
-        if (value.inline) {
-            ComposeHistoryPlanBody(value, showGuideLine = false, showExplanation = false)
-            return
-        }
-        val colors = MaterialTheme.colorScheme
-        val typography = MaterialTheme.typography
-        val failed = value.failureMessage != null
-        val waitingColor = historyWaitingColor()
-        val inlineNote = value.explanation?.takeIf { !failed && it.isNotBlank() && '\n' !in it }
-        var noteExpanded by remember(value.explanation) { mutableStateOf(false) }
-        val collapsedNote = inlineNote?.takeUnless { noteExpanded }
-        var transferFocus by remember(inlineNote) { mutableStateOf(false) }
-        val noteToggle = if (inlineNote == null) Modifier else key(inlineNote, noteExpanded) {
-            var focused by remember { mutableStateOf(false) }
-            rememberInitialFocusModifier(transferFocus, enabled = true)
-                .onFocusChanged { focused = it.isFocused }
-                .kodexFocusRing(RoundedCornerShape(4.dp))
-                .clickable(
-                    onClickLabel = if (noteExpanded) "Collapse plan explanation" else "Expand plan explanation",
-                    role = Role.Button,
-                ) {
-                    transferFocus = focused
-                    noteExpanded = !noteExpanded
-                }
-        }
-        val progressing = !failed && !value.pending && value.steps.any { it.status == StepStatus.InProgress }
-        Column(Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 1.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                BoxWithConstraints(Modifier.weight(1f)) {
-                    // Keep part of the measured title area available for the explanation on narrow screens.
-                    val titleModifier = if (collapsedNote == null) Modifier else Modifier.widthIn(max = maxWidth * 0.7f)
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        MaterialText(
-                            when {
-                                failed -> "Plan update failed"
-                                value.pending -> "Updating Plan"
-                                else -> "Update Plan"
-                            },
-                            titleModifier,
-                            style = typography.bodyLarge,
-                            fontWeight = if (failed || value.pending) FontWeight.SemiBold else FontWeight.Bold,
-                            color = when {
-                                failed -> colors.error
-                                value.pending -> waitingColor
-                                else -> colors.onSurface
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (collapsedNote != null) {
-                            MaterialText(
-                                collapsedNote,
-                                Modifier.weight(1f).then(noteToggle),
-                                style = typography.bodySmall,
-                                color = colors.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-                if (failed || value.steps.isNotEmpty()) {
-                    MaterialText(
-                        if (failed) "Unapplied" else "${value.steps.count { it.status == StepStatus.Completed }}/${value.steps.size}",
-                        style = typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                        fontWeight = when {
-                            failed || value.pending -> FontWeight.Medium
-                            progressing -> FontWeight.SemiBold
-                            else -> FontWeight.Normal
-                        },
-                        color = when {
-                            failed -> colors.error
-                            value.pending -> waitingColor
-                            progressing -> colors.primary
-                            else -> colors.onSurfaceVariant
-                        },
-                    )
-                }
-                HistoryElapsed(elapsed.value, colors.onSurfaceVariant)
-            }
-            ComposeHistoryPlanBody(
-                value,
-                showExplanation = collapsedNote == null,
-                explanationModifier = noteToggle,
-            )
-        }
     }
     @Composable override fun Tool(
         summary: String, rawName: String?, status: String, expansionKey: Any,
@@ -677,149 +567,5 @@ private fun HistoryPlainText(
             fontWeight = if (style == HistoryTextStyle.Bold) FontWeight.Bold else FontWeight.Normal,
             color = colorOverride ?: if (style == HistoryTextStyle.Dim) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
         )
-    }
-}
-
-/** Shared by History and Index; status marks are visual, not editable controls. */
-@Composable
-internal fun ComposeHistoryPlanBody(
-    value: HistoryPlanModel,
-    showGuideLine: Boolean = true,
-    showExplanation: Boolean = true,
-    explanationModifier: Modifier = Modifier,
-) {
-    val colors = MaterialTheme.colorScheme
-    val typography = MaterialTheme.typography
-    val failed = value.failureMessage != null
-    val progressColor = if (value.pending) historyWaitingColor() else colors.primary
-    val progressBarWidth = 2.5.dp
-    val layout = if (showGuideLine) {
-        Modifier
-            .historyVerticalGuideLine(
-                colors.outlineVariant.copy(alpha = HistoryGuideLineAlpha),
-                xOffset = 13.5.dp, topInset = 1.dp, bottomInset = 2.dp,
-            )
-            .padding(start = 26.dp, end = 8.dp, top = 2.dp, bottom = 2.dp)
-    } else if (value.inline) {
-        Modifier.historyNestingGuides(LocalHistoryNestingDepth.current, colors.outlineVariant.copy(alpha = HistoryGuideLineAlpha))
-            .padding(start = 24.dp, end = 8.dp)
-    } else {
-        Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-    }
-    Column(Modifier.fillMaxWidth().then(layout), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        value.failureMessage?.let { message ->
-            KodexSelectionContainer {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .drawBehind { drawRect(colors.error, size = Size(2.dp.toPx(), size.height)) }
-                        .padding(start = 9.dp, top = 1.dp, bottom = 1.dp),
-                    verticalArrangement = Arrangement.spacedBy(1.dp),
-                ) {
-                    MaterialText(message, style = typography.bodyLarge, color = colors.error)
-                    MaterialText(
-                        "Not applied; previous plan unchanged.",
-                        style = typography.bodySmall,
-                        color = colors.onSurfaceVariant,
-                    )
-                }
-            }
-        }
-        if (showExplanation) value.explanation?.let { explanation ->
-            KodexSelectionContainer {
-                MaterialText(explanation, explanationModifier, style = typography.bodySmall, color = colors.onSurfaceVariant)
-            }
-        }
-        if (value.steps.isEmpty()) {
-            value.emptyLabel?.let { label ->
-                KodexSelectionContainer {
-                    MaterialText(label, style = typography.bodySmall, color = colors.onSurfaceVariant)
-                }
-            }
-        } else {
-            val density = LocalDensity.current
-            val iconSlot = Modifier.size(16.dp * density.fontScale, with(density) { typography.bodyMedium.lineHeight.toDp() })
-            KodexSelectionContainer {
-              Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                value.steps.forEach { item ->
-                    val emphasized = !failed && item.status == StepStatus.InProgress
-                    val progressBar = if (emphasized) {
-                        Modifier.drawBehind {
-                            drawRect(progressColor, size = Size(progressBarWidth.toPx(), size.height))
-                        }
-                    } else {
-                        Modifier
-                    }
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .semantics(mergeDescendants = true) {
-                                stateDescription = when (item.status) {
-                                    StepStatus.Pending -> "Pending"
-                                    StepStatus.InProgress -> "In progress"
-                                    StepStatus.Completed -> "Completed"
-                                }
-                            }
-                            .then(progressBar)
-                            .padding(start = progressBarWidth + 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                    ) {
-                        HistoryPlanStatusIcon(
-                            item.status,
-                            color = when (item.status) {
-                                StepStatus.Completed -> colors.onSurfaceVariant.copy(alpha = 0.72f)
-                                StepStatus.InProgress -> if (failed) colors.outline else progressColor
-                                StepStatus.Pending -> colors.outline.copy(alpha = 0.78f)
-                            },
-                            slot = iconSlot,
-                        )
-                        MaterialText(
-                            item.step,
-                            modifier = Modifier.weight(1f),
-                            style = typography.bodyMedium,
-                            fontWeight = if (emphasized) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (failed || value.pending || item.status == StepStatus.Completed)
-                                colors.onSurfaceVariant else colors.onSurface,
-                        )
-                    }
-                }
-              }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HistoryPlanStatusIcon(status: StepStatus, color: Color, slot: Modifier) {
-    val tag = when (status) {
-        StepStatus.Completed -> "history-plan-icon-completed"
-        StepStatus.InProgress -> "history-plan-icon-in-progress"
-        StepStatus.Pending -> "history-plan-icon-pending"
-    }
-    Canvas(slot.clearAndSetSemantics { testTag = tag }) {
-        // Use the prototype's 16-unit view box, centered in the first text line.
-        val unit = minOf(14.dp.toPx() * fontScale, size.minDimension) / 16f
-        val radius = 6f * unit
-        when (status) {
-            StepStatus.Completed -> {
-                drawCircle(color, radius, style = Stroke(1.3f * unit))
-                val check = Path().apply {
-                    moveTo(center.x - 2.8f * unit, center.y + 0.1f * unit)
-                    lineTo(center.x - 0.9f * unit, center.y + 2f * unit)
-                    lineTo(center.x + 3f * unit, center.y - 1.9f * unit)
-                }
-                drawPath(check, color, style = Stroke(1.55f * unit, cap = StrokeCap.Round, join = StrokeJoin.Round))
-            }
-            StepStatus.InProgress -> {
-                drawCircle(color, radius, alpha = 0.45f, style = Stroke(1.45f * unit))
-                drawArc(
-                    color, startAngle = -90f, sweepAngle = 90f, useCenter = false,
-                    topLeft = center - Offset(radius, radius), size = Size(radius * 2, radius * 2),
-                    style = Stroke(1.8f * unit, cap = StrokeCap.Round),
-                )
-                drawCircle(color, radius = 2.65f * unit)
-            }
-            StepStatus.Pending -> drawCircle(color, radius = 5.8f * unit, style = Stroke(1.35f * unit))
-        }
     }
 }

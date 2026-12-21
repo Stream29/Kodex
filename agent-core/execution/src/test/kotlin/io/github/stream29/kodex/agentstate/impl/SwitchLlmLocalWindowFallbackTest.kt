@@ -5,7 +5,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
-import io.github.stream29.kodex.agentstate.contract.essentialHandoffRetainedItems
 import io.github.stream29.kodex.agentstate.contract.pruneWindowWithHandoff
 import io.github.stream29.kodex.agentstate.contract.pureHandoffCheckpoint
 import io.github.stream29.kodex.agentstate.contract.repairWindowForLocalFallback
@@ -14,6 +13,7 @@ import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.ext.commitRetainedView
+import io.github.stream29.kodex.agentstorage.contract.ext.essentialHandoffRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
@@ -25,7 +25,7 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
     test("pruneWindowWithHandoff strips completed tools, opaque checkpoints, and stale Handoffs while appending one fresh Handoff") {
         val through = HistoryPosition(42L, 3)
         val user1 = testUserMessage("initial goal")
-        val progress = IndexEvent.NoSteer.ProgressNote("checkpoint note", todo = listOf(PlanItemArg("Next step", StepStatus.InProgress)))
+        val progress = IndexEvent.NoSteer.ProgressNote("checkpoint note")
         val oldHandoff = CompactionPoint.Handoff(10L, 1, retainedItems = listOf(progress))
         val priorPruned = CompactionPoint.Pruned(listOf(user1, CompactionPoint.Handoff(5L, 0)))
         val nativeRetained = testUserMessage("kept from native")
@@ -83,12 +83,11 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         val user = testUserMessage("keep me")
         val oldHandoff = CompactionPoint.Handoff(12L, 0)
         val tool = testCompletedTool(testFunctionCall("lookup", "c1"), "huge")
-        val progress = IndexEvent.NoSteer.ProgressNote("step 2", todo = listOf(PlanItemArg("step 3", StepStatus.InProgress)))
-        val plan = IndexEvent.NoSteer.PlanUpdate(UpdatePlanArgs(plan = listOf(PlanItemArg("plan item", StepStatus.Pending))))
+        val progress = IndexEvent.NoSteer.ProgressNote("step 2")
         val systemNote = IndexEvent.NoSteer.ProgressNote("system", systemNotice = true)
 
-        val essential = listOf<CompactionRetainedItem>(user, progress, plan, systemNote).essentialHandoffRetainedItems()
-        assertEquals(listOf<CompactionRetainedItem>(progress, plan), essential)
+        val essential = listOf<CompactionRetainedItem>(user, progress, systemNote).essentialHandoffRetainedItems()
+        assertEquals(listOf<CompactionRetainedItem>(progress), essential)
 
         val baseCodec = ResponsesSwitchCodec({ _, _ -> 512L }, emptyList(), OpenAiResponsesProtocol.Unknown, agentId = AgentId(1))
         val rejectToolCodec = object : SwitchCodec by baseCodec {
@@ -136,7 +135,7 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
 
     test("ResponsesSwitchCodec and GeminiLlmProvider canReplay handle nested Handoff without prior expandWindow") {
         val user = testUserMessage("short message")
-        val progress = IndexEvent.NoSteer.ProgressNote("progress", todo = emptyList())
+        val progress = IndexEvent.NoSteer.ProgressNote("progress")
         val nestedPruned = CompactionPoint.Pruned(listOf(user, progress, CompactionPoint.Handoff(50L, 1)))
         val nestedRepaired = CompactionPoint.Repaired(listOf(user, CompactionPoint.Handoff(50L, 1)))
         val nestedNative = CompactionPoint.Pruned(listOf(CompactionPoint.Native(encryptedContent = "opaque"), user))
@@ -183,11 +182,8 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         val decodedLegacy = assertIs<CompactionPoint.Handoff>(CommitType.CompactionPoint.decodePayloadJson(legacyJson))
         assertEquals(CompactionPoint.Handoff(27L, 0, emptyList()), decodedLegacy)
 
-        val todoNote = IndexEvent.NoSteer.ProgressNote(
-            "Saved state",
-            todo = listOf(PlanItemArg("Finish fallback", StepStatus.InProgress)),
-        )
-        val withRetained = CompactionPoint.Handoff(27L, 1, listOf(todoNote))
+        val progressNote = IndexEvent.NoSteer.ProgressNote("Saved state")
+        val withRetained = CompactionPoint.Handoff(27L, 1, listOf(progressNote))
         val roundTripped = assertIs<CompactionPoint.Handoff>(
             CommitType.CompactionPoint.decodePayloadJson(withRetained.encodePayloadJson()),
         )
@@ -195,20 +191,19 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
 
         val projected = ModelHistoryProjection(AgentId(77), 4L).project(listOf(roundTripped)).toString()
         assertTrue("[Progress Note] Saved state" in projected)
-        assertTrue("Finish fallback" in projected)
         assertTrue("--agent 77 --to 27 --expected-epoch 4" in projected)
 
         val storage = InMemoryKodexAgentStorage(testResponsesSettings(), agentId = AgentId(77))
         storage.appendTestCommits(testUserMessage("z".repeat(4096)))
         val (_, turn) = storage.beginTurn()
         val stamp = Instant.parse("2026-12-20T00:00:00Z")
-        val firstNote = storage.appendMessageCommit("first", stamp, turn.revertClock, listOf(PlanItemArg("old", StepStatus.Pending)))
+        val firstNote = storage.appendMessageCommit("first", stamp, turn.revertClock)
         val initialHandoff = CompactionPoint.Handoff(
             throughCommitIndex = firstNote.commitIndex,
             throughPartIndex = firstNote.partIndex,
             retainedItems = listOf(firstNote.commit as IndexEvent.NoSteer.ProgressNote),
         )
-        val driftedNote = storage.appendMessageCommit("second", stamp, turn.revertClock, listOf(PlanItemArg("new", StepStatus.InProgress)))
+        val driftedNote = storage.appendMessageCommit("second", stamp, turn.revertClock)
         var attempts = 0
         val committed = storage.commitRetainedView(listOf(initialHandoff, Resume()), firstNote.commitIndex, turn.revertClock) { batch, head ->
             attempts++

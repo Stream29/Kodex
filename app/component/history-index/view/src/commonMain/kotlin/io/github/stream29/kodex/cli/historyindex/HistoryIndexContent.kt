@@ -3,7 +3,6 @@ package io.github.stream29.kodex.cli.historyindex
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.ui.UiColumn
-import io.github.stream29.kodex.cli.history.HistoryPlanModel
 import io.github.stream29.kodex.cli.history.requestUserInputHistoryRows
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import kotlinx.coroutines.delay
@@ -188,19 +187,8 @@ public actual fun historyIndexDetailPresentation(
     detail: HistoryIndexEntryDetail,
 ): HistoryIndexDetailPresentation {
     val questions = detail.requestUserInput?.requestUserInputHistoryRows()
-    val plan = detail.plan?.let { event ->
-        val originalSteps = event.arguments.plan
-        val explanation = event.arguments.explanation?.takeIf(String::isNotBlank)?.let {
-            if (originalSteps.isEmpty()) it.trim() else it.trimStart()
-        }
-        val steps = originalSteps.mapIndexed { index, item ->
-            val step = item.step.ifBlank { "[empty]" }
-            item.copy(step = if (index == originalSteps.lastIndex) step.trimEnd() else step)
-        }
-        HistoryPlanModel(explanation, steps, pending = false, emptyLabel = if (explanation == null) "[empty]" else null)
-    }
     return HistoryIndexDetailPresentation(
-        detail.titleOverride ?: detail.kind.displayName, if (questions == null) detail.content else "", questions, plan,
+        detail.titleOverride ?: detail.kind.displayName, if (questions == null) detail.content else "", questions,
     )
 }
 
@@ -213,7 +201,6 @@ private val HistoryIndexEntryKind.displayName: String
         HistoryIndexEntryKind.DeveloperMessage -> "Developer message"
         HistoryIndexEntryKind.AgentMessage -> "Agent message"
         HistoryIndexEntryKind.RequestUserInput -> "Request user input"
-        HistoryIndexEntryKind.PlanUpdate -> "Plan update"
         HistoryIndexEntryKind.TurnAborted -> "Turn aborted"
         HistoryIndexEntryKind.ProgressNote -> "Progress"
         HistoryIndexEntryKind.FailureNotice -> "Execution error"

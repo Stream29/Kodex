@@ -14,7 +14,6 @@ import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.cli.components.*
 import io.github.stream29.kodex.cli.patch.PendingPatchToolEventView
 import io.github.stream29.kodex.cli.patch.StablePatchToolEventView
-import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.utils.applypatch.Patch
 import kotlin.time.Duration
 
@@ -102,33 +101,6 @@ internal class MosaicHistoryContentRenderer : HistoryContentRenderer {
         Column(Modifier.fillMaxWidth().background(TuiTheme.colorScheme.surfaceContainerHigh).padding(horizontal = 1)) {
             HistoryItemHeader(title, color = TuiTheme.colorScheme.onTertiaryContainer, textStyle = TextStyle.Dim)
             content()
-        }
-    }
-    @Composable override fun Plan(value: HistoryPlanModel) {
-        Column(Modifier.fillMaxWidth()) {
-            if (!value.inline) {
-                Heading(
-                    if (value.pending) "• Updating Plan" else "• Update Plan",
-                    if (value.pending) HistoryTextStyle.Dim else HistoryTextStyle.Bold,
-                )
-                value.explanation?.let { Text("  └ $it", HistoryTextStyle.Dim) }
-            }
-            PlanSteps(value)
-        }
-        value.failureMessage?.let { RecordedError(it, HistoryTextStyle.Dim) }
-    }
-    @Composable private fun PlanSteps(value: HistoryPlanModel) {
-        val firstIndent = if (value.inline || value.explanation == null) "  └ " else "    "
-        if (value.steps.isEmpty()) {
-            value.emptyLabel?.let { Text("$firstIndent$it", HistoryTextStyle.Dim) }
-        } else value.steps.forEachIndexed { index, item ->
-            val indent = if (index == 0) firstIndent else "    "
-            val marker = when (item.status) {
-                StepStatus.Pending -> "[ ]"
-                StepStatus.InProgress -> "[>]"
-                StepStatus.Completed -> "[x]"
-            }
-            Text("$indent$marker ${item.step}", if (value.pending) HistoryTextStyle.Dim else HistoryTextStyle.Normal)
         }
     }
     @Composable override fun Tool(

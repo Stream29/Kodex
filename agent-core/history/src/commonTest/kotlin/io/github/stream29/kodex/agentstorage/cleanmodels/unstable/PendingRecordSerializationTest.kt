@@ -1,11 +1,8 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
-import io.github.stream29.kodex.openai.StepStatus
-import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
@@ -117,16 +114,6 @@ val pendingToolEventHierarchySerializationTest by testSuite {
                     maxOutputTokens = 20_000,
                 ),
             ) to "spawn_terminal",
-            PendingPlanUpdate(
-                callId = "call_plan_update",
-                itemId = ResponseItemId("item_plan_update"),
-                arguments = UpdatePlanArgs(
-                    explanation = "Current plan",
-                    plan = listOf(
-                        PlanItemArg("Migrate clean tools", StepStatus.InProgress),
-                    ),
-                ),
-            ) to "plan_update",
         )
         events.forEach { (event, serialName) ->
             val encoded = pendingHierarchyJson.encodeToString<PendingToolCall>(event)

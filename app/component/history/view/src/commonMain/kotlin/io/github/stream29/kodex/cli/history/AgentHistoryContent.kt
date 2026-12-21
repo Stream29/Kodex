@@ -260,8 +260,7 @@ private fun HistoryItemViewModel.historyContentType(): HistoryContentType = when
     is MessageHistoryItemViewModel -> HistoryContentType.Message
     is ProgressNoteHistoryItemViewModel -> HistoryContentType.ProgressNote
     is ReasoningHistoryItemViewModel -> HistoryContentType.Reasoning
-    is ToolHistoryItemViewModel, is RequestUserInputHistoryItemViewModel,
-    is PlanUpdateHistoryItemViewModel -> HistoryContentType.CompletedTool
+    is ToolHistoryItemViewModel, is RequestUserInputHistoryItemViewModel -> HistoryContentType.CompletedTool
     is PatchHistoryItemViewModel -> HistoryContentType.Patch
     is ContextCompactionHistoryItemViewModel -> HistoryContentType.Context
     is TurnStatusHistoryItemViewModel, is NoticeHistoryItemViewModel -> HistoryContentType.TurnStatus

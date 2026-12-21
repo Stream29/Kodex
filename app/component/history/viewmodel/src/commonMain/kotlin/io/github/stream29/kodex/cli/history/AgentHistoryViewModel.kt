@@ -55,7 +55,6 @@ import io.github.stream29.kodex.app.history.contract.item.HistoryMessageEvent
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.NoticeHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
-import io.github.stream29.kodex.app.history.contract.item.PlanUpdateHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ReasoningHistoryItemViewModel
@@ -603,7 +602,6 @@ internal class AgentHistoryViewModelImpl(
                     context = context,
                     onToggleOpen = { commands.trySend(HistoryCommand.ToggleOpenProgressNote(descriptor.key, generation)) },
                     onStructureChanged = { structureChanges.trySend(Unit) },
-                    todo = commit.todo,
                     childFactory = { emptyList() },
                 )
             }
@@ -629,12 +627,6 @@ internal class AgentHistoryViewModelImpl(
                 event = descriptor.event as StableAskUserEvent,
                 elapsed = descriptor.elapsed,
                 agentId = context.agentId,
-            )
-
-            HistoryItemKind.PlanUpdate -> PlanUpdateHistoryItemViewModel(
-                index = descriptor.index,
-                event = descriptor.event as IndexEvent.NoSteer.PlanUpdate,
-                elapsed = descriptor.elapsed,
             )
 
             HistoryItemKind.ContextCompaction -> {
@@ -677,7 +669,6 @@ internal class AgentHistoryViewModelImpl(
             context = itemContext(generation, head),
             workPositionRange = note.workPositionRange,
             onStructureChanged = { structureChanges.trySend(Unit) },
-            todo = commit.todo,
             recoverySource = agentState,
             recoveryScope = scope,
             childFactory = {
@@ -1550,7 +1541,6 @@ private val HistoryItemViewModel.storageIndex: Long
         is ToolHistoryItemViewModel -> index
         is RequestUserInputHistoryItemViewModel -> index
         is PatchHistoryItemViewModel -> index
-        is PlanUpdateHistoryItemViewModel -> index
         is ContextCompactionHistoryItemViewModel -> index
         is TurnStatusHistoryItemViewModel -> index
         is NoticeHistoryItemViewModel -> index

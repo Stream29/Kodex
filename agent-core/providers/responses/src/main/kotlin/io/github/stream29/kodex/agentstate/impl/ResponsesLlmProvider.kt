@@ -16,7 +16,6 @@ import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
-import io.github.stream29.kodex.agentstate.contract.essentialHandoffRetainedItems
 import io.github.stream29.kodex.agentstate.contract.pruneWindowWithHandoff
 import io.github.stream29.kodex.agentstate.contract.pureHandoffCheckpoint
 import io.github.stream29.kodex.agentstate.contract.repairWindowForLocalFallback
@@ -1411,7 +1410,6 @@ internal fun responseCommits(
 }
 
 private fun PendingToolCall.matches(completed: AgentCommit.CompletedTool): Boolean = when (this) {
-    is PendingPlanUpdate -> completed is StablePlanUpdate
     is PendingSpawnTerminal -> completed is StableSpawnTerminal
     is PendingPatch -> completed is StablePatch
     is PendingReadMedia -> completed is StableReadMedia

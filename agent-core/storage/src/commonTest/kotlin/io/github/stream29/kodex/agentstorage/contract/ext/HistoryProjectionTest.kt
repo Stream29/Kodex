@@ -56,8 +56,8 @@ private fun toolWork(callId: String): StableFallbackJsonTool =
 private fun acpToolWork(callId: String): StableAcpToolCall =
     StableAcpToolCall(toolCallId = callId, title = "acp_$callId")
 
-private fun noteCommit(message: String, todo: List<PlanItemArg>? = null): IndexEvent.NoSteer.ProgressNote =
-    IndexEvent.NoSteer.ProgressNote(message = message, todo = todo)
+private fun noteCommit(message: String): IndexEvent.NoSteer.ProgressNote =
+    IndexEvent.NoSteer.ProgressNote(message = message)
 
 private suspend fun KodexAgentStorage.readAllBackward(head: TimelineHead, size: Int): List<UnitRow> {
     val result = mutableListOf<UnitRow>()
@@ -192,7 +192,7 @@ private class CountingHistoryStorage(private val delegate: KodexAgentStorage) : 
 }
 
 val historyProjectionTest by testSuite {
-    test("all five non-progress IndexEvent.NoSteer subtypes still seal outer WorkGroups") {
+    test("all four non-progress IndexEvent.NoSteer subtypes still seal outer WorkGroups") {
         val otherNoSteerAnchors: List<IndexEvent.NoSteer> = listOf(
             IndexEvent.NoSteer.FailureNotice("boom"),
             IndexEvent.NoSteer.CompactionRejected(
@@ -201,9 +201,6 @@ val historyProjectionTest by testSuite {
             ),
             IndexEvent.NoSteer.SubagentCreated(AgentId(42), "helper", "do work"),
             IndexEvent.NoSteer.LegacyDeveloperMessage(listOf(ContentItem.InputText("dev"))),
-            IndexEvent.NoSteer.PlanUpdate(
-                UpdatePlanArgs("plan", listOf(PlanItemArg("step 1", StepStatus.InProgress))),
-            ),
         )
         for ((idx, anchorEvent) in otherNoSteerAnchors.withIndex()) {
             val db = historyStorage()
@@ -239,7 +236,7 @@ val historyProjectionTest by testSuite {
         val db = RawOnlyStorage(raw)
         val userIdx = raw.appendFixture(listOf(userMsg("start")), ts(10))
         val leadIdx = raw.appendFixture(listOf(toolWork("lead-1"), toolWork("lead-2")), ts(12))
-        val note1Idx = raw.appendFixture(listOf(noteCommit("step 1", listOf(PlanItemArg("a", StepStatus.InProgress)))), ts(15))
+        val note1Idx = raw.appendFixture(listOf(noteCommit("step 1")), ts(15))
         val w1Idx = raw.appendFixture(listOf(toolWork("n1-a")), ts(18))
         val w2Idx = raw.appendFixture(listOf(toolWork("n1-b")), ts(22))
         val note2Idx = raw.appendFixture(listOf(noteCommit("step 2 (0 work)")), ts(25))
@@ -361,7 +358,7 @@ val historyProjectionTest by testSuite {
             pending,
             completed = null,
             timestamp = ts(12),
-            trailingCommits = listOf(noteCommit("from settlePending", listOf(PlanItemArg("x", StepStatus.Pending)))),
+            trailingCommits = listOf(noteCommit("from settlePending")),
         )
         val w1Index = db.appendFixture(listOf(toolWork("after-p1")), ts(15))
 
@@ -693,7 +690,7 @@ val historyProjectionTest by testSuite {
 
     test("updated AgentHistory contract types round-trip through JSON serialization") {
         val head = TimelineHead(RevertClock(2), 12)
-        val noteRow = IndexedAgentCommit(5, noteCommit("working", listOf(PlanItemArg("check", StepStatus.Completed))), ts(15), partIndex = 1)
+        val noteRow = IndexedAgentCommit(5, noteCommit("working"), ts(15), partIndex = 1)
         val workRow = IndexedAgentCommit(6, toolWork("c1"), ts(18), partIndex = 0)
         val noteSpan = PositionSpan(HistoryPosition(6, 0), HistoryPosition(6, 0))
         val groupSpan = PositionSpan(HistoryPosition(5, 1), HistoryPosition(6, 0))

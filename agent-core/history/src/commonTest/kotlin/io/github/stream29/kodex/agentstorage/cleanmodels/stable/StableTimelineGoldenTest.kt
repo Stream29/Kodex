@@ -8,8 +8,6 @@ import kotlin.test.assertEquals
 
 private val indexGoldenInputs = listOf(
     """{"type":"IndexEvent.Steer.AskUserAnswered","ask_id":1,"arguments":{"questions":[{"id":"q1","header":"Scope","question":"Continue?","isOther":false,"isSecret":false,"isMultiSelect":false}]},"response":{"answers":{"q1":{"answers":["yes"]}}}}""",
-    """{"type":"Work.CompletedTool.LegacyPlanUpdate","call_id":"plan","arguments":{"explanation":"Current","plan":[{"step":"Verify","status":"in_progress"}]},"result":{"type":"success"}}""",
-    """{"type":"IndexEvent.NoSteer.PlanUpdate","arguments":{"explanation":"Current","plan":[{"step":"Verify","status":"in_progress"}]}}""",
     """{"type":"IndexEvent.Steer.UserMessage","content":[{"type":"input_text","text":"Synthetic"}]}""",
     """{"type":"CompactionPoint.Native","encrypted_content":"synthetic","retained_items":[]}""",
     """{"type":"CompactionPoint.Summary","summary":"Compacted summary","retained_items":[]}""",
@@ -18,8 +16,6 @@ private val indexGoldenInputs = listOf(
 
 private val retainedProjectionGoldens = listOf(
     """[{"type":"message","role":"user","content":[{"type":"input_text","text":"ask_user #1 answered.\nquestions: {\"questions\":[{\"id\":\"q1\",\"header\":\"Scope\",\"question\":\"Continue?\",\"isOther\":false,\"isSecret\":false,\"isMultiSelect\":false}]}\nanswers: {\"answers\":{\"q1\":{\"answers\":[\"yes\"]}}}"}]}]""",
-    """[{"type":"function_call","name":"update_plan","arguments":"{\"explanation\":\"Current\",\"plan\":[{\"step\":\"Verify\",\"status\":\"in_progress\"}]}","call_id":"plan"},{"type":"function_call_output","call_id":"plan","output":"Plan updated"}]""",
-    """[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"[Plan Update]\nCurrent\n- [inprogress] Verify"}]}]""",
     """[{"type":"message","role":"user","content":[{"type":"input_text","text":"Synthetic"}]}]""",
 )
 

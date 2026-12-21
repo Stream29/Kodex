@@ -20,13 +20,12 @@ import kotlin.time.Instant
 val geminiLlmProviderCompactionFallbackTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     test("Gemini CONTEXT_WINDOW_EXCEEDED degrades Pruned+Handoff -> pure Handoff and unprojectable Native recovers locally") {
         val prefixTokens = (AgentContextPrefix(".").render().length.toLong() + 2L) / 3L
-        val storage = geminiStorage(AgentId(602), autoCompactionTokenLimit = prefixTokens + 200L)
-        storage.appendTestCommits(testUserMessage("short"), testCompletedTool(testFunctionCall("pic", "c1"), "a".repeat(20)))
+        val storage = geminiStorage(AgentId(602), autoCompactionTokenLimit = prefixTokens + 90L)
+        storage.appendTestCommits(testUserMessage("short"), testCompletedTool(testFunctionCall("pic", "c1"), "ok"))
         storage.appendMessageCommit(
             "gemini progress note",
             Instant.parse("2026-12-20T02:00:00Z"),
             storage.currentHead().revertClock,
-            listOf(PlanItemArg("step-" + "x".repeat(900), StepStatus.InProgress)),
         )
         var dispatches = 0
         val finish = geminiProvider().requestLlm(

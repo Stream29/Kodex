@@ -9,7 +9,6 @@ public val AgentCommit.CompletedTool.callId: String?
     get() = when (this) {
         is StableFallbackJsonTool -> callId
         is StableAcpToolCall -> toolCallId
-        is StablePlanUpdate -> callId
         is StableSpawnTerminal -> callId
         is StablePatch -> callId
         is StableReadMedia -> callId

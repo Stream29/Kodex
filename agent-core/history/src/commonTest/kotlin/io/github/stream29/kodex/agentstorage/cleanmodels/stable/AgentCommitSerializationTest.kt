@@ -7,11 +7,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ServiceTier
-import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
@@ -32,18 +30,17 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 val agentCommitSerializationTest by testSuite {
-    test("retained progress distinguishes absent, cleared and replaced todos without changing the observation track") {
-        val items = listOf(PlanItemArg("Review", StepStatus.InProgress))
+    test("retained progress distinguishes plain notes from system notices without changing the observation track") {
         val plain = IndexEvent.NoSteer.ProgressNote("Note")
-        val clear = plain.copy(todo = emptyList())
-        val native = plain.copy(todo = items)
         val system = plain.copy(systemNotice = true)
         assertEquals("""{"type":"IndexEvent.NoSteer.ProgressNote","message":"Note"}""", plain.encodePayloadJson())
-        assertEquals("""{"type":"IndexEvent.NoSteer.ProgressNote","message":"Note","todo":[]}""", clear.encodePayloadJson())
+        assertEquals(
+            """{"type":"IndexEvent.NoSteer.ProgressNote","message":"Note","system_notice":true}""",
+            system.encodePayloadJson(),
+        )
         assertEquals("[Progress Note] Note", plain.formatRetainedProgressNote())
-        assertEquals("[Progress Note] Note\n[Todo] Cleared", clear.formatRetainedProgressNote())
-        assertEquals("[Progress Note] Note\n[Todo]\n- [in_progress] Review", native.formatRetainedProgressNote())
-        for (note in listOf(plain, clear, native, system)) {
+        assertEquals(null, system.formatRetainedProgressNote())
+        for (note in listOf(plain, system)) {
             assertEquals(note, note.commitType.decodePayloadJson(note.encodePayloadJson()))
             val serialized = OpenAiJsonCodec.encodeToString(CompactionRetainedItem.serializer(), note)
             assertEquals(note, OpenAiJsonCodec.decodeFromString(CompactionRetainedItem.serializer(), serialized))
@@ -51,7 +48,7 @@ val agentCommitSerializationTest by testSuite {
             assertEquals(if (note.systemNotice) 0 else 1, note.toCompactionRetainedResponseHistoryItems().size)
         }
         assertTrue(system.systemNotice)
-        assertFalse(native.systemNotice)
+        assertFalse(plain.systemNotice)
     }
 
     test("v18 families and payloads agree, including snapshots and lifecycle records") {
@@ -432,33 +429,12 @@ val agentCommitSerializationTest by testSuite {
         }
     }
 
-    test("parseCommitTodo strictly rejects non-arrays, type coercion, unknown keys, NUL and multiple in_progress") {
-        assertEquals(emptyList(), parseCommitTodo("[]"))
-        val step = PlanItemArg("Check", StepStatus.InProgress)
-        assertEquals(null, progressNoteProblem("Note", listOf(step)))
-        assertTrue(progressNoteProblem("Note", listOf(step, step)) != null)
-        assertTrue(progressNoteProblem(" ", emptyList()) != null)
-        val valid = parseCommitTodo("""[{"step":"Check","status":"completed"},{"step":"Check","status":"in_progress"}]""")
-        assertEquals(
-            listOf(PlanItemArg("Check", StepStatus.Completed), PlanItemArg("Check", StepStatus.InProgress)),
-            valid,
-        )
-        for (bad in listOf(
-            "",
-            "   ",
-            "null",
-            """{"step":"a","status":"pending"}""",
-            """["a"]""",
-            """[{"step":123,"status":"pending"}]""",
-            """[{"step":true,"status":"pending"}]""",
-            """[{"step":"a","status":1}]""",
-            """[{"step":"a","status":"done"}]""",
-            """[{"step":"a","status":"pending","extra":"x"}]""",
-            """[{"step":" ","status":"pending"}]""",
-            """[{"step":"a\u0000b","status":"pending"}]""",
-            """[{"step":"a","status":"in_progress"},{"step":"b","status":"in_progress"}]""",
-        )) {
-            assertFailsWith<IllegalArgumentException>("Expected failure for: $bad") { parseCommitTodo(bad) }
-        }
+    test("progressNoteProblem rejects blank, NUL and oversized messages") {
+        assertEquals(null, progressNoteProblem("Note"))
+        assertEquals(null, progressNoteProblem("a".repeat(64 * 1024)))
+        assertTrue(progressNoteProblem("") != null)
+        assertTrue(progressNoteProblem("   \t\n ") != null)
+        assertTrue(progressNoteProblem("a\u0000b") != null)
+        assertTrue(progressNoteProblem("a".repeat(64 * 1024 + 1)) != null)
     }
 }

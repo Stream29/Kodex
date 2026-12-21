@@ -2,7 +2,6 @@ package io.github.stream29.kodex.app.history.contract.item
 
 import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
-import io.github.stream29.kodex.openai.PlanItemArg
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
@@ -14,8 +13,6 @@ public interface ProgressNoteHistoryItemViewModel : WorkGroupChildHistoryItemVie
     public val rowKey: HistoryRowKey get() = HistoryRowKey(commitIndex, partIndex)
     override val index: Long get() = commitIndex
     public val message: String
-    /** Snapshot on this note only. An empty list explicitly clears the todo. */
-    public val todo: List<PlanItemArg>? get() = null
     public val workItemCount: Int
     public val elapsed: Duration
     public val state: StateFlow<ProgressNoteHistoryItemState>

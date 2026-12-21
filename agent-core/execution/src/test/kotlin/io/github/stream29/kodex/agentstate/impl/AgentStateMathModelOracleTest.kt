@@ -52,7 +52,7 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
             agentId = OracleAgentId,
         )
         val message = testUserMessage("task")
-        val progress = IndexEvent.NoSteer.ProgressNote("state", todo = emptyList())
+        val progress = IndexEvent.NoSteer.ProgressNote("state")
         val secret = StableReasoning(ResponseItem.Reasoning(encryptedContent = "foreign"))
         val pair = testCompletedTool(testFunctionCall("lookup", "id"), "large")
         val cases = listOf(

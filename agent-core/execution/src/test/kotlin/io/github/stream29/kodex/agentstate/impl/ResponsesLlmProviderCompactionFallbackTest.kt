@@ -43,7 +43,7 @@ val responsesLlmProviderCompactionFallbackTest by testSuite(compartment = { Test
         assertTrue(storage.modelWindowAt(storage.currentHead().headIndex, storage.currentHead().revertClock).none { it.commit is CompactionPoint })
     }
 
-    test("ContextLengthExceeded degrades Pruned+Handoff -> pure Handoff retaining Todo/ProgressNote and works under Disabled mode") {
+    test("ContextLengthExceeded degrades Pruned+Handoff -> pure Handoff retaining ProgressNote and works under Disabled mode") {
         val storage = InMemoryKodexAgentStorage(testResponsesSettings(autoCompactionTokenLimit = null), agentId = AgentId(503))
         storage.appendTestCommits(
             testUserMessage("oversized-user-" + "u".repeat(1200)),
@@ -53,7 +53,6 @@ val responsesLlmProviderCompactionFallbackTest by testSuite(compartment = { Test
             "kept progress note",
             Instant.parse("2026-12-20T01:00:00Z"),
             storage.currentHead().revertClock,
-            listOf(PlanItemArg("finish verification", StepStatus.InProgress)),
         )
         val client = FallbackResponsesClient(
             onCompaction = { throw IllegalStateException("summary unavailable") },

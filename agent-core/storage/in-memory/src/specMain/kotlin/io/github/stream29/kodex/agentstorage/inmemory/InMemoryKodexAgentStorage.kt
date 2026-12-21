@@ -2,8 +2,6 @@
 
 package io.github.stream29.kodex.agentstorage.inmemory
 
-import io.github.stream29.kodex.openai.PlanItemArg
-
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -170,7 +168,6 @@ public expect class InMemoryKodexAgentStorage(
         message: String,
         timestamp: Instant,
         expectedRevertClock: RevertClock?,
-        todo: List<PlanItemArg>?,
     ): IndexedAgentCommit
     override suspend fun createAskUser(
         questions: RequestUserInputArgs,

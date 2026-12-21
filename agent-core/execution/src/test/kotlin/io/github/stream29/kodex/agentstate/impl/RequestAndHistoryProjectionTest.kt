@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
-import io.github.stream29.kodex.openai.UpdatePlanArgs
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
@@ -51,10 +50,16 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         assertEquals(history + ResponseItem.CompactionTrigger, request.input)
     }
 
-    test("all projections replay retained progress, plan pairs, and current handoff identity") {
-        val progress = IndexEvent.NoSteer.ProgressNote("latest", todo = emptyList())
-        val plan = StablePlanUpdate("plan", arguments = UpdatePlanArgs(plan = emptyList()))
-        val window = listOf(CompactionPoint.Repaired(listOf(progress, plan)))
+    test("all projections replay retained progress, fallback tool pairs, and current handoff identity") {
+        val progress = IndexEvent.NoSteer.ProgressNote("latest")
+        val fallback = StableFallbackJsonTool(
+            callId = "plan",
+            name = "update_plan",
+            arguments = kotlinx.serialization.json.JsonObject(emptyMap()),
+            result = JsonPrimitive("Plan updated"),
+            success = true,
+        )
+        val window = listOf(CompactionPoint.Repaired(listOf(progress, fallback)))
         val responses = ModelHistoryProjection().project(window)
         assertTrue(responses.toString().contains("latest"))
         assertEquals("plan", responses.filterIsInstance<ResponseItem.FunctionCall>().single().callId)
@@ -73,10 +78,9 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         val storage = InMemoryKodexAgentStorage(testResponsesSettings())
         val (_, turn) = storage.beginTurn()
         val stamp = Instant.parse("2026-12-19T00:00:00Z")
-        val old = listOf(PlanItemArg("previous", StepStatus.Pending))
-        val before = storage.appendMessageCommit("first", stamp, turn.revertClock, old)
+        val before = storage.appendMessageCommit("first", stamp, turn.revertClock)
         val checkpoint = CompactionPoint.Native(encryptedContent = "opaque", retainedItems = listOf(before.commit as IndexEvent.NoSteer.ProgressNote))
-        storage.appendMessageCommit("clear", stamp, turn.revertClock, emptyList())
+        storage.appendMessageCommit("second", stamp, turn.revertClock)
         var attempts = 0
         val end = storage.commitRetainedView(listOf(checkpoint, Resume()), before.commitIndex, turn.revertClock) { batch, head ->
             attempts++
@@ -85,8 +89,10 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         assertEquals(2, attempts)
         val result = assertIs<CompactionPoint.Native>(storage.modelWindowAt(end, turn.revertClock).first().commit)
         assertEquals("opaque", result.encryptedContent)
-        assertEquals(listOf(IndexEvent.NoSteer.ProgressNote("clear", todo = emptyList())),
-            result.retainedItems.filterIsInstance<IndexEvent.NoSteer.ProgressNote>().filter { it.todo != null })
+        assertEquals(
+            listOf(IndexEvent.NoSteer.ProgressNote("first"), IndexEvent.NoSteer.ProgressNote("second")),
+            result.retainedItems.filterIsInstance<IndexEvent.NoSteer.ProgressNote>(),
+        )
     }
 
     test("request projection routes replay and continuation to the same thread/window and preserves promptCacheKey overrides") {

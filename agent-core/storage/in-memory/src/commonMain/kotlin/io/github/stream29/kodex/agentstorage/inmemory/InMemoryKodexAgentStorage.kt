@@ -2,8 +2,6 @@
 
 package io.github.stream29.kodex.agentstorage.inmemory
 
-import io.github.stream29.kodex.openai.PlanItemArg
-
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
@@ -794,10 +792,9 @@ public actual class InMemoryKodexAgentStorage private constructor(
         message: String,
         timestamp: Instant,
         expectedRevertClock: RevertClock?,
-        todo: List<PlanItemArg>?,
     ): IndexedAgentCommit = access {
         requireRevertClock(expectedRevertClock)
-        append(listOf(IndexEvent.NoSteer.ProgressNote(message, todo = todo?.toList())), timestamp).records.single()
+        append(listOf(IndexEvent.NoSteer.ProgressNote(message)), timestamp).records.single()
     }
 
     public actual override suspend fun createAskUser(

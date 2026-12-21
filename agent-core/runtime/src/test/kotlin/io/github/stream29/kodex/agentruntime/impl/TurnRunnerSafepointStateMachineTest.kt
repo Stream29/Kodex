@@ -21,7 +21,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCo
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
@@ -56,10 +56,8 @@ import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ProviderTarget
-import io.github.stream29.kodex.openai.StepStatus
-import io.github.stream29.kodex.openai.UpdatePlanArgs
+import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
@@ -610,8 +608,8 @@ private class TurnRunnerSut(
             is TurnRunnerAction.InjectPendingTool -> {
                 if (rawStore.getTurnState(testAgent) == TurnState.NotActive) {
                     val current = storage.getPendingToolsAtOrNull(storage.latestIndex()).orEmpty()
-                    if (current.none { it is PendingPlanUpdate && it.callId == action.callId }) {
-                        val snapshot = Snapshot.PendingTools(current + pendingPlanForTest(action.callId))
+                    if (current.none { it is PendingReadMedia && it.callId == action.callId }) {
+                        val snapshot = Snapshot.PendingTools(current + pendingReadMediaForTest(action.callId))
                         val frontier = storage.currentMainTrackFrontier()
                         if (frontier.turnClock.value == 0L) {
                             storage.append(snapshot)
@@ -801,9 +799,9 @@ private fun projectPhase(state: AgentState): ObservedPhase = when (state) {
     is AgentState.Completed.Failure -> ObservedPhase.Error
 }
 
-private fun pendingPlanForTest(id: String) = PendingPlanUpdate(
-    id,
-    arguments = UpdatePlanArgs(plan = listOf(PlanItemArg("Step $id", StepStatus.InProgress))),
+private fun pendingReadMediaForTest(id: String) = PendingReadMedia(
+    callId = id,
+    arguments = ReadMediaToolArguments(path = "step-$id.png"),
 )
 
 private fun safepointEdgeCases(): Map<String, List<TurnRunnerAction>> = linkedMapOf(
