@@ -98,8 +98,8 @@ public class AskOperations(
             if (caller != null && caller != record.agentId && !record.isAnsweredBy(caller)) {
                 forbidden("An Agent can only read its own questions and questions from its direct children.")
             }
-            val (entries, epoch) = readEntries(agentId)
-            entries.firstOrNull { it.askId == askId }?.let { it to epoch }
+            val (entry, epoch) = readAskEntry(agentId, askId)
+            entry?.let { it to epoch }
         }
 
     /** A settled question can survive a revert; observe the epoch in which it actually resolved. */
@@ -110,9 +110,9 @@ public class AskOperations(
         reconcileInterval: Duration = 30.seconds,
     ): AskUserEntry {
         suspend fun current(): AskUserEntry? {
-            val (entries, clock) = readEntries(agentId)
+            val (entry, clock) = readAskEntry(agentId, askId)
             if (clock != epoch) unavailable()
-            return (entries.firstOrNull { it.askId == askId } ?: unavailable()).takeUnless { it.isPending }
+            return (entry ?: unavailable()).takeUnless { it.isPending }
         }
         val (_, currentEpoch) = readAskUserAtCurrentEpoch(agentId, askId) ?: unavailable()
         if (currentEpoch != epoch) unavailable()
@@ -175,13 +175,19 @@ public class AskOperations(
         withContext(NonCancellable) {
             val storage = access.mutableStorage(agentId)
             val snapshot = storage.currentHead()
-            if (snapshot.revertClock == epoch && storage.readEntriesThrough(snapshot.headIndex, epoch).any {
-                    it.askId == askId && it.deliveryMode == AskUserDeliveryMode.SynchronousCli && it.isPending
-                } && storage.removePendingAskUser(askId, epoch, clock.now())) {
+            if (snapshot.revertClock == epoch && storage.readAskUserAt(askId, snapshot)?.let {
+                    it.deliveryMode == AskUserDeliveryMode.SynchronousCli && it.isPending
+                } == true && storage.removePendingAskUser(askId, epoch, clock.now())) {
                 headBus.notifyLocalWrite(agentId, storage)
             }
         }
     }
+
+    private suspend fun readAskEntry(agentId: AgentId, askId: AskId): Pair<AskUserEntry?, RevertClock> =
+        sessions.withAgentReadSnapshot(agentId) {
+            val head = storage.currentHead()
+            storage.readAskUserAt(askId, head) to head.revertClock
+        } ?: throw AgentNotFound()
 
     private suspend fun readEntries(agentId: AgentId): Pair<List<AskUserEntry>, RevertClock> =
         sessions.withAgentReadSnapshot(agentId) {

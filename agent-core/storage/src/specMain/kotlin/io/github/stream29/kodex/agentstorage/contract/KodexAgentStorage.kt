@@ -235,6 +235,28 @@ public interface KodexAgentStorage {
             }
         }
     }
+
+    /**
+     * Reads the first [AskUserEntry] matching [askId] from the latest `Snapshot.AskUser`
+     * visible at or before [head], fenced to [head.revertClock].
+     *
+     * Returns `null` when no `Snapshot.AskUser` exists within `1..head.headIndex` or when
+     * [askId] is absent from that latest snapshot (including withdrawn entries).
+     *
+     * @throws RevertClockMismatchException if the storage's current revert clock differs from [head.revertClock].
+     */
+    public suspend fun readAskUserAt(
+        askId: AskId,
+        head: TimelineHead,
+    ): AskUserEntry? {
+        val snapshot = getLastCommitsIn(
+            1L..head.headIndex,
+            setOf(CommitType.SnapshotAskUser),
+            limit = 1,
+            expectedRevertClock = head.revertClock,
+        ).lastOrNull()?.commit as? AskUserSnapshot
+        return snapshot?.entries?.firstOrNull { it.askId == askId }
+    }
 }
 
 private suspend fun KodexAgentStorage.readHistoryCommitsByRange(

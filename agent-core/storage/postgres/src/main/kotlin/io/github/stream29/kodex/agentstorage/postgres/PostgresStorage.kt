@@ -1474,6 +1474,44 @@ private abstract class AgentReads(
         expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit> = readCommitGroups(range, types, limit, expectedRevertClock, SortOrder.DESC)
 
+    override suspend fun readAskUserAt(
+        askId: AskId,
+        head: TimelineHead,
+    ): AskUserEntry? {
+        val entryJson = read(head.revertClock) {
+            val upper = upperBound(head.headIndex)
+            if (upper <= 0L) return@read null
+            val jdbc = connection.connection as Connection
+            jdbc.prepareStatement(
+                """
+                SELECT ask.entry::text
+                FROM (
+                    SELECT c.payload
+                    FROM agent_commits c
+                    WHERE c.agent_id = ?
+                      AND c.commit_type = ?
+                      AND c.commit_index <= ?
+                    ORDER BY c.commit_index DESC, c.part_index DESC
+                    LIMIT 1
+                ) latest
+                CROSS JOIN LATERAL jsonb_array_elements(latest.payload->'entries') WITH ORDINALITY AS ask(entry, entry_ord)
+                WHERE (ask.entry->>'ask_id')::bigint = ?
+                ORDER BY ask.entry_ord ASC
+                LIMIT 1
+                """.trimIndent(),
+            ).use { stmt ->
+                stmt.setInt(1, sqlAgentId)
+                stmt.setString(2, CommitType.SnapshotAskUser.wireName)
+                stmt.setLong(3, upper)
+                stmt.setLong(4, askId.value)
+                stmt.executeQuery().use { rs ->
+                    if (rs.next()) rs.getString(1) else null
+                }
+            }
+        } ?: return null
+        return OpenAiJsonCodec.decodeFromString(AskUserEntry.serializer(), entryJson)
+    }
+
     override suspend fun readCommitGroupPage(
         range: LongRange,
         types: Set<CommitType>,

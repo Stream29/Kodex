@@ -9,9 +9,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -99,15 +96,14 @@ val backendAskCreationTest by testSuite {
         val readAfterSubscribe = CompletableDeferred<Unit>()
         val storage = object : KodexAgentStorage by unusedPort<KodexAgentStorage>() {
             override suspend fun currentHead(): TimelineHead = TimelineHead(epoch, 10)
-            override suspend fun getLastCommitsIn(
-                range: LongRange,
-                types: Set<CommitType>,
-                limit: Int,
-                expectedRevertClock: RevertClock?,
-            ): List<IndexedAgentCommit> {
+            override suspend fun readAskUserAt(
+                askId: AskId,
+                head: TimelineHead,
+            ): AskUserEntry? {
+                assertEquals(TimelineHead(epoch, 10), head)
                 events += "read"
                 if (subscribed.isCompleted) readAfterSubscribe.complete(Unit)
-                return listOf(IndexedAgentCommit(10L, AskUserSnapshot(listOf(entry)), createdAt, 0))
+                return entry.takeIf { it.askId == askId }
             }
         }
         val sessions = object : SessionApplicationService by unusedPort<SessionApplicationService>() {
