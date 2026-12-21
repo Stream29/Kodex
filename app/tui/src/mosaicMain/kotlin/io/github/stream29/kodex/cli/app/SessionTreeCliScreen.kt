@@ -144,8 +144,6 @@ public actual fun SessionTreeCliScreen(
     LaunchedEffect(viewModel.popup) {
         viewModel.popup.collect { if (it != ApplicationPopupState.Closed) cancelSidebarResizes() }
     }
-    val tabMenu = (overlays.menu as? ApplicationOverlayMenu.Tab)?.opening
-    val historyMenu = (overlays.menu as? ApplicationOverlayMenu.History)?.opening
     val leftSidebarPreferredColumns =
         leftSidebarResizeColumns ?: sidebarConfiguration.leftWidth
     val rightSidebarPreferredColumns =
@@ -650,17 +648,8 @@ public actual fun SessionTreeCliScreen(
                 viewModel = viewModel,
                 navigation = navigation,
                 selectedAgent = selectedAgent,
-                tabOpening = tabMenu,
-                historyOpening = historyMenu,
+                overlays = overlays,
                 renderer = menuRenderer,
-                admitTab = { expected ->
-                    val current = overlays.menu as? ApplicationOverlayMenu.Tab
-                    if (current?.opening === expected) overlays.dismissMenu(current) else false
-                },
-                admitHistory = { expected ->
-                    val current = overlays.menu as? ApplicationOverlayMenu.History
-                    if (current?.opening === expected) overlays.dismissMenu(current) else false
-                },
                 focusEditedComposer = { owner ->
                     if (currentSelectedAgent === owner) currentComposerFocusRequester.requestFocus()
                 },

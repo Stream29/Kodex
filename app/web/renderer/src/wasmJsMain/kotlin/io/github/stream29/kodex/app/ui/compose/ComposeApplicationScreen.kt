@@ -972,18 +972,7 @@ private fun GraphicalApplication(
                 onOperationFailure = onOperationFailure,
             )
             ApplicationMenusContent(
-                viewModel, frame.navigation, frame.selectedAgent,
-                (overlays.menu as? ApplicationOverlayMenu.Tab)?.opening,
-                (overlays.menu as? ApplicationOverlayMenu.History)?.opening,
-                applicationMenuRenderer,
-                admitTab = { expected ->
-                    val current = overlays.menu as? ApplicationOverlayMenu.Tab
-                    if (current?.opening === expected) overlays.dismissMenu(current) else false
-                },
-                admitHistory = { expected ->
-                    val current = overlays.menu as? ApplicationOverlayMenu.History
-                    if (current?.opening === expected) overlays.dismissMenu(current) else false
-                },
+                viewModel, frame.navigation, frame.selectedAgent, overlays, applicationMenuRenderer,
                 focusEditedComposer = { owner -> if (frame.selectedAgent === owner) composerFocus.requestFocus() },
                 onOperationFailure = onOperationFailure,
                 onCopyText = copyId,

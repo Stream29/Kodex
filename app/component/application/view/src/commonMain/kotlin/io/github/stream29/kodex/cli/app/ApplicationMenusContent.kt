@@ -22,25 +22,30 @@ public actual fun ApplicationMenusContent(
     viewModel: ApplicationViewModel,
     navigation: ApplicationNavigationState,
     selectedAgent: AgentViewModel?,
-    tabOpening: ApplicationTabMenuTarget?,
-    historyOpening: ApplicationHistoryMenuOpening?,
+    overlays: ApplicationOverlayState,
     renderer: ApplicationMenuRenderer,
-    admitTab: (ApplicationTabMenuTarget) -> Boolean,
-    admitHistory: (ApplicationHistoryMenuOpening) -> Boolean,
     focusEditedComposer: (AgentViewModel) -> Unit,
     onOperationFailure: (Throwable) -> Unit,
     onCopyText: ((text: String, toast: String) -> Unit)?,
 ) {
     val scope = rememberCoroutineScope()
-    val acceptTab by rememberUpdatedState(admitTab)
-    val acceptHistory by rememberUpdatedState(admitHistory)
     val currentAgent by rememberUpdatedState(selectedAgent)
     val focus by rememberUpdatedState(focusEditedComposer)
     val report by rememberUpdatedState(onOperationFailure)
     val copy by rememberUpdatedState(onCopyText)
+    val tabOpening = (overlays.menu as? ApplicationOverlayMenu.Tab)?.opening
+    val historyOpening = (overlays.menu as? ApplicationOverlayMenu.History)?.opening
+    fun admitTab(expected: ApplicationTabMenuTarget): Boolean {
+        val current = overlays.menu as? ApplicationOverlayMenu.Tab
+        return if (current?.opening === expected) overlays.dismissMenu(current) else false
+    }
+    fun admitHistory(expected: ApplicationHistoryMenuOpening): Boolean {
+        val current = overlays.menu as? ApplicationOverlayMenu.History
+        return if (current?.opening === expected) overlays.dismissMenu(current) else false
+    }
     fun consumeTab(request: ApplicationTabMenuTarget): Boolean =
         renderer.isTabPlaced(request.placement) &&
-            viewModel.navigation.value.tabs.any { it === request.target } && acceptTab(request)
+            viewModel.navigation.value.tabs.any { it === request.target } && admitTab(request)
     fun isCurrentHistory(request: ApplicationHistoryMenuOpening): Boolean {
         val agent = request.agent
         return currentAgent === agent && viewModel.isSelectedHistoryAgent(request.tab, agent) && agent.canEditBoundHistory() &&
@@ -48,7 +53,7 @@ public actual fun ApplicationMenusContent(
             agent.history.contains(request.generation, request.storageIndex)
     }
     fun consumeHistory(request: ApplicationHistoryMenuOpening): Boolean =
-        renderer.isHistoryPlaced(request.placement) && isCurrentHistory(request) && acceptHistory(request)
+        renderer.isHistoryPlaced(request.placement) && isCurrentHistory(request) && admitHistory(request)
     fun command(block: suspend () -> Unit) {
         scope.launch {
             try { block() }
@@ -77,7 +82,7 @@ public actual fun ApplicationMenusContent(
         opening = tabOpening,
         targetIsOpen = openingIndex >= 0,
         renderer = renderer,
-        onDismiss = { acceptTab(it) },
+        onDismiss = { admitTab(it) },
         onClose = { request -> if (consumeTab(request)) command { viewModel.closeTab(request.target) } },
         onResume = { request ->
             tabCommand(request) { tab ->
@@ -123,7 +128,7 @@ public actual fun ApplicationMenusContent(
     )
     ApplicationHistoryMenuContent(
         historyOpening, navigation.selectedTab, selectedAgent, renderer,
-        onDismiss = { acceptHistory(it) },
+        onDismiss = { admitHistory(it) },
         onRevert = { request ->
             if (consumeHistory(request)) command {
                 if (!isCurrentHistory(request)) return@command
