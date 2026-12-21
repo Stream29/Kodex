@@ -128,7 +128,23 @@ val responsesLlmProviderRetryTest by testSuite {
         }
     }
 
-    for (reason in listOf("usage_limit_reached", "content_policy_violation", "400", "unknown_failure")) {
+    for (reason in listOf(
+        "usage_limit_reached",
+        "content_policy_violation",
+        "invalid_request_error",
+        "model_not_found",
+        "budget_reached",
+        "invalid_access_program",
+        "unsupported_access_program",
+        "audio_too_large",
+        "audio_too_short",
+        "invalid_audio",
+        "invalid_audio_data",
+        "invalid_audio_format",
+        "missing_audio_sample_rate",
+        "flex_unavailable",
+        "400",
+    )) {
         test("$reason is never retried") {
             val client = SamplingClient {
                 if (reason == "400") throw OpenAiHttpStreamException(400)
@@ -140,7 +156,318 @@ val responsesLlmProviderRetryTest by testSuite {
                 assertEquals(1, client.stores.size)
                 assertTrue(delays.isEmpty())
                 assertEquals(0, modelCommits)
+                assertTrue(commits().filterIsInstance<StableRetry>().isEmpty())
             }
+        }
+    }
+
+    for (code in listOf("Outbound.EmptyResponse", "unknown_failure")) {
+        for (store in listOf(false, true)) {
+            test("SSE ResponseFailed($code) without visible output retries when store=$store and commits only successful output") {
+                val client = SamplingClient { attempt ->
+                    if (attempt == 1) {
+                        emit(failedEvent(code, message = "上游聊天响应缺少完整内容或明确终止。"))
+                    } else {
+                        emit(completionWithTool())
+                    }
+                }
+                withRetryHost(client, store = store) {
+                    assertEquals(RequestFinish.Continue, request())
+                    assertEquals(listOf(store, store), client.stores)
+                    assertEquals(1, delays.size)
+                    assertEquals(listOf("Rejected"), duringBackoff)
+                    assertEquals(1, modelCommits)
+                    val history = commits()
+                    val retryCommit = history.filterIsInstance<StableRetry>().single()
+                    assertEquals(1, retryCommit.attempt)
+                    assertContains(retryCommit.message, code)
+                    assertEquals(
+                        listOf(ContentItem.OutputText("final")),
+                        history.filterIsInstance<AssistantMessage>().single().content,
+                    )
+                    val calls = history.filterIsInstance<Snapshot.PendingTools>().flatMap { it.items }
+                    assertEquals("accepted", assertIs<PendingReadMedia>(calls.single()).callId)
+                    val observations = history.mapNotNull { commit ->
+                        when (commit) {
+                            is StableResponsesObservation -> commit.diagnostics.responses
+                            is LlmRequestMeta.Response -> commit.diagnostics?.responses
+                            else -> null
+                        }
+                    }
+                    assertEquals(1, observations.map { it.logicalRequestId }.distinct().size)
+                    assertTrue(observations.any { it.outcome == "Rejected" })
+                    assertEquals("Success", observations.last().outcome)
+                }
+            }
+        }
+
+        test("WebSocket ResponseFailed($code) without visible output retries and commits only successful output") {
+            val socket = SamplingSession { attempt ->
+                if (attempt == 1) {
+                    emit(failedEvent(code, message = "上游聊天响应缺少完整内容或明确终止。"))
+                } else {
+                    emit(completionWithTool())
+                }
+            }
+            val client = SamplingClient(socket) { error("Unexpected HTTP fallback") }
+            withRetryHost(client) {
+                assertEquals(RequestFinish.Continue, request())
+                assertEquals(2, socket.selections.size)
+                assertEquals(
+                    listOf<OpenAiResponsesWireSelection>(
+                        OpenAiResponsesWireSelection.Full,
+                        OpenAiResponsesWireSelection.Full,
+                    ),
+                    socket.selections,
+                )
+                assertEquals(1, delays.size)
+                assertEquals(listOf("Rejected"), duringBackoff)
+                assertEquals(1, modelCommits)
+                val history = commits()
+                assertEquals(1, history.filterIsInstance<StableRetry>().single().attempt)
+                assertEquals(
+                    listOf(ContentItem.OutputText("final")),
+                    history.filterIsInstance<AssistantMessage>().single().content,
+                )
+                val calls = history.filterIsInstance<Snapshot.PendingTools>().flatMap { it.items }
+                assertEquals("accepted", assertIs<PendingReadMedia>(calls.single()).callId)
+                val observations = history.mapNotNull { commit ->
+                    when (commit) {
+                        is StableResponsesObservation -> commit.diagnostics.responses
+                        is LlmRequestMeta.Response -> commit.diagnostics?.responses
+                        else -> null
+                    }
+                }
+                assertTrue(observations.any { it.outcome == "Rejected" })
+                assertEquals("Success", observations.last().outcome)
+            }
+        }
+    }
+
+    for (status in listOf(null, 200)) {
+        test("stream Error(status=$status, code=Outbound.EmptyResponse) retries and recovers") {
+            val client = SamplingClient { attempt ->
+                if (attempt == 1) {
+                    emit(
+                        ResponsesStreamEvent.Error(
+                            error = ResponseError(
+                                code = "Outbound.EmptyResponse",
+                                message = "上游聊天响应缺少完整内容或明确终止。",
+                            ),
+                            status = status,
+                        ),
+                    )
+                } else {
+                    emit(completionWithTool())
+                }
+            }
+            withRetryHost(client) {
+                assertEquals(RequestFinish.Continue, request())
+                assertEquals(listOf(false, false), client.stores)
+                assertEquals(1, delays.size)
+                assertEquals(listOf("Rejected"), duringBackoff)
+                assertEquals(1, modelCommits)
+                val history = commits()
+                assertEquals(1, history.filterIsInstance<StableRetry>().single().attempt)
+                assertEquals(
+                    listOf(ContentItem.OutputText("final")),
+                    history.filterIsInstance<AssistantMessage>().single().content,
+                )
+                val calls = history.filterIsInstance<Snapshot.PendingTools>().flatMap { it.items }
+                assertEquals("accepted", assertIs<PendingReadMedia>(calls.single()).callId)
+            }
+        }
+    }
+
+    for (visibleKind in listOf("preview", "output_item_done")) {
+        test("ResponseFailed(Outbound.EmptyResponse) after $visibleKind resamples when store=false without dispatching failed tools") {
+            val client = SamplingClient { attempt ->
+                if (attempt == 1) {
+                    when (visibleKind) {
+                        "preview" -> emitPreview()
+                        else -> {
+                            emit(ResponsesStreamEvent.Created(Response("discarded")))
+                            emit(ResponsesStreamEvent.OutputItemDone(0, testFunctionCall("preview", "discarded")))
+                        }
+                    }
+                    emit(failedEvent("Outbound.EmptyResponse", message = "上游聊天响应缺少完整内容或明确终止。"))
+                } else {
+                    emit(completionWithTool())
+                }
+            }
+            withRetryHost(client, store = false) {
+                assertEquals(RequestFinish.Continue, request())
+                assertEquals(listOf(false, false), client.stores)
+                assertEquals(1, delays.size)
+                assertEquals(listOf("DispatchPending"), duringBackoff)
+                assertEquals(1, modelCommits)
+                if (visibleKind == "preview") assertTrue(previews > 0)
+                val history = commits()
+                assertEquals(1, history.filterIsInstance<StableRetry>().single().attempt)
+                assertEquals(
+                    listOf(ContentItem.OutputText("final")),
+                    history.filterIsInstance<AssistantMessage>().single().content,
+                )
+                val calls = history.filterIsInstance<Snapshot.PendingTools>().flatMap { it.items }
+                assertEquals(1, calls.size)
+                assertEquals("accepted", assertIs<PendingReadMedia>(calls.single()).callId)
+                val observations = history.mapNotNull { commit ->
+                    when (commit) {
+                        is StableResponsesObservation -> commit.diagnostics.responses
+                        is LlmRequestMeta.Response -> commit.diagnostics?.responses
+                        else -> null
+                    }
+                }
+                assertFalse(observations.any { it.outcome == "Rejected" })
+                assertEquals("Success", observations.last().outcome)
+            }
+        }
+
+        test("ResponseFailed(Outbound.EmptyResponse) after $visibleKind never retries when store=true and records OutcomeUnconfirmed") {
+            val client = SamplingClient {
+                when (visibleKind) {
+                    "preview" -> emitPreview()
+                    else -> {
+                        emit(ResponsesStreamEvent.Created(Response("discarded")))
+                        emit(ResponsesStreamEvent.OutputItemDone(0, testFunctionCall("preview", "discarded")))
+                    }
+                }
+                emit(failedEvent("Outbound.EmptyResponse", message = "上游聊天响应缺少完整内容或明确终止。"))
+            }
+            withRetryHost(client, store = true) {
+                val failure = assertFailsWith<IllegalStateException> { request() }
+                val diagnostic = assertNotNull(assertIs<OpenAiFailureDiagnosticCarrier>(failure).failureDiagnostic)
+                assertEquals(OpenAiFailureTermination.ResponseFailed, diagnostic.termination)
+                assertEquals(200, diagnostic.httpStatus)
+                assertEquals(null, diagnostic.reason)
+                assertEquals("Outbound.EmptyResponse", diagnostic.errorCode)
+                assertEquals(listOf(true), client.stores)
+                assertTrue(delays.isEmpty())
+                assertEquals(0, modelCommits)
+                val history = commits()
+                assertTrue(history.filterIsInstance<StableRetry>().isEmpty())
+                assertEquals("OutcomeUnconfirmed", lastOutcome())
+                val observations = history.filterIsInstance<StableResponsesObservation>().mapNotNull { it.diagnostics.responses }
+                assertFalse(observations.any { it.outcome == "Rejected" })
+            }
+        }
+    }
+
+    test("repeated ResponseFailed(Outbound.EmptyResponse) exhausts MAX_RETRIES and preserves original diagnostic") {
+        val expectedMessage = "上游聊天响应缺少完整内容或明确终止。"
+        val client = SamplingClient {
+            emit(failedEvent("Outbound.EmptyResponse", message = expectedMessage))
+        }
+        withRetryHost(client) {
+            val failure = assertFailsWith<IllegalStateException> { request() }
+            assertEquals("ResponsesRetriesExhausted", failure::class.simpleName)
+            assertContains(failure.message.orEmpty(), "Responses retries exhausted after $MAX_RETRIES retries.")
+            val carrier = assertIs<OpenAiFailureDiagnosticCarrier>(failure)
+            assertEquals(MAX_RETRIES, carrier.retries)
+            val diagnostic = assertNotNull(carrier.failureDiagnostic)
+            assertEquals(OpenAiFailureTermination.ResponseFailed, diagnostic.termination)
+            assertEquals(200, diagnostic.httpStatus)
+            assertEquals(null, diagnostic.reason)
+            assertEquals("Outbound.EmptyResponse", diagnostic.errorCode)
+            assertEquals(expectedMessage, diagnostic.errorMessage)
+            assertEquals(MAX_RETRIES + 1, client.stores.size)
+            assertEquals(MAX_RETRIES, delays.size)
+            assertEquals(List(MAX_RETRIES) { "Rejected" }, duringBackoff)
+            assertEquals((1..MAX_RETRIES).toList(), commits().filterIsInstance<StableRetry>().map { it.attempt })
+            assertEquals("Rejected", lastOutcome())
+            assertEquals(0, modelCommits)
+        }
+    }
+
+    test("Outbound.EmptyResponse with terminal type invalid_request_error is never retried") {
+        val client = SamplingClient {
+            emit(failedEvent(code = "Outbound.EmptyResponse", type = "invalid_request_error"))
+        }
+        withRetryHost(client) {
+            val failure = assertFailsWith<IllegalStateException> { request() }
+            val diagnostic = assertNotNull(assertIs<OpenAiFailureDiagnosticCarrier>(failure).failureDiagnostic)
+            assertEquals(OpenAiFailureReason.InvalidRequest, diagnostic.reason)
+            assertEquals("Outbound.EmptyResponse", diagnostic.errorCode)
+            assertEquals("invalid_request_error", diagnostic.errorType)
+            assertEquals(1, client.stores.size)
+            assertTrue(delays.isEmpty())
+            assertTrue(commits().filterIsInstance<StableRetry>().isEmpty())
+            assertEquals(0, modelCommits)
+        }
+    }
+
+    for (incompleteReason in listOf("content_filter", "max_output_tokens")) {
+        test("Failed with incompleteDetails($incompleteReason) is never retried") {
+            val client = SamplingClient {
+                emit(
+                    failedEvent(
+                        code = "Outbound.EmptyResponse",
+                        incompleteDetails = IncompleteDetails(incompleteReason),
+                    ),
+                )
+            }
+            withRetryHost(client) {
+                val failure = assertFailsWith<IllegalStateException> { request() }
+                val diagnostic = assertNotNull(assertIs<OpenAiFailureDiagnosticCarrier>(failure).failureDiagnostic)
+                assertEquals(
+                    if (incompleteReason == "content_filter") OpenAiFailureReason.ContentFilter
+                    else OpenAiFailureReason.MaxOutputTokens,
+                    diagnostic.reason,
+                )
+                assertEquals(incompleteReason, diagnostic.incompleteReason)
+                assertEquals(1, client.stores.size)
+                assertTrue(delays.isEmpty())
+                assertTrue(commits().filterIsInstance<StableRetry>().isEmpty())
+                assertEquals(0, modelCommits)
+            }
+        }
+    }
+
+    test("stream Error with HTTP 400 status and Outbound.EmptyResponse is never retried") {
+        val client = SamplingClient {
+            emit(
+                ResponsesStreamEvent.Error(
+                    error = ResponseError(code = "Outbound.EmptyResponse", message = "bad request"),
+                    status = 400,
+                ),
+            )
+        }
+        withRetryHost(client) {
+            val failure = assertFailsWith<IllegalStateException> { request() }
+            val diagnostic = assertNotNull(assertIs<OpenAiFailureDiagnosticCarrier>(failure).failureDiagnostic)
+            assertEquals(OpenAiFailureTermination.HttpError, diagnostic.termination)
+            assertEquals(400, diagnostic.httpStatus)
+            assertEquals(null, diagnostic.reason)
+            assertEquals("Outbound.EmptyResponse", diagnostic.errorCode)
+            assertEquals(1, client.stores.size)
+            assertTrue(delays.isEmpty())
+            assertTrue(commits().filterIsInstance<StableRetry>().isEmpty())
+            assertEquals(0, modelCommits)
+        }
+    }
+
+    test("trailing stream Error after Completed does not overwrite completed result") {
+        val client = SamplingClient {
+            emit(completionWithTool())
+            emit(
+                ResponsesStreamEvent.Error(
+                    error = ResponseError(code = "Outbound.EmptyResponse", message = "trailing error"),
+                ),
+            )
+        }
+        withRetryHost(client) {
+            assertEquals(RequestFinish.Continue, request())
+            assertEquals(listOf(false), client.stores)
+            assertTrue(delays.isEmpty())
+            assertEquals(1, modelCommits)
+            val history = commits()
+            assertTrue(history.filterIsInstance<StableRetry>().isEmpty())
+            assertEquals(
+                listOf(ContentItem.OutputText("final")),
+                history.filterIsInstance<AssistantMessage>().single().content,
+            )
+            val calls = history.filterIsInstance<Snapshot.PendingTools>().flatMap { it.items }
+            assertEquals("accepted", assertIs<PendingReadMedia>(calls.single()).callId)
         }
     }
 
@@ -327,7 +654,19 @@ private fun http400UpstreamErrorFailure() = OpenAiRetryableStreamException(
     cause = OpenAiHttpStreamException(400),
 )
 
-private fun failedEvent(code: String) = ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = code)))
+private fun failedEvent(
+    code: String? = null,
+    type: String? = null,
+    message: String? = null,
+    incompleteDetails: IncompleteDetails? = null,
+) = ResponsesStreamEvent.Failed(
+    FailedResponse(
+        error = if (code != null || type != null || message != null) {
+            ResponseError(message = message, code = code, type = type)
+        } else null,
+        incompleteDetails = incompleteDetails,
+    ),
+)
 
 private suspend fun FlowCollector<ResponsesStreamEvent>.emitPreview() {
     emit(ResponsesStreamEvent.Created(Response("discarded")))

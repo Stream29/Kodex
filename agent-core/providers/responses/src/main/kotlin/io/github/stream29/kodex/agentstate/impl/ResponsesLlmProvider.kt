@@ -816,12 +816,19 @@ public class ResponsesLlmProvider(
                 if (!usedWs || !diagnostic.isMissingContinuation()) {
                     requestToken?.let { turnSession.finishWithoutBaseline(it) }
                 }
+                val streamFailedRetryable = when (event) {
+                    is ResponsesStreamEvent.Failed -> true
+                    is ResponsesStreamEvent.Error -> diagnostic?.termination == OpenAiFailureTermination.ResponseFailed
+                    null -> diagnostic == null ||
+                        diagnostic?.termination == OpenAiFailureTermination.MissingTerminal ||
+                        diagnostic?.termination == OpenAiFailureTermination.TransportError ||
+                        diagnostic?.termination == OpenAiFailureTermination.ResponseFailed
+                    else -> false
+                }
                 throw ResponsesAttemptFailure(
                     diagnostic = diagnostic,
                     usedContinuation = usedPreviousResponseId(),
-                    retryable = finished == null && (diagnostic == null ||
-                        diagnostic?.termination == OpenAiFailureTermination.MissingTerminal ||
-                        diagnostic?.termination == OpenAiFailureTermination.TransportError),
+                    retryable = streamFailedRetryable,
                     mayResample = canResample(),
                     retryAfter = retryAfter,
                     usedWebSocketContinuation = usedWs,

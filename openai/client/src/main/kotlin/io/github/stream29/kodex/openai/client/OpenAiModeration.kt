@@ -105,7 +105,8 @@ public fun ResponsesStreamEvent.toFailureDiagnostic(): OpenAiFailureDiagnostic? 
     is ResponsesStreamEvent.InProgress -> response.missingTerminalDiagnostic()
     is ResponsesStreamEvent.Failed -> OpenAiFailureDiagnostic(
         termination = OpenAiFailureTermination.ResponseFailed,
-        reason = providerFailureReason(response.error?.code, response.error?.type),
+        reason = providerFailureReason(response.error?.code, response.error?.type)
+            ?: safeFailureReason(response.incompleteDetails?.reason),
         responseId = response.id?.takeIf { it.isNotEmpty() },
         errorCode = response.error?.code,
         errorType = response.error?.type,
@@ -229,10 +230,21 @@ internal fun safeFailureReason(value: String?): OpenAiFailureReason? = when (val
     "project_spend_limit_exceeded",
     "organization_spend_limit_exceeded",
     "spend_limit_reached",
+    "budget_reached",
     -> OpenAiFailureReason.SpendLimitExceeded
     "flex_unavailable" -> OpenAiFailureReason.FlexUnavailable
     "invalid_encrypted_content" -> OpenAiFailureReason.InvalidEncryptedContent
-    "invalid_request_error", "invalid_prompt" -> OpenAiFailureReason.InvalidRequest
+    "invalid_request_error",
+    "invalid_prompt",
+    "invalid_access_program",
+    "unsupported_access_program",
+    "audio_too_large",
+    "audio_too_short",
+    "invalid_audio",
+    "invalid_audio_data",
+    "invalid_audio_format",
+    "missing_audio_sample_rate",
+    -> OpenAiFailureReason.InvalidRequest
     "authentication_error" -> OpenAiFailureReason.AuthenticationError
     "context_length_exceeded" -> OpenAiFailureReason.ContextLengthExceeded
     "max_output_tokens" -> OpenAiFailureReason.MaxOutputTokens

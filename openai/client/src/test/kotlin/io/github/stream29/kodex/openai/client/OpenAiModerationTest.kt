@@ -327,4 +327,114 @@ val openAiModerationTest by testSuite {
         assertEquals("resp_2", failure.failureDiagnostic?.responseId)
         assertTrue(failure.operationId != null)
     }
+
+    test("codex-rs terminal provider error codes are terminal non-retryable and stop remote compaction without retries") {
+        val newlyMappedTerminalCodes = listOf(
+            "invalid_access_program" to OpenAiFailureReason.InvalidRequest,
+            "unsupported_access_program" to OpenAiFailureReason.InvalidRequest,
+            "budget_reached" to OpenAiFailureReason.SpendLimitExceeded,
+            "audio_too_large" to OpenAiFailureReason.InvalidRequest,
+            "audio_too_short" to OpenAiFailureReason.InvalidRequest,
+            "invalid_audio" to OpenAiFailureReason.InvalidRequest,
+            "invalid_audio_data" to OpenAiFailureReason.InvalidRequest,
+            "invalid_audio_format" to OpenAiFailureReason.InvalidRequest,
+            "missing_audio_sample_rate" to OpenAiFailureReason.InvalidRequest,
+        )
+        for ((code, expectedReason) in newlyMappedTerminalCodes) {
+            val streamDiagnostic = ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = code)))
+                .toFailureDiagnostic()
+            assertEquals(expectedReason, streamDiagnostic?.reason, code)
+            assertEquals(expectedReason, """{"error":{"code":"$code"}}""".httpFailureDiagnostic().reason, code)
+            assertTrue(expectedReason.isTerminalNonRetryable(), code)
+            assertFalse(expectedReason.isRetryableProtocolReason(), code)
+
+            var attempts = 0
+            val failure = assertFailsWith<OpenAiRemoteCompactionV2StreamFailureException> {
+                retryOpenAiStreamingTransportWithBudget(
+                    OpenAiClientRetryConfig(maxRetries = 2, baseDelayMillis = 1, maxDelayMillis = 1),
+                ) { budget ->
+                    attempts++
+                    val event = ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = code)))
+                    budget.recordFailure(event.toFailureDiagnostic())
+                    flowOf(RemoteCompactionStreamEvent.ResponseEvent(event)).collectRemoteCompactionV2Response()
+                }
+            }
+            assertEquals(1, attempts, "Expected no retries for terminal compaction error $code")
+            assertEquals(expectedReason, failure.failureDiagnostic?.reason, code)
+        }
+    }
+
+    test("failed stream diagnostics fall back to incomplete details reason and keep Outbound.EmptyResponse unmapped") {
+        val contentFilterFailed = ResponsesStreamEvent.Failed(
+            FailedResponse(incompleteDetails = IncompleteDetails("content_filter")),
+        ).toFailureDiagnostic()
+        assertEquals(OpenAiFailureTermination.ResponseFailed, contentFilterFailed?.termination)
+        assertEquals(OpenAiFailureReason.ContentFilter, contentFilterFailed?.reason)
+        assertEquals("content_filter", contentFilterFailed?.incompleteReason)
+        assertTrue(requireNotNull(contentFilterFailed?.reason).isTerminalNonRetryable())
+
+        val maxTokensFailed = ResponsesStreamEvent.Failed(
+            FailedResponse(incompleteDetails = IncompleteDetails("max_output_tokens")),
+        ).toFailureDiagnostic()
+        assertEquals(OpenAiFailureReason.MaxOutputTokens, maxTokensFailed?.reason)
+        assertEquals("max_output_tokens", maxTokensFailed?.incompleteReason)
+        assertTrue(requireNotNull(maxTokensFailed?.reason).isTerminalNonRetryable())
+
+        val emptyWithContentFilter = ResponsesStreamEvent.Failed(
+            FailedResponse(
+                error = ResponseError(code = "Outbound.EmptyResponse"),
+                incompleteDetails = IncompleteDetails("content_filter"),
+            ),
+        ).toFailureDiagnostic()
+        assertEquals(OpenAiFailureReason.ContentFilter, emptyWithContentFilter?.reason)
+        assertEquals("Outbound.EmptyResponse", emptyWithContentFilter?.errorCode)
+        assertEquals("content_filter", emptyWithContentFilter?.incompleteReason)
+
+        val emptyResponse = ResponsesStreamEvent.Failed(
+            FailedResponse(
+                error = ResponseError(
+                    code = "Outbound.EmptyResponse",
+                    message = "上游聊天响应缺少完整内容或明确终止。",
+                ),
+            ),
+        ).toFailureDiagnostic()
+        assertEquals(OpenAiFailureTermination.ResponseFailed, emptyResponse?.termination)
+        assertEquals(null, emptyResponse?.reason)
+        assertEquals("Outbound.EmptyResponse", emptyResponse?.errorCode)
+        assertEquals("上游聊天响应缺少完整内容或明确终止。", emptyResponse?.errorMessage)
+
+        var terminalAttempts = 0
+        val terminalFailure = assertFailsWith<OpenAiRemoteCompactionV2StreamFailureException> {
+            retryOpenAiStreamingTransportWithBudget(
+                OpenAiClientRetryConfig(maxRetries = 2, baseDelayMillis = 1, maxDelayMillis = 1),
+            ) { budget ->
+                terminalAttempts++
+                val event = ResponsesStreamEvent.Failed(
+                    FailedResponse(
+                        error = ResponseError(code = "Outbound.EmptyResponse"),
+                        incompleteDetails = IncompleteDetails("content_filter"),
+                    ),
+                )
+                budget.recordFailure(event.toFailureDiagnostic())
+                flowOf(RemoteCompactionStreamEvent.ResponseEvent(event)).collectRemoteCompactionV2Response()
+            }
+        }
+        assertEquals(1, terminalAttempts)
+        assertEquals(OpenAiFailureReason.ContentFilter, terminalFailure.failureDiagnostic?.reason)
+
+        var retryableAttempts = 0
+        assertFailsWith<OpenAiRemoteCompactionV2StreamFailureException> {
+            retryOpenAiStreamingTransportWithBudget(
+                OpenAiClientRetryConfig(maxRetries = 1, baseDelayMillis = 1, maxDelayMillis = 1),
+            ) { budget ->
+                retryableAttempts++
+                val event = ResponsesStreamEvent.Failed(
+                    FailedResponse(error = ResponseError(code = "Outbound.EmptyResponse")),
+                )
+                budget.recordFailure(event.toFailureDiagnostic())
+                flowOf(RemoteCompactionStreamEvent.ResponseEvent(event)).collectRemoteCompactionV2Response()
+            }
+        }
+        assertEquals(2, retryableAttempts)
+    }
 }
