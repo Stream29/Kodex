@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.utils.shellclient
 
+import io.github.stream29.kodex.utils.osenvironment.WindowsProcessEncodingApi
+import io.github.stream29.kodex.utils.osenvironment.windowsProcessPath
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -76,8 +78,9 @@ internal class SystemShellClient(
     }
 }
 
+@OptIn(WindowsProcessEncodingApi::class)
 private fun String.hostExecutable(): String =
-    if (shellHostPlatform == ShellHostPlatform.Windows) replace('/', '\\') else this
+    if (shellHostPlatform == ShellHostPlatform.Windows) windowsProcessPath() else this
 
 internal expect fun createPrivateShellDirectory(): Path
 

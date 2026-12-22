@@ -4,14 +4,6 @@ headers = signal.h unistd.h
 
 ---
 
-#ifdef __APPLE__
-#include <crt_externs.h>
-#define KODEX_ENVIRON (*_NSGetEnviron())
-#else
-extern char **environ;
-#define KODEX_ENVIRON environ
-#endif
-
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -33,6 +25,7 @@ extern char **environ;
 #include <sys/event.h>
 #endif
 #include "kodex_close_inherited_fds.h"
+#include "kodex_posix_env.h"
 
 static inline int kodex_process_fcntl(int fd, int command, int value) {
     int result;
@@ -221,51 +214,6 @@ static inline int kodex_process_reap(pid_t pid, int *exit_code) {
     return 1;
 }
 
-static inline size_t kodex_process_environment_name_length(const char *entry) {
-    const char *separator = strchr(entry, '=');
-    return separator == NULL ? strlen(entry) : (size_t)(separator - entry);
-}
-
-static inline int kodex_process_environment_names_equal(const char *first, const char *second) {
-    size_t first_length = kodex_process_environment_name_length(first);
-    size_t second_length = kodex_process_environment_name_length(second);
-    return first_length == second_length && strncmp(first, second, first_length) == 0;
-}
-
-static inline char **kodex_process_merge_environment(
-    const char *const *overrides,
-    size_t override_count
-) {
-    size_t inherited_count = 0;
-    size_t output_count = 0;
-    size_t inherited_index;
-    size_t override_index;
-    char **merged;
-
-    while (KODEX_ENVIRON[inherited_count] != NULL) inherited_count++;
-    merged = (char **)malloc((inherited_count + override_count + 1) * sizeof(char *));
-    if (merged == NULL) return NULL;
-
-    for (inherited_index = 0; inherited_index < inherited_count; inherited_index++) {
-        int overridden = 0;
-        for (override_index = 0; override_index < override_count; override_index++) {
-            if (kodex_process_environment_names_equal(
-                KODEX_ENVIRON[inherited_index],
-                overrides[override_index]
-            )) {
-                overridden = 1;
-                break;
-            }
-        }
-        if (!overridden) merged[output_count++] = KODEX_ENVIRON[inherited_index];
-    }
-    for (override_index = 0; override_index < override_count; override_index++) {
-        merged[output_count++] = (char *)overrides[override_index];
-    }
-    merged[output_count] = NULL;
-    return merged;
-}
-
 static inline const char *kodex_process_environment_value(
     char *const *environment,
     const char *name
@@ -390,7 +338,7 @@ static inline int kodex_spawn_process(
     size_t argument_index;
 
     if (environment_override_count > 0) {
-        merged_environment = kodex_process_merge_environment(
+        merged_environment = kodex_merge_environment(
             environment_overrides,
             environment_override_count
         );

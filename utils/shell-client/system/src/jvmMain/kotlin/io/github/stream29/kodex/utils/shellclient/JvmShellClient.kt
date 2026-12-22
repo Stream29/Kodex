@@ -11,10 +11,10 @@ internal actual class PlatformShellClient actual constructor(
     private val processClient = scope.ProcessClient()
 
     actual suspend fun start(command: RawProcessCommand): ProcessSession =
-        this@PlatformShellClient.acquireShellSession(Dispatchers.IO) {
+        this@PlatformShellClient.acquireShellSession(Dispatchers.IO, pipe = !command.tty) { awaitHandoff ->
             this@PlatformShellClient.requireOpen()
             if (command.tty) throw ProcessException("PTY execution is only supported by the native daemon.")
-            startPipeProcess(processClient, command)
+            startPipeProcess(processClient, command, awaitHandoff)
         }
 
     actual override fun close() {

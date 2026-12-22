@@ -10,13 +10,13 @@ package io.github.stream29.kodex.utils.shellclient
 import io.github.stream29.kodex.utils.processclient.NativeProcessExit
 import io.github.stream29.kodex.utils.processclient.NativeProcessStream
 import io.github.stream29.kodex.utils.processclient.NativeReadyProcessStream
+import io.github.stream29.kodex.utils.processclient.ProcessCleanup
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.adoptNativeProcessStream
 import io.github.stream29.kodex.utils.processclient.watchNativeProcessExit
 import io.github.stream29.kodex.utils.shellclient.cinterop.kodex_open_shell_pty
 import io.github.stream29.kodex.utils.shellclient.cinterop.kodex_spawn_pty_shell
 import kotlinx.cinterop.ByteVar
-import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.CPointerVar
 import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.alloc
@@ -56,12 +56,12 @@ internal actual class PlatformShellClient actual constructor(
     private val processClient = scope.ProcessClient()
 
     actual suspend fun start(command: RawProcessCommand): ProcessSession =
-        this@PlatformShellClient.acquireShellSession(Dispatchers.IO) {
+        this@PlatformShellClient.acquireShellSession(Dispatchers.IO, pipe = !command.tty) { awaitHandoff ->
             this@PlatformShellClient.requireOpen()
             if (command.tty) {
                 startPosixPtyProcess(command, this@PlatformShellClient)
             } else {
-                startPipeProcess(processClient, command)
+                startPipeProcess(processClient, command, awaitHandoff)
             }
         }
 
@@ -73,7 +73,7 @@ internal actual class PlatformShellClient actual constructor(
 private suspend fun startPosixPtyProcess(
     command: RawProcessCommand,
     parentScope: CoroutineScope,
-): ProcessSession {
+): StartedShellSession {
     val (master, slave) = memScoped {
         val masterFd = alloc<IntVar>()
         val slaveFd = alloc<IntVar>()
@@ -89,37 +89,41 @@ private suspend fun startPosixPtyProcess(
         val terminal = adoptNativeProcessStream(master.toLong(), terminal = true)
         endpoint = terminal
         val readyTerminal = terminal as NativeReadyProcessStream
-        val child = command.environment.withPosixEnvironmentOverrides { environmentOverrides, environmentOverrideCount ->
-            memScoped {
-                val pid = alloc<IntVar>()
-                val args = listOf(command.executable) + command.argv
-                val argv = allocArray<CPointerVar<ByteVar>>(args.size + 1)
-                args.forEachIndexed { index, arg -> argv[index] = arg.cstr.getPointer(this) }
-                argv[args.size] = null
-                val result = kodex_spawn_pty_shell(
-                    pid = pid.ptr,
-                    master_fd = master,
-                    slave_fd = slave,
-                    environment_overrides = environmentOverrides,
-                    environment_override_count = environmentOverrideCount,
-                    working_directory = command.workingDirectory.toString(),
-                    argv = argv,
-                )
-                if (result != 0) {
-                    val name = when (result) {
-                        ENOENT -> "ENOENT"
-                        EACCES -> "EACCES"
-                        ENOTDIR -> "ENOTDIR"
-                        else -> "errno"
-                    }
-                    throw ProcessException(
-                        "Failed to start ${command.executable} in ${command.workingDirectory}: " +
-                            "$name ($result): ${strerror(result)?.toKString()}",
-                    )
+        val child = memScoped {
+            val pid = alloc<IntVar>()
+            val argv = allocArray<CPointerVar<ByteVar>>(command.argv.size + 2)
+            argv[0] = command.executable.cstr.getPointer(this)
+            command.argv.forEachIndexed { index, arg -> argv[index + 1] = arg.cstr.getPointer(this) }
+            argv[command.argv.size + 1] = null
+            val environment = command.environment
+            val overrides = if (environment.isEmpty()) null else allocArray<CPointerVar<ByteVar>>(environment.size).also { table ->
+                environment.entries.forEachIndexed { index, (name, value) ->
+                    table[index] = "$name=$value".cstr.getPointer(this)
                 }
-                val root = pid.value.toLong()
-                watchNativeProcessExit(root, root)
             }
+            val result = kodex_spawn_pty_shell(
+                pid = pid.ptr,
+                master_fd = master,
+                slave_fd = slave,
+                environment_overrides = overrides,
+                environment_override_count = environment.size.toULong(),
+                working_directory = command.workingDirectory.toString(),
+                argv = argv,
+            )
+            if (result != 0) {
+                val name = when (result) {
+                    ENOENT -> "ENOENT"
+                    EACCES -> "EACCES"
+                    ENOTDIR -> "ENOTDIR"
+                    else -> "errno"
+                }
+                throw ProcessException(
+                    "Failed to start ${command.executable} in ${command.workingDirectory}: " +
+                        "$name ($result): ${strerror(result)?.toKString()}",
+                )
+            }
+            val root = pid.value.toLong()
+            watchNativeProcessExit(root, root)
         }
         exit = child
         close(slave)
@@ -128,29 +132,13 @@ private suspend fun startPosixPtyProcess(
     } catch (failure: Throwable) {
         if (slaveOpen) close(slave)
         if (endpoint == null) close(master)
-        exit?.terminate()
+        val cleanup = ProcessCleanup(failure)
+        cleanup.attempt { exit?.terminate() }
         withContext(NonCancellable) {
-            suppressPtyCleanup(failure) { endpoint?.close() }
-            suppressPtyCleanup(failure) { exit?.close() }
+            cleanup.attempt { endpoint?.close() }
+            cleanup.attempt { exit?.close() }
         }
         throw failure
-    }
-}
-
-private inline fun <T> Map<String, String>.withPosixEnvironmentOverrides(
-    block: (overrides: CPointer<CPointerVar<ByteVar>>?, count: ULong) -> T,
-): T {
-    if (isEmpty()) return block(null, 0uL)
-    return memScoped {
-        val overrides = allocArray<CPointerVar<ByteVar>>(size)
-        entries.forEachIndexed { index, (name, value) ->
-            val encoded = "$name=$value".encodeToByteArray()
-            val entry = allocArray<ByteVar>(encoded.size + 1)
-            encoded.forEachIndexed { byteIndex, byte -> entry[byteIndex] = byte }
-            entry[encoded.size] = 0
-            overrides[index] = entry
-        }
-        block(overrides, size.toULong())
     }
 }
 
@@ -159,7 +147,7 @@ private class PosixPtySession(
     private val child: NativeProcessExit,
     parentScope: CoroutineScope,
     requireOutputAck: Boolean = false,
-) : ProcessSession {
+) : StartedShellSession {
     private val sessionJob = SupervisorJob(parentScope.coroutineContext[Job])
     override val scope: CoroutineScope = CoroutineScope(parentScope.coroutineContext + sessionJob)
     override val stdout: StdoutBuffer
@@ -174,7 +162,8 @@ private class PosixPtySession(
         onWriteFailure = ::handleStdinFailure,
     )
 
-    private val cancellationGuard = scope.launch(start = CoroutineStart.ATOMIC) {
+    override val cleanup = ProcessCleanup()
+    override val cleanupJob = scope.launch(start = CoroutineStart.ATOMIC) {
         try {
             awaitCancellation()
         } finally {
@@ -199,7 +188,7 @@ private class PosixPtySession(
                 child.close()
                 stdout.signalTerminal()
                 exitCode.complete(code)
-                cancellationGuard.cancel()
+                cleanupJob.cancel()
                 sessionJob.complete()
             } catch (failure: CancellationException) {
                 throw failure
@@ -266,24 +255,18 @@ private class PosixPtySession(
             @OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
             val cancellation = sessionJob.getCancellationException()
             exitCode.completeExceptionally(cancellation)
-            child.terminate()
-            terminal.requestClose()
-            val primary = runCatching { exitCode.await() }.exceptionOrNull() ?: cancellation
-            suppressPtyCleanup(primary) { stdinWriter.abort(cancellation) }
-            suppressPtyCleanup(primary) { stdout.abort(cancellation) }
-            suppressPtyCleanup(primary) { terminal.close() }
-            suppressPtyCleanup(primary) { child.close() }
+            val primary = exitCode.completedFailure()
+            cleanup.recordNonCancellation(primary)
+            cleanup.attempt { child.terminate() }
+            cleanup.attempt { terminal.requestClose() }
+            cleanup.attempt { stdinWriter.abort(cancellation) }
+            cleanup.attempt { stdout.abort(cancellation) }
+            cleanup.attempt { terminal.close() }
+            cleanup.attempt { child.close() }
+            if (primary is CancellationException) cleanup.failure?.let { ProcessCleanup(primary).record(it) }
         }
     }
 
     private fun processCancellation(cause: Throwable? = null): CancellationException =
         CancellationException(cause?.message ?: "Process session is closed.", cause)
-}
-
-private suspend inline fun suppressPtyCleanup(primary: Throwable, action: () -> Unit) {
-    try {
-        action()
-    } catch (failure: Throwable) {
-        if (failure !== primary) primary.addSuppressed(failure)
-    }
 }

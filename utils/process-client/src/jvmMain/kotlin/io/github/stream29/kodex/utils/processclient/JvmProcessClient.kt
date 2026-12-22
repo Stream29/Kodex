@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+@file:OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class, NativeProcessAdapterApi::class)
 
 package io.github.stream29.kodex.utils.processclient
 

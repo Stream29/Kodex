@@ -1,8 +1,11 @@
+@file:OptIn(io.github.stream29.kodex.utils.processclient.NativeProcessAdapterApi::class)
+
 package io.github.stream29.kodex.utils.shellclient
 
+import io.github.stream29.kodex.utils.coroutines.closeOnFailure
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
-import io.github.stream29.kodex.utils.processclient.NativeProcessAdapterApi
 import io.github.stream29.kodex.utils.processclient.NativeReadyProcessStream
+import io.github.stream29.kodex.utils.processclient.ProcessCleanup
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.ProcessCommand
 import kotlinx.coroutines.CancellationException
@@ -16,8 +19,10 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -36,7 +41,8 @@ import kotlin.coroutines.EmptyCoroutineContext
 internal suspend fun CoroutineScope.startPipeProcess(
     client: ProcessClient,
     command: RawProcessCommand,
-): ProcessSession {
+    awaitHandoff: suspend () -> Unit,
+): StartedShellSession {
     val process = client.start(
         ProcessCommand(
             executable = command.executable,
@@ -45,7 +51,20 @@ internal suspend fun CoroutineScope.startPipeProcess(
             environment = command.environment,
         ),
     )
-    return PipeProcessSession(process, this, requireOutputAck = command.requireOutputAck)
+    val session = process.closeOnFailure(close = { it.closeAndJoin() }) {
+        val job = SupervisorJob(coroutineContext.job)
+        job.closeOnFailure(close = { it.cancelAndJoin() }) {
+            PipeProcessSession(process, this, job, command.requireOutputAck)
+        }
+    }
+    // Construction installed the sole release guard. Never close raw directly again.
+    try {
+        session.observe(awaitHandoff)
+        return session
+    } catch (failure: Throwable) {
+        withContext(NonCancellable) { ProcessCleanup(failure).rollback(session) }
+        throw failure
+    }
 }
 
 @OptIn(ExperimentalAtomicApi::class)
@@ -136,13 +155,13 @@ internal class ProcessStdinWriter(
 private fun Throwable.asStdinCancellation(): CancellationException =
     this as? CancellationException ?: CancellationException(message ?: "Process standard input was aborted.", this)
 
-@OptIn(ExperimentalAtomicApi::class, NativeProcessAdapterApi::class)
-internal class PipeProcessSession(
+@OptIn(ExperimentalAtomicApi::class)
+private class PipeProcessSession(
     private val process: io.github.stream29.kodex.utils.processclient.ProcessSession,
     parentScope: CoroutineScope,
-    requireOutputAck: Boolean = false,
-) : ProcessSession {
-    private val sessionJob: CompletableJob = SupervisorJob(parentScope.coroutineContext[Job])
+    private val sessionJob: CompletableJob,
+    requireOutputAck: Boolean,
+) : StartedShellSession {
     override val scope: CoroutineScope = CoroutineScope(parentScope.coroutineContext + sessionJob)
     override val stdout: StdoutBuffer
         field = MutableStdoutBuffer(scope, requireOutputAck = requireOutputAck)
@@ -150,7 +169,8 @@ internal class PipeProcessSession(
         field = CompletableDeferred()
     private val terminationRequested: CompletableDeferred<Unit> = CompletableDeferred()
     private val outputEofCount = AtomicInt(0)
-    private var primaryFailure: Throwable? = null
+    override val cleanup = ProcessCleanup()
+    override val rawExitFailure get() = process.exitCode.completedFailure()
 
     private val stdinWriter = ProcessStdinWriter(
         scope = scope,
@@ -160,38 +180,30 @@ internal class PipeProcessSession(
         onWriteFailure = ::handleStdinWriteFailure,
     )
 
-    private val cancellationGuard: Job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+    // Last construction step: from here on this guard owns the raw session.
+    override val cleanupJob: Job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
         try {
             awaitCancellation()
-        } catch (failure: CancellationException) {
-            if (primaryFailure == null && !exitCode.isCompleted) {
-                // Read the cancellation admitted by the actual session Job,
-                // not its debug-recovered copy thrown by awaitCancellation.
-                @OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
-                val admitted = sessionJob.getCancellationException()
-                primaryFailure = admitted
-            }
-            throw failure
         } finally {
             releaseAfterSessionEnd()
         }
     }
 
-    private val outputReaders: List<Job> = listOf(
-        scope.launch { readOutput(process.stdout) },
-        scope.launch { readOutput(process.stderr) },
-    )
-
-    init {
+    fun observe(awaitHandoff: suspend () -> Unit) {
+        val outputReaders = listOf(
+            scope.launch { readOutput(process.stdout) },
+            scope.launch { readOutput(process.stderr) },
+        )
         scope.launch {
             try {
                 val code = process.exitCode.await()
                 outputReaders.joinAll()
-                complete(code)
+                awaitHandoff()
+                complete(code, outputReaders.size)
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Throwable) {
-                fail(failure)
+                fail(rawExitFailure ?: failure)
             }
         }
     }
@@ -221,13 +233,13 @@ internal class PipeProcessSession(
         }
     }
 
-    private fun complete(code: Int) {
+    private fun complete(code: Int, readerCount: Int) {
         stdinWriter.markClosed()
         if (!exitCode.complete(code)) return
         stdout.signalTerminal()
 
         scope.launch {
-            if (outputEofCount.load() == outputReaders.size && !terminationRequested.isCompleted) {
+            if (outputEofCount.load() == readerCount && !terminationRequested.isCompleted) {
                 // The reactor detaches completed writes before dispatching their
                 // results. Retire only pending I/O; cancelling the writer here
                 // would also discard a success already consumed by the child.
@@ -236,15 +248,13 @@ internal class PipeProcessSession(
                 else stdinWriter.abort(ProcessStdinClosedException())
             }
             stdinWriter.close()
-            cancellationGuard.cancel()
-            cancellationGuard.join()
+            cleanupJob.cancelAndJoin()
             sessionJob.complete()
         }
     }
 
     private fun fail(failure: Throwable) {
         if (exitCode.completeExceptionally(failure)) {
-            primaryFailure = failure
             sessionJob.cancel(processCancellation(failure))
         }
     }
@@ -302,28 +312,22 @@ internal class PipeProcessSession(
 
     private suspend fun releaseAfterSessionEnd() {
         withContext(NonCancellable) {
-            if (primaryFailure == null && exitCode.isCompleted && exitCode.isCancelled) {
-                // Deferred completion can wake a cancelling consumer before
-                // fail() has published primaryFailure on this worker.
-                runCatching { exitCode.await() }.exceptionOrNull()?.let { primaryFailure = it }
+            if (!exitCode.isCompleted) {
+                @OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
+                exitCode.completeExceptionally(sessionJob.getCancellationException())
             }
-            if (!exitCode.isCompleted || exitCode.isCancelled) {
-                val cancellation = primaryFailure as? CancellationException ?: processCancellation()
-                exitCode.completeExceptionally(cancellation)
-                stdinWriter.abort(cancellation)
-                stdout.abort(cancellation)
+            val primary = exitCode.completedFailure()
+            cleanup.recordNonCancellation(primary)
+            if (primary != null) {
+                val cancellation = primary as? CancellationException ?: processCancellation()
+                cleanup.attempt { stdinWriter.abort(cancellation) }
+                cleanup.attempt { stdout.abort(cancellation) }
             }
-            try {
-                process.closeAndJoin()
-            } catch (cleanupFailure: Throwable) {
-                val primary = primaryFailure
-                if (primary != null) {
-                    if (cleanupFailure !== primary) primary.addSuppressed(cleanupFailure)
-                } else {
-                    throw cleanupFailure
-                }
-            } finally {
-                runCatching { stdinWriter.closeSinkOnce() }
+            cleanup.attempt { process.closeAndJoin() }
+            cleanup.attempt { stdinWriter.closeSinkOnce() }
+            cleanup.failure?.let {
+                if (primary == null) throw it
+                if (primary is CancellationException) ProcessCleanup(primary).record(it)
             }
         }
     }

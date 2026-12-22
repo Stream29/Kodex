@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, WindowsProcessEncodingApi::class)
 
 package io.github.stream29.kodex.utils.osenvironment
 
@@ -14,8 +14,8 @@ public actual fun currentNativeExecutablePath(): String? = memScoped {
 }
 
 public actual fun handoffProcess(executable: String, arguments: List<String>, environment: Map<String, String?>): Int = memScoped {
-    val path = executable.replace('/', '\\')
-    val commandLine = (listOf(path) + arguments).joinToString(" ", transform = ::quoteWindowsArgument)
+    val path = executable.windowsProcessPath()
+    val commandLine = windowsCommandLine(path, arguments)
     val startup = alloc<STARTUPINFOW>().apply {
         memset(ptr, 0, sizeOf<STARTUPINFOW>().convert())
         cb = sizeOf<STARTUPINFOW>().toUInt()
@@ -51,39 +51,13 @@ public actual fun handoffProcess(executable: String, arguments: List<String>, en
 }
 
 private fun buildEnvironmentBlock(overrides: Map<String, String?>): String {
-    val block = GetEnvironmentStringsW() ?: error("Could not read inherited Windows environment.")
-    val entries = mutableMapOf<String, String>()
-    try {
-        var cursor = block
-        while (cursor[0] != 0.toUShort()) {
-            val entry = cursor.toKStringFromUtf16()
-            val keyEnd = entry.indexOf('=', if (entry.startsWith('=')) 1 else 0)
-            if (keyEnd > 0) entries[entry.substring(0, keyEnd).lowercase()] = entry
-            cursor = (cursor + entry.length + 1)!!
-        }
+    val block = GetEnvironmentStringsW() ?: run {
+        val error = GetLastError()
+        error("Could not read inherited Windows environment (OS error $error).")
+    }
+    return try {
+        handoffWindowsEnvironmentBlock(overrides) { offset -> (block + offset)!!.toKStringFromUtf16() }
     } finally {
         FreeEnvironmentStringsW(block)
     }
-    for ((name, value) in overrides) {
-        if (value == null) entries.remove(name.lowercase()) else entries[name.lowercase()] = "$name=$value"
-    }
-    // wcstr appends the second NUL that terminates the environment block.
-    return entries.entries.sortedBy { it.key }.joinToString("\u0000", postfix = "\u0000") { it.value }
 }
-
-private fun quoteWindowsArgument(value: String): String =
-    if (value.isNotEmpty() && value.none { it.isWhitespace() || it == '"' }) value else buildString {
-        append('"')
-        var slashes = 0
-        for (character in value) {
-            if (character == '\\') {
-                slashes++
-            } else {
-                repeat(if (character == '"') slashes * 2 + 1 else slashes) { append('\\') }
-                slashes = 0
-                append(character)
-            }
-        }
-        repeat(slashes * 2) { append('\\') }
-        append('"')
-    }

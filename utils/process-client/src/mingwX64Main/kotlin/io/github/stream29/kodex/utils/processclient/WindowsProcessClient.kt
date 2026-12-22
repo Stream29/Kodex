@@ -1,26 +1,25 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, NativeProcessAdapterApi::class)
+@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, NativeProcessAdapterApi::class, WindowsProcessEncodingApi::class)
 
 package io.github.stream29.kodex.utils.processclient
 
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSink
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
+import io.github.stream29.kodex.utils.osenvironment.WindowsProcessEncodingApi
+import io.github.stream29.kodex.utils.osenvironment.windowsCommandLine
+import io.github.stream29.kodex.utils.osenvironment.windowsEnvironmentBlock
+import io.github.stream29.kodex.utils.osenvironment.windowsProcessPath
 import io.github.stream29.kodex.utils.processclient.winspawn.kodex_create_process_job
 import io.github.stream29.kodex.utils.processclient.winspawn.kodex_create_process_pipe
 import io.github.stream29.kodex.utils.processclient.winspawn.kodex_spawn_windows_process
 import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.COpaquePointerVar
-import kotlinx.cinterop.CPointer
-import kotlinx.cinterop.MemScope
-import kotlinx.cinterop.UShortVar
 import kotlinx.cinterop.alloc
-import kotlinx.cinterop.allocArray
-import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.plus
 import kotlinx.cinterop.ptr
-import kotlinx.cinterop.set
 import kotlinx.cinterop.toKStringFromUtf16
 import kotlinx.cinterop.value
+import kotlinx.cinterop.wcstr
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -36,7 +35,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.io.files.Path
 import platform.windows.CloseHandle
 import platform.windows.FreeEnvironmentStringsW
 import platform.windows.GetEnvironmentStringsW
@@ -81,8 +79,8 @@ private suspend fun ProcessCommand.startWindowsProcess(owner: CoroutineScope): P
             val processOut = alloc<COpaquePointerVar>()
             val threadOut = alloc<COpaquePointerVar>()
             val result = kodex_spawn_windows_process(
-                processOut.ptr, threadOut.ptr, windowsStringBuffer(windowsCommandLine()),
-                windowsStringBuffer(workingDirectory.windowsPath()), windowsEnvironmentBlock(environment),
+                processOut.ptr, threadOut.ptr, windowsCommandLine(executable.windowsProcessPath(), arguments).wcstr.ptr,
+                workingDirectory.toString().windowsProcessPath().wcstr.ptr, processEnvironment(environment)?.wcstr?.ptr,
                 input.child, output.child, error.child,
             )
             if (result != 0) throw ProcessException("Failed to start process: error $result.")
@@ -108,8 +106,8 @@ private suspend fun ProcessCommand.startWindowsProcess(owner: CoroutineScope): P
         return WindowsProcessSession(processHandle, jobHandle, exitWatch, stdin, stdout, stderr, owner)
     } catch (primary: Throwable) {
         withContext(NonCancellable) {
-            val cleanup = Cleanup(primary)
-            streams.forEach { it.requestClose() }
+            val cleanup = ProcessCleanup(primary)
+            streams.forEach { cleanup.attempt { it.requestClose() } }
             val terminated = cleanup.attempt {
                 val watcher = watch
                 if (watcher != null) watcher.terminate()
@@ -196,8 +194,8 @@ private class WindowsProcessSession(
             exit.completeExceptionally(failure)
         } finally {
             withContext(NonCancellable) {
-                val cleanup = Cleanup(primary)
-                streams.forEach { it.requestClose() }
+                val cleanup = ProcessCleanup(primary)
+                streams.forEach { cleanup.attempt { it.requestClose() } }
                 val terminated = cleanup.attempt { watch.terminate() }
                 if (!exit.isCompleted) {
                     if (terminated) cleanup.attempt { exit.complete(watch.awaitTerminated()) }
@@ -208,7 +206,7 @@ private class WindowsProcessSession(
                     cleanup.attempt { closeHandle(process) }
                 }
                 for (stream in streams) cleanup.attempt { stream.close() }
-                released.complete(cleanup.failure?.let { Result.failure(it) } ?: Result.success(Unit))
+                released.complete(cleanup.result())
             }
         }
     }
@@ -229,88 +227,21 @@ private suspend fun NativeProcessExit.awaitTerminated(): Int =
     withTimeoutOrNull(7.seconds) { await() }
         ?: throw ProcessException("Timed out waiting for terminated process to exit.")
 
-private class Cleanup(var failure: Throwable?) {
-    suspend fun attempt(block: suspend () -> Unit): Boolean = try {
-        block()
-        true
-    } catch (cleanup: Throwable) {
-        val primary = failure
-        if (primary == null) failure = cleanup else if (cleanup !== primary) primary.addSuppressed(cleanup)
-        false
-    }
-}
-
 private fun closeHandle(handle: COpaquePointer?) {
     if (handle != null && CloseHandle(handle) == 0) {
         throw ProcessException("Failed to close process handle: error ${GetLastError()}.")
     }
 }
 
-private fun ProcessCommand.windowsCommandLine(): String =
-    (listOf(executable) + arguments).joinToString(" ") { it.quoteWindowsArgument() }
-
-private fun String.quoteWindowsArgument(): String =
-    if (isNotEmpty() && none { it.isWhitespace() || it == '"' }) this else buildString(length + 2) {
-        append('"')
-        var backslashes = 0
-        for (character in this@quoteWindowsArgument) {
-            if (character == '\\') {
-                backslashes++
-                continue
-            }
-            repeat(if (character == '"') backslashes * 2 + 1 else backslashes) { append('\\') }
-            backslashes = 0
-            append(character)
-        }
-        repeat(backslashes * 2) { append('\\') }
-        append('"')
+private fun processEnvironment(overrides: Map<String, String>): String? {
+    if (overrides.isEmpty()) return null
+    val block = GetEnvironmentStringsW() ?: run {
+        val error = GetLastError()
+        throw ProcessException("Failed to read process environment: error $error.")
     }
-
-private fun MemScope.windowsStringBuffer(value: String): CPointer<UShortVar> {
-    val buffer = allocArray<UShortVar>(value.length + 1)
-    value.forEachIndexed { index, character -> buffer[index] = character.code.toUShort() }
-    buffer[value.length] = 0u
-    return buffer
-}
-
-private fun MemScope.windowsEnvironmentBlock(overrides: Map<String, String>): CPointer<UShortVar> {
-    val entriesByName = currentWindowsEnvironment()
-        .associateByTo(linkedMapOf()) { it.windowsEnvironmentName().lowercase() }
-    overrides.forEach { (name, value) -> entriesByName[name.lowercase()] = "$name=$value" }
-    val entries = entriesByName.values.sortedWith(
-        Comparator { left, right -> left.windowsEnvironmentName().compareTo(right.windowsEnvironmentName(), ignoreCase = true) },
-    )
-    val buffer = allocArray<UShortVar>(entries.sumOf { it.length + 1 } + if (entries.isEmpty()) 2 else 1)
-    var offset = 0
-    for (entry in entries) {
-        entry.forEach { character -> buffer[offset++] = character.code.toUShort() }
-        buffer[offset++] = 0u
-    }
-    buffer[offset] = 0u
-    if (entries.isEmpty()) buffer[offset + 1] = 0u
-    return buffer
-}
-
-private fun currentWindowsEnvironment(): List<String> {
-    val block = GetEnvironmentStringsW()
-        ?: throw ProcessException("Failed to read process environment: error ${GetLastError()}.")
     return try {
-        buildList {
-            var cursor = block
-            while (cursor[0] != 0.toUShort()) {
-                val entry = cursor.toKStringFromUtf16()
-                add(entry)
-                cursor = (cursor + entry.length + 1)!!
-            }
-        }
+        windowsEnvironmentBlock(overrides) { offset -> (block + offset)!!.toKStringFromUtf16() }
     } finally {
         FreeEnvironmentStringsW(block)
     }
 }
-
-private fun String.windowsEnvironmentName(): String {
-    val separator = indexOf('=', startIndex = if (startsWith('=')) 1 else 0)
-    return if (separator == -1) this else substring(0, separator)
-}
-
-private fun Path.windowsPath(): String = toString().replace('/', '\\')

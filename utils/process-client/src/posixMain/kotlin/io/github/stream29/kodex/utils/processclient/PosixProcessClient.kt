@@ -12,11 +12,11 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
 import io.github.stream29.kodex.utils.processclient.cinterop.kodex_process_create_pipe
 import io.github.stream29.kodex.utils.processclient.cinterop.kodex_spawn_process
 import kotlinx.cinterop.ByteVar
-import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.CPointerVar
 import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
+import kotlinx.cinterop.cstr
 import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
@@ -90,65 +90,51 @@ private suspend fun ProcessCommand.startPosixProcess(ownerScope: CoroutineScope)
         val stdin = adopt(stdinWrite)
         val stdout = adopt(outputRead)
         val stderr = adopt(errorRead)
-        val exit = arguments.withPosixStrings { argumentValues, argumentCount ->
-            environment.entries.map { (name, value) -> "$name=$value" }
-                .withPosixStrings { environmentValues, environmentCount ->
-                    memScoped {
-                        val pid = alloc<IntVar>()
-                        val processGroup = alloc<IntVar>()
-                        val result = kodex_spawn_process(
-                            pid = pid.ptr,
-                            process_group = processGroup.ptr,
-                            stdin_read = stdinRead,
-                            stdin_write = stdinWrite,
-                            output_read = outputRead,
-                            output_write = outputWrite,
-                            error_read = errorRead,
-                            error_write = errorWrite,
-                            executable = executable,
-                            arguments = argumentValues,
-                            argument_count = argumentCount,
-                            environment_overrides = environmentValues,
-                            environment_override_count = environmentCount,
-                            working_directory = workingDirectory.toString(),
-                        )
-                        if (result != 0) {
-                            throw ProcessException("Failed to start process with $executable: error $result.")
-                        }
-                        val root = pid.value.toLong()
-                        watchNativeProcessExit(root, if (processGroup.value != 0) root else 0L)
-                    }
+        val exit = memScoped {
+            val pid = alloc<IntVar>()
+            val processGroup = alloc<IntVar>()
+            // C adds argv[0] and the terminator to this counted argument list.
+            val args = if (arguments.isEmpty()) null else allocArray<CPointerVar<ByteVar>>(arguments.size).also { table ->
+                arguments.forEachIndexed { index, value -> table[index] = value.cstr.getPointer(this) }
+            }
+            val overrides = if (environment.isEmpty()) null else allocArray<CPointerVar<ByteVar>>(environment.size).also { table ->
+                environment.entries.forEachIndexed { index, (name, value) ->
+                    table[index] = "$name=$value".cstr.getPointer(this)
                 }
+            }
+            val result = kodex_spawn_process(
+                pid = pid.ptr,
+                process_group = processGroup.ptr,
+                stdin_read = stdinRead,
+                stdin_write = stdinWrite,
+                output_read = outputRead,
+                output_write = outputWrite,
+                error_read = errorRead,
+                error_write = errorWrite,
+                executable = executable,
+                arguments = args,
+                argument_count = arguments.size.toULong(),
+                environment_overrides = overrides,
+                environment_override_count = environment.size.toULong(),
+                working_directory = workingDirectory.toString(),
+            )
+            if (result != 0) throw ProcessException("Failed to start process with $executable: error $result.")
+            val root = pid.value.toLong()
+            watchNativeProcessExit(root, if (processGroup.value != 0) root else 0L)
         }
         child = exit
         closeUnadopted()
         return PosixProcessSession(stdin, stdout, stderr, exit, ownerScope)
     } catch (failure: Throwable) {
         closeUnadopted()
-        child?.terminate()
-        streams.forEach { it.requestClose() }
+        val cleanup = ProcessCleanup(failure)
+        cleanup.attempt { child?.terminate() }
+        streams.forEach { cleanup.attempt { it.requestClose() } }
         withContext(NonCancellable) {
-            for (stream in streams) suppressCleanup(failure) { stream.close() }
-            suppressCleanup(failure) { child?.close() }
+            for (stream in streams) cleanup.attempt { stream.close() }
+            cleanup.attempt { child?.close() }
         }
         throw failure
-    }
-}
-
-private inline fun <T> List<String>.withPosixStrings(
-    block: (values: CPointer<CPointerVar<ByteVar>>?, count: ULong) -> T,
-): T {
-    if (isEmpty()) return block(null, 0uL)
-    return memScoped {
-        val values = allocArray<CPointerVar<ByteVar>>(size)
-        forEachIndexed { index, value ->
-            val encoded = value.encodeToByteArray()
-            val text = allocArray<ByteVar>(encoded.size + 1)
-            encoded.forEachIndexed { byteIndex, byte -> text[byteIndex] = byte }
-            text[encoded.size] = 0
-            values[index] = text
-        }
-        block(values, size.toULong())
     }
 }
 
@@ -176,22 +162,13 @@ private class PosixProcessSession(
         } finally {
             close()
             withContext(NonCancellable) {
-                var cleanup: Throwable? = null
-                suspend fun release(action: suspend () -> Unit) {
-                    try {
-                        action()
-                    } catch (failure: Throwable) {
-                        val first = cleanup
-                        if (first == null) cleanup = failure
-                        else if (first !== failure) first.addSuppressed(failure)
-                    }
-                }
-                release { processStdin.close() }
-                release { processStdout.close() }
-                release { processStderr.close() }
-                release { processExit.close() }
+                val cleanup = ProcessCleanup()
+                cleanup.attempt { processStdin.close() }
+                cleanup.attempt { processStdout.close() }
+                cleanup.attempt { processStderr.close() }
+                cleanup.attempt { processExit.close() }
                 publishExit()
-                releaseResult.complete(cleanup?.let { Result.failure(it) } ?: Result.success(Unit))
+                releaseResult.complete(cleanup.result())
             }
         }
     }
@@ -219,13 +196,5 @@ private class PosixProcessSession(
         } catch (failure: Throwable) {
             exitCode.completeExceptionally(failure)
         }
-    }
-}
-
-private suspend inline fun suppressCleanup(primary: Throwable, action: () -> Unit) {
-    try {
-        action()
-    } catch (failure: Throwable) {
-        if (failure !== primary) primary.addSuppressed(failure)
     }
 }

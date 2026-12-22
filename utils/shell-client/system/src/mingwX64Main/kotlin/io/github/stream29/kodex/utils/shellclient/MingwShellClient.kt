@@ -1,13 +1,18 @@
 @file:OptIn(
     kotlinx.cinterop.ExperimentalForeignApi::class,
     kotlin.concurrent.atomics.ExperimentalAtomicApi::class,
+    io.github.stream29.kodex.utils.osenvironment.WindowsProcessEncodingApi::class,
     io.github.stream29.kodex.utils.processclient.NativeProcessAdapterApi::class,
 )
 
 package io.github.stream29.kodex.utils.shellclient
 
+import io.github.stream29.kodex.utils.osenvironment.windowsCommandLine
+import io.github.stream29.kodex.utils.osenvironment.windowsEnvironmentBlock
+import io.github.stream29.kodex.utils.osenvironment.windowsProcessPath
 import io.github.stream29.kodex.utils.processclient.NativeProcessExit
 import io.github.stream29.kodex.utils.processclient.NativeProcessStream
+import io.github.stream29.kodex.utils.processclient.ProcessCleanup
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.adoptNativeProcessStream
 import io.github.stream29.kodex.utils.processclient.watchNativeProcessExit
@@ -17,18 +22,13 @@ import io.github.stream29.kodex.utils.shellclient.conpty.kodex_spawn_windows_pty
 import io.github.stream29.kodex.utils.shellclient.conpty.kodex_terminate_pty_tree
 import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.COpaquePointerVar
-import kotlinx.cinterop.CPointer
-import kotlinx.cinterop.MemScope
-import kotlinx.cinterop.UShortVar
 import kotlinx.cinterop.alloc
-import kotlinx.cinterop.allocArray
-import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.plus
 import kotlinx.cinterop.ptr
-import kotlinx.cinterop.set
 import kotlinx.cinterop.toKStringFromUtf16
 import kotlinx.cinterop.value
+import kotlinx.cinterop.wcstr
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -50,7 +50,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.Buffer
 import kotlinx.io.IOException
-import kotlinx.io.files.Path
 import kotlinx.io.readByteArray
 import platform.windows.CloseHandle
 import platform.windows.FreeEnvironmentStringsW
@@ -67,12 +66,12 @@ internal actual class PlatformShellClient actual constructor(
     private val processClient = scope.ProcessClient()
 
     actual suspend fun start(command: RawProcessCommand): ProcessSession =
-        acquireShellSession(WindowsPtyStart) {
+        acquireShellSession(WindowsPtyStart, pipe = !command.tty) { awaitHandoff ->
             requireOpen()
             if (command.tty) {
                 command.startWindowsPtyProcess(this@PlatformShellClient)
             } else {
-                startPipeProcess(processClient, command)
+                startPipeProcess(processClient, command, awaitHandoff)
             }
         }
 
@@ -84,7 +83,7 @@ internal actual class PlatformShellClient actual constructor(
 internal val WindowsPtyStart = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ShellPipeIO.Start")
 internal val WindowsPtyClose = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ShellPipeIO.Close")
 
-private suspend fun RawProcessCommand.startWindowsPtyProcess(owner: CoroutineScope): ProcessSession {
+private suspend fun RawProcessCommand.startWindowsPtyProcess(owner: CoroutineScope): StartedShellSession {
     val native = memScoped {
         val process = alloc<COpaquePointerVar>()
         val thread = alloc<COpaquePointerVar>()
@@ -93,8 +92,8 @@ private suspend fun RawProcessCommand.startWindowsPtyProcess(owner: CoroutineSco
         val output = alloc<COpaquePointerVar>()
         val result = kodex_spawn_windows_pty(
             process.ptr, thread.ptr, console.ptr, stdin.ptr, output.ptr,
-            windowsStringBuffer(windowsCommandLine()), windowsStringBuffer(workingDirectory.windowsPath()),
-            windowsEnvironmentBlock(environment), DefaultPtyColumns.toShort(), DefaultPtyRows.toShort(),
+            windowsCommandLine(executable.windowsProcessPath(), argv).wcstr.ptr, workingDirectory.windowsPath().wcstr.ptr,
+            ptyEnvironment(environment)?.wcstr?.ptr, DefaultPtyColumns.toShort(), DefaultPtyRows.toShort(),
         )
         if (result != 0) throw ProcessException("Failed to start Windows pseudoterminal: error $result.")
         SpawnedPty(
@@ -138,9 +137,9 @@ private suspend fun RawProcessCommand.startWindowsPtyProcess(owner: CoroutineSco
         )
     } catch (primary: Throwable) {
         withContext(NonCancellable) {
-            val cleanup = PtyCleanup(primary)
-            input?.requestClose()
-            output?.requestClose()
+            val cleanup = ProcessCleanup(primary)
+            cleanup.attempt { input?.requestClose() }
+            cleanup.attempt { output?.requestClose() }
             val terminated = cleanup.attempt {
                 val watcher = watch
                 if (watcher != null) watcher.terminate()
@@ -181,7 +180,7 @@ private class WindowsPtySession(
     private val output: NativeProcessStream,
     owner: CoroutineScope,
     requireOutputAck: Boolean = false,
-) : ProcessSession {
+) : StartedShellSession {
     private val sessionJob = SupervisorJob(owner.coroutineContext[Job])
     override val scope = CoroutineScope(owner.coroutineContext + sessionJob)
     override val stdout: StdoutBuffer
@@ -201,6 +200,9 @@ private class WindowsPtySession(
         onWriteFailure = ::handleStdinFailure,
     )
 
+    override val cleanup = ProcessCleanup()
+    private var guardFailure: Throwable? = null
+
     // Still runs when the lifecycle coroutine is inside a non-cancellable,
     // blocking ClosePseudoConsole on Windows builds before 24H2.
     private val cancellationGuard = scope.launch(Dispatchers.Default, start = CoroutineStart.ATOMIC) {
@@ -209,9 +211,7 @@ private class WindowsPtySession(
         } finally {
             if (sessionJob.isCancelled) {
                 abortPipes()
-                runCatching { watch.terminate() }.exceptionOrNull()?.let {
-                    primaryFailure.compareAndSet(null, it)
-                }
+                guardFailure = runCatching { watch.terminate() }.exceptionOrNull()
             }
         }
     }
@@ -233,53 +233,61 @@ private class WindowsPtySession(
         }
     }
 
-    init {
-        scope.launch(Dispatchers.Default, start = CoroutineStart.ATOMIC) {
-            var result: Int? = null
-            var cancellation: CancellationException? = null
-            try {
-                val code = watch.await()
-                stoppingInput.store(true)
-                stdinWriter.abort(ProcessStdinClosedException())
-                input.requestClose()
-                // Pre-24H2 can block until pending output is read; 24H2+
-                // returns without waiting for it. In both cases await pipe EOF.
-                closeConsole()
-                reader.join()
-                ensureActive()
-                stdout.signalTerminal()
-                result = code
-            } catch (failure: CancellationException) {
-                cancellation = failure
-            } catch (failure: Throwable) {
-                primaryFailure.compareAndSet(null, failure)
-            } finally {
-                withContext(NonCancellable) {
-                    val cleanup = PtyCleanup(primaryFailure.load() ?: cancellation)
-                    val awaitTermination = if (result == null) {
-                        abortPipes()
-                        val terminated = cleanup.attempt { watch.terminate() }
-                        val cause = cleanup.failure ?: CancellationException("Process session is closed.")
-                        stdinWriter.abort(cause)
-                        stdout.abort(cause)
-                        terminated
-                    } else {
-                        false
-                    }
-                    cleanup.attempt { input.close() }
-                    cleanup.attempt { output.close() }
-                    cleanup.attempt { closeConsole() }
-                    if (awaitTermination) cleanup.attempt { watch.awaitTerminated() }
-                    if (cleanup.attempt { watch.close() }) {
-                        cleanup.attempt { closeHandle(job) }
-                        cleanup.attempt { closeHandle(process) }
-                    }
-                    cancellationGuard.cancelAndJoin()
-                    val failure = cleanup.failure
-                    if (failure != null) exitCode.completeExceptionally(failure)
-                    else exitCode.complete(requireNotNull(result))
-                    sessionJob.complete()
+    override val cleanupJob = scope.launch(Dispatchers.Default, start = CoroutineStart.ATOMIC) {
+        var result: Int? = null
+        var cancellation: CancellationException? = null
+        try {
+            val code = watch.await()
+            stoppingInput.store(true)
+            stdinWriter.abort(ProcessStdinClosedException())
+            input.requestClose()
+            // Pre-24H2 can block until pending output is read; 24H2+
+            // returns without waiting for it. In both cases await pipe EOF.
+            closeConsole()
+            reader.join()
+            ensureActive()
+            stdout.signalTerminal()
+            result = code
+        } catch (failure: CancellationException) {
+            @OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
+            cancellation = if (sessionJob.isCancelled) sessionJob.getCancellationException() else failure
+        } catch (failure: Throwable) {
+            // The reader may have failed while closeConsole was blocked. Its
+            // failure stays primary, but closeConsole will not be tried again.
+            primaryFailure.compareAndExchange(null, failure)?.let { first ->
+                cleanup.record(first)
+                cleanup.record(failure)
+            }
+        } finally {
+            withContext(NonCancellable) {
+                cleanup.recordNonCancellation(primaryFailure.load())
+                val awaitTermination = if (result == null) {
+                    cleanup.attempt { abortPipes() }
+                    val terminated = cleanup.attempt { watch.terminate() }
+                    val cause = primaryFailure.load() ?: cancellation ?: cleanup.failure
+                        ?: CancellationException("Process session is closed.")
+                    cleanup.attempt { stdinWriter.abort(cause) }
+                    cleanup.attempt { stdout.abort(cause) }
+                    terminated
+                } else {
+                    false
                 }
+                cleanup.attempt { input.close() }
+                cleanup.attempt { output.close() }
+                cleanup.attempt { closeConsole() }
+                if (awaitTermination) cleanup.attempt { watch.awaitTerminated() }
+                if (cleanup.attempt { watch.close() }) {
+                    cleanup.attempt { closeHandle(job) }
+                    cleanup.attempt { closeHandle(process) }
+                }
+                cancellationGuard.cancelAndJoin()
+                guardFailure?.let(cleanup::record)
+                val outcome = ProcessCleanup(primaryFailure.load() ?: cancellation)
+                cleanup.failure?.let(outcome::record)
+                val failure = outcome.failure
+                if (failure != null) exitCode.completeExceptionally(failure)
+                else exitCode.complete(requireNotNull(result))
+                sessionJob.complete()
             }
         }
     }
@@ -354,88 +362,21 @@ private suspend fun closeWindowsConsole(console: COpaquePointer): Unit =
         if (error != 0u) throw ProcessException("Failed to close pseudoterminal pipe handles: error $error.")
     }
 
-private class PtyCleanup(var failure: Throwable?) {
-    suspend fun attempt(block: suspend () -> Unit): Boolean = try {
-        block()
-        true
-    } catch (cleanup: Throwable) {
-        val primary = failure
-        if (primary == null) failure = cleanup else if (cleanup !== primary) primary.addSuppressed(cleanup)
-        false
-    }
-}
-
 private fun closeHandle(handle: COpaquePointer?) {
     if (handle != null && CloseHandle(handle) == 0) {
         throw ProcessException("Failed to close pseudoterminal handle: error ${GetLastError()}.")
     }
 }
 
-private fun RawProcessCommand.windowsCommandLine(): String {
-    return (listOf(executable.replace('/', '\\')) + argv)
-        .joinToString(" ") { it.quoteWindowsArgument() }
-}
-
-private fun String.quoteWindowsArgument(): String =
-    if (isNotEmpty() && none { it.isWhitespace() || it == '"' }) this else buildString(length + 2) {
-        append('"')
-        var backslashes = 0
-        for (character in this@quoteWindowsArgument) {
-            if (character == '\\') {
-                backslashes++
-                continue
-            }
-            repeat(if (character == '"') backslashes * 2 + 1 else backslashes) { append('\\') }
-            backslashes = 0
-            append(character)
-        }
-        repeat(backslashes * 2) { append('\\') }
-        append('"')
-    }
-
-private fun MemScope.windowsStringBuffer(value: String): CPointer<UShortVar> {
-    val buffer = allocArray<UShortVar>(value.length + 1)
-    value.forEachIndexed { index, character -> buffer[index] = character.code.toUShort() }
-    buffer[value.length] = 0u
-    return buffer
-}
-
-private fun MemScope.windowsEnvironmentBlock(overrides: Map<String, String>): CPointer<UShortVar>? {
+private fun ptyEnvironment(overrides: Map<String, String>): String? {
     if (overrides.isEmpty()) return null
-    val entriesByName = currentWindowsEnvironment()
-        .associateByTo(linkedMapOf()) { it.windowsEnvironmentName().lowercase() }
-    overrides.forEach { (name, value) -> entriesByName[name.lowercase()] = "$name=$value" }
-    val entries = entriesByName.values.sortedWith(
-        Comparator { left, right -> left.windowsEnvironmentName().compareTo(right.windowsEnvironmentName(), ignoreCase = true) },
-    )
-    val buffer = allocArray<UShortVar>(entries.sumOf { it.length + 1 } + 1)
-    var offset = 0
-    for (entry in entries) {
-        entry.forEach { character -> buffer[offset++] = character.code.toUShort() }
-        buffer[offset++] = 0u
+    val block = GetEnvironmentStringsW() ?: run {
+        val error = GetLastError()
+        throw ProcessException("Failed to read process environment: error $error.")
     }
-    buffer[offset] = 0u
-    return buffer
-}
-
-private fun currentWindowsEnvironment(): List<String> {
-    val block = GetEnvironmentStringsW()
-        ?: throw ProcessException("Failed to read process environment: error ${GetLastError()}.")
     return try {
-        buildList {
-            var cursor = block
-            while (cursor[0] != 0.toUShort()) {
-                val entry = cursor.toKStringFromUtf16()
-                add(entry)
-                cursor = (cursor + entry.length + 1)!!
-            }
-        }
+        windowsEnvironmentBlock(overrides) { offset -> (block + offset)!!.toKStringFromUtf16() }
     } finally {
         FreeEnvironmentStringsW(block)
     }
-}
-
-private fun String.windowsEnvironmentName(): String {
-    val separator = indexOf('=', startIndex = if (startsWith('=')) 1 else 0)
-    return if (separator == -1) this else substring(0, separator)
 }

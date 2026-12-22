@@ -5,14 +5,10 @@ headers = spawn.h unistd.h
 ---
 
 #ifdef __APPLE__
-#include <crt_externs.h>
 #include <util.h>
-#define KODEX_ENVIRON (*_NSGetEnviron())
 #else
 #include <pty.h>
 #include <utmp.h>
-extern char **environ;
-#define KODEX_ENVIRON environ
 #endif
 
 #include <errno.h>
@@ -22,51 +18,7 @@ extern char **environ;
 #include <string.h>
 #include <sys/wait.h>
 #include "kodex_close_inherited_fds.h"
-
-static inline size_t kodex_environment_name_length(const char *entry) {
-    const char *separator = strchr(entry, '=');
-    return separator == NULL ? strlen(entry) : (size_t)(separator - entry);
-}
-
-static inline int kodex_environment_names_equal(const char *first, const char *second) {
-    size_t first_length = kodex_environment_name_length(first);
-    size_t second_length = kodex_environment_name_length(second);
-    return first_length == second_length && strncmp(first, second, first_length) == 0;
-}
-
-static inline char **kodex_merge_environment(
-    const char *const *overrides,
-    size_t override_count
-) {
-    size_t inherited_count = 0;
-    size_t output_count = 0;
-    size_t inherited_index;
-    size_t override_index;
-    char **merged;
-
-    while (KODEX_ENVIRON[inherited_count] != NULL) inherited_count++;
-    merged = (char **)malloc((inherited_count + override_count + 1) * sizeof(char *));
-    if (merged == NULL) return NULL;
-
-    for (inherited_index = 0; inherited_index < inherited_count; inherited_index++) {
-        int overridden = 0;
-        for (override_index = 0; override_index < override_count; override_index++) {
-            if (kodex_environment_names_equal(
-                KODEX_ENVIRON[inherited_index],
-                overrides[override_index]
-            )) {
-                overridden = 1;
-                break;
-            }
-        }
-        if (!overridden) merged[output_count++] = KODEX_ENVIRON[inherited_index];
-    }
-    for (override_index = 0; override_index < override_count; override_index++) {
-        merged[output_count++] = (char *)overrides[override_index];
-    }
-    merged[output_count] = NULL;
-    return merged;
-}
+#include "kodex_posix_env.h"
 
 static inline int kodex_open_shell_pty(int *master_fd, int *slave_fd) {
     if (openpty(master_fd, slave_fd, NULL, NULL, NULL) != 0) return errno;

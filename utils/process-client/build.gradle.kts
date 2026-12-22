@@ -37,6 +37,9 @@ kotlin {
         commonMain.dependencies {
             implementation(project(":utils-coroutines"))
         }
+        mingwX64Main.dependencies {
+            implementation(project(":utils-os-environment"))
+        }
     }
 
     targets.withType<KotlinNativeTarget>().configureEach {

@@ -1,3 +1,5 @@
+@file:OptIn(NativeProcessAdapterApi::class)
+
 package io.github.stream29.kodex.utils.processclient
 
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
@@ -7,6 +9,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
@@ -39,30 +42,68 @@ internal fun CoroutineScope.requireOpen() {
     if (!isActive) throw ProcessException("Process client is closed.")
 }
 
-// The owner holds the session until the caller acknowledges it. Cancelling the
-// caller cancels its child ack even if its dispatcher cannot resume start().
-@OptIn(DelicateCoroutinesApi::class)
+@OptIn(ExperimentalCoroutinesApi::class)
 internal suspend fun CoroutineScope.acquireProcessSession(
     dispatcher: CoroutineDispatcher,
     acquire: suspend () -> ProcessSession,
 ): ProcessSession {
     requireOpen()
+    return acquireProcessAdapterSession(dispatcher, nestedProcess = false, acquire = { acquire() }) { session ->
+        attempt { session.closeAndJoin() }
+        attempt {
+            withTimeout(6.seconds) { session.exitCode.join() }
+            session.exitCode.getCompletionExceptionOrNull()?.let { throw it }
+        }
+    }
+}
+
+// Only the temporary pipe adapter guard carries this. The inner start returns
+// (or throws) before the outer guard settles the same cleanup result.
+private class OuterRollback(val cleanup: ProcessCleanup) : CoroutineContext.Element {
+    companion object Key : CoroutineContext.Key<OuterRollback>
+    override val key get() = Key
+}
+
+// The owner holds the session until the caller acknowledges it. Cancelling the
+// caller cancels its child ack even if its dispatcher cannot resume start().
+@NativeProcessAdapterApi
+@OptIn(DelicateCoroutinesApi::class)
+public actual suspend fun <S : Any> CoroutineScope.acquireProcessAdapterSession(
+    dispatcher: CoroutineDispatcher,
+    nestedProcess: Boolean,
+    acquire: suspend (awaitHandoff: suspend () -> Unit) -> S,
+    rollback: suspend ProcessCleanup.(S) -> Unit,
+): S {
     val ownerJob = coroutineContext.job
     val caller = currentCoroutineContext()
     val ack = Job(caller[Job])
     val registered = CompletableDeferred<Job>()
-    val startResult = CompletableDeferred<Result<ProcessSession>>()
+    val startResult = CompletableDeferred<Result<S>>()
     val releaseResult = CompletableDeferred<Result<Unit>>()
+    val cleanup = ProcessCleanup()
+    val context = if (nestedProcess) dispatcher + OuterRollback(cleanup) else dispatcher
     var guard: Job? = null
     try {
-        guard = launch(dispatcher, start = CoroutineStart.ATOMIC) {
+        guard = launch(context, start = CoroutineStart.ATOMIC) {
             val guardJob = coroutineContext.job
             if (!registered.complete(guardJob)) return@launch
-            val started = runCatching {
-                guardJob.ensureActive()
-                ownerJob.ensureActive()
-                caller.ensureActive()
-                acquire()
+            // This job is the caller of the nested start. Cancelling it withdraws
+            // the inner ack even while this dispatcher has not resumed us.
+            val withdrawal = if (nestedProcess) ack.invokeOnCompletion { cause ->
+                if (cause != null) guardJob.cancel()
+            } else null
+            val started = try {
+                runCatching {
+                    guardJob.ensureActive()
+                    ownerJob.ensureActive()
+                    caller.ensureActive()
+                    acquire {
+                        ack.join()
+                        if (ack.isCancelled) throw CancellationException("Process session was not delivered.")
+                    }
+                }
+            } finally {
+                withdrawal?.dispose()
             }
             val session = started.getOrNull()
             try {
@@ -70,11 +111,9 @@ internal suspend fun CoroutineScope.acquireProcessSession(
                 if (session != null) ack.join()
             } finally {
                 withContext(NonCancellable) {
-                    val cleanup = ProcessCleanup()
                     cleanup.attempt { ack.cancelAndJoin() }
                     if (session != null && ack.isCancelled) {
-                        cleanup.attempt { session.closeAndJoin() }
-                        cleanup.attempt { withTimeout(6.seconds) { session.exitCode.await() } }
+                        cleanup.attempt { cleanup.rollback(session) }
                     }
                     releaseResult.complete(cleanup.result())
                 }
@@ -102,29 +141,39 @@ internal suspend fun CoroutineScope.acquireProcessSession(
             } else {
                 failure
             }
-            releaseResult.await().exceptionOrNull()?.let { primary.suppressOnce(it) }
+            releaseResult.await().exceptionOrNull()?.let { releaseFailure ->
+                val outer = caller[OuterRollback]
+                if (primary is CancellationException && outer != null) outer.cleanup.record(releaseFailure)
+                else primary.suppressOnce(releaseFailure)
+            }
             primary
         }
     }
 }
 
 private fun Throwable.suppressOnce(next: Throwable) {
-    if (next !== this && suppressedExceptions.none { it === next }) addSuppressed(next)
+    if (next !== this && suppressedExceptions.none { it === next } && next.suppressedExceptions.none { it === this }) {
+        addSuppressed(next)
+    }
 }
 
-internal class ProcessCleanup(private var failure: Throwable? = null) {
-    fun record(next: Throwable) {
-        val first = failure
-        if (first == null) failure = next else first.suppressOnce(next)
+@NativeProcessAdapterApi
+public actual class ProcessCleanup actual constructor(primary: Throwable?) {
+    private var firstFailure = primary
+    public actual val failure: Throwable? get() = firstFailure
+
+    public actual fun record(next: Throwable) {
+        val first = firstFailure
+        if (first == null) firstFailure = next else first.suppressOnce(next)
     }
 
-    inline fun attempt(action: () -> Unit) {
-        try {
-            action()
-        } catch (next: Throwable) {
-            record(next)
-        }
+    public actual inline fun attempt(action: () -> Unit): Boolean = try {
+        action()
+        true
+    } catch (next: Throwable) {
+        record(next)
+        false
     }
 
-    fun result(): Result<Unit> = failure?.let { Result.failure(it) } ?: Result.success(Unit)
+    internal fun result(): Result<Unit> = failure?.let { Result.failure(it) } ?: Result.success(Unit)
 }

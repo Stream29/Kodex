@@ -131,7 +131,8 @@ static inline int kodex_spawn_windows_process(
     startup.lpAttributeList = attributes;
     ZeroMemory(&process, sizeof(process));
     if (!CreateProcessW(NULL, command_line, NULL, NULL, TRUE,
-        CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+        CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT |
+            (environment == NULL ? 0 : CREATE_UNICODE_ENVIRONMENT),
         environment, working_directory, &startup.StartupInfo, &process)) {
         error = GetLastError();
         goto finish;
