@@ -31,6 +31,7 @@ import io.github.stream29.kodex.cli.history.LocalMosaicEntryBinding
 import io.github.stream29.kodex.cli.history.toolHeaderColor
 import io.github.stream29.kodex.utils.applypatch.Patch
 import io.github.stream29.kodex.utils.terminaltext.takeFirstFittingTerminalWidth
+import io.github.stream29.kodex.utils.terminaltext.terminalCellSegments
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 
 private const val DefaultPatchLinePageSize: Int = 200
@@ -336,14 +337,12 @@ internal fun String.wrapPatchHardLine(
             }
 
             if (fitting.isEmpty()) {
-                val unfittableGrapheme = remaining.takeFirstFittingTerminalWidth(
-                    maximumWidth = maxOf(width, 2),
-                )
-                check(unfittableGrapheme.isNotEmpty()) {
+                val unfittableLength = remaining.firstDisplayUnitLength()
+                check(unfittableLength > 0) {
                     "Unable to consume the first terminal grapheme."
                 }
                 add(prefix + "?")
-                remaining = remaining.removePrefix(unfittableGrapheme)
+                remaining = remaining.substring(unfittableLength)
             } else {
                 add(prefix + fitting)
                 remaining = remaining.removePrefix(fitting)
@@ -351,6 +350,16 @@ internal fun String.wrapPatchHardLine(
             firstLine = false
         }
     }
+}
+
+private fun String.firstDisplayUnitLength(): Int {
+    val segments = terminalCellSegments()
+    val firstPositive = segments.indexOfFirst { it.cellWidth > 0 }
+    if (firstPositive < 0) return length
+    for (index in firstPositive + 1 until segments.size) {
+        if (segments[index].cellWidth > 0) return segments[index].sourceStart
+    }
+    return length
 }
 
 private fun PatchPresentationLineKind.color(colorScheme: TuiColorScheme): Color = when (this) {

@@ -23,33 +23,46 @@ public actual fun String.terminalCellWidth(): Int =
     if (isPrintableAscii()) length else graphemes(isExtended = true).sumOf { it.unicodeWidth() }
 
 public actual fun String.takeFirstFittingTerminalWidth(maximumWidth: Int): String {
-    if (maximumWidth <= 0) return ""
+    if (maximumWidth <= 0 || isEmpty()) return ""
     if (isPrintableAscii()) return if (length <= maximumWidth) this else substring(0, maximumWidth)
 
+    var offset = 0
     var end = 0
-    var width = 0
+    var width = 0L
+    var seenPositive = false
+    val limit = maximumWidth.toLong()
     for (cluster in graphemes(isExtended = true)) {
-        width += cluster.unicodeWidth()
-        if (width > maximumWidth) return substring(0, end)
-        end += cluster.length
+        val clusterWidth = cluster.unicodeWidth()
+        if (clusterWidth > 0) {
+            if (width + clusterWidth > limit) return substring(0, end)
+            width += clusterWidth
+            seenPositive = true
+        }
+        offset += cluster.length
+        // Leading zero-width graphemes stay attached to the first positive-width segment.
+        if (seenPositive) end = offset
     }
     return this
 }
 
 public actual fun String.takeLastFittingTerminalWidth(maximumWidth: Int): String {
-    if (maximumWidth <= 0) return ""
+    if (maximumWidth <= 0 || isEmpty()) return ""
     if (isPrintableAscii()) return if (length <= maximumWidth) this else substring(length - maximumWidth)
 
-    val clusters = graphemes(isExtended = true).toList()
-    var start = length
+    val segments = terminalCellSegments()
+    val firstPositive = segments.indexOfFirst { it.cellWidth > 0 }
+    if (firstPositive < 0) return this
+
     var bestStart = length
-    var width = 0
-    // Find the earliest fitting boundary without assuming monotonic Int sums.
-    for (index in clusters.lastIndex downTo 0) {
-        val cluster = clusters[index]
-        start -= cluster.length
-        width += cluster.unicodeWidth()
-        if (width <= maximumWidth) bestStart = start
+    var width = 0L
+    val limit = maximumWidth.toLong()
+    for (index in segments.lastIndex downTo firstPositive) {
+        val segment = segments[index]
+        if (segment.cellWidth > 0) {
+            width += segment.cellWidth
+            if (width > limit) break
+            bestStart = if (index == firstPositive) 0 else segment.sourceStart
+        }
     }
     return if (bestStart == 0) this else substring(bestStart)
 }

@@ -34,34 +34,19 @@ private fun String.appendWrappedToTerminalWidth(
     }
 
     val segments = terminalCellSegments()
-    if (width <= 0) {
-        segments.forEach { segment ->
-            destination += substring(segment.sourceStart, segment.sourceEnd)
-        }
-        return
-    }
-
+    val limit = width.coerceAtLeast(0).toLong()
     var lineStart = 0
-    var lineWidth = 0
+    var lineWidth = 0L
     segments.forEach { segment ->
-        val hasLineContent = segment.sourceStart > lineStart
-        if (hasLineContent && lineWidth + segment.cellWidth > width) {
+        val segmentWidth = segment.cellWidth
+        if (segmentWidth > 0 && lineWidth > 0L && lineWidth + segmentWidth > limit) {
             destination += substring(lineStart, segment.sourceStart)
             lineStart = segment.sourceStart
-            lineWidth = 0
+            lineWidth = 0L
         }
-
-        if (segment.sourceStart == lineStart && segment.cellWidth > width) {
-            destination += substring(segment.sourceStart, segment.sourceEnd)
-            lineStart = segment.sourceEnd
-            lineWidth = 0
-        } else {
-            lineWidth += segment.cellWidth
-        }
+        lineWidth += segmentWidth
     }
-    if (lineStart < length) {
-        destination += substring(lineStart)
-    }
+    destination += substring(lineStart)
 }
 
 public actual fun String.ellipsizeToTerminalWidth(maximumWidth: Int): String {

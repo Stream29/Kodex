@@ -33,7 +33,12 @@ internal fun BoxScope.OpenAiLoginPopup(
     OpenAiLoginContent(
         viewModel = viewModel,
         onDismissRequest = onDismissRequest,
-        openBrowser = { openUrl(it) == OpenExternalUrlResult.Started },
+        openBrowser = { url ->
+            when (val result = openUrl(url)) {
+                OpenExternalUrlResult.Started -> true
+                is OpenExternalUrlResult.Failed -> error(result.message)
+            }
+        },
         copyText = { text ->
             print(terminalClipboardControlSequence(text))
             true

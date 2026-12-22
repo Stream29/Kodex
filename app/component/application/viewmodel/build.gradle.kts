@@ -26,6 +26,11 @@ kotlin {
         }
         commonMain.dependencies {
             implementation(libs.kotlincrypto.sha2)
+            implementation(
+                libs.unicode.segmentation.kotlin.get().copy().apply {
+                    isTransitive = false
+                },
+            )
         }
     }
 }

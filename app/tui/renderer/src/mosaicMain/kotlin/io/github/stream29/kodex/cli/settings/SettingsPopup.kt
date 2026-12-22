@@ -410,7 +410,7 @@ internal class MosaicMcpDialogs(private val box: BoxScope) : McpDialogRenderer {
         showCancel: Boolean,
     ) {
         authorization.launchDiagnostic?.let { diagnostic ->
-            UiProse("Could not open the browser: $diagnostic", UiTextRole.Error)
+            UiProse("Could not confirm opening the browser: $diagnostic", UiTextRole.Error)
         }
         UiText("Open this address in your browser:", UiTextRole.Supporting)
         UiProse(authorization.url, UiTextRole.Supporting)

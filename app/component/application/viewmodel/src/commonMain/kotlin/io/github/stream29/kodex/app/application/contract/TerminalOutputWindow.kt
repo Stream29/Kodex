@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.application.contract
 
+import io.github.kotlinmania.unicodesegmentation.graphemes
+
 private const val MaxUnits = 524_288
 private const val MaxItems = 4_096
 private const val MaxFragment = 4_096
@@ -25,13 +27,20 @@ internal class TerminalOutputWindow {
             return
         }
         val units = if (cp <= 0xffff) 1 else 2
-        if (line.length + units > MaxFragment) sealLine(endsLine = false)
-        if (openId == 0L) openId = nextId++
-        if (units == 1) line.append(cp.toChar()) else {
-            val adjusted = cp - 0x10000
-            line.append((0xd800 + (adjusted shr 10)).toChar())
-            line.append((0xdc00 + (adjusted and 0x3ff)).toChar())
+        if (line.length + units > MaxFragment) {
+            val oldLength = line.length
+            line.appendCodePoint(cp)
+            val candidate = line.toString()
+            val splitAt = fragmentSplitOffset(candidate, oldLength)
+            val carry = candidate.substring(splitAt)
+            line.setLength(splitAt)
+            sealLine(endsLine = false)
+            openId = nextId++
+            line.append(carry)
+            return
         }
+        if (openId == 0L) openId = nextId++
+        line.appendCodePoint(cp)
     }
 
     fun omit(bytes: ULong) {
@@ -88,6 +97,39 @@ internal class TerminalOutputWindow {
         )
     }
 }
+
+private fun StringBuilder.appendCodePoint(cp: Int) {
+    if (cp <= 0xffff) {
+        append(cp.toChar())
+    } else {
+        val adjusted = cp - 0x10000
+        append((0xd800 + (adjusted shr 10)).toChar())
+        append((0xdc00 + (adjusted and 0x3ff)).toChar())
+    }
+}
+
+private fun fragmentSplitOffset(candidate: String, oldLength: Int): Int {
+    var boundary = 0
+    var offset = 0
+    for (cluster in candidate.graphemes(isExtended = true)) {
+        val end = offset + cluster.length
+        if (end > MaxFragment) break
+        boundary = end
+        offset = end
+    }
+    // Use the last non-empty grapheme boundary only when the remaining tail fits one fragment.
+    if (boundary > 0 && candidate.length - boundary <= MaxFragment) {
+        return boundary
+    }
+    return lastScalarStart(candidate, oldLength)
+}
+
+private fun lastScalarStart(text: String, end: Int): Int =
+    if (end >= 2 && text[end - 2].isHighSurrogate() && text[end - 1].isLowSurrogate()) {
+        end - 2
+    } else {
+        end - 1
+    }
 
 private fun TerminalOutputItem.units(): Int = when (this) {
     is TerminalOutputItem.Text -> text.length + if (endsLine) 1 else 0
