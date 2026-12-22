@@ -79,6 +79,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTe
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.DynamicEventAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.compactionReceipt
+import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentstorage.contract.TurnErrorAlreadyCommittedException
+import io.github.stream29.kodex.agentturn.contract.TurnStoreException
 import io.github.stream29.kodex.agentstorage.contract.InvalidHistoryBoundaryException
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
@@ -1189,6 +1193,7 @@ private class ComposedRuntime(
         private suspend fun compactAt(command: TurnControl.Compact) {
             var commitFrontier: MainTrackFrontier? = null
             var committedIndex: Long? = null
+            var expectedBatch = emptyList<AgentCommit>()
             val manualHost = object : ProviderHost by host {
                 override val compactionCommandId: String get() = command.commandId
                 override suspend fun commit(
@@ -1209,9 +1214,18 @@ private class ComposedRuntime(
                         }
                     }
                     val next = if (command.resume) Resume() else Completed.Success
-                    return host.withControlSource(command.commandId, { it is CompactionPoint }) {
-                        host.commit(expected, batch + next, replayThrough, expectedPending)
-                    }.also { committedIndex = it }
+                    expectedBatch = batch + next
+                    return try {
+                        host.withControlSource(command.commandId, { it is CompactionPoint }) {
+                            host.commit(expected, expectedBatch, replayThrough, expectedPending)
+                        }.also { committedIndex = it }
+                    } catch (failure: MainTrackFrontierMismatchException) {
+                        if (failure.progressDrift && failure.actual == expected) {
+                            commitFrontier = null
+                            expectedBatch = emptyList()
+                        }
+                        throw failure
+                    }
                 }
             }
             host.resetTurnSession()
@@ -1221,28 +1235,37 @@ private class ComposedRuntime(
                     provider(), turnPrefix, CompactionTrigger.Manual, CompactionReason.UserRequested,
                     CompactionPhase.StandaloneTurn,
                 )
+                if (committedIndex == null) throw RecoverableTurnInterruptionException(
+                    "Compaction ${command.commandId} returned without a confirmed checkpoint.",
+                )
             } catch (failure: Exception) {
                 if (failure.isProviderWriteOwnershipLost() || failure is TurnInvalidException ||
-                    failure is TurnCancellingException
+                    failure is TurnCancellingException || failure is TurnErrorAlreadyCommittedException ||
+                    failure is MainTrackFrontierMismatchException || failure is TurnStoreException
                 ) throw failure
                 val expected = commitFrontier
-                if (committedIndex == null && expected != null && failure !is MainTrackFrontierMismatchException) {
-                    // Losing the write receipt does not prove a rollback. The checkpoint and note are atomic.
-                    val latest = host.currentFrontier().mainTrackIndex
-                    if (latest > expected.mainTrackIndex) {
-                        committedIndex = storage.getLastCommitsIn(
-                            (expected.mainTrackIndex + 1)..latest,
-                            setOf(CommitType.CompactionPoint), expectedRevertClock = expected.revertClock,
-                        ).lastOrNull { (it.commit as? CompactionPoint)?.commandId == command.commandId }?.commitIndex
+                if (committedIndex == null && expected != null) {
+                    val actual = host.currentFrontier()
+                    if (actual.revertClock != expected.revertClock || actual.turnClock != expected.turnClock) throw failure
+                    val head = storage.currentHead()
+                    if (head.revertClock != expected.revertClock) throw failure
+                    val receipt = storage.compactionReceipt(command.commandId, head).terminal
+                    if (receipt?.commit is CompactionPoint && receipt.commitIndex == actual.mainTrackIndex &&
+                        receipt.commitIndex > expected.mainTrackIndex
+                    ) {
+                        val group = storage.getCommitsIn(receipt.commitIndex..receipt.commitIndex, expectedRevertClock = expected.revertClock)
+                        val offset = expectedBatch.indexOfFirst { it is CompactionPoint }
+                        val start = group.indexOfFirst { it.position == receipt.position } - offset
+                        if (start >= 0 && group.drop(start).take(expectedBatch.size).map { it.commit } == expectedBatch) {
+                            committedIndex = receipt.commitIndex
+                        }
                     }
                 }
                 if (committedIndex != null) {
                     logger.warn { "Compaction ${command.commandId} committed at $committedIndex despite a subsequent error." }
                     republishRecoveredHead()
                 } else {
-                    if (failure is RecoverableTurnInterruptionException) throw failure
-                    val committing = expected != null
-                    if (committing && failure !is MainTrackFrontierMismatchException) {
+                    if (expected != null) {
                         throw RecoverableTurnInterruptionException(
                             "Compaction ${command.commandId} has no confirmed receipt; retaining the command.", failure,
                         )
@@ -1252,14 +1275,12 @@ private class ComposedRuntime(
                         .takeWhile(seen::add)
                         .firstNotNullOfOrNull { (it as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic }
                     val reason = when {
-                        failure is MainTrackFrontierMismatchException -> "FrontierChanged"
                         failure is ProviderUnavailableException -> "ProviderUnavailable"
                         failure is RejectedControl -> failure.code
                         else -> diagnostic?.reason?.name ?: diagnostic?.termination?.name
                             ?: failure.message?.takeIf(String::isNotBlank)
                     }
                     val message = when {
-                        committing -> "Could not commit the compaction checkpoint. Check the timeline before retrying."
                         diagnostic?.reason == OpenAiFailureReason.ContextLengthExceeded ->
                             "Compaction input exceeds the model context window. Resume or switch to a larger context."
                         diagnostic?.reason == OpenAiFailureReason.InsufficientQuota ||
@@ -1268,26 +1289,28 @@ private class ComposedRuntime(
                         !failure.message.isNullOrBlank() || diagnostic != null -> failure.failureMessage()
                         else -> "Could not generate a compaction checkpoint. Check the provider and compaction settings."
                     }
-                    val status = if (committing) ManualCompactionResult.Status.CommitFailed
-                        else ManualCompactionResult.Status.GenerationFailed
                     report(
-                        command, if (committing) "COMPACTION_COMMIT_FAILED" else "COMPACTION_GENERATION_FAILED", message,
-                        compaction = ManualCompactionResult(command.commandId, status, reason),
+                        command, "COMPACTION_GENERATION_FAILED", message,
+                        compaction = ManualCompactionResult(command.commandId, ManualCompactionResult.Status.GenerationFailed, reason),
                     )
-                    if (failure is MainTrackFrontierMismatchException) throw failure
                 }
             }
             host.phase(TurnPhase.Running)
         }
 
         private suspend fun recordCompactionFailure(result: ManualCompactionResult, message: String) {
-            try {
-                host.append(listOf(IndexEvent.NoSteer.CompactionRejected(message, result)))
-            } catch (failure: Exception) {
-                if (failure.isProviderWriteOwnershipLost() || failure is TurnInvalidException ||
-                    failure is TurnCancellingException || failure is MainTrackFrontierMismatchException
-                ) throw failure
-                logger.warn { "Could not record compaction ${result.commandId} on agent $agentId (${result.status})." }
+            val expected = host.currentFrontier()
+            val head = storage.currentHead()
+            if (head.revertClock != expected.revertClock) throw RevertClockMismatchException(expected.revertClock, head.revertClock)
+            val prior = storage.compactionReceipt(result.commandId, head)
+            if (prior.terminal != null) {
+                republishRecoveredHead()
+                return
+            }
+            val rejection = IndexEvent.NoSteer.CompactionRejected(message, result)
+            if (prior.sourceOccupied) host.commit(expected, listOf(rejection), replayThrough = head.headIndex)
+            else host.withControlSource(result.commandId, { it is IndexEvent.NoSteer.CompactionRejected }) {
+                host.commit(expected, listOf(rejection), replayThrough = head.headIndex)
             }
         }
 
@@ -1367,11 +1390,21 @@ private class ComposedRuntime(
                         continue
                     }
                     val receiptId = "control:${command.commandId}"
+                    if (command is TurnControl.Compact) {
+                        val head = storage.currentHead()
+                        if (head.revertClock != frontier.revertClock) throw RevertClockMismatchException(frontier.revertClock, head.revertClock)
+                        val receipt = storage.compactionReceipt(command.commandId, head)
+                        if (receipt.terminal != null || receipt.sourceOccupied) {
+                            if (receipt.terminal != null) republishRecoveredHead()
+                            else report(command, "SOURCE_CONFLICT", "Command ID already belongs to another control.")
+                            controls.ackExact(entry, snapshot.version) {}
+                            continue
+                        }
+                    }
                     val receiptEpoch = when {
                         command is TurnControl.Revert && command.targetEpoch.value < Long.MAX_VALUE &&
                             frontier.revertClock.value == command.targetEpoch.value + 1 -> frontier.revertClock
                         command is TurnControl.ReconfigureExecution && validEpoch -> frontier.revertClock
-                        command is TurnControl.Compact && validEpoch -> frontier.revertClock
                         else -> null
                     }
                     if (receiptEpoch != null &&
@@ -2172,7 +2205,7 @@ private class ComposedRuntime(
         ) {
             if (command is TurnControl.Compact) {
                 if (compaction != null) recordCompactionFailure(compaction, message)
-                else if (code == "PRECONDITION_FAILED" || code == "STALE_EPOCH") {
+                else {
                     recordCompactionFailure(
                         ManualCompactionResult(command.commandId, ManualCompactionResult.Status.Rejected, code), message,
                     )

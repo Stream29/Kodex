@@ -51,6 +51,18 @@ internal suspend fun KodexAgentStorage.contentHeadAt(frontier: MainTrackFrontier
  * providers, with lost-receipt frontier verification after primary compaction failures.
  */
 internal class LocalCompactionFallback {
+    var usingHistoryHandoff: Boolean = false
+        private set
+    var handoffWrites: Int = 0
+        private set
+
+    suspend fun historyHandoff(write: suspend () -> Long?): Long? {
+        usingHistoryHandoff = true
+        primaryCompactionAttempted = true
+        val index = write() ?: return null
+        handoffWrites++
+        return index
+    }
     private var primaryCompactionAttempted: Boolean = false
     private var stage: LocalCompactionFallbackStage = LocalCompactionFallbackStage.None
 
@@ -98,6 +110,7 @@ internal class LocalCompactionFallback {
         ) {
             return true
         }
+        if (usingHistoryHandoff) return false
         return commitLocalFallback(
             host = host,
             frontier = frontier,
@@ -177,7 +190,7 @@ internal class LocalCompactionFallback {
         afterCommit()
         true
     } catch (failure: Exception) {
-        if (failure.isNonSwallowableCompactionControlFailure()) throw failure
+        if (usingHistoryHandoff || failure.isNonSwallowableCompactionControlFailure()) throw failure
         val actual = try {
             host.currentFrontier()
         } catch (readFailure: Exception) {

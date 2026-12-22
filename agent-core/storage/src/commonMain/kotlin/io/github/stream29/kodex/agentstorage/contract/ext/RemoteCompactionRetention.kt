@@ -42,6 +42,32 @@ private suspend fun KodexAgentStorage.selectRetention(
     val through = point?.position
     val lower = through?.commitIndex ?: 1L
     val previous = checkpoint?.collectRetainedItems().orEmpty()
+    return selectItems(previous, required) { complete, full, consider ->
+        var end = upper
+        var limit = 32
+        while (end >= lower && !complete()) {
+            val types = if (full()) setOf(CommitType.IndexEventSteer) else
+                setOf(CommitType.IndexEventNoSteer, CommitType.IndexEventSteer)
+            val page = getLastCommitsIn(lower..end, types, limit, epoch)
+            if (page.isEmpty()) break
+            for (row in page.asReversed()) {
+                if (through != null && row.position <= through || complete()) break
+                (row.commit as? CompactionRetainedItem)?.let(consider)
+            }
+            end = page.first().commitIndex - 1
+            limit = (limit * 2).coerceAtMost(512)
+        }
+    }
+}
+
+public actual fun CompactionPoint.boundedHistoryPrefix(): List<CompactionRetainedItem> =
+    selectItems(collectRetainedItems(), emptyList()) { _, _, _ -> }
+
+private inline fun selectItems(
+    previous: List<CompactionRetainedItem>,
+    required: List<CompactionRetainedItem>,
+    scan: (() -> Boolean, () -> Boolean, (CompactionRetainedItem) -> Unit) -> Unit,
+): List<CompactionRetainedItem> {
     val budget = RemoteCompactionV2RetainedItemTokenBudget.toLong()
     val requiredCost = required.sumOf { it.approximateTokenCount().coerceAtLeast(1L) }
     var requiredSlot = required.lastIndex
@@ -50,7 +76,7 @@ private suspend fun KodexAgentStorage.selectRetention(
     var full = requiredCost >= budget
 
     // Slots, not values, identify occurrences. Required inputs are the inbound suffix of unfinished work.
-    fun consider(item: CompactionRetainedItem) {
+    val consider = fun(item: CompactionRetainedItem) {
         if (item is IndexEvent.NoSteer.ProgressNote && (item.systemNotice || item.message == "History reverted.")) return
         if (requiredSlot >= 0 && item.commitType == CommitType.IndexEventSteer && item == required[requiredSlot]) {
             requiredSlot--
@@ -71,21 +97,8 @@ private suspend fun KodexAgentStorage.selectRetention(
         recent += candidate
     }
 
-    var end = upper
-    var limit = 32
-    fun complete() = full && requiredSlot < 0
-    while (end >= lower && !complete()) {
-        val types = if (full) setOf(CommitType.IndexEventSteer) else
-            setOf(CommitType.IndexEventNoSteer, CommitType.IndexEventSteer)
-        val page = getLastCommitsIn(lower..end, types, limit, epoch)
-        if (page.isEmpty()) break
-        for (row in page.asReversed()) {
-            if (through != null && row.position <= through || complete()) break
-            (row.commit as? CompactionRetainedItem)?.let(::consider)
-        }
-        end = page.first().commitIndex - 1
-        limit = (limit * 2).coerceAtMost(512)
-    }
+    val complete = { full && requiredSlot < 0 }
+    scan(complete, { full }, consider)
     for (item in previous.asReversed()) {
         if (complete()) break
         consider(item)

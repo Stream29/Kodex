@@ -9,6 +9,7 @@ import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 /** Compaction mode resolved from a provider's configuration. */
 public sealed interface ResponsesCompactionMode {
     public data object RemoteV2 : ResponsesCompactionMode
+    /** Local Handoff. The legacy argument is ignored, including on targets built by older callers. */
     public data class LocalSummary(public val summaryModel: OpenAiModelId? = null) : ResponsesCompactionMode
     public data object Disabled : ResponsesCompactionMode
 }

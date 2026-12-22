@@ -9,7 +9,6 @@ public enum class ProvidersChoiceField {
     WebSearchProvider,
     ImageProvider,
     CompactionStrategy,
-    SummaryModel,
     AcpEnvironment,
 }
 

@@ -47,7 +47,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
         assertNull(assertIs<StableReasoning>(native.last()).item.encryptedContent)
     }
 
-    test("settlement order, side notices, images and failed custom calls survive replay and summary") {
+    test("settlement order, side notices, images and failed custom calls survive replay") {
         val media = testCompletedTool(testFunctionCall("frame", "3"), "x".repeat(8192))
         val patch = StableInvalidToolCall("1", invocation = InvalidToolInvocation.Custom("apply_patch", input = "bad"), message = "invalid")
         val note = IndexEvent.NoSteer.SubagentCreated(AgentId(4), "private-name", "private-prompt")
@@ -63,7 +63,6 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
         }
         assertNull(assertIs<ResponseItem.Message>(replay[7]).phase)
         assertEquals(pair, replay.takeLast(2))
-        assertEquals(replay.drop(1), projectDeepSeekHistory(commits, pro, summary = true))
         assertTrue(estimateHistoryItemsTokens(pair) < 500)
         assertTrue(estimateResponsesSuffixTokens(listOf(StableReasoning(reasoning)), deepSeek) > 0)
         assertFailsWith<ReplayProjectionFailure> { projectDeepSeekHistory(listOf(media, note, media), flash) }

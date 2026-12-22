@@ -42,7 +42,6 @@ private fun userFact(text: String) = ResponseItem.Message(
 internal fun projectDeepSeekHistory(
     commits: List<AgentCommit>,
     model: OpenAiModelId,
-    summary: Boolean = false,
 ): List<ResponseItem.HistoryItem> = buildList {
     val outputs = mutableListOf<ResponseItem.ToolCallOutput>()
     val ids = mutableSetOf<String>()
@@ -100,7 +99,7 @@ internal fun projectDeepSeekHistory(
                 if (outputs.isNotEmpty()) closeSegment()
                 leading = true
                 if (commit is StableReasoning) {
-                    if (!summary) commit.plaintext()?.let { add(it) }
+                    commit.plaintext()?.let { add(it) }
                 } else {
                     val message = commit as AssistantMessage
                     if (message.content.isNotEmpty()) {
@@ -122,9 +121,7 @@ internal fun projectDeepSeekHistory(
                                 position, "DeepSeek cannot read a native checkpoint.",
 
                             )
-                            is CompactionPoint.Summary -> if (commit.summary.isNotBlank()) {
-                                add(userFact("[Context Summary]\n${commit.summary}"))
-                            }
+                            is CompactionPoint.Summary -> addAll(commit.copy(retainedItems = emptyList()).toResponseHistoryItems())
                         }
                     }
                     is StableAgentMessage -> {
@@ -147,8 +144,7 @@ internal fun projectDeepSeekHistory(
     }
     commits.forEachIndexed { index, commit -> append(commit, index) }
     closeSegment()
-    // A real user message (including the summary prompt) ends the previous tool round.
-    if (!summary) lostBoundary?.let {
+    lostBoundary?.let {
         throw ReplayProjectionFailure(it, "The active tool rounds lose their separating message or reasoning.")
     }
 }

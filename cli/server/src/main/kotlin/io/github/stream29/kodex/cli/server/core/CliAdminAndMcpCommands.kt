@@ -361,11 +361,8 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
         val baseUrl = args.option("--base-url")?.trim()
         if ((baseUrl ?: protocol.defaultBaseUrl).isNullOrBlank()) cliUsage("Missing or blank --base-url.")
         val capabilities = args.values("--capability").map(::parseProviderCapability).toSet().ifEmpty { setOf(ProviderCapability.Llm) }
-        val summaryModel = args.option("--summary-model")?.trim()?.also {
-            if (it.isEmpty()) cliUsage("Summary model must not be blank.")
-        }?.let(::OpenAiModelId)
-        val strategy = parseCompactionStrategy(args.option("--compaction"), summaryModel)
-            ?: ProviderCompactionStrategy.LocalSummary(summaryModel)
+        val strategy = parseCompactionStrategy(args.option("--compaction"), args.option("--summary-model"))
+            ?: ProviderCompactionStrategy.LocalSummary()
         val extraModelIds = parseExtraModelIdsOption(args.values("--extra-model"))
         val overrideValues = args.values("--model-override")
         val overrideJson = args.option("--model-override-json")
@@ -458,13 +455,7 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
             cliUsage("Specify at most one of --model-override, --model-override-json, or --clear-model-overrides.")
         }
         val compactionRaw = args.option("--compaction")
-        val summaryModel = args.option("--summary-model")?.trim()?.also {
-            if (it.isEmpty()) cliUsage("Summary model must not be blank.")
-        }?.let(::OpenAiModelId)
-        if (compactionRaw == null && summaryModel != null) {
-            cliUsage("--summary-model requires --compaction local_summary.")
-        }
-        val strategy = parseCompactionStrategy(compactionRaw, summaryModel)
+        val strategy = parseCompactionStrategy(compactionRaw, args.option("--summary-model"))
         val label = args.option("--label")?.trim()?.also { if (it.isEmpty()) cliUsage("Provider label must not be blank.") }
         val baseUrl = args.option("--base-url")?.trim()?.also { if (it.isEmpty()) cliUsage("Base URL must not be blank.") }
         val capabilities = args.values("--capability").takeIf { it.isNotEmpty() }?.map(::parseProviderCapability)?.toSet()
@@ -574,17 +565,16 @@ private fun parseProviderCapability(raw: String): ProviderCapability = when (raw
     else -> cliUsage("Unknown capability '$raw'; expected llm, web_search, or image.")
 }
 
-private fun parseCompactionStrategy(mode: String?, summaryModel: OpenAiModelId?): ProviderCompactionStrategy? {
+private fun parseCompactionStrategy(mode: String?, retiredModel: String?): ProviderCompactionStrategy? {
+    if (retiredModel != null) cliUsage("--summary-model has been retired. Remove it; local_summary now uses local Handoff.")
     val normalized = mode?.trim()?.lowercase() ?: return null
     return when (normalized) {
         "remote_v2", "remote-v2", "remotev2" -> {
-            if (summaryModel != null) cliUsage("--summary-model is only valid with local_summary.")
             ProviderCompactionStrategy.RemoteV2
         }
         "local_summary", "local-summary", "localsummary" ->
-            ProviderCompactionStrategy.LocalSummary(summaryModel = summaryModel)
+            ProviderCompactionStrategy.LocalSummary()
         "disabled" -> {
-            if (summaryModel != null) cliUsage("--summary-model is only valid with local_summary.")
             ProviderCompactionStrategy.Disabled
         }
         else -> cliUsage("Unknown compaction strategy '$mode'; expected remote_v2, local_summary, or disabled.")

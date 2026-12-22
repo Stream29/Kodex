@@ -30,7 +30,6 @@ import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
-import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
 import io.github.stream29.kodex.app.settings.contract.builtInModels
 import io.github.stream29.kodex.app.settings.contract.models
@@ -57,7 +56,6 @@ import io.github.stream29.kodex.openai.MaxEffectiveContextWindowPercent
 import io.github.stream29.kodex.openai.MinEffectiveContextWindowPercent
 import io.github.stream29.kodex.openai.ModelFieldSource
 import io.github.stream29.kodex.openai.ModelOverrideWarning
-import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.matchesModelPattern
 import io.github.stream29.kodex.openai.projectEffectiveModel
@@ -512,23 +510,6 @@ private fun ProviderDetailContent(
                     selected = provider.compactionStrategy.toKind(),
                     enabled = !state.detailUpdating,
                 ) { kind -> viewModel.setProviderCompactionKind(provider.id, kind) }
-                val localSummary = provider.compactionStrategy as? ProviderCompactionStrategy.LocalSummary
-                if (localSummary != null) {
-                    val selectedSummaryModel = localSummary.summaryModel?.value.orEmpty()
-                    val summaryOptions = buildSummaryModelOptions(entry, localSummary.summaryModel)
-                    renderer.Choice(
-                        fieldKey = ProvidersChoiceField.SummaryModel.name,
-                        label = "Summary model",
-                        options = summaryOptions,
-                        selectedKey = selectedSummaryModel,
-                        onSelect = { picked ->
-                            val modelId = picked.takeIf(String::isNotEmpty)?.let(::OpenAiModelId)
-                            viewModel.setProviderSummaryModel(provider.id, modelId)
-                        },
-                        enabled = !state.detailUpdating,
-                        supportingText = "Model used to synthesize local compaction summaries.",
-                    )
-                }
             }
         }
 
@@ -931,17 +912,6 @@ private fun AddApiKeyModal(
             if (ProviderCapability.Llm in draft.capabilities) {
                 renderer.CompactionChoice(draft.protocol, draft.compactionKind, editable) { kind ->
                     viewModel.updateAddApiKeyDraft(dialog.token) { it.copy(compactionKind = kind) }
-                }
-                if (draft.compactionKind == CompactionStrategyKind.LocalSummary) {
-                    renderer.TextField(
-                        token = "add-api-key-summary-${dialog.token}",
-                        label = "Summary model (optional)",
-                        value = draft.summaryModel,
-                        autoFocus = false,
-                        onChange = { value ->
-                            viewModel.updateAddApiKeyDraft(dialog.token) { it.copy(summaryModel = value) }
-                        },
-                    )
                 }
             }
             if (ProviderCapability.Image in draft.capabilities) {
@@ -1507,24 +1477,6 @@ private fun buildToolRoutingOptions(
     }
     if (selectedId != null && providers.none { it.id == selectedId }) {
         add(UiChoiceOption(selectedId, "Unavailable ($selectedId)"))
-    }
-}
-
-private fun buildSummaryModelOptions(
-    entry: ProviderCatalogEntry,
-    selected: OpenAiModelId?,
-): List<UiChoiceOption> = buildList {
-    add(UiChoiceOption("", "Session model"))
-    val seen = LinkedHashSet<String>()
-    for (model in entry.models) {
-        if (seen.add(model.slug.value)) {
-            val usable = entry.provider.protocol != ProviderProtocol.DeepSeekResponses ||
-                entry.chooseResponses(model = model.slug) != null
-            add(UiChoiceOption(model.slug.value, model.displayName.ifBlank { model.slug.value }, enabled = usable))
-        }
-    }
-    if (selected != null && seen.add(selected.value)) {
-        add(UiChoiceOption(selected.value, selected.value, enabled = entry.provider.protocol != ProviderProtocol.DeepSeekResponses))
     }
 }
 

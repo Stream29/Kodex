@@ -98,6 +98,7 @@ public sealed interface ProviderCompactionStrategy {
     @Serializable
     @SerialName("local_summary")
     public data class LocalSummary(
+        /** Legacy wire data only. Local Handoff never selects or calls a summary model. */
         public val summaryModel: OpenAiModelId? = null,
     ) : ProviderCompactionStrategy
 

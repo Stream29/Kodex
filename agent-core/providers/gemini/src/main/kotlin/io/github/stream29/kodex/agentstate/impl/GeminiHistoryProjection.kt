@@ -221,8 +221,8 @@ private class GeminiHistoryProjection(
                         throw ReplayProjectionFailure(position, "Gemini cannot read an opaque Responses checkpoint.",
 )
                     }
-                    is CompactionPoint.Summary -> if (commit.summary.isNotBlank()) {
-                        emit(position, userInput(listOf(text("[Context Summary]\n${commit.summary}"))))
+                    is CompactionPoint.Summary -> commit.copy(retainedItems = emptyList()).toResponseHistoryItems().forEach {
+                        emit(position, (it as ResponseItem.Message).native(position))
                     }
                 }
             }

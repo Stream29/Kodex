@@ -91,7 +91,6 @@ private class DefaultProvidersSettingsViewModel(
             providerCatalogs = dataSource.providerCatalogs.value,
             environments = dataSource.environments.value,
             toolRouting = dataSource.toolRouting.value,
-            rememberedSummaryModels = extractRememberedSummaryModels(dataSource.providerCatalogs.value, emptyMap()),
         ),
     )
     private val mutableUsageReset = MutableStateFlow<UsageResetViewModel?>(null)
@@ -132,8 +131,6 @@ private class DefaultProvidersSettingsViewModel(
     private fun reconcileProviderCatalogs(catalogs: List<ProviderCatalogEntry>) {
         val current = mutableState.value
         val validIds = catalogs.mapTo(HashSet(catalogs.size)) { it.provider.id }
-        val nextRemembered = extractRememberedSummaryModels(catalogs, current.rememberedSummaryModels)
-            .filterKeys { it in validIds }
         val nextTestStates = current.testStates.filterKeys { it in validIds }
         val nextRefreshStates = reconcileCatalogRefreshes(current, catalogs)
         val route = current.route
@@ -157,7 +154,6 @@ private class DefaultProvidersSettingsViewModel(
             detailUpdating = if (detailDeleted) false else current.detailUpdating,
             detailError = if (detailDeleted) null else current.detailError,
             showAllEffectiveModels = if (detailDeleted) false else current.showAllEffectiveModels,
-            rememberedSummaryModels = nextRemembered,
             dialog = nextDialog,
         )
         val previous = observedOAuthUsage
@@ -579,7 +575,7 @@ private class DefaultProvidersSettingsViewModel(
             setAddApiKeyError(token, "At least one capability must be enabled.")
             return
         }
-        val compactionStrategy = buildCompactionStrategy(draft.compactionKind, draft.summaryModel)
+        val compactionStrategy = buildCompactionStrategy(draft.compactionKind)
         val imageModel = draft.imageModel.trim().takeIf(String::isNotEmpty)
         mutableState.value = mutableState.value.copy(
             dialog = current.copy(saving = true, error = null),
@@ -807,28 +803,8 @@ private class DefaultProvidersSettingsViewModel(
     override fun setProviderCompactionKind(providerId: String, kind: CompactionStrategyKind) {
         if (!active) return
         val provider = findProvider(providerId) ?: return
-        val strategy = when (kind) {
-            CompactionStrategyKind.RemoteV2 -> ProviderCompactionStrategy.RemoteV2
-            CompactionStrategyKind.LocalSummary -> {
-                val remembered = mutableState.value.rememberedSummaryModels[providerId]
-                    ?: (provider.compactionStrategy as? ProviderCompactionStrategy.LocalSummary)?.summaryModel
-                ProviderCompactionStrategy.LocalSummary(summaryModel = remembered)
-            }
-            CompactionStrategyKind.Disabled -> ProviderCompactionStrategy.Disabled
-        }
-        setProviderCompactionStrategy(providerId, strategy)
-    }
-
-    override fun setProviderSummaryModel(providerId: String, model: OpenAiModelId?) {
-        if (!active) return
-        val normalized = model?.value?.trim()?.takeIf(String::isNotEmpty)?.let(::OpenAiModelId)
-        val nextRemembered = if (normalized != null) {
-            mutableState.value.rememberedSummaryModels + (providerId to normalized)
-        } else {
-            mutableState.value.rememberedSummaryModels - providerId
-        }
-        mutableState.value = mutableState.value.copy(rememberedSummaryModels = nextRemembered)
-        setProviderCompactionStrategy(providerId, ProviderCompactionStrategy.LocalSummary(summaryModel = normalized))
+        if (kind == CompactionStrategyKind.LocalSummary && provider.compactionStrategy is ProviderCompactionStrategy.LocalSummary) return
+        setProviderCompactionStrategy(providerId, buildCompactionStrategy(kind))
     }
 
     override fun setProviderCompactionStrategy(providerId: String, strategy: ProviderCompactionStrategy) {
@@ -838,11 +814,6 @@ private class DefaultProvidersSettingsViewModel(
         if (strategy == ProviderCompactionStrategy.RemoteV2 && CompactionStrategyKind.RemoteV2 !in provider.protocol.compactionKinds()) {
             setDetailError(providerId, "${provider.protocol.displayLabel()} does not support remote compaction.")
             return
-        }
-        if (strategy is ProviderCompactionStrategy.LocalSummary && strategy.summaryModel != null) {
-            mutableState.value = mutableState.value.copy(
-                rememberedSummaryModels = mutableState.value.rememberedSummaryModels + (providerId to strategy.summaryModel!!),
-            )
         }
         submitInlineProviderUpdate(
             providerId = providerId,
@@ -1990,20 +1961,6 @@ private fun ProvidersDialog.targetProviderId(): String? = when (this) {
     -> null
 }
 
-private fun extractRememberedSummaryModels(
-    catalogs: List<ProviderCatalogEntry>,
-    existing: Map<String, OpenAiModelId>,
-): Map<String, OpenAiModelId> {
-    val result = LinkedHashMap<String, OpenAiModelId>(existing)
-    for (entry in catalogs) {
-        val strategy = entry.provider.compactionStrategy
-        if (strategy is ProviderCompactionStrategy.LocalSummary && strategy.summaryModel != null) {
-            result[entry.provider.id] = strategy.summaryModel!!
-        }
-    }
-    return result
-}
-
 private fun ProviderSummary.toConnectionDraft(): ConnectionDraft = ConnectionDraft(
     protocol = protocol,
     label = label,
@@ -2066,12 +2023,9 @@ public actual fun parseRuleDraft(draft: RuleDraft): ParsedRuleDraft {
 
 private fun buildCompactionStrategy(
     kind: CompactionStrategyKind,
-    summaryModel: String,
 ): ProviderCompactionStrategy = when (kind) {
     CompactionStrategyKind.RemoteV2 -> ProviderCompactionStrategy.RemoteV2
-    CompactionStrategyKind.LocalSummary -> ProviderCompactionStrategy.LocalSummary(
-        summaryModel = summaryModel.trim().takeIf(String::isNotEmpty)?.let(::OpenAiModelId),
-    )
+    CompactionStrategyKind.LocalSummary -> ProviderCompactionStrategy.LocalSummary()
     CompactionStrategyKind.Disabled -> ProviderCompactionStrategy.Disabled
 }
 

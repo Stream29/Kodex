@@ -22,14 +22,13 @@ internal fun ProviderCapability.settingsLabel(): String = when (this) {
 
 internal fun ProviderCompactionStrategy.settingsLabel(): String = when (this) {
     ProviderCompactionStrategy.RemoteV2 -> "Remote compaction"
-    is ProviderCompactionStrategy.LocalSummary ->
-        summaryModel?.let { "Local summary (${it.value})" } ?: "Local summary"
+    is ProviderCompactionStrategy.LocalSummary -> "Local Handoff"
     ProviderCompactionStrategy.Disabled -> "Disabled"
 }
 
 internal fun CompactionStrategyKind.settingsLabel(): String = when (this) {
     CompactionStrategyKind.RemoteV2 -> "Remote V2"
-    CompactionStrategyKind.LocalSummary -> "Local summary"
+    CompactionStrategyKind.LocalSummary -> "Local Handoff"
     CompactionStrategyKind.Disabled -> "Disabled"
 }
 

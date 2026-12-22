@@ -49,6 +49,7 @@ import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import java.sql.Connection
 import java.sql.PreparedStatement
@@ -2041,6 +2042,25 @@ private abstract class AgentReads(
                 TurnStopSnapshot(TurnClock(turn), TurnClock(if (open) (turn - 1L).coerceAtLeast(0L) else turn))
             }
         }
+    }
+
+    override suspend fun findSourceRow(sourceEventId: String, through: TimelineHead): IndexedAgentCommit? {
+        val rows = read(through.revertClock) {
+            AgentCommitsTable.selectAll().where {
+                (AgentCommitsTable.agentId eq sqlAgentId) and
+                    (AgentCommitsTable.sourceEventId eq sourceEventId) and
+                    (AgentCommitsTable.commitIndex lessEq upperBound(through.headIndex))
+            }.map { row ->
+                RawIndexedCommitRow(
+                    index = row[AgentCommitsTable.commitIndex],
+                    partIndex = row[AgentCommitsTable.partIndex],
+                    wireType = row[AgentCommitsTable.commitType],
+                    payloadJson = row[AgentCommitsTable.payload],
+                    createdAt = row[AgentCommitsTable.createdAt],
+                )
+            }
+        }
+        return if (rows.isEmpty()) null else decodeIndexedRows(rows).single()
     }
 
     override suspend fun findCommittedSourceEventIds(

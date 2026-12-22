@@ -70,7 +70,7 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         for (id in listOf(AgentId(1), AgentId(2))) {
             val prompt = ModelHistoryProjection(id, 7L).project(listOf(handoff)).toString()
             assertTrue("kodex agent read --agent $id" in prompt && "--expected-epoch 7" in prompt)
-            assertTrue("kodex agent sql --query" in prompt && "(12,3)" in prompt)
+            assertTrue("SQL cannot replace epoch checks" in prompt && "(12,3)" in prompt && "stop at part 3" in prompt)
         }
     }
 

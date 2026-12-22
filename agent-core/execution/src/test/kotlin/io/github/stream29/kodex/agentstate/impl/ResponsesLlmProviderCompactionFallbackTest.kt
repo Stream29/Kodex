@@ -13,14 +13,11 @@ import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.openai.client.OpenAiOperation
-import io.github.stream29.kodex.openai.client.OpenAiOperationContext
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseCompletion
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
@@ -34,10 +31,10 @@ val responsesLlmProviderCompactionFallbackTest by testSuite(compartment = { Test
         val storage = InMemoryKodexAgentStorage(testResponsesSettings(autoCompactionTokenLimit = 20L), agentId = AgentId(501))
         storage.appendTestCommits(testUserMessage("a".repeat(300)))
         val client = FallbackResponsesClient(
-            onCompaction = { throw IllegalStateException("summary unavailable") },
+            onCompaction = { throw IllegalStateException("native unavailable") },
             onSample = { _, _ -> emit(completedAnswer("answered")) },
         )
-        assertEquals(RequestFinish.Finish, fallbackProvider(client, ResponsesCompactionMode.LocalSummary()).requestLlm(fallbackHost(storage), ProviderTurn(), testPrefix()))
+        assertEquals(RequestFinish.Finish, fallbackProvider(client, ResponsesCompactionMode.RemoteV2).requestLlm(fallbackHost(storage), ProviderTurn(), testPrefix()))
         assertEquals(1, client.compactionCalls)
         assertEquals(1, client.sampleInputs.size)
         assertTrue(storage.modelWindowAt(storage.currentHead().headIndex, storage.currentHead().revertClock).none { it.commit is CompactionPoint })
@@ -58,10 +55,10 @@ val responsesLlmProviderCompactionFallbackTest by testSuite(compartment = { Test
             Instant.parse("2026-12-20T01:00:00Z"),
         )
         val client = FallbackResponsesClient(
-            onCompaction = { throw IllegalStateException("summary unavailable") },
+            onCompaction = { throw IllegalStateException("native unavailable") },
             onSample = { attempt, _ -> if (attempt <= 2) emit(contextLengthExceededEvent()) else emit(completedAnswer("ok")) },
         )
-        assertEquals(RequestFinish.Finish, fallbackProvider(client, ResponsesCompactionMode.LocalSummary()).requestLlm(fallbackHost(storage), ProviderTurn(), testPrefix()))
+        assertEquals(RequestFinish.Finish, fallbackProvider(client, ResponsesCompactionMode.RemoteV2).requestLlm(fallbackHost(storage), ProviderTurn(), testPrefix()))
         assertEquals(1, client.compactionCalls)
         assertEquals(3, client.sampleInputs.size)
         val checkpoints = storage.getCommitsIn(1L..storage.currentHead().headIndex).map { it.commit }.filterIsInstance<CompactionPoint>()
@@ -86,7 +83,7 @@ val responsesLlmProviderCompactionFallbackTest by testSuite(compartment = { Test
         manualStorage.appendTestCommits(testUserMessage("manual"), testCompletedTool(testFunctionCall("read", "c1"), "data"))
         val manualClient = FallbackResponsesClient(onCompaction = { throw IllegalStateException("rejected") }, onSample = { _, _ -> error("unexpected") })
         assertFailsWith<IllegalStateException> {
-            fallbackProvider(manualClient, ResponsesCompactionMode.LocalSummary())
+            fallbackProvider(manualClient, ResponsesCompactionMode.RemoteV2)
                 .compact(fallbackHost(manualStorage), testPrefix(), CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
         }
         assertTrue(manualStorage.getCommitsIn(1L..manualStorage.currentHead().headIndex).none { it.commit is CompactionPoint })
@@ -103,7 +100,7 @@ val responsesLlmProviderCompactionFallbackTest by testSuite(compartment = { Test
             val preStorage = InMemoryKodexAgentStorage(testResponsesSettings(autoCompactionTokenLimit = 20L), agentId = AgentId(506))
             preStorage.appendTestCommits(testUserMessage("p".repeat(300)))
             val preClient = FallbackResponsesClient(onCompaction = { throw factory() }, onSample = { _, _ -> error("must not bypass") })
-            assertEquals(expectedClass, assertFailsWith<Exception> { fallbackProvider(preClient, ResponsesCompactionMode.LocalSummary()).requestLlm(fallbackHost(preStorage), ProviderTurn(), testPrefix()) }::class)
+            assertEquals(expectedClass, assertFailsWith<Exception> { fallbackProvider(preClient, ResponsesCompactionMode.RemoteV2).requestLlm(fallbackHost(preStorage), ProviderTurn(), testPrefix()) }::class)
 
             val forcedStorage = InMemoryKodexAgentStorage(testResponsesSettings(autoCompactionTokenLimit = null), agentId = AgentId(507))
             forcedStorage.appendTestCommits(testUserMessage("forced"), testCompletedTool(testFunctionCall("scan", "c1"), "data"))
@@ -111,7 +108,7 @@ val responsesLlmProviderCompactionFallbackTest by testSuite(compartment = { Test
                 onCompaction = { throw factory() },
                 onSample = { attempt, _ -> if (attempt == 1) emit(contextLengthExceededEvent()) else error("must not fall back") },
             )
-            assertEquals(expectedClass, assertFailsWith<Exception> { fallbackProvider(forcedClient, ResponsesCompactionMode.LocalSummary()).requestLlm(fallbackHost(forcedStorage), ProviderTurn(), testPrefix()) }::class)
+            assertEquals(expectedClass, assertFailsWith<Exception> { fallbackProvider(forcedClient, ResponsesCompactionMode.RemoteV2).requestLlm(fallbackHost(forcedStorage), ProviderTurn(), testPrefix()) }::class)
         }
     }
 
@@ -133,7 +130,7 @@ val responsesLlmProviderCompactionFallbackTest by testSuite(compartment = { Test
                 expectedPending: List<io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord>?,
             ): Long {
                 val index = delegate.commit(expected, commits, replayThrough, expectedPending)
-                if (!lostCompactionAck && commits.any { it is CompactionPoint.Summary }) {
+                if (!lostCompactionAck && commits.any { it is CompactionPoint.Native }) {
                     lostCompactionAck = true
                     error("lost ack after compaction commit")
                 }
@@ -141,18 +138,18 @@ val responsesLlmProviderCompactionFallbackTest by testSuite(compartment = { Test
             }
         }
         val client = FallbackResponsesClient(
-            onCompaction = { emit(completedAnswer("primary-summary")) },
+            onCompaction = { RemoteCompactionV2Response(ResponseItem.Compaction(id = null, encryptedContent = "native"), null) },
             onSample = { attempt, _ -> if (attempt == 1) emit(contextLengthExceededEvent()) else emit(completedAnswer("ok")) },
         )
         assertEquals(
             RequestFinish.Finish,
-            fallbackProvider(client, ResponsesCompactionMode.LocalSummary()).requestLlm(host, ProviderTurn(), testPrefix()),
+            fallbackProvider(client, ResponsesCompactionMode.RemoteV2).requestLlm(host, ProviderTurn(), testPrefix()),
         )
         assertTrue(lostCompactionAck)
         assertEquals(1, client.compactionCalls)
         val checkpoints = storage.getCommitsIn(1L..storage.currentHead().headIndex).map { it.commit }.filterIsInstance<CompactionPoint>()
         assertEquals(1, checkpoints.size)
-        assertEquals("primary-summary", assertIs<CompactionPoint.Summary>(checkpoints.single()).summary)
+        assertEquals("native", assertIs<CompactionPoint.Native>(checkpoints.single()).encryptedContent)
     }
 }
 
@@ -177,11 +174,19 @@ private suspend fun fallbackHost(storage: InMemoryKodexAgentStorage): ProviderHo
 }
 
 private class FallbackResponsesClient(
-    private val onCompaction: suspend FlowCollector<ResponsesStreamEvent>.(List<ResponseItem>) -> Unit,
+    private val onCompaction: suspend () -> RemoteCompactionV2Response,
     private val onSample: suspend FlowCollector<ResponsesStreamEvent>.(Int, List<ResponseItem>) -> Unit,
 ) : OpenAiClient by OfflineModelClient {
     var compactionCalls = 0
     val sampleInputs = mutableListOf<List<ResponseItem>>()
+
+    override suspend fun createRemoteCompactionV2Response(
+        request: ResponsesApiRequest,
+        target: ProviderTarget,
+    ): RemoteCompactionV2Response {
+        compactionCalls++
+        return onCompaction()
+    }
 
     override suspend fun createResponse(
         model: OpenAiModelId, input: List<ResponseItem>, instructions: String, store: Boolean,
@@ -192,13 +197,8 @@ private class FallbackResponsesClient(
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit, target: ProviderTarget,
     ): Flow<ResponsesStreamEvent> = flow {
         onResponseHeaders(OpenAiResponseHeaders(null, "req", httpStatus = 200))
-        if (currentCoroutineContext()[OpenAiOperationContext]?.operation == OpenAiOperation.Compaction) {
-            compactionCalls++
-            onCompaction(input)
-        } else {
-            sampleInputs += input
-            onSample(sampleInputs.size, input)
-        }
+        sampleInputs += input
+        onSample(sampleInputs.size, input)
     }.map { event ->
         ObservedResponseEvent(event, if (event is ResponsesStreamEvent.Completed) ObservedResponseCompletion(1.milliseconds, null, null) else null)
     }.asObservedWireFlow()

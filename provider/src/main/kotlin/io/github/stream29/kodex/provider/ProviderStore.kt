@@ -116,9 +116,9 @@ public data class StoredProvider(
     ): ProviderExecutionTarget? {
         if (ProviderCapability.Llm !in capabilities) return null
         val target = toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl) ?: return null
-        val mode = when (val strategy = compactionStrategy) {
+        val mode = when (compactionStrategy) {
             ProviderCompactionStrategy.RemoteV2 -> ResponsesCompactionMode.RemoteV2
-            is ProviderCompactionStrategy.LocalSummary -> ResponsesCompactionMode.LocalSummary(strategy.summaryModel)
+            is ProviderCompactionStrategy.LocalSummary -> ResponsesCompactionMode.LocalSummary()
             ProviderCompactionStrategy.Disabled -> ResponsesCompactionMode.Disabled
         }
         return ProviderExecutionTarget(

@@ -341,13 +341,30 @@ public class ResponsesLlmProvider(
                     refreshAfterCompaction()
                     return true
                 }
-                suspend fun recoverFromContextLengthExceeded(): Boolean = compactionFallback.recoverForced(
+                suspend fun compactForRequest(cause: HandoffCause): Long? {
+                    host.resetTurnSession()
+                    return compactAt(
+                        host, frontier, settings, target, CompactionTrigger.Auto, CompactionReason.ContextLimit,
+                        CompactionPhase.MidTurn, renderedPrefix, cause, compactionFallback,
+                        allowEncryptedCompactionSelfHeal = !(turnSession?.hasHealedEncryptedCompaction() ?: false),
+                        onHealedEncryptedCompaction = { turnSession?.markHealedEncryptedCompaction() },
+                    )
+                }
+                val local = target.compactionMode is ResponsesCompactionMode.LocalSummary || compactionFallback.usingHistoryHandoff
+                suspend fun changeWindow(cause: HandoffCause): Boolean {
+                    if (compactForRequest(cause) == null) return false
+                    refreshAfterCompaction()
+                    return true
+                }
+                suspend fun recoverFromContextLengthExceeded(): Boolean = if (local) {
+                    changeWindow(HandoffCause.Rejected)
+                } else compactionFallback.recoverForced(
                     host = host,
                     frontier = frontier,
                     settings = settings,
                     canAutoCompact = canAutoCompact,
                     primaryCompact = {
-                        compact(host, prefix, CompactionTrigger.Auto, CompactionReason.ContextLimit, CompactionPhase.MidTurn)
+                        checkNotNull(compactForRequest(HandoffCause.Rejected))
                     },
                     onPrimaryFailure = { compactionFailure ->
                         ResponsesCompactionLogger.warn(compactionFailure) {
@@ -359,23 +376,31 @@ public class ResponsesLlmProvider(
                     onRetainedItemsFailure = onRetainedItemsFailure,
                     afterCommit = { refreshAfterCompaction() },
                 )
-                val effectiveUsage = if (limit != null && canAutoCompact) {
-                    storage.estimatedContextTokensAt(
-                        frontier = frontier,
-                        headIndex = headIndex,
-                        protocol = protocol,
-                        checkpoint = checkpoint,
-                        latestGroup = latestGroup,
-                        bindingMatchesAt = ::bindingMatchesAt,
-                    ) ?: fullRequest().cost(protocol)
-                } else null
+                val effectiveUsage = try {
+                    if (limit != null && canAutoCompact) {
+                        storage.estimatedContextTokensAt(
+                            frontier = frontier,
+                            headIndex = headIndex,
+                            protocol = protocol,
+                            checkpoint = checkpoint,
+                            latestGroup = latestGroup,
+                            bindingMatchesAt = ::bindingMatchesAt,
+                        ) ?: fullRequest().cost(protocol)
+                    } else null
+                } catch (failure: ReplayProjectionFailure) {
+                    if (!local || failure.position < 0) throw failure
+                    changeWindow(HandoffCause.Unreadable)
+                    continue
+                }
                 val overBudget = effectiveUsage != null && limit != null && effectiveUsage >= limit
-                if (canAutoCompact && overBudget) {
+                if (local && overBudget && !compactionFallback.usingHistoryHandoff) {
+                    if (changeWindow(HandoffCause.Soft)) continue
+                } else if (!local && canAutoCompact && overBudget) {
                     if (compactionFallback.tryPreCompaction(
                             host = host,
                             frontier = frontier,
                             primaryCompact = {
-                                compact(host, prefix, CompactionTrigger.Auto, CompactionReason.ContextLimit, CompactionPhase.MidTurn)
+                                checkNotNull(compactForRequest(HandoffCause.Soft))
                             },
                             onPrimaryFailure = { failure ->
                                 ResponsesCompactionLogger.warn(failure) {
@@ -388,8 +413,14 @@ public class ResponsesLlmProvider(
                         continue
                     }
                 }
+                val request = try {
+                    fullRequest()
+                } catch (failure: ReplayProjectionFailure) {
+                    if (!local || failure.position < 0) throw failure
+                    changeWindow(HandoffCause.Unreadable)
+                    continue
+                }
                 val result = try {
-                    val request = fullRequest()
                     preemptable { withContext(trace) {
                         sample(
                             host = host,
@@ -427,6 +458,7 @@ public class ResponsesLlmProvider(
                         if (allowSpecialRecovery &&
                             failure.diagnostic?.reason == OpenAiFailureReason.ContextLengthExceeded
                         ) {
+                            lastAttemptRejected = true
                             if (recoverFromContextLengthExceeded()) {
                                 continue
                             }
@@ -909,7 +941,7 @@ public class ResponsesLlmProvider(
         val frontier = host.captureFrontier()
         val settings = host.storage.responsesSettings(frontier)
         return observeTurnWork {
-            compactAt(
+            checkNotNull(compactAt(
                 host = host,
                 frontier = frontier,
                 settings = settings,
@@ -917,9 +949,12 @@ public class ResponsesLlmProvider(
                 trigger = trigger,
                 reason = reason,
                 phase = phase,
+                renderedPrefix = projectPrefix(prefix, settings),
+                cause = if (trigger == CompactionTrigger.Manual) HandoffCause.Manual else HandoffCause.Soft,
+                fallback = LocalCompactionFallback(),
                 allowEncryptedCompactionSelfHeal = !(turnSession?.hasHealedEncryptedCompaction() ?: false),
                 onHealedEncryptedCompaction = { turnSession?.markHealedEncryptedCompaction() },
-            )
+            ))
         }
     }
 
@@ -931,26 +966,32 @@ public class ResponsesLlmProvider(
         trigger: CompactionTrigger,
         reason: CompactionReason,
         phase: CompactionPhase,
+        renderedPrefix: String,
+        cause: HandoffCause,
+        fallback: LocalCompactionFallback,
         allowEncryptedCompactionSelfHeal: Boolean = true,
         onHealedEncryptedCompaction: () -> Unit = {},
-    ): Long {
+    ): Long? {
         val storage = host.storage
         val runner = settings.responsesRunner()
         check(storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canCompact) {
             "Cannot compact empty history or history with pending tools."
         }
+        suspend fun handoff(reason: HandoffCause): Long? = fallback.historyHandoff {
+            host.replaceResponsesWindow(
+                frontier, settings, target.protocol, renderedPrefix, toolSpecs,
+                target.executionBudget(runner.providerConfig, settings.autoCompactionTokenLimit, contextBudgetTokens),
+                reason, trigger == CompactionTrigger.Auto, fallback.handoffWrites,
+            )
+        }
+        if (fallback.usingHistoryHandoff) return handoff(cause)
         val headIndex = storage.contentHeadAt(frontier)
-        val retained = storage.buildCompactionRetainedItems(headIndex, frontier.revertClock)
         val checkpoint = run {
-            when (val mode = target.compactionMode) {
+            when (target.compactionMode) {
                 ResponsesCompactionMode.Disabled -> error("Context compaction is disabled for '${runner.providerConfig.providerId}'.")
-                is ResponsesCompactionMode.LocalSummary -> {
-                    buildPlaintextSummaryCompaction(
-                        host, storage, headIndex, frontier, runner, target, retained, trigger,
-                        summaryModelOverride = mode.summaryModel,
-                    )
-                }
+                is ResponsesCompactionMode.LocalSummary -> return handoff(cause)
                 ResponsesCompactionMode.RemoteV2 -> {
+                    val retained = storage.buildCompactionRetainedItems(headIndex, frontier.revertClock)
                     check(target.protocol != OpenAiResponsesProtocol.DeepSeekResponses) {
                         "DeepSeek does not support native compaction."
                     }
@@ -972,7 +1013,7 @@ public class ResponsesLlmProvider(
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
-                        if (failure.isProviderWriteOwnershipLost() ||
+                        if (failure.isNonSwallowableCompactionControlFailure() ||
                             !allowEncryptedCompactionSelfHeal ||
                             !failure.isInvalidEncryptedContentFailure() ||
                             window.none { it is CompactionPoint.Native }
@@ -980,7 +1021,7 @@ public class ResponsesLlmProvider(
                             throw failure
                         }
                         onHealedEncryptedCompaction()
-                        buildPlaintextSummaryCompaction(host, storage, headIndex, frontier, runner, target, retained, trigger)
+                        return handoff(HandoffCause.Cipher)
                     }
                 }
             }
@@ -990,65 +1031,6 @@ public class ResponsesLlmProvider(
             checkpoint, nextSettings,
             Resume().takeIf { trigger == CompactionTrigger.Auto },
         ), headIndex, frontier.revertClock) { batch, head -> host.commit(frontier, batch, replayThrough = head) }
-    }
-
-    private suspend fun buildPlaintextSummaryCompaction(
-        host: ProviderHost,
-        storage: KodexAgentStorage,
-        headIndex: Long,
-        frontier: MainTrackFrontier,
-        runner: AgentRunnerSettings.Responses,
-        target: ProviderExecutionTarget,
-        retained: List<CompactionRetainedItem>,
-        trigger: CompactionTrigger,
-        summaryModelOverride: OpenAiModelId? = (target.compactionMode as? ResponsesCompactionMode.LocalSummary)?.summaryModel,
-    ): CompactionPoint.Summary {
-        val history = readPlaintextCommitsForHandoff(storage, headIndex, frontier.revertClock)
-        val model = summaryModelOverride ?: runner.providerConfig.model
-        val deepSeek = target.protocol == OpenAiResponsesProtocol.DeepSeekResponses
-        val row = if (deepSeek) exactModelOrNull(
-            target.baseModels ?: target.protocol.builtInCatalog, model, target.modelOverrides,
-        ) ?: throw ProviderUnavailableException(target.providerId, "Summary model '$model' is unavailable.") else null
-        val effort = if (row != null) {
-            row.defaultReasoningLevel?.takeIf { it in row.availableReasoningEfforts(target.protocol) }
-                ?: throw ProviderUnavailableException(target.providerId, "Summary model '$model' has no usable default effort.")
-        } else ReasoningEffort.Low
-        val budget = if (row != null) row.compactionThreshold(null)
-            else target.executionBudget(runner.providerConfig.copy(model = model), null, contextBudgetTokens)
-        val input = if (deepSeek) projectDeepSeekHistory(
-            history.withoutStructuredProgress().renderHandoffs(storage.agentId, frontier.revertClock.value),
-            model,
-            summary = true,
-        ) else projectPlaintextHistoryForCompaction(history, storage.agentId, frontier.revertClock.value)
-        val maxTransientRetries = when (trigger) {
-            CompactionTrigger.Manual -> 1
-            CompactionTrigger.Auto -> 0
-        }
-        host.requireActiveTurn()
-        return CompactionPoint.Summary(
-            requestLocalCompactionSummary(
-                client = client,
-                target = target.target,
-                model = model,
-                historyInput = input,
-                reasoningEffort = effort,
-                budget = budget,
-                maxTransientRetries = maxTransientRetries,
-                clock = clock,
-                retryDelay = retryDelay,
-                beforeAttempt = {
-                    host.requireActiveTurn()
-                    val actual = host.currentFrontier()
-                    if (actual.revertClock != frontier.revertClock) {
-                        throw RevertClockMismatchException(frontier.revertClock, actual.revertClock)
-                    }
-                    if (actual != frontier) {
-                        throw MainTrackFrontierMismatchException(frontier.turnClock, frontier.mainTrackIndex, actual)
-                    }
-                },
-            ),
-            retained,
-        )
     }
 
     override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Long =
@@ -1330,9 +1312,9 @@ private suspend fun KodexAgentStorage.estimatedContextTokensAt(
     return if (deltaTokens > Long.MAX_VALUE - base) Long.MAX_VALUE else base + deltaTokens
 }
 
-private val ResponsesReceiptTypes = setOf(CommitType.LogOther, CommitType.LogProviderRequest)
+internal val ResponsesReceiptTypes = setOf(CommitType.LogOther, CommitType.LogProviderRequest)
 
-private fun AgentCommit.responsesReceipt(): TokenCountDiagnostics? = when (this) {
+internal fun AgentCommit.responsesReceipt(): TokenCountDiagnostics? = when (this) {
     is StableResponsesObservation -> diagnostics
     is LlmRequestMeta.Response -> diagnostics
     else -> null

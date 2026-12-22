@@ -70,6 +70,9 @@ public expect suspend fun KodexAgentStorage.buildCompactionRetainedItems(
     requiredInbound: List<CompactionRetainedItem> = emptyList(),
 ): List<CompactionRetainedItem>
 
+/** Apply the same retention budget to an existing checkpoint prefix, without later timeline rows. */
+public expect fun CompactionPoint.boundedHistoryPrefix(): List<CompactionRetainedItem>
+
 /** Keeps only non-system progress notes for pure-handoff local fallback. */
 public expect fun List<CompactionRetainedItem>.essentialHandoffRetainedItems(): List<CompactionRetainedItem>
 

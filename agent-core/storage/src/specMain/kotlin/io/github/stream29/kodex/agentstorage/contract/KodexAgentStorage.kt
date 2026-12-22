@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -117,6 +118,10 @@ public interface KodexAgentStorage {
     public suspend fun currentHead(): TimelineHead
 
     public suspend fun currentMainTrackFrontier(): MainTrackFrontier
+
+    /** The exact source-bearing part, not another part in the same commit group. */
+    public suspend fun findSourceRow(sourceEventId: String, through: TimelineHead): IndexedAgentCommit? =
+        error("Source receipts are unavailable on this storage.")
 
     public suspend fun currentTurnStop(): TurnStopSnapshot {
         val turn = currentMainTrackFrontier().turnClock
@@ -675,6 +680,35 @@ public suspend fun KodexAgentStorage.getEffectivePendingCommitAt(
     expectedRevertClock: RevertClock? = null,
 ): IndexedAgentCommit? =
     getLastCommitsIn(1L..index, setOf(CommitType.SnapshotPendingTools), 1, expectedRevertClock).lastOrNull()
+
+/** A source on another part (e.g. switch settings) is a collision, never a checkpoint receipt. */
+public data class CompactionReceipt(public val terminal: IndexedAgentCommit?, public val sourceOccupied: Boolean)
+
+public suspend fun KodexAgentStorage.compactionReceipt(commandId: String, through: TimelineHead): CompactionReceipt {
+    val source = findSourceRow("control:$commandId", through)
+    val body = source?.commit
+    if (body is CompactionPoint && (body.commandId == null || body.commandId == commandId) ||
+        body is IndexEvent.NoSteer.CompactionRejected && body.compaction.commandId == commandId
+    ) return CompactionReceipt(source, true)
+
+    // Legacy receipts and collision rejections can have no source.
+    var end = through.headIndex
+    val types = setOf(CommitType.CompactionPoint, CommitType.IndexEventNoSteer)
+    while (end > 0) {
+        val page = getLastCommitsIn(1L..end, types, 64, through.revertClock)
+        if (page.isEmpty()) break
+        val row = page.lastOrNull {
+            when (val commit = it.commit) {
+                is CompactionPoint -> source == null && commit.commandId == commandId
+                is IndexEvent.NoSteer.CompactionRejected -> commit.compaction.commandId == commandId
+                else -> false
+            }
+        }
+        if (row != null) return CompactionReceipt(row, source != null)
+        end = page.first().commitIndex - 1
+    }
+    return CompactionReceipt(null, source != null)
+}
 
 public suspend fun KodexAgentStorage.getCommitsIn(
     range: LongRange,

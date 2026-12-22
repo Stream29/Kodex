@@ -437,6 +437,15 @@ public actual class InMemoryKodexAgentStorage private constructor(
     public actual override suspend fun currentHead(): TimelineHead = access { head() }
     public actual override suspend fun currentMainTrackFrontier(): MainTrackFrontier = access { frontier() }
     public actual override suspend fun currentTurnStop(): TurnStopSnapshot = access { TurnStopSnapshot(turn, lastStopped) }
+    public actual override suspend fun findSourceRow(sourceEventId: String, through: TimelineHead): IndexedAgentCommit? = access {
+        requireRevertClock(through.revertClock)
+        for (group in groups.asReversed()) {
+            if (group.index > through.headIndex) continue
+            val part = group.sourceEventIdsByPart.entries.firstOrNull { it.value == sourceEventId }?.key ?: continue
+            return@access group.records.single { it.partIndex == part }
+        }
+        null
+    }
     public actual override suspend fun findCommittedSourceEventIds(
         sourceEventIds: Set<String>,
         expectedRevertClock: RevertClock?,

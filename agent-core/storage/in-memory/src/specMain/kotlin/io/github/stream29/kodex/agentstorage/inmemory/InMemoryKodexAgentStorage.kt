@@ -49,6 +49,7 @@ public expect class InMemoryKodexAgentStorage(
     override suspend fun currentHead(): TimelineHead
     override suspend fun currentMainTrackFrontier(): MainTrackFrontier
     override suspend fun currentTurnStop(): TurnStopSnapshot
+    override suspend fun findSourceRow(sourceEventId: String, through: TimelineHead): IndexedAgentCommit?
     override suspend fun findCommittedSourceEventIds(
         sourceEventIds: Set<String>,
         expectedRevertClock: RevertClock?,

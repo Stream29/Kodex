@@ -312,7 +312,7 @@ val responsesLlmProviderRetryTest by testSuite {
             }
         }
 
-        // 6. RemoteV2 compact does not enter plaintext summary self-heal on 403 with invalid_encrypted_content text.
+        // 6. RemoteV2 compact does not enter Handoff self-heal on 403 with invalid_encrypted_content text.
         val forbiddenEncrypted = object : IllegalStateException("forbidden"), OpenAiFailureDiagnosticCarrier {
             override val failureDiagnostic = OpenAiFailureDiagnostic(
                 OpenAiFailureTermination.HttpError,

@@ -11,6 +11,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
@@ -19,7 +20,6 @@ import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderReques
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
-import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
@@ -157,7 +157,6 @@ public data class AddApiKeyDraft(
     public val compactionKind: CompactionStrategyKind = if (protocol == ProviderProtocol.GeminiInteractions) {
         CompactionStrategyKind.Disabled
     } else CompactionStrategyKind.LocalSummary,
-    public val summaryModel: String = "",
     public val imageModel: String = "",
     public val geminiStore: Boolean = true,
 ) {
@@ -419,7 +418,6 @@ public data class ProvidersSettingsState(
     public val detailUpdating: Boolean = false,
     public val detailError: String? = null,
     public val showAllEffectiveModels: Boolean = false,
-    public val rememberedSummaryModels: Map<String, OpenAiModelId> = emptyMap(),
     public val dialog: ProvidersDialog = ProvidersDialog.Hidden,
     public val closed: Boolean = false,
 ) {
@@ -522,11 +520,8 @@ public interface ProvidersSettingsViewModel : AutoCloseable {
     /** Toggles one [capability] on [providerId] immediately with CAS `expectedGeneration`. */
     public fun toggleProviderCapability(providerId: String, capability: ProviderCapability, enabled: Boolean): Unit
 
-    /** Switches compaction strategy kind on [providerId] immediately with CAS, retaining prior LocalSummary model. */
+    /** Switches compaction strategy kind on [providerId] immediately with CAS. */
     public fun setProviderCompactionKind(providerId: String, kind: CompactionStrategyKind): Unit
-
-    /** Selects the LocalSummary model (`null` = Session model) on [providerId] immediately with CAS. */
-    public fun setProviderSummaryModel(providerId: String, model: OpenAiModelId?): Unit
 
     /** Updates the full compaction strategy on [providerId] immediately with CAS `expectedGeneration`. */
     public fun setProviderCompactionStrategy(providerId: String, strategy: ProviderCompactionStrategy): Unit

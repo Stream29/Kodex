@@ -39,7 +39,7 @@ public actual fun ProviderProtocol.validateConfiguration(
         require(extraModelIds.isEmpty()) { "Additional Gemini models are not supported by this catalog." }
     }
     if (strategy is ProviderCompactionStrategy.LocalSummary) {
-        require(strategy.summaryModel?.value?.isBlank() != true) { "Summary model must not be blank." }
+        require(strategy.summaryModel?.value?.isBlank() != true) { "Legacy summary model must not be blank." }
     }
     validateExtraModelIds(extraModelIds)
     validateModelOverrideRules(modelOverrides)

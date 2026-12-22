@@ -159,14 +159,14 @@ private val shellUpsert = listOf(
     opt("description", "TEXT", "Optional human-readable description."),
 )
 private val providerModelOptions = listOf(
-    opt("summary-model", "MODEL", "Summary model slug for local_summary compaction."),
+    opt("summary-model", "MODEL", "Retired: local Handoff does not call a model.").copy(hidden = true),
     opt("extra-model", "ID", "Extra catalog model ID (repeatable; no '*' wildcards).", repeat = true),
     opt("model-override", "PATTERN:SPEC", "Model override rule (repeatable), e.g. 'gpt-6*:ctx=256k,pct=95,auto_compact=200k'.", repeat = true),
     opt("model-override-json", "JSON", "JSON array of ProviderModelOverrideRule objects."),
     opt("custom-model", "SPEC", "Retired: use --extra-model and --model-override instead.", repeat = true).copy(hidden = true),
 )
 private val fullProviderModelOptions = providerModelOptions + listOf(
-    opt("compaction", "MODE", "Compaction strategy: local_summary, remote_v2, or disabled (when supported)."),
+    opt("compaction", "MODE", "Compaction strategy: local_summary (local Handoff), remote_v2, or disabled (when supported)."),
     opt("image-model", "MODEL", "Optional image generation model slug."),
 )
 private val providerKeyFile = file.copy(description = "Read the API key secret from a Daemon file ([<env>:]<path>).")
@@ -443,7 +443,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("label", "LABEL", "Unique Provider label."),
         opt("base-url", "URL", "Optional base URL for a DeepSeek Responses gateway. Defaults to the official endpoint."),
         opt("capability", "CAP", "Repeatable capability (llm, web_search). Defaults to llm.", repeat = true),
-        opt("compaction", "MODE", "Compaction strategy: local_summary (default) or disabled."),
+        opt("compaction", "MODE", "Compaction strategy: local_summary (local Handoff, default) or disabled."),
         providerKeyFile,
     ) + providerModelOptions) {
         required("--label", "--file")

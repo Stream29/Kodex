@@ -15,13 +15,12 @@ import io.github.stream29.kodex.agentsession.readAgentCommits
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.compactionReceipt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
@@ -378,21 +377,7 @@ internal class CloudCliBackend(
     override suspend fun readCompactionStatus(agentId: AgentId, commandId: String): CliCompactionStatus {
         val storage = storage(agentId)
         val head = agent.getHead(agentId)
-        var end = head.headIndex
-        val types = setOf(CommitType.CompactionPoint, CommitType.IndexEventNoSteer)
-        while (end > 0L) {
-            val notes = storage.getLastCommitsIn(1L..end, types, 64, head.revertClock)
-            if (notes.isEmpty()) break
-            val receipt = notes.lastOrNull {
-                when (val commit = it.commit) {
-                    is CompactionPoint -> commit.commandId == commandId
-                    is IndexEvent.NoSteer.CompactionRejected -> commit.compaction.commandId == commandId
-                    else -> false
-                }
-            }
-            if (receipt != null) return CliCompactionStatus(receipt)
-            end = notes.first().commitIndex - 1L
-        }
+        storage.compactionReceipt(commandId, head).terminal?.let { return CliCompactionStatus(it) }
         // An absent command alone is not evidence of completion.
         return CliCompactionStatus(queued = turnStore.listRawControlsWithVersion(agentId).entries.any {
             val command = (it as? QueuedControlEntry.Valid)?.control
