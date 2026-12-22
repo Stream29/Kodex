@@ -168,7 +168,7 @@ internal class LauncherOptions(
                 } else {
                     false
                 }
-            } == true
+            } ?: false
         } else {
             false
         }
@@ -339,10 +339,10 @@ internal data class LauncherAuthMetadata(
     val hasDaemonSection: Boolean = false,
     val daemonEnvironmentId: String? = null,
     val daemonInsecureLoopbackUrl: String? = null,
-    val daemonAllowInsecureLoopback: Boolean? = null,
+    val daemonAllowInsecureLoopback: Boolean = false,
 ) {
     fun hasLoopbackConsentFor(canonicalHttpBaseUrl: String): Boolean =
-        daemonInsecureLoopbackUrl?.let { it == canonicalHttpBaseUrl } ?: (daemonAllowInsecureLoopback == true)
+        daemonInsecureLoopbackUrl?.let { it == canonicalHttpBaseUrl } ?: daemonAllowInsecureLoopback
 }
 
 /** Reads only the non-secret metadata fields the launcher needs, never credentials. */
@@ -355,7 +355,7 @@ internal fun decodeLauncherAuthMetadata(yaml: String): LauncherAuthMetadata {
     var seenEnvId = false
     var daemonInsecureLoopbackUrl: String? = null
     var seenInsecureLoopbackUrl = false
-    var daemonAllowInsecureLoopback: Boolean? = null
+    var daemonAllowInsecureLoopback = false
     var seenAllowInsecureLoopback = false
 
     var seenContent = false
