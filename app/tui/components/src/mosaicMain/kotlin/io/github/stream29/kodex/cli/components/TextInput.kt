@@ -115,25 +115,15 @@ public actual class TextInputLayout private constructor(
                     continuationLinePrefix = continuationLinePrefix,
                 )
             }
-            var cursorRow = visualLines.indexOfLast { line ->
+            val cursorRow = visualLines.indexOfLast { line ->
                 safeOffset in line.sourceStart..line.sourceEnd
             }.coerceAtLeast(0)
-            val cursorLineBeforeHardBreak = visualLines[cursorRow]
-            if (
-                softWrap &&
-                value.text.getOrNull(safeOffset) == '\n' &&
-                cursorLineBeforeHardBreak.contentWidth > 0 &&
-                cursorLineBeforeHardBreak.contentWidth >= cursorLineBeforeHardBreak.availableWidth &&
-                cursorRow < visualLines.lastIndex
-            ) {
-                cursorRow++
-            }
             val cursorLine = visualLines[cursorRow]
             val cursorInLine = safeOffset.coerceIn(cursorLine.sourceStart, cursorLine.sourceEnd)
             val cursorContentColumn = value.text
                 .substring(cursorLine.sourceStart, cursorInLine)
                 .terminalCellWidth()
-            val cursorColumn = cursorLine.prefixWidth + cursorContentColumn
+            val cursorColumn = (cursorLine.prefixWidth + cursorContentColumn).coerceIn(0, safeWidth - 1)
             return TextInputLayout(
                 visualLines = visualLines,
                 maximumVisibleRows = Int.MAX_VALUE,

@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.cli.components
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -53,6 +54,9 @@ public actual class TuiPopupMenuState actual constructor(
 
     /** `null` means this menu level has no open child menu. */
     internal var openSubmenuKey: Any? by mutableStateOf(null)
+        private set
+    internal var openSubmenuGeneration: Long by mutableStateOf(0L)
+        private set
     internal var viewport: TuiPopupMenuViewport by mutableStateOf(TuiPopupMenuViewport.Uninitialized)
     /** `null` means no explicit viewport scroll is pending. */
     internal var requestedFirstVisibleKey: Any? by mutableStateOf(null)
@@ -60,10 +64,26 @@ public actual class TuiPopupMenuState actual constructor(
     internal var pendingFocusRequest: TuiPopupMenuFocusRequest? by mutableStateOf(null)
 
     private val submenuAnchors = mutableMapOf<Any, TuiPopupAnchor>()
-    private val submenuStates = mutableMapOf<Any, TuiPopupMenuState>()
     private val focusRequesters = mutableMapOf<Any, FocusRequester>()
     private var previousEnabledKeys: List<Any> = emptyList()
     private var focusRequestId: Long = 0
+
+    internal fun openSubmenu(key: Any) {
+        focusedKey = key
+        pendingFocusRequest = null
+        if (openSubmenuKey != key) {
+            openSubmenuKey = key
+            openSubmenuGeneration++
+        }
+    }
+
+    internal fun closeSubmenu() {
+        if (openSubmenuKey != null) openSubmenuKey = null
+    }
+
+    internal fun clearPendingFocus() {
+        pendingFocusRequest = null
+    }
 
     /** @return `null` when [entries] contains no enabled item. */
     internal fun resolveFocusedKey(entries: List<TuiPopupMenuEntry>): Any? {
@@ -78,16 +98,37 @@ public actual class TuiPopupMenuState actual constructor(
     }
 
     /** @param resolvedFocusedKey `null` means [entries] contains no enabled item. */
-    internal fun reconcile(entries: List<TuiPopupMenuEntry>, resolvedFocusedKey: Any?) {
+    internal fun reconcile(
+        entries: List<TuiPopupMenuEntry>,
+        resolvedFocusedKey: Any?,
+        openSubmenuHasChildren: Boolean = true,
+    ) {
         val keys = entries.mapTo(mutableSetOf(), TuiPopupMenuEntry::key)
         focusedKey = resolvedFocusedKey
-        if (openSubmenuKey !in keys) openSubmenuKey = null
+        val activeOpenKey = openSubmenuKey
+        val hasValidOpenSubmenu = activeOpenKey != null &&
+            openSubmenuHasChildren &&
+            entries.any { entry ->
+                entry is TuiPopupMenuEntry.Item &&
+                    entry.enabled &&
+                    entry.submenu != null &&
+                    entry.key == activeOpenKey
+            }
+        if (!hasValidOpenSubmenu) closeSubmenu()
+        val pending = pendingFocusRequest
+        if (pending != null) {
+            when {
+                openSubmenuKey != null || resolvedFocusedKey == null -> pendingFocusRequest = null
+                pending.key != resolvedFocusedKey -> {
+                    pendingFocusRequest = TuiPopupMenuFocusRequest(++focusRequestId, resolvedFocusedKey)
+                }
+            }
+        }
         if (viewport.firstVisibleKey !in keys || viewport.lastVisibleKey !in keys) {
             viewport = TuiPopupMenuViewport.Uninitialized
         }
         if (requestedFirstVisibleKey !in keys) requestedFirstVisibleKey = null
         submenuAnchors.keys.retainAll(keys)
-        submenuStates.keys.retainAll(keys)
         focusRequesters.keys.retainAll(keys)
         previousEnabledKeys = entries
             .filterIsInstance<TuiPopupMenuEntry.Item>()
@@ -116,18 +157,21 @@ public actual class TuiPopupMenuState actual constructor(
             TuiPopupMenuFocusDirection.Last -> enabledItems.last()
         }
         focusedKey = target.key
-        openSubmenuKey = null
+        closeSubmenu()
         requestFocus(target.key)
     }
 
     internal fun scroll(entries: List<TuiPopupMenuEntry>, delta: Int) {
         if (entries.isEmpty() || delta == 0) return
+        if (delta > 0 && !viewport.canScrollForward) return
+        if (delta < 0 && !viewport.canScrollBackward) return
         val currentIndex = entries.indexOfFirst { it.key == viewport.firstVisibleKey }
             .takeIf { it >= 0 }
             ?: 0
         val targetIndex = (currentIndex + delta).coerceIn(0, entries.lastIndex)
         if (targetIndex == currentIndex) return
         requestedFirstVisibleKey = entries[targetIndex].key
+        closeSubmenu()
         val targetItem = if (delta > 0) {
             entries.drop(targetIndex).filterIsInstance<TuiPopupMenuEntry.Item>().firstOrNull { it.enabled }
         } else {
@@ -135,14 +179,16 @@ public actual class TuiPopupMenuState actual constructor(
         }
         if (targetItem != null) {
             focusedKey = targetItem.key
-            openSubmenuKey = null
             requestFocus(targetItem.key)
         }
     }
 
     internal fun requestFocus(key: Any) {
         val request = TuiPopupMenuFocusRequest(++focusRequestId, key)
-        pendingFocusRequest = if (focusRequesters[key]?.requestFocus() == true) null else request
+        pendingFocusRequest = request
+        if (focusRequesters[key]?.requestFocus() == true) {
+            focusSettled(request)
+        }
     }
 
     internal fun focusSettled(request: TuiPopupMenuFocusRequest) {
@@ -151,10 +197,6 @@ public actual class TuiPopupMenuState actual constructor(
 
     internal fun submenuAnchor(key: Any): TuiPopupAnchor =
         submenuAnchors.getOrPut(key) { TuiPopupAnchor() }
-
-    /** @param initialFocusedKey `null` lets the child derive focus from its declared items. */
-    internal fun submenuState(key: Any, initialFocusedKey: Any?): TuiPopupMenuState =
-        submenuStates.getOrPut(key) { TuiPopupMenuState(initialFocusedKey) }
 
     internal fun focusRequester(key: Any): FocusRequester =
         focusRequesters.getOrPut(key) { FocusRequester() }
@@ -267,8 +309,29 @@ private fun BoxScope.TuiPopupMenuLevel(
     val resolvedBackgroundColor = backgroundColor.takeOrElse {
         TuiTheme.colorScheme.surfaceContainer
     }
+    DisposableEffect(state) {
+        onDispose {
+            state.closeSubmenu()
+            state.clearPendingFocus()
+        }
+    }
     val focusedKey = state.resolveFocusedKey(entries)
-    state.reconcile(entries, focusedKey)
+    val openItem = entries
+        .filterIsInstance<TuiPopupMenuEntry.Item>()
+        .firstOrNull { item ->
+            item.enabled && item.key == state.openSubmenuKey && item.submenu != null
+        }
+    val submenu = openItem?.submenu
+    val childEntries = if (submenu != null) {
+        TuiPopupMenuScopeImpl().apply(submenu.content).entries.toList().also(::requireUniqueKeys)
+    } else {
+        emptyList()
+    }
+    state.reconcile(
+        entries = entries,
+        resolvedFocusedKey = focusedKey,
+        openSubmenuHasChildren = childEntries.isNotEmpty(),
+    )
     val latestDismissGroup = rememberUpdatedState(dismissGroup)
     val latestNavigateBack = rememberUpdatedState(navigateBack)
 
@@ -295,28 +358,21 @@ private fun BoxScope.TuiPopupMenuLevel(
         )
     }
 
-    val openItem = entries
-        .filterIsInstance<TuiPopupMenuEntry.Item>()
-        .firstOrNull { item ->
-            item.enabled && item.key == state.openSubmenuKey && item.submenu != null
-        }
-    val submenu = openItem?.submenu
-    if (openItem != null && submenu != null) {
+    if (openItem != null && submenu != null && childEntries.isNotEmpty()) {
         val parentKey = openItem.key
-        val childScope = TuiPopupMenuScopeImpl().apply(submenu.content)
-        val childEntries = childScope.entries.toList()
-        requireUniqueKeys(childEntries)
-        if (childEntries.isNotEmpty()) {
+        key(parentKey, state.openSubmenuGeneration) {
+            val childState = remember { TuiPopupMenuState(submenu.initialFocusedKey) }
             TuiPopupMenuLevel(
                 anchor = state.submenuAnchor(parentKey),
-                state = state.submenuState(parentKey, submenu.initialFocusedKey),
+                state = childState,
                 entries = childEntries,
                 positionProvider = submenu.positionProvider,
                 backgroundColor = submenu.backgroundColor,
                 modifier = submenu.modifier,
                 dismissGroup = { latestDismissGroup.value() },
                 navigateBack = {
-                    state.openSubmenuKey = null
+                    state.closeSubmenu()
+                    state.focusedKey = parentKey
                     state.requestFocus(parentKey)
                 },
             )
@@ -416,6 +472,8 @@ private fun TuiPopupMenuLayout(
             val topIndicator = placeables[0]
             val bottomIndicator = placeables[1]
             val itemPlaceables = placeables.drop(2)
+            val itemHeights = itemPlaceables.map { it.height }
+            val indicatorHeight = maxOf(topIndicator.height, bottomIndicator.height)
             val requestedFirstIndex = entries.indexOfFirst {
                 it.key == state.requestedFirstVisibleKey
             }.takeIf { it >= 0 }
@@ -427,27 +485,28 @@ private fun TuiPopupMenuLayout(
             var firstIndex = requestedFirstIndex ?: previousFirstIndex ?: 0
             var viewport = calculatePopupMenuViewport(
                 firstIndex = firstIndex,
-                itemHeights = itemPlaceables.map { it.height },
+                itemHeights = itemHeights,
                 maximumHeight = constraints.maxHeight,
-                indicatorHeight = maxOf(topIndicator.height, bottomIndicator.height),
+                indicatorHeight = indicatorHeight,
             )
+            firstIndex = viewport.firstIndex
             if (!honorRequestedViewport && focusedIndex >= 0) {
                 if (focusedIndex < viewport.firstIndex) {
                     firstIndex = focusedIndex
                     viewport = calculatePopupMenuViewport(
                         firstIndex = firstIndex,
-                        itemHeights = itemPlaceables.map { it.height },
+                        itemHeights = itemHeights,
                         maximumHeight = constraints.maxHeight,
-                        indicatorHeight = maxOf(topIndicator.height, bottomIndicator.height),
+                        indicatorHeight = indicatorHeight,
                     )
                 } else {
                     while (focusedIndex > viewport.lastIndex && firstIndex < focusedIndex) {
                         firstIndex++
                         viewport = calculatePopupMenuViewport(
                             firstIndex = firstIndex,
-                            itemHeights = itemPlaceables.map { it.height },
+                            itemHeights = itemHeights,
                             maximumHeight = constraints.maxHeight,
-                            indicatorHeight = maxOf(topIndicator.height, bottomIndicator.height),
+                            indicatorHeight = indicatorHeight,
                         )
                     }
                 }
@@ -511,11 +570,13 @@ private fun TuiPopupMenuItemContent(
     navigateBack: (() -> Unit)?,
 ) {
     val focusRequester = state.focusRequester(entry.key)
+    val enabled = visible && entry.enabled
     val focusRequest = state.pendingFocusRequest
-    if (visible && focusRequest?.key == entry.key) {
+    if (enabled && focusRequest?.key == entry.key) {
         LaunchedEffect(focusRequest.id, entry.key) {
             withFrameNanos { }
-            if (focusRequester.requestFocus()) state.focusSettled(focusRequest)
+            focusRequester.requestFocus()
+            state.focusSettled(focusRequest)
         }
     }
     val submenuAnchor = entry.submenu?.let { state.submenuAnchor(entry.key) }
@@ -524,7 +585,6 @@ private fun TuiPopupMenuItemContent(
     } else {
         Modifier.tuiPopupAnchor(submenuAnchor)
     }
-    val enabled = visible && entry.enabled
 
     TuiPressable(
         onClick = {
@@ -532,8 +592,7 @@ private fun TuiPopupMenuItemContent(
                 if (entry.dismissOnClick) dismissGroup()
                 entry.onClick()
             } else {
-                state.focusedKey = entry.key
-                state.openSubmenuKey = entry.key
+                state.openSubmenu(entry.key)
             }
         },
         enabled = enabled,
@@ -542,12 +601,13 @@ private fun TuiPopupMenuItemContent(
         modifier = entry.modifier
             .then(anchorModifier)
             .onFocusChanged { focusState ->
-                val pendingKey = state.pendingFocusRequest?.key
+                val pending = state.pendingFocusRequest
                 if (
                     focusState == FocusState.Active &&
-                    (pendingKey == null || pendingKey == entry.key)
+                    (pending == null || pending.key == entry.key)
                 ) {
                     state.focusedKey = entry.key
+                    if (pending != null) state.focusSettled(pending)
                 }
             },
         onKeyEvent = { event ->
@@ -585,7 +645,7 @@ private fun TuiPopupMenuItemContent(
                 }
 
                 event.hasNoModifiers() && event.key == "ArrowRight" && entry.submenu != null -> {
-                    state.openSubmenuKey = entry.key
+                    state.openSubmenu(entry.key)
                     true
                 }
 
@@ -657,15 +717,25 @@ private fun calculatePopupMenuViewport(
     indicatorHeight: Int,
 ): TuiPopupMenuMeasuredViewport {
     if (itemHeights.isEmpty() || maximumHeight <= 0) return TuiPopupMenuMeasuredViewport.Empty
-    val normalizedFirst = firstIndex.coerceIn(0, itemHeights.lastIndex)
-    var showTop = normalizedFirst > 0 && indicatorHeight < maximumHeight
+    val totalHeight = itemHeights.sum()
+    if (totalHeight <= maximumHeight) {
+        return TuiPopupMenuMeasuredViewport(
+            firstIndex = 0,
+            lastIndex = itemHeights.lastIndex,
+            showTopIndicator = false,
+            showBottomIndicator = false,
+            height = totalHeight,
+        )
+    }
+    var resolvedFirst = firstIndex.coerceIn(0, itemHeights.lastIndex)
+    var showTop = resolvedFirst > 0 && indicatorHeight < maximumHeight
     var usedHeight = if (showTop) indicatorHeight else 0
-    var lastIndex = normalizedFirst - 1
+    var lastIndex = resolvedFirst - 1
     while (lastIndex < itemHeights.lastIndex) {
         val nextIndex = lastIndex + 1
         val nextHeight = itemHeights[nextIndex]
-        if (lastIndex >= normalizedFirst && usedHeight + nextHeight > maximumHeight) break
-        if (lastIndex < normalizedFirst && usedHeight + nextHeight > maximumHeight) {
+        if (lastIndex >= resolvedFirst && usedHeight + nextHeight > maximumHeight) break
+        if (lastIndex < resolvedFirst && usedHeight + nextHeight > maximumHeight) {
             showTop = false
             usedHeight = 0
         }
@@ -673,15 +743,25 @@ private fun calculatePopupMenuViewport(
         usedHeight += nextHeight
         lastIndex = nextIndex
     }
-    if (lastIndex < normalizedFirst) {
+    if (lastIndex < resolvedFirst) {
         return TuiPopupMenuMeasuredViewport.Empty
+    }
+    if (
+        lastIndex == itemHeights.lastIndex &&
+        resolvedFirst > 0 &&
+        (showTop || indicatorHeight >= maximumHeight)
+    ) {
+        while (resolvedFirst > 1 && usedHeight + itemHeights[resolvedFirst - 1] <= maximumHeight) {
+            resolvedFirst--
+            usedHeight += itemHeights[resolvedFirst]
+        }
     }
 
     var showBottom = lastIndex < itemHeights.lastIndex && indicatorHeight < maximumHeight
     while (
         showBottom &&
         usedHeight + indicatorHeight > maximumHeight &&
-        lastIndex > normalizedFirst
+        lastIndex > resolvedFirst
     ) {
         usedHeight -= itemHeights[lastIndex]
         lastIndex--
@@ -689,7 +769,7 @@ private fun calculatePopupMenuViewport(
     if (showBottom && usedHeight + indicatorHeight > maximumHeight) showBottom = false
     val height = usedHeight + if (showBottom) indicatorHeight else 0
     return TuiPopupMenuMeasuredViewport(
-        firstIndex = normalizedFirst,
+        firstIndex = resolvedFirst,
         lastIndex = lastIndex,
         showTopIndicator = showTop,
         showBottomIndicator = showBottom,
@@ -706,8 +786,8 @@ private fun TuiPopupMenuMeasuredViewport.toState(
         firstVisibleKey = entries[firstIndex].key,
         lastVisibleKey = entries[lastIndex].key,
         visibleIndices = firstIndex..lastIndex,
-        canScrollBackward = showTopIndicator,
-        canScrollForward = showBottomIndicator,
+        canScrollBackward = firstIndex > 0,
+        canScrollForward = lastIndex < entries.lastIndex,
     )
 }
 

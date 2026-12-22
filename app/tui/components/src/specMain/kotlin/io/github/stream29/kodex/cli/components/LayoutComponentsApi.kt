@@ -41,6 +41,21 @@ public expect fun EllipsizedTextWithTrailingContent(
 ): Unit
 
 /**
+ * Places [leading] alongside [trailing] items separated by a one-cell horizontal gap when the
+ * single-line width fits the available width constraint or when width is unbounded.
+ *
+ * When a bounded width constraint is exceeded, [leading] stays on top and [trailing] items wrap
+ * greedily into left-aligned rows beneath it with a one-cell horizontal gap between items on the
+ * same row. Placed content is clipped to the layout bounds.
+ */
+@Composable
+public expect fun LeadingWithWrappingTrailingRow(
+    leading: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+    trailing: @Composable () -> Unit,
+): Unit
+
+/**
  * Measures content eagerly and exposes a horizontally scrollable terminal-cell viewport.
  *
  * The horizontal axis must have a finite maximum width. Wheel input moves by terminal columns and

@@ -7,7 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
-public actual fun TextInputEdit.applyTo(value: TextInputValue): TextInputValue = when (this) {
+private fun TextInputEdit.applyTo(value: TextInputValue): TextInputValue = when (this) {
     is TextInputEdit.Insert -> value.replaceRange(value.cursorOffset, value.cursorOffset, text)
     TextInputEdit.DeleteBeforeCursor -> {
         val start = value.text.previousScalar(value.cursorOffset)
@@ -23,13 +23,6 @@ public actual fun TextInputEdit.applyTo(value: TextInputValue): TextInputValue =
         val start = value.text.previousWordGroupStart(value.cursorOffset)
         if (start == value.cursorOffset) value else value.replaceRange(start, value.cursorOffset, "")
     }
-
-    TextInputEdit.MoveCursorLeft ->
-        value.withCursor(value.text.previousScalar(value.cursorOffset))
-    TextInputEdit.MoveCursorRight ->
-        value.withCursor(value.text.nextScalar(value.cursorOffset))
-    TextInputEdit.MoveCursorToStart -> value.withCursor(0)
-    TextInputEdit.MoveCursorToEnd -> value.withCursor(value.text.length)
 }
 
 @Stable
@@ -51,21 +44,10 @@ public actual class TextInputState actual constructor(initialValue: TextInputVal
     public actual fun edit(edit: TextInputEdit): Boolean {
         val before = value
         val updated = edit.applyTo(before).withScalarBoundaries()
-        val movement = edit is TextInputEdit.MoveCursorLeft ||
-            edit is TextInputEdit.MoveCursorRight ||
-            edit is TextInputEdit.MoveCursorToStart ||
-            edit is TextInputEdit.MoveCursorToEnd
-        if (updated == before) {
-            if (movement) breakHistoryGroup()
-            return false
-        }
+        if (updated == before) return false
 
-        if (updated.text != before.text) {
-            recordTextChange(before, updated, edit.historyGroup())
-            redoHistory.clear()
-        } else {
-            breakHistoryGroup()
-        }
+        recordTextChange(before, updated, edit.historyGroup())
+        redoHistory.clear()
         value = updated
         preferredColumn = null
         followCursor = true
@@ -251,13 +233,7 @@ private fun TextInputEdit.historyGroup(): HistoryGroup? = when (this) {
 
     TextInputEdit.DeleteBeforeCursor -> HistoryGroup.DeleteBackward
     TextInputEdit.DeleteAtCursor -> HistoryGroup.DeleteForward
-
-    TextInputEdit.DeletePreviousWord,
-    TextInputEdit.MoveCursorLeft,
-    TextInputEdit.MoveCursorRight,
-    TextInputEdit.MoveCursorToStart,
-    TextInputEdit.MoveCursorToEnd,
-        -> null
+    TextInputEdit.DeletePreviousWord -> null
 }
 
 private fun TextInputValue.replaceRange(start: Int, end: Int, replacement: String): TextInputValue {
@@ -268,8 +244,6 @@ private fun TextInputValue.replaceRange(start: Int, end: Int, replacement: Strin
         cursorOffset = updatedCursor,
     )
 }
-
-private fun TextInputValue.withCursor(offset: Int): TextInputValue = copy(cursorOffset = offset)
 
 private fun TextInputValue.withScalarBoundaries(): TextInputValue {
     val cursor = text.coerceToScalarBoundary(cursorOffset)

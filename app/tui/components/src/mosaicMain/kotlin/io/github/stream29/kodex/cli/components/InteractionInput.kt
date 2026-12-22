@@ -71,6 +71,7 @@ public actual fun InteractionFreeForm(
         ).withViewportRows(1),
         focusRequester = focusRequester,
         enabled = enabled,
+        multiline = false,
         onValueChanged = { value -> onValueChanged(value.text) },
         onKeyEvent = { event ->
             if (

@@ -45,5 +45,3 @@ public actual fun Modifier.scrollable(
         true
     }
 }
-
-private const val DefaultWheelScrollLines: Int = 3

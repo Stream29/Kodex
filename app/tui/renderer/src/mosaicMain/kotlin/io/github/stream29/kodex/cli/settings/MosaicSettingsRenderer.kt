@@ -25,6 +25,7 @@ import io.github.stream29.kodex.app.ui.UiTextInput
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.components.EllipsizedText
 import io.github.stream29.kodex.cli.components.EllipsizedTextWithTrailingContent
+import io.github.stream29.kodex.cli.components.LeadingWithWrappingTrailingRow
 import io.github.stream29.kodex.cli.components.TuiCheckbox
 import io.github.stream29.kodex.cli.components.TuiDropdownMenu
 import io.github.stream29.kodex.cli.components.TuiDropdownState
@@ -461,81 +462,6 @@ internal fun SettingsRoleActionButton(
             autoFocus = autoFocus,
             onClick = onClick,
         )
-    }
-}
-
-@Composable
-private fun LeadingWithWrappingTrailingRow(
-    modifier: Modifier,
-    leading: @Composable () -> Unit,
-    trailing: @Composable () -> Unit,
-) {
-    Layout(
-        content = {
-            leading()
-            trailing()
-        },
-        modifier = modifier.clipToBounds(),
-        debugInfo = { "LeadingWithWrappingTrailingRow" },
-    ) { measurables, constraints ->
-        val maxWidth = if (constraints.hasBoundedWidth) constraints.maxWidth.coerceAtLeast(1) else Constraints.Infinity
-        val childConstraints = Constraints(minWidth = 0, maxWidth = maxWidth, minHeight = 0, maxHeight = Constraints.Infinity)
-        val leadingPlaceable = measurables.first().measure(childConstraints)
-        val trailingPlaceables = measurables.drop(1).map { it.measure(childConstraints) }
-        if (trailingPlaceables.isEmpty()) {
-            val width = constraints.constrainWidth(if (constraints.hasBoundedWidth) maxWidth else leadingPlaceable.width)
-            val height = constraints.constrainHeight(leadingPlaceable.height)
-            return@Layout layout(width, height) { leadingPlaceable.place(0, 0) }
-        }
-        val trailingSingleLineWidth = trailingPlaceables.sumOf(Placeable::width) + (trailingPlaceables.size - 1)
-        val singleLineWidth = leadingPlaceable.width + 1 + trailingSingleLineWidth
-        if (!constraints.hasBoundedWidth || singleLineWidth <= maxWidth) {
-            val width = constraints.constrainWidth(if (constraints.hasBoundedWidth) maxWidth else singleLineWidth)
-            val height = constraints.constrainHeight(
-                maxOf(leadingPlaceable.height, trailingPlaceables.maxOf(Placeable::height)),
-            )
-            layout(width, height) {
-                leadingPlaceable.place(0, 0)
-                var x = leadingPlaceable.width + 1
-                trailingPlaceables.forEach { placeable ->
-                    placeable.place(x, 0)
-                    x += placeable.width + 1
-                }
-            }
-        } else {
-            val rows = mutableListOf<MutableList<Placeable>>()
-            val rowWidths = mutableListOf<Int>()
-            for (placeable in trailingPlaceables) {
-                val currentRow = rows.lastOrNull()
-                val currentWidth = rowWidths.lastOrNull() ?: 0
-                val candidateWidth = if (currentRow == null) placeable.width else currentWidth + 1 + placeable.width
-                if (currentRow != null && candidateWidth > maxWidth) {
-                    rows.add(mutableListOf(placeable))
-                    rowWidths.add(placeable.width)
-                } else if (currentRow == null) {
-                    rows.add(mutableListOf(placeable))
-                    rowWidths.add(placeable.width)
-                } else {
-                    currentRow.add(placeable)
-                    rowWidths[rowWidths.lastIndex] = candidateWidth
-                }
-            }
-            val rowHeights = rows.map { row -> row.maxOfOrNull(Placeable::height) ?: 0 }
-            val totalHeight = constraints.constrainHeight(leadingPlaceable.height + rowHeights.sum())
-            val width = constraints.constrainWidth(maxWidth)
-            layout(width, totalHeight) {
-                leadingPlaceable.place(0, 0)
-                var y = leadingPlaceable.height
-                rows.forEachIndexed { rowIndex, row ->
-                    var x = 0
-                    row.forEach { placeable ->
-                        placeable.place(x, y)
-                        x += placeable.width + 1
-                    }
-                    y += rowHeights[rowIndex]
-                }
-            }
-        }
     }
 }
 

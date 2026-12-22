@@ -21,7 +21,7 @@ public data class TextInputValue(
     }
 }
 
-/** A single text-input mutation or compatibility cursor movement. */
+/** A single text-input mutation. */
 public sealed interface TextInputEdit {
     /**
      * Inserts [text] at the current cursor.
@@ -39,14 +39,6 @@ public sealed interface TextInputEdit {
     public data object DeleteAtCursor : TextInputEdit
 
     public data object DeletePreviousWord : TextInputEdit
-
-    public data object MoveCursorLeft : TextInputEdit
-
-    public data object MoveCursorRight : TextInputEdit
-
-    public data object MoveCursorToStart : TextInputEdit
-
-    public data object MoveCursorToEnd : TextInputEdit
 }
 
 /** Cursor movements supported by [TextInputState.moveCursor]. */
@@ -60,9 +52,6 @@ public enum class TextInputMovement {
     DocumentStart,
     DocumentEnd,
 }
-
-/** Applies this edit to [value] using Unicode-scalar cursor semantics. */
-public expect fun TextInputEdit.applyTo(value: TextInputValue): TextInputValue
 
 /**
  * Mutable, composition-observable state for a terminal text input.
@@ -78,7 +67,7 @@ public expect class TextInputState(initialValue: TextInputValue = TextInputValue
     public var scrollOffset: Int
         private set
 
-    /** Applies [edit] and returns whether it changed the text or cursor. */
+    /** Applies [edit] and returns whether it changed the text. */
     public fun edit(edit: TextInputEdit): Boolean
 
     /**

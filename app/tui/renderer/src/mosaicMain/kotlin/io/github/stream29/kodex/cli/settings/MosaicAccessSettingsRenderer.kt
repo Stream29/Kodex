@@ -66,6 +66,7 @@ internal fun MosaicPasswordField(
                         focusRequester = focus,
                         autoFocus = autoFocus,
                         readOnly = readOnly,
+                        multiline = false,
                         onValueChanged = { onChange(it.text) },
                     )
                     LaunchedEffect(autoFocus, focus) {

@@ -2,25 +2,22 @@ package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
-import com.jakewharton.mosaic.layout.Placeable
 import com.jakewharton.mosaic.layout.background
-import com.jakewharton.mosaic.layout.clipToBounds
 import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.modifier.Modifier
-import com.jakewharton.mosaic.ui.Alignment
 import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.Column
-import com.jakewharton.mosaic.ui.Layout
 import com.jakewharton.mosaic.ui.RowScope
 import com.jakewharton.mosaic.ui.Spacer
 import com.jakewharton.mosaic.ui.SubcomposeLayout
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
 import com.jakewharton.mosaic.ui.UnderlineStyle
-import com.jakewharton.mosaic.ui.unit.Constraints
 import com.jakewharton.mosaic.ui.unit.constrainHeight
 import com.jakewharton.mosaic.ui.unit.constrainWidth
+import io.github.stream29.kodex.cli.components.LeadingWithWrappingTrailingRow
+import io.github.stream29.kodex.cli.components.NoOpRowScope
 import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.components.TuiCheckbox
 import io.github.stream29.kodex.cli.components.TuiDropdownState
@@ -81,78 +78,17 @@ public actual fun SettingsItem(
     val labelColor = if (enabled) SettingsForeground else SettingsSupportingForeground
     val labelStyle = SettingsItemTextStyle
     Column(modifier = modifier.fillMaxWidth().background(SettingsFieldBackground)) {
-        Layout(
-            content = {
+        LeadingWithWrappingTrailingRow(
+            leading = {
                 SettingsSingleLineHeaderText(
                     value = label,
                     color = labelColor,
                     textStyle = labelStyle,
                 )
-                SettingsItemRowScope.trailing()
             },
-            modifier = Modifier.fillMaxWidth().clipToBounds(),
-            debugInfo = { "SettingsItem" },
-        ) { measurables, constraints ->
-            val maxWidth = if (constraints.hasBoundedWidth) constraints.maxWidth.coerceAtLeast(1) else Constraints.Infinity
-            val childConstraints = Constraints(minWidth = 0, maxWidth = maxWidth, minHeight = 0, maxHeight = Constraints.Infinity)
-            val labelPlaceable = measurables.first().measure(childConstraints)
-            val trailingPlaceables = measurables.drop(1).map { it.measure(childConstraints) }
-            if (trailingPlaceables.isEmpty()) {
-                val width = constraints.constrainWidth(if (constraints.hasBoundedWidth) maxWidth else labelPlaceable.width)
-                val height = constraints.constrainHeight(labelPlaceable.height)
-                return@Layout layout(width, height) { labelPlaceable.place(0, 0) }
-            }
-            val trailingSingleLineWidth = trailingPlaceables.sumOf(Placeable::width) + (trailingPlaceables.size - 1)
-            val singleLineWidth = labelPlaceable.width + 1 + trailingSingleLineWidth
-            val fitsSingleLine = !constraints.hasBoundedWidth || singleLineWidth <= maxWidth
-            if (fitsSingleLine) {
-                val width = constraints.constrainWidth(if (constraints.hasBoundedWidth) maxWidth else singleLineWidth)
-                val height = constraints.constrainHeight(
-                    maxOf(labelPlaceable.height, trailingPlaceables.maxOf(Placeable::height)),
-                )
-                layout(width, height) {
-                    labelPlaceable.place(0, 0)
-                    var x = labelPlaceable.width + 1
-                    trailingPlaceables.forEach { placeable ->
-                        placeable.place(x, 0)
-                        x += placeable.width + 1
-                    }
-                }
-            } else {
-                val rows = mutableListOf<MutableList<Placeable>>()
-                val rowWidths = mutableListOf<Int>()
-                for (placeable in trailingPlaceables) {
-                    val currentRow = rows.lastOrNull()
-                    val currentWidth = rowWidths.lastOrNull() ?: 0
-                    val candidateWidth = if (currentRow == null) placeable.width else currentWidth + 1 + placeable.width
-                    if (currentRow != null && candidateWidth > maxWidth) {
-                        rows.add(mutableListOf(placeable))
-                        rowWidths.add(placeable.width)
-                    } else if (currentRow == null) {
-                        rows.add(mutableListOf(placeable))
-                        rowWidths.add(placeable.width)
-                    } else {
-                        currentRow.add(placeable)
-                        rowWidths[rowWidths.lastIndex] = candidateWidth
-                    }
-                }
-                val rowHeights = rows.map { row -> row.maxOfOrNull(Placeable::height) ?: 0 }
-                val totalHeight = constraints.constrainHeight(labelPlaceable.height + rowHeights.sum())
-                val width = constraints.constrainWidth(maxWidth)
-                layout(width, totalHeight) {
-                    labelPlaceable.place(0, 0)
-                    var y = labelPlaceable.height
-                    rows.forEachIndexed { rowIndex, row ->
-                        var x = 0
-                        row.forEach { placeable ->
-                            placeable.place(x, y)
-                            x += placeable.width + 1
-                        }
-                        y += rowHeights[rowIndex]
-                    }
-                }
-            }
-        }
+            modifier = Modifier.fillMaxWidth(),
+            trailing = { NoOpRowScope.trailing() },
+        )
         supportingText?.let { text ->
             SettingsWrappedSupportingText(text = text)
         }
@@ -383,11 +319,6 @@ private fun SettingsWrappedSupportingText(text: String) {
             placeable.place(0, 0)
         }
     }
-}
-
-private object SettingsItemRowScope : RowScope {
-    override fun Modifier.weight(weight: Float, fill: Boolean): Modifier = this
-    override fun Modifier.align(alignment: Alignment.Vertical): Modifier = this
 }
 
 @Composable
