@@ -551,6 +551,14 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
         cliJson(ToolRoutingSettings.serializer(), finalRouting)
     }
 
+    command(CliCommandId.ProviderModelsList) { args ->
+        args.operands(1)
+        val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
+        val entry = backend.getProviderCatalogs().firstOrNull { it.provider.id == providerId }
+            ?: rejectBusiness(BusinessErrorCode.CREDENTIAL_NOT_FOUND)
+        cliJson(ProviderCatalogEntry.serializer(), entry)
+    }
+
     command(CliCommandId.ProviderModelsRefresh) { args ->
         args.operands(1)
         val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }

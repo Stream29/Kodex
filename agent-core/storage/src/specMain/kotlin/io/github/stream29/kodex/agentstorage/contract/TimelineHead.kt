@@ -12,6 +12,7 @@ public data class TimelineHead(
     init { require(headIndex >= 0L) }
 }
 
+@Serializable
 public data class MainTrackFrontier(
     public val revertClock: RevertClock,
     public val turnClock: TurnClock,

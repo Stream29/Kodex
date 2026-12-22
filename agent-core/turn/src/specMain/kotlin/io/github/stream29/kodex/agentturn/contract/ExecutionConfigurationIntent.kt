@@ -85,12 +85,28 @@ public sealed interface ExecutionConfigurationIntent {
             )
         }
 
-        /** Changes only the Gemini model on the current native binding at dequeue. */
+        /** Changes only the specified Gemini fields on the current native binding at dequeue. */
         @Serializable
         @SerialName("patch_gemini")
         public data class GeminiPatch(
-            public val model: OpenAiModelId,
-        ) : RunnerPatch
+            public val model: OpenAiModelId? = null,
+            @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+            public val reasoningEffort: GeminiReasoningEffortChange? = null,
+        ) : RunnerPatch {
+            init {
+                require(model != null || reasoningEffort != null) { "Empty Gemini patch." }
+            }
+
+            public fun applyTo(current: AgentRunnerSettings.Gemini): AgentRunnerSettings.Gemini {
+                val config = current.providerConfig
+                val effort = when (val change = reasoningEffort) {
+                    null -> config.reasoningEffort
+                    GeminiReasoningEffortChange.Clear -> null
+                    is GeminiReasoningEffortChange.Set -> change.value
+                }
+                return current.copy(providerConfig = config.copy(model = model ?: config.model, reasoningEffort = effort))
+            }
+        }
 
         /** A null map value removes that option override. Unlisted keys are unchanged. */
         @Serializable
@@ -113,6 +129,17 @@ public sealed interface ExecutionConfigurationIntent {
             }
         }
     }
+}
+
+@Serializable
+public sealed interface GeminiReasoningEffortChange {
+    @Serializable
+    @SerialName("set")
+    public data class Set(public val value: ReasoningEffort) : GeminiReasoningEffortChange
+
+    @Serializable
+    @SerialName("clear")
+    public data object Clear : GeminiReasoningEffortChange
 }
 
 /** A path on the selected daemon; an omitted environment uses the workspace at dequeue. */
@@ -188,6 +215,8 @@ public sealed interface ExecutionRunnerTarget : ExecutionRunnerChange {
     public data class Gemini(
         public val providerId: String,
         public val model: OpenAiModelId,
+        @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+        public val reasoningEffort: ReasoningEffort? = null,
     ) : ExecutionRunnerTarget
 
     @Serializable

@@ -132,12 +132,12 @@ private val shellName = operand("NAME")
 private val legacySession = opt("session", "ID", "Removed; use --agent <root-agent-id> instead.").copy(hidden = true)
 private val spawn = listOf(
     opt("cwd", "ENV:DIR", "Initial workspace <env_name>:<path> or path on the inherited/default environment."),
-    opt("provider", "ID", "Select a specific LLM provider ID for a built-in Responses session."),
+    opt("provider", "ID", "Select a Responses or Gemini Interactions provider."),
     opt("acp-client", "ID", "Select an ACP client profile ID."),
     opt("acp-config", "KEY=VALUE", "Override an ACP config option (repeatable).", repeat = true),
-    opt("model", "MODEL", "Override the initial model."),
-    opt("reasoning-effort", "EFFORT", "Override the initial reasoning effort."),
-    opt("service-tier", "TIER", "Override the initial service tier."),
+    opt("model", "MODEL", "Select a model by exact slug. Gemini uses Hydrogen only when no model is inherited or specified and Hydrogen is listed."),
+    opt("reasoning-effort", "EFFORT", "Set reasoning effort. Gemini: see provider models list ID for supported levels. Use default for the server default; omission inherits only for the same provider and model."),
+    opt("service-tier", "TIER", "Set the service tier (Responses only)."),
 )
 private val scheduleTrigger = listOf(
     opt("delay-seconds", "SECONDS", "One-shot delay in positive seconds."),
@@ -253,23 +253,24 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         required("--agent", "--name")
         validateAgentName()
     },
-    CliLeaf(AgentStatus, "Read Agent status or look up a manual compaction by command ID.", listOf(
+    CliLeaf(AgentStatus, "Read Agent status or look up a manual compaction by command ID. Remaining tokens measure distance to compaction; the percentage uses the current effective window.", listOf(
         agent, opt("compact-command", "ID", "Read only this compaction result. Unknown does not mean failed; do not resubmit."),
     )),
-    CliLeaf(AgentConfigGet, "Read the current execution workspace and runner configuration.", listOf(agentOrCaller)),
+    CliLeaf(AgentConfigGet, "Read the current execution workspace and runner configuration. A null Gemini reasoning_effort uses the server default.", listOf(agentOrCaller)),
     CliLeaf(
         AgentConfigSet,
         "Validate and queue an execution configuration change.",
         listOf(agentOrCaller) +
-            spawn.filterNot { it.name == "--cwd" } + resumeChoice +
+            spawn.filterNot { it.name == "--cwd" || it.name == "--reasoning-effort" } + resumeChoice +
+            opt("reasoning-effort", "EFFORT", "Gemini: use a listed level or default to clear. With --provider (even the same ID), omission selects the server default. Without --provider, omission keeps the current level even on a model change.") +
             opt("cwd", "ENV:DIR", "Set <env_name>:<path>, or resolve a path against the Agent's workspace when the change runs.") +
             opt("unset-acp-config", "KEY", "Remove an ACP config override (repeatable).", repeat = true),
-        epilog = "When targeting an active turn (including omitting --agent on the calling Agent), the change preempts the current turn at the next safepoint and starts a new ACP session if --cwd or runner changes. Use --resume true if the Agent must continue working or send a reply; use --resume false only to stop immediately after applying the change. Switch early before long work when changing --cwd.",
+        epilog = "Accepted means queued, not applied. Check agent config get. Gemini --provider selects a complete target; without it, only supplied fields change on the latest Gemini configuration. An incompatible retained level is rejected; set a supported level or default. Changes preempt active work at a safepoint and start a new ACP session if the workspace or runner changes. Use --resume true to continue work or reply. An unchanged Gemini configuration with --resume false does not interrupt ongoing work.",
     ) {
         val responses = listOf("--provider", "--model", "--reasoning-effort", "--service-tier").any(::flag)
         val acp = listOf("--acp-client", "--acp-config", "--unset-acp-config").any(::flag)
         requireSyntax(option("--resume") in listOf("true", "false")) { "Specify --resume true or --resume false." }
-        requireSyntax(!responses || !acp) { "Responses and ACP options are mutually exclusive." }
+        requireSyntax(!responses || !acp) { "Provider and model options cannot be used with ACP options." }
         requireSyntax(flag("--cwd") || responses || acp) { "Provide at least one execution configuration change." }
     },
     CliLeaf(AgentCommit, "Record a progress note. Example: -m 'Done'", listOf(
@@ -449,7 +450,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         required("--label", "--file")
         nonBlank("--base-url")
     },
-    CliLeaf(ProviderAddGeminiInteractions, "Create an official Gemini Interactions Provider using a Google API key from a Daemon file.", listOf(
+    CliLeaf(ProviderAddGeminiInteractions, "Create a Gemini Interactions Provider using a Google API key from a Daemon file. Only the fixed Google endpoint is supported, not Vertex AI or proxies.", listOf(
         opt("label", "LABEL", "Unique Provider label."),
         opt("store", "true|false", "Whether Google stores Gemini interactions (default true)."),
         providerKeyFile,
@@ -473,12 +474,13 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         exclusive("--model-override", "--model-override-json", "--clear-model-overrides")
     },
     CliLeaf(ProviderDelete, "Delete a stored Provider and reconcile settings references.", operands = providerId),
-    CliLeaf(ProviderTest, "Test connectivity and /models availability for a configured Provider.", operands = providerId),
+    CliLeaf(ProviderTest, "Test model list connectivity. Gemini triggers or joins a full catalog refresh, sharing its cache and cooldown. Only a successful refresh exits 0, even with zero compatible models. Check catalogOutcome; this does not verify inference access.", operands = providerId),
     CliLeaf(ProviderRouting, "Inspect or update global Tool Routing bindings (Web Search and Image Generation providers).", listOf(
         opt("web-search", "ID|none", "Set Web Search provider ID, or 'none' to disable."),
         opt("image", "ID|none", "Set Image Generation provider ID, or 'none' to disable."),
     )),
-    CliLeaf(ProviderModelsRefresh, "Refresh the cached model catalog for a specific Provider.", operands = providerId),
+    CliLeaf(ProviderModelsList, "Read the cached catalog without refreshing. Includes the masked provider, override rules, base models before overrides and catalog status. Gemini lists verified compatible models with supported and default reasoning levels. Zero means no verified matches in this version.", operands = providerId),
+    CliLeaf(ProviderModelsRefresh, "Refresh the cached model catalog. Inspect the outcome even on exit 0. Gemini counts verified compatible models only; a successful empty list replaces the cache.", operands = providerId),
     CliLeaf(ProviderLogin, "Add a new ChatGPT OAuth Provider or re-login an existing one via Device Code Flow.", listOf(
         opt("label", "LABEL", "Optional unique label for a newly created ChatGPT OAuth Provider."),
         opt("relogin", "ID", "Re-authenticate an existing ChatGPT OAuth Provider ID instead of creating a new entry."),
@@ -661,7 +663,7 @@ private fun CliArguments.validateSpawnOptions() {
     validateAgentName()
     val responses = listOf("--provider", "--model", "--reasoning-effort", "--service-tier").any(::flag)
     val acp = flag("--acp-client") || flag("--acp-config")
-    requireSyntax(!(responses && acp)) { "Responses and ACP options are mutually exclusive." }
+    requireSyntax(!(responses && acp)) { "Provider and model options cannot be used with ACP options." }
     listOf("--cwd", "--provider", "--model", "--reasoning-effort", "--service-tier", "--acp-client").forEach { nonBlank(it) }
     values("--acp-config").forEach { value ->
         requireSyntax(value.contains('=') && value.substringBefore('=').isNotBlank()) { "--acp-config requires KEY=VALUE." }

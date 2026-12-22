@@ -13,6 +13,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.app.settings.contract.resolveModel
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.cli.contract.CliCommandId
@@ -197,6 +199,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
                     val config = runner.providerConfig
                     put("provider_id", config.providerId)
                     put("model", CliJson.encodeToJsonElement(OpenAiModelId.serializer(), config.model))
+                    put("reasoning_effort", config.reasoningEffort?.wireName)
                 })
                 is AgentRunnerSettings.Acp -> put("acp", buildJsonObject {
                     put("client_config_id", runner.providerConfig.clientConfigId)
@@ -439,7 +442,14 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
     val providerId = responses?.providerId ?: gemini?.providerId
     val model = responses?.model ?: gemini?.model
     val contextWindow = if (providerId != null && model != null) {
-        val modelInfo = backend.getProviderCatalogs().firstOrNull { it.provider.id == providerId }?.resolveModel(model)
+        val entry = backend.getProviderCatalogs().firstOrNull { it.provider.id == providerId }
+        val modelInfo = when {
+            entry == null -> null
+            gemini == null -> entry.resolveModel(model)
+            entry.provider.protocol != ProviderProtocol.GeminiInteractions ||
+                ProviderCapability.Llm !in entry.provider.capabilities -> null
+            else -> exactModelOrNull(entry.baseModels, model, entry.provider.modelOverrides)
+        }
         val effective = modelInfo?.effectiveContextWindow()
         if (effective != null && effective > 0L) {
             val used = snapshot.tokenMeta?.totalTokens
@@ -464,7 +474,7 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
         providerId = providerId,
         clientConfigId = acp?.clientConfigId,
         model = model,
-        reasoningEffort = responses?.reasoningEffort,
+        reasoningEffort = responses?.reasoningEffort ?: gemini?.reasoningEffort,
         serviceTier = responses?.serviceTier,
         state = snapshot.state,
         turnClock = snapshot.turnClock,

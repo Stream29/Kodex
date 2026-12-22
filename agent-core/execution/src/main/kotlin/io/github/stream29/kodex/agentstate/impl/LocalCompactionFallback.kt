@@ -50,7 +50,9 @@ internal suspend fun KodexAgentStorage.contentHeadAt(frontier: MainTrackFrontier
  * Request-scoped two-stage local compaction fallback state machine shared by Responses and Gemini
  * providers, with lost-receipt frontier verification after primary compaction failures.
  */
-internal class LocalCompactionFallback {
+internal class LocalCompactionFallback(
+    private val writeRecovery: (suspend (LocalCompactionFallbackStage) -> Boolean)? = null,
+) {
     var usingHistoryHandoff: Boolean = false
         private set
     var handoffWrites: Int = 0
@@ -137,6 +139,16 @@ internal class LocalCompactionFallback {
     ): Boolean {
         if (stage == LocalCompactionFallbackStage.PureHandoff) return false
         host.requireActiveTurn()
+        writeRecovery?.let { write ->
+            if (stage == LocalCompactionFallbackStage.None && write(LocalCompactionFallbackStage.PrunedWithHandoff)) {
+                stage = LocalCompactionFallbackStage.PrunedWithHandoff
+            } else {
+                if (!write(LocalCompactionFallbackStage.PureHandoff)) return false
+                stage = LocalCompactionFallbackStage.PureHandoff
+            }
+            afterCommit()
+            return true
+        }
         val storage = host.storage
         val fallbackHead = targetHead ?: storage.contentHeadAt(frontier)
         val through = storage.getLastCommitsIn(

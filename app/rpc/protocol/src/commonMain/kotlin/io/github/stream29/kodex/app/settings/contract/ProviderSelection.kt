@@ -8,6 +8,7 @@ import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.ReasoningEffortPreset
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.availableReasoningEfforts
 import io.github.stream29.kodex.openai.availableServiceTiers
@@ -45,21 +46,50 @@ public actual fun ProviderProtocol.validateConfiguration(
     validateModelOverrideRules(modelOverrides)
 }
 
-private val GeminiModels = listOf(ModelInfo(slug = GeminiDefaultModel, displayName = "Gemini 4 Hydrogen"))
+public actual val geminiInteractionModels: Map<OpenAiModelId, ModelInfo> = run {
+    val common = listOf(ReasoningEffort.Low, ReasoningEffort.Medium, ReasoningEffort.High)
+    val extended = common + ReasoningEffort.XHigh
+    fun row(
+        id: OpenAiModelId,
+        label: String,
+        efforts: List<ReasoningEffort.Known>,
+        default: ReasoningEffort.Known = ReasoningEffort.High,
+    ) = ModelInfo(
+        slug = id,
+        displayName = label,
+        defaultReasoningLevel = default,
+        supportedReasoningLevels = efforts.map { ReasoningEffortPreset(it, it.wireName) },
+        contextWindow = 1_048_576L,
+        maxContextWindow = 1_048_576L,
+        maxOutputTokens = 65_536L,
+    )
+    listOf(
+        row(GeminiDefaultModel, "Gemini 4 Hydrogen", extended),
+        row(OpenAiModelId("gemini-4-neon"), "Gemini 4 Neon", extended),
+        row(OpenAiModelId("gemini-helium"), "Gemini Helium", listOf(ReasoningEffort.Minimal) + extended),
+        row(OpenAiModelId("gemini-4-carbon"), "Gemini 4 Carbon", common, ReasoningEffort.Medium),
+    ).associateBy { it.slug }
+}
 
 public actual fun ProviderProtocol.builtInModels(): List<ModelInfo> = when (this) {
-    ProviderProtocol.GeminiInteractions -> GeminiModels
+    ProviderProtocol.GeminiInteractions -> listOf(geminiInteractionModels.getValue(GeminiDefaultModel))
     else -> checkNotNull(responsesProtocol).builtInCatalog
 }
 
-public actual fun ProviderCatalogEntry.chooseGemini(model: OpenAiModelId?): AgentProviderConfig.Gemini? {
+public actual fun ProviderCatalogEntry.chooseGemini(
+    model: OpenAiModelId?,
+    reasoningEffort: ReasoningEffort?,
+): AgentProviderConfig.Gemini? {
     if (provider.protocol != ProviderProtocol.GeminiInteractions || ProviderCapability.Llm !in provider.capabilities) return null
-    val row = exactModelOrNull(baseModels, model ?: GeminiDefaultModel) ?: return null
-    return AgentProviderConfig.Gemini(provider.id, row.slug)
+    val row = exactModelOrNull(baseModels, model ?: GeminiDefaultModel, provider.modelOverrides) ?: return null
+    if (reasoningEffort != null && row.availableReasoningEfforts().none { it == reasoningEffort }) return null
+    return AgentProviderConfig.Gemini(provider.id, row.slug, reasoningEffort)
 }
 
 public actual fun ProviderCatalogEntry.availableReasoningEfforts(model: OpenAiModelId): List<ReasoningEffort.Known> =
-    provider.protocol.responsesProtocol?.let { protocol ->
+    if (provider.protocol == ProviderProtocol.GeminiInteractions) {
+        exactModelOrNull(baseModels, model, provider.modelOverrides)?.availableReasoningEfforts().orEmpty()
+    } else provider.protocol.responsesProtocol?.let { protocol ->
         exactModelOrNull(baseModels, model)?.availableReasoningEfforts(protocol)
     }.orEmpty()
 

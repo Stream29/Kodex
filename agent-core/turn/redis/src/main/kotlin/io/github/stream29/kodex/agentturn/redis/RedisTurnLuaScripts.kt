@@ -226,6 +226,8 @@ internal val LUA_SIGNAL_CANCEL = turnScript("""
     if state.leaseId:sub(1, #parkedPrefix) == parkedPrefix then return 'LeaseChanged' end
     if state.leaseId ~= ARGV[7] then return 'LeaseChanged' end
     if state.phase.type == 'cancelling' then return 'AlreadyRequested' end
+    -- Stop supersedes silent drain. Do not round the frontier through cjson.
+    state.geminiDrainFrontier = nil
     state.phase = {type = 'cancelling', reason = decodeRecord(ARGV[8], turn)}
     saveState(cjson.encode(state))
     return 'Requested'

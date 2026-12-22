@@ -97,6 +97,7 @@ public enum class CliCommandId(public val namespace: CliNamespace, vararg words:
     ProviderDelete("provider", "delete"),
     ProviderTest("provider", "test"),
     ProviderRouting("provider", "routing"),
+    ProviderModelsList("provider", "models", "list"),
     ProviderModelsRefresh("provider", "models", "refresh"),
     ProviderLogin("provider", "login"),
     ScheduleCreate("schedule", "create"),

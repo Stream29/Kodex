@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.sessionsettings
 
 import androidx.compose.runtime.*
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.ui.*
 
@@ -12,9 +11,9 @@ public actual fun SessionSettingsContent(
     renderer: SettingsRenderer,
     directoryBrowsingAvailable: Boolean,
 ) {
-    val state = viewModel.state.collectAsState().value
     DisposableEffect(viewModel) { onDispose(viewModel::hidePage) }
     key(viewModel) {
+        val state = viewModel.state.collectAsState().value
         when (state) {
             SessionSettingsDataState.Unavailable -> UiText("No selected session")
             SessionSettingsDataState.Loading -> renderer.Section("Current session") {
@@ -28,7 +27,6 @@ public actual fun SessionSettingsContent(
             }
             is SessionSettingsDataState.Available -> UiColumn {
                 val snapshot = state.snapshot
-                val hasResponsesBehavior = snapshot.settings.runner is AgentRunnerSettings.Responses
                 if (!snapshot.hasConfigurableSettings()) {
                     renderer.Section("Current session") {
                         UiProse(
@@ -50,9 +48,9 @@ public actual fun SessionSettingsContent(
                         }
                     }
                 }
-                if (hasResponsesBehavior) {
+                if (snapshot.settings.runner.supportsSessionLimit()) {
                     renderer.Section("Session behavior") {
-                        AutoCompactionTokenLimit(snapshot, viewModel, renderer)
+                        key(snapshot.revision) { AutoCompactionTokenLimit(snapshot, viewModel, renderer) }
                     }
                 }
             }
@@ -72,11 +70,6 @@ private fun AutoCompactionTokenLimit(
     var editedLimit by remember { mutableStateOf<String?>(null) }
     var limitError by remember { mutableStateOf<String?>(null) }
     var editedSinceSubmit by remember { mutableStateOf(false) }
-    LaunchedEffect(updateState) {
-        if (updateState is SessionLimitUpdateState.Applied) {
-            editedLimit = null
-        }
-    }
     val limitDraft = editedLimit ?: storedLimitText
     if (editedLimit == storedLimitText && !saving) SideEffect { editedLimit = null }
     val applyLimit: () -> Unit = {
@@ -85,6 +78,9 @@ private fun AutoCompactionTokenLimit(
             val parsed = trimmed.toLongOrNull()
             if (trimmed.isNotEmpty() && (parsed == null || parsed <= 0L)) {
                 limitError = "Auto-compaction token limit must be a positive integer."
+            } else if (parsed == snapshot.settings.autoCompactionTokenLimit) {
+                editedLimit = null
+                limitError = null
             } else {
                 limitError = null
                 editedLimit = trimmed
@@ -106,7 +102,7 @@ private fun AutoCompactionTokenLimit(
             editedSinceSubmit = true
         },
     )
-    UiText("Leave blank to use the model default.", UiTextRole.Supporting)
+    UiText("Leave blank to use the model limit. The usable window and 90% context cap still apply.", UiTextRole.Supporting)
     limitError?.let { UiText(it, UiTextRole.Error) }
     if (limitError == null) {
         when (val status = updateState) {
@@ -117,8 +113,8 @@ private fun AutoCompactionTokenLimit(
             )
             is SessionLimitUpdateState.Applied -> if (!editedSinceSubmit) {
                 UiText(
-                    if (status.limit == null) "Auto-compaction limit cleared (using model default)."
-                    else "Auto-compaction limit applied (${status.limit} tokens).",
+                    if (status.limit == null) "Current limit: model default."
+                    else "Current session limit: ${status.limit} tokens.",
                     UiTextRole.Supporting,
                 )
             }

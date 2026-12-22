@@ -38,9 +38,13 @@ public actual class AgentContextPrefixResolver actual constructor(
         val scan = if (!includeWorkspaceDocs || remoteContextProvider == null) {
             null
         } else {
-            checkNotNull(
-                remoteContextProvider.invoke(agentId, cwd, context.sources),
-            ) { "No daemon context available for agent $agentId." }
+            try {
+                remoteContextProvider.invoke(agentId, cwd, context.sources)
+            } catch (failure: kotlinx.coroutines.CancellationException) {
+                throw failure
+            } catch (failure: IllegalStateException) {
+                throw ContextScanRejected(failure.message ?: "Workspace scan failed.", failure)
+            } ?: throw ContextScanRejected("No daemon context available for agent $agentId.")
         }
         val agentPath = agentId?.let { agentPathProvider?.invoke(it) }.orEmpty()
         val availableShells = if (includeWorkspaceDocs && scan is RemoteContextScan.Offline) {

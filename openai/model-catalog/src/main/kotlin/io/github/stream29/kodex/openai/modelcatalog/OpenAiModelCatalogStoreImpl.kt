@@ -11,8 +11,8 @@ import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
-import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.builtInCatalog
+import io.github.stream29.kodex.openai.client.GoogleModelCatalogClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
@@ -44,14 +44,15 @@ import kotlin.time.TimeSource
 private val logger = KotlinLogging.logger {}
 
 private data class CatalogProjectionKey(
-    val protocol: OpenAiResponsesProtocol,
+    val protocol: OpenAiResponsesProtocol?,
+    val fallback: List<ModelInfo>?,
     val extraModelIds: List<OpenAiModelId>,
 )
 
-private fun ProviderCatalogConfig.projectionKey() = CatalogProjectionKey(target.protocol, extraModelIds)
+private fun ProviderCatalogConfig.projectionKey() = CatalogProjectionKey(target?.protocol, google?.fallback, extraModelIds)
 
 /**
- * In-memory single-account model metadata catalog backed by Codex `/models`
+ * In-memory single-account model metadata catalog backed by provider `/models`
  * responses, with unified diagnostic status, request coalescing, periodic
  * refresh, failure backoff, and manual refresh support.
  */
@@ -95,7 +96,7 @@ internal class OpenAiModelCatalogStoreImpl(
 
     private class ActiveFetch(
         val generation: Long,
-        val target: ProviderTarget,
+        val config: ProviderCatalogConfig,
         val completion: CompletableDeferred<ModelCatalogRefreshResult> = CompletableDeferred(),
         var job: Job? = null,
         var retiredResult: ModelCatalogRefreshResult? = null,
@@ -177,6 +178,7 @@ internal class OpenAiModelCatalogStoreImpl(
         models = projectProviderModels(ModelCatalogSource.BuiltIn, null, config),
     )
 
+    private val googleClient = lazy { GoogleModelCatalogClient() }
     private val stateLock = Any()
     private var currentProviderConfig = providerConfigFlow.value
     private val stateFlow = MutableStateFlow(builtInState(currentProviderConfig))
@@ -201,6 +203,7 @@ internal class OpenAiModelCatalogStoreImpl(
     init {
         scope.coroutineContext[Job]?.invokeOnCompletion {
             withStateLock { closeLocked(it, cancelScope = false) }
+            if (googleClient.isInitialized()) googleClient.value.close()
         }
         scope.launch {
             providerConfigFlow.collect {
@@ -214,6 +217,14 @@ internal class OpenAiModelCatalogStoreImpl(
         val result = synchronized(stateLock) { block(effects) }
         effects.execute(scope, ::onFetchJobCompleted)
         return result
+    }
+
+    internal suspend fun awaitInitial() {
+        val initial = withStateLock { effects ->
+            applyProviderConfigLocked(providerConfigFlow.value, effects)
+            if (state.lastAttempt == null) activeFetch?.completion else null
+        }
+        initial?.await()
     }
 
     override suspend fun refresh(): ModelCatalogRefreshResult {
@@ -283,7 +294,11 @@ internal class OpenAiModelCatalogStoreImpl(
         scheduledTimer = null
         val fetch = activeFetch
         activeFetch = null
-        updateStateLocked(state.copy(refreshing = false, nextAutoRefreshAt = null))
+        if (currentProviderConfig.google != null) {
+            updateStateLocked(builtInState(currentProviderConfig).copy(models = emptyList()))
+        } else {
+            updateStateLocked(state.copy(refreshing = false, nextAutoRefreshAt = null))
+        }
         if (fetch != null) {
             val retired = ModelCatalogRefreshResult(
                 outcome = ModelCatalogRefreshOutcome.Unavailable,
@@ -296,7 +311,10 @@ internal class OpenAiModelCatalogStoreImpl(
     }
 
     override fun resolve(model: OpenAiModelId): ModelInfo =
-        resolveModelInfo(modelsFlow.value, model)
+        state.let { snapshot ->
+            if (snapshot.projection.protocol == null) snapshot.models.first { it.slug == model }
+            else resolveModelInfo(snapshot.models, model)
+        }
 
     internal fun snapshotFor(config: ProviderCatalogConfig): ProviderCatalogSnapshot {
         // A synchronous config write can precede the store's config collector.
@@ -376,7 +394,7 @@ internal class OpenAiModelCatalogStoreImpl(
         }
         val fetch = ActiveFetch(
             generation = targetGeneration,
-            target = currentProviderConfig.target,
+            config = currentProviderConfig,
         )
         val startedMark = timeSource.markNow()
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -440,8 +458,11 @@ internal class OpenAiModelCatalogStoreImpl(
     }
 
     private suspend fun runFetch(fetch: ActiveFetch, startedMark: ComparableTimeMark) {
-        val result: OpenAiModelCatalogFetchResult = withTimeoutOrNull(refreshBudget) {
-            client.fetchModelCatalog(target = fetch.target)
+        val google = fetch.config.google
+        val budget = if (google == null) refreshBudget else refreshBudget - startedMark.elapsedNow()
+        val result: OpenAiModelCatalogFetchResult = withTimeoutOrNull(budget) {
+            if (google == null) client.fetchModelCatalog(target = checkNotNull(fetch.config.target))
+            else googleClient.value.fetch(google.apiKey, google.compatible)
         } ?: OpenAiModelCatalogFetchResult.TransportFailure(timedOut = true)
 
         val elapsedMs = startedMark.elapsedNow().inWholeMilliseconds
@@ -451,19 +472,14 @@ internal class OpenAiModelCatalogStoreImpl(
                 return@withStateLock
             }
 
+            applyProviderConfigLocked(providerConfigFlow.value, effects)
+            if (activeFetch !== fetch) return@withStateLock
             activeFetch = null
-            val latestConfig = providerConfigFlow.value
-            if (
-                latestConfig != currentProviderConfig &&
-                latestConfig.sameConnection(currentProviderConfig) &&
-                latestConfig.target == currentProviderConfig.target
-            ) {
-                currentProviderConfig = latestConfig
-            }
             // Only failures retain the previous raw models. Project a successful response just once.
             val baseState = if (result is OpenAiModelCatalogFetchResult.Success) state
             else state.withProjection(currentProviderConfig)
             val providerId = currentProviderConfig.providerId
+            val service = if (google == null) "OpenAI" else "Google"
             val finishedMark = timeSource.markNow()
             val finishedWall = wallClock()
 
@@ -490,7 +506,8 @@ internal class OpenAiModelCatalogStoreImpl(
 
             when (result) {
                 is OpenAiModelCatalogFetchResult.Success -> {
-                    val normalized = result.response.models.normalizeReasoningPresets()
+                    val normalized = if (google == null) result.response.models.normalizeReasoningPresets()
+                    else result.response.models
                     val published = projectProviderModels(ModelCatalogSource.Remote, normalized, currentProviderConfig)
                     consecutiveTransientFailures = 0
                     retryAfterDeadline = null
@@ -517,7 +534,7 @@ internal class OpenAiModelCatalogStoreImpl(
                     val modelCount = published.size
                     effects.log {
                         logger.info {
-                            "OpenAI model catalog refreshed: source=remote modelCount=$modelCount elapsedMs=$elapsedMs$suppressionSummary providerId=$providerId"
+                            "$service model catalog refreshed: source=remote modelCount=$modelCount elapsedMs=$elapsedMs$suppressionSummary providerId=$providerId"
                         }
                     }
                     effects.completeFetch(
@@ -575,7 +592,7 @@ internal class OpenAiModelCatalogStoreImpl(
                     if (!repeatingRejection) {
                         effects.log {
                             logger.warn {
-                                "OpenAI model catalog refresh failed: reason=http_status status=$statusCode elapsedMs=$elapsedMs modelCount=${statusSnapshot.modelCount}$suppressionSummary providerId=$providerId"
+                                "$service model catalog refresh failed: reason=http_status status=$statusCode elapsedMs=$elapsedMs modelCount=${statusSnapshot.modelCount}$suppressionSummary providerId=$providerId"
                             }
                         }
                     }
@@ -614,7 +631,7 @@ internal class OpenAiModelCatalogStoreImpl(
                     val reasonName = if (result.timedOut) "timeout" else "connection_failed"
                     effects.log {
                         logger.warn {
-                            "OpenAI model catalog refresh failed: reason=$reasonName elapsedMs=$elapsedMs modelCount=${statusSnapshot.modelCount}$suppressionSummary providerId=$providerId"
+                            "$service model catalog refresh failed: reason=$reasonName elapsedMs=$elapsedMs modelCount=${statusSnapshot.modelCount}$suppressionSummary providerId=$providerId"
                         }
                     }
                     effects.completeFetch(
@@ -645,7 +662,7 @@ internal class OpenAiModelCatalogStoreImpl(
                     val statusSnapshot = state.toStatus()
                     effects.log {
                         logger.warn {
-                            "OpenAI model catalog refresh failed: reason=decode_failed elapsedMs=$elapsedMs modelCount=${statusSnapshot.modelCount}$suppressionSummary providerId=$providerId"
+                            "$service model catalog refresh failed: reason=decode_failed elapsedMs=$elapsedMs modelCount=${statusSnapshot.modelCount}$suppressionSummary providerId=$providerId"
                         }
                     }
                     effects.completeFetch(
@@ -676,9 +693,8 @@ internal class OpenAiModelCatalogStoreImpl(
             delay(delayDuration)
             val selfJob = coroutineContext[Job]
             withStateLock { timerEffects ->
-                if (scheduledTimer === selfJob) {
-                    scheduledTimer = null
-                }
+                if (scheduledTimer !== selfJob) return@withStateLock
+                scheduledTimer = null
                 if (closed || !scope.isActive) {
                     closeLocked(timerEffects, cancelScope = false)
                     return@withStateLock
@@ -759,7 +775,8 @@ private fun projectProviderModels(
     rawRemote: List<ModelInfo>?,
     config: ProviderCatalogConfig,
 ): List<ModelInfo> {
-    val protocol = config.target.protocol
+    config.google?.let { return rawRemote ?: it.fallback }
+    val protocol = checkNotNull(config.target).protocol
     // Preserve OpenAI fallback and enrichment for legacy ProviderTarget(url, token) callers only.
     val enrichWithBuiltIn = protocol == OpenAiResponsesProtocol.Unknown || protocol.enrichesCatalogWithBuiltIn
     val models = if (source == ModelCatalogSource.Remote && rawRemote != null) {

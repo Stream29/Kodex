@@ -257,12 +257,7 @@ internal class CloudBackendAssembly(
                 CloudExecutionTargetValidator(
                     environmentBridge, acpClientConfigService::getClientConfig,
                     resolveResponses = { previous, patch -> dependencies.resolveResponses?.invoke(previous, patch) },
-                    resolveGemini = { config ->
-                        config.takeIf {
-                            dependencies.geminiProviderResolver?.invoke(it.providerId)
-                                ?.baseModels?.any { model -> model.slug == it.model } == true
-                        }
-                    },
+                    resolveGemini = providers.execution::resolveGemini,
                 ),
                 database,
                 environmentBridge,

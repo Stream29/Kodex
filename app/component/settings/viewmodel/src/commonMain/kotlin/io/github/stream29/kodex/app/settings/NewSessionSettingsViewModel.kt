@@ -44,6 +44,7 @@ private class DefaultNewSessionSettingsViewModel(
         value: KodexNewSessionSettings,
         pending: PendingDefaultEnvironment? = null,
         draft: PendingResponsesChoice? = null,
+        pendingGeminiId: String? = null,
     ): NewSessionSettingsState {
         val llmEntries = dependencies.providerCatalogs.value.llmCatalogs()
         val responses = value.providerConfig as? AgentProviderSelection.Responses
@@ -52,23 +53,30 @@ private class DefaultNewSessionSettingsViewModel(
             llmEntries.any { it.provider.id == choice.providerId && choice.model in it.selectableModels() } &&
                 (!choice.automatic || llmEntries.responsesProviderFor(null)?.provider?.id == choice.providerId)
         }
-        val selectedId = staged?.providerId ?: responses?.providerId ?: gemini?.providerId
+        val selectedId = pendingGeminiId ?: staged?.providerId ?: responses?.providerId ?: gemini?.providerId
         val selectedEntry = when {
             selectedId != null -> llmEntries.firstOrNull { it.provider.id == selectedId }
             responses != null -> llmEntries.responsesProviderFor(null)
             else -> null
         }
-        val model = staged?.model ?: responses?.model
-        val modelOptions = if (gemini != null && staged == null) {
-            selectedEntry?.baseModels.orEmpty().map { it.slug }.filter { selectedEntry?.chooseGemini(it) != null }
+        val selectingGemini = pendingGeminiId != null || (gemini != null && staged == null)
+        val model = if (pendingGeminiId == null) staged?.model ?: responses?.model ?: gemini?.model else null
+        val modelOptions = if (selectingGemini) {
+            selectedEntry?.baseModels.orEmpty().mapNotNull { selectedEntry?.chooseGemini(it.slug)?.model }.distinct()
         } else selectedEntry?.selectableModels().orEmpty()
+        val rows = selectedEntry?.baseModels.orEmpty().associateBy { it.slug }
+        val names = modelOptions.associateWith { rows.getValue(it).displayName.ifBlank { it.value } }
+        val counts = names.values.groupingBy { it }.eachCount()
         return NewSessionSettingsState(
             revision = if (draft != staged) revision + 1 else revision,
             settings = value,
             providerOptions = llmEntries.map { it.provider },
             modelOptions = modelOptions,
+            pendingGeminiId = pendingGeminiId,
+            modelLabels = names.mapValues { (id, name) -> if (counts.getValue(name) > 1) "$name (${id.value})" else name },
+            defaultEffort = model?.let { rows[it]?.defaultReasoningLevel },
             pendingResponses = staged,
-            reasoningOptions = model?.let { selectedEntry?.availableReasoningEfforts(it) }.orEmpty(),
+            reasoningOptions = model?.takeIf { it in modelOptions }?.let { selectedEntry?.availableReasoningEfforts(it) }.orEmpty(),
             serviceTierOptions = model?.takeIf { it in modelOptions }?.let { selectedEntry?.availableServiceTiers(it) }.orEmpty(),
             selectedProviderUnavailable = selectedId != null && selectedEntry == null,
             environments = dependencies.environments?.value.orEmpty(),
@@ -114,7 +122,7 @@ private class DefaultNewSessionSettingsViewModel(
     }
 
     private fun setPending(snapshot: NewSessionSettingsState, pending: PendingDefaultEnvironment?) {
-        if (snapshot.pendingEnvironment == pending && snapshot.pendingResponses == null) return
+        if (snapshot.pendingEnvironment == pending && snapshot.pendingResponses == null && snapshot.pendingGeminiId == null) return
         val canonical = dependencies.defaults.value
         mutableState.value = project(snapshot.revision + 1, canonical, pending.takeIf { canonical == snapshot.settings })
     }
@@ -128,6 +136,7 @@ private class DefaultNewSessionSettingsViewModel(
             value,
             previous.pendingEnvironment.takeIf { unchanged },
             previous.pendingResponses.takeIf { unchanged },
+            previous.pendingGeminiId.takeIf { unchanged },
         )
     }
 
@@ -157,7 +166,14 @@ private class DefaultNewSessionSettingsViewModel(
             }
             val target = (if (id == null) entries.responsesProviderFor(null) else entries.llmProviderFor(id)) ?: return@edit
             if (target.provider.protocol == ProviderProtocol.GeminiInteractions) {
-                target.chooseGemini()?.let { saveProvider(snapshot, it) }
+                val saved = snapshot.settings.providerConfig as? AgentProviderConfig.Gemini
+                if (saved?.providerId == target.provider.id) {
+                    setPending(snapshot, null)
+                } else {
+                    val default = target.chooseGemini()
+                    if (default != null) saveProvider(snapshot, default)
+                    else mutableState.value = project(snapshot.revision + 1, snapshot.settings, snapshot.pendingEnvironment, pendingGeminiId = target.provider.id)
+                }
                 return@edit
             }
             choose(snapshot, target, automatic = id == null)
@@ -184,20 +200,27 @@ private class DefaultNewSessionSettingsViewModel(
         saveProvider(snapshot, if (automatic) choice.copy(providerId = null) else choice)
     }
 
-    private fun editResponses(
+    private fun editModelSettings(
         revision: Long,
         model: OpenAiModelId? = null,
         effort: ReasoningEffort? = null,
         tier: ServiceTier? = null,
     ) = edit(revision) { snapshot ->
         val gemini = snapshot.settings.providerConfig as? AgentProviderConfig.Gemini
-        if (gemini != null && snapshot.pendingResponses == null) {
-            if (model != null) {
-                dependencies.providerCatalogs.value.llmProviderFor(gemini.providerId)?.chooseGemini(model)
-                    ?.let { saveProvider(snapshot, it) }
+        val geminiId = snapshot.pendingGeminiId ?: gemini?.providerId
+        if (geminiId != null && snapshot.pendingResponses == null) {
+            if (tier != null || (model == null && snapshot.pendingGeminiId != null)) return@edit
+            val selected = model ?: gemini?.model ?: return@edit
+            val level = if (model != null && snapshot.pendingGeminiId == null) {
+                gemini?.takeIf { it.model == model }?.reasoningEffort
+            } else effort
+            val choice = requireNotNull(dependencies.providerCatalogs.value.llmProviderFor(geminiId)?.chooseGemini(selected, level)) {
+                "This model or reasoning effort is unavailable. Refresh the catalog or choose another option."
             }
+            saveProvider(snapshot, choice)
             return@edit
         }
+        if (model == null && effort == null && tier == null) return@edit
         val current = snapshot.settings.providerConfig as? AgentProviderSelection.Responses
         val staged = snapshot.pendingResponses
         if (current == null && staged == null) return@edit
@@ -207,13 +230,13 @@ private class DefaultNewSessionSettingsViewModel(
         if (entry != null) choose(snapshot, entry, staged?.automatic ?: (id == null), model ?: staged?.model ?: current?.model, effort, tier)
     }
 
-    override fun updateModel(expectedRevision: Long, model: OpenAiModelId) = editResponses(expectedRevision, model = model)
+    override fun updateModel(expectedRevision: Long, model: OpenAiModelId) = editModelSettings(expectedRevision, model = model)
 
-    override fun updateReasoningEffort(expectedRevision: Long, reasoningEffort: ReasoningEffort) =
-        editResponses(expectedRevision, effort = reasoningEffort)
+    override fun updateReasoningEffort(expectedRevision: Long, reasoningEffort: ReasoningEffort?) =
+        editModelSettings(expectedRevision, effort = reasoningEffort)
 
     override fun updateServiceTier(expectedRevision: Long, serviceTier: ServiceTier) =
-        editResponses(expectedRevision, tier = serviceTier)
+        editModelSettings(expectedRevision, tier = serviceTier)
 
     override fun dismissOperationFailure() {
         if (active) dependencies.dismissFailure()
@@ -222,7 +245,7 @@ private class DefaultNewSessionSettingsViewModel(
     override fun cancelPending() {
         if (!active) return
         val snapshot = mutableState.value
-        if (snapshot.pendingEnvironment == null && snapshot.pendingResponses == null) return
+        if (snapshot.pendingEnvironment == null && snapshot.pendingResponses == null && snapshot.pendingGeminiId == null) return
         mutableState.value = project(snapshot.revision + 1, dependencies.defaults.value, pending = null, draft = null)
     }
 

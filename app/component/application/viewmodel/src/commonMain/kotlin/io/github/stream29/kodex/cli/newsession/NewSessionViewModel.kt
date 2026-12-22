@@ -124,12 +124,13 @@ private class DefaultNewSessionViewModel(
             override suspend fun selectGeminiConfiguration(
                 providerId: String,
                 model: OpenAiModelId,
+                reasoningEffort: ReasoningEffort?,
                 resume: Boolean,
             ): RuntimeConfigurationResult {
                 rejectResume(resume)
                 val cwd = checkNotNull(settings.value.cwd) { "Select a workspace first." }
-                val config = checkNotNull(providerCatalog.value.llmProviderFor(providerId)?.chooseGemini(model)) {
-                    "This Gemini provider or model is unavailable."
+                val config = checkNotNull(providerCatalog.value.llmProviderFor(providerId)?.chooseGemini(model, reasoningEffort)) {
+                    "This Gemini provider, model or reasoning effort is unavailable. Refresh the catalog or change the selection."
                 }
                 draft.selectProvider(cwd, config)
                 return RuntimeConfigurationResult.Applied
@@ -301,8 +302,8 @@ private class DefaultNewSessionViewModel(
                 ?.let { ExecutionUnavailableReason.ProviderUnavailable(it) },
         )
         is AgentProviderConfig.Gemini -> RuntimeRunnerConfiguration.Gemini(
-            provider.providerId, provider.model,
-            unavailableReason = if (catalog.llmProviderFor(provider.providerId)?.chooseGemini(provider.model) == null)
+            provider.providerId, provider.model, reasoningEffort = provider.reasoningEffort,
+            unavailableReason = if (catalog.llmProviderFor(provider.providerId)?.chooseGemini(provider.model, provider.reasoningEffort) == null)
                 ExecutionUnavailableReason.ProviderUnavailable(provider.providerId) else null,
         )
         is AgentProviderConfig.Acp -> {
@@ -340,8 +341,8 @@ private fun submissionBlock(
     if (provider is AgentProviderSelection.Responses && catalog.responsesProviderFor(provider.providerId) == null) {
         return "No matching Responses provider is available. $SelectProviderToSend"
     }
-    if (provider is AgentProviderConfig.Gemini && catalog.llmProviderFor(provider.providerId)?.chooseGemini(provider.model) == null) {
-        return "The selected Gemini provider or model is unavailable. $SelectProviderToSend"
+    if (provider is AgentProviderConfig.Gemini && catalog.llmProviderFor(provider.providerId)?.chooseGemini(provider.model, provider.reasoningEffort) == null) {
+        return "The selected Gemini provider, model or reasoning effort is unavailable. Refresh the catalog or change the selection. $SelectProviderToSend"
     }
     if (provider is AgentProviderConfig.Acp &&
         !clients.orEmpty().hasOnlineAcpClient(environments, cwd.environmentId, provider.clientConfigId)

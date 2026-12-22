@@ -4,7 +4,6 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -42,6 +41,7 @@ public sealed interface RuntimeRunnerConfiguration {
     public data class Gemini(
         public val providerId: String,
         public val model: OpenAiModelId,
+        public val reasoningEffort: ReasoningEffort? = null,
         public val unavailableReason: ExecutionUnavailableReason.ProviderUnavailable? = null,
     ) : RuntimeRunnerConfiguration
 
@@ -66,6 +66,10 @@ public sealed interface RuntimeRunnerConfiguration {
 
 /** Outcome of a configuration command. Transport failures and cancellation still propagate. */
 public sealed interface RuntimeConfigurationResult {
+    /** The requested configuration is already current. No command was submitted. */
+    public data object Unchanged : RuntimeConfigurationResult
+    /** Observed settings, not evidence of command attribution, continuation or a model response. */
+    public data class Observed(public val settingsCommitIndex: Long) : RuntimeConfigurationResult
     public data object Applied : RuntimeConfigurationResult
     public data class Rejected(
         public val rejection: ReconfigureAgentExecutionResult.Rejected,
@@ -140,6 +144,7 @@ public interface RuntimeConfigurationDependencies {
     public suspend fun selectGeminiConfiguration(
         providerId: String,
         model: OpenAiModelId,
+        reasoningEffort: ReasoningEffort?,
         resume: Boolean,
     ): RuntimeConfigurationResult =
         throw UnsupportedOperationException("Gemini provider selection is not bound to this owner.")
@@ -175,6 +180,7 @@ public data class RuntimeConfigurationModelOption(
     public val efforts: List<ReasoningEffort>,
     public val tiers: List<ServiceTier>,
     public val defaultEffort: ReasoningEffort? = null,
+    public val label: String = model.value,
 )
 
 /**
@@ -185,17 +191,14 @@ public data class RuntimeConfigurationProviderOption(
     public val label: String,
     public val protocol: ProviderProtocol,
     public val models: List<RuntimeConfigurationModelOption>,
-    public val health: ProviderHealth = ProviderHealth.Active,
     public val defaultModel: OpenAiModelId? = null,
-    public val geminiStore: Boolean? = null,
 )
 
 /**
  * Pure projection of runner configuration and multi-provider catalog, plus local lifecycle.
  *
  * - [providerOptions] lists LLM-capable providers in catalog order (distinct by provider ID, first wins).
- * - Each provider offers distinct executable models in catalog order. [modelOptions] is the
- *   active provider's offer; missing saved values remain visible only via [runner].
+ * - Each provider offers distinct executable models in catalog order. Missing saved values remain visible via [runner].
  * - Only clients in [acpClients] matching [effectiveEnvironmentId] are eligible for the provider menu.
  *
  * [closed] freezes the last projection and emits no menu controls.
@@ -203,22 +206,10 @@ public data class RuntimeConfigurationProviderOption(
 public data class RuntimeConfigurationState(
     public val runner: RuntimeRunnerConfiguration,
     public val providerOptions: List<RuntimeConfigurationProviderOption> = emptyList(),
-    public val modelOptions: List<RuntimeConfigurationModelOption> = emptyList(),
     public val closed: Boolean = false,
     public val effectiveEnvironmentId: String = "",
     public val acpClients: List<AcpClientConfig> = emptyList(),
-) {
-    /** Active Responses tuple when [runner] is [RuntimeRunnerConfiguration.Responses], otherwise null. */
-    public val responsesConfiguration: RuntimeConfiguration?
-        get() = (runner as? RuntimeRunnerConfiguration.Responses)?.let {
-            RuntimeConfiguration(
-                model = it.model,
-                reasoning = it.reasoning,
-                tier = it.tier,
-                providerId = it.providerId,
-            )
-        }
-}
+)
 
 /**
  * Stable child of one exact settings owner. Commands/close are confined to the owner's dispatcher;

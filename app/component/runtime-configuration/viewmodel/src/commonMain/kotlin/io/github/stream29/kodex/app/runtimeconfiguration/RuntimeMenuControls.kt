@@ -3,9 +3,8 @@ package io.github.stream29.kodex.app.runtimeconfiguration
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
-import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
+import io.github.stream29.kodex.app.settings.contract.displayLabel
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
-import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
 
@@ -22,11 +21,12 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
     val activeClient = clients.firstOrNull { it.id == acp?.clientConfigId }
     val acpUnavailable = acp?.unavailableReason != null
     val acpOffline = acp != null && (!acp.online || activeClient?.online == false)
+    val activeProvider = state.providerOptions.firstOrNull { it.providerId == (gemini?.providerId ?: responses?.providerId) }
     val triggerLabel = when (runner) {
         is RuntimeRunnerConfiguration.Responses -> formatResponsesTriggerLabel(
-            providerLabel = state.providerOptions.firstOrNull { it.providerId == runner.providerId }?.label,
+            providerLabel = activeProvider?.label,
             showProviderPrefix = state.providerOptions.size > 1,
-            model = runner.model,
+            modelLabel = activeProvider?.models?.firstOrNull { it.model == runner.model }?.label ?: runner.model.value,
             reasoning = runner.reasoning,
             tier = runner.tier,
             unavailableReason = runner.unavailableReason,
@@ -35,9 +35,15 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
             runner, activeClient ?: state.acpClients.firstOrNull { it.id == runner.clientConfigId }, acpUnavailable, acpOffline,
         )
         is RuntimeRunnerConfiguration.Gemini -> {
-            val provider = state.providerOptions.firstOrNull { it.providerId == runner.providerId }
-            val storage = provider?.geminiStore?.let { if (it) " (Google storage on)" else " (Google storage off)" }.orEmpty()
-            if (runner.unavailableReason != null) "${runner.model.value} (unavailable)" else runner.model.value + storage
+            val provider = activeProvider?.takeIf { it.protocol == ProviderProtocol.GeminiInteractions }
+            val row = provider?.models?.firstOrNull { it.model == runner.model }
+            val effort = runner.reasoningEffort?.wireName ?: row?.defaultLabel() ?: "Server default"
+            val base = "${row?.label ?: runner.model.value} $effort"
+            when {
+                runner.unavailableReason != null -> "${runner.providerId} (unavailable) / $base"
+                provider != null && state.providerOptions.size > 1 -> "${provider.label} / $base"
+                else -> base
+            }
         }
         is RuntimeRunnerConfiguration.Unselected -> "Select provider"
     }
@@ -61,26 +67,40 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
     }
 }
 
+private fun RuntimeConfigurationModelOption.defaultLabel(): String =
+    defaultEffort?.let { "Server default (${it.wireName})" } ?: "Server default"
+
 private fun buildGeminiRoot(
     provider: RuntimeConfigurationProviderOption,
     runner: RuntimeRunnerConfiguration.Gemini?,
 ): RuntimeMenuOption.Branch {
     val active = runner?.takeIf { it.providerId == provider.providerId }
-    val storage = provider.geminiStore?.let { if (it) " (Google storage on)" else " (Google storage off)" }.orEmpty()
+    val label = provider.label.ifBlank { provider.protocol.displayLabel() }
     return RuntimeMenuOption.Branch(
         key = provider.providerId,
-        label = provider.label + storage,
+        label = if (provider.models.isEmpty()) "$label (no verified models in this version; refresh or reselect)" else label,
         selected = active != null,
-        initialChildKey = active?.model ?: provider.defaultModel ?: provider.providerId,
+        initialChildKey = active?.model?.takeIf { model -> provider.models.any { it.model == model } }
+            ?: provider.defaultModel ?: provider.models.firstOrNull()?.model ?: provider.providerId,
         enabled = provider.models.isNotEmpty(),
         children = {
             provider.models.map { row ->
-                RuntimeMenuOption.Leaf(
+                val current = active?.takeIf { it.model == row.model }
+                RuntimeMenuOption.Branch(
                     key = row.model,
-                    label = row.model.value,
-                    selected = active?.model == row.model,
-                    selection = RuntimeMenuSelection.GeminiModel(provider.providerId, row.model),
-                    description = GeminiStorageDisclosure,
+                    label = row.label,
+                    selected = current != null,
+                    initialChildKey = current?.reasoningEffort?.takeIf { it in row.efforts } ?: "default",
+                    children = {
+                        (listOf<ReasoningEffort?>(null) + row.efforts).map { effort ->
+                            RuntimeMenuOption.Leaf(
+                                key = effort ?: "default",
+                                label = effort?.wireName ?: row.defaultLabel(),
+                                selected = current != null && current.reasoningEffort == effort,
+                                selection = RuntimeMenuSelection.GeminiModel(provider.providerId, row.model, effort),
+                            )
+                        }
+                    },
                 )
             }
         },
@@ -102,12 +122,12 @@ public actual fun RuntimeMenuControl.Picker.toMenuOptions(): List<RuntimeMenuOpt
 public actual fun formatResponsesTriggerLabel(
     providerLabel: String?,
     showProviderPrefix: Boolean,
-    model: OpenAiModelId,
+    modelLabel: String,
     reasoning: ReasoningEffort,
     tier: ServiceTier,
     unavailableReason: ExecutionUnavailableReason.ProviderUnavailable?,
 ): String {
-    val base = "${model.value} ${reasoning.wireName}" + if (tier == ServiceTier.Default) "" else " ${tier.label()}"
+    val base = "$modelLabel ${reasoning.wireName}" + if (tier == ServiceTier.Default) "" else " ${tier.label()}"
     return when {
         unavailableReason != null -> "${unavailableReason.providerId} (unavailable) / $base"
         showProviderPrefix && !providerLabel.isNullOrBlank() -> "$providerLabel / $base"
@@ -143,7 +163,7 @@ private fun buildModelBranches(
     val currentModel = current?.takeIf { it.model == model }
     RuntimeMenuOption.Branch(
         key = model,
-        label = model.value,
+        label = option.label,
         selected = currentModel != null,
         initialChildKey = currentModel?.reasoning?.takeIf { it in option.efforts }
             ?: option.defaultEffort?.takeIf { it in option.efforts } ?: option.efforts.first(),

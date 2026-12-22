@@ -2,12 +2,12 @@ package io.github.stream29.kodex.agentstate.impl
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResponsesRequestDiagnostics
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
-import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 
 internal const val SAMPLING_MAX_RECOVERY_RETRIES = 6
@@ -23,8 +23,8 @@ internal sealed interface SamplingRecoveryDecision {
 internal fun SamplingRecoveryDecision.requireRetries(provider: String): Int = when (this) {
     is SamplingRecoveryDecision.Proceed -> initialRetries
     is SamplingRecoveryDecision.FenceRemoteUnconfirmed -> error(
-        "$provider request history contains unconfirmed stateful dispatches (${requestIds.joinToString()}); " +
-            "the request was not resent. Send new input or explicitly resume to continue.",
+        "$provider request history contains unconfirmed dispatches (${requestIds.joinToString()}); " +
+            "the remote outcome is unknown. The request was not resent. Verify before explicitly resuming.",
     )
     is SamplingRecoveryDecision.FenceBudgetExhausted -> error(
         "$provider recovery budget exhausted after $attempts attempts (maximum $maxRetries retries). " +
@@ -39,11 +39,44 @@ internal suspend fun KodexAgentStorage.assessSamplingRecovery(
     frontier: MainTrackFrontier,
     mutability: RemoteEffectMutability,
     maxRetries: Int,
-): SamplingRecoveryDecision {
+): SamplingRecoveryDecision = samplingEvidenceAt(frontier, contentHeadAt(frontier)).decide(mutability, maxRetries)
+
+internal const val GEMINI_PURE_DISPATCH = "Gemini:store=false"
+internal const val GEMINI_STORED_DISPATCH = "Gemini:store=true"
+
+internal class SamplingEvidence(
+    private val retries: Int,
+    private val pending: Map<String, ResponsesRequestDiagnostics>,
+) {
+    val unconfirmed get() = pending.keys
+
+    fun decide(mutability: RemoteEffectMutability, maxRetries: Int): SamplingRecoveryDecision {
+        val attempts = retries + pending.size
+        return when {
+            mutability == RemoteEffectMutability.Stateful && pending.isNotEmpty() ->
+                SamplingRecoveryDecision.FenceRemoteUnconfirmed(unconfirmed.toList())
+            attempts > maxRetries -> SamplingRecoveryDecision.FenceBudgetExhausted(attempts, maxRetries)
+            else -> SamplingRecoveryDecision.Proceed(attempts)
+        }
+    }
+
+    // Old pending observations lack a store flag. Only explicit proof of a pure dispatch permits replay.
+    fun geminiRetries(): Int {
+        val pure = pending.values.all { it.outcome == "Gemini:DispatchPending" && it.reason == GEMINI_PURE_DISPATCH }
+        return decide(
+            if (pure) RemoteEffectMutability.Pure else RemoteEffectMutability.Stateful,
+            SAMPLING_MAX_RECOVERY_RETRIES,
+        ).requireRetries("Gemini")
+    }
+}
+
+internal suspend fun KodexAgentStorage.samplingEvidenceAt(
+    frontier: MainTrackFrontier,
+    head: Long,
+): SamplingEvidence {
     // Dispatch observations do not advance the main track.
-    val (clock, head) = currentHead()
-    if (clock != frontier.revertClock) throw RevertClockMismatchException(frontier.revertClock, clock)
-    if (head == 0L) return SamplingRecoveryDecision.Proceed(0)
+    val clock = frontier.revertClock
+    if (head == 0L) return SamplingEvidence(0, emptyMap())
 
     var through = head
     var boundary = 0L
@@ -59,25 +92,21 @@ internal suspend fun KodexAgentStorage.assessSamplingRecovery(
         }
         through = page.first().commitIndex - 1
     }
-    if (boundary == head) return SamplingRecoveryDecision.Proceed(0)
+    if (boundary == head) return SamplingEvidence(0, emptyMap())
 
     var retries = 0
-    val latest = mutableMapOf<String, String>()
+    val pending = mutableMapOf<String, ResponsesRequestDiagnostics>()
     for (row in getCommitsIn((boundary + 1)..head, samplingEvidence, clock)) {
         when (val commit = row.commit) {
             is StableRetry -> if (commit.recoveryScope == null) retries++
             is StableResponsesObservation -> commit.diagnostics.responses?.let {
-                latest[it.logicalRequestId] = it.outcome.removePrefix("Gemini:")
+                when (it.outcome.removePrefix("Gemini:")) {
+                    "Success", "Rejected" -> pending.remove(it.logicalRequestId)
+                    else -> pending[it.logicalRequestId] = it
+                }
             }
             else -> Unit
         }
     }
-    val unconfirmed = latest.filterValues { it != "Success" && it != "Rejected" }.keys
-    val attempts = retries + unconfirmed.size
-    return when {
-        mutability == RemoteEffectMutability.Stateful && unconfirmed.isNotEmpty() ->
-            SamplingRecoveryDecision.FenceRemoteUnconfirmed(unconfirmed.toList())
-        attempts > maxRetries -> SamplingRecoveryDecision.FenceBudgetExhausted(attempts, maxRetries)
-        else -> SamplingRecoveryDecision.Proceed(attempts)
-    }
+    return SamplingEvidence(retries, pending)
 }

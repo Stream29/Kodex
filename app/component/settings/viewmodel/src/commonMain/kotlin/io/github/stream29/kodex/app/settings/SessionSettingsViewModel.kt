@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.settings
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameDependencies
 import io.github.stream29.kodex.app.sessionrename.createSessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.*
@@ -44,6 +43,15 @@ private class SessionSettingsViewModelImpl(
         scope.launch {
             source.state.collect { next ->
                 if (active) {
+                    val previous = (mutableState.value as? SessionSettingsDataState.Available)?.snapshot
+                    val current = (next as? SessionSettingsDataState.Available)?.snapshot
+                    if (current?.revision != previous?.revision) {
+                        val saving = mutableLimitUpdateState.value as? SessionLimitUpdateState.Saving
+                        mutableLimitUpdateState.value = if (saving != null && current != null && current.editable &&
+                            current.settings.runner.supportsSessionLimit() &&
+                            current.settings.autoCompactionTokenLimit == saving.requestedLimit
+                        ) SessionLimitUpdateState.Applied(saving.requestedLimit) else SessionLimitUpdateState.Idle
+                    }
                     mutableState.value = next
                     val canRename = (next as? SessionSettingsDataState.Available)?.snapshot?.canRenameSession == true
                     if (!canRename) {
@@ -56,31 +64,20 @@ private class SessionSettingsViewModelImpl(
             try {
                 for (update in limitUpdates) {
                     val snapshot = update.snapshot
-                    if (snapshot.settings.autoCompactionTokenLimit == update.limit) {
-                        if (active && update.requestId == latestLimitRequestId && update.pageEpoch == pageEpoch) {
-                            mutableLimitUpdateState.value = SessionLimitUpdateState.Applied(update.limit)
-                        }
-                        continue
-                    }
+                    if (!update.isCurrent()) continue
                     try {
                         check(source.tryUpdateSettings(snapshot.revision, snapshot.settings.copy(autoCompactionTokenLimit = update.limit))) {
                             "The session settings changed before the auto-compaction limit could be saved. Review the current limit and try again."
-                        }
-                        if (active && update.requestId == latestLimitRequestId && update.pageEpoch == pageEpoch) {
-                            mutableLimitUpdateState.value = SessionLimitUpdateState.Applied(update.limit)
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Throwable) {
                         ensureActive()
                         if (active) {
-                            val diagnostic = failure.settingsDiagnostic("Could not update auto-compaction limit")
-                            if (update.requestId == latestLimitRequestId && update.pageEpoch == pageEpoch) {
-                                logger.error(failure) { diagnostic }
+                            val diagnostic = failure.settingsDiagnostic("Auto-compaction limit")
+                            logger.error(failure) { diagnostic }
+                            if (update.isCurrent()) {
                                 mutableLimitUpdateState.value = SessionLimitUpdateState.Failed(diagnostic)
-                            } else {
-                                dependencies.reportUnhandledError?.invoke(failure, snapshot.settings.cwd.path)
-                                    ?: logger.error(failure) { diagnostic }
                             }
                         }
                     }
@@ -92,6 +89,13 @@ private class SessionSettingsViewModelImpl(
         owner.invokeOnCompletion { close() }
     }
 
+    private fun LimitUpdate.isCurrent(): Boolean {
+        if (requestId != latestLimitRequestId || pageEpoch != this@SessionSettingsViewModelImpl.pageEpoch) return false
+        val current = currentExpected(snapshot.revision) ?: return false
+        return current.editable && current.settings.runner.supportsSessionLimit() &&
+            current.settings.runner.providerConfig == snapshot.settings.runner.providerConfig
+    }
+
     private fun currentExpected(revision: Long): SessionSettingsSnapshot? =
         (source.state.value as? SessionSettingsDataState.Available)?.snapshot
             ?.takeIf { active && it.revision == revision }
@@ -99,7 +103,8 @@ private class SessionSettingsViewModelImpl(
     override fun updateAutoCompactionTokenLimit(expectedRevision: Long, limit: Long?) {
         if (limit != null && limit <= 0L) return
         val snapshot = currentExpected(expectedRevision) ?: return
-        if (!snapshot.editable || snapshot.settings.runner !is AgentRunnerSettings.Responses) return
+        if (!snapshot.editable || !snapshot.settings.runner.supportsSessionLimit()) return
+        if (mutableLimitUpdateState.value is SessionLimitUpdateState.Saving) return
         if (snapshot.settings.autoCompactionTokenLimit == limit) return
         val requestId = ++latestLimitRequestId
         mutableLimitUpdateState.value = SessionLimitUpdateState.Saving(limit)

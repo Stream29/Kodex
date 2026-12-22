@@ -83,5 +83,6 @@ public expect suspend fun KodexAgentStorage.commitRetainedView(
     through: Long,
     epoch: RevertClock,
     validate: suspend (List<AgentCommit>) -> Unit = {},
+    rebuild: (suspend (Long) -> List<AgentCommit>)? = null,
     write: suspend (List<AgentCommit>, Long) -> Long,
 ): Long

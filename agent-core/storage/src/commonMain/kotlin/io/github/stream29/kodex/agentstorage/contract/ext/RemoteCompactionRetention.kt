@@ -153,6 +153,7 @@ public actual suspend fun KodexAgentStorage.commitRetainedView(
     through: Long,
     epoch: RevertClock,
     validate: suspend (List<AgentCommit>) -> Unit,
+    rebuild: (suspend (Long) -> List<AgentCommit>)?,
     write: suspend (List<AgentCommit>, Long) -> Long,
 ): Long {
     var head = through
@@ -162,7 +163,7 @@ public actual suspend fun KodexAgentStorage.commitRetainedView(
             return write(batch, head)
         } catch (failure: MainTrackFrontierMismatchException) {
             if (!failure.progressDrift || failure.expectedReplayThrough != head || failure.actual.revertClock != epoch) throw failure
-            if (commits.any {
+            if (rebuild == null && commits.any {
                     it is CompactionPoint &&
                         it !is CompactionPoint.Native &&
                         it !is CompactionPoint.Summary &&
@@ -171,7 +172,7 @@ public actual suspend fun KodexAgentStorage.commitRetainedView(
             ) throw failure
             head = failure.actualHeadIndex?.takeIf { it > head } ?: throw failure
         }
-        batch = commits.map { item ->
+        batch = rebuild?.invoke(head) ?: commits.map { item ->
             when {
                 item is CompactionPoint -> {
                     val required = item.retainedItems.filter { it.commitType == CommitType.IndexEventSteer }

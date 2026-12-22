@@ -95,6 +95,7 @@ public sealed interface AgentProviderConfig {
     public data class Gemini(
         public val providerId: String,
         public val model: OpenAiModelId,
+        public val reasoningEffort: ReasoningEffort? = null,
     ) : AgentProviderConfig, AgentProviderSelection {
         init {
             require(providerId.isNotBlank()) { "Gemini providerId must not be blank." }

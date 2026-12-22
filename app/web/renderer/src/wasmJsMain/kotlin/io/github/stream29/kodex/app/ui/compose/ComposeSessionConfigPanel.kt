@@ -38,6 +38,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.settings.contract.supportsSessionLimit
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.cli.agent.AgentIdleControl
 import io.github.stream29.kodex.cli.agent.canStopParkedAwait
@@ -208,7 +209,7 @@ internal fun ComposeBuiltInSessionConfigBody(
         }
 
         val showRename = onRenameSession != null
-        val showSessionSettings = settings.runner is AgentRunnerSettings.Responses
+        val showSessionSettings = settings.runner.supportsSessionLimit()
         if (showRename || showSessionSettings) {
             ConfigSectionDivider()
 
@@ -749,7 +750,12 @@ private fun executionWarningDetail(
         is RuntimeRunnerConfiguration.Unselected -> return null
         is RuntimeRunnerConfiguration.Acp -> runner.unavailableReason ?: reason as? ExecutionUnavailableReason.AcpClientUnavailable
         is RuntimeRunnerConfiguration.Responses -> runner.unavailableReason ?: reason as? ExecutionUnavailableReason.ProviderUnavailable
-        is RuntimeRunnerConfiguration.Gemini -> runner.unavailableReason ?: reason as? ExecutionUnavailableReason.ProviderUnavailable
+        is RuntimeRunnerConfiguration.Gemini -> {
+            if (runner.unavailableReason != null || reason is ExecutionUnavailableReason.ProviderUnavailable) {
+                return "The selected provider, model or effort is unavailable. Refresh the catalog or choose another configuration, then resume explicitly."
+            }
+            null
+        }
         null -> reason
     } ?: return null
     return when (effectiveReason) {

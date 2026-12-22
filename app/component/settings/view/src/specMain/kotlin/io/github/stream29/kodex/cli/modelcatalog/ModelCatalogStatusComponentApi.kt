@@ -9,5 +9,6 @@ import io.github.stream29.kodex.openai.ModelCatalogStatus
 public expect fun ModelCatalogStatusContent(
     status: ModelCatalogStatus,
     refreshState: ProviderModelRefreshState?,
+    gemini: Boolean = false,
     onRefresh: () -> Unit,
 ): Unit

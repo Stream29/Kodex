@@ -106,6 +106,7 @@ private class StreamingInteraction(
         return when (type) {
             "interaction.created" -> {
                 val resource = event["interaction"] as? JsonObject ?: geminiOutcomeUnknown("missing created interaction")
+                rememberUsage(resource, "usage")
                 val rawId = resource.geminiString("id")
                 val idChanged = acceptId(rawId)
                 accepted = true
@@ -212,11 +213,11 @@ private class StreamingInteraction(
 
     private fun rememberUsage(event: JsonObject?, key: String): Boolean {
         val snapshot = event?.get(key) as? JsonObject ?: return false
-        if (snapshot.isEmpty()) return false
         // These are cumulative snapshots, not increments. Later snapshots may only include some fields.
-        val merged = JsonObject(usage.orEmpty() + snapshot)
-        if (merged == usage) return false
-        usage = merged
+        // Keep malformed non-null values: they invalidate earlier counts and prohibit estimation.
+        val updates = snapshot.filterValues { it != JsonNull }
+        if (updates.all { (name, value) -> usage?.get(name) == value }) return false
+        usage = JsonObject(usage.orEmpty() + updates)
         return true
     }
 

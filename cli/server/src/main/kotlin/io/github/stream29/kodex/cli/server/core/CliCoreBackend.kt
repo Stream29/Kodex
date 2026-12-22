@@ -219,12 +219,12 @@ public data class CliAgentConfigChange(
     public val cwd: String?,
     public val providerId: String?,
     public val model: OpenAiModelId?,
-    public val reasoningEffort: ReasoningEffort?,
+    public val reasoningEffort: io.github.stream29.kodex.agentturn.contract.GeminiReasoningEffortChange?,
     public val serviceTier: ServiceTier?,
     public val acpClientId: String?,
     public val acpOverrides: Map<String, String?>,
 ) {
-    public val hasResponsesOptions: Boolean get() = providerId != null || model != null || reasoningEffort != null || serviceTier != null
+    public val hasProviderOptions: Boolean get() = providerId != null || model != null || reasoningEffort != null || serviceTier != null
     public val hasAcpOptions: Boolean get() = acpClientId != null || acpOverrides.isNotEmpty()
 }
 

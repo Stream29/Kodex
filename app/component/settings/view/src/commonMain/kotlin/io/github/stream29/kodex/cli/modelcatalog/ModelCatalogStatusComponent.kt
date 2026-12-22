@@ -19,15 +19,23 @@ import kotlinx.datetime.TimeZone
 public actual fun ModelCatalogStatusContent(
     status: ModelCatalogStatus,
     refreshState: ProviderModelRefreshState?,
+    gemini: Boolean,
     onRefresh: () -> Unit,
 ) {
     val isRefreshing = refreshState is ProviderModelRefreshState.Refreshing || status.refreshing
 
     UiColumn {
         UiText("Model catalog", UiTextRole.Title)
-        UiText(status.sourceLine())
-        if (!isRefreshing) {
-            val zone = TimeZone.currentSystemDefault()
+        UiText(status.sourceLine(gemini))
+        val zone = TimeZone.currentSystemDefault()
+        if (gemini) {
+            UiText("Refresh checks Google's model list, not permission to run a model.", UiTextRole.Supporting)
+            val last = status.lastSucceededAt?.let { formatPopupTimestamp(it, zone) } ?: "never"
+            val next = status.nextAutoRefreshAt?.let { formatPopupTimestamp(it, zone) }
+                ?: if (status.refreshing) "in progress" else "not scheduled"
+            UiText("Last success: $last; next automatic refresh: $next", UiTextRole.Supporting)
+        }
+        if (!isRefreshing || gemini) {
             val failedAttempt = status.lastAttempt?.takeUnless { it.succeeded }
             if (failedAttempt != null) {
                 val activeCatalog = when (status.source) {
@@ -68,8 +76,9 @@ public actual fun ModelCatalogStatusContent(
     }
 }
 
-private fun ModelCatalogStatus.sourceLine(): String {
-    val countLabel = if (modelCount == 1) "1 model" else "$modelCount models"
+private fun ModelCatalogStatus.sourceLine(gemini: Boolean): String {
+    val noun = if (gemini) "compatible model" else "model"
+    val countLabel = if (modelCount == 1) "1 $noun" else "$modelCount ${noun}s"
     return when (source) {
         ModelCatalogSource.Remote -> "Source: Remote ($countLabel)"
         ModelCatalogSource.BuiltIn -> "Source: Built-in fallback ($countLabel)"

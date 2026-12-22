@@ -22,7 +22,7 @@ internal fun createBoundRuntimeConfigurationViewModel(
                 target.executionUnavailable.value as? ExecutionUnavailableReason.ProviderUnavailable,
             )
             is AgentProviderConfig.Gemini -> RuntimeRunnerConfiguration.Gemini(
-                provider.providerId, provider.model,
+                provider.providerId, provider.model, provider.reasoningEffort,
                 target.executionUnavailable.value as? ExecutionUnavailableReason.ProviderUnavailable,
             )
             is AgentProviderConfig.Acp -> {
@@ -77,9 +77,10 @@ internal fun createBoundRuntimeConfigurationViewModel(
             override suspend fun selectGeminiConfiguration(
                 providerId: String,
                 model: OpenAiModelId,
+                reasoningEffort: ReasoningEffort?,
                 resume: Boolean,
             ): RuntimeConfigurationResult =
-                target.selectGeminiConfiguration(providerId, model, resume)
+                target.selectGeminiConfiguration(providerId, model, reasoningEffort, resume)
 
             override suspend fun applyAcpConfigOption(
                 configId: String,

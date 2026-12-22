@@ -354,7 +354,7 @@ public class InMemoryTurnStore(
         }
         if (state.phase is TurnPhase.Cancelling) return@access StopResult.AlreadyRequested
         val slot = agents.getValue(agentId)
-        val cancelling = state.copy(phase = TurnPhase.Cancelling(reason))
+        val cancelling = state.copy(phase = TurnPhase.Cancelling(reason), geminiDrainFrontier = null)
         slot.active = cancelling
         slot.retainedState = cancelling
         slot.states.publish(cancelling)

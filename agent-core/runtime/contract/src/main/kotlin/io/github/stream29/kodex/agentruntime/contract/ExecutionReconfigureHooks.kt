@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentruntime.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
+import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -87,6 +88,7 @@ public interface ExecutionReconfigureHooks {
         public data class Rejected(
             public val reason: SwitchLlmRejection,
             public val detail: String,
+            public val providerUnavailable: ProviderUnavailableException? = null,
         ) : Validation
     }
 

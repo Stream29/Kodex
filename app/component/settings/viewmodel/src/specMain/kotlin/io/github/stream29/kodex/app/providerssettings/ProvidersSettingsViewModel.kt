@@ -133,13 +133,6 @@ public enum class CompactionStrategyKind {
     Disabled,
 }
 
-public fun ProviderProtocol.displayLabel(): String = when (this) {
-    ProviderProtocol.ChatGptOAuth -> "ChatGPT OAuth"
-    ProviderProtocol.CodexApi -> "Codex API"
-    ProviderProtocol.DeepSeekResponses -> "DeepSeek Responses"
-    ProviderProtocol.GeminiInteractions -> "Gemini Interactions"
-}
-
 public fun ProviderProtocol.compactionKinds(): List<CompactionStrategyKind> =
     when (this) {
         ProviderProtocol.GeminiInteractions -> listOf(CompactionStrategyKind.Disabled)

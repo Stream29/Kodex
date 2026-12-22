@@ -208,5 +208,17 @@ public expect fun statusBarLayoutPlan(
 /** Wraps hard lines to terminal-cell [width] without splitting a grapheme cluster. */
 public expect fun String.wrapToTerminalWidth(width: Int): List<String>
 
+/**
+ * Appends one hard line (no CR or LF) using [wrapToTerminalWidth] rules for [width].
+ * [maxLines] limits the total size of [destination] without removing existing lines.
+ * Returns true iff part of this hard line remains unappended. An empty line counts as
+ * one row, so a full destination (including a non-positive limit) always returns true.
+ */
+public expect fun String.appendWrappedTerminalLine(
+    width: Int,
+    destination: MutableList<String>,
+    maxLines: Int,
+): Boolean
+
 /** Truncates this text to [maximumWidth] terminal cells, appending an ellipsis when possible. */
 public expect fun String.ellipsizeToTerminalWidth(maximumWidth: Int): String

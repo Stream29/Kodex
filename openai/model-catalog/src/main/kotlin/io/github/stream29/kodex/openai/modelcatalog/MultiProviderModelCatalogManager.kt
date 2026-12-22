@@ -27,11 +27,43 @@ import kotlin.time.TimeSource
  * Configuration for one provider-isolated model catalog managed by
  * [MultiProviderModelCatalogManager] or [ownedProviderModelCatalog].
  */
-public data class ProviderCatalogConfig(
+@ConsistentCopyVisibility
+public data class ProviderCatalogConfig private constructor(
     public val providerId: String,
-    public val target: ProviderTarget,
-    public val extraModelIds: List<OpenAiModelId> = emptyList(),
+    public val target: ProviderTarget?,
+    public val extraModelIds: List<OpenAiModelId>,
+    internal val google: GoogleConnection?,
 ) {
+    public constructor(
+        providerId: String,
+        target: ProviderTarget,
+        extraModelIds: List<OpenAiModelId> = emptyList(),
+    ) : this(providerId, target, extraModelIds, null)
+
+    internal data class GoogleConnection(
+        val apiKey: String,
+        val compatible: Map<OpenAiModelId, ModelInfo>,
+        val fallback: List<ModelInfo>,
+    ) {
+        override fun toString(): String = "GoogleConnection(****)"
+    }
+
+    public companion object {
+        public fun gemini(
+            providerId: String,
+            apiKey: String,
+            compatible: Map<OpenAiModelId, ModelInfo>,
+            fallback: List<ModelInfo>,
+        ): ProviderCatalogConfig {
+            require(apiKey.isNotBlank())
+            require(compatible.all { (id, row) -> row.slug == id })
+            require(fallback.all { compatible[it.slug] == it })
+            return ProviderCatalogConfig(
+                providerId, null, emptyList(), GoogleConnection(apiKey, compatible.toMap(), fallback.toList()),
+            )
+        }
+    }
+
     init {
         require(providerId.isNotBlank()) { "ProviderCatalogConfig providerId must not be blank." }
     }
@@ -104,6 +136,10 @@ public class MultiProviderModelCatalogManager(
 
     /** Observable map of per-provider model catalog snapshots keyed by `providerId`. */
     public val snapshots: StateFlow<Map<String, ProviderCatalogSnapshot>> = snapshotsFlow.asStateFlow()
+
+    init {
+        scope.coroutineContext[Job]?.invokeOnCompletion { close() }
+    }
 
     /**
      * Reconciles the managed catalog set to match [configs]: removes omitted
@@ -188,25 +224,40 @@ public class MultiProviderModelCatalogManager(
      * [BuiltInModelCatalog] when [providerId] is not registered.
      */
     public fun resolve(providerId: String, model: OpenAiModelId): ModelInfo =
-        resolveModelInfo(snapshotsFlow.value[providerId]?.models ?: BuiltInModelCatalog, model)
+        synchronized(entriesLock) {
+            val models = snapshotsFlow.value[providerId]?.models ?: BuiltInModelCatalog
+            if (entries[providerId]?.configFlow?.value?.google != null) models.first { it.slug == model }
+            else resolveModelInfo(models, model)
+        }
 
-    /**
-     * Triggers or joins an explicit refresh for [providerId], returning `null` if
-     * [providerId] is not registered.
-     */
-    public suspend fun refresh(providerId: String): ModelCatalogRefreshResult? {
-        val store = storeOrNull(providerId) ?: return null
-        val result = store.refresh()
-        val latestStatus = synchronized(entriesLock) {
-            val entry = entries[providerId]
-            if (closed || entry?.store !== store) return null
-            publishEntrySnapshotLocked(providerId, entry).status
+    public suspend fun refresh(providerId: String): ModelCatalogRefreshResult? =
+        storeOrNull(providerId)?.let { refresh(providerId, it) }
+
+    /** A replacement never inherits a request accepted for the previous store. */
+    public suspend fun refresh(
+        providerId: String,
+        expected: OpenAiModelCatalogStore,
+    ): ModelCatalogRefreshResult? = withCurrentStore(providerId, expected) { it.refresh() }
+
+    public suspend fun awaitInitial(providerId: String, expected: OpenAiModelCatalogStore) {
+        withCurrentStore(providerId, expected) { it.awaitInitial() }
+    }
+
+    private suspend fun <T> withCurrentStore(
+        providerId: String,
+        expected: OpenAiModelCatalogStore,
+        action: suspend (OpenAiModelCatalogStoreImpl) -> T,
+    ): T? {
+        val entry = synchronized(entriesLock) {
+            entries[providerId]?.takeIf { it.store === expected } ?: return null
         }
-        return if (latestStatus != result.status) {
-            result.copy(status = latestStatus)
-        } else {
-            result
+        val result = action(entry.store)
+        synchronized(entriesLock) {
+            if (entries[providerId] !== entry) return null
+            // Publish the latest snapshot but return this attempt's own receipt.
+            publishEntrySnapshotLocked(providerId, entry)
         }
+        return result
     }
 
     override fun close() {
@@ -275,8 +326,10 @@ public class MultiProviderModelCatalogManager(
 
 /** ManagedEntry identity is the connection generation. Never publish credentials or their hashes as keys. */
 internal fun ProviderCatalogConfig.sameConnection(next: ProviderCatalogConfig): Boolean {
-    val before = target
-    val after = next.target
+    if (providerId != next.providerId) return false
+    if (google != null || next.google != null) return google?.apiKey == next.google?.apiKey
+    val before = checkNotNull(target)
+    val after = checkNotNull(next.target)
     val beforeAccountId = before.chatGptAccountId?.takeIf(String::isNotBlank)
     val afterAccountId = after.chatGptAccountId?.takeIf(String::isNotBlank)
     if (before.protocol != after.protocol || before.baseUrl.trimEnd('/') != after.baseUrl.trimEnd('/') ||

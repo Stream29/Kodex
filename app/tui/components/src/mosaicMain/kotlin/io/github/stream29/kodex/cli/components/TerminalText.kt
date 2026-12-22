@@ -9,28 +9,30 @@ public actual fun String.wrapToTerminalWidth(width: Int): List<String> {
 
     val wrappedLines = mutableListOf<String>()
     lineSequence().forEach { line ->
-        line.appendWrappedToTerminalWidth(width, wrappedLines)
+        line.appendWrappedTerminalLine(width, wrappedLines, Int.MAX_VALUE)
     }
     return wrappedLines
 }
 
-private fun String.appendWrappedToTerminalWidth(
+public actual fun String.appendWrappedTerminalLine(
     width: Int,
     destination: MutableList<String>,
-) {
+    maxLines: Int,
+): Boolean {
+    if (destination.size >= maxLines) return true
     if (isEmpty()) {
         destination += ""
-        return
+        return false
     }
     if (all { character -> character in ' '..'~' }) {
         val chunkSize = width.coerceAtLeast(1)
         var start = 0
-        while (start < length) {
+        while (start < length && destination.size < maxLines) {
             val end = start + chunkSize.coerceAtMost(length - start)
             destination += substring(start, end)
             start = end
         }
-        return
+        return start < length
     }
 
     val segments = terminalCellSegments()
@@ -41,12 +43,14 @@ private fun String.appendWrappedToTerminalWidth(
         val segmentWidth = segment.cellWidth
         if (segmentWidth > 0 && lineWidth > 0L && lineWidth + segmentWidth > limit) {
             destination += substring(lineStart, segment.sourceStart)
+            if (destination.size >= maxLines) return true
             lineStart = segment.sourceStart
             lineWidth = 0L
         }
         lineWidth += segmentWidth
     }
     destination += substring(lineStart)
+    return false
 }
 
 public actual fun String.ellipsizeToTerminalWidth(maximumWidth: Int): String {

@@ -31,6 +31,7 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.app.settings.contract.displayLabel
 import io.github.stream29.kodex.app.settings.contract.settingsDiagnostic
 import io.github.stream29.kodex.openai.MaxEffectiveContextWindowPercent
 import io.github.stream29.kodex.openai.MinEffectiveContextWindowPercent
@@ -831,6 +832,7 @@ private class DefaultProvidersSettingsViewModel(
     override fun openAddExtraModel(providerId: String) {
         if (!active) return
         val provider = findProvider(providerId) ?: return
+        if (provider.protocol == ProviderProtocol.GeminiInteractions) return
         val token = nextToken++
         mutableState.value = mutableState.value.copy(
             detailError = null,
@@ -2063,11 +2065,15 @@ private data class CatalogConnectionSignature(
     val baseUrl: String?,
     val apiKeyMasked: String?,
     val account: ProviderAccountConnection,
+    val geminiGeneration: Long?,
 )
 
 // A same-account renewal can itself cause Superseded. lastRefreshAt must not dismiss that feedback.
 private fun ProviderSummary.catalogConnection(): CatalogConnectionSignature =
-    CatalogConnectionSignature(ProviderCapability.Llm in capabilities, baseUrl, apiKeyMasked, accountConnection())
+    CatalogConnectionSignature(
+        ProviderCapability.Llm in capabilities, baseUrl, apiKeyMasked, accountConnection(),
+        generation.takeIf { protocol == ProviderProtocol.GeminiInteractions },
+    )
 
 private data class CatalogRefreshAnchor(
     val attempt: ModelCatalogAttemptDiagnostic?,

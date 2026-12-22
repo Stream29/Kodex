@@ -94,23 +94,7 @@ public actual fun SwitchCodec.switchCommits(
         add(target)
         if (!reuse) {
             if (!acp && !canReplay(window, target)) {
-                val expanded = window.flatMap { it.expandForLocalFallback() }
-                val repaired = repairWindowForLocalFallback(expanded)
-                val repairedCheckpoint = if (repaired != expanded && !repaired.containsNativeCompaction()) {
-                    CompactionPoint.Repaired(repaired).takeIf { canReplay(listOf(it), target) }
-                } else {
-                    null
-                }
-                if (repairedCheckpoint != null) {
-                    add(repairedCheckpoint)
-                } else {
-                    val pruned = pruneWindowWithHandoff(expanded, through)
-                    if (pruned != null && canReplay(listOf(pruned), target)) {
-                        add(pruned)
-                    } else {
-                        add(pureHandoffCheckpoint(through, retainedItems))
-                    }
-                }
+                add(replacement(window, through, target, retainedItems))
             }
             if (active != null) {
                 add(
@@ -124,4 +108,20 @@ public actual fun SwitchCodec.switchCommits(
         if (resume) add(Resume())
     }
     return SwitchCommitPlan(commits = commits, continuationReused = reuse)
+}
+
+public actual fun SwitchCodec.defaultReplacement(
+    window: List<AgentCommit>,
+    through: HistoryPosition,
+    target: KodexAgentSettings,
+    retainedItems: List<CompactionRetainedItem>,
+): CompactionPoint {
+    val expanded = window.flatMap { it.expandForLocalFallback() }
+    val repaired = repairWindowForLocalFallback(expanded)
+    if (repaired != expanded && !repaired.containsNativeCompaction()) {
+        val candidate = CompactionPoint.Repaired(repaired)
+        if (canReplay(listOf(candidate), target)) return candidate
+    }
+    return pruneWindowWithHandoff(expanded, through)?.takeIf { canReplay(listOf(it), target) }
+        ?: pureHandoffCheckpoint(through, retainedItems)
 }

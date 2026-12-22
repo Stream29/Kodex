@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchExcepti
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
+import io.github.stream29.kodex.agentturn.contract.GeminiReasoningEffortChange
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
@@ -458,6 +459,28 @@ internal class RpcAgentViewModel(
         val staged = validPending()
         val targetCwd = staged?.target ?: current.cwd
         val configuration = target(current.runner.providerConfig)
+        if (configuration is AgentProviderConfig.Gemini) {
+            val previous = current.runner.providerConfig as? AgentProviderConfig.Gemini
+            if (!resume && staged == null && previous == configuration) {
+                return@withLock RuntimeConfigurationResult.Unchanged
+            }
+            check(providerCatalog.value.llmProviderFor(configuration.providerId)
+                ?.chooseGemini(configuration.model, configuration.reasoningEffort) != null) {
+                "The selected provider, model or effort is unavailable. Refresh the catalog or choose another configuration."
+            }
+            if (previous != null && previous.providerId == configuration.providerId &&
+                (previous.model == configuration.model || allowModelPatch)
+            ) {
+                val patch = if (previous.model != configuration.model) {
+                    ExecutionConfigurationIntent.RunnerPatch.GeminiPatch(model = configuration.model)
+                } else ExecutionConfigurationIntent.RunnerPatch.GeminiPatch(
+                    reasoningEffort = configuration.reasoningEffort?.let { GeminiReasoningEffortChange.Set(it) }
+                        ?: GeminiReasoningEffortChange.Clear,
+                )
+                val intent = staged?.let { ExecutionConfigurationIntent.Target(it.target, patch) } ?: patch
+                return@withLock applyExecutionIntent(intent, targetCwd, resume)
+            }
+        }
         if (!resume && staged == null && configuration is AgentProviderConfig.Responses &&
             configuration == current.runner.providerConfig
         ) return@withLock RuntimeConfigurationResult.Applied
@@ -492,8 +515,10 @@ internal class RpcAgentViewModel(
     internal suspend fun selectAcpConfiguration(clientId: String, overrides: Map<String, String>, resume: Boolean): RuntimeConfigurationResult =
         selectExecution(resume) { AgentProviderConfig.Acp(clientId, overrides) }
 
-    internal suspend fun selectGeminiConfiguration(providerId: String, model: OpenAiModelId, resume: Boolean): RuntimeConfigurationResult =
-        selectExecution(resume) { AgentProviderConfig.Gemini(providerId, model) }
+    internal suspend fun selectGeminiConfiguration(
+        providerId: String, model: OpenAiModelId, reasoningEffort: ReasoningEffort?, resume: Boolean,
+    ): RuntimeConfigurationResult =
+        selectExecution(resume) { AgentProviderConfig.Gemini(providerId, model, reasoningEffort) }
 
     internal suspend fun applyAcpConfigOption(configId: String, value: String, resume: Boolean): RuntimeConfigurationResult =
         executionMutex.withLock {
@@ -516,14 +541,28 @@ internal class RpcAgentViewModel(
     ): RuntimeConfigurationResult = when (val result = binding.applyExecutionIntent(intent, resume, checkOwner = owner::ensureActive)) {
         is ReconfigureAgentExecutionResult.Updated -> {
             owner.ensureActive()
-            RuntimeConfigurationResult.Applied
+            RuntimeConfigurationResult.Observed(result.commitIndex)
         }
         is ReconfigureAgentExecutionResult.Rejected ->
             RuntimeConfigurationResult.Rejected(result, rejectionMessage(result, cwd.environmentId, cwd.path))
     }
 
-    override suspend fun updateModel(model: OpenAiModelId): Unit =
-        reconfigureResponses { it.copy(model = model) }
+    private suspend fun updateNativeField(model: OpenAiModelId? = null, effort: ReasoningEffort? = null) {
+        val result = selectExecution(resume = false, allowModelPatch = true) { current ->
+            when (current) {
+                is AgentProviderConfig.Gemini -> current.copy(
+                    model = model ?: current.model, reasoningEffort = effort ?: current.reasoningEffort,
+                )
+                is AgentProviderConfig.Responses -> current.copy(
+                    model = model ?: current.model, reasoningEffort = effort ?: current.reasoningEffort,
+                )
+                is AgentProviderConfig.Acp -> error("Select a native provider first.")
+            }
+        }
+        if (result is RuntimeConfigurationResult.Rejected) error(result.message)
+    }
+
+    override suspend fun updateModel(model: OpenAiModelId): Unit = updateNativeField(model = model)
 
     override suspend fun updateWorkingDirectory(workingDirectory: String): Unit = executionMutex.withLock {
         owner.ensureActive()
@@ -540,7 +579,14 @@ internal class RpcAgentViewModel(
         targetCwd: AgentCwd,
         targetProviderConfig: AgentProviderConfig,
         resume: Boolean,
-    ): KodexAgentSettings = when (val result = reconfigureExecutionResult(targetCwd, targetProviderConfig, resume)) {
+    ): KodexAgentSettings {
+        owner.ensureActive()
+        binding.commandEpoch()
+        val current = settings.value
+        if (!resume && targetProviderConfig is AgentProviderConfig.Gemini && validPending() == null &&
+            current.cwd == targetCwd && current.runner.providerConfig == targetProviderConfig
+        ) return current
+        return when (val result = reconfigureExecutionResult(targetCwd, targetProviderConfig, resume)) {
         is ReconfigureAgentExecutionResult.Updated -> {
             val observed = binding.settings.value
             if (observed.cwd == result.workspace &&
@@ -555,6 +601,7 @@ internal class RpcAgentViewModel(
             }
         }
         is ReconfigureAgentExecutionResult.Rejected -> error(rejectionMessage(result, targetCwd.environmentId, targetCwd.path))
+        }
     }
 
     private suspend fun reconfigureExecutionResult(
@@ -638,7 +685,7 @@ internal class RpcAgentViewModel(
     }
 
     override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit =
-        reconfigureResponses { it.copy(reasoningEffort = reasoningEffort) }
+        updateNativeField(effort = reasoningEffort)
 
     override suspend fun updateServiceTier(serviceTier: ServiceTier): Unit =
         reconfigureResponses { it.copy(serviceTier = serviceTier) }
@@ -739,7 +786,7 @@ private fun computeExecutionUnavailable(
         }
     }
     is AgentProviderConfig.Gemini ->
-        if (catalogs.llmProviderFor(runner.providerId)?.chooseGemini(runner.model) == null)
+        if (catalogs.llmProviderFor(runner.providerId)?.chooseGemini(runner.model, runner.reasoningEffort) == null)
             ExecutionUnavailableReason.ProviderUnavailable(runner.providerId) else null
     is AgentProviderConfig.Acp -> {
         if (acpClients != null && acpClients.none { it.id == runner.clientConfigId }) {

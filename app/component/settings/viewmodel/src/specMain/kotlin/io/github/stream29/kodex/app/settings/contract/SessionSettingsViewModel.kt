@@ -26,9 +26,12 @@ public data class SessionSettingsSnapshot(
     }
 }
 
+public fun AgentRunnerSettings.supportsSessionLimit(): Boolean =
+    this is AgentRunnerSettings.Responses || this is AgentRunnerSettings.Gemini
+
 /** Whether this session snapshot exposes any editable session-level settings on CurrentSession. */
 public fun SessionSettingsSnapshot.hasConfigurableSettings(): Boolean =
-    canRenameSession || settings.runner is AgentRunnerSettings.Responses
+    canRenameSession || settings.runner.supportsSessionLimit()
 
 public sealed interface SessionSettingsDataState {
     /** Opened without any captured session target (for example Global settings or New session). */
@@ -89,6 +92,7 @@ public class SessionSettingsDependencies(
 public sealed interface SessionLimitUpdateState {
     public data object Idle : SessionLimitUpdateState
     public data class Saving(public val requestedLimit: Long?) : SessionLimitUpdateState
+    /** Current observed value; does not attribute a concurrent settings commit to this command. */
     public data class Applied(public val limit: Long?) : SessionLimitUpdateState
     public data class Failed(public val message: String) : SessionLimitUpdateState
 }

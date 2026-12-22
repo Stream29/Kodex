@@ -150,6 +150,7 @@ public class SessionOperations(
                 readCreationSource(repository, it.agentId)?.creationFacts() != inherited?.creationFacts()
             ) return invalidSource
         }
+        creation.allocationRejection(settings)?.let { return SessionSpawnResult.Rejected(it) }
         checkAdmission()
         return withContext(NonCancellable) {
             val root = repository.create(settings.cwd, settings.runner.providerConfig, name)
@@ -191,6 +192,7 @@ public class SessionOperations(
         }
         if (current.cwd != parent.cwd) return reject(SubagentSpawnRejection.InvalidDirectory)
         if (current.creationFacts() != parent.creationFacts()) return reject(SubagentSpawnRejection.InvalidConfiguration)
+        creation.allocationRejection(settings)?.let { return reject(it.toSubagentRejection()) }
         checkAdmission()
         // The repository writes the child, parent anchor and first-input obligation in one transaction.
         val child = repository.spawnSubagent(

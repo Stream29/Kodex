@@ -16,6 +16,7 @@ import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderReques
 import io.github.stream29.kodex.app.settings.contract.builtInModels
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.geminiInteractionModels
 import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.credentialFailure
@@ -24,6 +25,7 @@ import io.github.stream29.kodex.backend.http.providerDenial
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.ModelCatalogSource
+import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiResult
@@ -100,6 +102,7 @@ public class ProviderManager(
     private var loadedRecordsRevision = 0L
     private var lastPublishedRecordsRevision = -1L
     private var lastPublishedSnapshots: Map<String, ProviderCatalogSnapshot> = emptyMap()
+    private var closed = false
 
     private data class ReconciledRemoteCatalog(
         val store: OpenAiModelCatalogStore,
@@ -177,7 +180,10 @@ public class ProviderManager(
         }
     }
 
+    // close() is non-suspending and cannot take writes. Serialize it with publication.
+    @Synchronized
     internal fun publishCatalogsLocked() {
+        if (closed) return
         val snapshots = catalogManager.snapshots.value
         val previousSnapshots = lastPublishedSnapshots
         val recordsChanged = loadedRecordsRevision != lastPublishedRecordsRevision
@@ -189,7 +195,9 @@ public class ProviderManager(
                 if (!recordsChanged && snapshot === previousSnapshots[record.id]) {
                     return@mapIndexed previousEntries[index]
                 }
-                val base = snapshot?.models ?: if (ProviderCapability.Llm in record.capabilities) {
+                val base = snapshot?.models ?: if (record.protocol != ProviderProtocol.GeminiInteractions &&
+                    ProviderCapability.Llm in record.capabilities
+                ) {
                     val builtIn = record.protocol.builtInModels()
                     if (record.extraModelIds.isEmpty()) builtIn else enrichModelCatalog(
                         builtIn, record.extraModelIds,
@@ -209,7 +217,9 @@ public class ProviderManager(
 
     private fun hasPendingRemoteCatalogReconcileLocked(): Boolean =
         mutableProviderCatalogs.value.any { entry ->
-            if (entry.catalogStatus.source != ModelCatalogSource.Remote) return@any false
+            if (entry.provider.protocol == ProviderProtocol.GeminiInteractions ||
+                entry.catalogStatus.source != ModelCatalogSource.Remote
+            ) return@any false
             val store = catalogManager.storeOrNull(entry.provider.id) ?: return@any false
             val recorded = reconciledRemoteCatalogByProvider[entry.provider.id]
             recorded == null || recorded.store !== store || recorded.baseModels != entry.baseModels
@@ -224,7 +234,7 @@ public class ProviderManager(
         settings: BackendSettings,
         acpEnvironment: suspend (String) -> String?,
     ): BackendSettings {
-        val catalogs = providerCatalogs.value
+        val catalogs = catalog.currentCatalogs()
         val entries = catalogs.associateBy { it.provider.id }
         fun invalid(message: String): Nothing = throw globalRejection(BusinessErrorCode.INVALID_SETTINGS, message)
         fun checkRoute(old: String?, id: String?, capability: ProviderCapability) {
@@ -257,8 +267,8 @@ public class ProviderManager(
                 }
             }
             is AgentProviderConfig.Gemini -> if (changed) {
-                selection = entries[candidate.providerId]?.chooseGemini(candidate.model)
-                    ?: invalid("Invalid Gemini Interactions provider or model.")
+                selection = entries[candidate.providerId]?.chooseGemini(candidate.model, candidate.reasoningEffort)
+                    ?: invalid("Gemini Interactions provider, model or reasoning effort unavailable. Refresh or select another model.")
             }
         }
         val title = settings.sessionTitle
@@ -352,15 +362,32 @@ public class ProviderManager(
         listAll().any { ProviderCapability.Llm in it.capabilities && it.protocol.responsesProtocol != null }
 
     public suspend fun testConnection(providerId: String): TestProviderConnectionResult {
-        childScope.ensureActive()
-        val record = writes.withLock { loadedRecords[providerId] }
-            ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
+        val (record, store) = writes.withLock {
+            catalog.requireProviderLocked(providerId) to catalogManager.storeOrNull(providerId)
+        }
         if (record.protocol == ProviderProtocol.GeminiInteractions) {
+            val started = TimeSource.Monotonic.markNow()
+            val result = catalog.refreshModelCatalog(providerId, store)
+            val ok = result.outcome == ModelCatalogRefreshOutcome.Succeeded
+            val count = result.status.modelCount
+            val message = when (result.outcome) {
+                ModelCatalogRefreshOutcome.Succeeded -> if (count == 0) {
+                    "Connected. No compatible models verified for this version were listed."
+                } else "Connected ($count compatible models)."
+                ModelCatalogRefreshOutcome.Failed -> "Model list refresh failed: ${result.status.lastAttempt?.failureReason ?: "unknown cause"}."
+                ModelCatalogRefreshOutcome.Cooldown -> "Check skipped: model list refresh is on cooldown."
+                ModelCatalogRefreshOutcome.Superseded -> "Check superseded: the provider connection changed."
+                ModelCatalogRefreshOutcome.Unavailable -> "Check unavailable: no active model catalog."
+            }
             return TestProviderConnectionResult(
-                ok = false,
-                message = "Gemini Interactions uses a built-in model catalog. Start a Gemini session to verify the key.",
+                ok = ok,
+                modelCount = if (ok) count else 0,
+                latencyMs = started.elapsedNow().inWholeMilliseconds,
+                message = "$message This check only verifies model listing, not inference access.",
+                catalogOutcome = result.outcome,
             )
         }
+        childScope.ensureActive()
         val target = record.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
             ?: return TestProviderConnectionResult(
                 ok = false,
@@ -444,6 +471,15 @@ public class ProviderManager(
             }
 
             for (record in rows) {
+                if (record.protocol == ProviderProtocol.GeminiInteractions) {
+                    val key = record.apiKey
+                    if (ProviderCapability.Llm in record.capabilities && !key.isNullOrBlank()) {
+                        catalogConfigs += ProviderCatalogConfig.gemini(
+                            record.id, key, geminiInteractionModels, ProviderProtocol.GeminiInteractions.builtInModels(),
+                        )
+                    }
+                    continue
+                }
                 val target = targets[record.id] ?: continue
                 if (ProviderCapability.Llm in record.capabilities) {
                     catalogConfigs += ProviderCatalogConfig(
@@ -486,9 +522,11 @@ public class ProviderManager(
      */
     private suspend fun reconcileSettingsReferences(bindFirstTitle: Boolean = false) {
         val (entries, readyRemoteCatalogs) = writes.withLock {
+            publishCatalogsLocked()
             val currentEntries = mutableProviderCatalogs.value
             val remoteCatalogs = buildMap<String, ReconciledRemoteCatalog> {
                 for (entry in currentEntries) {
+                    if (entry.provider.protocol == ProviderProtocol.GeminiInteractions) continue
                     if (entry.catalogStatus.source != ModelCatalogSource.Remote) continue
                     val store = catalogManager.storeOrNull(entry.provider.id) ?: continue
                     put(entry.provider.id, ReconciledRemoteCatalog(store, entry.baseModels))
@@ -514,8 +552,8 @@ public class ProviderManager(
                     current = currentProvider,
                     persisted = persisted,
                 )
-                is AgentProviderConfig.Gemini -> llms.firstOrNull { it.provider.id == currentProvider.providerId }
-                    ?.chooseGemini(currentProvider.model) ?: llms.firstNotNullOfOrNull { it.chooseGemini() }
+                is AgentProviderConfig.Gemini -> llms.firstOrNull { it.provider.id == currentProvider.providerId && it.provider.protocol == ProviderProtocol.GeminiInteractions }
+                    ?.let { currentProvider } ?: llms.firstNotNullOfOrNull { it.chooseGemini() }
                     ?: llms.firstNotNullOfOrNull { it.chooseResponses() }
                     ?: KodexNewSessionSettings().providerConfig
                 is AgentProviderConfig.Acp -> currentProvider
@@ -836,10 +874,15 @@ public class ProviderManager(
         }
     }
 
+    @Synchronized
     override fun close() {
+        if (closed) return
+        closed = true
         usageStores.values.forEach { runCatching { it.store.close() } }
         usageStores.clear()
         runCatching { catalogManager.close() }
+        lastPublishedSnapshots = emptyMap()
+        mutableProviderCatalogs.value = emptyList()
         childScope.cancel()
     }
 

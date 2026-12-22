@@ -17,6 +17,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentturn.contract.GeminiReasoningEffortChange
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -278,7 +280,7 @@ internal class CloudCliBackend(
             if (it.path.isBlank()) throw CliOperationRejected("InvalidWorkspace", "Working directory is blank.")
             AgentCwd(it.environmentId ?: previous.cwd.environmentId, it.path)
         } ?: previous.cwd
-        if (change.hasAcpOptions && change.hasResponsesOptions) {
+        if (change.hasAcpOptions && change.hasProviderOptions) {
             throw CliOperationRejected("Unsupported", "Provider and model options cannot be used with ACP options.")
         }
         val (config, runnerChange) = when {
@@ -297,7 +299,7 @@ internal class CloudCliBackend(
                     ExecutionRunnerTarget.Acp(id, overrides)
                 }
             }
-            change.hasResponsesOptions -> resolveProviderChange(old, change)
+            change.hasProviderOptions -> resolveProviderChange(previous.runner, change)
             else -> old to null
         }
         val validator = CloudExecutionTargetValidator(
@@ -324,38 +326,39 @@ internal class CloudCliBackend(
     }
 
     private suspend fun resolveProviderChange(
-        previous: AgentProviderConfig,
+        previous: AgentRunnerSettings,
         change: CliAgentConfigChange,
     ): Pair<AgentProviderConfig, ExecutionRunnerChange> {
-        val currentGemini = previous as? AgentProviderConfig.Gemini
+        val currentGemini = previous as? AgentRunnerSettings.Gemini
         val explicitProvider = change.providerId
-        val requestedId = explicitProvider ?: currentGemini?.providerId
-        val entry = requestedId?.let { id -> admission.read { providers.catalog.catalogsFlow.value }.firstOrNull { it.provider.id == id } }
-        val isGemini = if (explicitProvider == null) currentGemini != null
-            else entry?.provider?.protocol == ProviderProtocol.GeminiInteractions
-        if (isGemini) {
-            if (change.reasoningEffort != null || change.serviceTier != null) {
-                throw CliOperationRejected(
-                    "Unsupported",
-                    "Gemini Interactions does not support --reasoning-effort or --service-tier.",
-                )
+        val entry = explicitProvider?.let { id -> getProviderCatalogs().firstOrNull { it.provider.id == id } }
+        val effort = (change.reasoningEffort as? GeminiReasoningEffortChange.Set)?.value
+        if (entry?.provider?.protocol == ProviderProtocol.GeminiInteractions || (explicitProvider == null && currentGemini != null)) {
+            if (change.serviceTier != null) {
+                throw CliOperationRejected("Unsupported", "Gemini Interactions does not support --service-tier.")
             }
-            val inheritedModel = currentGemini?.takeIf { it.providerId == requestedId }?.model
-            val selected = entry?.chooseGemini(change.model ?: inheritedModel) ?: throw CliOperationRejected(
+            if (explicitProvider == null) {
+                val patch = RunnerPatch.GeminiPatch(change.model, change.reasoningEffort)
+                return patch.applyTo(requireNotNull(currentGemini)).providerConfig to patch
+            }
+            val inheritedModel = currentGemini?.providerConfig?.takeIf { it.providerId == explicitProvider }?.model
+            val selected = entry?.chooseGemini(change.model ?: inheritedModel, effort) ?: throw CliOperationRejected(
                 "Unsupported",
-                "Gemini provider '$requestedId' is unavailable or does not support the requested model.",
+                "Check `kodex provider models list $explicitProvider` and specify --model and a supported --reasoning-effort or default.",
             )
-            return selected to if (explicitProvider == null) RunnerPatch.GeminiPatch(selected.model)
-            else ExecutionRunnerTarget.Gemini(selected.providerId, selected.model)
+            return selected to ExecutionRunnerTarget.Gemini(selected.providerId, selected.model, selected.reasoningEffort)
+        }
+        if (change.reasoningEffort == GeminiReasoningEffortChange.Clear) {
+            throw CliOperationRejected("Unsupported", "--reasoning-effort default is only supported by Gemini Interactions.")
         }
 
         val patch = RunnerPatch.ResponsesPatch(
             providerId = explicitProvider,
             model = change.model,
-            reasoningEffort = change.reasoningEffort,
+            reasoningEffort = effort,
             serviceTier = change.serviceTier,
         )
-        val previousResponses = previous as? AgentProviderConfig.Responses
+        val previousResponses = previous.providerConfig as? AgentProviderConfig.Responses
         val providerId = explicitProvider ?: previousResponses?.providerId
         val selected = providers.execution.resolveResponses(previousResponses, patch) ?: throw CliOperationRejected(
             "Unsupported",
@@ -446,7 +449,7 @@ internal class CloudCliBackend(
     }
 
     override suspend fun listProviders() = admission.read { providers.list() }
-    override suspend fun getProviderCatalogs() = admission.read { providers.catalog.catalogsFlow.value }
+    override suspend fun getProviderCatalogs() = admission.read { providers.catalog.currentCatalogs() }
     override suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest) =
         globalOutcome { admission.run { providers.upsertApiKey(request) } }
     override suspend fun updateProvider(request: UpdateProviderRequest) =

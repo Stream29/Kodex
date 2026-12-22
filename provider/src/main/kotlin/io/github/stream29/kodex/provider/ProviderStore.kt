@@ -330,7 +330,7 @@ public fun StoredProvider.validatePatch(request: UpdateProviderRequest): Provide
         if (protocol == ProviderProtocol.GeminiInteractions) {
             val baseUrl = request.baseUrl
             require(baseUrl == null || baseUrl.trim() == protocol.defaultBaseUrl) {
-                "Gemini Interactions only supports the official Google endpoint."
+                "Gemini Interactions uses a fixed Google endpoint; Vertex AI and proxies are not supported."
             }
         } else {
             require(request.geminiStore == null) { "Interaction storage is only configurable for Gemini Interactions." }

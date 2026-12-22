@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentstate.impl
 
 import io.github.stream29.kodex.agentstorage.contract.ext.*
 import io.github.stream29.kodex.agentstate.contract.switchCommits
+import io.github.stream29.kodex.agentstate.contract.FrozenSwitchWindow
 
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
@@ -102,12 +103,14 @@ public suspend fun ProviderHost.switchLlm(
     request: SwitchLlmRequest,
     targetCodec: SwitchCodec,
     commitPreparation: SwitchCommitPreparation? = null,
+    prefixSource: AgentContextPrefixSource? = null,
 ): SwitchLlmResult = try {
     switchAt(
         frontier = ownedFrontier(),
         request = request,
         targetCodec = targetCodec,
         commitPreparation = commitPreparation,
+        prefixSource = prefixSource,
         frozenPending = emptyList(),
         settled = emptyList(),
     )
@@ -117,7 +120,9 @@ public suspend fun ProviderHost.switchLlm(
     if (failure.isProviderWriteOwnershipLost()) throw failure
     SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged, openAiFailureSummary(failure))
 } catch (failure: ProviderUnavailableException) {
-    SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable, openAiFailureSummary(failure))
+    SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable, failure.message, failure)
+} catch (failure: SwitchContextUnavailable) {
+    SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable, failure.message)
 } catch (failure: SwitchTargetUnsupportedException) {
     SwitchLlmResult.Rejected(SwitchLlmRejection.Unsupported, failure.message)
 }
@@ -134,6 +139,7 @@ public suspend fun ProviderHost.switchLlm(
     commitPreparation: SwitchCommitPreparation? = null,
     frozenPending: List<PendingRecord> = emptyList(),
     settled: List<AgentCommit.CompletedTool> = emptyList(),
+    prefixSource: AgentContextPrefixSource? = null,
 ): SwitchLlmResult = try {
     val actual = ownedFrontier()
     if (actual != frozenFrontier) {
@@ -150,6 +156,7 @@ public suspend fun ProviderHost.switchLlm(
             request = request,
             targetCodec = targetCodec,
             commitPreparation = commitPreparation,
+            prefixSource = prefixSource,
             frozenPending = frozenPending,
             settled = settled,
         )
@@ -160,7 +167,9 @@ public suspend fun ProviderHost.switchLlm(
     if (failure.isProviderWriteOwnershipLost()) throw failure
     SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged, openAiFailureSummary(failure))
 } catch (failure: ProviderUnavailableException) {
-    SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable, openAiFailureSummary(failure))
+    SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable, failure.message, failure)
+} catch (failure: SwitchContextUnavailable) {
+    SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable, failure.message)
 } catch (failure: SwitchTargetUnsupportedException) {
     SwitchLlmResult.Rejected(SwitchLlmRejection.Unsupported, failure.message)
 }
@@ -170,6 +179,7 @@ private suspend fun ProviderHost.switchAt(
     request: SwitchLlmRequest,
     targetCodec: SwitchCodec,
     commitPreparation: SwitchCommitPreparation?,
+    prefixSource: AgentContextPrefixSource?,
     frozenPending: List<PendingRecord>,
     settled: List<AgentCommit.CompletedTool>,
 ): SwitchLlmResult {
@@ -227,16 +237,13 @@ private suspend fun ProviderHost.switchAt(
             source.autoCompactionTokenLimit
         },
     )
-    val preparedCodec = targetCodec.prepare(
-        source = source,
-        target = target,
-        agentId = storage.agentId,
-        revertClock = revertClock,
-    )
-    val active = storage.latestActiveContinuationWithIndex(revertClock.value, index)?.cursor
+    val cursor = storage.latestActiveContinuationWithIndex(revertClock.value, replayThrough)
+    val active = cursor?.cursor
     val through = storage.getLastCommitsIn(replayThrough..replayThrough, limit = 1, expectedRevertClock = revertClock).last().position
-    val window = if (target.runner is AgentRunnerSettings.Acp) emptyList() else
-        storage.modelWindowAt(replayThrough, revertClock).map { it.commit }
+    val rows = if (target.runner is AgentRunnerSettings.Acp) emptyList() else storage.modelWindowAt(replayThrough, revertClock)
+    val frozen = FrozenSwitchWindow(storage, frontier, replayThrough, through, rows, cursor, settled, prefixSource)
+    val preparedCodec = targetCodec.prepare(source, target, frozen)
+    val window = rows.map { it.commit }
     val prospectiveWindow = if (settled.isEmpty() || target.runner is AgentRunnerSettings.Acp) {
         window
     } else {
@@ -271,10 +278,13 @@ private suspend fun ProviderHost.switchAt(
     }
 
     val expectedPendingForCommit = frozenPending.takeIf { it.isNotEmpty() }
+    var writing = false
     val commitIndex = try {
+        preparedCodec.revalidate()
+        writing = true
         commit(frontier, commits, replayThrough = replayThrough, expectedPending = expectedPendingForCommit)
     } catch (failure: Throwable) {
-        val outcomeUnknown = failure !is RevertClockMismatchException &&
+        val outcomeUnknown = writing && failure !is RevertClockMismatchException &&
             failure !is MainTrackFrontierMismatchException
         onCommitFailed?.let { compensate ->
             withContext(NonCancellable) {
@@ -357,3 +367,5 @@ private fun KodexAgentSettings.switchRunner(request: SwitchLlmRequest): AgentRun
             )
         }
     }
+
+internal class SwitchContextUnavailable(message: String) : IllegalStateException(message)

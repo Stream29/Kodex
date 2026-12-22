@@ -121,7 +121,7 @@ private class DefaultRuntimeConfigurationViewModel(
                 resume,
             )
             is RuntimeMenuSelection.GeminiModel ->
-                dependencies.selectGeminiConfiguration(selection.providerId, selection.model, resume)
+                dependencies.selectGeminiConfiguration(selection.providerId, selection.model, selection.reasoningEffort, resume)
             is RuntimeMenuSelection.AcpConfiguration ->
                 dependencies.selectAcpConfiguration(selection.clientConfigId, selection.configOverrides, resume)
             is RuntimeMenuSelection.AcpOption ->
@@ -176,39 +176,36 @@ private fun project(
     effectiveEnvironmentId: String,
     acpClients: List<AcpClientConfig>,
 ): RuntimeConfigurationState {
-    val responses = runner as? RuntimeRunnerConfiguration.Responses
     val providerOptions = providerCatalog
         .filter { ProviderCapability.Llm in it.provider.capabilities }
         .distinctBy { it.provider.id }
         .map { entry ->
+            val rows = entry.baseModels.distinctBy { it.slug }
+            val names = rows.groupingBy { it.displayName.ifBlank { it.slug.value } }.eachCount()
             RuntimeConfigurationProviderOption(
                 providerId = entry.provider.id,
                 label = entry.provider.label,
                 protocol = entry.provider.protocol,
-                models = entry.baseModels.distinctBy { it.slug }.mapNotNull { row ->
+                models = rows.mapNotNull { row ->
+                    val name = row.displayName.ifBlank { row.slug.value }
+                    val label = if (names.getValue(name) > 1) "$name (${row.slug.value})" else name
+                    val efforts = entry.availableReasoningEfforts(row.slug)
                     if (entry.provider.protocol == ProviderProtocol.GeminiInteractions) {
                         return@mapNotNull entry.chooseGemini(row.slug)?.let {
-                            RuntimeConfigurationModelOption(row.slug, emptyList(), emptyList())
+                            RuntimeConfigurationModelOption(row.slug, efforts, emptyList(), row.defaultReasoningLevel, label)
                         }
                     }
-                    val efforts = entry.availableReasoningEfforts(row.slug)
                     val tiers = entry.availableServiceTiers(row.slug)
                     if (efforts.isEmpty() || tiers.isEmpty()) null else RuntimeConfigurationModelOption(
-                        row.slug, efforts, tiers, entry.chooseResponses(model = row.slug)?.reasoningEffort,
+                        row.slug, efforts, tiers, entry.chooseResponses(model = row.slug)?.reasoningEffort, label,
                     )
                 },
                 defaultModel = entry.chooseGemini()?.model ?: entry.chooseResponses()?.model,
-                health = entry.provider.health,
-                geminiStore = entry.provider.geminiStore,
             )
         }
-    val activeModelOptions = responses?.let {
-        providerOptions.firstOrNull { provider -> provider.providerId == it.providerId }?.models
-    }.orEmpty()
     return RuntimeConfigurationState(
         runner = runner,
         providerOptions = providerOptions,
-        modelOptions = activeModelOptions,
         effectiveEnvironmentId = effectiveEnvironmentId,
         acpClients = acpClients,
     )

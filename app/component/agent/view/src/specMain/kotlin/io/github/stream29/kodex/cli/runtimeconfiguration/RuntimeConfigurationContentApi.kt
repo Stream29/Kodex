@@ -3,7 +3,6 @@ package io.github.stream29.kodex.cli.runtimeconfiguration
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
-import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 
 /** Renderer presentation only; keys preserve provider/model/effort/tier or ACP option identity. */
@@ -54,12 +53,7 @@ public data class RuntimeMenuControlEntry(
 
 public data class RuntimeConfigurationMenu(
     public val controls: List<RuntimeMenuControlEntry>,
-) {
-    public val modelLabel: String
-        get() = controls.firstOrNull { it.id == RuntimeMenuControl.ProviderModelId }?.triggerLabel.orEmpty()
-    public val models: List<RuntimeMenuEntry>
-        get() = controls.firstOrNull { it.id == RuntimeMenuControl.ProviderModelId }?.roots.orEmpty()
-}
+)
 
 /**
  * A displayed selection is admitted only for the exact current [viewModel].

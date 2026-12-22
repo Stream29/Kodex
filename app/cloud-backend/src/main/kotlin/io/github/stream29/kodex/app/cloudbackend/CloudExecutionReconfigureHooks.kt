@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.Validation
 import io.github.stream29.kodex.agentsession.AcpClientBinding
 import io.github.stream29.kodex.agentsession.resolveAcpClientBinding
+import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
@@ -81,10 +82,7 @@ internal class CloudExecutionTargetValidator(
                 )
                 config
             }
-            is AgentProviderConfig.Gemini -> resolveGemini(config) ?: return Validation.Rejected(
-                SwitchLlmRejection.Unsupported,
-                "Gemini provider '${config.providerId}' is unavailable or does not support model '${config.model.value}'.",
-            )
+            is AgentProviderConfig.Gemini -> config
             is AgentProviderConfig.Responses -> {
                 val old = previous.runner.providerConfig as? AgentProviderConfig.Responses
                 val patch = ResponsesPatch(
@@ -105,7 +103,19 @@ internal class CloudExecutionTargetValidator(
                 selected
             }
         }
-        if (cwd == previous.cwd) return Validation.Accepted(cwd, normalizedConfig, normalizedOptions, normalizedAcpOptions)
+        // Directory validation may suspend across a catalog replacement. Check the exact binding last.
+        suspend fun admit(target: AgentCwd, release: (() -> Unit)? = null): Validation {
+            if (config is AgentProviderConfig.Gemini && resolveGemini(config) != config) {
+                val detail = "Gemini provider '${config.providerId}' is unavailable or does not support " +
+                    "model '${config.model.value}' with reasoning effort '${config.reasoningEffort?.wireName ?: "default"}'. " +
+                    "Refresh the catalog or choose another configuration."
+                return Validation.Rejected(
+                    SwitchLlmRejection.Unsupported, detail, ProviderUnavailableException(config.providerId, detail),
+                )
+            }
+            return Validation.Accepted(target, normalizedConfig, normalizedOptions, normalizedAcpOptions, release)
+        }
+        if (cwd == previous.cwd) return admit(cwd)
         val hub = bridge.currentHub()
             ?: return Validation.Rejected(SwitchLlmRejection.TargetUnavailable, "No execution environment is connected.")
         val id = try {
@@ -136,10 +146,9 @@ internal class CloudExecutionTargetValidator(
             ) {
                 return Validation.Rejected(SwitchLlmRejection.TargetUnavailable, "Target environment connection changed.")
             }
-            return Validation.Accepted(
-                cwd.copy(path = (validation as DirectoryValidationResult.Directory).path),
-                normalizedConfig, normalizedOptions, normalizedAcpOptions, releaseGuard = { lock.unlock() },
-            ).also { handoff = true }
+            return admit(cwd.copy(path = (validation as DirectoryValidationResult.Directory).path)) {
+                lock.unlock()
+            }.also { handoff = it is Validation.Accepted }
         } finally {
             if (!handoff) lock.unlock()
         }

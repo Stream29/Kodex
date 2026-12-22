@@ -23,6 +23,10 @@ public data class NewSessionSettingsState(
     public val settings: KodexNewSessionSettings,
     public val providerOptions: List<ProviderSummary> = emptyList(),
     public val modelOptions: List<OpenAiModelId>,
+    public val modelLabels: Map<OpenAiModelId, String> = emptyMap(),
+    public val defaultEffort: ReasoningEffort? = null,
+    /** A Gemini provider without Hydrogen awaits an explicit model before admission. */
+    public val pendingGeminiId: String? = null,
     public val selectedProviderUnavailable: Boolean = false,
     public val active: Boolean = true,
     public val environments: List<EnvironmentDescriptor> = emptyList(),
@@ -92,7 +96,7 @@ public interface NewSessionSettingsViewModel : AutoCloseable {
     public fun selectAcpClient(expectedRevision: Long, clientConfigId: String): Unit
 
     /**
-     * Admits the selected Responses provider, effective environment and compatible model together.
+     * Admits the selected provider, effective environment and compatible model together.
      * @throws CancellationException if synchronous admission is cancelled.
      */
     public fun updateProvider(expectedRevision: Long, providerId: String?): Unit
@@ -104,10 +108,10 @@ public interface NewSessionSettingsViewModel : AutoCloseable {
     public fun updateModel(expectedRevision: Long, model: OpenAiModelId): Unit
 
     /**
-     * Admits an effort change against the execution group baseline.
+     * Admits an effort change against the execution group baseline. Null selects the Gemini server default.
      * @throws CancellationException if synchronous admission is cancelled.
      */
-    public fun updateReasoningEffort(expectedRevision: Long, reasoningEffort: ReasoningEffort): Unit
+    public fun updateReasoningEffort(expectedRevision: Long, reasoningEffort: ReasoningEffort?): Unit
 
     /**
      * Admits a tier change against the execution group baseline.

@@ -32,7 +32,7 @@ internal fun KodexAgentSettings.resolveIntent(
             change.applyTo(base)
         }
         is RunnerPatch.GeminiPatch -> (runner as? AgentRunnerSettings.Gemini)?.let {
-            it.copy(providerConfig = it.providerConfig.copy(model = change.model))
+            change.applyTo(it)
         }
         is RunnerPatch.AcpOptions -> {
             if (change.overrides.keys.any(String::isBlank)) {
@@ -59,6 +59,7 @@ internal fun KodexAgentSettings.resolveIntent(
         }
     } ?: cwd
     val limitIntent = intent as? ExecutionConfigurationIntent.AutoCompactionTokenLimit
+    if (limitIntent != null && acp != null) return null
     return SwitchLlmRequest(
         targetCwd, next.providerConfig, epoch,
         next as? AgentRunnerSettings.Responses,
@@ -78,6 +79,11 @@ internal fun KodexAgentSettings.resolveIntent(
         acpOptions = next as? AgentRunnerSettings.Acp,
     )
 }
+
+internal fun SwitchLlmRequest.isUnchangedGemini(previous: KodexAgentSettings): Boolean =
+    !resume && previous.runner is AgentRunnerSettings.Gemini && cwd == previous.cwd &&
+        providerConfig == previous.runner.providerConfig &&
+        (!updateAutoCompactionTokenLimit || autoCompactionTokenLimit == previous.autoCompactionTokenLimit)
 
 private fun AgentCwd.withResolvedPath(target: String): AgentCwd {
     if (target.isBlank()) throw RejectedControl(SwitchLlmRejection.InvalidWorkspace.name, "Working directory is blank.")
@@ -115,9 +121,14 @@ private fun ExecutionRunnerTarget.bind(
         )
     }
     is ExecutionRunnerTarget.Gemini -> providerId.takeIf(String::isNotBlank)?.let {
-        AgentRunnerSettings.Gemini(AgentProviderConfig.Gemini(it, model))
+        AgentRunnerSettings.Gemini(AgentProviderConfig.Gemini(it, model, reasoningEffort))
     }
 }
 
-internal class RejectedControl(val code: String, message: String, cause: Throwable? = null) :
+internal class RejectedControl(
+    val code: String,
+    message: String,
+    cause: Throwable? = null,
+    val geminiUnavailable: Boolean = false,
+) :
     IllegalArgumentException(message, cause)

@@ -14,7 +14,6 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.io.IOException
 import java.io.InputStream
@@ -57,7 +56,17 @@ internal data class GeminiInteractionsUsage(val raw: JsonObject) {
     val totalTokens: Long? get() = count("total_tokens")
     val initialInputTokens: Long? get() = count("initial_input_tokens")
 
-    private fun count(key: String): Long? = (raw[key] as? JsonPrimitive)?.longOrNull
+    fun missing(key: String): Boolean = raw[key] == null || raw[key] == JsonNull
+
+    private fun count(key: String): Long? {
+        val value = raw[key] as? JsonPrimitive ?: return null
+        if (value.isString || !integer.matches(value.content)) return null
+        return value.content.toLongOrNull()
+    }
+
+    private companion object {
+        val integer = Regex("-?0|[1-9][0-9]*")
+    }
 }
 
 internal enum class GeminiInteractionsErrorKind {
@@ -334,10 +343,8 @@ internal fun geminiRejected(
     val message = error?.geminiString("message").orEmpty().trim().lowercase()
     val invalidPrevious = codes.any {
         it in setOf("previous_interaction_not_found", "invalid_previous_interaction_id", "previous_interaction_expired")
-    } || ("not_found" in codes && (
-        (httpStatus == 404 && message == "requested entity was not found.") ||
-            message.contains("previous_interaction_id") || message.contains("previous interaction")
-        ))
+    } || ("not_found" in codes &&
+        (message.contains("previous_interaction_id") || message.contains("previous interaction")))
     val contextOverflow = codes.any {
         it in setOf("context_length_exceeded", "context_window_exceeded", "input_token_limit_exceeded")
     } || ("invalid_argument" in codes && (

@@ -52,7 +52,9 @@ internal fun runtimeConfigurationButtonWidths(
         ),
     )
     is AgentRunnerSettings.Gemini -> runtimeConfigurationButtonWidths(RuntimeConfigurationState(
-        runner = RuntimeRunnerConfiguration.Gemini(runner.providerConfig.providerId, runner.providerConfig.model),
+        runner = RuntimeRunnerConfiguration.Gemini(
+            runner.providerConfig.providerId, runner.providerConfig.model, runner.providerConfig.reasoningEffort,
+        ),
     ))
 }
 

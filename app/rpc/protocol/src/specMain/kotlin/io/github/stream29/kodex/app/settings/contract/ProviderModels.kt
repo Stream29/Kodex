@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.settings.contract
 
+import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -13,9 +14,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.applyModelOverrides
+import io.github.stream29.kodex.openai.exactModelOrNull
 import io.github.stream29.kodex.openai.resolveModelInfo
 import io.github.stream29.kodex.openai.validateExtraModelIds
 import io.github.stream29.kodex.openai.validateModelOverrideRules
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
@@ -43,6 +47,13 @@ public enum class ProviderProtocol {
             DeepSeekResponses -> OpenAiResponsesProtocol.DeepSeekResponses
             GeminiInteractions -> null
         }
+}
+
+public fun ProviderProtocol.displayLabel(): String = when (this) {
+    ProviderProtocol.ChatGptOAuth -> "ChatGPT OAuth"
+    ProviderProtocol.CodexApi -> "Codex API"
+    ProviderProtocol.DeepSeekResponses -> "DeepSeek Responses"
+    ProviderProtocol.GeminiInteractions -> "Gemini Interactions"
 }
 
 public const val GeminiStorageDisclosure: String =
@@ -175,12 +186,19 @@ public val ProviderCatalogEntry.models: List<ModelInfo>
 
 /** Resolves [model] against [ProviderCatalogEntry.baseModels] and applies [ProviderSummary.modelOverrides] to the requested slug. */
 public fun ProviderCatalogEntry.resolveModel(model: OpenAiModelId): ModelInfo =
-    resolveModelInfo(baseModels, model, provider.modelOverrides)
+    if (provider.protocol == ProviderProtocol.GeminiInteractions) {
+        exactModelOrNull(baseModels, model, provider.modelOverrides) ?: ModelInfo(model, model.value)
+    } else resolveModelInfo(baseModels, model, provider.modelOverrides)
 
 public expect fun ProviderCatalogEntry.availableReasoningEfforts(model: OpenAiModelId): List<ReasoningEffort.Known>
 public expect fun ProviderCatalogEntry.availableServiceTiers(model: OpenAiModelId): List<ServiceTier>
 
-public expect fun ProviderCatalogEntry.chooseGemini(model: OpenAiModelId? = null): AgentProviderConfig.Gemini?
+public expect val geminiInteractionModels: Map<OpenAiModelId, ModelInfo>
+
+public expect fun ProviderCatalogEntry.chooseGemini(
+    model: OpenAiModelId? = null,
+    reasoningEffort: ReasoningEffort? = null,
+): AgentProviderConfig.Gemini?
 
 /** Returns null if an explicit choice is invalid or no valid default exists. Null patch fields are omitted. */
 public expect fun ProviderCatalogEntry.chooseResponses(
@@ -251,7 +269,7 @@ public data class UpsertApiKeyProviderRequest(
         require(!(baseUrl ?: protocol.defaultBaseUrl).isNullOrBlank()) { "Provider baseUrl must not be blank." }
         if (protocol == ProviderProtocol.GeminiInteractions) {
             require(baseUrl == null || baseUrl.trim() == protocol.defaultBaseUrl) {
-                "Gemini Interactions only supports the official Google endpoint."
+                "Gemini Interactions uses a fixed Google endpoint; Vertex AI and proxies are not supported."
             }
         } else {
             require(geminiStore == null) { "Interaction storage is only configurable for Gemini Interactions." }
@@ -301,6 +319,10 @@ public data class TestProviderConnectionResult(
     public val modelCount: Int = 0,
     public val latencyMs: Long = 0L,
     public val message: String? = null,
+    /** Gemini checks refresh the compatible catalog. Only a successful check reports a count. */
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val catalogOutcome: ModelCatalogRefreshOutcome? = null,
 )
 
 /** Explicit unavailability projection when a session's bound execution target was deleted or disabled. */

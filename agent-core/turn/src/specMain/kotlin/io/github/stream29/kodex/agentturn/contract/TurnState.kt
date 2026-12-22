@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentturn.contract
 
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import kotlinx.serialization.SerialName
@@ -20,6 +21,8 @@ public sealed interface TurnState {
         /** Null only before the lease is bound to the durable clock allocated by beginTurn. */
         public val turnClock: TurnClock? = null,
         public val phase: TurnPhase = TurnPhase.Running,
+        /** Unbound lease only. Survives exact ACK so recovery need not infer its cause from the remaining queue. */
+        public val geminiDrainFrontier: MainTrackFrontier? = null,
     ) : TurnState {
         init {
             require(turnClock != null || phase == TurnPhase.Running || phase is TurnPhase.Cancelling)

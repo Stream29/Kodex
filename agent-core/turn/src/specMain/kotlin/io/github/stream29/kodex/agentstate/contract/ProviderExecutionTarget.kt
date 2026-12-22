@@ -33,6 +33,12 @@ public class GeminiExecutionTarget(
     public val store: Boolean,
     public val baseModels: List<ModelInfo>? = null,
     public val modelOverrides: List<ProviderModelOverrideRule> = emptyList(),
+    /** Process-local identity, compared by reference only. */
+    public val catalogIdentity: Any? = null,
+    /** Compatibility rows for a missing binding during the first refresh, never a fallback catalog. */
+    public val initialModels: Collection<ModelInfo> = emptyList(),
+    /** Joins only the unsettled initial attempt. Null result means this connection was retired. */
+    public val awaitInitial: (suspend () -> GeminiExecutionTarget?)? = null,
 )
 
 /** Thrown when the bound LLM provider is unavailable or has its `llm` capability disabled. */

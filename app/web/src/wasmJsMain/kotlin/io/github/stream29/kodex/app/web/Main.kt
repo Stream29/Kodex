@@ -27,7 +27,6 @@ import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.app.ui.compose.FrontendToastOverlay
 import io.github.stream29.kodex.app.ui.compose.openBrowserExternalUrl
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
-import io.github.stream29.kodex.app.application.contract.FrontendToast
 import io.github.stream29.kodex.app.application.contract.FrontendToastHost
 import io.github.stream29.kodex.app.application.contract.SidebarLocalSeed
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
@@ -168,11 +167,9 @@ private fun browserOnlineWakeups(): Flow<Unit> = callbackFlow {
 
 internal class CloudWorkspace(
     val authenticationExpired: StateFlow<String?>,
-    val toasts: StateFlow<List<FrontendToast>>,
-    val dismissToast: (Long) -> Unit,
+    val toastHost: FrontendToastHost,
     val viewModel: ApplicationViewModel? = null,
     val sidebarSettings: SidebarSettingsViewModel? = null,
-    val toastHost: FrontendToastHost? = null,
     val content: @Composable (SettingsHostCapabilities, BrowserSessionDisplay) -> Unit,
 )
 
@@ -301,11 +298,9 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
             ) { app ->
                 show(CloudWorkspace(
                     app.authenticationExpired,
-                    app.toasts,
-                    app::dismissToast,
+                    app.toastHost,
                     app.viewModel,
                     app.sidebarSettings,
-                    app.toastHost,
                 ) { capabilities, session ->
                     ComposeApplicationScreen(
                         app.viewModel, app.newLineKey, app.sidebarSettings, app.reportUnhandledError,
@@ -486,7 +481,7 @@ internal fun CloudBrowserApplication(
                                     sidebarSettings = app.sidebarSettings,
                                     preloadedSidebarSeed = preloadedSidebarSeed,
                                     preloadedWorkspaceSeed = preloadedWorkspaceSeed,
-                                    toastHost = app.toastHost ?: viewModel.toastHost,
+                                    toastHost = app.toastHost,
                                     registerPageFlush = registerPageFlush,
                                 )
                             }
@@ -843,13 +838,15 @@ internal fun CloudBrowserApplication(
                                     ),
                                 ),
                             )
-                            val toasts by authenticatedApp.toasts.collectAsState()
-                            FrontendToastOverlay(
-                                toasts, authenticatedApp.dismissToast,
-                                Modifier.align(Alignment.TopEnd)
-                                    .padding(top = 52.dp, end = 52.dp, start = 12.dp, bottom = 12.dp)
-                                    .heightIn(max = viewportHeight / 2),
-                            )
+                            val toastHost = authenticatedApp.toastHost
+                            key(toastHost) {
+                                FrontendToastOverlay(
+                                    toastHost.toasts.collectAsState().value, toastHost::dismissToast,
+                                    Modifier.align(Alignment.TopEnd)
+                                        .padding(top = 52.dp, end = 52.dp, start = 12.dp, bottom = 12.dp)
+                                        .heightIn(max = viewportHeight / 2),
+                                )
+                            }
                         }
                     }
                 }

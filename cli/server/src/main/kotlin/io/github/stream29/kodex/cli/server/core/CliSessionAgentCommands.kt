@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.*
+import io.github.stream29.kodex.agentturn.contract.GeminiReasoningEffortChange
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.auth.CallerIdentity
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -384,7 +385,7 @@ internal data class ParsedSpawnArgs(
     val acpClientConfigId: String?,
     val acpConfigOverrides: List<Pair<String, String>>,
     val model: OpenAiModelId?,
-    val reasoningEffort: ReasoningEffort?,
+    val reasoningEffort: GeminiReasoningEffortChange?,
     val serviceTier: ServiceTier?,
 ) {
     val hasProviderOptions: Boolean
@@ -413,6 +414,7 @@ internal fun parseSpawnArguments(args: CliArguments): ParsedSpawnArgs {
         OpenAiModelId(raw)
     }
     val effort = args.option("--reasoning-effort")?.let { raw ->
+        if (raw == "default") return@let GeminiReasoningEffortChange.Clear
         if (raw.isBlank()) cliUsage("Reasoning effort must not be blank.")
         val decoded = try {
             CliJson.decodeFromJsonElement(ReasoningEffortSerializer, JsonPrimitive(raw))
@@ -423,7 +425,7 @@ internal fun parseSpawnArguments(args: CliArguments): ParsedSpawnArgs {
         if (OpenAiResponsesProtocol.entries.none { it.normalizeEffort(decoded) is ReasoningEffort.Known }) {
             cliUsage("Invalid --reasoning-effort '$raw'.")
         }
-        decoded
+        GeminiReasoningEffortChange.Set(decoded)
     }
     val tier = args.option("--service-tier")?.let { raw ->
         ServiceTier.entries.firstOrNull { it.requestValue == raw } ?: cliUsage("Invalid --service-tier '$raw'.")
@@ -509,21 +511,32 @@ internal suspend fun foldSpawnOptions(
                 ?: "No matching LLM provider is available.",
         )
         if (entry.provider.protocol == ProviderProtocol.GeminiInteractions) {
-            if (spawn.reasoningEffort != null || spawn.serviceTier != null) {
+            if (spawn.serviceTier != null) {
                 throw CliOperationRejected(
                     "invalid_configuration",
-                    "Gemini Interactions does not support --reasoning-effort or --service-tier.",
+                    "Gemini Interactions does not support --service-tier.",
                 )
             }
-            val inheritedModel = (base as? AgentProviderConfig.Gemini)
-                ?.takeIf { it.providerId == entry.provider.id }?.model
-            entry.chooseGemini(spawn.model ?: inheritedModel)
-                ?: throw CliOperationRejected("invalid_configuration", "Unsupported model for '${entry.provider.id}'.")
+            val inheritedGemini = (base as? AgentProviderConfig.Gemini)?.takeIf { it.providerId == entry.provider.id }
+            val model = spawn.model ?: inheritedGemini?.model
+            val effort = when (val option = spawn.reasoningEffort) {
+                null -> inheritedGemini?.takeIf { it.model == model }?.reasoningEffort
+                GeminiReasoningEffortChange.Clear -> null
+                is GeminiReasoningEffortChange.Set -> option.value
+            }
+            entry.chooseGemini(model, effort) ?: throw CliOperationRejected(
+                "invalid_configuration",
+                "No matching Gemini model and reasoning effort. Check `kodex provider models list ${entry.provider.id}` and specify --model and a supported --reasoning-effort or default.",
+            )
         } else {
+            if (spawn.reasoningEffort == GeminiReasoningEffortChange.Clear) {
+                throw CliOperationRejected("invalid_configuration", "--reasoning-effort default is only supported by Gemini Interactions.")
+            }
             val old = (base as? AgentProviderSelection.Responses)?.let {
                 if (providerId == null) it.copy(providerId = entry.provider.id) else it
             }
-            entry.chooseResponses(old, spawn.model, spawn.reasoningEffort, spawn.serviceTier)
+            val effort = (spawn.reasoningEffort as? GeminiReasoningEffortChange.Set)?.value
+            entry.chooseResponses(old, spawn.model, effort, spawn.serviceTier)
                 ?: throw CliOperationRejected("invalid_configuration", "Unsupported model, reasoning effort or service tier for '${entry.provider.id}'.")
         }
     }

@@ -9,36 +9,56 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.globalRejection
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.ModelCatalogSource
+import io.github.stream29.kodex.openai.ModelCatalogStatus
+import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageRefreshResult
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageState
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageStore
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.openai.accountusage.CodexUsageResetNotAvailableException
 import io.github.stream29.kodex.openai.accountusage.sameCodexUsageAccount
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.withLock
 
 public class ProviderCatalogAndUsage internal constructor(private val manager: ProviderManager) {
     public val catalogsFlow: StateFlow<List<ProviderCatalogEntry>> = manager.providerCatalogs
 
+    public suspend fun currentCatalogs(): List<ProviderCatalogEntry> = manager.writes.withLock {
+        manager.publishCatalogsLocked()
+        catalogsFlow.value
+    }
+
     public suspend fun refreshModelCatalog(providerId: String): ModelCatalogRefreshResult {
-        manager.childScope.ensureActive()
-        val result = manager.catalogManager.refresh(providerId)
-        if (result != null) {
-            manager.writes.withLock { manager.publishCatalogsLocked() }
-            return result
+        val store = manager.writes.withLock {
+            requireProviderLocked(providerId)
+            manager.catalogManager.storeOrNull(providerId)
         }
+        return refreshModelCatalog(providerId, store)
+    }
+
+    internal suspend fun refreshModelCatalog(
+        providerId: String,
+        expectedStore: OpenAiModelCatalogStore?,
+    ): ModelCatalogRefreshResult {
+        val result = expectedStore?.let { manager.catalogManager.refresh(providerId, it) }
         return manager.writes.withLock {
-            val entry = catalogsFlow.value.firstOrNull { it.provider.id == providerId }
-                ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
-            ModelCatalogRefreshResult(outcome = ModelCatalogRefreshOutcome.Unavailable, status = entry.catalogStatus)
+            manager.publishCatalogsLocked()
+            val current = manager.catalogManager.storeOrNull(providerId)
+            // Publish the latest snapshot, but never graft another attempt's status onto this receipt.
+            if (result != null && current === expectedStore) return@withLock result
+            val replaced = current != null && expectedStore != null && current !== expectedStore
+            ModelCatalogRefreshResult(
+                outcome = if (replaced) ModelCatalogRefreshOutcome.Superseded else ModelCatalogRefreshOutcome.Unavailable,
+                status = catalogsFlow.value.firstOrNull { it.provider.id == providerId }?.catalogStatus
+                    ?: ModelCatalogStatus(ModelCatalogSource.BuiltIn, modelCount = 0),
+            )
         }
     }
 
     // --- Per-Provider Account Usage ---
 
-    private fun requireUsageProviderLocked(providerId: String): StoredProvider =
+    internal fun requireProviderLocked(providerId: String): StoredProvider =
         manager.loadedRecords[providerId]
             ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
 
@@ -47,7 +67,7 @@ public class ProviderCatalogAndUsage internal constructor(private val manager: P
         providerId: String,
         read: (StoredProvider, ProviderManager.ManagedUsage?) -> T,
     ): T = manager.writes.withLock {
-        val record = requireUsageProviderLocked(providerId)
+        val record = requireProviderLocked(providerId)
         val usage = if (record.protocol == ProviderProtocol.ChatGptOAuth) manager.usageStores[providerId] else null
         read(record, usage)
     }
@@ -113,7 +133,7 @@ public class ProviderCatalogAndUsage internal constructor(private val manager: P
                 store.consumeReset(creditId)
             } catch (failure: CodexUsageResetNotAvailableException) {
                 // The store may have closed while waiting for a refresh. Classify deletion, never retry.
-                manager.writes.withLock { requireUsageProviderLocked(providerId) }
+                manager.writes.withLock { requireProviderLocked(providerId) }
                 throw globalRejection(
                     BusinessErrorCode.USAGE_RESET_NOT_AVAILABLE,
                     failure.message ?: "Refresh Codex account usage before using a reset.",

@@ -11,6 +11,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.ext.IndexedContinuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 
 public data class ResponsesExplicitFields(
     public val providerId: Boolean = true,
@@ -50,6 +54,7 @@ public sealed interface SwitchLlmResult {
     public data class Rejected(
         public val reason: SwitchLlmRejection,
         public val detail: String? = null,
+        public val providerUnavailable: ProviderUnavailableException? = null,
     ) : SwitchLlmResult
 }
 
@@ -84,8 +89,34 @@ public sealed interface SwitchCommitPreparationResult {
     ) : SwitchCommitPreparationResult
 }
 
+public class FrozenSwitchWindow(
+    public val storage: KodexAgentStorage,
+    public val frontier: MainTrackFrontier,
+    public val replayThrough: Long,
+    public val through: HistoryPosition,
+    public val rows: List<IndexedAgentCommit>,
+    public val continuation: IndexedContinuation<Continuation>?,
+    public val settled: List<AgentCommit.CompletedTool>,
+    public val prefixSource: AgentContextPrefixSource?,
+)
+
 /** Provider-local compatibility and context fit checks. No request or model call is made. */
 public interface SwitchCodec {
+    public suspend fun prepare(
+        source: KodexAgentSettings,
+        target: KodexAgentSettings,
+        frozen: FrozenSwitchWindow,
+    ): SwitchCodec = prepare(source, target, frozen.storage.agentId, frozen.frontier.revertClock)
+
+    public suspend fun revalidate() {}
+
+    public fun replacement(
+        window: List<AgentCommit>,
+        through: HistoryPosition,
+        target: KodexAgentSettings,
+        retainedItems: List<CompactionRetainedItem>,
+    ): CompactionPoint = defaultReplacement(window, through, target, retainedItems)
+
     public suspend fun prepare(
         source: KodexAgentSettings,
         target: KodexAgentSettings,
@@ -140,3 +171,10 @@ public expect fun SwitchCodec.switchCommits(
     retainedItems: List<CompactionRetainedItem> = emptyList(),
     continuationValidAfterSettlement: Boolean = true,
 ): SwitchCommitPlan
+
+public expect fun SwitchCodec.defaultReplacement(
+    window: List<AgentCommit>,
+    through: HistoryPosition,
+    target: KodexAgentSettings,
+    retainedItems: List<CompactionRetainedItem>,
+): CompactionPoint

@@ -14,6 +14,7 @@ dependencies {
     implementation(libs.kotlin.logging)
     implementation(libs.ktor.client.content.negotiation)
     implementation(libs.ktor.client.okhttp)
+    implementation("com.google.code.gson:gson:2.11.0")
     implementation(libs.ktor.serialization.kotlinx.json)
     implementation(libs.ktor.sse)
     implementation(libs.zstd.jni)

@@ -56,6 +56,7 @@ import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.workspaceOrNull
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
@@ -201,7 +202,19 @@ internal suspend fun KodexAgentStorage.hasValidPreemptingHead(
                 val absorbed = findAbsorbedTerminalRefs(frontier.revertClock, frontier.mainTrackIndex, refs)
                 if (events.any { it !is StableTerminalExitedEvent || it.terminalId !in absorbed }) return true
             }
-            is TurnControl.ReconfigureExecution, is TurnControl.Revert -> return true
+            is TurnControl.ReconfigureExecution -> {
+                if (command.targetEpoch != frontier.revertClock || command.resume ||
+                    command.intent.workspaceOrNull() != null
+                ) return true
+                val current = getSettingsAtOrNull(frontier.mainTrackIndex) ?: return true
+                val request = try {
+                    current.resolveIntent(command.intent, frontier.revertClock, null)
+                } catch (_: RejectedControl) {
+                    return true
+                }
+                if (request?.isUnchangedGemini(current) != true) return true
+            }
+            is TurnControl.Revert -> return true
             else -> return false
         }
     }

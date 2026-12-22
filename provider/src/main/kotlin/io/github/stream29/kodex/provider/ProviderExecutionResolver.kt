@@ -10,12 +10,13 @@ import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
-import io.github.stream29.kodex.app.settings.contract.builtInModels
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.geminiInteractionModels
 import io.github.stream29.kodex.app.settings.contract.llmProviderFor
 import io.github.stream29.kodex.app.settings.contract.resolveModel
 import io.github.stream29.kodex.openai.BuiltInModelCatalog
+import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderTarget
@@ -23,6 +24,7 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.availableReasoningEfforts
 import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.openai.exactModelOrNull
+import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.resolveModelInfo
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import kotlinx.coroutines.sync.withLock
@@ -48,16 +50,34 @@ public class ProviderExecutionResolver internal constructor(private val manager:
     }
 
     public suspend fun resolveGeminiExecutionTarget(providerId: String): GeminiExecutionTarget? = manager.writes.withLock {
-        val record = manager.loadedRecords[providerId]
-            ?.takeIf { it.protocol == ProviderProtocol.GeminiInteractions && ProviderCapability.Llm in it.capabilities }
-            ?: return@withLock null
-        val key = record.apiKey?.takeIf(String::isNotBlank) ?: return@withLock null
-        GeminiExecutionTarget(
+        geminiTargetLocked(providerId)
+    }
+
+    private fun geminiTargetLocked(
+        providerId: String,
+        expectedStore: OpenAiModelCatalogStore? = null,
+    ): GeminiExecutionTarget? {
+        val record = manager.loadedRecords[providerId] ?: return null
+        if (record.protocol != ProviderProtocol.GeminiInteractions) return null
+        val entry = creationCatalog(providerId) ?: return null
+        val catalog = manager.catalogManager.storeOrNull(providerId) ?: return null
+        if (expectedStore != null && catalog !== expectedStore) return null
+        val status = entry.catalogStatus
+        val initialPending = status.source == ModelCatalogSource.BuiltIn && status.lastAttempt == null
+        return GeminiExecutionTarget(
             providerId = record.id,
-            apiKey = key,
-            store = checkNotNull(record.geminiStore),
-            baseModels = record.protocol.builtInModels(),
+            apiKey = record.apiKey ?: return null,
+            store = record.geminiStore ?: return null,
+            baseModels = entry.baseModels,
             modelOverrides = record.modelOverrides,
+            catalogIdentity = catalog,
+            initialModels = if (initialPending) geminiInteractionModels.values else emptyList(),
+            awaitInitial = if (initialPending) {
+                suspend {
+                    manager.catalogManager.awaitInitial(providerId, catalog)
+                    manager.writes.withLock { geminiTargetLocked(providerId, catalog) }
+                }
+            } else null,
         )
     }
 
@@ -72,7 +92,9 @@ public class ProviderExecutionResolver internal constructor(private val manager:
         val record = (if (providerId != null) manager.loadedRecords[providerId]?.takeIf { it.isUsable() }
             else manager.loadedRecords.values.firstOrNull { it.isUsable() }) ?: return null
         if (record.protocol == ProviderProtocol.GeminiInteractions) {
-            return manager.providerCatalogs.value.firstOrNull { it.provider.id == record.id }
+            manager.publishCatalogsLocked()
+            if (manager.catalogManager.storeOrNull(record.id) == null) return null
+            return manager.providerCatalogs.value.llmProviderFor(record.id)
         }
         val snapshot = manager.catalogManager.snapshots.value[record.id] ?: return null
         return ProviderCatalogEntry(record.toSummary(), snapshot.models, snapshot.status)
@@ -94,7 +116,7 @@ public class ProviderExecutionResolver internal constructor(private val manager:
     }
 
     public suspend fun resolveGemini(config: AgentProviderConfig.Gemini): AgentProviderConfig.Gemini? = manager.writes.withLock {
-        creationCatalog(config.providerId)?.chooseGemini(config.model)
+        creationCatalog(config.providerId)?.chooseGemini(config.model, config.reasoningEffort)
     }
 
     public suspend fun resolveDefaultExecutionLlmProviderId(): String? = manager.writes.withLock {

@@ -38,7 +38,8 @@ public interface OpenAiModelCatalogStore : AutoCloseable {
     public suspend fun refresh(): ModelCatalogRefreshResult
 
     /**
-     * Resolves [model] against the latest snapshot using the longest matching
+     * Google requires an exact current slug; a missing slug throws [NoSuchElementException].
+     * Responses resolves [model] against the latest snapshot using the longest matching
      * slug prefix. If no direct match exists, a single provider namespace
      * segment may be stripped before matching. The result retains the
      * requested slug, even when a more general entry supplied its metadata.

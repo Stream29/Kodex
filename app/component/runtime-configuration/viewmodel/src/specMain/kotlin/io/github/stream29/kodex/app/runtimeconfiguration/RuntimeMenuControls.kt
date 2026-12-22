@@ -21,6 +21,7 @@ public sealed interface RuntimeMenuSelection {
     public data class GeminiModel(
         public val providerId: String,
         public val model: OpenAiModelId,
+        public val reasoningEffort: ReasoningEffort? = null,
     ) : RuntimeMenuSelection
 
     /** Dynamic ACP session config option update (`configId -> value`). */
@@ -125,7 +126,7 @@ public expect fun RuntimeMenuControl.Picker.toMenuOptions(): List<RuntimeMenuOpt
 public expect fun formatResponsesTriggerLabel(
     providerLabel: String?,
     showProviderPrefix: Boolean,
-    model: OpenAiModelId,
+    modelLabel: String,
     reasoning: ReasoningEffort,
     tier: ServiceTier,
     unavailableReason: ExecutionUnavailableReason.ProviderUnavailable? = null,

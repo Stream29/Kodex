@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentturn.contract.workspaceOrNull
 import io.github.stream29.kodex.app.agent.contract.AgentCommandSettlement
 import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
 import io.github.stream29.kodex.app.runtimeconfiguration.configurationRejectionMessage
+import io.github.stream29.kodex.app.settings.contract.supportsSessionLimit
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -50,7 +51,7 @@ internal fun ReconfigureAgentExecutionRequest.executionIntent(current: KodexAgen
 internal fun KodexAgentSettings.executionTarget(cwd: AgentCwd?, provider: AgentProviderConfig): ExecutionConfigurationIntent.Target {
     val target = when (provider) {
         is AgentProviderConfig.Acp -> ExecutionRunnerTarget.Acp(provider.clientConfigId, provider.configOverrides)
-        is AgentProviderConfig.Gemini -> ExecutionRunnerTarget.Gemini(provider.providerId, provider.model)
+        is AgentProviderConfig.Gemini -> ExecutionRunnerTarget.Gemini(provider.providerId, provider.model, provider.reasoningEffort)
         is AgentProviderConfig.Responses -> {
             val preferences = (runner as? AgentRunnerSettings.Responses)?.takeIf {
                 it.providerConfig.providerId == provider.providerId && it.providerConfig.model == provider.model
@@ -115,16 +116,15 @@ internal suspend fun BuiltInSessionCore.switchExecution(
             mismatch.message,
         )
     } catch (rejection: AgentTimelineControlRejected) {
+        val detail = "${rejection.error.configurationRejectionMessage()} (Command ${rejection.error.commandId})"
         val reason = when (rejection.error.code) {
             "StaleEpoch", "FrontierChanged" -> ReconfigureAgentExecutionRejection.BaselineMismatch
+            "TargetUnavailable" -> throw IllegalStateException(detail, rejection)
             else -> ReconfigureAgentExecutionRejection.entries.firstOrNull {
                 it.name.equals(rejection.error.code, ignoreCase = true)
-            } ?: throw IllegalStateException(rejection.error.configurationRejectionMessage(), rejection)
+            } ?: throw IllegalStateException(detail, rejection)
         }
-        ReconfigureAgentExecutionResult.Rejected(
-            reason,
-            "${rejection.error.configurationRejectionMessage()} (Command ${rejection.error.commandId})",
-        )
+        ReconfigureAgentExecutionResult.Rejected(reason, detail)
     }
 }
 
@@ -134,14 +134,14 @@ private suspend fun KodexAgentSettings.matchesExecution(
     previousCwd: AgentCwd?,
 ): Boolean {
     if (intent is ExecutionConfigurationIntent.AutoCompactionTokenLimit) {
-        return autoCompactionTokenLimit == intent.limit
+        return runner.supportsSessionLimit() && autoCompactionTokenLimit == intent.limit
     }
     val responses = runner as? AgentRunnerSettings.Responses
     val acp = runner as? AgentRunnerSettings.Acp
     val gemini = runner as? AgentRunnerSettings.Gemini
     fun matchesRunner(target: ExecutionRunnerTarget): Boolean = when (target) {
         is ExecutionRunnerTarget.Acp -> acp?.providerConfig == AgentProviderConfig.Acp(target.clientConfigId, target.configOverrides)
-        is ExecutionRunnerTarget.Gemini -> gemini?.providerConfig == AgentProviderConfig.Gemini(target.providerId, target.model)
+        is ExecutionRunnerTarget.Gemini -> gemini?.providerConfig == AgentProviderConfig.Gemini(target.providerId, target.model, target.reasoningEffort)
         is ExecutionRunnerTarget.Responses -> responses != null &&
             responses.providerConfig.model == target.model &&
             (target.providerId == null || responses.providerConfig.providerId == target.providerId) &&
@@ -169,7 +169,7 @@ private suspend fun KodexAgentSettings.matchesExecution(
         null -> true
         is ExecutionRunnerTarget -> matchesRunner(change)
         is RunnerPatch.ResponsesPatch -> responses != null && change.applyTo(responses) == responses
-        is RunnerPatch.GeminiPatch -> gemini?.providerConfig?.model == change.model
+        is RunnerPatch.GeminiPatch -> gemini != null && change.applyTo(gemini) == gemini
         is RunnerPatch.AcpOptions -> acp != null &&
             change.overrides.all { (id, value) -> acp.providerConfig.configOverrides[id] == value } &&
             ("model" !in change.overrides || acp.frozenDefaultModel == null)

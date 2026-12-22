@@ -68,7 +68,7 @@ public fun resolveAgentCreation(
         is AgentProviderConfig.Gemini -> {
             val entry = catalog?.takeIf { it.provider.id == config.providerId }
                 ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
-            entry.chooseGemini(config.model) ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+            entry.chooseGemini(config.model, config.reasoningEffort) ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
         }
         is AgentProviderSelection.Responses -> {
             val entry = catalog?.takeIf { config.providerId == null || it.provider.id == config.providerId }
@@ -159,6 +159,14 @@ public class AgentCreationResolver(
         DirectoryValidationResult.Directory(query.path)
     },
 ) {
+    internal suspend fun allocationRejection(settings: KodexAgentSettings): Rejection? {
+        val config = settings.runner.providerConfig as? AgentProviderConfig.Gemini ?: return null
+        val entry = resolveCatalog(config.providerId)?.takeIf { it.provider.id == config.providerId }
+            ?: return Rejection.ProviderUnavailable
+        return if (entry.chooseGemini(config.model, config.reasoningEffort) == config) null
+        else Rejection.InvalidConfiguration
+    }
+
     public suspend fun resolve(
         source: KodexAgentSettings?,
         cwd: AgentCwd?,

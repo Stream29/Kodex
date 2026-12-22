@@ -49,6 +49,9 @@ private fun AgentState.toWatchdogAgentPhase(): WatchdogAgentPhase = when (this) 
     AgentState.Resuming -> WatchdogAgentPhase.Resuming
 }
 
+private fun AgentState.wakesWithoutControls(): Boolean =
+    this == AgentState.Resuming || this is AgentState.AwaitPending && hasImmediateOutcome
+
 public suspend fun readCloudAgentFrontier(
     database: PostgresDatabase,
     dispatcher: CoroutineDispatcher,
@@ -75,6 +78,13 @@ public suspend fun inspectPostgresAgentSnapshot(
     database: PostgresDatabase,
     agentId: AgentId,
     dispatcher: CoroutineDispatcher = database.ioDispatcher,
+): TurnAgentSnapshot? = inspectSnapshot(database, agentId, dispatcher, null)
+
+private suspend fun inspectSnapshot(
+    database: PostgresDatabase,
+    agentId: AgentId,
+    dispatcher: CoroutineDispatcher,
+    drainFrontier: MainTrackFrontier?,
 ): TurnAgentSnapshot? = database.suspendTransaction(dispatcher) {
     val jdbc = connection.connection as Connection
     val nonMainTrack = jdbc.createArrayOf("text", NonMainTrackWireTypes)
@@ -88,7 +98,7 @@ public suspend fun inspectPostgresAgentSnapshot(
                        FROM agent_commits c
                        WHERE c.agent_id = a.agent_id
                          AND NOT (c.commit_type = ANY(?))
-                   ) AS main_track_index, agent_state.*
+                   ) AS main_track_index, a.turn_open, agent_state.*
             FROM agents a
             ${agentStateJoinSql("a.agent_id")}
             WHERE a.agent_id = ?
@@ -103,9 +113,12 @@ public suspend fun inspectPostgresAgentSnapshot(
                 val state = rows.agentState()
                 val mainTrackIndex = rows.getLong(3)
                 val frontier = MainTrackFrontier(revertClock, turnClock, mainTrackIndex)
+                // Only suppress synthetic recovery. Watchdog still hands off every queued control.
+                val parkedDrain = drainFrontier == frontier && !rows.getBoolean("turn_open") &&
+                    state !is AgentState.ToolPending && !state.wakesWithoutControls()
                 TurnAgentSnapshot(
                     frontier = frontier,
-                    phase = state.toWatchdogAgentPhase(),
+                    phase = if (parkedDrain) WatchdogAgentPhase.Parked else state.toWatchdogAgentPhase(),
                     isError = state is AgentState.Completed.Failure,
                 )
             }
@@ -140,7 +153,9 @@ public suspend fun sealAndInspectPostgresAgentSnapshot(
             }
         }
     }
-    return inspectPostgresAgentSnapshot(database, entry.agentId, dispatcher)
+    val drain = entry.expiredTurn?.takeIf { it.turnClock == null && it.phase == TurnPhase.Running }
+        ?.geminiDrainFrontier
+    return inspectSnapshot(database, entry.agentId, dispatcher, drain)
 }
 
 public suspend fun handleCloudTurnWakeup(
@@ -157,10 +172,8 @@ public suspend fun handleCloudTurnWakeup(
         if (recovery.retainedState?.phase !is TurnPhase.Cancelling &&
             turnStore.listRawControlsWithVersion(agentId).entries.isEmpty()
         ) {
-            val state = sessionRepository.readAgentState(agentId)
-            if (state != AgentState.Resuming &&
-                !(state is AgentState.AwaitPending && state.hasImmediateOutcome)
-            ) return
+            val state = sessionRepository.readAgentState(agentId) ?: return
+            if (!state.wakesWithoutControls()) return
         }
         val runtime = sessionRepository.newRuntime(agentId) ?: return
         val handoff = CompletableDeferred<Unit>()

@@ -20,7 +20,7 @@ import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
 import io.github.stream29.kodex.app.providerssettings.ParsedRuleDraft
 import io.github.stream29.kodex.app.providerssettings.parseRuleDraft
 import io.github.stream29.kodex.app.providerssettings.compactionKinds
-import io.github.stream29.kodex.app.providerssettings.displayLabel
+import io.github.stream29.kodex.app.settings.contract.displayLabel
 import io.github.stream29.kodex.app.providerssettings.formatAcpClientArgs
 import io.github.stream29.kodex.app.runtimeconfiguration.displayValue
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
@@ -32,7 +32,6 @@ import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
 import io.github.stream29.kodex.app.settings.contract.builtInModels
-import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
@@ -54,6 +53,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.EffectiveModelProjection
 import io.github.stream29.kodex.openai.MaxEffectiveContextWindowPercent
 import io.github.stream29.kodex.openai.MinEffectiveContextWindowPercent
+import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelFieldSource
 import io.github.stream29.kodex.openai.ModelOverrideWarning
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
@@ -339,6 +339,7 @@ private fun ProviderDetailContent(
     viewModel: ProvidersSettingsViewModel,
 ) {
     val provider = entry.provider
+    val gemini = provider.protocol == ProviderProtocol.GeminiInteractions
     val testState = state.testStates[provider.id]
     val refreshState = state.catalogRefreshStates[provider.id]
     val llmEnabled = ProviderCapability.Llm in provider.capabilities
@@ -371,23 +372,14 @@ private fun ProviderDetailContent(
         // 1. Connection
         renderer.Section("Connection") {
             when (provider.protocol) {
-                ProviderProtocol.GeminiInteractions -> {
-                    UiText("Protocol: Gemini Interactions (official Google API)", UiTextRole.Supporting)
-                    UiText("Remote interaction storage: ${if (provider.geminiStore == true) "On" else "Off"}")
-                    UiProse(GeminiStorageDisclosure, UiTextRole.Supporting)
-                    renderer.Action(
-                        label = "Edit connection…",
-                        onClick = { viewModel.openEditConnection(provider.id) },
-                        enabled = !state.detailUpdating,
-                        autoFocus = false,
-                        role = UiActionRole.Normal,
-                    )
-                }
-                ProviderProtocol.CodexApi, ProviderProtocol.DeepSeekResponses -> {
+                ProviderProtocol.GeminiInteractions, ProviderProtocol.CodexApi, ProviderProtocol.DeepSeekResponses -> {
                     UiText("Protocol: ${provider.protocol.displayLabel()}", UiTextRole.Supporting)
                     UiText("Base URL: ${provider.baseUrl ?: "(not set)"}")
                     UiText("API key: ${provider.apiKeyMasked ?: "(not set)"}")
-                    when (testState) {
+                    if (gemini) {
+                        UiText("Remote interaction storage: ${if (provider.geminiStore == true) "On" else "Off"}")
+                        UiProse(GeminiStorageDisclosure, UiTextRole.Supporting)
+                    } else when (testState) {
                         null -> Unit
                         ProviderConnectionTestState.Testing ->
                             UiText("Testing /models connectivity…", UiTextRole.Supporting)
@@ -408,7 +400,7 @@ private fun ProviderDetailContent(
                         is ProviderConnectionTestState.Failed ->
                             UiProse("Connection test failed: ${testState.message}", UiTextRole.Error)
                     }
-                    UiText(
+                    if (!gemini) UiText(
                         "Test checks the saved connection settings against /models.",
                         UiTextRole.Supporting,
                     )
@@ -420,7 +412,7 @@ private fun ProviderDetailContent(
                             autoFocus = false,
                             role = UiActionRole.Normal,
                         )
-                        renderer.Action(
+                        if (!gemini) renderer.Action(
                             label = if (testState is ProviderConnectionTestState.Testing) "Testing…" else "Test",
                             onClick = { viewModel.testProviderConnection(provider.id) },
                             enabled = testState !is ProviderConnectionTestState.Testing,
@@ -505,6 +497,10 @@ private fun ProviderDetailContent(
         // 3. Compaction (visible only when LLM is enabled)
         if (llmEnabled) {
             renderer.Section("Compaction") {
+                if (gemini) UiText(
+                    "Disabled applies only to provider compaction. Local compaction and recovery remain available.",
+                    UiTextRole.Supporting,
+                )
                 renderer.CompactionChoice(
                     protocol = provider.protocol,
                     selected = provider.compactionStrategy.toKind(),
@@ -516,15 +512,13 @@ private fun ProviderDetailContent(
         // 4. Models (visible only when LLM is enabled)
         if (llmEnabled) {
             renderer.Section("Models") {
-                if (provider.protocol == ProviderProtocol.GeminiInteractions) {
-                    UiText("Built-in Gemini Interactions catalog", UiTextRole.Supporting)
-                } else {
-                    ModelCatalogStatusContent(
-                        status = entry.catalogStatus,
-                        refreshState = refreshState,
-                        onRefresh = { viewModel.refreshProviderModels(provider.id) },
-                    )
-
+                ModelCatalogStatusContent(
+                    status = entry.catalogStatus,
+                    refreshState = refreshState,
+                    gemini = gemini,
+                    onRefresh = { viewModel.refreshProviderModels(provider.id) },
+                )
+                if (!gemini) {
                     renderer.SectionHeader("Extra model IDs") {
                         renderer.Action(
                             label = "+ Add model ID",
@@ -638,7 +632,10 @@ private fun ProviderDetailContent(
                     }
                 }
                 if (projections.isEmpty()) {
-                    UiText("No models in catalog.", UiTextRole.Supporting)
+                    UiText(
+                        if (gemini) "No compatible models verified by this version. Refresh or choose another provider."
+                        else "No models in catalog.", UiTextRole.Supporting,
+                    )
                 } else if (visibleProjections.isEmpty()) {
                     UiText(
                         "No models changed by override rules. Choose Show all ${projections.size} to inspect every model.",
@@ -676,7 +673,7 @@ private fun ProviderDetailContent(
 @Composable
 private fun EffectiveModelRow(projection: EffectiveModelProjection) {
     UiColumn {
-        UiText(projection.effective.slug.value)
+        UiText(projection.effective.settingsModelLabel())
         UiText(projection.metricsSummary(), UiTextRole.Supporting)
         for (warning in projection.warnings) {
             UiText(warning.displayText(), UiTextRole.Error)
@@ -839,6 +836,7 @@ private fun AddApiKeyModal(
     val editable = !dialog.saving
     val dismiss = { if (!dialog.saving) viewModel.dismissDialog(dialog.token) }
     val allowedCaps = draft.protocol.maxCapabilities()
+    val gemini = draft.protocol == ProviderProtocol.GeminiInteractions
 
     frame(
         "Add ${draft.protocol.displayLabel()} provider",
@@ -865,7 +863,7 @@ private fun AddApiKeyModal(
                     viewModel.updateAddApiKeyDraft(dialog.token) { it.copy(label = value) }
                 },
             )
-            if (draft.protocol == ProviderProtocol.GeminiInteractions) {
+            if (gemini) {
                 renderer.GeminiStorageChoice(draft.geminiStore, editable) { store ->
                     viewModel.updateAddApiKeyDraft(dialog.token) { it.copy(geminiStore = store) }
                 }
@@ -910,6 +908,10 @@ private fun AddApiKeyModal(
                 }
             }
             if (ProviderCapability.Llm in draft.capabilities) {
+                if (gemini) UiText(
+                    "Disabled applies only to provider compaction. Local compaction and recovery remain available.",
+                    UiTextRole.Supporting,
+                )
                 renderer.CompactionChoice(draft.protocol, draft.compactionKind, editable) { kind ->
                     viewModel.updateAddApiKeyDraft(dialog.token) { it.copy(compactionKind = kind) }
                 }
@@ -1227,17 +1229,16 @@ private fun RuleLivePreviewSection(
         UiText("Enter a pattern to preview matching models.", UiTextRole.Supporting)
         return
     }
-    if (matchedBase.isEmpty()) {
+    val draftRule = parsedDraft.rule
+    val previousPattern = ruleIndex?.let { baseRules.getOrNull(it)?.pattern }
+    val affected = if (draftRule != null && previousPattern != null && previousPattern != trimmedPattern) {
+        baseModels.filter { matchesModelPattern(trimmedPattern, it.slug.value) || matchesModelPattern(previousPattern, it.slug.value) }
+    } else matchedBase
+    if (affected.isEmpty()) {
         UiText("Matches 0 models in this provider's base catalog.", UiTextRole.Supporting)
         return
     }
 
-    val baselineRules = if (ruleIndex != null && ruleIndex in baseRules.indices) {
-        baseRules.filterIndexed { idx, _ -> idx != ruleIndex }
-    } else {
-        baseRules
-    }
-    val draftRule = parsedDraft.rule
     val previewRules = if (draftRule == null) {
         null
     } else if (ruleIndex != null && ruleIndex in baseRules.indices) {
@@ -1246,14 +1247,14 @@ private fun RuleLivePreviewSection(
         baseRules + draftRule
     }
 
-    for (base in matchedBase) {
+    for (base in affected) {
         key(base.slug.value) {
             if (previewRules == null) {
-                UiText(base.slug.value, UiTextRole.Supporting)
+                UiText(base.settingsModelLabel(), UiTextRole.Supporting)
             } else {
                 val before = projectEffectiveModel(
                     baseModel = base,
-                    rules = baselineRules,
+                    rules = baseRules,
                     builtInCatalog = entry.provider.protocol.builtInModels(),
                 )
                 val after = projectEffectiveModel(
@@ -1261,7 +1262,8 @@ private fun RuleLivePreviewSection(
                     rules = previewRules,
                     builtInCatalog = entry.provider.protocol.builtInModels(),
                 )
-                UiText("${base.slug.value}: ${formatProjectionDiff(before, after)}")
+                val removed = if (matchesModelPattern(trimmedPattern, base.slug.value)) "" else " (no longer matched)"
+                UiText("${base.settingsModelLabel()}$removed: ${formatProjectionDiff(before, after)}")
                 for (warning in after.warnings) {
                     UiText(warning.displayText(), UiTextRole.Error)
                 }
@@ -1482,12 +1484,12 @@ private fun buildToolRoutingOptions(
 
 private fun ProviderSummary.overviewIdentity(): String = when (protocol) {
     ProviderProtocol.ChatGptOAuth -> oauthIdentityLabel()
-    ProviderProtocol.CodexApi, ProviderProtocol.DeepSeekResponses -> extractUrlHost(baseUrl) ?: protocol.displayLabel()
-    ProviderProtocol.GeminiInteractions -> "Official Google API"
+    else -> extractUrlHost(baseUrl) ?: protocol.displayLabel()
 }
 
 @Composable
 private fun SettingsRenderer.GeminiStorageChoice(store: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+    UiText("Fixed Google endpoint: ${ProviderProtocol.GeminiInteractions.defaultBaseUrl}", UiTextRole.Supporting)
     Item(label = "Google interaction storage", supportingText = GeminiStorageDisclosure, enabled = enabled) {
         InlineToggle(
             label = "Store interactions at Google",
@@ -1541,36 +1543,32 @@ private fun ProviderModelOverrideRule.naturalSummary(): String = buildList {
     autoCompactionTokenLimit?.let { add("auto-compact ${it.groupedDecimal()}") }
 }.joinToString("; ")
 
+private fun ModelInfo.settingsModelLabel(): String =
+    if (displayName.isBlank() || displayName == slug.value) slug.value else "$displayName (${slug.value})"
+
 private fun EffectiveModelProjection.metricsSummary(): String {
-    val ctx = contextWindow?.groupedDecimal() ?: "unknown"
-    val usable = effectiveContextWindow?.groupedDecimal() ?: "unknown"
-    val compact = compactionThreshold?.groupedDecimal() ?: "none"
-    return "Context $ctx (${contextWindowSource.displayLabel()}); usable $usable ($effectiveContextWindowPercent%, ${effectiveContextWindowPercentSource.displayLabel()}); auto-compact $compact (${autoCompactionTokenLimitSource.displayLabel()})"
+    val window = contextWindow.formatTokens()
+    val usable = effectiveContextWindow.formatTokens()
+    val percent = if (effectiveContextWindow == null) "configured $effectiveContextWindowPercent%" else "$effectiveContextWindowPercent%"
+    val limit = effective.autoCompactionTokenLimit?.groupedDecimal() ?: "unset"
+    val constraints = buildList {
+        if (compactionThreshold != null) {
+            if (effective.autoCompactionTokenLimit == compactionThreshold) add("model limit")
+            if (contextWindow?.let { it * 9L / 10L } == compactionThreshold) add("90% of context")
+            if (effectiveContextWindow == compactionThreshold) add("usable window")
+        }
+    }
+    val bound = if (constraints.isEmpty()) "" else constraints.joinToString(prefix = " (", postfix = ")")
+    return "Context $window (${contextWindowSource.displayLabel()}); " +
+        "usable $usable ($percent, ${effectiveContextWindowPercentSource.displayLabel()}); " +
+        "model limit $limit (${autoCompactionTokenLimitSource.displayLabel()}); " +
+        "auto-compact without session override: ${compactionThreshold.formatTokens()}$bound"
 }
 
-private fun formatProjectionDiff(
-    before: EffectiveModelProjection,
-    after: EffectiveModelProjection,
-): String {
-    val changes = buildList {
-        if (before.contextWindow != after.contextWindow) {
-            add("Context ${before.contextWindow.formatTokens()} -> ${after.contextWindow.formatTokens()}")
-        }
-        if (before.effectiveContextWindowPercent != after.effectiveContextWindowPercent ||
-            before.effectiveContextWindow != after.effectiveContextWindow) {
-            add(
-                "usable ${before.effectiveContextWindow.formatTokens()} (${before.effectiveContextWindowPercent}%) -> ${after.effectiveContextWindow.formatTokens()} (${after.effectiveContextWindowPercent}%)",
-            )
-        }
-        if (before.compactionThreshold != after.compactionThreshold) {
-            add("auto-compact ${before.compactionThreshold.formatTokens()} -> ${after.compactionThreshold.formatTokens()}")
-        }
-    }
-    return if (changes.isNotEmpty()) {
-        changes.joinToString("; ")
-    } else {
-        "No effective change (Context ${after.contextWindow.formatTokens()}; usable ${after.effectiveContextWindow.formatTokens()}; auto-compact ${after.compactionThreshold.formatTokens()})"
-    }
+private fun formatProjectionDiff(before: EffectiveModelProjection, after: EffectiveModelProjection): String {
+    val original = before.metricsSummary()
+    val proposed = after.metricsSummary()
+    return if (original == proposed) "No change: $proposed" else "Before: $original\nAfter: $proposed"
 }
 
 private fun ModelFieldSource.displayLabel(): String = when (this) {
@@ -1581,10 +1579,10 @@ private fun ModelFieldSource.displayLabel(): String = when (this) {
 private fun ModelOverrideWarning.displayText(): String = when (this) {
     ModelOverrideWarning.RaisedAboveCatalog -> "Warning: Raises above catalog context window."
     ModelOverrideWarning.AutoLimitCappedAtNinetyPercent -> "Warning: Capped at 90% of resolved context window."
-    ModelOverrideWarning.UsableWindowBelowAutoLimit -> "Warning: Usable window < auto-compact threshold."
+    ModelOverrideWarning.UsableWindowBelowAutoLimit -> "The usable window lowers the auto-compaction threshold."
 }
 
-private fun Long?.formatTokens(): String = this?.groupedDecimal() ?: "none"
+private fun Long?.formatTokens(): String = this?.groupedDecimal() ?: "unknown"
 
 private fun AcpClientConfig.environmentConnectivityLabel(): String =
     if (online) "Environment online" else "Environment offline"

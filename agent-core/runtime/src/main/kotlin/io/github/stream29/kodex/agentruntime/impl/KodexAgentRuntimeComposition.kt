@@ -110,6 +110,9 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.agentturn.contract.settlementMessage
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch
+import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
+import io.github.stream29.kodex.agentturn.contract.runnerChangeOrNull
 import io.github.stream29.kodex.agentturn.contract.responsesPatchOrNull
 import io.github.stream29.kodex.openai.BuiltInModelCatalog
 import io.github.stream29.kodex.openai.CompactionPhase
@@ -262,6 +265,35 @@ private class ComposedRuntime(
             }
         }
 
+    private suspend fun validateSwitch(
+        frontier: MainTrackFrontier,
+        previous: KodexAgentSettings,
+        request: SwitchLlmRequest,
+    ): ExecutionReconfigureHooks.Validation {
+        val continuation = storage.latestActiveContinuationWithIndex(
+            frontier.revertClock.value, frontier.mainTrackIndex,
+        )?.cursor
+        return executionReconfigureHooks.validateAndNormalize(
+            agentId, previous, request.cwd, request.providerConfig, continuation,
+            request.explicit, request.responsesOptions, request.acpOptions,
+        )
+    }
+
+    private fun SwitchLlmRequest.normalized(accepted: ExecutionReconfigureHooks.Validation.Accepted) = copy(
+        cwd = accepted.normalizedCwd,
+        providerConfig = accepted.normalizedConfig,
+        responsesOptions = accepted.normalizedResponsesOptions,
+        acpOptions = accepted.normalizedAcpOptions,
+    )
+
+    private suspend fun parkedAt(frontier: MainTrackFrontier, state: AgentState): Boolean {
+        if (state is AgentState.ToolPending || state == AgentState.Resuming ||
+            state is AgentState.AwaitPending && state.hasImmediateOutcome
+        ) return false
+        val stop = storage.currentTurnStop()
+        return stop.turnClock == frontier.turnClock && stop.lastStopped == frontier.turnClock
+    }
+
     override suspend fun drainControls(onLeaseAcquired: () -> Unit): Unit = supervisorScope {
         val leaseId = TurnLeaseId(Uuid.random().toString())
         val leaseAcquiredMark = timeSource.markNow()
@@ -298,6 +330,8 @@ private class ComposedRuntime(
             // Drain notes, corrupted entries and stale listener/timeout wakeups before beginTurn
             // resets Completed. Deferred terminal notes alone can park without advancing turn_clock.
             var fastPathHandled = false
+            var initial = TurnState.Active(leaseId)
+            var parkedOrigin: MainTrackFrontier? = null
             while (true) {
                 val live = store.getTurnState(agentId) as? TurnState.Active
                 if (live?.leaseId != leaseId) throw TurnOwnershipLost()
@@ -305,9 +339,16 @@ private class ComposedRuntime(
                 val preFrontier = storage.currentMainTrackFrontier()
                 val prePosition = storage.getStateAndPendingAt(preFrontier.revertClock, preFrontier.mainTrackIndex)
                 val canSilentPark = prePosition.state.canPark || prePosition.state == AgentState.Empty
-                if (!canSilentPark) break
                 val snapshot = controls.refresh()
                 val selected = selectRunnable(prePosition.state, prePosition.pending, snapshot, preFrontier.revertClock)
+                val candidate = (selected?.entry as? QueuedControlEntry.Valid)?.control
+                val checkingGemini = candidate is TurnControl.ReconfigureExecution || candidate is TurnControl.Compact ||
+                    (candidate is TurnControl.ProgressNote || selected?.entry is QueuedControlEntry.Corrupted) &&
+                    snapshot.commands.any { it is TurnControl.ReconfigureExecution || it is TurnControl.Compact }
+                val draining = initial.geminiDrainFrontier == preFrontier
+                val parked = (checkingGemini || draining) && parkedAt(preFrontier, prePosition.state)
+                parkedOrigin = preFrontier.takeIf { parked }
+                if (!canSilentPark && !parked) break
                 if (selected == null) {
                     if (!fastPathHandled && snapshot.entries.isEmpty()) break
                     val finished = withContext(NonCancellable) {
@@ -339,6 +380,50 @@ private class ComposedRuntime(
                     }
                     is QueuedControlEntry.Valid -> {
                         when (val command = entry.control) {
+                            is TurnControl.ReconfigureExecution -> {
+                                if (!parked || preFrontier.mainTrackIndex == 0L ||
+                                    command.targetEpoch != null && command.targetEpoch != preFrontier.revertClock
+                                ) break
+                                val source = "control:${command.commandId}"
+                                if (source in storage.findCommittedSourceEventIds(setOf(source), preFrontier.revertClock)) break
+                                val previous = storage.getSettingsAt(preFrontier.mainTrackIndex)
+                                when (command.intent.runnerChangeOrNull()) {
+                                    is ExecutionRunnerTarget.Gemini, is RunnerPatch.GeminiPatch, null -> Unit
+                                    else -> break
+                                }
+                                val request = try {
+                                    previous.resolveIntent(command.intent, preFrontier.revertClock, defaultResponsesProviderId)
+                                } catch (_: RejectedControl) {
+                                    null
+                                }?.copy(resume = command.resume) ?: break
+                                if (request.providerConfig !is AgentProviderConfig.Gemini) break
+                                // Bind the proof before validation can suspend, never to a command ID that ACK removes.
+                                if (!draining) {
+                                    val marked = initial.copy(geminiDrainFrontier = preFrontier)
+                                    if (!store.transitionTurnState(agentId, initial, marked)) {
+                                        val current = store.getTurnState(agentId) as? TurnState.Active
+                                        if (current?.leaseId == leaseId && current.phase is TurnPhase.Cancelling) throw TurnStopRequested()
+                                        throw TurnOwnershipLost()
+                                    }
+                                    initial = marked
+                                }
+                                val validation = validateSwitch(preFrontier, previous, request)
+                                when (validation) {
+                                    is ExecutionReconfigureHooks.Validation.Accepted -> try {
+                                        if (!request.normalized(validation).isUnchangedGemini(previous)) break
+                                    } finally {
+                                        validation.releaseGuard?.invoke()
+                                    }
+                                    is ExecutionReconfigureHooks.Validation.Rejected -> if (validation.providerUnavailable == null) break
+                                }
+                                if (storage.currentMainTrackFrontier() != preFrontier) continue
+                                val verified = store.getTurnState(agentId) as? TurnState.Active
+                                if (verified?.leaseId != leaseId) throw TurnOwnershipLost()
+                                if (verified.phase is TurnPhase.Cancelling) throw TurnStopRequested()
+                                if (validation is ExecutionReconfigureHooks.Validation.Rejected) {
+                                    publishRejection(command, validation.reason.name, validation.detail)
+                                }
+                            }
                             is TurnControl.ProgressNote -> {
                                 if (command.targetEpoch != preFrontier.revertClock) {
                                     controls.ackExact(entry, snapshot.version) {}
@@ -380,11 +465,10 @@ private class ComposedRuntime(
                     fastPathHandled = true
                 }
             }
-            val initial = TurnState.Active(leaseId)
             val previous = storage.currentMainTrackFrontier().turnClock
             check(previous.value < Long.MAX_VALUE) { "Agent $agentId turn clock is exhausted." }
             val proposed = TurnClock(previous.value + 1)
-            if (!store.transitionTurnState(agentId, initial, initial.copy(turnClock = proposed))) {
+            if (!store.transitionTurnState(agentId, initial, TurnState.Active(leaseId, turnClock = proposed))) {
                 val live = store.getTurnState(agentId) as? TurnState.Active
                 if (live?.leaseId == leaseId && live.phase is TurnPhase.Cancelling) throw TurnStopRequested()
                 throw TurnOwnershipLost()
@@ -411,7 +495,9 @@ private class ComposedRuntime(
             release.activeHost = host
             val observation = currentCoroutineContext()[TurnExecutionObserver]?.start?.invoke(agentId, leaseId.value)
                 .also { observation = it }
-            val runner = TurnRunner(host, controls, leaseId, release, observation)
+            val runner = TurnRunner(host, controls, leaseId, release, observation,
+                parkedOrigin?.copy(turnClock = proposed) == frontier,
+            )
             try {
                 withContext(observation ?: EmptyCoroutineContext) { runner.drain() }
             } finally {
@@ -777,7 +863,8 @@ private class ComposedRuntime(
         val settings = storage.getSettingsAt(frontier.mainTrackIndex)
         val config = settings.runner.providerConfig
         return resolveProvider(settings.cwd, config)
-            ?: throw RejectedControl("TARGET_UNAVAILABLE", config.unavailableMessage())
+            ?: if (config is AgentProviderConfig.Gemini) throw ProviderUnavailableException(config.providerId)
+            else throw RejectedControl("TARGET_UNAVAILABLE", config.unavailableMessage())
     }
 
     private fun AgentProviderConfig.unavailableMessage(): String = when (this) {
@@ -1031,6 +1118,7 @@ private class ComposedRuntime(
         private val leaseId: TurnLeaseId,
         private val release: TurnRelease,
         private val observation: TurnExecutionObservation?,
+        private var isolatedControls: Boolean,
     ) {
         var ranTurn = false
             private set
@@ -1069,17 +1157,10 @@ private class ComposedRuntime(
                     "Cannot change execution configuration while ordinary tools are pending.",
                 )
             }
-            val continuation = storage.latestActiveContinuationWithIndex(
-                frozenFrontier.revertClock.value,
-                frozenFrontier.mainTrackIndex,
-            )?.cursor
-            val accepted = when (val validation = executionReconfigureHooks.validateAndNormalize(
-                agentId, previous, request.cwd, request.providerConfig, continuation,
-                request.explicit, request.responsesOptions, request.acpOptions,
-            )) {
+            val accepted = when (val validation = validateSwitch(frozenFrontier, previous, request)) {
                 is ExecutionReconfigureHooks.Validation.Accepted -> validation
                 is ExecutionReconfigureHooks.Validation.Rejected ->
-                    return SwitchLlmResult.Rejected(validation.reason, validation.detail)
+                    return SwitchLlmResult.Rejected(validation.reason, validation.detail, validation.providerUnavailable)
             }
             var guardReleased = false
             fun releaseGuardOnce() {
@@ -1100,15 +1181,15 @@ private class ComposedRuntime(
                         "Main-track frontier mismatch: expected $frozenFrontier, actual $actual.",
                     )
                 }
-                val normalizedRequest = request.copy(
-                    cwd = accepted.normalizedCwd,
-                    providerConfig = accepted.normalizedConfig,
-                    responsesOptions = accepted.normalizedResponsesOptions,
-                    acpOptions = accepted.normalizedAcpOptions,
-                )
-                val targetProvider = resolveProvider(normalizedRequest.cwd, normalizedRequest.providerConfig)
+                val normalizedRequest = request.normalized(accepted)
+                if (normalizedRequest.isUnchangedGemini(previous)) {
+                    return SwitchLlmResult.Applied(frozenFrontier.mainTrackIndex, compacted = false, continuationReused = false)
+                }
+                val targetConfig = normalizedRequest.providerConfig
+                val targetProvider = resolveProvider(normalizedRequest.cwd, targetConfig)
                     ?: return SwitchLlmResult.Rejected(
-                        SwitchLlmRejection.TargetUnavailable, normalizedRequest.providerConfig.unavailableMessage(),
+                        SwitchLlmRejection.TargetUnavailable, targetConfig.unavailableMessage(),
+                        (targetConfig as? AgentProviderConfig.Gemini)?.let { ProviderUnavailableException(it.providerId) },
                     )
                 val settled = mutableListOf<AgentCommit.CompletedTool>()
                 if (frozenPending.isNotEmpty()) {
@@ -1154,6 +1235,7 @@ private class ComposedRuntime(
                         frozenFrontier = frozenFrontier,
                         request = normalizedRequest,
                         targetCodec = targetProvider.switchCodec,
+                        prefixSource = turnPrefix,
                         commitPreparation = commitPreparation,
                         frozenPending = frozenPending,
                         settled = settled,
@@ -1190,7 +1272,9 @@ private class ComposedRuntime(
             return result
         }
 
-        private suspend fun compactAt(command: TurnControl.Compact) {
+        /** True only for a definitive provider refusal before any write, not an unknown commit. */
+        private suspend fun compactAt(command: TurnControl.Compact): Boolean {
+            var unavailable = false
             var commitFrontier: MainTrackFrontier? = null
             var committedIndex: Long? = null
             var expectedBatch = emptyList<AgentCommit>()
@@ -1239,7 +1323,8 @@ private class ComposedRuntime(
                     "Compaction ${command.commandId} returned without a confirmed checkpoint.",
                 )
             } catch (failure: Exception) {
-                if (failure.isProviderWriteOwnershipLost() || failure is TurnInvalidException ||
+                if (failure is CancellationException || failure is RecoverableTurnInterruptionException ||
+                    failure.isProviderWriteOwnershipLost() || failure is TurnInvalidException ||
                     failure is TurnCancellingException || failure is TurnErrorAlreadyCommittedException ||
                     failure is MainTrackFrontierMismatchException || failure is TurnStoreException
                 ) throw failure
@@ -1270,6 +1355,7 @@ private class ComposedRuntime(
                             "Compaction ${command.commandId} has no confirmed receipt; retaining the command.", failure,
                         )
                     }
+                    unavailable = failure is ProviderUnavailableException
                     val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
                     val diagnostic = generateSequence<Throwable>(failure) { it.cause }
                         .takeWhile(seen::add)
@@ -1296,6 +1382,7 @@ private class ComposedRuntime(
                 }
             }
             host.phase(TurnPhase.Running)
+            return unavailable
         }
 
         private suspend fun recordCompactionFailure(result: ManualCompactionResult, message: String) {
@@ -1371,6 +1458,16 @@ private class ComposedRuntime(
                 host.requireActiveTurn()
                 val snapshot = controls.refresh()
                 val selected = selectRunnable(phase, position.pending, snapshot, frontier.revertClock)
+                if (isolatedControls && (frontier != release.boundInitialFrontier || phase == AgentState.Resuming ||
+                        phase is AgentState.ToolPending || phase is AgentState.AwaitPending && phase.hasImmediateOutcome)
+                ) isolatedControls = false
+                if (selected == null && isolatedControls) {
+                    if (finishIfIdle(snapshot.version, notifyCompleted = false)) {
+                        release.parked = true
+                        return
+                    }
+                    continue
+                }
                 if (selected != null) {
                     val rawEntry = selected.entry
                     if (rawEntry is QueuedControlEntry.Corrupted) {
@@ -1382,6 +1479,9 @@ private class ComposedRuntime(
                     }
                     val entry = rawEntry as QueuedControlEntry.Valid
                     val command = entry.control
+                    if (command !is TurnControl.ReconfigureExecution && command !is TurnControl.Compact &&
+                        command !is TurnControl.ProgressNote
+                    ) isolatedControls = false
                     val validEpoch = command.targetEpoch == null || command.targetEpoch == frontier.revertClock
                     if (command is TurnControl.ProgressNote && !validEpoch) {
                         noProgress = 0
@@ -1395,6 +1495,7 @@ private class ComposedRuntime(
                         if (head.revertClock != frontier.revertClock) throw RevertClockMismatchException(frontier.revertClock, head.revertClock)
                         val receipt = storage.compactionReceipt(command.commandId, head)
                         if (receipt.terminal != null || receipt.sourceOccupied) {
+                            isolatedControls = false
                             if (receipt.terminal != null) republishRecoveredHead()
                             else report(command, "SOURCE_CONFLICT", "Command ID already belongs to another control.")
                             controls.ackExact(entry, snapshot.version) {}
@@ -1410,6 +1511,7 @@ private class ComposedRuntime(
                     if (receiptEpoch != null &&
                         receiptId in storage.findCommittedSourceEventIds(setOf(receiptId), receiptEpoch)
                     ) {
+                        isolatedControls = false
                         if (command is TurnControl.Revert) {
                             try {
                                 executionReconfigureHooks.onEnvironmentReverted(agentId)
@@ -1527,6 +1629,7 @@ private class ComposedRuntime(
                             continue
                         }
                     } else if (!validEpoch) {
+                        isolatedControls = false
                         report(command, "STALE_EPOCH",
                             "Timeline epoch mismatch: expected ${command.targetEpoch?.value}, actual ${frontier.revertClock.value}.")
                         controls.ackExact(entry, snapshot.version) {}
@@ -1651,11 +1754,15 @@ private class ComposedRuntime(
                             }
                             is TurnControl.Compact -> {
                                 if (!phase.canCompact) throw RejectedControl("PRECONDITION_FAILED", "Cannot compact with empty history or pending work.")
-                                compactAt(command)
+                                val unavailable = compactAt(command)
+                                if (!unavailable || storage.getSettingsAt(frontier.mainTrackIndex).runner !is AgentRunnerSettings.Gemini) {
+                                    isolatedControls = false
+                                }
                                 continue
                             }
                             is TurnControl.ReconfigureExecution -> {
                                 reconfigure(command, frontier) { settledPending, cwdChanged ->
+                                    isolatedControls = false
                                     reconfigured = true
                                     if (cwdChanged || !command.resume) {
                                         release.parked = true
@@ -1746,6 +1853,7 @@ private class ComposedRuntime(
                             acknowledge = true
                             return
                         }
+                        if (!rejection.geminiUnavailable) isolatedControls = false
                         report(command, rejection.code, message, rejection)
                         acknowledge = true
                         continue
@@ -2192,6 +2300,7 @@ private class ComposedRuntime(
                 throw RejectedControl(
                     result.reason.name,
                     result.detail ?: "Execution switch rejected: ${result.reason}.",
+                    geminiUnavailable = request.providerConfig is AgentProviderConfig.Gemini && result.providerUnavailable != null,
                 )
             }
         }
@@ -2215,23 +2324,27 @@ private class ComposedRuntime(
                 logger.warn(cause) { "Control ${command.commandId} for agent $agentId failed ($code)." }
             }
             host.requireActiveTurn()
-            val kind = TurnControlJson.encodeToJsonElement(TurnControl.serializer(), command).jsonObject
-                .getValue("type").jsonPrimitive.content
-            try {
-                store.publishTurnError(agentId, TurnError(command.commandId, kind, code, message))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: TurnInvalidException) {
-                throw e
-            } catch (e: TurnCancellingException) {
-                throw e
-            } catch (e: RecoverableTurnInterruptionException) {
-                throw e
-            } catch (e: Exception) {
-                if (e.isProviderWriteOwnershipLost()) throw e
-                logger.warn(e) {
-                    "Failed to publish live turn error for rejected control ${command.commandId} ($code) on agent $agentId."
-                }
+            publishRejection(command, code, message)
+        }
+    }
+
+    private suspend fun publishRejection(command: TurnControl, code: String, message: String) {
+        val kind = TurnControlJson.encodeToJsonElement(TurnControl.serializer(), command).jsonObject
+            .getValue("type").jsonPrimitive.content
+        try {
+            store.publishTurnError(agentId, TurnError(command.commandId, kind, code, message))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: TurnInvalidException) {
+            throw e
+        } catch (e: TurnCancellingException) {
+            throw e
+        } catch (e: RecoverableTurnInterruptionException) {
+            throw e
+        } catch (e: Exception) {
+            if (e.isProviderWriteOwnershipLost()) throw e
+            logger.warn(e) {
+                "Failed to publish live turn error for rejected control ${command.commandId} ($code) on agent $agentId."
             }
         }
     }
