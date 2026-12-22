@@ -585,7 +585,7 @@ private fun GraphicalApplication(
                                 if (catalog != null) {
                                     ComposeTasksCatalog(catalog, frame.navigation.selectedTab?.let { readSummary(it.agentId)?.rootAgentId },
                                         leftControlInset,
-                                        onCopyId = { copyId(it.value.toString(), "Session ID copied") },
+                                        onCopyId = copyId,
                                         onCollapse = { collapsePanel(ToolWindowSide.Left) }, onFailure = onOperationFailure)
                                 } else {
                                     Text("Tasks unavailable", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
@@ -612,7 +612,7 @@ private fun GraphicalApplication(
                                 SessionGroupsContent(
                                     catalog, focus, rememberComposeSessionGroupsRenderer(leftControlInset),
                                     onFailure = onOperationFailure,
-                                    onCopyId = { copyId(it.value.toString(), "Session ID copied") },
+                                    onCopyId = copyId,
                                     onCollapse = { collapsePanel(ToolWindowSide.Left) },
                                 )
                             } else {
@@ -636,7 +636,7 @@ private fun GraphicalApplication(
                                 if (catalog != null) {
                                     SubagentsSidebarContent(
                                         catalog, rememberComposeSessionGroupsRenderer(), onOperationFailure,
-                                        onCopyId = { copyId(it.value.toString(), "Agent ID copied") },
+                                        onCopyId = copyId,
                                         onCollapse = onCollapse,
                                     )
                                 } else {

@@ -26,6 +26,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTermi
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentHistoryCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
@@ -74,13 +75,11 @@ public actual fun HistoryEventContent(
                 body = { text, supporting -> DetailText(text, if (supporting) TextStyle.Dim else TextStyle.Normal) },
                 assistantBody = { renderer.AssistantText(it) },
                 renderer = renderer,
-                creationIndex = null,
-                childName = null,
-                elapsed = elapsed,
             )
             return@CompositionLocalProvider
         }
         with(event) { when (this) {
+            is SubagentHistoryCommit -> SubagentEventContent(this, renderer, elapsed)
             is StableTerminalExitedEvent -> renderer.TerminalExit(
                 summary = terminalExitSummary(),
                 status = terminalExitHistoryStatus(),

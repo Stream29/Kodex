@@ -92,9 +92,7 @@ public actual fun AgentHistoryContent(
             }
         }
         list.Committed(window, { it.historyContentType() }) { item ->
-            CompositionLocalProvider(LocalHistoryProjectsExpandedChildren provides window.projectsExpandedChildren) {
-                renderer.StoredItem(item, window.generation)
-            }
+            renderer.StoredItem(item, window.generation)
         }
         when (load) {
             AgentHistoryLoadState.LoadingOlder, AgentHistoryLoadState.LoadingNewer -> Unit
@@ -264,7 +262,7 @@ private fun HistoryItemViewModel.historyContentType(): HistoryContentType = when
     is PatchHistoryItemViewModel -> HistoryContentType.Patch
     is ContextCompactionHistoryItemViewModel -> HistoryContentType.Context
     is TurnStatusHistoryItemViewModel, is NoticeHistoryItemViewModel -> HistoryContentType.TurnStatus
-    is WorkEventHistoryItemViewModel -> HistoryContentType.TurnStatus
+    is WorkEventHistoryItemViewModel, is SubagentEventHistoryItemViewModel -> HistoryContentType.TurnStatus
     is WorkGroupHistoryItemViewModel -> HistoryContentType.WorkGroup
 }
 

@@ -34,7 +34,6 @@ import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
@@ -102,8 +101,6 @@ public actual fun SessionTreeCliScreen(
         print(terminalClipboardControlSequence(text))
         viewModel.toastHost?.show(message, FrontendToastSeverity.Info)
     }
-    val copySessionId: (AgentId) -> Unit = { copyText(it.value.toString(), "Session ID copied") }
-    val copyAgentId: (AgentId) -> Unit = { copyText(it.value.toString(), "Agent ID copied") }
     val tabStates = tabProjection.tabs
     val selectedAgent = frame.selectedAgent
     // Unsupported selections stay in settings but take up no space in the terminal.
@@ -436,7 +433,7 @@ public actual fun SessionTreeCliScreen(
                                     if (catalog == null || groupsRenderer == null) Text("Tasks unavailable", Modifier.width(panelColumns))
                                     else TasksCatalogContent(
                                         catalog, navigation.selectedTab?.let { readSummary(it.agentId)?.rootAgentId }, groupsRenderer,
-                                        onFailure = onOperationFailure, onCopyId = copySessionId,
+                                        onFailure = onOperationFailure, onCopyId = copyText,
                                         onCollapse = { collapseWindow(ToolWindowSide.Left) },
                                     )
                                 } else if (leftPanelVisible && activeLeft == ToolWindowId.Schedules) {
@@ -452,7 +449,7 @@ public actual fun SessionTreeCliScreen(
                                             focus = focus,
                                             renderer = groupsRenderer,
                                             onFailure = onOperationFailure,
-                                            onCopyId = copySessionId,
+                                            onCopyId = copyText,
                                             onCollapse = { collapseWindow(ToolWindowSide.Left) },
                                         )
                                     }
@@ -558,7 +555,7 @@ public actual fun SessionTreeCliScreen(
                                 bodyOverride = if (subagentsRenderer != null) { width, _ ->
                                     MosaicSubagentsSidebar(
                                         viewModel.subagentsSidebar, width, subagentsRenderer,
-                                        { collapseWindow(ToolWindowSide.Right) }, onOperationFailure, copyAgentId,
+                                        { collapseWindow(ToolWindowSide.Right) }, onOperationFailure, copyText,
                                     )
                                 } else null,
                                 resizable = clampSessionSidebarResize(

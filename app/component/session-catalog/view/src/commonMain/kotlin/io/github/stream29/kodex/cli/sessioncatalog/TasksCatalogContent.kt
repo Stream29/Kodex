@@ -20,7 +20,7 @@ public actual fun TasksCatalogContent(
     selected: AgentId?,
     renderer: SessionGroupsRenderer,
     onFailure: (Throwable) -> Unit,
-    onCopyId: ((AgentId) -> Unit)?,
+    onCopyId: ((text: String, toast: String) -> Unit)?,
     onCollapse: (() -> Unit)?,
 ): Unit = key(viewModel) {
     val state by viewModel.state.collectAsState()
@@ -35,7 +35,8 @@ public actual fun TasksCatalogContent(
         viewModel::open,
         onSetArchived = viewModel::setArchived,
         showScheduled = state.showScheduled, onShowScheduled = viewModel::setShowScheduled,
-        onRename = viewModel::rename, onDelete = viewModel::requestDelete, onCopyId = onCopyId,
+        onRename = viewModel::rename, onDelete = viewModel::requestDelete,
+        onCopyId = onCopyId?.let(::sessionIdCopyAction),
         onToggleTaskEnvironment = viewModel::toggleEnvironment,
         onIdleLimit = { if (it.hiddenCount == null) viewModel.showLessIdle() else viewModel.showMoreIdle() },
         onRetry = viewModel::refresh, onCollapse = onCollapse,

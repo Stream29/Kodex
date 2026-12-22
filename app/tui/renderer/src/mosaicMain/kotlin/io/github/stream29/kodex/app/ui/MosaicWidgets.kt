@@ -297,9 +297,17 @@ internal object MosaicUiRenderer : UiRenderer {
                                 return@ActionTextInput
                             }
                             sync.clearLockedObservation()
-                            val newRevision = latestOnChange.value(updated.text, updated.cursorOffset)
+                            // A projected value may already contain breaks. Leave it intact on cursor-only moves.
+                            if (!multiline && updated.text != latestText.value &&
+                                ('\n' in updated.text || '\r' in updated.text)
+                            ) {
+                                val (sanitized, cursor) = collapseSingleLineBreaks(updated.text, updated.cursorOffset)
+                                input.reset(TextInputValue(sanitized, cursor))
+                            }
+                            val published = input.value
+                            val newRevision = latestOnChange.value(published.text, published.cursorOffset)
                             if (newRevision != null || (latestRevision.value == null && !liveReadOnly())) {
-                                sync.recordLocalEdit(updated, newRevision)
+                                sync.recordLocalEdit(published, newRevision)
                             } else if (liveReadOnly()) {
                                 sync.markLocked()
                             }

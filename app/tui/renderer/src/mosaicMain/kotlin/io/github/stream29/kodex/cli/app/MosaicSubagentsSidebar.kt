@@ -5,7 +5,6 @@ import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.layout.fillMaxSize
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Column
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.application.contract.SubagentsSidebarViewModel
 import io.github.stream29.kodex.cli.components.EllipsizedText
 import io.github.stream29.kodex.cli.components.TuiTheme
@@ -18,7 +17,7 @@ public actual fun MosaicSubagentsSidebar(
     renderer: MosaicSessionGroupsRenderer,
     onCollapse: () -> Unit,
     reportFailure: (Throwable) -> Unit,
-    onCopyId: ((AgentId) -> Unit)?,
+    onCopyId: ((text: String, toast: String) -> Unit)?,
 ) {
     if (viewModel != null) {
         SubagentsSidebarContent(viewModel, renderer, reportFailure, onCopyId, onCollapse)

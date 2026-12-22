@@ -2,6 +2,8 @@ package io.github.stream29.kodex.app.schedules.view
 
 import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
 import io.github.stream29.kodex.app.ui.canDelete
+import io.github.stream29.kodex.app.ui.formatCopiedIdToast
+import io.github.stream29.kodex.app.ui.formatCopiedSessionId
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -68,7 +70,8 @@ public actual fun scheduleSessionMenu(
         actions = buildList {
             add(ScheduleSessionMenuAction("toggle", if (session.expanded) "Collapse" else "Expand", onClick = onToggle))
             add(ScheduleSessionMenuAction("copy-id", "Copy session ID", enabled = onCopyId != null) {
-                onCopyId?.invoke(session.rootAgentId.value.toString(), "Session ID copied")
+                val text = formatCopiedSessionId(session.rootAgentId)
+                onCopyId?.invoke(text, formatCopiedIdToast(text))
             })
             add(ScheduleSessionMenuAction("rename", "Rename", onClick = onRename))
             add(ScheduleSessionMenuAction("delete", "Delete", enabled = canDelete, destructive = true) {

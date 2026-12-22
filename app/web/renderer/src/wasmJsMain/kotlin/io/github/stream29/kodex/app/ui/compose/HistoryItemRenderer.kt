@@ -51,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
@@ -63,6 +64,7 @@ import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemView
 import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ReasoningHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.SubagentEventHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
@@ -234,6 +236,7 @@ private class ComposeHistoryItemRenderer(
             ?.takeIf { it.message is HistoryMessageEvent.User }
         val patchItem = item as? PatchHistoryItemViewModel
         val patchState = patchItem?.state?.collectAsState()?.value
+        val hasSubagentNav = LocalHistorySubagentNavigation.current != null
         val hasPrimaryDisclosure = when (item) {
             is ToolHistoryItemViewModel -> item.state.collectAsState().value !is ToolHistoryItemState.Failed
             is PatchHistoryItemViewModel -> patchState !is PatchHistoryItemState.Failed
@@ -241,6 +244,10 @@ private class ComposeHistoryItemRenderer(
             is ContextCompactionHistoryItemViewModel -> !item.summary.isNullOrBlank()
             is ProgressNoteHistoryItemViewModel -> item.state.collectAsState().value != ProgressNoteHistoryItemState.Leaf
             is WorkEventHistoryItemViewModel -> item.event is StableTerminalExitedEvent
+            is SubagentEventHistoryItemViewModel -> when (val event = item.event) {
+                is IndexEvent.NoSteer.SubagentCreated -> event.prompt.isNotBlank() || hasSubagentNav
+                else -> hasSubagentNav
+            }
             else -> false
         }
         val patchReviewAction: (@Composable () -> Unit)? =
@@ -401,11 +408,6 @@ private class ComposeHistoryItemRenderer(
                     )
                 }
             }
-        }
-    }
-    @Composable override fun NestedItems(content: @Composable () -> Unit) {
-        CompositionLocalProvider(LocalHistoryNestingDepth provides (LocalHistoryNestingDepth.current + 1)) {
-            content()
         }
     }
     @Composable override fun Collapsed(

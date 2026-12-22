@@ -41,8 +41,6 @@ public interface HistoryItemRenderer : HistoryContentRenderer {
         }
         Collapsed(item.message, progressNoteMetadata(item), Duration.ZERO, onToggle)
     }
-    /** Called once per nesting level to mount a group's children. */
-    @Composable public fun NestedItems(content: @Composable () -> Unit) { content() }
 
     @Composable public fun Collapsed(
         summary: String, status: String, elapsed: Duration, onClick: () -> Unit,
@@ -78,7 +76,10 @@ public expect fun progressNoteMetadata(
     formatElapsed: (Duration) -> String = Duration::historyElapsedSuffix,
 ): String
 
-/** Reads the exact committed child, including WorkGroup children; no cache, I/O or owner disposal. */
+/**
+ * Renders one committed row without caching, I/O or owner disposal.
+ * The history window projects expanded children as separate rows.
+ */
 @Composable
 public expect fun HistoryItemContent(
     item: HistoryItemViewModel, renderer: HistoryItemRenderer,

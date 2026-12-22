@@ -229,7 +229,7 @@ private val LocalHistoryEntryFocus = staticCompositionLocalOf<MutableMap<History
 
 /** Each expanded ancestor contributes one guide without inserting extra focus targets. */
 @Composable
-internal fun HistoryNestedItems(content: @Composable () -> Unit) {
+private fun HistoryNestedItems(content: @Composable () -> Unit) {
     Column(Modifier.fillMaxWidth().drawBehind {
         if (width > 0) {
             for (row in 0 until height) drawText(row, 0, "│", textStyle = TextStyle.Dim)

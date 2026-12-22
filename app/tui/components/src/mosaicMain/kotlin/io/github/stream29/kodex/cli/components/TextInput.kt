@@ -25,6 +25,7 @@ import com.jakewharton.mosaic.text.AnnotatedString
 import com.jakewharton.mosaic.text.buildAnnotatedString
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
+import io.github.stream29.kodex.app.ui.collapseSingleLineBreaks
 import io.github.stream29.kodex.utils.terminaltext.takeFirstFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.takeLastFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellSegments
@@ -204,8 +205,7 @@ public actual fun TextInput(
             .scrollable(state = scrollableState)
             .onPasteEvent { event ->
                 if (isLocked()) return@onPasteEvent true
-                val normalized = event.text.normalizeLineEndings()
-                val inserted = if (multiline) normalized else collapseSingleLineBreaks(normalized)
+                val inserted = if (multiline) event.text.normalizeLineEndings() else collapseSingleLineBreaks(event.text)
                 if (inserted.isNotEmpty()) applyEdit(TextInputEdit.Insert(inserted))
                 true
             }
@@ -558,26 +558,6 @@ private fun String.normalizeLineEndings(): String {
                 append(character)
             }
             index++
-        }
-    }
-}
-
-internal fun collapseSingleLineBreaks(text: String): String {
-    if ('\n' !in text && '\r' !in text) return text
-    val trimmed = text.trim { it == '\n' || it == '\r' }
-    if (trimmed.isEmpty()) return ""
-    return buildString(trimmed.length) {
-        var pendingBreak = false
-        for (character in trimmed) {
-            if (character == '\n' || character == '\r') {
-                pendingBreak = true
-            } else {
-                if (pendingBreak) {
-                    append(' ')
-                    pendingBreak = false
-                }
-                append(character)
-            }
         }
     }
 }

@@ -30,8 +30,9 @@ internal class MosaicAccessSettingsRenderer(override val fields: SettingsRendere
     }
 
     @Composable
-    override fun PasswordField(
-        label: String, value: String, autoFocus: Boolean, readOnly: Boolean, onChange: (String) -> Unit,
+    override fun RenderPasswordField(
+        label: String, value: String, autoFocus: Boolean, readOnly: Boolean,
+        isReadOnly: () -> Boolean, onChange: (String) -> Unit,
     ) {
         MosaicPasswordField(label, value, autoFocus, readOnly, onChange)
     }

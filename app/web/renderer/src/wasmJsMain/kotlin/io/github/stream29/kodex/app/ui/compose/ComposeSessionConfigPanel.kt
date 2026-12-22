@@ -72,6 +72,7 @@ internal fun ComposeBuiltInSessionConfigBody(
     val coreReady = coreSync == AgentCoreSyncState.Ready
     val turnState by agent.turnState.collectAsState()
     val agentState by agent.state.collectAsState()
+    val pendingSnapshotIndex by agent.pendingSnapshotIndex.collectAsState()
     val timelineCommandInProgress by agent.timelineCommandInProgress.collectAsState()
     val askState by agent.requestUserInput.state.collectAsState()
     val settings by agent.settings.collectAsState()
@@ -108,7 +109,12 @@ internal fun ComposeBuiltInSessionConfigBody(
     ) {
         ConfigSection("Execution") {
             val awaitingReply = askState is RequestUserInputState.Pending
-            val canStopParked = canStopParkedAwait(turnState, agentState, hasPendingAsk = awaitingReply)
+            val canStopParked = canStopParkedAwait(
+                turnState = turnState,
+                state = agentState.value,
+                pendingSnapshotIndex = pendingSnapshotIndex,
+                hasPendingAsk = awaitingReply,
+            )
             SessionExecutionRuntimeField(
                 turnState = turnState,
                 agentState = agentState,
@@ -122,7 +128,8 @@ internal fun ComposeBuiltInSessionConfigBody(
                     val liveCanStopLive = liveTurn is TurnState.Active && !liveTurn.isCancelling()
                     val liveCanStopParked = canStopParkedAwait(
                         turnState = liveTurn,
-                        state = agent.state.value,
+                        state = agent.state.value.value,
+                        pendingSnapshotIndex = agent.pendingSnapshotIndex.value,
                         hasPendingAsk = agent.requestUserInput.state.value is RequestUserInputState.Pending,
                     )
                     if (isCurrent() && agent.coreSync.value == AgentCoreSyncState.Ready &&

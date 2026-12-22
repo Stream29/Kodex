@@ -14,6 +14,7 @@ kotlin {
         }
         mosaicMain.dependencies {
             api(project(":utils-terminal-text"))
+            implementation(project(":app-component-widgets"))
             implementation(libs.mosaic.animation)
         }
     }

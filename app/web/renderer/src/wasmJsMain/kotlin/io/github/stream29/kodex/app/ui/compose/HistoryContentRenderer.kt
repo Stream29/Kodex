@@ -2,6 +2,9 @@ package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -10,16 +13,29 @@ import androidx.compose.material3.Text as MaterialText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -30,6 +46,7 @@ import io.github.stream29.kodex.cli.history.*
 import io.github.stream29.kodex.cli.patch.*
 import io.github.stream29.kodex.utils.applypatch.Patch
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.roundToLong
 import kotlin.time.Duration
 
@@ -215,51 +232,248 @@ private class ComposeHistoryContentRenderer(
             }
         }
     }
-    @Composable override fun subagentNavigation(child: AgentId, creationIndex: Long?): (() -> Unit)? =
-        creationIndex?.let { subagentNavigation(child, HistoryRowKey(it, 0)) }
     @Composable override fun subagentNavigation(child: AgentId, rowKey: HistoryRowKey): (() -> Unit)? {
         val navigation = LocalHistorySubagentNavigation.current ?: return null
         return rememberMainHistorySubagentNavigation(navigation.history, child, rowKey, navigation.enterChild)
     }
-    @Composable override fun SubagentCard(
-        title: String, completed: Boolean, prompt: String?, expansionKey: Any, elapsed: Duration?,
+    @Composable override fun SubagentEvent(
+        kind: HistorySubagentEventKind,
+        agentId: AgentId,
+        agentName: String?,
+        prompt: String?,
+        expansionKey: Any,
+        elapsed: Duration?,
         onOpen: (() -> Unit)?,
     ) {
-        val details = prompt.takeUnless { completed }
+        val details = prompt?.takeIf { kind == HistorySubagentEventKind.Created && it.isNotBlank() }
         var expanded by remember(expansionKey) { mutableStateOf(false) }
         val colors = MaterialTheme.colorScheme
+        val isAsk = kind == HistorySubagentEventKind.Ask
+        val isDim = kind == HistorySubagentEventKind.Completed || kind == HistorySubagentEventKind.Failed
+        val surroundingColor = if (isDim) colors.onSurfaceVariant else colors.onSurface
+        val cleanName = if (isAsk) null else agentName?.takeIf(String::isNotBlank)
+        val prefixText = if (isAsk) "Question from" else "Subagent"
+        val suffixText = when (kind) {
+            HistorySubagentEventKind.Created -> "created"
+            HistorySubagentEventKind.Completed -> "completed"
+            HistorySubagentEventKind.Failed -> "failed"
+            HistorySubagentEventKind.Ask -> ""
+        }
+        val accessibleLabel = if (isAsk) "#${agentId.value}"
+            else cleanName?.let { "$it (#${agentId.value})" } ?: "#${agentId.value}"
+        val textStyle = MaterialTheme.typography.bodyLarge
+        val textMeasurer = rememberTextMeasurer()
+        val density = LocalDensity.current
+        val linkHorizontalPadding = if (onOpen != null) 3.dp else 0.dp
+        val linkHorizontalPaddingPx = with(density) { (linkHorizontalPadding * 2).roundToPx() }
+        val metrics = remember(textMeasurer, cleanName, agentId, isAsk, textStyle) {
+            val bareId = "#${agentId.value}"
+            val parenId = " ($bareId)"
+            val fullNameLayout = cleanName?.let {
+                textMeasurer.measure(AnnotatedString(it), style = textStyle, maxLines = 1, softWrap = false)
+            }
+            val parenIdWidth = textMeasurer.measure(AnnotatedString(parenId), style = textStyle, maxLines = 1, softWrap = false).size.width
+            val bareIdWidth = textMeasurer.measure(AnnotatedString(bareId), style = textStyle, maxLines = 1, softWrap = false).size.width
+            val askWidth = textMeasurer.measure(AnnotatedString("subagent $bareId"), style = textStyle, maxLines = 1, softWrap = false).size.width
+            val ellipsisWidth = textMeasurer.measure(AnnotatedString("…"), style = textStyle, maxLines = 1, softWrap = false).size.width
+            val firstVisibleIndex = cleanName?.indexOfFirst { !it.isWhitespace() }?.takeIf { it >= 0 } ?: 0
+            val firstClusterRight = if (fullNameLayout != null && !cleanName.isNullOrEmpty()) {
+                ceil(fullNameLayout.getBoundingBox(firstVisibleIndex).right).toInt().coerceAtLeast(1)
+            } else 0
+            SubagentIdentityMetrics(
+                fullNameWidth = fullNameLayout?.size?.width ?: 0,
+                parenIdWidth = parenIdWidth,
+                bareIdWidth = bareIdWidth,
+                askWidth = askWidth,
+                minOneGraphemeWidth = firstClusterRight + ellipsisWidth + parenIdWidth,
+            )
+        }
+        val minIdentityWidthPx = (if (isAsk) metrics.askWidth else metrics.bareIdWidth) + linkHorizontalPaddingPx
+        val hasSuffix = suffixText.isNotEmpty()
+        val hasElapsed = elapsed != null
+        val gapAfterPrefixPx = with(density) { (if (details != null) 0.dp else 4.dp).roundToPx() }
+        val gapAfterIdentityPx = with(density) { 4.dp.roundToPx() }
+        val gapBeforeElapsedPx = with(density) { 8.dp.roundToPx() }
+        val primaryFocus = LocalPrimaryEntryFocus.current
+
         Column(Modifier.fillMaxWidth().testTag("history-subagent-card")) {
-            Row(
-                Modifier.fillMaxWidth().then(
+            Layout(
+                content = {
+                    if (details != null) {
+                        HistoryDisclosureButton(
+                            onClick = { expanded = !expanded },
+                            modifier = Modifier.semantics {
+                                contentDescription = "Show prompt for Subagent $accessibleLabel"
+                                stateDescription = if (expanded) "Expanded" else "Collapsed"
+                            },
+                            stage = null,
+                        ) {
+                            HistoryToolDisclosureMark(
+                                if (expanded) HistoryDisclosureState.Expanded else HistoryDisclosureState.Collapsed,
+                                colors.onSurfaceVariant,
+                            )
+                            MaterialText(
+                                prefixText,
+                                style = textStyle,
+                                color = colors.onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else {
+                        MaterialText(
+                            prefixText,
+                            style = textStyle,
+                            color = surroundingColor,
+                            softWrap = true,
+                        )
+                    }
+                    SubagentIdentityLink(
+                        cleanName = cleanName,
+                        agentId = agentId,
+                        isAsk = isAsk,
+                        accessibleLabel = accessibleLabel,
+                        textStyle = textStyle,
+                        metrics = metrics,
+                        horizontalPaddingPx = linkHorizontalPaddingPx,
+                        color = if (onOpen != null) colors.primary else surroundingColor,
+                        focusRequester = primaryFocus.takeIf { details == null && onOpen != null },
+                        onOpen = onOpen,
+                    )
+                    if (hasSuffix) {
+                        MaterialText(
+                            suffixText,
+                            style = textStyle,
+                            color = surroundingColor,
+                            softWrap = true,
+                        )
+                    }
+                    if (elapsed != null) {
+                        MaterialText(
+                            elapsed.formatWebElapsedSuffix().trimStart(),
+                            color = colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                            softWrap = true,
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth().then(
                     if (details == null) Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                     else Modifier.padding(end = 8.dp),
                 ),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (details != null) {
-                    HistoryDisclosureButton(
-                        onClick = { expanded = !expanded },
-                        modifier = Modifier.weight(1f).semantics {
-                            contentDescription = "Show prompt for $title"
-                            stateDescription = if (expanded) "Expanded" else "Collapsed"
-                        },
-                        stage = null,
-                    ) {
-                        DisclosureTitle(title, expanded, colors.onSurface, historyToolTitleStyle(), Modifier.weight(1f))
+            ) { measurables, constraints ->
+                val prefixM = measurables[0]
+                val identityM = measurables[1]
+                val suffixM = if (hasSuffix) measurables[2] else null
+                val elapsedM = if (hasElapsed) measurables[if (hasSuffix) 3 else 2] else null
+
+                if (!constraints.hasBoundedWidth) {
+                    val unbounded = Constraints(minWidth = 0, maxWidth = Constraints.Infinity, minHeight = 0, maxHeight = Constraints.Infinity)
+                    val pP = prefixM.measure(unbounded)
+                    val iP = identityM.measure(unbounded)
+                    val sP = suffixM?.measure(unbounded)
+                    val eP = elapsedM?.measure(unbounded)
+                    val rowH = maxOf(pP.height, iP.height, sP?.height ?: 0, eP?.height ?: 0)
+                    val totalW = pP.width + gapAfterPrefixPx + iP.width +
+                        (if (sP != null) gapAfterIdentityPx + sP.width else 0) +
+                        (if (eP != null) gapBeforeElapsedPx + eP.width else 0)
+                    return@Layout layout(constraints.constrainWidth(totalW), constraints.constrainHeight(rowH)) {
+                        var x = 0
+                        pP.placeRelative(x, (rowH - pP.height) / 2)
+                        x += pP.width + gapAfterPrefixPx
+                        iP.placeRelative(x, (rowH - iP.height) / 2)
+                        x += iP.width
+                        if (sP != null) {
+                            x += gapAfterIdentityPx
+                            sP.placeRelative(x, (rowH - sP.height) / 2)
+                            x += sP.width
+                        }
+                        if (eP != null) {
+                            x += gapBeforeElapsedPx
+                            eP.placeRelative(x, (rowH - eP.height) / 2)
+                        }
                     }
-                } else {
-                    MaterialText(
-                        title, Modifier.weight(1f),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = if (completed) colors.onSurfaceVariant else colors.onSurface,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
                 }
-                if (onOpen != null) CompactTextButton(onOpen) {
-                    MaterialText("Enter", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+
+                val maxW = constraints.maxWidth.coerceAtLeast(0)
+                val tokenConstraints = Constraints(minWidth = 0, maxWidth = maxW, minHeight = 0, maxHeight = Constraints.Infinity)
+                val pP = prefixM.measure(tokenConstraints)
+                val sP = suffixM?.measure(tokenConstraints)
+                val eP = elapsedM?.measure(tokenConstraints)
+                val sW = sP?.width ?: 0
+                val eW = eP?.width ?: 0
+                val trailingGaps = (if (sP != null) gapAfterIdentityPx else 0) + (if (eP != null) gapBeforeElapsedPx else 0)
+                val minSingleLine = pP.width + gapAfterPrefixPx + minIdentityWidthPx + sW + eW + trailingGaps
+
+                if (maxW >= minSingleLine) {
+                    val identityBudget = (maxW - pP.width - gapAfterPrefixPx - sW - eW - trailingGaps)
+                        .coerceAtLeast(minIdentityWidthPx)
+                    val iP = identityM.measure(Constraints(minWidth = 0, maxWidth = identityBudget, minHeight = 0, maxHeight = Constraints.Infinity))
+                    val rowH = maxOf(pP.height, iP.height, sP?.height ?: 0, eP?.height ?: 0)
+                    return@Layout layout(constraints.constrainWidth(maxW), constraints.constrainHeight(rowH)) {
+                        var x = 0
+                        pP.placeRelative(x, (rowH - pP.height) / 2)
+                        x += pP.width + gapAfterPrefixPx
+                        iP.placeRelative(x, (rowH - iP.height) / 2)
+                        x += iP.width
+                        if (sP != null) {
+                            x += gapAfterIdentityPx
+                            sP.placeRelative(x, (rowH - sP.height) / 2)
+                        }
+                        if (eP != null) {
+                            eP.placeRelative(maxW - eP.width, (rowH - eP.height) / 2)
+                        }
+                    }
                 }
-                HistoryElapsed(elapsed, colors.onSurfaceVariant)
+
+                val row2Min = minIdentityWidthPx + sW + eW + trailingGaps
+                val y2 = pP.height
+                if (maxW >= row2Min) {
+                    val row2Budget = (maxW - sW - eW - trailingGaps).coerceAtLeast(minIdentityWidthPx)
+                    val iP = identityM.measure(Constraints(minWidth = 0, maxWidth = row2Budget, minHeight = 0, maxHeight = Constraints.Infinity))
+                    val row2H = maxOf(iP.height, sP?.height ?: 0, eP?.height ?: 0)
+                    return@Layout layout(constraints.constrainWidth(maxW), constraints.constrainHeight(y2 + row2H)) {
+                        pP.placeRelative(0, 0)
+                        var x = 0
+                        iP.placeRelative(x, y2 + (row2H - iP.height) / 2)
+                        x += iP.width
+                        if (sP != null) {
+                            x += gapAfterIdentityPx
+                            sP.placeRelative(x, y2 + (row2H - sP.height) / 2)
+                        }
+                        if (eP != null) {
+                            eP.placeRelative(maxW - eP.width, y2 + (row2H - eP.height) / 2)
+                        }
+                    }
+                }
+
+                val iP = identityM.measure(tokenConstraints)
+                val y3 = y2 + iP.height
+                val trailingTogether = sP != null && eP != null && sW + gapBeforeElapsedPx + eW <= maxW
+                val trailingH = when {
+                    trailingTogether -> maxOf(sP.height, eP.height)
+                    else -> (sP?.height ?: 0) + (eP?.height ?: 0)
+                }
+                layout(constraints.constrainWidth(maxW), constraints.constrainHeight(y3 + trailingH)) {
+                    pP.placeRelative(0, 0)
+                    iP.placeRelative(0, y2)
+                    if (trailingTogether) {
+                        val sPlaced = requireNotNull(sP)
+                        val ePlaced = requireNotNull(eP)
+                        sPlaced.placeRelative(0, y3 + (trailingH - sPlaced.height) / 2)
+                        ePlaced.placeRelative(maxW - ePlaced.width, y3 + (trailingH - ePlaced.height) / 2)
+                    } else {
+                        var y = y3
+                        if (sP != null) {
+                            sP.placeRelative(0, y)
+                            y += sP.height
+                        }
+                        if (eP != null) {
+                            eP.placeRelative(0, y)
+                        }
+                    }
+                }
             }
             if (expanded && details != null) {
                 HistoryDisclosureDetails { Markdown(details) }
@@ -552,6 +766,163 @@ private class ComposeHistoryToolDetails(private val style: HistoryTextStyle) : H
         }
     }
 }
+
+private data class SubagentIdentityMetrics(
+    val fullNameWidth: Int,
+    val parenIdWidth: Int,
+    val bareIdWidth: Int,
+    val askWidth: Int,
+    val minOneGraphemeWidth: Int,
+)
+
+@Composable
+private fun SubagentIdentityLink(
+    cleanName: String?,
+    agentId: AgentId,
+    isAsk: Boolean,
+    accessibleLabel: String,
+    textStyle: TextStyle,
+    metrics: SubagentIdentityMetrics,
+    horizontalPaddingPx: Int,
+    color: Color,
+    focusRequester: androidx.compose.ui.focus.FocusRequester?,
+    onOpen: (() -> Unit)?,
+) {
+    if (onOpen == null) {
+        SubagentIdentityText(
+            cleanName = cleanName,
+            agentId = agentId,
+            isAsk = isAsk,
+            textStyle = textStyle,
+            metrics = metrics,
+            color = color,
+            textDecoration = TextDecoration.None,
+        )
+        return
+    }
+    val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
+    val shape = RoundedCornerShape(4.dp)
+    val latestOpen by rememberUpdatedState(onOpen)
+    val horizontalPadding = with(LocalDensity.current) { (horizontalPaddingPx / 2f).toDp() }
+    Box(
+        modifier = Modifier
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .clip(shape)
+            .kodexFocusRing(shape)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .semantics { contentDescription = "Open Subagent $accessibleLabel" }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClick = { latestOpen() },
+            )
+            .padding(horizontal = horizontalPadding, vertical = 2.dp),
+    ) {
+        SubagentIdentityText(
+            cleanName = cleanName,
+            agentId = agentId,
+            isAsk = isAsk,
+            textStyle = textStyle,
+            metrics = metrics,
+            color = color,
+            textDecoration = if (hovered) TextDecoration.Underline else TextDecoration.None,
+        )
+    }
+}
+
+@Composable
+private fun SubagentIdentityText(
+    cleanName: String?,
+    agentId: AgentId,
+    isAsk: Boolean,
+    textStyle: TextStyle,
+    metrics: SubagentIdentityMetrics,
+    color: Color,
+    textDecoration: TextDecoration,
+) {
+    if (isAsk || cleanName == null) {
+        MaterialText(
+            text = if (isAsk) "subagent #${agentId.value}" else "#${agentId.value}",
+            style = textStyle,
+            color = color,
+            textDecoration = textDecoration,
+            softWrap = true,
+        )
+        return
+    }
+    val bareId = "#${agentId.value}"
+    val parenId = " ($bareId)"
+    val fullText = "$cleanName$parenId"
+    val fullContent: @Composable () -> Unit = remember(fullText, textStyle, color, textDecoration) {
+        {
+            MaterialText(
+                text = fullText,
+                style = textStyle,
+                color = color,
+                textDecoration = textDecoration,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+    val ellipsizedContent: @Composable () -> Unit = remember(cleanName, parenId, textStyle, color, textDecoration) {
+        {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                MaterialText(
+                    text = cleanName,
+                    modifier = Modifier.weight(1f, fill = false),
+                    style = textStyle,
+                    color = color,
+                    textDecoration = textDecoration,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    softWrap = false,
+                )
+                MaterialText(
+                    text = parenId,
+                    style = textStyle,
+                    color = color,
+                    textDecoration = textDecoration,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+    }
+    val bareContent: @Composable () -> Unit = remember(bareId, textStyle, color, textDecoration) {
+        {
+            MaterialText(
+                text = bareId,
+                style = textStyle,
+                color = color,
+                textDecoration = textDecoration,
+                softWrap = true,
+            )
+        }
+    }
+    SubcomposeLayout { constraints ->
+        val mode = when {
+            !constraints.hasBoundedWidth || metrics.fullNameWidth + metrics.parenIdWidth <= constraints.maxWidth ->
+                SubagentIdentityDisplayMode.Full
+            metrics.minOneGraphemeWidth <= constraints.maxWidth ->
+                SubagentIdentityDisplayMode.Ellipsized
+            else -> SubagentIdentityDisplayMode.Bare
+        }
+        val content = when (mode) {
+            SubagentIdentityDisplayMode.Full -> fullContent
+            SubagentIdentityDisplayMode.Ellipsized -> ellipsizedContent
+            SubagentIdentityDisplayMode.Bare -> bareContent
+        }
+        val placeable = subcompose(mode, content).single().measure(constraints.copy(minWidth = 0, minHeight = 0))
+        layout(constraints.constrainWidth(placeable.width), constraints.constrainHeight(placeable.height)) {
+            placeable.placeRelative(0, 0)
+        }
+    }
+}
+
+private enum class SubagentIdentityDisplayMode { Full, Ellipsized, Bare }
 
 @Composable
 private fun HistoryPlainText(

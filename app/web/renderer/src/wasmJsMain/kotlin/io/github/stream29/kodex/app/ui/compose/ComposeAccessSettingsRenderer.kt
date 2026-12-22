@@ -28,10 +28,11 @@ private class ComposeAccessSettingsRenderer(override val fields: SettingsRendere
     override val hasPasskeyRegistration: Boolean get() = hasNativePasskeyRegistration()
 
     @Composable
-    override fun PasswordField(
-        label: String, value: String, autoFocus: Boolean, readOnly: Boolean, onChange: (String) -> Unit,
+    override fun RenderPasswordField(
+        label: String, value: String, autoFocus: Boolean, readOnly: Boolean,
+        isReadOnly: () -> Boolean, onChange: (String) -> Unit,
     ) {
-        BrowserPasswordField(label, value, autoFocus, readOnly, onChange)
+        BrowserPasswordField(label, value, autoFocus, readOnly, isReadOnly, onChange)
     }
 
     @Composable
@@ -49,7 +50,8 @@ private class ComposeAccessSettingsRenderer(override val fields: SettingsRendere
 
 @Composable
 internal fun BrowserPasswordField(
-    label: String, value: String, autoFocus: Boolean, readOnly: Boolean, onChange: (String) -> Unit,
+    label: String, value: String, autoFocus: Boolean, readOnly: Boolean,
+    isReadOnly: () -> Boolean = { readOnly }, onChange: (String) -> Unit,
 ) {
     val cursorState = remember { TextInputCursorState(value) }
     val cursor = cursorState.project(value, enabled = true)
@@ -64,6 +66,7 @@ internal fun BrowserPasswordField(
         label = label,
         enabled = true,
         readOnly = readOnly,
+        isReadOnly = isReadOnly,
         autoFocus = autoFocus,
     )
 }

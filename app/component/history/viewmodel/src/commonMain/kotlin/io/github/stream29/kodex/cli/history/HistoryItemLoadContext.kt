@@ -3,7 +3,6 @@ package io.github.stream29.kodex.cli.history
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnknownWork
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
@@ -13,18 +12,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentHistoryCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
-import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
-import io.github.stream29.kodex.agentstorage.contract.ChildKind
-import io.github.stream29.kodex.agentstorage.contract.ChildMatch
-import io.github.stream29.kodex.agentstorage.contract.CreationLookup
-import io.github.stream29.kodex.agentstorage.contract.Row
-import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
@@ -68,6 +59,7 @@ internal enum class HistoryItemKind {
     ContextCompaction,
     TurnStatus,
     WorkEvent,
+    SubagentEvent,
 }
 
 internal fun AgentCommit.toHistoryItemDescriptor(
@@ -90,12 +82,9 @@ internal fun AgentCommit.toHistoryItemDescriptor(
         is AssistantMessage,
         is IndexEvent.NoSteer.LegacyDeveloperMessage,
         is StableAgentMessage,
-        is StableScheduleEvent,
-        is IndexEvent.NoSteer.SubagentCreated,
-        is StableSubagentCompletedEvent,
-        is StableSubagentAskEvent,
-            -> HistoryItemKind.Message
+        is StableScheduleEvent -> HistoryItemKind.Message
 
+        is SubagentHistoryCommit -> HistoryItemKind.SubagentEvent
         is StableAskUserEvent -> HistoryItemKind.RequestUserInput
         is IndexEvent.NoSteer.ProgressNote,
         is IndexEvent.NoSteer.CompactionRejected,
@@ -119,43 +108,13 @@ internal class HistoryItemLoadContext(
     private val isGenerationCurrent: () -> Boolean,
     val isAcpExpanded: (String) -> Boolean = { false },
     val clearAcpExpansion: (String) -> Unit = {},
-    private val creation: CreationLookup? = null,
-    private val head: TimelineHead = agentState.projection.currentHead(),
 ) {
-    val agentId get() = agentState.projection.agentId
-
     fun launch(
         start: CoroutineStart = CoroutineStart.DEFAULT,
         block: suspend () -> Unit,
     ): Job = scope.launch(start = start) { block() }
 
     fun isCurrent(): Boolean = isGenerationCurrent()
-
-    suspend fun findSubagentCreation(before: HistoryRowKey, completion: StableSubagentCompletedEvent): IndexedAgentCommit? {
-        if (!isCurrent()) return null
-        var cursor = when (val lookup = checkNotNull(creation) { "Missing creation lookup for $before." }) {
-            is CreationLookup.Found -> return lookup.creation
-            CreationLookup.NotFound -> return null
-            is CreationLookup.ScanBudgetReached -> if (lookup.resumeCursor <= before.commitIndex) {
-                Row(lookup.resumeCursor, 0)
-            } else Row(before.commitIndex, before.partIndex)
-        }
-        while (isCurrent()) {
-            val query = AgentHistoryQuery.ChildEvent(head, completion.childAgentId, ChildKind.Creation, 0L, cursor)
-            val result = agentState.projection.readAt(query) as AgentHistoryResult.ChildEvent
-            if (!isCurrent()) return null
-            when (val match = result.match) {
-                is ChildMatch.Matched -> return match.row
-                ChildMatch.NotFound -> return null
-                is ChildMatch.ScanBudgetReached -> {
-                    check(match.resumeCursor < cursor.commitIndex ||
-                        match.resumeCursor == cursor.commitIndex && cursor.partIndex > 0) { "Child cursor did not advance." }
-                    cursor = Row(match.resumeCursor, 0)
-                }
-            }
-        }
-        return null
-    }
 
     fun reportFailure(descriptor: HistoryItemDescriptor, failure: Throwable): HistoryReadFailure {
         if (failure is CancellationException) throw failure

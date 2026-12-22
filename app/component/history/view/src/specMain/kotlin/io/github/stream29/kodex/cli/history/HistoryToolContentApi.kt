@@ -20,6 +20,9 @@ public enum class HistoryTextStyle { Normal, Dim, Bold }
 /** Semantic role for headings so renderers style roles without string-sniffing labels. */
 public enum class HistoryHeadingRole { Default, User, Assistant, Reasoning }
 
+/** Event category rendered by [HistoryContentRenderer.SubagentEvent]. */
+public enum class HistorySubagentEventKind { Created, Completed, Failed, Ask }
+
 public data class PendingAcpDisclosure(public val expanded: Boolean, public val toggle: () -> Unit)
 public val LocalPendingAcpDisclosure: androidx.compose.runtime.ProvidableCompositionLocal<PendingAcpDisclosure?> =
     staticCompositionLocalOf { null }
@@ -75,20 +78,31 @@ public interface HistoryContentRenderer : HistoryFormRenderer {
     @Composable public fun Alert(title: String, isError: Boolean, content: @Composable () -> Unit) {
         Alert(title, content)
     }
-    @Composable public fun SubagentCard(
-        title: String, completed: Boolean, prompt: String?, expansionKey: Any, elapsed: Duration?,
+    @Composable public fun SubagentEvent(
+        kind: HistorySubagentEventKind,
+        agentId: AgentId,
+        agentName: String?,
+        prompt: String?,
+        expansionKey: Any,
+        elapsed: Duration?,
         onOpen: (() -> Unit)?,
     ) {
-        Heading(title, if (completed) HistoryTextStyle.Dim else HistoryTextStyle.Normal)
-        if (!completed) prompt?.let { Markdown(it) }
+        val identity = agentName?.takeIf(String::isNotBlank)?.let { "$it (#${agentId.value})" } ?: "#${agentId.value}"
+        val title = when (kind) {
+            HistorySubagentEventKind.Created -> "Subagent $identity created"
+            HistorySubagentEventKind.Completed -> "Subagent $identity completed"
+            HistorySubagentEventKind.Failed -> "Subagent $identity failed"
+            HistorySubagentEventKind.Ask -> "Question from subagent #${agentId.value}"
+        }
+        val dim = kind == HistorySubagentEventKind.Completed || kind == HistorySubagentEventKind.Failed
+        Heading(title, if (dim) HistoryTextStyle.Dim else HistoryTextStyle.Normal)
+        if (kind == HistorySubagentEventKind.Created && !prompt.isNullOrBlank()) Markdown(prompt)
     }
     @Composable public fun SubagentMessage(title: String, content: @Composable () -> Unit) {
         Heading(title, HistoryTextStyle.Dim)
         content()
     }
-    @Composable public fun subagentNavigation(child: AgentId, creationIndex: Long?): (() -> Unit)? = null
-    @Composable public fun subagentNavigation(child: AgentId, rowKey: HistoryRowKey): (() -> Unit)? =
-        subagentNavigation(child, rowKey.commitIndex)
+    @Composable public fun subagentNavigation(child: AgentId, rowKey: HistoryRowKey): (() -> Unit)? = null
     /** Reports the observed role of the current transient message to its frontend owner. */
     @Composable public fun AssistantStreamEligibility(isAssistant: Boolean?) {}
     /** A recorded error; fallback preserves the host's existing ordinary detail style. */

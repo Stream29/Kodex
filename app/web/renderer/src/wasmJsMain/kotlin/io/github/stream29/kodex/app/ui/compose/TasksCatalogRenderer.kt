@@ -32,7 +32,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 @Composable
 internal fun ComposeTasksCatalog(
     viewModel: TasksCatalogViewModel, selected: AgentId?, endInset: Dp,
-    onCopyId: ((AgentId) -> Unit)? = null,
+    onCopyId: ((text: String, toast: String) -> Unit)? = null,
     onCollapse: (() -> Unit)? = null,
     onFailure: (Throwable) -> Unit,
 ) {

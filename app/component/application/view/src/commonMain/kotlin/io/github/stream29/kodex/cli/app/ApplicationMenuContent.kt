@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
+import io.github.stream29.kodex.app.ui.formatCopiedId
+import io.github.stream29.kodex.app.ui.formatCopiedIdToast
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
 import androidx.compose.runtime.*
@@ -84,7 +86,8 @@ public actual fun applicationTabMenuEntries(
         }
     }))
     add(ApplicationMenuEntry.Action("copy-id", "Copy ${kind.lowercase()} ID", enabled = onCopyText != null) {
-        onCopyText?.invoke(agentId.value.toString(), "$kind ID copied")
+        val text = formatCopiedId(agentId, role)
+        onCopyText?.invoke(text, formatCopiedIdToast(text))
     })
     if (role == AgentTabRole.Root && openReady) add(ApplicationMenuEntry.Action("rename", "Rename", onClick = onRename))
     add(ApplicationMenuEntry.Action("close", "Close tab", onClick = onClose))

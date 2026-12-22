@@ -26,6 +26,7 @@ import com.jakewharton.mosaic.ui.TextStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import com.jakewharton.mosaic.ui.unit.IntSize
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.app.history.contract.item.ContextCompactionHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
@@ -33,6 +34,7 @@ import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ReasoningHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.SubagentEventHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
@@ -85,17 +87,27 @@ internal class MosaicHistoryItemRenderer(
         val secondary = onOpenContextMenu?.let { open ->
             { position: IntOffset? -> open(generation, storageIndex, item, anchor, position) }
         }
+        val hasSubagentNav = LocalHistorySubagentNavigation.current != null
+        val isSubagentEntry = item is SubagentEventHistoryItemViewModel
         val hasPrimaryDisclosure = when (item) {
             is ToolHistoryItemViewModel -> item.state.collectAsState().value !is ToolHistoryItemState.Failed
             is PatchHistoryItemViewModel -> item.state.collectAsState().value !is PatchHistoryItemState.Failed
             is ReasoningHistoryItemViewModel -> item.summary.isNotBlank()
             is ContextCompactionHistoryItemViewModel -> !item.summary.isNullOrBlank()
             is WorkEventHistoryItemViewModel -> item.event is StableTerminalExitedEvent
+            is SubagentEventHistoryItemViewModel -> when (val event = item.event) {
+                is IndexEvent.NoSteer.SubagentCreated -> event.prompt.isNotBlank() || hasSubagentNav
+                else -> hasSubagentNav
+            }
             else -> false
         }
         if (hasPrimaryDisclosure) {
-            val binding = remember(rowFocus, secondary) { MosaicEntryBinding(rowFocus, secondary) }
-            Box(Modifier.fillMaxWidth().tuiPopupAnchor(anchor)) {
+            val childSecondary = secondary.takeUnless { isSubagentEntry }
+            val binding = remember(rowFocus, childSecondary) { MosaicEntryBinding(rowFocus, childSecondary) }
+            val containerModifier = Modifier.fillMaxWidth().tuiPopupAnchor(anchor).let { base ->
+                if (isSubagentEntry) base.entrySecondaryMenu(secondary) else base
+            }
+            Box(containerModifier) {
                 CompositionLocalProvider(LocalMosaicEntryBinding provides binding) { content() }
             }
         } else {
@@ -199,10 +211,6 @@ internal class MosaicHistoryItemRenderer(
         }
     }
 
-    @Composable override fun NestedItems(content: @Composable () -> Unit) {
-        HistoryNestedItems(content)
-    }
-
     @Composable override fun ReasoningHeading(title: String, elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
         val binding = LocalMosaicEntryBinding.current
         TuiPressable(
@@ -246,42 +254,48 @@ internal class MosaicHistoryItemRenderer(
 }
 
 @Composable
+private fun Modifier.entrySecondaryMenu(onSecondaryClick: ((IntOffset?) -> Unit)?): Modifier {
+    val latestSecondary = rememberUpdatedState(onSecondaryClick)
+    val state = remember { EntryPointerState() }
+    return this
+        .onKeyEvent { event ->
+            if ((event == EntryShiftF10 || event == EntryContextMenu) && latestSecondary.value != null) {
+                latestSecondary.value?.invoke(null)
+                true
+            } else false
+        }
+        .onPlaced { coordinates -> state.size = coordinates.size }
+        .onPointerEvent { event ->
+            when (event.type) {
+                MouseEvent.Type.Press -> if (event.button == MouseEvent.Button.Right && latestSecondary.value != null) {
+                    state.rightPressed = true
+                    true
+                } else false
+                MouseEvent.Type.Drag -> state.rightPressed
+                MouseEvent.Type.Release -> if (state.rightPressed) {
+                    state.rightPressed = false
+                    if (state.contains(event.position)) latestSecondary.value?.invoke(event.position)
+                    true
+                } else false
+                MouseEvent.Type.Motion -> false
+            }
+        }
+}
+
+@Composable
 private fun MosaicEntryFocusBox(
     focusRequester: FocusRequester?,
     onSecondaryClick: ((IntOffset?) -> Unit)?,
     modifier: Modifier,
     content: @Composable () -> Unit,
 ) {
-    val latestSecondary = rememberUpdatedState(onSecondaryClick)
-    val state = remember { EntryPointerState() }
     val requesterModifier = if (focusRequester == null) Modifier else Modifier.focusRequester(focusRequester)
     Box(
         modifier = modifier
             .then(requesterModifier)
             .focusable()
             .focusCursor(column = 0)
-            .onKeyEvent { event ->
-                if ((event == EntryShiftF10 || event == EntryContextMenu) && latestSecondary.value != null) {
-                    latestSecondary.value?.invoke(null)
-                    true
-                } else false
-            }
-            .onPlaced { coordinates -> state.size = coordinates.size }
-            .onPointerEvent { event ->
-                when (event.type) {
-                    MouseEvent.Type.Press -> if (event.button == MouseEvent.Button.Right && latestSecondary.value != null) {
-                        state.rightPressed = true
-                        true
-                    } else false
-                    MouseEvent.Type.Drag -> state.rightPressed
-                    MouseEvent.Type.Release -> if (state.rightPressed) {
-                        state.rightPressed = false
-                        if (state.contains(event.position)) latestSecondary.value?.invoke(event.position)
-                        true
-                    } else false
-                    MouseEvent.Type.Motion -> false
-                }
-            },
+            .entrySecondaryMenu(onSecondaryClick),
         content = { content() },
     )
 }

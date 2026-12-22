@@ -1,9 +1,9 @@
 package io.github.stream29.kodex.cli.history
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.HistoryProjectionScope
 import io.github.stream29.kodex.agentstorage.contract.PageContinuation
 import io.github.stream29.kodex.agentstorage.contract.Row
 import io.github.stream29.kodex.agentstorage.contract.UnitRow
@@ -57,7 +57,7 @@ internal fun UnitRow.isInOpenSpan(sealedThrough: HistoryPosition?): Boolean = wh
 }
 
 internal val UnitRow.isWork: Boolean
-    get() = this is UnitRow.Stable && row.commit.commitType in CommitType.WorkCommitTypes
+    get() = this is UnitRow.Stable && HistoryProjectionScope.WorkItems.matches(row.commit)
 
 internal val UnitRow.isProgressNote: Boolean
     get() = this is UnitRow.ProgressNote

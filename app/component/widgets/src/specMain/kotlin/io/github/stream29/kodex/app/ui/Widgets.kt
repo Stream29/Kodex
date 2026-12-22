@@ -63,6 +63,8 @@ public expect fun UiAction(
 /**
  * Edits externally owned text and its active UTF-16 cursor. Selection, composition, undo,
  * focus and viewport remain in the renderer. Equal external values must not reset IME composition.
+ * When [multiline] is false, the renderer folds CR/LF at its editing and publication boundaries.
+ * It must not rewrite active IME composition or publish a text change containing CR/LF.
  * Enter used to commit composition must not submit. A changed owner must remount this widget.
  * Read-only permits navigation but neither mutation nor submission; input and submission callbacks
  * must check live [isReadOnly] state rather than relying only on the last recomposed [readOnly].
@@ -91,7 +93,7 @@ public expect fun UiEditor(
  * Single-row value field with renderer-owned cursor and selection.
  * [onChange] synchronously updates the owning draft; async/revisioned editors use [UiEditor].
  * An owner change must remount this field. Optional focus uses [WithUiEditorFocus].
- * Single-row input folds embedded line breaks so newlines cannot hide outside the single row.
+ * The renderer delivers text changes without CR/LF and preserves active IME composition.
  */
 @Composable
 public expect fun UiTextInput(
@@ -102,6 +104,15 @@ public expect fun UiTextInput(
     autoFocus: Boolean = false,
     onSubmit: () -> Unit = {},
 ): Unit
+
+/** Removes leading and trailing CR/LF and replaces each internal run of CR/LF with one space. */
+public expect fun collapseSingleLineBreaks(text: String): String
+
+/**
+ * Also maps the clamped UTF-16 [cursorOffset]. A cursor at the start of or inside a run stays
+ * before its replacement space; a cursor after the run stays after it. Trimmed ends map to the edges.
+ */
+public expect fun collapseSingleLineBreaks(text: String, cursorOffset: Int): Pair<String, Int>
 
 /** Cursor and text-change deduplication state for non-revisioned value fields; external text remains the source of truth. */
 public expect class TextInputCursorState(initialText: String) {

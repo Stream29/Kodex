@@ -3,14 +3,16 @@ package io.github.stream29.kodex.app.history.contract
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.contract.ChildKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
-import io.github.stream29.kodex.app.history.contract.item.HistoryMessageEvent
-import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.SubagentEventHistoryItemViewModel
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
@@ -42,6 +44,28 @@ public data class HistoryRowKey(
                 HistoryRowKind.OpenWorkGroup,
             )
     }
+}
+
+/** Visible creation, completion, and direct ask rows authorize identity navigation; only creation and completion match a return-anchor [kind]. */
+internal fun HistoryItemWindow.findSubagentRow(
+    child: AgentId,
+    rowKey: HistoryRowKey? = null,
+    kind: ChildKind? = null,
+): HistoryRowKey? {
+    for (position in 0 until size) {
+        val item = peek(position) as? SubagentEventHistoryItemViewModel ?: continue
+        if (rowKey != null && item.rowKey != rowKey) continue
+        if (item.event.childAgentId != child) continue
+        val key = keyAt(position)
+        if (key is HistoryRowKey && key != item.rowKey) continue
+        val matched = when (item.event) {
+            is IndexEvent.NoSteer.SubagentCreated -> kind == null || kind == ChildKind.Creation
+            is StableSubagentCompletedEvent -> kind == null || kind == ChildKind.Completion
+            is StableSubagentAskEvent -> kind == null
+        }
+        if (matched) return item.rowKey
+    }
+    return null
 }
 
 /** Ownership, visibility, and nesting depth of live tail rows (pending tools and leading streaming work/status) at the newest edge. */
@@ -93,20 +117,15 @@ public interface HistoryItemWindow {
     /** Use as the lazy row key; older renderers may still use [peek] for viewport identity. */
     public fun keyAt(index: Int): Any = peek(index)
 
-    /** Structural nesting depth (`0`, `1`, or `2`) of the visible row at [index]. */
+    /**
+     * Structural nesting depth (`0`, `1`, or `2`) of the visible row at [index].
+     * Expanded work groups and progress notes expose their children as separate rows in this window.
+     */
     public fun nestingDepthAt(index: Int): Int = 0
 
     /** Ownership, visibility, and nesting depth of live tail rows at this window's newest edge. */
     public val liveTailState: HistoryLiveTailState
         get() = HistoryLiveTailState.Unowned
-
-    /**
-     * Whether expanded [io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel]
-     * and [io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemViewModel] children
-     * are projected as separate visible rows in this window (with [nestingDepthAt] supplying their depth).
-     */
-    public val projectsExpandedChildren: Boolean
-        get() = false
 
     /**
      * Returns that same child and submits an access hint for two-sided prefetch.
@@ -394,21 +413,10 @@ public interface AgentHistoryViewModel : AutoCloseable {
     /** Validates a generation-scoped stable storage target; false after close; no throws. */
     public fun contains(generation: Long, storageIndex: Long): Boolean
 
-    /** Validates a generation-scoped main-history subagent row (created or completed) for [childAgentId]. */
+    /** Validates a generation-scoped main-history subagent row (created, completed, or ask) for [childAgentId]. */
     public fun containsSubagent(generation: Long, rowKey: HistoryRowKey, childAgentId: AgentId): Boolean {
         val window = historyItems.value
-        if (window.generation != generation) return false
-        for (position in 0 until window.size) {
-            val item = window.peek(position) as? MessageHistoryItemViewModel ?: continue
-            if (item.rowKey != rowKey) continue
-            val matches = when (val msg = item.message) {
-                is HistoryMessageEvent.SubagentCreated -> msg.commit.childAgentId == childAgentId
-                is HistoryMessageEvent.SubagentCompleted -> msg.commit.childAgentId == childAgentId
-                else -> false
-            }
-            if (matches) return true
-        }
-        return false
+        return window.generation == generation && window.findSubagentRow(childAgentId, rowKey) != null
     }
 
     /**
@@ -455,14 +463,7 @@ public interface AgentHistoryViewModel : AutoCloseable {
     public fun requestScrollToChild(childId: AgentId, event: ChildKind, generation: Long, isCurrent: () -> Boolean) {
         val window = historyItems.value
         if (window.generation != generation || !isCurrent()) return
-        for (position in 0 until window.size) {
-            val message = window.peek(position) as? MessageHistoryItemViewModel ?: continue
-            val matches = when (event) {
-                ChildKind.Creation -> (message.message as? HistoryMessageEvent.SubagentCreated)?.commit?.childAgentId == childId
-                ChildKind.Completion -> (message.message as? HistoryMessageEvent.SubagentCompleted)?.commit?.childAgentId == childId
-            }
-            if (matches) return requestScrollToRow(message.rowKey)
-        }
+        window.findSubagentRow(childId, kind = event)?.let(::requestScrollToRow)
     }
 
     /** Retries the latest failed structural load, paging step or navigation. */

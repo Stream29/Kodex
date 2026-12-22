@@ -2,6 +2,8 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
 import io.github.stream29.kodex.app.ui.canDelete
+import io.github.stream29.kodex.app.ui.formatCopiedIdToast
+import io.github.stream29.kodex.app.ui.formatCopiedSessionId
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
@@ -19,7 +21,7 @@ public actual fun SessionGroupsContent(
     focus: SessionGroupFocus?,
     renderer: SessionGroupsRenderer,
     onFailure: (Throwable) -> Unit,
-    onCopyId: ((AgentId) -> Unit)?,
+    onCopyId: ((text: String, toast: String) -> Unit)?,
     onCollapse: (() -> Unit)?,
 ): Unit = key(viewModel) {
     val focused = rememberUpdatedState(focus)
@@ -32,7 +34,8 @@ public actual fun SessionGroupsContent(
         state.showArchived, viewModel::setShowArchived, renderer, onFailure, viewModel::open,
         onSetArchived = viewModel::setArchived,
         showScheduled = state.showScheduled, onShowScheduled = viewModel::setShowScheduled,
-        onRename = viewModel::rename, onDelete = viewModel::requestDelete, onCopyId = onCopyId,
+        onRename = viewModel::rename, onDelete = viewModel::requestDelete,
+        onCopyId = onCopyId?.let(::sessionIdCopyAction),
         newSession = viewModel::requestNewSession,
         onToggleGroup = { viewModel.toggleGroup(it, focused.value) },
         onToggleEnvironment = { viewModel.toggleEnvironment(it, focused.value) },
@@ -43,6 +46,11 @@ public actual fun SessionGroupsContent(
                 it.visibleEntries(row.key).any { entry -> entry.agentId == row.agentId }
         } },
     )
+}
+
+internal fun sessionIdCopyAction(copy: (text: String, toast: String) -> Unit): (AgentId) -> Unit = { id ->
+    val text = formatCopiedSessionId(id)
+    copy(text, formatCopiedIdToast(text))
 }
 
 @Composable

@@ -29,7 +29,7 @@ internal class ProgressNoteHistoryItemViewModelImpl(
     override val workItemCount: Int,
     override val elapsed: Duration,
     private val context: HistoryItemLoadContext,
-    private val workPositionRange: PositionSpan? = null,
+    override val workPositionRange: PositionSpan? = null,
     private val onStructureChanged: (() -> Unit)? = null,
     private val recoverySource: AgentHistorySource? = null,
     private val recoveryScope: CoroutineScope? = null,

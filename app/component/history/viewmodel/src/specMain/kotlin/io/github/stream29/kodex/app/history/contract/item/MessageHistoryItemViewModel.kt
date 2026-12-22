@@ -3,11 +3,8 @@ package io.github.stream29.kodex.app.history.contract.item
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import kotlin.time.Duration
@@ -22,9 +19,6 @@ public sealed interface HistoryMessageEvent {
     public data class Developer(override val commit: IndexEvent.NoSteer.LegacyDeveloperMessage) : HistoryMessageEvent
     public data class Agent(override val commit: StableAgentMessage) : HistoryMessageEvent
     public data class Schedule(override val commit: StableScheduleEvent) : HistoryMessageEvent
-    public data class SubagentCreated(override val commit: IndexEvent.NoSteer.SubagentCreated) : HistoryMessageEvent
-    public data class SubagentCompleted(override val commit: StableSubagentCompletedEvent) : HistoryMessageEvent
-    public data class SubagentAsk(override val commit: StableSubagentAskEvent) : HistoryMessageEvent
 
     public companion object {
         public fun fromOrNull(commit: IndexCommit): HistoryMessageEvent? = when (commit) {
@@ -33,9 +27,6 @@ public sealed interface HistoryMessageEvent {
             is IndexEvent.NoSteer.LegacyDeveloperMessage -> Developer(commit)
             is StableAgentMessage -> Agent(commit)
             is StableScheduleEvent -> Schedule(commit)
-            is IndexEvent.NoSteer.SubagentCreated -> SubagentCreated(commit)
-            is StableSubagentCompletedEvent -> SubagentCompleted(commit)
-            is StableSubagentAskEvent -> SubagentAsk(commit)
             else -> null
         }
     }
@@ -50,8 +41,6 @@ public interface MessageHistoryItemViewModel : HistoryItemViewModel {
     public val elapsed: Duration
     /** Complete turn duration rendered below a final assistant message. */
     public val turnDuration: Duration? get() = null
-    /** Returns null when there is no matching creation; read failures propagate to the row. */
-    public suspend fun readSubagentCreation(): IndexedAgentCommit? = null
 
     /**
      * Reads this message's exact timestamp without changing its content state.

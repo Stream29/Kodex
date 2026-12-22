@@ -630,10 +630,22 @@ internal fun HistoryItemWindow.closestReadingPosition(key: Any): Int? {
         HistoryPosition(rowKey.commitIndex, rowKey.partIndex)
     } else null
     if (committedPos != null) {
-        (0 until size).firstOrNull {
-            val item = peek(it)
-            item is WorkGroupHistoryItemViewModel && committedPos in item.positionRange
-        }?.let { return it }
+        var groupIndex: Int? = null
+        for (index in 0 until size) {
+            when (val item = peek(index)) {
+                is ProgressNoteHistoryItemViewModel -> {
+                    val range = item.workPositionRange
+                    if (range != null && committedPos in range) return index
+                }
+                is WorkGroupHistoryItemViewModel -> {
+                    if (groupIndex == null && committedPos in item.positionRange) {
+                        groupIndex = index
+                    }
+                }
+                else -> Unit
+            }
+        }
+        groupIndex?.let { return it }
     }
     return (0 until size).firstOrNull {
         val row = keyAt(it) as? HistoryRowKey

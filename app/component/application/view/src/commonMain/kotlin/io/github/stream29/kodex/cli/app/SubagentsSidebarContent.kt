@@ -2,6 +2,8 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
+import io.github.stream29.kodex.app.ui.formatCopiedAgentId
+import io.github.stream29.kodex.app.ui.formatCopiedIdToast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -22,7 +24,7 @@ public actual fun SubagentsSidebarContent(
     viewModel: SubagentsSidebarViewModel,
     renderer: SessionGroupsRenderer,
     onFailure: (Throwable) -> Unit,
-    onCopyId: ((AgentId) -> Unit)?,
+    onCopyId: ((text: String, toast: String) -> Unit)?,
     onCollapse: (() -> Unit)?,
 ): Unit = key(viewModel) {
     DisposableEffect(viewModel) {
@@ -84,7 +86,12 @@ public actual fun SubagentsSidebarContent(
             },
             showArchivedLabel = "Show completed",
             onSetArchived = null,
-            onCopyId = onCopyId,
+            onCopyId = onCopyId?.let { copy ->
+                { id ->
+                    val text = formatCopiedAgentId(id)
+                    copy(text, formatCopiedIdToast(text))
+                }
+            },
             copyIdLabel = "Copy agent ID",
             onToggleTaskEnvironment = viewModel::toggleEnvironment,
             onIdleLimit = { if (it.hiddenCount == null) viewModel.showLessIdle() else viewModel.showMoreIdle() },

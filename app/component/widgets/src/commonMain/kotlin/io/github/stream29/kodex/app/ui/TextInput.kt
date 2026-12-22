@@ -19,8 +19,7 @@ public actual fun UiTextInput(
         text = text,
         cursorOffset = cursor,
         onChange = { value, offset ->
-            val singleLine = collapseSingleLineBreaks(value)
-            if (input.observe(singleLine, offset)) onChange(singleLine)
+            if (input.observe(value, offset)) onChange(value)
             null
         },
         onSubmit = { _, _ -> onSubmit() },
@@ -32,24 +31,42 @@ public actual fun UiTextInput(
     )
 }
 
-internal fun collapseSingleLineBreaks(text: String): String {
+public actual fun collapseSingleLineBreaks(text: String): String {
     if ('\n' !in text && '\r' !in text) return text
-    val trimmed = text.trim { it == '\n' || it == '\r' }
-    if (trimmed.isEmpty()) return ""
-    return buildString(trimmed.length) {
-        var pendingBreak = false
-        for (character in trimmed) {
-            if (character == '\n' || character == '\r') {
-                pendingBreak = true
-            } else {
-                if (pendingBreak) {
-                    append(' ')
-                    pendingBreak = false
-                }
-                append(character)
+    return collapseSingleLineBreaks(text, text.length).first
+}
+
+public actual fun collapseSingleLineBreaks(text: String, cursorOffset: Int): Pair<String, Int> {
+    val safeCursor = cursorOffset.coerceIn(0, text.length)
+    if ('\n' !in text && '\r' !in text) return text to safeCursor
+    var firstContent = 0
+    while (firstContent < text.length && (text[firstContent] == '\n' || text[firstContent] == '\r')) {
+        firstContent++
+    }
+    var lastContent = text.length
+    while (lastContent > firstContent && (text[lastContent - 1] == '\n' || text[lastContent - 1] == '\r')) {
+        lastContent--
+    }
+    if (firstContent >= lastContent) return "" to 0
+    val result = StringBuilder(lastContent - firstContent)
+    var newCursor = 0
+    var pendingBreak = false
+    for (index in firstContent until lastContent) {
+        val character = text[index]
+        if (character == '\n' || character == '\r') {
+            if (index == safeCursor) newCursor = result.length
+            pendingBreak = true
+        } else {
+            if (pendingBreak) {
+                result.append(' ')
+                pendingBreak = false
             }
+            if (index == safeCursor) newCursor = result.length
+            result.append(character)
         }
     }
+    if (safeCursor >= lastContent) newCursor = result.length
+    return result.toString() to newCursor
 }
 
 /** Cursor and event fingerprints only; the owner's text is always what the field renders. */

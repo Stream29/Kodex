@@ -11,12 +11,9 @@ import io.github.stream29.kodex.app.history.contract.item.HistoryMessageEvent
 import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
-import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
-import kotlin.time.Duration
 
 public const val EmptyUserHistoryMessage: String = "[Empty user message]"
 public expect fun StableUserMessage.subagentHistoryTitle(): String?
-public expect fun subagentCardTitle(child: AgentId, name: String?, completed: Boolean): String
 
 /** Main-history subagent navigation bound to one captured [AgentHistoryViewModel], decoupled from History Index. */
 public class HistorySubagentNavigation(
@@ -37,20 +34,6 @@ public expect fun rememberMainHistorySubagentNavigation(
     enter: (generation: Long, rowKey: HistoryRowKey, child: AgentId) -> Unit,
 ): (() -> Unit)?
 
-/** Authorize subagent Enter from the currently loaded sparse Index window without paging backward. */
-@Composable
-public expect fun rememberSubagentHistoryNavigation(
-    owner: HistoryIndexViewModel, child: AgentId, creationIndex: Long?,
-    enter: (index: Long, generation: Long, revision: Long) -> Unit,
-): (() -> Unit)?
-
-/** Authorize subagent Enter (preserving exact partIndex) from the currently loaded sparse Index window. */
-@Composable
-public expect fun rememberSubagentHistoryRowNavigation(
-    owner: HistoryIndexViewModel, child: AgentId, creationIndex: Long?,
-    enter: (index: Long, partIndex: Int, generation: Long, revision: Long) -> Unit,
-): (() -> Unit)?
-
 /**
  * Shared message composition from its real typed event, without a flattened history cache.
  * Slots own only heading/body typography and measurement; supporting text marks developer content.
@@ -65,7 +48,4 @@ public expect fun HistoryMessageContent(
     },
     assistantBody: @Composable (String) -> Unit = { text -> body(text, false) },
     renderer: HistoryContentRenderer? = null,
-    creationIndex: Long? = null,
-    childName: String? = null,
-    elapsed: Duration? = null,
 ): Unit

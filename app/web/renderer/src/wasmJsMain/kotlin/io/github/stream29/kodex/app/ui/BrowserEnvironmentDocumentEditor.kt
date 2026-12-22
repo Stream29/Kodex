@@ -2,24 +2,14 @@
 
 package io.github.stream29.kodex.app.ui
 
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
-import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.viewinterop.HtmlElementView
 import io.github.stream29.kodex.app.ui.browser.BrowserInputFontFamily
-import io.github.stream29.kodex.app.ui.compose.LocalSceneFocusScope
 import kotlinx.browser.document
+import org.w3c.dom.HTMLElement
 import org.w3c.dom.HTMLTextAreaElement
-import org.w3c.dom.events.Event
-import org.w3c.dom.events.KeyboardEvent
 
 /** One native mount. The preview ViewModel owns the draft; the DOM owns selection, undo and scroll. */
 internal class EnvironmentDocumentInput {
@@ -32,44 +22,33 @@ internal class EnvironmentDocumentInput {
     private var currentOnDraft: ((String) -> Long?)? = null
     private val readOnlyReprojection = ReadOnlyReprojection()
 
-    private val compositionStart: (Event) -> Unit = {
+    fun startComposition() {
         composing = true
         interruptedComposition = InterruptedComposition.None
     }
-    private lateinit var compositionEnd: (Event) -> Unit
 
-    fun mount(input: HTMLTextAreaElement, onDraft: (String) -> Long?, onBack: () -> (() -> Unit)?) {
+    fun endComposition() {
+        composing = false
+        if (interruptedComposition == InterruptedComposition.AwaitingEnd) {
+            interruptedComposition = InterruptedComposition.Ended
+        }
+        publish(allowObscuredSync = interruptedComposition == InterruptedComposition.Ended)
+    }
+
+    fun mount(input: HTMLTextAreaElement, onDraft: (String) -> Long?) {
         readOnlyReprojection.reset()
         element = input
         currentOnDraft = onDraft
         interruptedComposition = InterruptedComposition.None
-        compositionEnd = {
-            composing = false
-            if (interruptedComposition == InterruptedComposition.AwaitingEnd) {
-                interruptedComposition = InterruptedComposition.Ended
-            }
-            publish(onDraft, allowObscuredSync = interruptedComposition == InterruptedComposition.Ended)
-        }
-        input.addEventListener("compositionstart", compositionStart)
-        input.addEventListener("compositionend", compositionEnd)
         input.oninput = { event ->
-            val isComposing = isComposingInputEvent(event)
-            if (!isComposing) {
-                publish(
-                    onDraft = onDraft,
-                    allowObscuredSync = interruptedComposition == InterruptedComposition.Ended,
-                )
+            if (!isComposingInputEvent(event)) {
+                publish(allowObscuredSync = interruptedComposition == InterruptedComposition.Ended)
             }
         }
-        input.onkeydown = { event -> routeBack(event, onBack()) }
     }
 
-    fun release(input: HTMLTextAreaElement) {
+    fun release(input: HTMLElement) {
         if (element !== input) return
-        input.removeEventListener("compositionstart", compositionStart)
-        input.removeEventListener("compositionend", compositionEnd)
-        input.oninput = null
-        input.onkeydown = null
         element = null
         latestRevision = null
         composing = false
@@ -118,7 +97,7 @@ internal class EnvironmentDocumentInput {
         when (state) {
             InterruptedComposition.None -> Unit
             InterruptedComposition.Ended -> {
-                if (publish(currentOnDraft, allowObscuredSync = false)) {
+                if (publish(allowObscuredSync = false)) {
                     interruptedComposition = InterruptedComposition.None
                 }
             }
@@ -131,9 +110,10 @@ internal class EnvironmentDocumentInput {
         }
     }
 
-    private fun publish(onDraft: ((String) -> Long?)?, allowObscuredSync: Boolean = false): Boolean {
+    private fun publish(allowObscuredSync: Boolean): Boolean {
         val input = element ?: return false
-        if (onDraft == null || input.readOnly || composing || (input.disabled && !allowObscuredSync)) return false
+        val onDraft = currentOnDraft ?: return false
+        if (input.readOnly || composing || (input.disabled && !allowObscuredSync)) return false
         val accepted = onDraft(input.value) ?: return false
         if (latestRevision?.let { accepted <= it } != true) latestRevision = accepted
         return true
@@ -147,21 +127,8 @@ internal class EnvironmentDocumentInput {
         // An acknowledgment must not assign .value, which would reset native selection/undo.
         if (input.value != text) input.value = text
     }
-
-    private fun routeBack(event: KeyboardEvent, back: (() -> Unit)?) {
-        if (event.key != "Escape") return
-        // The window Back adapter does not retain modifiers, repeat or IME information.
-        event.stopPropagation()
-        if (back == null || event.defaultPrevented || event.repeat || composing ||
-            event.isComposing || event.keyCode == 229 || event.shiftKey || event.ctrlKey ||
-            event.altKey || event.metaKey || element?.disabled != false
-        ) return
-        event.preventDefault()
-        back()
-    }
 }
 
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun BrowserEnvironmentDocumentEditor(
     input: EnvironmentDocumentInput,
@@ -178,92 +145,59 @@ internal fun BrowserEnvironmentDocumentEditor(
     val latestDraft by rememberUpdatedState(onDraft)
     val latestBack by rememberUpdatedState(onBack)
     val obscured = isUiEditorObscured()
-    val scene = LocalSceneFocusScope.current
-    val bridge = remember(input, scene) { BrowserEditorBridge(scene) }
-    val focus = remember(input) { FocusRequester() }
-    val focusManager = LocalFocusManager.current
+    val interactive by rememberUpdatedState(!obscured)
+    val bridge = rememberBrowserEditorBridge(input)
     val colors = MaterialTheme.colorScheme
-    // Re-run projection if an authoritative draft landed during native composition.
-    input.composing
-    DisposableEffect(scene) {
-        if (scene != null) scene.editorCount++
-        onDispose {
-            if (scene != null) {
-                scene.editorCount--
-                if (bridge.composeFocused) scene.editorFocused = false
-            }
-        }
-    }
-    LaunchedEffect(requestInitialFocus, obscured) {
+    LaunchedEffect(bridge, requestInitialFocus, obscured) {
         if (requestInitialFocus && !obscured) {
             onInitialFocusConsumed()
-            focus.requestFocus()
+            bridge.requester.requestFocus()
         }
     }
-    HtmlElementView(
-        modifier = Modifier.fillMaxSize().focusRequester(focus).onFocusChanged {
-            if (scene != null && bridge.composeFocused != it.isFocused) {
-                scene.editorFocused = it.isFocused
-                if (it.isFocused) scene.host.advance()
-            }
-            bridge.composeFocus(it.isFocused)
-        }.focusable(!obscured),
+    bridge.NativeView(
+        modifier = Modifier.fillMaxSize().browserEditorFocus(bridge, !obscured),
         factory = {
-            ensureBrowserEditorSelectionStyle()
-            (document.createElement("textarea") as HTMLTextAreaElement).apply {
-                className = "kodex-browser-editor"
+            val control = TextAreaControl(document.createElement("textarea") as HTMLTextAreaElement)
+            control.element.apply {
                 setAttribute("data-kodex-environment-editor", "")
                 style.cssText = "box-sizing:border-box;width:100%;height:100%;resize:none;" +
                     "font-size:14px;line-height:21px;padding:8px 10px;border:0;outline:none;" +
                     "overflow:auto;background:transparent;white-space:pre;"
                 style.fontFamily = "monospace, $BrowserInputFontFamily"
                 wrap = "off"
-                spellcheck = false
-                setAttribute("autocomplete", "off")
-                setAttribute("autocapitalize", "off")
-                input.mount(this, { latestDraft(it) }, { latestBack() })
-                bridge.bindFocus { focused ->
-                    if (focused && !disabled) bridge.focusNative(this)
-                    else if (!focused) bridge.restoreCanvasAfterFocusChange(this)
+                input.mount(this) { latestDraft(it) }
+                bridge.mount(
+                    control,
+                    interactive = { interactive },
+                    onCompositionStart = { input.startComposition() },
+                    onCompositionEnd = { input.endComposition() },
+                )
+                onkeydown = { event ->
+                    bridge.routeNavigation(event, control, interactive, input.composing, latestBack)
                 }
-                onfocus = {
-                    bridge.rememberCanvasForRelease(this)
-                    if (!bridge.composeFocused) focus.requestFocus()
-                }
-                onblur = { bridge.nativeBlur(this) { focusManager.clearFocus() } }
             }
         },
-        update = { textarea ->
+        update = { control ->
             if (obscured) bridge.deactivate()
             input.observeReadOnlyReprojection()
             val liveLocked = readOnly || isReadOnly()
-            configureBrowserEditorInteraction(
-                input = textarea,
+            control.configureInteraction(
+                label = label,
+                colors = colors,
                 enabled = true,
                 obscured = obscured,
                 onBeforeDisable = input::beforeDisable,
                 onAfterDisable = input::afterDisable,
             )
-            textarea.readOnly = liveLocked
+            control.readOnly = liveLocked
             input.reconcileReadOnlyReprojection(declarativeReadOnly = readOnly, liveReadOnly = liveLocked)
             if (!obscured && !liveLocked) {
                 input.reconcileObscuredComposition(incomingRevision = revision)
             }
-            textarea.setAttribute("aria-label", label)
-            textarea.style.color = colors.onSurface.css()
-            textarea.style.setProperty("caret-color", colors.primary.css())
-            textarea.style.setProperty("color-scheme", if (colors.surface.luminance() < 0.5f) "dark" else "light")
-            textarea.style.setProperty("scrollbar-color", "${colors.outlineVariant.css()} transparent")
-            textarea.style.setProperty("--kodex-sel-bg", colors.primaryContainer.css())
-            textarea.style.setProperty("--kodex-sel-fg", colors.onPrimaryContainer.css())
+            // Re-run projection if an authoritative draft landed during native composition.
             if (!input.composing) input.project(text, revision)
-            bridge.focus(textarea, requested = false)
+            bridge.focus(control, requested = false)
         },
-        onRelease = { textarea ->
-            textarea.onfocus = null
-            textarea.onblur = null
-            input.release(textarea)
-            bridge.release()
-        },
+        onRelease = input::release,
     )
 }

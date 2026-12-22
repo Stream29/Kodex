@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.history.contract.item
 
+import io.github.stream29.kodex.agentstorage.contract.PositionSpan
 import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import kotlinx.coroutines.Job
@@ -14,6 +15,11 @@ public interface ProgressNoteHistoryItemViewModel : WorkGroupChildHistoryItemVie
     override val index: Long get() = commitIndex
     public val message: String
     public val workItemCount: Int
+
+    /** Exact inclusive span of committed work owned by this note, or null for a leaf. */
+    public val workPositionRange: PositionSpan?
+        get() = null
+
     public val elapsed: Duration
     public val state: StateFlow<ProgressNoteHistoryItemState>
 

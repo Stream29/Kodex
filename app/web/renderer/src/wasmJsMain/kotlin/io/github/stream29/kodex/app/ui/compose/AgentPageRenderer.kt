@@ -385,7 +385,8 @@ private class ComposeAgentPageScope(
                         val liveCanStopParked = if (agent != null) {
                             canStopParkedAwait(
                                 turnState = liveTurn,
-                                state = agent.state.value,
+                                state = agent.state.value.value,
+                                pendingSnapshotIndex = agent.pendingSnapshotIndex.value,
                                 hasPendingAsk = agent.requestUserInput.state.value is RequestUserInputState.Pending,
                             )
                         } else {

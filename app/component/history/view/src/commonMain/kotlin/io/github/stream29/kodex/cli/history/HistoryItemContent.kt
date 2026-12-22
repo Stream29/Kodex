@@ -3,17 +3,15 @@ package io.github.stream29.kodex.cli.history
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.app.history.contract.item.*
+import io.github.stream29.kodex.app.ui.readSummary
 import kotlin.time.Duration
-
-internal val LocalHistoryProjectsExpandedChildren = staticCompositionLocalOf { false }
 
 @Composable
 public actual fun HistoryItemContent(
@@ -32,7 +30,6 @@ private fun WorkGroupContent(
 ) {
     val state by group.state.collectAsState()
     val current = state
-    val projectsExpandedChildren = LocalHistoryProjectsExpandedChildren.current
     val (actionCount, noteCount, elapsed) = when (current) {
         is WorkGroupHistoryItemState.Open -> Triple(
             current.committedWorkCount + current.pendingWorkCount,
@@ -63,20 +60,8 @@ private fun WorkGroupContent(
     }
     renderer.Frame {
         renderer.GroupHeading(group, workGroupTitle(actionCount, noteCount), elapsed, disclosure, onClick)
-        when (current) {
-            is WorkGroupHistoryItemState.Expanded -> if (!projectsExpandedChildren) renderer.NestedItems {
-                for (index in current.children.indices.reversed()) key(current.childKeys[index]) {
-                    HistoryItemContent(current.children[index], renderer)
-                }
-            }
-            is WorkGroupHistoryItemState.Failed -> renderer.Error(
-                "Could not load work group: ${current.failure.message}",
-                onRetry = group::expand,
-            )
-            is WorkGroupHistoryItemState.Open,
-            is WorkGroupHistoryItemState.Collapsed,
-            is WorkGroupHistoryItemState.Expanding,
-                -> Unit
+        if (current is WorkGroupHistoryItemState.Failed) {
+            renderer.Error("Could not load work group: ${current.failure.message}", onRetry = group::expand)
         }
     }
 }
@@ -91,7 +76,6 @@ private fun ProgressNoteContent(
 ) {
     val state by item.state.collectAsState()
     val current = state
-    val projectsExpandedChildren = LocalHistoryProjectsExpandedChildren.current
     renderer.Frame {
         // Only the heading owns this menu anchor; work rows have their own anchors.
         renderer.Entry(item, item.storageIndex()) {
@@ -109,11 +93,6 @@ private fun ProgressNoteContent(
             )
             if (current is ProgressNoteHistoryItemState.Failed) {
                 renderer.Error("Could not load progress note actions: ${current.failure.message}", onRetry = item::toggle)
-            }
-        }
-        if (!projectsExpandedChildren && current is ProgressNoteHistoryItemState.Expanded) renderer.NestedItems {
-            for (index in current.children.indices.reversed()) key(current.childKeys[index]) {
-                HistoryItemContent(current.children[index], renderer)
             }
         }
     }
@@ -202,6 +181,11 @@ private fun StoredContent(
             }
         }
         is WorkEventHistoryItemViewModel -> renderer.Event(item.event, item.elapsed, null)
+        is SubagentEventHistoryItemViewModel -> {
+            val event = item.event
+            val name = if (event is StableSubagentCompletedEvent) readSummary(event.childAgentId)?.name?.value else null
+            SubagentEventContent(event, renderer, item.elapsed, item.rowKey, name)
+        }
         is MessageHistoryItemViewModel -> HistoryMessageRow(
             item,
             heading = { text, elapsed, role -> renderer.ItemHeading(text, elapsed, HistoryTextStyle.Bold, role) },
@@ -288,5 +272,6 @@ private fun HistoryItemViewModel.storageIndex(): Long = when (this) {
     is TurnStatusHistoryItemViewModel -> index
     is NoticeHistoryItemViewModel -> index
     is WorkEventHistoryItemViewModel -> index
+    is SubagentEventHistoryItemViewModel -> index
     is WorkGroupHistoryItemViewModel -> error("A virtual history item has no context-menu storage index")
 }
