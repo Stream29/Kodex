@@ -3,11 +3,8 @@
 package io.github.stream29.kodex.cli.accountusage
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.State
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageUnavailableReason
 import io.github.stream29.kodex.acp.contract.AcpQuotaBucket
@@ -25,9 +22,7 @@ import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
-import kotlinx.coroutines.delay
 import kotlinx.datetime.TimeZone
-import kotlin.time.Clock
 import kotlin.time.Instant
 
 @Composable
@@ -65,23 +60,24 @@ public actual fun AcpAccountUsageContent(
             }
         }
         if (snapshot != null) {
-            var now by remember(snapshot) { mutableStateOf(Clock.System.now()) }
-            LaunchedEffect(snapshot) {
-                val lastReset = snapshot.groups.flatMap { it.buckets }.mapNotNull { it.resetsAt }.maxOrNull()
-                if (lastReset != null) {
-                    while (now < lastReset) {
-                        delay(1_000L)
-                        now = Clock.System.now()
-                    }
-                }
+            val resetTimes = remember(snapshot) {
+                snapshot.groups
+                    .asSequence()
+                    .flatMap { it.buckets.asSequence() }
+                    .filter { it.remaining !is AcpQuotaRemaining.Unavailable }
+                    .mapNotNull { it.resetsAt }
+                    .distinct()
+                    .sorted()
+                    .toList()
             }
+            val countdownNow = rememberUsageCountdownNow(snapshot, resetTimes)
             snapshot.description?.let { UiProse(it, UiTextRole.Supporting) }
             if (snapshot.groups.isEmpty()) UiText("No quota groups reported.", UiTextRole.Supporting)
             snapshot.groups.forEach { group ->
                 UiText(group.name, UiTextRole.Title)
                 group.description?.let { UiProse(it, UiTextRole.Supporting) }
                 group.buckets.forEach { bucket ->
-                    AcpQuotaBucketRow(bucket, now)
+                    AcpQuotaBucketRow(bucket, countdownNow)
                 }
             }
             UiText("Fetched at ${formatPopupTimestamp(snapshot.fetchedAt, zone)}", UiTextRole.Supporting)
@@ -93,11 +89,11 @@ public actual fun AcpAccountUsageContent(
 }
 
 @Composable
-private fun AcpQuotaBucketRow(bucket: AcpQuotaBucket, now: Instant) {
-    val resetSuffix = bucket.resetsAt?.let { " (resets ${(it - now).inWholeSeconds.resetDelayLabel()})" }.orEmpty()
+private fun AcpQuotaBucketRow(bucket: AcpQuotaBucket, countdownNow: State<Instant>) {
     when (val balance = bucket.remaining) {
-        AcpQuotaRemaining.Unavailable -> UiProse(bucket.usageLabel(now))
+        AcpQuotaRemaining.Unavailable -> UiProse("${bucket.name}: Quota info unavailable")
         is AcpQuotaRemaining.Fraction -> {
+            val resetSuffix = bucket.resetsAt?.let { " (resets ${it.resetDelayLabel(countdownNow.value)})" }.orEmpty()
             val fraction = balance.remainingFraction.coerceIn(0.0, 1.0).toFloat()
             val percent = balance.remainingFraction.toRemainingPercentRounded()
             val exhausted = if (balance.remainingFraction == 0.0) " (exhausted)" else ""
@@ -109,9 +105,10 @@ private fun AcpQuotaBucketRow(bucket: AcpQuotaBucket, now: Instant) {
             )
         }
         is AcpQuotaRemaining.Count -> {
+            val resetSuffix = bucket.resetsAt?.let { " (resets ${it.resetDelayLabel(countdownNow.value)})" }.orEmpty()
             val fractionValue = balance.remainingFraction
             if (fractionValue == null) {
-                UiProse(bucket.usageLabel(now))
+                UiProse("${bucket.name}: ${balance.remainingAmount} remaining$resetSuffix")
             } else {
                 val fraction = fractionValue.coerceIn(0.0, 1.0).toFloat()
                 val percent = fractionValue.toRemainingPercentRounded()
@@ -130,23 +127,4 @@ private fun remainingQuotaTone(remainingFraction: Float): UiBadgeTone = when {
     remainingFraction <= 0.05f -> UiBadgeTone.Error
     remainingFraction <= 0.20f -> UiBadgeTone.Warning
     else -> UiBadgeTone.Positive
-}
-
-private fun AcpQuotaBucket.usageLabel(now: Instant): String = buildString {
-    append(name).append(": ")
-    when (val balance = remaining) {
-        AcpQuotaRemaining.Unavailable -> {
-            append("Quota info unavailable")
-            return@buildString
-        }
-        is AcpQuotaRemaining.Fraction -> {
-            append("${balance.remainingFraction.toRemainingPercentRounded()}% remaining")
-            if (balance.remainingFraction == 0.0) append(" (exhausted)")
-        }
-        is AcpQuotaRemaining.Count -> {
-            append("${balance.remainingAmount} remaining")
-            balance.remainingFraction?.let { append(" (${it.toRemainingPercentRounded()}%)") }
-        }
-    }
-    resetsAt?.let { append(" (resets ${(it - now).inWholeSeconds.resetDelayLabel()})") }
 }

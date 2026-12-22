@@ -5,6 +5,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 val modelCatalogResolutionTest by testSuite {
@@ -143,7 +144,7 @@ val modelCatalogResolutionTest by testSuite {
                 autoCompactionTokenLimit = 380_000L,
             ),
         )
-        val projection = projectEffectiveModel(base, rules, catalogSource = ModelCatalogSource.Remote)
+        val projection = projectEffectiveModel(base, rules)
         assertTrue(projection.hasOverrideChange)
         assertEquals(listOf(0), projection.matchedRuleIndices)
         assertEquals(400_000L, projection.contextWindow)
@@ -163,12 +164,66 @@ val modelCatalogResolutionTest by testSuite {
             projection.warnings,
         )
 
-        val untouched = projectEffectiveModel(base, emptyList(), catalogSource = ModelCatalogSource.BuiltIn)
+        val untouched = projectEffectiveModel(base, emptyList())
         assertFalse(untouched.hasOverrideChange)
-        assertEquals(ModelFieldSource.BuiltIn, untouched.contextWindowSource)
-        assertEquals(ModelFieldSource.BuiltIn, untouched.effectiveContextWindowPercentSource)
-        assertEquals(ModelFieldSource.Fallback, untouched.autoCompactionTokenLimitSource)
+        assertEquals(ModelFieldSource.Base, untouched.contextWindowSource)
+        assertEquals(ModelFieldSource.Base, untouched.effectiveContextWindowPercentSource)
+        assertEquals(ModelFieldSource.Base, untouched.autoCompactionTokenLimitSource)
         assertTrue(untouched.warnings.isEmpty())
+    }
+
+    test("projectEffectiveModel reports strict two-state provenance (Rule or Base) independent of enrichment or 95 percent value") {
+        val enrichedFromBuiltIn = enrichModelCatalog(
+            models = listOf(
+                ModelInfo(
+                    slug = OpenAiModelId("gpt-6-sol"),
+                    displayName = "gpt-6-sol",
+                ),
+            ),
+        ).single()
+        val explicitDefaultPercent = ModelInfo(
+            slug = OpenAiModelId("gpt-6-explicit-95"),
+            displayName = "Explicit 95",
+            contextWindow = 300_000L,
+            effectiveContextWindowPercent = DefaultEffectiveContextWindowPercent,
+            autoCompactionTokenLimit = 240_000L,
+        )
+        val nonDefaultPercent = ModelInfo(
+            slug = OpenAiModelId("gpt-6-custom-85"),
+            displayName = "Custom 85",
+            contextWindow = 300_000L,
+            effectiveContextWindowPercent = 85L,
+            autoCompactionTokenLimit = null,
+        )
+        val missingWindow = ModelInfo(
+            slug = OpenAiModelId("gpt-6-no-window"),
+            displayName = "No Window",
+            contextWindow = null,
+            maxContextWindow = null,
+            effectiveContextWindowPercent = DefaultEffectiveContextWindowPercent,
+            autoCompactionTokenLimit = null,
+        )
+
+        for (base in listOf(enrichedFromBuiltIn, explicitDefaultPercent, nonDefaultPercent, missingWindow)) {
+            val noRule = projectEffectiveModel(base, emptyList())
+            assertEquals(ModelFieldSource.Base, noRule.contextWindowSource)
+            assertEquals(ModelFieldSource.Base, noRule.effectiveContextWindowPercentSource)
+            assertEquals(ModelFieldSource.Base, noRule.autoCompactionTokenLimitSource)
+
+            val rules = listOf(
+                ProviderModelOverrideRule(pattern = "other-*", contextWindow = 100_000L),
+                ProviderModelOverrideRule(pattern = "gpt-6*", contextWindow = 512_000L),
+                ProviderModelOverrideRule(
+                    pattern = base.slug.value,
+                    effectiveContextWindowPercent = DefaultEffectiveContextWindowPercent,
+                ),
+            )
+            val projected = projectEffectiveModel(base, rules)
+            assertEquals(listOf(1, 2), projected.matchedRuleIndices)
+            assertEquals(ModelFieldSource.Rule(1), projected.contextWindowSource)
+            assertEquals(ModelFieldSource.Rule(2), projected.effectiveContextWindowPercentSource)
+            assertEquals(ModelFieldSource.Base, projected.autoCompactionTokenLimitSource)
+        }
     }
 
     test("parseHumanTokenCount parses plain integers and decimal k/m suffixes without float drift") {
@@ -425,7 +480,7 @@ val modelCatalogResolutionTest by testSuite {
             builtInCatalog = fallbackBuiltIn,
         )
         assertNull(noRuleProjection.contextWindow)
-        assertEquals(ModelFieldSource.Fallback, noRuleProjection.contextWindowSource)
+        assertEquals(ModelFieldSource.Base, noRuleProjection.contextWindowSource)
         assertTrue(noRuleProjection.warnings.isEmpty())
         assertEquals(2, fallbackBuiltIn.readCount)
 
@@ -491,6 +546,70 @@ val modelCatalogResolutionTest by testSuite {
             ),
         )
         assertEquals(128_000L, exactModelOrNull(admissionCatalog, OpenAiModelId("gpt-5.5"))?.contextWindow)
+    }
+
+    test("applyModelOverrides and projectEffectiveModel preserve identity on miss and agree on overlapping multi-rule overrides") {
+        val base = testModelInfo("gpt-6-sol", contextWindow = 272_000L, maxContextWindow = 872_000L)
+
+        val emptyApplied = applyModelOverrides(emptyList(), base)
+        val emptyProjected = projectEffectiveModel(base, emptyList())
+        assertSame(base, emptyApplied)
+        assertSame(base, emptyProjected.effective)
+        assertTrue(emptyProjected.matchedRuleIndices.isEmpty())
+
+        val nonMatchingRules = listOf(
+            ProviderModelOverrideRule(pattern = "claude-*", contextWindow = 200_000L),
+            ProviderModelOverrideRule(pattern = "gpt-5*", effectiveContextWindowPercent = 85L),
+        )
+        val unmatchedApplied = applyModelOverrides(nonMatchingRules, base)
+        val unmatchedProjected = projectEffectiveModel(base, nonMatchingRules)
+        assertSame(base, unmatchedApplied)
+        assertSame(base, unmatchedProjected.effective)
+        assertTrue(unmatchedProjected.matchedRuleIndices.isEmpty())
+
+        val partialRules = listOf(
+            ProviderModelOverrideRule(pattern = "gpt-6*", contextWindow = 320_000L),
+        )
+        val partialApplied = applyModelOverrides(partialRules, base)
+        val partialProjected = projectEffectiveModel(base, partialRules)
+        assertEquals(partialApplied, partialProjected.effective)
+        assertEquals(listOf(0), partialProjected.matchedRuleIndices)
+        assertEquals(ModelFieldSource.Rule(0), partialProjected.contextWindowSource)
+        assertEquals(ModelFieldSource.Base, partialProjected.effectiveContextWindowPercentSource)
+        assertEquals(ModelFieldSource.Base, partialProjected.autoCompactionTokenLimitSource)
+
+        val overlappingRules = listOf(
+            ProviderModelOverrideRule(
+                pattern = "gpt-6*",
+                contextWindow = 300_000L,
+                effectiveContextWindowPercent = 90L,
+            ),
+            ProviderModelOverrideRule(
+                pattern = "claude-*",
+                contextWindow = 100_000L,
+                autoCompactionTokenLimit = 50_000L,
+            ),
+            ProviderModelOverrideRule(
+                pattern = "*-sol",
+                contextWindow = 400_000L,
+                autoCompactionTokenLimit = 320_000L,
+            ),
+            ProviderModelOverrideRule(
+                pattern = "gpt-6-sol",
+                effectiveContextWindowPercent = 88L,
+            ),
+        )
+        val applied = applyModelOverrides(overlappingRules, base)
+        val projected = projectEffectiveModel(base, overlappingRules)
+        assertEquals(applied, projected.effective)
+        assertEquals(listOf(0, 2, 3), projected.matchedRuleIndices)
+        assertEquals(400_000L, applied.contextWindow)
+        assertEquals(872_000L, applied.maxContextWindow)
+        assertEquals(88L, applied.effectiveContextWindowPercent)
+        assertEquals(320_000L, applied.autoCompactionTokenLimit)
+        assertEquals(ModelFieldSource.Rule(2), projected.contextWindowSource)
+        assertEquals(ModelFieldSource.Rule(3), projected.effectiveContextWindowPercentSource)
+        assertEquals(ModelFieldSource.Rule(2), projected.autoCompactionTokenLimitSource)
     }
 }
 

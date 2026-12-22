@@ -9,9 +9,13 @@ import io.github.stream29.kodex.openai.CodexRateLimitResetCreditsSummary
 import io.github.stream29.kodex.openai.CodexRateLimitWindow
 import io.github.stream29.kodex.openai.CodexTokenUsageProfile
 import io.github.stream29.kodex.openai.CodexTokenUsageProfileStats
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.ProviderTarget
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val codexAccountUsageSnapshotTest by testSuite {
@@ -117,5 +121,172 @@ val codexAccountUsageSnapshotTest by testSuite {
             ).snapshotOrNull(),
         )
         assertNull(CodexAccountUsageState.Loading().snapshotOrNull())
+    }
+
+    test("sameCodexUsageAccount identifies accounts by accountId, normalized accountBaseUrl, and bearer fallback") {
+        val accountAToken1 = ProviderTarget(
+            baseUrl = "https://chatgpt.com/backend-api/codex",
+            bearerToken = "token-a-1",
+            chatGptAccountId = "acct-a",
+            accountBaseUrl = "https://chatgpt.com/backend-api",
+            protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+        )
+        val accountAToken2TrailingSlash = ProviderTarget(
+            baseUrl = "https://chatgpt.com/backend-api/codex",
+            bearerToken = "token-a-2",
+            chatGptAccountId = "acct-a",
+            accountBaseUrl = "https://chatgpt.com/backend-api///",
+            protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+        )
+        val accountADifferentBaseUrl = accountAToken1.copy(
+            accountBaseUrl = "https://other.example/backend-api",
+        )
+        val accountANullBaseUrl = accountAToken1.copy(accountBaseUrl = null)
+        val accountABlankBaseUrl = accountAToken1.copy(accountBaseUrl = "   ")
+        val accountB = accountAToken1.copy(chatGptAccountId = "acct-b")
+
+        assertTrue(accountAToken1.sameCodexUsageAccount(accountAToken2TrailingSlash))
+        assertTrue(accountAToken2TrailingSlash.sameCodexUsageAccount(accountAToken1))
+        assertFalse(accountAToken1.sameCodexUsageAccount(accountADifferentBaseUrl))
+        assertFalse(accountAToken1.sameCodexUsageAccount(accountANullBaseUrl))
+        assertTrue(accountANullBaseUrl.sameCodexUsageAccount(accountABlankBaseUrl))
+        assertFalse(accountAToken1.sameCodexUsageAccount(accountB))
+
+        val missingAccountIdToken1 = ProviderTarget(
+            baseUrl = "https://chatgpt.com/backend-api/codex",
+            bearerToken = "token-fallback-1",
+            chatGptAccountId = null,
+            accountBaseUrl = "https://chatgpt.com/backend-api",
+            protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+        )
+        val blankAccountIdSameToken = missingAccountIdToken1.copy(
+            chatGptAccountId = "   ",
+            accountBaseUrl = "https://chatgpt.com/backend-api/",
+        )
+        val missingAccountIdDifferentToken = missingAccountIdToken1.copy(
+            bearerToken = "token-fallback-2",
+        )
+        val presentAccountIdSameToken = missingAccountIdToken1.copy(
+            chatGptAccountId = "acct-a",
+        )
+
+        assertTrue(missingAccountIdToken1.sameCodexUsageAccount(blankAccountIdSameToken))
+        assertFalse(missingAccountIdToken1.sameCodexUsageAccount(missingAccountIdDifferentToken))
+        assertFalse(missingAccountIdToken1.sameCodexUsageAccount(presentAccountIdSameToken))
+    }
+
+    test("AccountBoundState.projectFor exposes state only for the matching account key") {
+        val keyA = ProviderTarget(
+            baseUrl = "https://chatgpt.com/backend-api/codex",
+            bearerToken = "token-a",
+            chatGptAccountId = "acct-a",
+            accountBaseUrl = "https://chatgpt.com/backend-api",
+            protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+        ).accountKey()
+        val keyB = ProviderTarget(
+            baseUrl = "https://chatgpt.com/backend-api/codex",
+            bearerToken = "token-b",
+            chatGptAccountId = "acct-b",
+            accountBaseUrl = "https://chatgpt.com/backend-api",
+            protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+        ).accountKey()
+        val snapshot = buildAccountUsageSnapshot(
+            usage = CodexAccountUsageResponse(),
+            resetCredits = null,
+            tokenUsage = null,
+            fetchedAt = Instant.parse("2026-08-08T01:00:00Z"),
+        )
+        val states = listOf(
+            CodexAccountUsageState.Loading(snapshot),
+            CodexAccountUsageState.Available(snapshot),
+            CodexAccountUsageState.Failed("failure", snapshot),
+            CodexAccountUsageState.Redeeming(snapshot, CodexRateLimitResetAttempt("attempt-1", "credit-a")),
+        )
+
+        for (state in states) {
+            assertEquals(
+                CodexAccountUsageState.Loading(),
+                AccountBoundState(accountKey = null, state = state).projectFor(keyA),
+            )
+            assertSame(
+                state,
+                AccountBoundState(accountKey = keyA, state = state).projectFor(keyA),
+            )
+            assertEquals(
+                CodexAccountUsageState.Loading(),
+                AccountBoundState(accountKey = keyA, state = state).projectFor(keyB),
+            )
+        }
+    }
+
+    test("containsAvailableResetCredit requires available credit details containing the exact credit id") {
+        val fetchedAt = Instant.parse("2026-08-08T01:00:00Z")
+        val withAvailableCredits = buildAccountUsageSnapshot(
+            usage = CodexAccountUsageResponse(),
+            resetCredits = CodexRateLimitResetCreditsResponse(
+                credits = listOf(
+                    CodexRateLimitResetCredit(
+                        id = "credit-b-1",
+                        resetType = "codex_rate_limits",
+                        status = "available",
+                        grantedAt = "2026-08-08T00:00:00Z",
+                    ),
+                    CodexRateLimitResetCredit(
+                        id = "credit-redeemed",
+                        resetType = "codex_rate_limits",
+                        status = "redeemed",
+                        grantedAt = "2026-08-08T00:00:00Z",
+                    ),
+                ),
+                availableCount = 1,
+            ),
+            tokenUsage = null,
+            fetchedAt = fetchedAt,
+        )
+        assertTrue(withAvailableCredits.containsAvailableResetCredit("credit-b-1"))
+        assertFalse(withAvailableCredits.containsAvailableResetCredit("credit-a-1"))
+        assertFalse(withAvailableCredits.containsAvailableResetCredit("credit-redeemed"))
+        assertFalse(withAvailableCredits.containsAvailableResetCredit(" credit-b-1 "))
+        assertFalse(withAvailableCredits.containsAvailableResetCredit(""))
+
+        val withEmptyCredits = buildAccountUsageSnapshot(
+            usage = CodexAccountUsageResponse(),
+            resetCredits = CodexRateLimitResetCreditsResponse(
+                credits = emptyList(),
+                availableCount = 0,
+            ),
+            tokenUsage = null,
+            fetchedAt = fetchedAt,
+        )
+        assertFalse(withEmptyCredits.containsAvailableResetCredit("credit-b-1"))
+
+        val withNullCredits = buildAccountUsageSnapshot(
+            usage = CodexAccountUsageResponse(
+                rateLimitResetCredits = CodexRateLimitResetCreditsSummary(availableCount = 2),
+            ),
+            resetCredits = null,
+            tokenUsage = null,
+            fetchedAt = fetchedAt,
+        )
+        assertFalse(withNullCredits.containsAvailableResetCredit("credit-b-1"))
+
+        val withUnavailableDetailsSection = buildAccountUsageSnapshot(
+            usage = CodexAccountUsageResponse(),
+            resetCredits = CodexRateLimitResetCreditsResponse(
+                credits = listOf(
+                    CodexRateLimitResetCredit(
+                        id = "credit-b-1",
+                        resetType = "codex_rate_limits",
+                        status = "available",
+                        grantedAt = "2026-08-08T00:00:00Z",
+                    ),
+                ),
+                availableCount = 1,
+            ),
+            tokenUsage = null,
+            unavailableSections = setOf(CodexAccountUsageSection.ResetCreditDetails),
+            fetchedAt = fetchedAt,
+        )
+        assertFalse(withUnavailableDetailsSection.containsAvailableResetCredit("credit-b-1"))
     }
 }

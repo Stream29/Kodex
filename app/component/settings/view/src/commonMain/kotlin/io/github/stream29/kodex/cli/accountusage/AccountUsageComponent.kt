@@ -1,6 +1,10 @@
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
 package io.github.stream29.kodex.cli.accountusage
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.remember
 import io.github.stream29.kodex.app.accountusage.AccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.snapshotOrNull
@@ -15,6 +19,7 @@ import io.github.stream29.kodex.openai.accountusage.CodexAccountRateLimit
 import io.github.stream29.kodex.openai.accountusage.CodexAccountRateLimitWindow
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageSection
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageSnapshot
+import kotlin.time.Instant
 
 @Composable
 public actual fun AccountUsageContent(
@@ -56,6 +61,17 @@ public actual fun AccountUsageContent(
 
 @Composable
 private fun AccountUsageSnapshotContent(snapshot: CodexAccountUsageSnapshot) {
+    val resetTimes = remember(snapshot) {
+        snapshot.rateLimits
+            .asSequence()
+            .flatMap { sequenceOf(it.primaryWindow, it.secondaryWindow) }
+            .filterNotNull()
+            .map { it.resetsAt }
+            .distinct()
+            .sorted()
+            .toList()
+    }
+    val countdownNow = rememberUsageCountdownNow(snapshot, resetTimes)
     if (snapshot.rateLimits.isEmpty()) {
         UiText("Rate limits unavailable")
     } else {
@@ -64,19 +80,11 @@ private fun AccountUsageSnapshotContent(snapshot: CodexAccountUsageSnapshot) {
             if (windows.isEmpty()) {
                 UiText("${limit.name}: unavailable")
             } else {
-                val reachedSuffix = if (limit.limitReached || !limit.allowed) " (limit reached)" else ""
                 windows.forEach { window ->
-                    val fraction = (window.usedPercent.toFloat() / 100f).coerceIn(0f, 1f)
-                    val tone = when {
-                        limit.limitReached || !limit.allowed || window.usedPercent >= 95 -> UiBadgeTone.Error
-                        window.usedPercent >= 80 -> UiBadgeTone.Warning
-                        else -> UiBadgeTone.Positive
-                    }
-                    UiProgressBar(
-                        label = "${limit.name} ${window.durationSeconds.limitDurationLabel()} (resets ${window.resetAfterSeconds.resetDelayLabel()})$reachedSuffix",
-                        valueText = "${window.usedPercent}% used",
-                        fraction = fraction,
-                        tone = tone,
+                    CodexRateLimitWindowRow(
+                        limit = limit,
+                        window = window,
+                        countdownNow = countdownNow,
                     )
                 }
             }
@@ -96,6 +104,27 @@ private fun AccountUsageSnapshotContent(snapshot: CodexAccountUsageSnapshot) {
     }
 }
 
+@Composable
+private fun CodexRateLimitWindowRow(
+    limit: CodexAccountRateLimit,
+    window: CodexAccountRateLimitWindow,
+    countdownNow: State<Instant>,
+) {
+    val reachedSuffix = if (limit.limitReached || !limit.allowed) " (limit reached)" else ""
+    val fraction = (window.usedPercent.toFloat() / 100f).coerceIn(0f, 1f)
+    val tone = when {
+        limit.limitReached || !limit.allowed || window.usedPercent >= 95 -> UiBadgeTone.Error
+        window.usedPercent >= 80 -> UiBadgeTone.Warning
+        else -> UiBadgeTone.Positive
+    }
+    UiProgressBar(
+        label = "${limit.name} ${window.durationSeconds.limitDurationLabel()} (resets ${window.resetsAt.resetDelayLabel(countdownNow.value)})$reachedSuffix",
+        valueText = "${window.usedPercent}% used",
+        fraction = fraction,
+        tone = tone,
+    )
+}
+
 private fun Long.limitDurationLabel(): String {
     val seconds = coerceAtLeast(0L)
     return when {
@@ -106,24 +135,9 @@ private fun Long.limitDurationLabel(): String {
     }
 }
 
-internal fun Long.resetDelayLabel(): String {
-    val seconds = coerceAtLeast(0L)
-    return when {
-        seconds == 0L -> "now"
-        seconds >= SecondsPerDay -> "in ${seconds / SecondsPerDay}d"
-        seconds >= SecondsPerHour -> "in ${seconds / SecondsPerHour}h"
-        seconds >= SecondsPerMinute -> "in ${seconds / SecondsPerMinute}m"
-        else -> "in ${seconds}s"
-    }
-}
-
 private fun Long.groupedDecimal(): String {
     val raw = toString()
     val sign = raw.takeWhile { it == '-' }
     val digits = raw.removePrefix(sign)
     return sign + digits.reversed().chunked(3).joinToString(",").reversed()
 }
-
-private const val SecondsPerMinute: Long = 60L
-private const val SecondsPerHour: Long = 60L * SecondsPerMinute
-private const val SecondsPerDay: Long = 24L * SecondsPerHour

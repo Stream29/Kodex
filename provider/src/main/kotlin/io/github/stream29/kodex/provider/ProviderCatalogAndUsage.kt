@@ -13,6 +13,7 @@ import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageState
+import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageStore
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import kotlinx.coroutines.ensureActive
@@ -59,35 +60,39 @@ public class ProviderCatalogAndUsage internal constructor(private val manager: P
 
     // --- Per-Provider Account Usage ---
 
+    private suspend fun readUsageBinding(providerId: String): Pair<StoredProvider, CodexAccountUsageStore?> =
+        manager.writes.withLock {
+            val record = manager.loadedRecords[providerId]
+                ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
+            record to manager.usageStores[providerId]?.store
+        }
+
     public suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState {
-        val record = manager.writes.withLock { manager.loadedRecords[providerId] }
-            ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
+        val (record, store) = readUsageBinding(providerId)
         if (record.protocol != ProviderProtocol.ChatGptOAuth) return SettingsAccountUsageState.Unavailable
-        return manager.usageStores[providerId]?.store?.state?.value?.toSettingsUsageState()
+        return store?.state?.value?.toSettingsUsageState()
             ?: SettingsAccountUsageState.Unavailable
     }
 
     public suspend fun refreshAccountUsage(providerId: String): SettingsAccountUsageState {
-        val record = manager.writes.withLock { manager.loadedRecords[providerId] }
-            ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
+        val (record, store) = readUsageBinding(providerId)
         if (record.protocol != ProviderProtocol.ChatGptOAuth) return SettingsAccountUsageState.Unavailable
-        manager.usageStores[providerId]?.store?.refresh()
+        store?.refresh()
         return getProviderAccountUsage(providerId)
     }
 
     public suspend fun consumeUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome {
-        val record = manager.writes.withLock { manager.loadedRecords[providerId] }
-            ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
+        val (record, store) = readUsageBinding(providerId)
         if (record.protocol != ProviderProtocol.ChatGptOAuth) {
             throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Usage reset is only supported for ChatGPT OAuth providers.")
         }
-        val store = manager.usageStores[providerId]?.store
+        val activeStore = store
             ?: throw globalRejection(BusinessErrorCode.UNAVAILABLE, "Account usage store unavailable for '$providerId'.")
         if (creditId.isBlank()) {
             throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "A specific reset credit is required.")
         }
         return manager.usageResetMutex.withLock {
-            store.consumeResetAttempt(store.createResetAttempt(creditId))
+            activeStore.consumeResetAttempt(activeStore.createResetAttempt(creditId))
         }
     }
 }

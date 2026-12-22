@@ -21,6 +21,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.flow.StateFlow
@@ -319,12 +320,19 @@ public sealed interface ProvidersDialog {
         public val token: Long,
         public val providerId: String,
         public val expectedGeneration: Long,
+        public val baseRules: List<ProviderModelOverrideRule>,
         public val ruleIndex: Int?,
         public val draft: RuleDraft,
         public val saving: Boolean = false,
         public val error: String? = null,
         public val generationConflict: Boolean = false,
-    ) : ProvidersDialog
+    ) : ProvidersDialog {
+        init {
+            require(ruleIndex == null || ruleIndex in baseRules.indices) {
+                "ruleIndex ($ruleIndex) must be null or in baseRules.indices (${baseRules.indices})"
+            }
+        }
+    }
 
     public data class AddExtraModel(
         public val token: Long,

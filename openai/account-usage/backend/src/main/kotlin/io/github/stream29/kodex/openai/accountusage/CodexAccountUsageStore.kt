@@ -30,29 +30,38 @@ public interface CodexAccountUsageStore : AutoCloseable {
     /**
      * Creates a reset attempt for the current Available snapshot with a new
      * idempotency key. A blank [creditId] is treated as no selected credit.
+     * When [creditId] is non-blank, it must match a credit present in the
+     * current Available snapshot's loaded [CodexRateLimitResetCredits.credits]
+     * list with [CodexAccountUsageSection.ResetCreditDetails] available.
      * Creating another attempt replaces the previous claimable attempt.
      *
-     * @throws IllegalStateException if the
-     * current account has no available usage snapshot.
+     * @throws IllegalStateException if this store is closed, the current
+     * account has no available usage snapshot, or a non-blank [creditId] is
+     * not available in the current snapshot.
      */
     public suspend fun createResetAttempt(creditId: String? = null): CodexRateLimitResetAttempt
 
     /**
      * Consumes [attempt] and refreshes usage after a definitive backend result.
      *
-     * The attempt must belong to the current account. Submitting it publishes
+     * The store must still be open before the upstream request is sent, and
+     * [attempt] must belong to the current account. Submitting it publishes
      * Redeeming with the prior same-account snapshot.
      * A transport or provider failure before a definitive result leaves the
-     * attempt reusable with the same idempotency key. A definitive result
-     * consumes the attempt; if the follow-up usage refresh fails while that
-     * account remains current, the business outcome remains definitive while
-     * state reports a refresh failure.
-     * An account switch discards old account state while still returning the
+     * attempt reusable with the same idempotency key while the store remains
+     * open on the same account. A definitive result consumes the attempt; if
+     * the follow-up usage refresh fails while that account remains current,
+     * the business outcome remains definitive while state reports a refresh
+     * failure.
+     * If the store is closed or the account switches after the upstream
+     * request is sent, old account state is discarded without retrying on a
+     * new account or refreshing the closed store, while still returning the
      * definitive outcome.
      *
      * @throws IllegalArgumentException if the attempt has a blank idempotency key.
-     * @throws IllegalStateException if the attempt
-     * does not belong to the current account, or no current usage snapshot exists.
+     * @throws IllegalStateException if this store is closed before the upstream
+     * request is sent, the attempt does not belong to the current account, or
+     * no current usage snapshot exists.
      */
     public suspend fun consumeResetAttempt(
         attempt: CodexRateLimitResetAttempt,

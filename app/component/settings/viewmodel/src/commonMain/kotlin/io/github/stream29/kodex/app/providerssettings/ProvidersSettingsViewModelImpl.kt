@@ -400,9 +400,22 @@ private class DefaultProvidersSettingsViewModel(
                 )
             }
             is ProvidersDialog.EditRule -> {
-                if (dlg.token != token) return
+                if (dlg.token != token || dlg.saving) return
                 val provider = findProvider(dlg.providerId) ?: run {
                     navigateToOverview()
+                    return
+                }
+                val staleSnapshot = provider.generation < dlg.expectedGeneration ||
+                    (dlg.generationConflict && provider.generation == dlg.expectedGeneration)
+                if (staleSnapshot) {
+                    if (dlg.generationConflict) {
+                        mutableState.value = mutableState.value.copy(
+                            dialog = dlg.copy(
+                                error = ProviderReloadWaitingMessage,
+                                generationConflict = true,
+                            ),
+                        )
+                    }
                     return
                 }
                 val ruleIndex = dlg.ruleIndex
@@ -410,6 +423,7 @@ private class DefaultProvidersSettingsViewModel(
                     mutableState.value = mutableState.value.copy(
                         dialog = dlg.copy(
                             expectedGeneration = provider.generation,
+                            baseRules = provider.modelOverrides,
                             saving = false,
                             error = null,
                             generationConflict = false,
@@ -419,6 +433,7 @@ private class DefaultProvidersSettingsViewModel(
                     mutableState.value = mutableState.value.copy(
                         dialog = dlg.copy(
                             expectedGeneration = provider.generation,
+                            baseRules = provider.modelOverrides,
                             draft = provider.modelOverrides[ruleIndex].toRuleDraft(),
                             saving = false,
                             error = null,
@@ -916,6 +931,7 @@ private class DefaultProvidersSettingsViewModel(
                 token = token,
                 providerId = provider.id,
                 expectedGeneration = provider.generation,
+                baseRules = provider.modelOverrides,
                 ruleIndex = null,
                 draft = RuleDraft(),
             ),
@@ -925,7 +941,8 @@ private class DefaultProvidersSettingsViewModel(
     override fun openEditRule(providerId: String, ruleIndex: Int) {
         if (!active) return
         val provider = findProvider(providerId) ?: return
-        val rule = provider.modelOverrides.getOrNull(ruleIndex) ?: return
+        val rules = provider.modelOverrides
+        val rule = rules.getOrNull(ruleIndex) ?: return
         val token = nextToken++
         mutableState.value = mutableState.value.copy(
             detailError = null,
@@ -933,6 +950,7 @@ private class DefaultProvidersSettingsViewModel(
                 token = token,
                 providerId = provider.id,
                 expectedGeneration = provider.generation,
+                baseRules = rules,
                 ruleIndex = ruleIndex,
                 draft = rule.toRuleDraft(),
             ),
@@ -952,7 +970,7 @@ private class DefaultProvidersSettingsViewModel(
         if (!active) return
         val current = mutableState.value.dialog as? ProvidersDialog.EditRule ?: return
         if (current.token != token || current.saving) return
-        val provider = findProvider(current.providerId) ?: run {
+        if (findProvider(current.providerId) == null) {
             navigateToOverview()
             return
         }
@@ -960,15 +978,12 @@ private class DefaultProvidersSettingsViewModel(
             setEditRuleError(token, invalid.message ?: "Invalid override rule.", generationConflict = false)
             return
         }
-        val nextRules = provider.modelOverrides.toMutableList()
+        val nextRules = current.baseRules.toMutableList()
         val index = current.ruleIndex
         if (index == null) {
             nextRules += parsedRule
-        } else if (index in nextRules.indices) {
-            nextRules[index] = parsedRule
         } else {
-            setEditRuleError(token, ProviderGenerationConflictMessage, generationConflict = true)
-            return
+            nextRules[index] = parsedRule
         }
         try {
             validateModelOverrideRules(nextRules)
@@ -1018,13 +1033,13 @@ private class DefaultProvidersSettingsViewModel(
         val current = mutableState.value.dialog as? ProvidersDialog.EditRule ?: return
         if (current.token != token || current.saving) return
         val index = current.ruleIndex ?: return
-        val provider = findProvider(current.providerId) ?: run {
+        if (findProvider(current.providerId) == null) {
             navigateToOverview()
             return
         }
-        val existing = provider.modelOverrides
+        val existing = current.baseRules
         val targetIndex = index + delta
-        if (index !in existing.indices || targetIndex !in existing.indices) return
+        if (targetIndex !in existing.indices) return
         val parsedRule = parseRuleDraft(current.draft).getOrElse { invalid ->
             setEditRuleError(token, invalid.message ?: "Invalid override rule.", generationConflict = false)
             return
@@ -1054,15 +1069,19 @@ private class DefaultProvidersSettingsViewModel(
                 if (!active) return@launch
                 val after = mutableState.value.dialog as? ProvidersDialog.EditRule
                 if (after != null && after.token == token) {
-                    mutableState.value = mutableState.value.copy(
-                        dialog = after.copy(
+                    val nextDialog = if (targetIndex in updated.modelOverrides.indices) {
+                        after.copy(
                             expectedGeneration = updated.generation,
+                            baseRules = updated.modelOverrides,
                             ruleIndex = targetIndex,
                             saving = false,
                             error = null,
                             generationConflict = false,
-                        ),
-                    )
+                        )
+                    } else {
+                        ProvidersDialog.Hidden
+                    }
+                    mutableState.value = mutableState.value.copy(dialog = nextDialog)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1090,15 +1109,11 @@ private class DefaultProvidersSettingsViewModel(
         val current = mutableState.value.dialog as? ProvidersDialog.EditRule ?: return
         if (current.token != token || current.saving) return
         val index = current.ruleIndex ?: return
-        val provider = findProvider(current.providerId) ?: run {
+        if (findProvider(current.providerId) == null) {
             navigateToOverview()
             return
         }
-        if (index !in provider.modelOverrides.indices) {
-            setEditRuleError(token, ProviderGenerationConflictMessage, generationConflict = true)
-            return
-        }
-        val nextRules = provider.modelOverrides.toMutableList().apply { removeAt(index) }
+        val nextRules = current.baseRules.toMutableList().apply { removeAt(index) }
         mutableState.value = mutableState.value.copy(
             dialog = current.copy(saving = true, error = null, generationConflict = false),
         )
@@ -1814,6 +1829,9 @@ private class DefaultProvidersSettingsViewModel(
         mutableState.value = mutableState.value.copy(detailError = message)
     }
 }
+
+private const val ProviderReloadWaitingMessage: String =
+    "Waiting for the latest provider snapshot. Try reloading again."
 
 private fun ProvidersDialog.targetProviderId(): String? = when (this) {
     is ProvidersDialog.EditConnection -> providerId

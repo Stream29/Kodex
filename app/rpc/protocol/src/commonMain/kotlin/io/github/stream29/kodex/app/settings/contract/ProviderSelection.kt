@@ -60,12 +60,12 @@ public actual fun ProviderCatalogEntry.chooseGemini(model: OpenAiModelId?): Agen
 
 public actual fun ProviderCatalogEntry.availableReasoningEfforts(model: OpenAiModelId): List<ReasoningEffort.Known> =
     provider.protocol.responsesProtocol?.let { protocol ->
-        exactModelOrNull(baseModels, model, provider.modelOverrides)?.availableReasoningEfforts(protocol)
+        exactModelOrNull(baseModels, model)?.availableReasoningEfforts(protocol)
     }.orEmpty()
 
 public actual fun ProviderCatalogEntry.availableServiceTiers(model: OpenAiModelId): List<ServiceTier> =
     provider.protocol.responsesProtocol?.let { protocol ->
-        exactModelOrNull(baseModels, model, provider.modelOverrides)?.availableServiceTiers(protocol)
+        exactModelOrNull(baseModels, model)?.availableServiceTiers(protocol)
     }.orEmpty()
 
 public actual fun ProviderCatalogEntry.chooseResponses(

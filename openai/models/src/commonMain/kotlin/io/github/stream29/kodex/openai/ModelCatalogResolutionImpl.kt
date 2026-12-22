@@ -286,29 +286,61 @@ public actual fun enrichModelCatalog(
     return merged.values.toList()
 }
 
+private inline fun <R> mergeModelOverrides(
+    rules: List<ProviderModelOverrideRule>,
+    baseModel: ModelInfo,
+    matchedRuleIndices: MutableList<Int>? = null,
+    onMerged: (
+        effective: ModelInfo,
+        contextWindowRuleIndex: Int,
+        percentRuleIndex: Int,
+        autoLimitRuleIndex: Int,
+    ) -> R,
+): R {
+    if (rules.isEmpty()) {
+        return onMerged(baseModel, -1, -1, -1)
+    }
+    var contextWindow = baseModel.contextWindow
+    var contextWindowRuleIndex = -1
+    var effectivePercent = baseModel.effectiveContextWindowPercent
+    var percentRuleIndex = -1
+    var autoLimit = baseModel.autoCompactionTokenLimit
+    var autoLimitRuleIndex = -1
+    var matched = false
+    for (index in rules.indices) {
+        val rule = rules[index]
+        if (!matchesModelPattern(rule.pattern, baseModel.slug.value)) continue
+        matched = true
+        matchedRuleIndices?.add(index)
+        rule.contextWindow?.let {
+            contextWindow = it
+            contextWindowRuleIndex = index
+        }
+        rule.effectiveContextWindowPercent?.let {
+            effectivePercent = it
+            percentRuleIndex = index
+        }
+        rule.autoCompactionTokenLimit?.let {
+            autoLimit = it
+            autoLimitRuleIndex = index
+        }
+    }
+    val effective = if (!matched) {
+        baseModel
+    } else {
+        baseModel.copy(
+            contextWindow = contextWindow,
+            effectiveContextWindowPercent = effectivePercent,
+            autoCompactionTokenLimit = autoLimit,
+        )
+    }
+    return onMerged(effective, contextWindowRuleIndex, percentRuleIndex, autoLimitRuleIndex)
+}
+
 public actual fun applyModelOverrides(
     rules: List<ProviderModelOverrideRule>,
     model: ModelInfo,
-): ModelInfo {
-    if (rules.isEmpty()) return model
-    var contextWindow = model.contextWindow
-    var effectivePercent = model.effectiveContextWindowPercent
-    var autoLimit = model.autoCompactionTokenLimit
-    var matched = false
-    for (rule in rules) {
-        if (!matchesModelPattern(rule.pattern, model.slug.value)) continue
-        matched = true
-        rule.contextWindow?.let { contextWindow = it }
-        rule.effectiveContextWindowPercent?.let { effectivePercent = it }
-        rule.autoCompactionTokenLimit?.let { autoLimit = it }
-    }
-    if (!matched) return model
-    return model.copy(
-        contextWindow = contextWindow,
-        effectiveContextWindowPercent = effectivePercent,
-        autoCompactionTokenLimit = autoLimit,
-    )
-}
+): ModelInfo = mergeModelOverrides(rules, model) { effective, _, _, _ -> effective }
 
 public actual fun resolveModelInfo(
     baseModels: List<ModelInfo>,
@@ -324,100 +356,57 @@ public actual fun projectEffectiveModel(
     baseModel: ModelInfo,
     rules: List<ProviderModelOverrideRule>,
     sessionAutoCompactionLimit: Long?,
-    catalogSource: ModelCatalogSource,
     builtInCatalog: List<ModelInfo>,
 ): EffectiveModelProjection {
-    val matchedRuleIndices = mutableListOf<Int>()
-    var contextWindow = baseModel.contextWindow
-    var contextWindowRuleIndex: Int? = null
-    var effectivePercent = baseModel.effectiveContextWindowPercent
-    var percentRuleIndex: Int? = null
-    var autoLimit = baseModel.autoCompactionTokenLimit
-    var autoLimitRuleIndex: Int? = null
+    val matchedRuleIndices = if (rules.isEmpty()) null else mutableListOf<Int>()
+    return mergeModelOverrides(rules, baseModel, matchedRuleIndices) {
+        effective,
+        contextWindowRuleIndex,
+        percentRuleIndex,
+        autoLimitRuleIndex,
+        ->
+        val contextWindowSource =
+            if (contextWindowRuleIndex >= 0) ModelFieldSource.Rule(contextWindowRuleIndex) else ModelFieldSource.Base
+        val percentSource =
+            if (percentRuleIndex >= 0) ModelFieldSource.Rule(percentRuleIndex) else ModelFieldSource.Base
+        val autoLimitSource =
+            if (autoLimitRuleIndex >= 0) ModelFieldSource.Rule(autoLimitRuleIndex) else ModelFieldSource.Base
 
-    rules.forEachIndexed { index, rule ->
-        if (matchesModelPattern(rule.pattern, baseModel.slug.value)) {
-            matchedRuleIndices += index
-            rule.contextWindow?.let {
-                contextWindow = it
-                contextWindowRuleIndex = index
-            }
-            rule.effectiveContextWindowPercent?.let {
-                effectivePercent = it
-                percentRuleIndex = index
-            }
-            rule.autoCompactionTokenLimit?.let {
-                autoLimit = it
-                autoLimitRuleIndex = index
-            }
+        val resolvedWindow = effective.resolvedContextWindow()
+        val usableWindow = effective.effectiveContextWindow()
+        val resolvedAuto = effective.resolvedAutoCompactionTokenLimit(sessionAutoCompactionLimit)
+        val threshold = effective.compactionThreshold(sessionAutoCompactionLimit)
+
+        val warnings = linkedSetOf<ModelOverrideWarning>()
+        val baselineWindow = baseModel.resolvedContextWindow()
+            ?: builtInCatalog.matchCatalogModel(baseModel.slug.value)?.resolvedContextWindow()
+        if (contextWindowRuleIndex >= 0 && resolvedWindow != null && baselineWindow != null && resolvedWindow > baselineWindow) {
+            warnings += ModelOverrideWarning.RaisedAboveCatalog
         }
-    }
+        val requestedAuto = sessionAutoCompactionLimit ?: effective.autoCompactionTokenLimit
+        val ninetyPercentCap = resolvedWindow?.let { it * 9L / 10L }
+        if (requestedAuto != null && ninetyPercentCap != null && requestedAuto > ninetyPercentCap) {
+            warnings += ModelOverrideWarning.AutoLimitCappedAtNinetyPercent
+        }
+        if (usableWindow != null && resolvedAuto != null && usableWindow < resolvedAuto) {
+            warnings += ModelOverrideWarning.UsableWindowBelowAutoLimit
+        }
 
-    val effective = if (matchedRuleIndices.isEmpty()) {
-        baseModel
-    } else {
-        baseModel.copy(
-            contextWindow = contextWindow,
-            effectiveContextWindowPercent = effectivePercent,
-            autoCompactionTokenLimit = autoLimit,
+        EffectiveModelProjection(
+            base = baseModel,
+            effective = effective,
+            matchedRuleIndices = matchedRuleIndices ?: emptyList(),
+            contextWindow = resolvedWindow,
+            contextWindowSource = contextWindowSource,
+            effectiveContextWindowPercent = effective.effectiveContextWindowPercent,
+            effectiveContextWindowPercentSource = percentSource,
+            autoCompactionTokenLimit = resolvedAuto,
+            autoCompactionTokenLimitSource = autoLimitSource,
+            effectiveContextWindow = usableWindow,
+            compactionThreshold = threshold,
+            warnings = warnings,
         )
     }
-
-    val defaultSource = when (catalogSource) {
-        ModelCatalogSource.BuiltIn -> ModelFieldSource.BuiltIn
-        ModelCatalogSource.Remote -> ModelFieldSource.Catalog
-    }
-    val contextWindowSource = when {
-        contextWindowRuleIndex != null -> ModelFieldSource.Rule(contextWindowRuleIndex)
-        baseModel.resolvedContextWindow() == null -> ModelFieldSource.Fallback
-        else -> defaultSource
-    }
-    val percentSource = when {
-        percentRuleIndex != null -> ModelFieldSource.Rule(percentRuleIndex)
-        baseModel.effectiveContextWindowPercent != DefaultEffectiveContextWindowPercent -> defaultSource
-        catalogSource == ModelCatalogSource.BuiltIn -> ModelFieldSource.BuiltIn
-        else -> ModelFieldSource.Fallback
-    }
-    val autoLimitSource = when {
-        autoLimitRuleIndex != null -> ModelFieldSource.Rule(autoLimitRuleIndex)
-        baseModel.autoCompactionTokenLimit != null -> defaultSource
-        else -> ModelFieldSource.Fallback
-    }
-
-    val resolvedWindow = effective.resolvedContextWindow()
-    val usableWindow = effective.effectiveContextWindow()
-    val resolvedAuto = effective.resolvedAutoCompactionTokenLimit(sessionAutoCompactionLimit)
-    val threshold = effective.compactionThreshold(sessionAutoCompactionLimit)
-
-    val warnings = linkedSetOf<ModelOverrideWarning>()
-    val baselineWindow = baseModel.resolvedContextWindow()
-        ?: builtInCatalog.matchCatalogModel(baseModel.slug.value)?.resolvedContextWindow()
-    if (contextWindowRuleIndex != null && resolvedWindow != null && baselineWindow != null && resolvedWindow > baselineWindow) {
-        warnings += ModelOverrideWarning.RaisedAboveCatalog
-    }
-    val requestedAuto = sessionAutoCompactionLimit ?: effective.autoCompactionTokenLimit
-    val ninetyPercentCap = resolvedWindow?.let { it * 9L / 10L }
-    if (requestedAuto != null && ninetyPercentCap != null && requestedAuto > ninetyPercentCap) {
-        warnings += ModelOverrideWarning.AutoLimitCappedAtNinetyPercent
-    }
-    if (usableWindow != null && resolvedAuto != null && usableWindow < resolvedAuto) {
-        warnings += ModelOverrideWarning.UsableWindowBelowAutoLimit
-    }
-
-    return EffectiveModelProjection(
-        base = baseModel,
-        effective = effective,
-        matchedRuleIndices = matchedRuleIndices,
-        contextWindow = resolvedWindow,
-        contextWindowSource = contextWindowSource,
-        effectiveContextWindowPercent = effective.effectiveContextWindowPercent,
-        effectiveContextWindowPercentSource = percentSource,
-        autoCompactionTokenLimit = resolvedAuto,
-        autoCompactionTokenLimitSource = autoLimitSource,
-        effectiveContextWindow = usableWindow,
-        compactionThreshold = threshold,
-        warnings = warnings,
-    )
 }
 
 public actual fun parseHumanTokenCount(raw: String): Long? {

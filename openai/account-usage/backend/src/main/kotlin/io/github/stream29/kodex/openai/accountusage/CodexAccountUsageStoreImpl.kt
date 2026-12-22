@@ -10,15 +10,21 @@ import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.openai.getOrThrow
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -33,19 +39,34 @@ internal class CodexAccountUsageStoreImpl(
     private val scope: CoroutineScope,
 ) : CodexAccountUsageStore {
     private val operationMutex = Mutex()
+    private val closed = AtomicBoolean(false)
     private var pendingAttempt: CodexRateLimitResetAttempt? = null
-    private var snapshotAccountKey: AccountKey? = null
+    private val boundState = MutableStateFlow(
+        AccountBoundState(
+            accountKey = null,
+            state = CodexAccountUsageState.Loading(),
+        ),
+    )
 
-    override val state: StateFlow<CodexAccountUsageState>
-        field = MutableStateFlow<CodexAccountUsageState>(CodexAccountUsageState.Loading())
+    @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
+    override val state: StateFlow<CodexAccountUsageState> = object : StateFlow<CodexAccountUsageState> {
+        override val value: CodexAccountUsageState
+            get() = boundState.value.projectFor(targetFlow.value.accountKey())
+
+        override val replayCache: List<CodexAccountUsageState>
+            get() = listOf(value)
+
+        override suspend fun collect(collector: FlowCollector<CodexAccountUsageState>): Nothing {
+            combine(boundState, targetFlow) { bound, target ->
+                bound.projectFor(target.accountKey())
+            }.distinctUntilChanged().collect(collector)
+            awaitCancellation()
+        }
+    }
 
     init {
         scope.launch {
-            var observedAccountKey: AccountKey? = null
             targetFlow.collectLatest { target ->
-                val key = target.accountKey()
-                if (key != observedAccountKey) state.value = CodexAccountUsageState.Loading()
-                observedAccountKey = key
                 refresh(target)
             }
         }
@@ -56,16 +77,24 @@ internal class CodexAccountUsageStoreImpl(
     @OptIn(ExperimentalUuidApi::class)
     override suspend fun createResetAttempt(creditId: String?): CodexRateLimitResetAttempt =
         operationMutex.withLock {
+            check(!closed.get()) {
+                "This Codex account usage store is closed."
+            }
             val accountKey = targetFlow.value.accountKey()
-            check(
-                snapshotAccountKey == accountKey &&
-                    state.value is CodexAccountUsageState.Available,
-            ) {
+            val currentBound = boundState.value
+            val available = currentBound.state as? CodexAccountUsageState.Available
+            check(currentBound.accountKey == accountKey && available != null) {
                 "Refresh Codex account usage before using a reset."
+            }
+            val selectedCreditId = creditId?.takeIf(String::isNotBlank)
+            if (selectedCreditId != null) {
+                check(available.snapshot.containsAvailableResetCredit(selectedCreditId)) {
+                    "The selected reset credit is not available in the current Codex account usage snapshot."
+                }
             }
             val attempt = CodexRateLimitResetAttempt(
                 idempotencyKey = Uuid.generateV7().toString(),
-                creditId = creditId?.takeIf(String::isNotBlank),
+                creditId = selectedCreditId,
             )
             pendingAttempt = attempt
             attempt
@@ -78,16 +107,23 @@ internal class CodexAccountUsageStoreImpl(
             require(attempt.idempotencyKey.isNotBlank()) {
                 "A reset attempt requires a non-blank idempotency key."
             }
+            check(!closed.get()) {
+                "This Codex account usage store is closed."
+            }
             val target = targetFlow.value
             val accountKey = target.accountKey()
-            check(pendingAttempt == attempt && snapshotAccountKey == accountKey) {
+            val currentBound = boundState.value
+            check(pendingAttempt == attempt && currentBound.accountKey == accountKey) {
                 "This reset attempt does not belong to the current Codex account."
             }
-            val previous = state.value.snapshotOrNull()
-            check(previous != null && snapshotAccountKey == accountKey) {
+            val previous = currentBound.state.snapshotOrNull()
+            check(previous != null) {
                 "Refresh Codex account usage before using a reset."
             }
-            state.value = CodexAccountUsageState.Redeeming(previous, attempt)
+            boundState.value = AccountBoundState(
+                accountKey = accountKey,
+                state = CodexAccountUsageState.Redeeming(previous, attempt),
+            )
 
             val response = try {
                 client.consumeCodexRateLimitResetCredit(
@@ -98,12 +134,16 @@ internal class CodexAccountUsageStoreImpl(
                     target = target,
                 ).getOrThrow()
             } catch (failure: CancellationException) {
+                if (closed.get()) discardPreviousAccount()
                 throw failure
             } catch (failure: Exception) {
-                if (targetFlow.value.accountKey() == accountKey) {
-                    state.value = CodexAccountUsageState.Failed(
-                        message = "Couldn't use the usage limit reset. ${openAiFailureSummary(failure, target.bearerToken)}",
-                        previous = previous,
+                if (!closed.get() && targetFlow.value.accountKey() == accountKey) {
+                    boundState.value = AccountBoundState(
+                        accountKey = accountKey,
+                        state = CodexAccountUsageState.Failed(
+                            message = "Couldn't use the usage limit reset. ${openAiFailureSummary(failure, target.bearerToken)}",
+                            previous = previous,
+                        ),
                     )
                 } else {
                     discardPreviousAccount()
@@ -113,27 +153,33 @@ internal class CodexAccountUsageStoreImpl(
 
             pendingAttempt = null
             val outcome = response.code.toOutcome()
-            if (targetFlow.value.accountKey() != accountKey) {
+            if (closed.get() || targetFlow.value.accountKey() != accountKey) {
                 discardPreviousAccount()
                 return@withLock outcome
             }
 
             try {
                 val snapshot = fetchSnapshot(target)
-                if (targetFlow.value.accountKey() == accountKey) {
-                    snapshotAccountKey = accountKey
-                    state.value = CodexAccountUsageState.Available(snapshot)
+                if (!closed.get() && targetFlow.value.accountKey() == accountKey) {
+                    boundState.value = AccountBoundState(
+                        accountKey = accountKey,
+                        state = CodexAccountUsageState.Available(snapshot),
+                    )
                 } else {
                     discardPreviousAccount()
                 }
             } catch (failure: CancellationException) {
+                if (closed.get()) discardPreviousAccount()
                 throw failure
             } catch (failure: Exception) {
-                if (targetFlow.value.accountKey() == accountKey) {
-                    state.value = CodexAccountUsageState.Failed(
-                        message = "The reset result was received, but usage couldn't be refreshed. " +
-                            openAiFailureSummary(failure, target.bearerToken),
-                        previous = previous,
+                if (!closed.get() && targetFlow.value.accountKey() == accountKey) {
+                    boundState.value = AccountBoundState(
+                        accountKey = accountKey,
+                        state = CodexAccountUsageState.Failed(
+                            message = "The reset result was received, but usage couldn't be refreshed. " +
+                                openAiFailureSummary(failure, target.bearerToken),
+                            previous = previous,
+                        ),
                     )
                 } else {
                     discardPreviousAccount()
@@ -142,33 +188,49 @@ internal class CodexAccountUsageStoreImpl(
             outcome
         }
 
-    override fun close(): Unit = scope.cancel()
+    override fun close() {
+        closed.set(true)
+        scope.cancel()
+    }
 
     private suspend fun refresh(target: ProviderTarget) {
         operationMutex.withLock {
-            if (target != targetFlow.value) return
+            if (closed.get() || target != targetFlow.value) {
+                discardPreviousAccount()
+                return
+            }
             val accountKey = target.accountKey()
-            if (snapshotAccountKey != null && snapshotAccountKey != accountKey) {
+            val currentBound = boundState.value
+            if (currentBound.accountKey != null && currentBound.accountKey != accountKey) {
                 pendingAttempt = null
             }
-            val previous = state.value.snapshotOrNull()
-                ?.takeIf { snapshotAccountKey == accountKey }
-            state.value = CodexAccountUsageState.Loading(previous)
+            val previous = currentBound.state.snapshotOrNull()
+                ?.takeIf { currentBound.accountKey == accountKey }
+            boundState.value = AccountBoundState(
+                accountKey = accountKey,
+                state = CodexAccountUsageState.Loading(previous),
+            )
             try {
                 val snapshot = fetchSnapshot(target)
-                if (targetFlow.value == target) {
-                    snapshotAccountKey = accountKey
-                    state.value = CodexAccountUsageState.Available(snapshot)
+                if (!closed.get() && targetFlow.value == target) {
+                    boundState.value = AccountBoundState(
+                        accountKey = accountKey,
+                        state = CodexAccountUsageState.Available(snapshot),
+                    )
                 } else {
                     discardPreviousAccount()
                 }
             } catch (failure: CancellationException) {
+                if (closed.get()) discardPreviousAccount()
                 throw failure
             } catch (failure: Exception) {
-                if (targetFlow.value == target) {
-                    state.value = CodexAccountUsageState.Failed(
-                        message = "Couldn't load Codex account usage. ${openAiFailureSummary(failure, target.bearerToken)}",
-                        previous = previous,
+                if (!closed.get() && targetFlow.value == target) {
+                    boundState.value = AccountBoundState(
+                        accountKey = accountKey,
+                        state = CodexAccountUsageState.Failed(
+                            message = "Couldn't load Codex account usage. ${openAiFailureSummary(failure, target.bearerToken)}",
+                            previous = previous,
+                        ),
                     )
                 } else {
                     discardPreviousAccount()
@@ -214,13 +276,22 @@ internal class CodexAccountUsageStoreImpl(
     }
 
     private fun discardPreviousAccount() {
-        if (targetFlow.value.accountKey() != snapshotAccountKey) {
-            snapshotAccountKey = null
+        if (closed.get() || targetFlow.value.accountKey() != boundState.value.accountKey) {
             pendingAttempt = null
-            state.value = CodexAccountUsageState.Loading()
+            boundState.value = AccountBoundState(
+                accountKey = null,
+                state = CodexAccountUsageState.Loading(),
+            )
         }
     }
 }
+
+/**
+ * Returns whether this target and [other] identify the same Codex usage account,
+ * without exposing credentials or internal account keys.
+ */
+public fun ProviderTarget.sameCodexUsageAccount(other: ProviderTarget): Boolean =
+    accountKey() == other.accountKey()
 
 /** Follows the provider's current target. The owner closes the store on logout. */
 public fun CoroutineScope.ownedCodexAccountUsageStore(
@@ -356,17 +427,34 @@ private fun CodexRateLimitResetConsumeCode.toOutcome(): CodexRateLimitResetOutco
 private fun String.toInstantOrNull(): Instant? =
     runCatching { Instant.parse(this) }.getOrNull()
 
-private fun ProviderTarget.accountKey(): AccountKey = AccountKey(
+internal fun CodexAccountUsageSnapshot.containsAvailableResetCredit(creditId: String): Boolean =
+    CodexAccountUsageSection.ResetCreditDetails !in unavailableSections &&
+        resetCredits.credits?.any { it.id == creditId } == true
+
+internal data class AccountBoundState(
+    val accountKey: AccountKey?,
+    val state: CodexAccountUsageState,
+)
+
+internal fun AccountBoundState.projectFor(
+    currentAccountKey: AccountKey,
+): CodexAccountUsageState =
+    if (accountKey == currentAccountKey) state else CodexAccountUsageState.Loading()
+
+internal fun ProviderTarget.accountKey(): AccountKey = AccountKey(
     accountId = chatGptAccountId?.takeIf(String::isNotBlank),
     tokenFallback = bearerToken.takeIf { chatGptAccountId.isNullOrBlank() },
     accountBaseUrl = accountBaseUrl?.trimEnd('/')?.takeIf(String::isNotBlank),
 )
 
-private data class AccountKey(
+internal data class AccountKey(
     val accountId: String?,
     val tokenFallback: String?,
     val accountBaseUrl: String?,
-)
+) {
+    override fun toString(): String =
+        "AccountKey(accountId=$accountId, hasTokenFallback=${tokenFallback != null}, accountBaseUrl=$accountBaseUrl)"
+}
 
 private const val CodexRateLimitResetType: String = "codex_rate_limits"
 private const val AvailableResetCreditStatus: String = "available"

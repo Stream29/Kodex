@@ -282,10 +282,13 @@ public class MultiProviderModelCatalogManager(
 internal fun ProviderCatalogConfig.sameConnection(next: ProviderCatalogConfig): Boolean {
     val before = target
     val after = next.target
+    val beforeAccountId = before.chatGptAccountId?.takeIf(String::isNotBlank)
+    val afterAccountId = after.chatGptAccountId?.takeIf(String::isNotBlank)
     if (before.protocol != after.protocol || before.baseUrl.trimEnd('/') != after.baseUrl.trimEnd('/') ||
-        before.chatGptAccountId != after.chatGptAccountId
+        beforeAccountId != afterAccountId
     ) return false
-    return before.protocol == OpenAiResponsesProtocol.ChatGptOAuth || before.bearerToken == after.bearerToken
+    return (before.protocol == OpenAiResponsesProtocol.ChatGptOAuth && beforeAccountId != null) ||
+        before.bearerToken == after.bearerToken
 }
 
 /** Creates a [MultiProviderModelCatalogManager] owned by this scope. */

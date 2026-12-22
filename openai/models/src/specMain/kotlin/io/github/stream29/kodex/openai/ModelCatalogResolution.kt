@@ -70,14 +70,8 @@ public sealed interface ModelFieldSource {
     /** Overridden by the rule at zero-based [index] in the provider's override rule list. */
     public data class Rule(public val index: Int) : ModelFieldSource
 
-    /** Supplied by the provider's remote `/models` catalog. */
-    public data object Catalog : ModelFieldSource
-
-    /** Supplied by [BuiltInModelCatalog]. */
-    public data object BuiltIn : ModelFieldSource
-
-    /** Supplied by fallback defaults (272k window, 95% usable fraction, or 90% auto-compaction). */
-    public data object Fallback : ModelFieldSource
+    /** Inherited from base model metadata or default calculations without a field override rule. */
+    public data object Base : ModelFieldSource
 }
 
 /** Non-blocking diagnostic warnings for an effective model configuration. */
@@ -175,7 +169,6 @@ public expect fun projectEffectiveModel(
     baseModel: ModelInfo,
     rules: List<ProviderModelOverrideRule>,
     sessionAutoCompactionLimit: Long? = null,
-    catalogSource: ModelCatalogSource = ModelCatalogSource.Remote,
     builtInCatalog: List<ModelInfo> = BuiltInModelCatalog,
 ): EffectiveModelProjection
 

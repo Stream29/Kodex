@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageUnavailableReason
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
@@ -580,6 +581,31 @@ private fun ProviderDetailContent(
                         }
                     }
                 }
+                val (projections, changedProjections, ruleMatchCounts) = remember(
+                    entry.baseModels,
+                    provider.modelOverrides,
+                    provider.protocol,
+                ) {
+                    val builtInCatalog = provider.protocol.builtInModels()
+                    val ruleMatchCounts = IntArray(provider.modelOverrides.size)
+                    val projections = ArrayList<EffectiveModelProjection>(entry.baseModels.size)
+                    val changedProjections = mutableListOf<EffectiveModelProjection>()
+                    for (base in entry.baseModels) {
+                        val projection = projectEffectiveModel(
+                            baseModel = base,
+                            rules = provider.modelOverrides,
+                            builtInCatalog = builtInCatalog,
+                        )
+                        projections += projection
+                        for (ruleIndex in projection.matchedRuleIndices) {
+                            ruleMatchCounts[ruleIndex]++
+                        }
+                        if (projection.hasOverrideChange) {
+                            changedProjections += projection
+                        }
+                    }
+                    Triple(projections, changedProjections, ruleMatchCounts)
+                }
                 // Override rules
                 renderer.SectionHeader("Override rules") {
                     renderer.Action(
@@ -602,7 +628,7 @@ private fun ProviderDetailContent(
                     )
                     provider.modelOverrides.forEachIndexed { index, rule ->
                         key("${index}:${rule.pattern}") {
-                            val matchedCount = entry.baseModels.count { matchesModelPattern(rule.pattern, it.slug.value) }
+                            val matchedCount = ruleMatchCounts[index]
                             renderer.Entry(
                                 label = rule.pattern,
                                 supportingText = rule.naturalSummary(),
@@ -619,15 +645,6 @@ private fun ProviderDetailContent(
                 }
 
                 // Effective models preview
-                val projections = entry.baseModels.map { base ->
-                    projectEffectiveModel(
-                        baseModel = base,
-                        rules = provider.modelOverrides,
-                        catalogSource = entry.catalogStatus.source,
-                        builtInCatalog = provider.protocol.builtInModels(),
-                    )
-                }
-                val changedProjections = projections.filter { it.hasOverrideChange }
                 val showingAll = state.showAllEffectiveModels || (changedProjections.size == projections.size && projections.isNotEmpty())
                 val visibleProjections = if (showingAll) projections else changedProjections
 
@@ -1114,7 +1131,7 @@ private fun EditRuleModal(
     val dismiss = { if (!dialog.saving) viewModel.dismissDialog(dialog.token) }
     val ruleIndex = dialog.ruleIndex
     val title = if (ruleIndex == null) "Add override rule" else "Edit override rule #${ruleIndex + 1}"
-    val existingRules = entry?.provider?.modelOverrides.orEmpty()
+    val existingRules = dialog.baseRules
 
     frame(
         title,
@@ -1225,6 +1242,7 @@ private fun EditRuleModal(
             if (entry != null) {
                 RuleLivePreviewSection(
                     entry = entry,
+                    baseRules = dialog.baseRules,
                     ruleIndex = ruleIndex,
                     draft = draft,
                 )
@@ -1238,6 +1256,7 @@ private fun EditRuleModal(
 @Composable
 private fun RuleLivePreviewSection(
     entry: ProviderCatalogEntry,
+    baseRules: List<ProviderModelOverrideRule>,
     ruleIndex: Int?,
     draft: RuleDraft,
 ) {
@@ -1258,19 +1277,18 @@ private fun RuleLivePreviewSection(
         return
     }
 
-    val existingRules = entry.provider.modelOverrides
-    val baselineRules = if (ruleIndex != null && ruleIndex in existingRules.indices) {
-        existingRules.filterIndexed { idx, _ -> idx != ruleIndex }
+    val baselineRules = if (ruleIndex != null && ruleIndex in baseRules.indices) {
+        baseRules.filterIndexed { idx, _ -> idx != ruleIndex }
     } else {
-        existingRules
+        baseRules
     }
     val draftRule = tryBuildPreviewRule(draft)
     val previewRules = if (draftRule == null) {
         null
-    } else if (ruleIndex != null && ruleIndex in existingRules.indices) {
-        existingRules.toMutableList().apply { set(ruleIndex, draftRule) }
+    } else if (ruleIndex != null && ruleIndex in baseRules.indices) {
+        baseRules.toMutableList().apply { set(ruleIndex, draftRule) }
     } else {
-        existingRules + draftRule
+        baseRules + draftRule
     }
 
     for (base in matchedBase) {
@@ -1281,13 +1299,11 @@ private fun RuleLivePreviewSection(
                 val before = projectEffectiveModel(
                     baseModel = base,
                     rules = baselineRules,
-                    catalogSource = entry.catalogStatus.source,
                     builtInCatalog = entry.provider.protocol.builtInModels(),
                 )
                 val after = projectEffectiveModel(
                     baseModel = base,
                     rules = previewRules,
-                    catalogSource = entry.catalogStatus.source,
                     builtInCatalog = entry.provider.protocol.builtInModels(),
                 )
                 UiText("${base.slug.value}: ${formatProjectionDiff(before, after)}")
@@ -1638,9 +1654,7 @@ private fun tryBuildPreviewRule(draft: RuleDraft): ProviderModelOverrideRule? {
 
 private fun ModelFieldSource.displayLabel(): String = when (this) {
     is ModelFieldSource.Rule -> "rule #${index + 1}"
-    ModelFieldSource.Catalog -> "catalog"
-    ModelFieldSource.BuiltIn -> "built-in"
-    ModelFieldSource.Fallback -> "fallback"
+    ModelFieldSource.Base -> "base"
 }
 
 private fun ModelOverrideWarning.displayText(): String = when (this) {
