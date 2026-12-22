@@ -6,9 +6,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.app.application.contract.SidebarWidthRequests
 import io.github.stream29.kodex.app.application.contract.createTrailingRefreshScheduler
-import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure
 import io.github.stream29.kodex.app.settings.contract.toSettingsOperationFailure
@@ -19,7 +17,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
-import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.rpc.client.asSuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.contract.SuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
@@ -83,12 +80,6 @@ public actual class RpcGlobalSettings private constructor(
     public actual val providers: StateFlow<List<ProviderSummary>> =
         providerCatalogs.projectState { entries -> entries.map { it.provider } }
 
-    public actual val models: StateFlow<List<ModelInfo>> = providerCatalogs.projectState { catalogs ->
-        catalogs
-            .filter { ProviderCapability.Llm in it.provider.capabilities }
-            .flatMap { it.models }
-            .distinctBy { it.slug }
-    }
     private data class AcpClientsSnapshot(
         val epoch: Long = 0L,
         val clients: List<AcpClientConfig>? = null,

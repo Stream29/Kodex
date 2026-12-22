@@ -83,9 +83,10 @@ internal fun HistoryEventDisclosure(
 
 @Composable
 internal fun toolHeaderColor(status: String): Color = when (status) {
-    "failed", "error" -> TuiTheme.colorScheme.error
-    "pending", "incomplete" -> if (TuiTheme.colorScheme == LightTuiColorScheme) Color(128, 85, 0) else Color(255, 207, 119)
-    "cancelled" -> TuiTheme.colorScheme.onSurfaceVariant
+    "failed", "error", "delivery_failed" -> TuiTheme.colorScheme.error
+    "pending", "incomplete", "timed_out", "retired" ->
+        if (TuiTheme.colorScheme == LightTuiColorScheme) Color(128, 85, 0) else Color(255, 207, 119)
+    "cancelled", "interrupted" -> TuiTheme.colorScheme.onSurfaceVariant
     "running", "streaming", "starting", "in_progress", "inprogress" ->
         if (TuiTheme.colorScheme == LightTuiColorScheme) LightTuiColorScheme.onTertiaryContainer
         else DarkTuiColorScheme.onTertiaryContainer

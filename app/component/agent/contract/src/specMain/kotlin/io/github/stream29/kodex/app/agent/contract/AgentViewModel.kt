@@ -9,7 +9,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
@@ -34,7 +33,7 @@ import kotlinx.io.files.Path
  * frontend cannot overwrite unrelated runtime-owned settings with an old copy.
  * Implementations receive their actual settings source, model catalog and write
  * dependency through their existing typed constructor/factory, not through a renderer
- * or Application service locator. Settings/models are borrowed observations.
+ * or Application service locator. Settings and provider catalog are borrowed observations.
  *
  * Persisted Agent commands capture their field baseline, validate the exact still-open
  * binding and use full-snapshot CAS; an unrelated-field conflict may be retried but a
@@ -45,7 +44,6 @@ import kotlinx.io.files.Path
  * never keep another editable configuration authority in the parent renderer.
  */
 public interface ExecutionSettingsEditor {
-    public val models: StateFlow<List<ModelInfo>>
     public val providerCatalog: StateFlow<List<ProviderCatalogEntry>>
         get() = defaultAgentProviderCatalogState()
 
@@ -112,8 +110,8 @@ public interface AgentSettingsViewModel : ExecutionSettingsEditor {
  *
  * Stable identity and mutable Agent-owned state are direct properties. Production
  * assembly uses the existing RPC factory
- * `createRpcAgentViewModel(binding, scope, models, reportUnhandledError)`: the exact
- * binding and model catalog are borrowed; scope owns the local Agent child;
+ * `createRpcAgentViewModel(binding, scope, reportUnhandledError, ..., providerCatalog)`: the exact
+ * binding and provider catalog are borrowed; scope owns the local Agent child;
  * reportUnhandledError uses the Application's local error Hook outlet. Those inputs
  * are not renderer inputs or spec dependencies, and close does not close the shared
  * services/catalog/parent scope.
@@ -135,6 +133,11 @@ public interface AgentSettingsViewModel : ExecutionSettingsEditor {
  * Runtime activity is exactly `turnState != TurnState.NotActive`. It is not inferred
  * from the durable phase, queued controls, or stream content. Visual predicates do
  * not substitute for backend admission.
+ *
+ * History editing ([requestHistoryRevert], [forkHistory], [revertHistory]) requires
+ * [canEditHistory]: [coreSync] is [AgentCoreSyncState.Ready], [turnState] is
+ * [TurnState.NotActive], and [state]'s durable position is not
+ * `AgentStateValue.AwaitPending`.
  */
 public interface AgentViewModel :
     AgentSettingsViewModel,
@@ -248,7 +251,7 @@ public interface AgentViewModel :
      * Opens an Agent-owned confirmation for an exclusive storage boundary.
      *
      * @throws CancellationException when this owner/binding is closed.
-     * @throws IllegalStateException when running/history state forbids editing or request ids are exhausted.
+     * @throws IllegalStateException when [canEditHistory] is false or request ids are exhausted.
      * @throws RevertClockMismatchException when [expectedGeneration] does not match the locally observed [head] revert clock.
      * @throws IllegalArgumentException when [untilExclusive] fails to preserve initialization or exceeds latest + 1.
      */
@@ -260,6 +263,7 @@ public interface AgentViewModel :
      * [expectedGeneration] is the backend cache nonce captured with the boundary.
      * A stale binding or nonce is rejected, never refreshed and retried.
      *
+     * @throws IllegalStateException when [canEditHistory] is false.
      * @throws RevertClockMismatchException when [expectedGeneration] does not match the locally observed [head] revert clock before admission.
      * @throws CacheNonceMismatch when remote G56 rejects a stale [expectedGeneration] (`CACHE_NONCE_MISMATCH`).
      */
@@ -273,7 +277,8 @@ public interface AgentViewModel :
      * `0L` remains the empty-history watermark, while `revertHistory` must preserve initialization
      * at `commitIndex = 1L` (`untilExclusive > 1L`, with `untilExclusive - 1` in `1L..headIndex`),
      * and [untilExclusive] need not name an existing history row.
-     * Rejects a stale [expectedGeneration], an unavailable Agent, or an out-of-range boundary.
+     * Rejects a stale [expectedGeneration], an unavailable or running/awaiting Agent
+     * (`!canEditHistory(...)`), or an out-of-range boundary.
      *
      * Returns only after [AgentTimelineControls] observes the new RevertClock, not on HTTP 202.
      * Revert and edit can refill the captured draft only after this returns. History and the

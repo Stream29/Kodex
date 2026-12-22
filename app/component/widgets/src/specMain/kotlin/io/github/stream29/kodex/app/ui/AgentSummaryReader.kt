@@ -25,9 +25,9 @@ public expect fun createAgentSummarySnapshotBridge(): AgentSummarySnapshotBridge
 
 public fun AgentSummaryReader.canDelete(root: AgentId): Boolean {
     val target = readSummary(root) ?: return false
-    if (target.role != AgentTabRole.Root || target.running != false) return false
+    if (target.role != AgentTabRole.Root || target.displayRunning != false) return false
     return openTabs.none { id ->
         val tab = readSummary(id)
-        tab == null || tab.role == AgentTabRole.Resolving || tab.rootAgentId == root && tab.running != false
+        tab == null || tab.role == AgentTabRole.Resolving || tab.rootAgentId == root && tab.displayRunning != false
     }
 }

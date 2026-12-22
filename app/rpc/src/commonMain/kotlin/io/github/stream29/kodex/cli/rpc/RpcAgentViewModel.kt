@@ -26,6 +26,7 @@ import io.github.stream29.kodex.app.agent.contract.ComposerFailureReporter
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexDependencies
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
+import io.github.stream29.kodex.app.agent.contract.canEditHistory
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputDependencies
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputViewModel
@@ -44,7 +45,6 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.llmProviderFor
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
-import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.agent.createHistoryIndexViewModel
@@ -55,7 +55,6 @@ import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import io.github.stream29.kodex.env.protocol.formatEnvironmentDirectory
-import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
@@ -160,8 +159,6 @@ internal class RpcAgentViewModel(
         pending.compareAndSet(staged, null)
         return null
     }
-    override val models: StateFlow<List<ModelInfo>> = combine(settings, providerCatalog, ::boundModels)
-        .stateIn(local, SharingStarted.Eagerly, boundModels(settings.value, providerCatalog.value))
     override val state = binding.state
     override val turnState = binding.turnState
     override val head = binding.head
@@ -388,6 +385,9 @@ internal class RpcAgentViewModel(
         binding.ensureActive()
         binding.commandEpoch()
         check(turnState.value == TurnState.NotActive) { "The Agent is running." }
+        check(canEditHistory(coreSync.value, turnState.value, state.value.value)) {
+            "The Agent is waiting for an event."
+        }
         val current = head.value
         val expected = RevertClock(generation)
         if (current.revertClock != expected) throw RevertClockMismatchException(expected, current.revertClock)
@@ -723,14 +723,6 @@ internal class RpcAgentViewModel(
 }
 
 private fun AgentStateSnapshot.canForceCompact(): Boolean = canCompact
-
-private fun boundModels(settings: KodexAgentSettings, catalogs: List<ProviderCatalogEntry>): List<ModelInfo> {
-    return when (val provider = settings.runner.providerConfig) {
-        is AgentProviderConfig.Responses -> catalogs.responsesProviderFor(provider.providerId)?.models.orEmpty()
-        is AgentProviderConfig.Gemini -> catalogs.llmProviderFor(provider.providerId)?.models.orEmpty()
-        is AgentProviderConfig.Acp -> emptyList()
-    }
-}
 
 private fun computeExecutionUnavailable(
     runner: AgentProviderConfig,

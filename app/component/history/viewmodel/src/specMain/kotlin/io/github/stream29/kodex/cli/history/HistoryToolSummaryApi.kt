@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.history
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemTarget
 import io.github.stream29.kodex.utils.applypatch.Patch
 import kotlinx.serialization.json.JsonElement
@@ -32,6 +33,8 @@ public expect fun acpHistoryTitle(
 ): AcpHistoryTitle
 
 public expect fun acpHistoryStatus(status: String, summary: String?, fallback: String): String
+
+public expect fun StableAwaitEventResult.awaitHistoryStatus(): String
 
 /**
  * Canonical stable tool summary mapping shared across collapsed headers and expanded tool views,

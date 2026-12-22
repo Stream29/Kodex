@@ -166,6 +166,7 @@ public actual fun ApplicationTabMenuContent(
     val summary = reader.readSummary(current.target.agentId)
     val role = summary?.role ?: AgentTabRole.Resolving
     val running = summary?.running == true
+    val displayRunning = summary?.displayRunning == true
     val lifecycle = current.target.lifecycle.collectAsState().value
     val binding = current.target.agent.collectAsState().value
     // Loading and failed tabs can still be copied/closed, without admitting binding-dependent actions.
@@ -188,7 +189,7 @@ public actual fun ApplicationTabMenuContent(
     val sessionLifecycle = if (isRoot) summary?.lifecycle?.value else null
     val completion = summary?.durablePosition?.completion
     val turnState = binding?.turnState?.collectAsState()?.value
-    val statusLabels = tabMenuStatusLabels(summary, turnState, running, completion)
+    val statusLabels = tabMenuStatusLabels(summary, turnState, displayRunning, completion)
     val canRead = openReady && role != AgentTabRole.Resolving
     val created = if (canRead) rememberApplicationMenuTimestamp(current) { current.target.readCreatedAt() } else null
     val updated = if (canRead) rememberApplicationMenuTimestamp(current) { current.target.readUpdatedAt() } else null
@@ -200,7 +201,7 @@ public actual fun ApplicationTabMenuContent(
         completion = completion,
         createdAt = created,
         updatedAt = updated,
-        deleteEnabled = deleteEnabled && summary?.running == false,
+        deleteEnabled = deleteEnabled && summary?.displayRunning == false,
         onCopyText = onCopyText?.let { copy -> { text, toast -> if (isCurrent()) copy(current, text, toast) } },
         onRename = { if (isCurrent() && isRoot) onRename(current) },
         onClose = { if (isCurrent()) onClose(current) },
@@ -211,7 +212,7 @@ public actual fun ApplicationTabMenuContent(
                 onResume(current)
             }
         },
-        onDelete = { if (isCurrent() && isRoot && liveSummary()?.running == false) onDelete(current) },
+        onDelete = { if (isCurrent() && isRoot && liveSummary()?.displayRunning == false) onDelete(current) },
         sessionLifecycle = sessionLifecycle,
         onSetArchived = { archived ->
             val live = liveSummary()?.lifecycle?.value
@@ -284,18 +285,18 @@ public actual fun ApplicationHistoryMenuContent(
 internal fun tabMenuStatusLabels(
     summary: io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummary?,
     turnState: io.github.stream29.kodex.agentturn.contract.TurnState?,
-    running: Boolean,
+    displayRunning: Boolean,
     completion: AgentStateValue.Completed?,
 ): List<String> = buildList {
     when {
         turnState?.isCancelling() == true -> add("Cancelling")
-        running -> add("Running")
+        displayRunning -> add("Running")
     }
     if (summary?.hasPendingAsk == true) add("Awaiting reply")
-    when (summary?.durablePosition) {
-        is AgentStateValue.AwaitPending -> add("Awaiting event")
-        is AgentStateValue.ToolPending -> if (!running) add("Pending tools")
-        else -> if (summary?.hasError == true && completion == null) add("Error")
+    when {
+        summary?.awaitingEvent == true -> add("Awaiting event")
+        summary?.durablePosition is AgentStateValue.ToolPending -> if (summary.running != true) add("Pending tools")
+        summary?.hasError == true && completion == null -> add("Error")
     }
 }
 

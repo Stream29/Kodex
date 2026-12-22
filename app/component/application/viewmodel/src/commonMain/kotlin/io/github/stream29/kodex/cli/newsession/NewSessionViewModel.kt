@@ -24,19 +24,17 @@ import kotlinx.coroutines.flow.*
 
 public actual class DefaultNewSessionViewModelFactory actual constructor(
     private val createDraft: (NewSessionViewModelArguments, CoroutineScope) -> NewSessionDraftPort,
-    private val models: StateFlow<List<ModelInfo>>,
     private val sessions: AgentTabRegistry,
     private val scope: CoroutineScope,
     private val acpClients: NewSessionAcpClientsPort?,
 ) : NewSessionViewModelFactory {
     actual override fun create(arguments: NewSessionViewModelArguments): NewSessionViewModel =
-        DefaultNewSessionViewModel(arguments, createDraft, models, sessions, scope, acpClients)
+        DefaultNewSessionViewModel(arguments, createDraft, sessions, scope, acpClients)
 }
 
 private class DefaultNewSessionViewModel(
     arguments: NewSessionViewModelArguments,
     createDraft: (NewSessionViewModelArguments, CoroutineScope) -> NewSessionDraftPort,
-    override val models: StateFlow<List<ModelInfo>>,
     private val sessions: AgentTabRegistry,
     scope: CoroutineScope,
     private val acpPort: NewSessionAcpClientsPort?,

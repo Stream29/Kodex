@@ -33,7 +33,7 @@ public sealed interface SessionGroupRow {
         public val title: String,
         public val status: EnvironmentStatus?,
         public val expanded: Boolean,
-        public val hasRunning: Boolean,
+        public val hasDisplayRunning: Boolean,
         public val directoryCount: Int,
         public val hasError: Boolean = false,
     ) : SessionGroupRow
@@ -56,7 +56,7 @@ public sealed interface SessionGroupRow {
         public val title: String,
         public val subtitle: String?,
         public val expanded: Boolean,
-        public val hasRunning: Boolean,
+        public val hasDisplayRunning: Boolean,
         public val environmentId: String = "",
         public val environmentLabel: String? = null,
         public val environmentStatus: EnvironmentStatus? = null,

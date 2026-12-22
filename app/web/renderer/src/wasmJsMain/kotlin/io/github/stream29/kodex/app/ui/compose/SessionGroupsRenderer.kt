@@ -254,7 +254,7 @@ private fun SessionEnvironmentHeader(
                 heading()
                 stateDescription = buildList {
                     add(if (header.expanded) "Expanded" else "Collapsed")
-                    if (header.hasRunning) add("Running")
+                    if (header.hasDisplayRunning) add("Running")
                     if (header.hasError) add("Error")
                     when (header.status) {
                         EnvironmentStatus.Offline -> add("Offline")
@@ -292,7 +292,7 @@ private fun SessionEnvironmentHeader(
                 )
             }
             if (!header.expanded) {
-                if (header.hasRunning) {
+                if (header.hasDisplayRunning) {
                     Spacer(Modifier.width(4.dp))
                     RunningSpinner()
                 }
@@ -379,7 +379,7 @@ private fun SessionGroupHeader(
                     heading()
                     stateDescription = buildList {
                         add(if (header.expanded) "Expanded" else "Collapsed")
-                        if (header.hasRunning) add("Running")
+                        if (header.hasDisplayRunning) add("Running")
                         if (header.hasError) add("Error")
                         when (resolvedStatus) {
                             EnvironmentStatus.Offline -> add("Offline")
@@ -396,7 +396,7 @@ private fun SessionGroupHeader(
                     contentDescription = null,
                     tint = colors.onSurfaceVariant,
                 )
-                if (!header.expanded && header.hasRunning) {
+                if (!header.expanded && header.hasDisplayRunning) {
                     RunningSpinner()
                     Spacer(Modifier.width(4.dp))
                 }

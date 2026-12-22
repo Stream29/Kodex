@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
@@ -746,13 +747,16 @@ internal class ApplicationViewModelImpl(
 
     override fun canDeleteOpenRoot(rootAgentId: AgentId): Boolean {
         val table = summaries.value
-        if (table[rootAgentId]?.running != false) return false
+        if (table[rootAgentId]?.displayRunning != false) return false
         return navigation.value.tabs.none { tab ->
             val summary = table[tab.agentId] ?: return@none true
             if (summary.role == AgentTabRole.Resolving) return@none true
             if (tab.agentId == rootAgentId && summary.role != AgentTabRole.Root) return@none true
-            val turn = tab.agent.value?.turnState?.value
-            summary.rootAgentId == rootAgentId && (summary.running != false || turn != null && turn != TurnState.NotActive)
+            val agent = tab.agent.value
+            val turn = agent?.turnState?.value
+            val awaiting = agent?.state?.value?.value?.durablePosition is AgentStateValue.AwaitPending
+            summary.rootAgentId == rootAgentId &&
+                (summary.displayRunning != false || (turn != null && turn != TurnState.NotActive) || awaiting)
         }
     }
 

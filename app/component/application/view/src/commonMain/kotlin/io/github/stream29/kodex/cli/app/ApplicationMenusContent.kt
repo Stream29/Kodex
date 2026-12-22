@@ -159,12 +159,16 @@ internal fun ApplicationViewModel.isSelectedHistoryAgent(tab: AgentTabViewModel,
         agent.lifecycle.value == AgentLifecycleState.Open && popup.value == ApplicationPopupState.Closed
 
 internal fun AgentViewModel.canEditBoundHistory(): Boolean =
-    lifecycle.value == AgentLifecycleState.Open && canEditHistory(coreSync.value, turnState.value)
+    lifecycle.value == AgentLifecycleState.Open && canEditHistory(coreSync.value, turnState.value, state.value.value)
 
 @Composable
 internal fun AgentViewModel.collectCanEditBoundHistory(): Boolean = key(ApplicationChildKey(this)) {
     val open = lifecycle.collectAsState().value == AgentLifecycleState.Open
-    open && canEditHistory(coreSync.collectAsState().value, turnState.collectAsState().value)
+    open && canEditHistory(
+        coreSync.collectAsState().value,
+        turnState.collectAsState().value,
+        state.collectAsState().value.value,
+    )
 }
 
 internal suspend fun ApplicationViewModel.editHistory(

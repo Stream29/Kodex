@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.agent.contract
 
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -15,3 +17,16 @@ private val alwaysReadyCoreSync: StateFlow<AgentCoreSyncState> =
     MutableStateFlow(AgentCoreSyncState.Ready).asStateFlow()
 
 public fun defaultAgentCoreSyncState(): StateFlow<AgentCoreSyncState> = alwaysReadyCoreSync
+
+/**
+ * Shared history-editing gate across View and RPC admission: requires a synchronized core,
+ * no active turn, and a durable position outside parked [AgentStateValue.AwaitPending].
+ */
+public fun canEditHistory(
+    coreSync: AgentCoreSyncState,
+    turnState: TurnState,
+    state: AgentStateValue,
+): Boolean =
+    coreSync == AgentCoreSyncState.Ready &&
+        turnState == TurnState.NotActive &&
+        state.durablePosition !is AgentStateValue.AwaitPending

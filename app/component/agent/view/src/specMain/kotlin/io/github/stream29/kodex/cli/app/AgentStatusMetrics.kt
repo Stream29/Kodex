@@ -4,14 +4,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.openai.ModelInfo
 import kotlin.math.roundToLong
 
 /** Projects the current context usage and latest speed sample for all session renderers. */
 public expect fun agentPageStatusMetrics(
     usedTokens: Long?,
     runner: AgentRunnerSettings,
-    models: List<ModelInfo>,
     sample: ResponseTpsSample?,
     llmRequestMeta: LlmRequestMeta? = null,
     providerCatalog: List<ProviderCatalogEntry> = emptyList(),

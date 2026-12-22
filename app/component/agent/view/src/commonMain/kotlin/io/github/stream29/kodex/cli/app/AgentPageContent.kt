@@ -9,10 +9,11 @@ import io.github.stream29.kodex.cli.agent.idleControls
 import io.github.stream29.kodex.cli.agent.AgentPageAskSession
 import io.github.stream29.kodex.cli.agent.LocalAgentPageAskSession
 import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 
 public actual fun canEditHistory(
-    coreSync: AgentCoreSyncState, turnState: TurnState,
-): Boolean = coreSync == AgentCoreSyncState.Ready && turnState == TurnState.NotActive
+    coreSync: AgentCoreSyncState, turnState: TurnState, state: AgentStateValue,
+): Boolean = io.github.stream29.kodex.app.agent.contract.canEditHistory(coreSync, turnState, state)
 
 @Composable
 public actual fun AgentPageContent(
@@ -37,11 +38,10 @@ public actual fun AgentPageContent(
         val workspaceSnapshot = pendingWorkspace ?: settings.cwd
         val tokenCount = viewModel.tokenCount.collectAsState().value
         val llmRequestMeta = viewModel.llmRequestMeta.collectAsState().value
-        val models = viewModel.models.collectAsState().value
         val providerCatalog = viewModel.providerCatalog.collectAsState().value
         val latestResponseTpsSample = viewModel.latestResponseTpsSample.collectAsState().value
-        val metrics = remember(tokenCount, llmRequestMeta, settings.runner, models, providerCatalog, latestResponseTpsSample) {
-            agentPageStatusMetrics(tokenCount, settings.runner, models, latestResponseTpsSample, llmRequestMeta, providerCatalog)
+        val metrics = remember(tokenCount, llmRequestMeta, settings.runner, providerCatalog, latestResponseTpsSample) {
+            agentPageStatusMetrics(tokenCount, settings.runner, latestResponseTpsSample, llmRequestMeta, providerCatalog)
         }
         val composer = viewModel.composer.state.collectAsState().value
         val duration = viewModel.history.activeTurnDuration.collectAsState().value
@@ -72,7 +72,7 @@ public actual fun AgentPageContent(
         val autoFocus = coreReady && pendingRequest == null && session.allowComposerAutoFocus
         if (coreReady) SideEffect { session.allowComposerAutoFocus = false }
         renderer.Frame(inputs) { slots ->
-            val editable = canEditHistory(coreSync, turnState)
+            val editable = canEditHistory(coreSync, turnState, state.value)
             CompositionLocalProvider(LocalHistoryCwd provides settings.cwd.path) {
                 slots.History(viewModel.history, editable)
             }

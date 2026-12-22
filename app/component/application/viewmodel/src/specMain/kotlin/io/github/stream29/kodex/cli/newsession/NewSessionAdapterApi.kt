@@ -20,7 +20,6 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalo
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.openai.ModelInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,7 +35,6 @@ public interface NewSessionAcpClientsPort {
 
 public expect class DefaultNewSessionViewModelFactory(
     createDraft: (NewSessionViewModelArguments, CoroutineScope) -> NewSessionDraftPort,
-    models: StateFlow<List<ModelInfo>>,
     sessions: AgentTabRegistry,
     scope: CoroutineScope,
     acpClients: NewSessionAcpClientsPort? = null,

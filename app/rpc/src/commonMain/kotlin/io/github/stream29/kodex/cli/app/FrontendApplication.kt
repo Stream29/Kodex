@@ -92,7 +92,6 @@ public actual fun httpFrontendServices(
             agent = agent,
             client = observedClient,
             liveErrors = liveErrors,
-            models = domains.settings.models,
             reportUnhandledError = context.reportUnhandledError,
             environments = domains.settings.environments,
             providerCatalogs = domains.settings.providerCatalogs,

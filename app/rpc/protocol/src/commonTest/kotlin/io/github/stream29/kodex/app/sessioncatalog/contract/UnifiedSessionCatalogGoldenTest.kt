@@ -27,19 +27,38 @@ class UnifiedSessionCatalogGoldenTest {
                     hasRunning = false,
                     hasError = false,
                     latestUpdatedAt = t1,
+                    hasAwaitingEvent = false,
                 ),
                 SessionLifecycleKind.Archived to UnifiedSessionGroupPartition(
                     hasRunning = true,
                     hasError = true,
                     latestUpdatedAt = t2,
+                    hasAwaitingEvent = true,
                 ),
             ),
         )
         val wire =
-            """{"environmentId":"env-1","cwd":"/repo","partitions":{"active":{"hasRunning":false,"hasError":false,"latestUpdatedAt":"$t1"},"archived":{"hasRunning":true,"hasError":true,"latestUpdatedAt":"$t2"}}}"""
+            """{"environmentId":"env-1","cwd":"/repo","partitions":{"active":{"hasRunning":false,"hasError":false,"latestUpdatedAt":"$t1","hasAwaitingEvent":false},"archived":{"hasRunning":true,"hasError":true,"latestUpdatedAt":"$t2","hasAwaitingEvent":true}}}"""
         val serializer = UnifiedSessionGroupSummary.serializer()
         assertEquals(wire, BusinessJson.encode(serializer, summary))
         assertEquals(summary, BusinessJson.decode(serializer, wire))
+        val legacyWireWithoutAwaiting =
+            """{"environmentId":"env-1","cwd":"/repo","partitions":{"active":{"hasRunning":false,"hasError":false,"latestUpdatedAt":"$t1"}}}"""
+        assertEquals(
+            UnifiedSessionGroupSummary(
+                environmentId = "env-1",
+                cwd = "/repo",
+                partitions = mapOf(
+                    SessionLifecycleKind.Active to UnifiedSessionGroupPartition(
+                        hasRunning = false,
+                        hasError = false,
+                        latestUpdatedAt = t1,
+                        hasAwaitingEvent = false,
+                    ),
+                ),
+            ),
+            BusinessJson.decode(serializer, legacyWireWithoutAwaiting),
+        )
         assertEquals(setOf(SessionLifecycleKind.Active), summary.visiblePartitions(includeScheduled = false, includeArchived = false).keys)
         assertEquals(
             setOf(SessionLifecycleKind.Active, SessionLifecycleKind.Archived),
@@ -79,11 +98,54 @@ class UnifiedSessionCatalogGoldenTest {
             updatedAt = archivedAt,
             clientConfigId = "acp-1",
         )
+        assertEquals(
+            listOf(
+                TaskSessionStatus.AwaitingReply,
+                TaskSessionStatus.Running,
+                TaskSessionStatus.Error,
+                TaskSessionStatus.Idle,
+            ),
+            TaskSessionStatus.entries,
+        )
         assertEquals(TaskSessionStatus.AwaitingReply, entry.taskStatus)
+        assertEquals(TaskSessionStatus.AwaitingReply, entry.copy(hasPendingAsk = true, awaitingEvent = true).taskStatus)
         assertEquals(TaskSessionStatus.Running, entry.copy(hasPendingAsk = false, running = true).taskStatus)
-        assertEquals(TaskSessionStatus.AwaitingEvent, entry.copy(hasPendingAsk = false, awaitingEvent = true).taskStatus)
+        assertEquals(TaskSessionStatus.Running, entry.copy(hasPendingAsk = false, awaitingEvent = true).taskStatus)
         assertEquals(TaskSessionStatus.Error, entry.copy(hasPendingAsk = false).taskStatus)
         assertEquals(TaskSessionStatus.Idle, entry.copy(hasPendingAsk = false, hasError = false).taskStatus)
+
+        val projected = CatalogReadQuery.GroupsOnly.project(
+            listOf(entry.copy(hasPendingAsk = false, running = false, awaitingEvent = true, hasError = false)),
+        ) as CatalogReadResult.GroupsOnly
+        val projectedPartition = projected.groups.single().partitions.getValue(SessionLifecycleKind.Archived)
+        assertEquals(false, projectedPartition.hasRunning)
+        assertEquals(true, projectedPartition.hasAwaitingEvent)
+
+        val baseSummary = AgentSummary(AgentId(7), updatedAt = Known(archivedAt))
+        assertEquals(true, baseSummary.copy(running = true, awaitingEvent = null).displayRunning)
+        assertEquals(true, baseSummary.copy(running = null, awaitingEvent = true).displayRunning)
+        assertEquals(true, baseSummary.copy(running = false, awaitingEvent = true).displayRunning)
+        assertEquals(false, baseSummary.copy(running = false, awaitingEvent = false).displayRunning)
+        assertEquals(null, baseSummary.copy(running = false, awaitingEvent = null).displayRunning)
+        assertEquals(null, baseSummary.copy(running = null, awaitingEvent = false).displayRunning)
+        assertEquals(null, baseSummary.displayRunning)
+
+        assertEquals(TaskSessionStatus.AwaitingReply, baseSummary.copy(hasPendingAsk = true).taskStatus())
+        assertEquals(null, baseSummary.copy(running = true).taskStatus())
+        assertEquals(TaskSessionStatus.Running, baseSummary.copy(hasPendingAsk = false, running = true).taskStatus())
+        assertEquals(TaskSessionStatus.Running, baseSummary.copy(hasPendingAsk = false, awaitingEvent = true).taskStatus())
+        assertEquals(null, baseSummary.copy(hasPendingAsk = false, running = false, awaitingEvent = null, hasError = true).taskStatus())
+        assertEquals(TaskSessionStatus.Error, baseSummary.copy(hasPendingAsk = false, running = false, awaitingEvent = false, hasError = true).taskStatus())
+        assertEquals(TaskSessionStatus.Idle, baseSummary.copy(hasPendingAsk = false, running = false, awaitingEvent = false, hasError = false).taskStatus())
+        assertEquals(null, baseSummary.copy(hasPendingAsk = false, running = false, awaitingEvent = false, hasError = null).taskStatus())
+
+        assertEquals(archivedAt, baseSummary.copy(running = false, awaitingEvent = false).visibleUpdatedAt())
+        assertEquals(null, baseSummary.copy(running = false, awaitingEvent = true).visibleUpdatedAt())
+        assertEquals(null, baseSummary.copy(running = false, awaitingEvent = null).visibleUpdatedAt())
+        assertEquals(
+            listOf("Awaiting reply", "Running", "Awaiting event"),
+            baseSummary.copy(hasPendingAsk = true, running = false, awaitingEvent = true).statusTokens(),
+        )
 
         val serializer = UnifiedSessionEntry.serializer()
         val encoded = BusinessJson.encode(serializer, entry)

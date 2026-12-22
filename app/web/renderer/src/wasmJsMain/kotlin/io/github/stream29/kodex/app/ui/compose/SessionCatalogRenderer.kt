@@ -229,9 +229,8 @@ internal fun CatalogRow(
         semantics = {
             testTag = "session-catalog-row-${entry.agentId}"
             stateDescription = buildList {
-                if (summary.running == true) add("Running")
+                if (summary.displayRunning == true) add("Running")
                 if (summary.hasPendingAsk == true) add("Awaiting reply")
-                if (summary.awaitingEvent == true) add("Awaiting event")
                 if (summary.hasError == true) add("Error")
                 if (entry.offline) add("Offline")
                 entry.completionLabel?.let(::add)
@@ -240,7 +239,7 @@ internal fun CatalogRow(
             }.joinToString("; ")
         },
     ) {
-        SidebarSessionTitle(entry.title, summary.running == true, time)
+        SidebarSessionTitle(entry.title, summary.displayRunning == true, time)
         SidebarCompletionLabel(entry.completionLabel, entry.completion)
         SidebarSessionStatus(
             awaitingReply = summary.hasPendingAsk == true,
@@ -248,7 +247,6 @@ internal fun CatalogRow(
             scheduled = summary.hasSchedule,
             error = summary.hasError == true,
             offline = row.taskStatus != null && entry.offline,
-            awaitingEvent = summary.awaitingEvent == true,
         )
         if (row.taskStatus != null) TaskDirectoryContext(summary.cwd?.value?.path ?: row.cwd)
     }
@@ -376,15 +374,14 @@ internal fun SidebarSessionTitle(
 internal fun SidebarSessionStatus(
     awaitingReply: Boolean, archived: Boolean, scheduled: Boolean = false,
     error: Boolean = false,
-    offline: Boolean = false, awaitingEvent: Boolean = false,
+    offline: Boolean = false,
     modifier: Modifier = Modifier, alignment: Alignment.Horizontal = Alignment.Start,
 ) {
-    if (!awaitingReply && !archived && !scheduled && !error && !offline && !awaitingEvent) return
+    if (!awaitingReply && !archived && !scheduled && !error && !offline) return
     val colors = MaterialTheme.colorScheme
     FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp, alignment)) {
         val style = MaterialTheme.typography.bodySmall
         if (awaitingReply) Text("Awaiting reply", style = style, color = colors.primary)
-        if (awaitingEvent) Text("Awaiting event", style = style, color = colors.primary)
         if (error) Text("Error", style = style, color = colors.error)
         if (offline) Text("Offline", style = style, color = colors.error)
         if (archived) Text("Archived", style = style, color = colors.onSurfaceVariant)

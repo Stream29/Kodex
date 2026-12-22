@@ -29,7 +29,15 @@ public data class AgentSummary(
     public val createdAt: Known<Instant>? = null,
     public val updatedAt: Known<Instant>? = null,
     public val online: Boolean? = null,
-)
+) {
+    /** Display-level running indicator combining active turn lease and parked await facts without a backing field. */
+    public val displayRunning: Boolean?
+        get() = when {
+            running == true || awaitingEvent == true -> true
+            running == false && awaitingEvent == false -> false
+            else -> null
+        }
+}
 
 public val AgentSummary.role: AgentTabRole get() {
     val root = rootAgentId ?: return AgentTabRole.Resolving
@@ -44,13 +52,21 @@ public val AgentSummary.role: AgentTabRole get() {
 public fun AgentSummary.displayTitle(): String = name?.value?.takeIf(String::isNotBlank)
     ?: if (role == AgentTabRole.Root) "Session $agentId" else "Agent #$agentId"
 
-public fun AgentSummary.taskStatus(): TaskSessionStatus? {
-    if (hasPendingAsk == true) return TaskSessionStatus.AwaitingReply
-    return TaskSessionStatus.fromFacts(hasPendingAsk ?: return null, running ?: return null,
-        awaitingEvent ?: return null, hasError ?: return null)
+public fun AgentSummary.taskStatus(): TaskSessionStatus? = when (hasPendingAsk) {
+    true -> TaskSessionStatus.AwaitingReply
+    null -> null
+    false -> when (displayRunning) {
+        true -> TaskSessionStatus.Running
+        null -> null
+        false -> when (hasError) {
+            true -> TaskSessionStatus.Error
+            false -> TaskSessionStatus.Idle
+            null -> null
+        }
+    }
 }
 
-public fun AgentSummary.visibleUpdatedAt(): Instant? = updatedAt?.value?.takeIf { running == false }
+public fun AgentSummary.visibleUpdatedAt(): Instant? = updatedAt?.value?.takeIf { displayRunning == false }
 public val AgentSummary.archived: Boolean get() = lifecycle?.value?.isArchived == true
 public val AgentSummary.hasSchedule: Boolean get() = lifecycle?.value?.isScheduled == true
 public fun AgentSummary.statusTokens(bindingPhase: String? = null): List<String> = buildList {
@@ -58,7 +74,7 @@ public fun AgentSummary.statusTokens(bindingPhase: String? = null): List<String>
     if (archived) add("Archived")
     if (hasSchedule) add("Scheduled")
     if (hasPendingAsk == true) add("Awaiting reply")
-    if (running == true) add("Running")
+    if (displayRunning == true) add("Running")
     if (awaitingEvent == true) add("Awaiting event")
     if (hasError == true) add("Error")
 }

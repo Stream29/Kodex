@@ -179,7 +179,8 @@ class FrontendHttpModelGoldenTest {
         val running = summary.copy(state = AgentStateValue.Running(waiting))
         assertEquals(TaskSessionStatus.AwaitingReply, running.copy(hasPendingAsk = true).status)
         assertEquals(TaskSessionStatus.Running, running.status)
-        assertEquals(TaskSessionStatus.AwaitingEvent, summary.copy(state = waiting).status)
+        assertEquals(TaskSessionStatus.Running, summary.copy(state = waiting).status)
+        assertEquals(TaskSessionStatus.AwaitingReply, summary.copy(state = waiting, hasPendingAsk = true).status)
         assertEquals(TaskSessionStatus.Idle, summary.copy(state = AgentStateValue.Completed.Success).status)
 
         val summarySer = SubagentSummary.serializer()

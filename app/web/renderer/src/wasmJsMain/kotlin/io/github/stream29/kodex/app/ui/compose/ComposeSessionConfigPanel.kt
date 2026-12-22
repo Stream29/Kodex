@@ -82,7 +82,6 @@ internal fun ComposeBuiltInSessionConfigBody(
     val executionUnavailable by agent.executionUnavailable.collectAsState()
     val runtimeState by agent.runtimeConfiguration.state.collectAsState()
     val warningDetail = executionWarningDetail(executionUnavailable, runtimeState)
-    val models by agent.models.collectAsState()
     val providerCatalog by agent.providerCatalog.collectAsState()
     val latestResponseTpsSample by agent.latestResponseTpsSample.collectAsState()
     val environment by agent.environment.collectAsState()
@@ -94,8 +93,8 @@ internal fun ComposeBuiltInSessionConfigBody(
             ?.firstOrNull { it.environmentId.value == settings.cwd.environmentId }
         "Revert to ${formatEnvironmentDirectory(committedEnvironment.workspaceDisplayName(), settings.cwd.path)}"
     } else null
-    val metrics = remember(tokenCount, llmRequestMeta, settings.runner, models, providerCatalog, latestResponseTpsSample) {
-        agentPageStatusMetrics(tokenCount, settings.runner, models, latestResponseTpsSample, llmRequestMeta, providerCatalog)
+    val metrics = remember(tokenCount, llmRequestMeta, settings.runner, providerCatalog, latestResponseTpsSample) {
+        agentPageStatusMetrics(tokenCount, settings.runner, latestResponseTpsSample, llmRequestMeta, providerCatalog)
     }
 
     val colors = MaterialTheme.colorScheme
@@ -246,6 +245,7 @@ private fun SessionExecutionRuntimeField(
     val colors = MaterialTheme.colorScheme
     val cancelling = turnState.isCancelling()
     val active = turnState is TurnState.Active
+    val displayRunning = active || agentState.value.awaitingEvent
     val canStop = active || canStopParked
     val idleControls = if (canStop) emptyList() else agentState.idleControls()
     ConfigField(label = "Status") {
@@ -257,7 +257,7 @@ private fun SessionExecutionRuntimeField(
             ) {
                 when {
                     cancelling -> SessionStatusBadge("Cancelling", colors.surfaceContainerHighest, colors.onSurfaceVariant)
-                    active -> SessionStatusBadge("Running", colors.primaryContainer, colors.onPrimaryContainer, spinning = true)
+                    displayRunning -> SessionStatusBadge("Running", colors.primaryContainer, colors.onPrimaryContainer, spinning = true)
                     else -> SessionStatusBadge("Idle", colors.surfaceContainerHighest, colors.onSurfaceVariant)
                 }
                 if (awaitingReply) {

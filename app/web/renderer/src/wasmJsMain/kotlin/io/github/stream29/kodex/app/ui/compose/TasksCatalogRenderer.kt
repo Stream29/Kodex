@@ -83,7 +83,7 @@ internal fun TaskEnvironmentHeaderRow(
     endControlInset: Dp,
 ) {
     val reader = LocalAgentSummaryReader.current
-    val running = !header.expanded && header.memberIds.any { reader.readSummary(it)?.running == true }
+    val running = !header.expanded && header.memberIds.any { reader.readSummary(it)?.displayRunning == true }
     val error = !header.expanded && header.memberIds.any { reader.readSummary(it)?.hasError == true }
     val colors = MaterialTheme.colorScheme
     val isWarningStatus = header.environmentStatus == EnvironmentStatus.Offline ||

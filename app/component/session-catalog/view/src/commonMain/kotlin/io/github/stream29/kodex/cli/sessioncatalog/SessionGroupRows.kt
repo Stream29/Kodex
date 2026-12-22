@@ -9,7 +9,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogState
 import io.github.stream29.kodex.app.sessioncatalog.contract.hasError
-import io.github.stream29.kodex.app.sessioncatalog.contract.hasRunning
+import io.github.stream29.kodex.app.sessioncatalog.contract.hasDisplayRunning
 import io.github.stream29.kodex.app.sessioncatalog.contract.key
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 
@@ -39,7 +39,7 @@ public actual fun sessionCatalogMenuActions(
             }
         }
         onDelete?.let {
-            val enabled = deleteEnabled && row.summary.running == false
+            val enabled = deleteEnabled && row.summary.displayRunning == false
             add(SessionCatalogMenuAction("Delete", { if (enabled) it() }, enabled = enabled, destructive = true))
         }
     } else if (row.completion != null && onResume != null) {
@@ -64,7 +64,7 @@ public actual fun sessionCatalogMenuInformationLines(
             }
         } else if (row.completion == null) add("Open")
         row.completionLabel?.let { add(it) }
-        if (row.summary.running == true) add("Running")
+        if (row.summary.displayRunning == true) add("Running")
         if (row.summary.hasPendingAsk == true) add("Awaiting reply")
         if (row.summary.awaitingEvent == true) add("Awaiting event")
         if (row.summary.hasError == true && row.completion == null) add("Error")
@@ -96,7 +96,7 @@ internal fun SessionGroupsState.rows(
                     title = envLabel,
                     status = descriptor?.status,
                     expanded = envExpanded,
-                    hasRunning = envGroups.any { it.hasRunning },
+                    hasDisplayRunning = envGroups.any { it.hasDisplayRunning },
                     directoryCount = envGroups.size,
                     hasError = envGroups.any { it.hasError },
                 ),
@@ -115,7 +115,7 @@ internal fun SessionGroupsState.rows(
                         title = title,
                         subtitle = subtitle,
                         expanded = expanded,
-                        hasRunning = group.hasRunning,
+                        hasDisplayRunning = group.hasDisplayRunning,
                         environmentId = envId,
                         environmentLabel = envLabel,
                         environmentStatus = descriptor?.status,

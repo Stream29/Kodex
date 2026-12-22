@@ -22,7 +22,6 @@ import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
-import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.rpc.contract.SuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.BackendSettings
@@ -36,7 +35,6 @@ public expect class RpcGlobalSettings : AutoCloseable {
     public val settings: SuspendMutableStateFlow<BackendSettings>
     public val providers: StateFlow<List<ProviderSummary>>
     public val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>
-    public val models: StateFlow<List<ModelInfo>>
     public val mcp: StateFlow<List<McpManagedServerState>>
     public val environments: StateFlow<List<EnvironmentDescriptor>>
     public val sidebarWidths: StateFlow<Pair<Int, Int>>

@@ -145,17 +145,16 @@ private class SchedulesRenderer(
                                 item(key = sessionTarget) {
                                     val summary = readSummary(session.rootAgentId) ?: return@item
                                     val disclosure = if (session.expanded) "▾" else "▸ (${session.scheduleCount})"
-                                    val frame by rememberRunningIndicatorFrame(summary.running == true)
+                                    val frame by rememberRunningIndicatorFrame(summary.displayRunning == true)
                                     ScheduleSidebarRow(
                                         columns, depth = 2,
-                                        title = runningIndicatorLabel(summary.displayTitle().visiblePathText(), summary.running == true, frame),
+                                        title = runningIndicatorLabel(summary.displayTitle().visiblePathText(), summary.displayRunning == true, frame),
                                         disclosure = disclosure,
                                         onToggle = { actions.toggleSession(session.rootAgentId) },
                                         onOpen = { actions.openSession(session.rootAgentId) },
                                         onMenu = { anchor, click -> openMenu(sessionTarget, anchor, click) },
                                     ) {
                                         if (summary.hasPendingAsk == true) ScheduleMetadata("Awaiting reply")
-                                        if (summary.awaitingEvent == true) ScheduleMetadata("Awaiting event")
                                         if (summary.hasError == true) {
                                             EllipsizedText("Error", color = colors.error, textStyle = TuiTheme.typography.supporting)
                                         }

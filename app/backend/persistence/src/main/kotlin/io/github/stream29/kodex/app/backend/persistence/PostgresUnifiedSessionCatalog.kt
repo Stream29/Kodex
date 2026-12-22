@@ -188,9 +188,22 @@ public class PostgresUnifiedSessionCatalog(
         withIds(running) { ids ->
             prepareStatement(
                 """
+                WITH roots AS MATERIALIZED (
+                    SELECT a.agent_id AS root_agent_id,
+                           a.cwd_environment,
+                           a.cwd_path,
+                           lower(split_part(a.session_type, '.', 2)) AS session_lifecycle,
+                           a.updated_at,
+                           agent_history_frontier(a.agent_id) AS frontier
+                    FROM agents a
+                    WHERE a.parent_agent_id IS NULL
+                )
                 SELECT cwd_environment, cwd_path, session_lifecycle,
-                       bool_or(root_agent_id = ANY(?)), bool_or(frontier_is_error), max(updated_at)
-                FROM session_catalog_view
+                       bool_or(root_agent_id = ANY(?)),
+                       bool_or(frontier = 'error'),
+                       max(updated_at),
+                       bool_or(frontier = 'await_pending')
+                FROM roots
                 GROUP BY cwd_environment, cwd_path, session_lifecycle
                 """.trimIndent(),
             ).use { statement ->
@@ -204,6 +217,7 @@ public class PostgresUnifiedSessionCatalog(
                             hasRunning = rows.getBoolean(4),
                             hasError = rows.getBoolean(5),
                             latestUpdatedAt = rows.instant(6),
+                            hasAwaitingEvent = rows.getBoolean(7),
                         )
                     }
                     groups.map { (key, partitions) ->

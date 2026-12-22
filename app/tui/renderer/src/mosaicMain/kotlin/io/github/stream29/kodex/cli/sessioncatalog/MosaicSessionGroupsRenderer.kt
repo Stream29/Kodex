@@ -131,10 +131,10 @@ private class MosaicSessionGroupsRendererImpl(
             derivedStateOf {
                 listState.layoutInfo.visibleItemsInfo.any { visible ->
                     when (val row = rows.getOrNull(visible.index)) {
-                        is SessionGroupRow.EnvironmentHeader -> row.hasRunning && !row.expanded
-                        is SessionGroupRow.TaskEnvironmentHeader -> !row.expanded && row.memberIds.any { reader.readSummary(it)?.running == true }
-                        is SessionGroupRow.Header -> row.hasRunning && !row.expanded
-                        is SessionGroupRow.Entry -> reader.readSummary(row.agentId)?.running == true
+                        is SessionGroupRow.EnvironmentHeader -> row.hasDisplayRunning && !row.expanded
+                        is SessionGroupRow.TaskEnvironmentHeader -> !row.expanded && row.memberIds.any { reader.readSummary(it)?.displayRunning == true }
+                        is SessionGroupRow.Header -> row.hasDisplayRunning && !row.expanded
+                        is SessionGroupRow.Entry -> reader.readSummary(row.agentId)?.displayRunning == true
                         else -> false
                     }
                 }
@@ -195,7 +195,7 @@ private class MosaicSessionGroupsRendererImpl(
                         }
                         is SessionGroupRow.Entry -> {
                             val summary = readSummary(row.agentId)
-                            val frame = if (summary?.running == true) runningFrame.value else RunningIndicatorFrames.first()
+                            val frame = if (summary?.displayRunning == true) runningFrame.value else RunningIndicatorFrames.first()
                             val indent = if (row.taskStatus == null) SessionGroupIndent else SessionDirectoryIndent
                             if (summary == null || width <= indent + 2) {
                                 Text("", modifier = Modifier.height(1))
@@ -249,7 +249,7 @@ private class MosaicSessionGroupsRendererImpl(
                 enabled = titleFits,
                 onClick = { onToggleEnvironment(row.environmentId) },
             ) { isFocused, hovered, pressed ->
-                val showSpinner = !row.expanded && row.hasRunning
+                val showSpinner = !row.expanded && row.hasDisplayRunning
                 val showError = !row.expanded && row.hasError
                 val errorSuffix = if (showError) " [Error]" else ""
                 val countSuffix = if (row.expanded) "" else " (${row.directoryCount})"
@@ -300,7 +300,7 @@ private class MosaicSessionGroupsRendererImpl(
                 enabled = width > 0,
                 onClick = { onToggleTaskEnvironment(row.key) },
             ) { isFocused, hovered, pressed ->
-                val showSpinner = !row.expanded && row.memberIds.any { reader.readSummary(it)?.running == true }
+                val showSpinner = !row.expanded && row.memberIds.any { reader.readSummary(it)?.displayRunning == true }
                 val showError = !row.expanded && row.memberIds.any { reader.readSummary(it)?.hasError == true }
                 val errorSuffix = if (showError) " [Error]" else ""
                 val label = (if (row.expanded) "▾ " else "▸ ") + runningIndicatorLabel(
@@ -366,7 +366,7 @@ private class MosaicSessionGroupsRendererImpl(
                 enabled = titleFits,
                 onClick = { onToggleGroup(row.key) },
             ) { isFocused, over, pressed ->
-                val showSpinner = !row.expanded && row.hasRunning
+                val showSpinner = !row.expanded && row.hasDisplayRunning
                 val showError = !row.expanded && row.hasError
                 val errorSuffix = if (showError) " [Error]" else ""
                 val title = (if (row.expanded) "▾ " else "▸ ") + runningIndicatorLabel(

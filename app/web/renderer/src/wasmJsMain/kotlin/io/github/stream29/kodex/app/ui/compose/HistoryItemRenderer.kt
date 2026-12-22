@@ -487,9 +487,9 @@ internal fun historyWaitingColor(): Color =
 
 @Composable
 internal fun historyToolColor(status: String, neutral: Color): Color = when (status) {
-    "failed", "error" -> MaterialTheme.colorScheme.error
-    "pending", "incomplete" -> historyWaitingColor()
-    "cancelled" -> MaterialTheme.colorScheme.onSurfaceVariant
+    "failed", "error", "delivery_failed" -> MaterialTheme.colorScheme.error
+    "pending", "incomplete", "timed_out", "retired" -> historyWaitingColor()
+    "cancelled", "interrupted" -> MaterialTheme.colorScheme.onSurfaceVariant
     "running", "streaming", "starting", "in_progress", "inprogress" -> MaterialTheme.colorScheme.tertiary
     else -> neutral
 }

@@ -200,9 +200,8 @@ private fun ScheduleSessionRow(
         onOpen = { actions.openSession(session.rootAgentId) }, onMenu = { menu = it },
         semantics = {
             stateDescription = listOfNotNull(
-                "Running".takeIf { summary.running == true },
+                "Running".takeIf { summary.displayRunning == true },
                 "Awaiting reply".takeIf { summary.hasPendingAsk == true },
-                "Awaiting event".takeIf { summary.awaitingEvent == true },
                 "Error".takeIf { summary.hasError == true },
                 "Offline".takeIf { offline },
             ).joinToString("; ")
@@ -213,13 +212,12 @@ private fun ScheduleSessionRow(
     ) {
         val time = summary.visibleUpdatedAt()?.let { sidebarRelativeTime(it, Clock.System.now()) }
         val count = session.scheduleCount.takeUnless { session.expanded }?.toString()
-        SidebarSessionTitle(summary.displayTitle(), summary.running == true, listOfNotNull(count, time).joinToString("  ").takeIf { it.isNotEmpty() })
+        SidebarSessionTitle(summary.displayTitle(), summary.displayRunning == true, listOfNotNull(count, time).joinToString("  ").takeIf { it.isNotEmpty() })
         SidebarSessionStatus(
             awaitingReply = summary.hasPendingAsk == true,
             archived = false,
             error = summary.hasError == true,
             offline = offline,
-            awaitingEvent = summary.awaitingEvent == true,
             modifier = Modifier.fillMaxWidth(),
             alignment = Alignment.End,
         )

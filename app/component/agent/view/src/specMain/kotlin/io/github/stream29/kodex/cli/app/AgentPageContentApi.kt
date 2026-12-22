@@ -9,10 +9,11 @@ import io.github.stream29.kodex.cli.agent.AgentIdleControl
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 
-/** History editing uses the same sync and runtime checks for every runner. */
+/** History editing uses the same sync, runtime, and parked-await checks for every runner. */
 public expect fun canEditHistory(
-    coreSync: AgentCoreSyncState, turnState: TurnState,
+    coreSync: AgentCoreSyncState, turnState: TurnState, state: AgentStateValue,
 ): Boolean
 
 /** Frozen inputs for this frame's measurement, not a retained execution or editable state owner. */

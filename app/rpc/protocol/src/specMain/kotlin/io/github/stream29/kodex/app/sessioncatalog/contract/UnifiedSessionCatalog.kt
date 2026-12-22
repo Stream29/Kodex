@@ -20,12 +20,11 @@ public enum class SessionRunnerKind {
 public enum class TaskSessionStatus {
     AwaitingReply,
     Running,
-    AwaitingEvent,
     Error,
     Idle;
 
     public companion object {
-        /** Deterministic bucket priority: AwaitingReply > Running > AwaitingEvent > Error > Idle. */
+        /** Deterministic bucket priority: AwaitingReply > Running > Error > Idle. */
         public fun fromFacts(
             hasPendingAsk: Boolean,
             running: Boolean,
@@ -33,8 +32,7 @@ public enum class TaskSessionStatus {
             hasError: Boolean,
         ): TaskSessionStatus = when {
             hasPendingAsk -> AwaitingReply
-            running -> Running
-            awaitingEvent -> AwaitingEvent
+            running || awaitingEvent -> Running
             hasError -> Error
             else -> Idle
         }
@@ -75,6 +73,7 @@ public data class UnifiedSessionGroupPartition(
     public val hasRunning: Boolean,
     public val hasError: Boolean,
     public val latestUpdatedAt: Instant?,
+    public val hasAwaitingEvent: Boolean = false,
 )
 
 /**

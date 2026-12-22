@@ -22,13 +22,12 @@ internal fun CatalogPresentation.sessionBrowserLabel(
 ): AnnotatedString {
     val badges = buildList {
         if (summary.hasPendingAsk == true) add("[Awaiting reply]")
-        if (summary.awaitingEvent == true) add("[Awaiting event]")
         if (summary.hasError == true) add("[Error]")
         completionLabel?.let { add("[$it]") }
         if (summary.archived) add("[Archived]")
         if (summary.hasSchedule) add("[Scheduled]")
     }
-    val runningPrefix = if (summary.running == true) runningFrame else ""
+    val runningPrefix = if (summary.displayRunning == true) runningFrame else ""
     val badgePrefix = if (badges.isEmpty()) "" else badges.joinToString(" ") + " "
     val label = runningPrefix + badgePrefix + title.visiblePathText()
     val envPart = if (showEnvironmentTag) " [${row.environmentLabel ?: "Unknown"}]" else ""

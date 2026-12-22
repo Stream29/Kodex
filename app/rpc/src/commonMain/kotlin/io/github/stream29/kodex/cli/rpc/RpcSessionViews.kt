@@ -20,7 +20,6 @@ import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
@@ -108,7 +107,6 @@ internal fun openHttpSessionViews(
     agent: AgentBusiness,
     client: BusinessHttpClient,
     liveErrors: SharedFlow<AgentTurnError>? = null,
-    models: StateFlow<List<ModelInfo>>,
     reportUnhandledError: (Throwable) -> Unit,
     environments: StateFlow<List<EnvironmentDescriptor>>,
     providerCatalogs: StateFlow<List<ProviderCatalogEntry>> = defaultAgentProviderCatalogState(),
@@ -116,14 +114,13 @@ internal fun openHttpSessionViews(
     reconnectNotifications: RpcReconnectNotifications = RpcReconnectNotifications(),
     catalogChanges: SharedFlow<Long>? = null,
 ): RpcSessionViews = RpcSessionViews.createHttp(
-    scope, global, agent, client, liveErrors, models, reportUnhandledError, environments, providerCatalogs, acpClients,
+    scope, global, agent, client, liveErrors, reportUnhandledError, environments, providerCatalogs, acpClients,
     reconnectNotifications, catalogChanges,
 )
 
 internal class RpcSessionViews private constructor(
     scope: CoroutineScope,
     private val backend: SessionViewsBackend,
-    private val models: StateFlow<List<ModelInfo>>,
     private val reportUnhandledError: (Throwable) -> Unit,
     private val reconnectNotifications: RpcReconnectNotifications,
     val environments: StateFlow<List<EnvironmentDescriptor>>,
@@ -142,7 +139,6 @@ internal class RpcSessionViews private constructor(
             agent: AgentBusiness,
             client: BusinessHttpClient,
             liveErrors: SharedFlow<AgentTurnError>? = null,
-            models: StateFlow<List<ModelInfo>>,
             reportUnhandledError: (Throwable) -> Unit,
             environments: StateFlow<List<EnvironmentDescriptor>>,
             providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
@@ -183,7 +179,6 @@ internal class RpcSessionViews private constructor(
                     reconnectNotifications = reconnectNotifications,
                 )
             },
-            models = models,
             reportUnhandledError = reportUnhandledError,
             reconnectNotifications = reconnectNotifications,
             environments = environments,
@@ -196,7 +191,6 @@ internal class RpcSessionViews private constructor(
             scope: CoroutineScope,
             backend: SessionViewsBackend,
             catalogChanges: SharedFlow<Long>,
-            models: StateFlow<List<ModelInfo>> = MutableStateFlow(emptyList()),
             reportUnhandledError: (Throwable) -> Unit = {},
             reconnectNotifications: RpcReconnectNotifications = RpcReconnectNotifications(),
             environments: StateFlow<List<EnvironmentDescriptor>> = MutableStateFlow(emptyList()),
@@ -205,7 +199,6 @@ internal class RpcSessionViews private constructor(
         ): RpcSessionViews = RpcSessionViews(
             scope = scope,
             backend = backend,
-            models = models,
             reportUnhandledError = reportUnhandledError,
             reconnectNotifications = reconnectNotifications,
             environments = environments,
@@ -348,7 +341,7 @@ internal class RpcSessionViews private constructor(
         owner.ensureActive()
         val tab = views.getOrPut(agentId) {
             RpcAgentTab(
-                agentId, backend, localScope, environments, models, providerCatalogs, acpClients,
+                agentId, backend, localScope, environments, providerCatalogs, acpClients,
                 reportUnhandledError, reconnectNotifications, summaries, closeOnInitialNotFound = !activate,
                 onMissing = { target, refresh ->
                     if (target.closeOnInitialNotFound) missingRestores.trySend(target)
@@ -497,7 +490,6 @@ internal class RpcAgentTab internal constructor(
     private val backend: SessionViewsBackend,
     scope: CoroutineScope,
     private val environments: StateFlow<List<EnvironmentDescriptor>>,
-    private val models: StateFlow<List<ModelInfo>>,
     private val providerCatalog: StateFlow<List<ProviderCatalogEntry>>,
     private val acpClients: StateFlow<List<AcpClientConfig>?>,
     private val reportUnhandledError: (Throwable) -> Unit,

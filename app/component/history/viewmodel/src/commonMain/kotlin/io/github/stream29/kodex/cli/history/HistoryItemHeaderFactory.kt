@@ -114,10 +114,7 @@ private fun ExpandableToolCommit.historyToolSummary(
 }
 
 private fun ExpandableToolCommit.historyToolStatus(): String = when (this) {
-    is StableAwait -> when (result) {
-        is StableAwaitEventResult.Output -> "completed"
-        is StableAwaitEventResult.Failure -> "failed"
-    }
+    is StableAwait -> result.awaitHistoryStatus()
     is StableInvalidToolCall -> "failed"
     is StableServerToolSearch -> output.status.ifBlank { "completed" }
     is StableWebSearchCall -> item.status ?: "completed"
@@ -139,6 +136,17 @@ private fun ExpandableToolCommit.historyToolStatus(): String = when (this) {
 public actual fun acpHistoryStatus(status: String, summary: String?, fallback: String): String =
     if (status == "failed" && summary?.trim()?.equals("cancelled", ignoreCase = true) == true) "cancelled"
     else status.ifBlank { fallback }
+
+public actual fun StableAwaitEventResult.awaitHistoryStatus(): String = when (this) {
+    is StableAwaitEventResult.Failure -> "failed"
+    is StableAwaitEventResult.Output -> when {
+        value.timedOut -> "timed_out"
+        value.interrupted -> "interrupted"
+        value.deliveryFailedReason != null -> "delivery_failed"
+        value.retiredReason != null -> "retired"
+        else -> "completed"
+    }
+}
 
 public actual fun acpHistoryTitle(
     title: String, kind: String?, summary: String?, rawInput: JsonElement?, locations: List<JsonElement>?,

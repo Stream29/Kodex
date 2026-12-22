@@ -38,7 +38,7 @@ public actual fun MosaicApplicationTabBar(
 ) {
     val scope = rememberCoroutineScope()
     val report by rememberUpdatedState(onOperationFailure)
-    val runningFrame = rememberRunningIndicatorFrame(tabs.state.tabs.any { readSummary(it.agentId)?.running == true })
+    val runningFrame = rememberRunningIndicatorFrame(tabs.state.tabs.any { readSummary(it.agentId)?.displayRunning == true })
     ApplicationTabBarContent(
         viewModel, navigation, tabs, rememberMosaicSessionTabBarRenderer(columns, runningFrame),
         onOperationFailure, onOpenTabMenu,
@@ -161,7 +161,7 @@ private class TabPointerInteraction {
 @Composable
 private fun terminalTabLabel(tab: SessionTabPresentation, frame: String): String {
     val summary = readSummary(tab.agentId)
-    return runningIndicatorLabel(summary?.displayTitle() ?: "Agent #${tab.agentId}", summary?.running == true, frame)
+    return runningIndicatorLabel(summary?.displayTitle() ?: "Agent #${tab.agentId}", summary?.displayRunning == true, frame)
         .ellipsizeToTerminalWidth(MaximumTabLabelColumns)
 }
 

@@ -43,6 +43,7 @@ import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.history.HistoryTextStyle as TextStyle
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventTrigger
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import kotlinx.coroutines.CancellationException
@@ -162,6 +163,9 @@ public actual fun HistoryEventContent(
         ) {
             arguments.timeoutSeconds?.let { RecordedField("timeout", "$it seconds") }
             if (arguments.events.isNotEmpty()) RecordedField("events", arguments.events.joinToString("\n") { it.description() })
+            arguments.eventIds?.takeIf(List<String>::isNotEmpty)?.let {
+                RecordedField("event_ids", it.joinToString("\n"))
+            }
             timeoutAt?.let { RecordedField("deadline", it.formatHistoryTimestamp()) }
         }
 
@@ -413,16 +417,43 @@ private fun StableAwait.renderAwaitEvent() {
     BuiltInToolEvent(
         summary = arguments.displayMessage,
         firstLine = "await_event",
-        status = when (result) {
-            is StableAwaitEventResult.Output -> ""
-            is StableAwaitEventResult.Failure -> "failed"
-        },
+        status = result.awaitHistoryStatus().historyToolDisplayStatus(),
         expansionKey = callId,
     ) {
         arguments.timeoutSeconds?.let { RecordedField("timeout", "$it seconds") }
         if (arguments.events.isNotEmpty()) RecordedField("events", arguments.events.joinToString("\n") { it.description() })
+        val eventIds = arguments.eventIds?.takeIf(List<String>::isNotEmpty)
+            ?: (result as? StableAwaitEventResult.Output)?.value?.eventIds?.takeIf(List<String>::isNotEmpty)
+        eventIds?.let { RecordedField("event_ids", it.joinToString("\n")) }
         when (val outcome = result) {
-            is StableAwaitEventResult.Output -> RecordedField("timestamp", outcome.value.timestamp.toString())
+            is StableAwaitEventResult.Output -> {
+                val value = outcome.value
+                val deliveryFailedReason = value.deliveryFailedReason
+                val retiredReason = value.retiredReason
+                val eventId = value.eventId
+                when {
+                    value.timedOut -> RecordedField("outcome", "timed_out")
+                    value.interrupted -> RecordedField("outcome", "interrupted")
+                    deliveryFailedReason != null -> {
+                        RecordedErrorField("outcome", "delivery_failed")
+                        deliveryFailedReason.takeIf(String::isNotBlank)?.let { RecordedErrorField("reason", it) }
+                    }
+                    retiredReason != null -> {
+                        RecordedField("outcome", "retired")
+                        eventId?.takeIf(String::isNotBlank)?.let { RecordedField("event_id", it) }
+                        retiredReason.takeIf(String::isNotBlank)?.let { RecordedField("reason", it) }
+                    }
+                    !eventId.isNullOrBlank() -> {
+                        RecordedField("outcome", "occurred")
+                        RecordedField("event_id", eventId)
+                        value.occurredAt?.let { RecordedField("occurred_at", it.toString()) }
+                    }
+                    value.triggered.isNotEmpty() -> {
+                        RecordedField("triggered", value.triggered.joinToString("\n") { it.description() })
+                    }
+                }
+                RecordedField("timestamp", value.timestamp.toString())
+            }
             is StableAwaitEventResult.Failure -> RecordedErrorField("error", outcome.message)
         }
     }
@@ -573,6 +604,19 @@ internal fun AwaitEventInput.description(): String = when (this) {
     is AwaitEventInput.TerminalExited -> "Terminal ${terminalId?.value ?: "legacy session $sessionId"} exits"
     is AwaitEventInput.AgentStopped -> "Agent #$agentId stops"
     is AwaitEventInput.Timeout -> "Timeout after $durationMillis ms"
+}
+
+private fun AwaitEventTrigger.description(): String = when (this) {
+    is AwaitEventTrigger.TerminalExited -> {
+        val outcome = when (status) {
+            AwaitEventTrigger.TerminalExited.Status.Exited ->
+                exitCode?.let { "exited (exit $it)" } ?: "exited"
+            AwaitEventTrigger.TerminalExited.Status.Disconnected ->
+                exitCode?.let { "disconnected (exit $it)" } ?: "disconnected"
+        }
+        "Terminal ${terminalId.value} $outcome"
+    }
+    is AwaitEventTrigger.AgentStopped -> "Agent #$agentId stopped"
 }
 
 private fun StableReadMediaResult.status(): String = when (this) {

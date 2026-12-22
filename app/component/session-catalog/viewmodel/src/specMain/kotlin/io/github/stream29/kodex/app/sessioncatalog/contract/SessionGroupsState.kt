@@ -13,8 +13,8 @@ public typealias SessionGroupKey = Key
 public inline val UnifiedSessionGroupSummary.key: SessionGroupKey
     get() = SessionGroupKey(environmentId, cwd)
 
-public val UnifiedSessionGroupSummary.hasRunning: Boolean
-    get() = partitions.values.any { it.hasRunning }
+public val UnifiedSessionGroupSummary.hasDisplayRunning: Boolean
+    get() = partitions.values.any { it.hasRunning || it.hasAwaitingEvent }
 
 public val UnifiedSessionGroupSummary.hasError: Boolean
     get() = partitions.values.any { it.hasError }
@@ -132,7 +132,6 @@ public val TaskSessionStatus.displayTitle: String
     get() = when (this) {
         TaskSessionStatus.AwaitingReply -> "Awaiting reply"
         TaskSessionStatus.Running -> "Running"
-        TaskSessionStatus.AwaitingEvent -> "Awaiting event"
         TaskSessionStatus.Error -> "Error"
         TaskSessionStatus.Idle -> "Idle"
     }
@@ -144,7 +143,7 @@ public data class TaskSessionGroup(
     public val title: String get() = status.displayTitle
 }
 
-/** Null groups means loading; otherwise all five groups are present in priority order. */
+/** Null groups means loading; otherwise all four groups are present in priority order. */
 public data class TasksCatalogState(
     public val groups: List<TaskSessionGroup>? = null,
     public val showArchived: Boolean = false,

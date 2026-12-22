@@ -22,7 +22,6 @@ internal fun DefaultNewSessionViewModelFactory(
             arguments.initialEnvironmentId,
         )
     },
-    models = global.models,
     sessions = sessions,
     scope = scope,
     acpClients = acpClients,

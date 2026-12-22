@@ -18,7 +18,12 @@ public actual fun CatalogReadQuery.project(entries: List<UnifiedSessionEntry>): 
     }
     val groups = byKey.map { (key, rows) ->
         val partitions = rows.groupBy { it.lifecycle.kind }.mapValues { (_, part) ->
-            UnifiedSessionGroupPartition(part.any { it.running }, part.any { it.hasError }, part.first().updatedAt)
+            UnifiedSessionGroupPartition(
+                hasRunning = part.any { it.running },
+                hasError = part.any { it.hasError },
+                latestUpdatedAt = part.first().updatedAt,
+                hasAwaitingEvent = part.any { it.awaitingEvent },
+            )
         }
         UnifiedSessionGroupSummary(key.environmentId, key.cwd, partitions)
     }.sortedWith(

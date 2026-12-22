@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogState
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
+import io.github.stream29.kodex.app.ui.TextInputCursorState
 import io.github.stream29.kodex.app.ui.UiEditor
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.settings.SubmitKey
@@ -17,13 +18,12 @@ import kotlinx.datetime.TimeZone
 
 @Composable
 public actual fun ScheduleMessageInput(message: String, enabled: Boolean, onChange: (String) -> Unit) {
-    var cursor by remember { mutableIntStateOf(message.length) }
+    val cursorState = remember { TextInputCursorState(message) }
     UiEditor(
         text = message,
-        cursorOffset = cursor.coerceIn(0, message.length),
+        cursorOffset = cursorState.project(message, enabled),
         onChange = { text, offset ->
-            cursor = offset
-            onChange(text)
+            if (cursorState.observe(text, offset)) onChange(text)
             null
         },
         onSubmit = { _, _ -> },
@@ -46,14 +46,14 @@ public actual fun scheduleSessionMenu(
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ): ScheduleSessionMenu {
-    val canDelete = summary.running == false && deleteEnabled
+    val canDelete = summary.displayRunning == false && deleteEnabled
     return ScheduleSessionMenu(
         lines = buildList {
             add(summary.displayTitle())
             add("Session #${session.rootAgentId.value}")
             val status = buildList {
                 add("Scheduled")
-                if (summary.running == true) add("Running")
+                if (summary.displayRunning == true) add("Running")
                 if (summary.hasPendingAsk == true) add("Awaiting reply")
                 if (summary.awaitingEvent == true) add("Awaiting event")
                 if (summary.hasError == true) add("Error")

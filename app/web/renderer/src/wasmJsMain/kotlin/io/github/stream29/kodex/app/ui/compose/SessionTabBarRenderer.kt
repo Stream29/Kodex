@@ -220,7 +220,7 @@ private class ComposeSessionTabBarRenderer(
     ) {
         val summary = readSummary(tab.agentId)
         val label = summary?.displayTitle() ?: "Agent #${tab.agentId}"
-        val running = summary?.running == true
+        val running = summary?.displayRunning == true
         val origin = remember(tab.identity) { ComposeMenuOrigin() }
         val focus = remember(origin) { FocusRequester() }
         val coordinatesRef = remember(origin) { object { var value: LayoutCoordinates? = null } }
@@ -294,7 +294,7 @@ private class ComposeSessionTabBarRenderer(
                         this[SemanticsProperties.ContentDescription] = listOf(label, "Session tab: ${tab.identity.value}")
                         role = Role.Tab
                         this.selected = selected
-                        stateDescription = when (summary?.running) { true -> "Running"; false -> "Idle"; null -> "Unknown" }
+                        stateDescription = when (summary?.displayRunning) { true -> "Running"; false -> "Idle"; null -> "Unknown" }
                     },
             ) {
                 if (running) {

@@ -34,7 +34,7 @@ internal fun TerminalTitleEffect(
     tabs: List<AgentTabViewModel>,
     write: (String) -> Unit = { sequence -> print(sequence) },
 ) {
-    val title = terminalTitleText(tabs.size, tabs.count { readSummary(it.agentId)?.running == true })
+    val title = terminalTitleText(tabs.size, tabs.count { readSummary(it.agentId)?.displayRunning == true })
     val currentWrite = rememberUpdatedState(write)
     DisposableEffect(title) {
         writeTerminalTitle(title, currentWrite.value)
