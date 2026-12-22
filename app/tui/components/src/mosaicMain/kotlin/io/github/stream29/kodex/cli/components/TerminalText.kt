@@ -67,9 +67,9 @@ private fun String.appendWrappedToTerminalWidth(
 public actual fun String.ellipsizeToTerminalWidth(maximumWidth: Int): String {
     if (terminalCellWidth() <= maximumWidth) return this
     val suffix = "..."
-    return if (maximumWidth <= suffix.terminalCellWidth()) {
+    return if (maximumWidth <= suffix.length) {
         takeFirstFittingTerminalWidth(maximumWidth)
     } else {
-        takeFirstFittingTerminalWidth(maximumWidth - suffix.terminalCellWidth()) + suffix
+        takeFirstFittingTerminalWidth(maximumWidth - suffix.length) + suffix
     }
 }

@@ -26,6 +26,7 @@ import com.jakewharton.mosaic.text.buildAnnotatedString
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
 import io.github.stream29.kodex.app.ui.collapseSingleLineBreaks
+import io.github.stream29.kodex.utils.terminaltext.TerminalCellSegment
 import io.github.stream29.kodex.utils.terminaltext.takeFirstFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.takeLastFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellSegments
@@ -82,12 +83,7 @@ public actual class TextInputLayout private constructor(
 
     internal fun sourceOffsetAtContentColumn(row: Int, contentColumn: Int): Int {
         val line = visualLines[row.coerceIn(0, visualLines.lastIndex)]
-        if (contentColumn <= 0) return line.sourceStart
-        line.segments.forEach { segment ->
-            if (segment.cellEnd > contentColumn) return segment.sourceStart
-            if (segment.cellEnd == contentColumn) return segment.sourceEnd
-        }
-        return line.sourceEnd
+        return line.sourceOffsetAtContentColumn(contentColumn)
     }
 
     public actual companion object {
@@ -121,9 +117,11 @@ public actual class TextInputLayout private constructor(
             }.coerceAtLeast(0)
             val cursorLine = visualLines[cursorRow]
             val cursorInLine = safeOffset.coerceIn(cursorLine.sourceStart, cursorLine.sourceEnd)
-            val cursorContentColumn = value.text
-                .substring(cursorLine.sourceStart, cursorInLine)
-                .terminalCellWidth()
+            val cursorContentColumn = if (cursorInLine == cursorLine.sourceEnd) {
+                cursorLine.contentWidth
+            } else {
+                value.text.substring(cursorLine.sourceStart, cursorInLine).terminalCellWidth()
+            }
             val cursorColumn = (cursorLine.prefixWidth + cursorContentColumn).coerceIn(0, safeWidth - 1)
             return TextInputLayout(
                 visualLines = visualLines,
@@ -337,35 +335,48 @@ private data class HardLine(
 )
 
 @Immutable
-private data class VisualSegment(
-    val sourceStart: Int,
-    val sourceEnd: Int,
-    val cellStart: Int,
-    val cellEnd: Int,
-)
-
-@Immutable
-private data class VisualLine(
+private class VisualLine(
     val prefix: String,
-    val content: String,
-    val sourceStart: Int,
-    val sourceEnd: Int,
-    val segments: List<VisualSegment>,
-    val contentWidth: Int,
-    val availableWidth: Int,
+    private val sourceBase: Int,
+    val content: String = "",
+    private val segments: List<TerminalCellSegment> = emptyList(),
+    private val segmentStart: Int = 0,
+    private val segmentEnd: Int = segments.size,
+    val contentWidth: Int = 0,
 ) {
+    // Soft rows share hard-line offsets; clipped rows are relative to the visible text.
+    val sourceStart: Int
+        get() = if (segmentStart == segmentEnd) sourceBase else sourceBase + segments[segmentStart].sourceStart
+
+    val sourceEnd: Int
+        get() = if (segmentStart == segmentEnd) sourceBase else sourceBase + segments[segmentEnd - 1].sourceEnd
+
     val prefixWidth: Int
         get() = prefix.terminalCellWidth()
 
     fun sourceOffsetAt(column: Int): Int {
         val contentColumn = column - prefixWidth
         if (contentColumn <= 0) return sourceStart
-        segments.forEach { segment ->
-            if (segment.cellEnd <= contentColumn) return@forEach
-            val width = segment.cellEnd - segment.cellStart
-            if (width <= 0) return@forEach
-            val distance = contentColumn - segment.cellStart
-            return if (distance * 2 < width) segment.sourceStart else segment.sourceEnd
+        var cellEnd = 0
+        for (index in segmentStart until segmentEnd) {
+            val segment = segments[index]
+            val cellStart = cellEnd
+            cellEnd += segment.cellWidth
+            if (segment.cellWidth <= 0 || cellEnd <= contentColumn) continue
+            val distance = contentColumn - cellStart
+            return sourceBase + if (distance * 2 < segment.cellWidth) segment.sourceStart else segment.sourceEnd
+        }
+        return sourceEnd
+    }
+
+    fun sourceOffsetAtContentColumn(contentColumn: Int): Int {
+        if (contentColumn <= 0) return sourceStart
+        var cellEnd = 0
+        for (index in segmentStart until segmentEnd) {
+            val segment = segments[index]
+            cellEnd += segment.cellWidth
+            if (cellEnd > contentColumn) return sourceBase + segment.sourceStart
+            if (cellEnd == contentColumn) return sourceBase + segment.sourceEnd
         }
         return sourceEnd
     }
@@ -399,12 +410,14 @@ private fun clippedHardLines(
                 .takeFirstFittingTerminalWidth(available)
                 .length
         }
-        visualLine(
-            text = text,
+        val content = text.substring(visibleStart, visibleEnd)
+        val segments = content.terminalCellSegments()
+        VisualLine(
             prefix = prefix,
-            sourceStart = visibleStart,
-            sourceEnd = visibleEnd,
-            availableWidth = available,
+            sourceBase = visibleStart,
+            content = content,
+            segments = segments,
+            contentWidth = segments.sumOf { it.cellWidth },
         )
     }
 }
@@ -423,15 +436,7 @@ private fun softWrappedLines(
                 width = width,
                 firstContentWidth = 1,
             )
-            add(
-                visualLine(
-                    text = text,
-                    prefix = prefix,
-                    sourceStart = hardLine.sourceStart,
-                    sourceEnd = hardLine.sourceEnd,
-                    availableWidth = (width - prefix.terminalCellWidth()).coerceAtLeast(0),
-                ),
-            )
+            add(VisualLine(prefix = prefix, sourceBase = hardLine.sourceStart))
             return@forEachIndexed
         }
 
@@ -456,72 +461,39 @@ private fun softWrappedLines(
                 segmentIndex++
                 if (wouldOverflow) break
             }
-            val sourceStart = hardLine.sourceStart + segments[rowStartIndex].sourceStart
-            val sourceEnd = hardLine.sourceStart + segments[segmentIndex - 1].sourceEnd
+            val content = if (rowStartIndex == 0 && segmentIndex == segments.size) {
+                hardContent
+            } else {
+                hardContent.substring(firstSegment.sourceStart, segments[segmentIndex - 1].sourceEnd)
+            }
             add(
-                visualLine(
-                    text = text,
+                VisualLine(
                     prefix = prefix,
-                    sourceStart = sourceStart,
-                    sourceEnd = sourceEnd,
-                    availableWidth = available,
+                    sourceBase = hardLine.sourceStart,
+                    content = content,
+                    segments = segments,
+                    segmentStart = rowStartIndex,
+                    segmentEnd = segmentIndex,
+                    contentWidth = contentWidth,
                 ),
             )
-        }
 
-        val last = last()
-        if (
-            hardLineIndex == hardLines.lastIndex &&
-            last.sourceStart < last.sourceEnd &&
-            last.contentWidth > 0 &&
-            last.contentWidth >= last.availableWidth
-        ) {
-            val prefix = fittingPrefix(
-                requested = continuationLinePrefix,
-                width = width,
-                firstContentWidth = 1,
-            )
-            add(
-                visualLine(
-                    text = text,
-                    prefix = prefix,
-                    sourceStart = hardLine.sourceEnd,
-                    sourceEnd = hardLine.sourceEnd,
-                    availableWidth = (width - prefix.terminalCellWidth()).coerceAtLeast(0),
-                ),
-            )
+            if (
+                hardLineIndex == hardLines.lastIndex &&
+                segmentIndex == segments.size &&
+                content.isNotEmpty() &&
+                contentWidth > 0 &&
+                contentWidth >= available
+            ) {
+                val cursorPrefix = fittingPrefix(
+                    requested = continuationLinePrefix,
+                    width = width,
+                    firstContentWidth = 1,
+                )
+                add(VisualLine(prefix = cursorPrefix, sourceBase = hardLine.sourceEnd))
+            }
         }
     }
-}
-
-private fun visualLine(
-    text: String,
-    prefix: String,
-    sourceStart: Int,
-    sourceEnd: Int,
-    availableWidth: Int,
-): VisualLine {
-    val content = text.substring(sourceStart, sourceEnd)
-    var cellOffset = 0
-    val segments = content.terminalCellSegments().map { segment ->
-        val start = cellOffset
-        cellOffset += segment.cellWidth
-        VisualSegment(
-            sourceStart = sourceStart + segment.sourceStart,
-            sourceEnd = sourceStart + segment.sourceEnd,
-            cellStart = start,
-            cellEnd = cellOffset,
-        )
-    }
-    return VisualLine(
-        prefix = prefix,
-        content = content,
-        sourceStart = sourceStart,
-        sourceEnd = sourceEnd,
-        segments = segments,
-        contentWidth = cellOffset,
-        availableWidth = availableWidth,
-    )
 }
 
 private fun fittingPrefix(requested: String, width: Int, firstContentWidth: Int): String {
