@@ -211,23 +211,24 @@ internal class RetainedStdoutBytes(
         }
         if (length == 0) return
 
-        totalByteCount = totalByteCount.saturatingPlus(length.toULong())
         val remainingHead = headByteBudget - headSize
         val headLength = minOf(remainingHead, length).coerceAtLeast(0)
         if (headLength > 0) {
-            ensureHeadCapacity(headSize + headLength)
+            headBuffer = headBuffer.growIfNeeded(headSize + headLength, headByteBudget)
             bytes.copyInto(
                 destination = headBuffer,
                 destinationOffset = headSize,
                 startIndex = offset,
                 endIndex = offset + headLength,
             )
-            headSize += headLength
         }
         val tailLength = length - headLength
         if (tailLength > 0) {
             tailRing.append(bytes, offset = offset + headLength, length = tailLength)
         }
+        // A failed tail allocation must leave the new head bytes outside the readable range.
+        headSize += headLength
+        totalByteCount = totalByteCount.saturatingPlus(length.toULong())
     }
 
     fun read(offset: ULong, limit: UInt): StdoutSlice {
@@ -321,21 +322,17 @@ internal class RetainedStdoutBytes(
             totalByteCount = total,
         )
     }
+}
 
-    private fun ensureHeadCapacity(required: Int) {
-        if (headBuffer.size >= required) return
-        val newCapacity = maxOf(
-            required,
-            minOf(headByteBudget, maxOf(256, headBuffer.size * 2)),
-        )
-        headBuffer = headBuffer.copyOf(newCapacity)
-    }
+private fun ByteArray.growIfNeeded(required: Int, budget: Int): ByteArray {
+    if (size >= required) return this
+    return copyOf(maxOf(required, minOf(budget, maxOf(256, size * 2))))
 }
 
 private class RingBytes(
     private val capacity: Int,
 ) {
-    private val buffer: ByteArray = if (capacity > 0) ByteArray(capacity) else EmptyByteArray
+    private var buffer: ByteArray = EmptyByteArray
     private var start: Int = 0
     var size: Int = 0
         private set
@@ -345,6 +342,7 @@ private class RingBytes(
         val end = offset + length
 
         if (length >= capacity) {
+            if (buffer.size < capacity) buffer = ByteArray(capacity)
             bytes.copyInto(
                 destination = buffer,
                 destinationOffset = 0,
@@ -356,8 +354,11 @@ private class RingBytes(
             return
         }
 
-        if (size + length > capacity) {
-            val dropped = (size + length) - capacity
+        // Until the first eviction the retained bytes are contiguous at index zero.
+        val combined = size + length
+        buffer = buffer.growIfNeeded(minOf(capacity, combined), capacity)
+        if (combined > capacity) {
+            val dropped = combined - capacity
             start = (start + dropped) % capacity
             size -= dropped
         }
