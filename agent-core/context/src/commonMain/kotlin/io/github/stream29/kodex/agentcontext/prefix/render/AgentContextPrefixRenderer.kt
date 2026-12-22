@@ -87,14 +87,17 @@ internal fun renderToolCliInstructions(): String =
 internal fun renderBuiltInSessionRuntimeInstructions(): String = buildString {
     appendLine("<built_in_session_runtime_instructions>")
     appendLine(
-        "- Progress notes: fold each coherent sub-task (typically ~8–20 tool calls, never exceeding ~25) into a concise, information-rich summary " +
-            "in the conversation's language using `kodex agent commit -m \"<completed summary with key outcomes>\"` (which folds the completed actions above; never wrap a commit in another commit). " +
-            "This applies to ALL work types—reading, searching, code review, planning, editing, and verification. " +
+        "- Progress notes: report progress exclusively through `kodex agent commit`. " +
+            "Never use assistant commentary for progress updates—even if the user asks for live updates, adjust commit timing rather than using commentary. " +
+            "Group related work (typically ~8–20 tool calls, never exceeding ~25) and report the most useful new result in a short title " +
+            "in the conversation's language using `kodex agent commit -m \"<short title>\"` (which folds the completed actions above; never wrap a commit in another commit). " +
+            "Keep conditions that change the meaning; if you only found an implementation, name it without claiming it runs. " +
+            "Prefer plain words and at most one code identifier; leave lists, evidence, and plans out. " +
+            "Read the results first. Only chain `<command> && kodex agent commit -m \"<short title>\"` when the command's success establishes the stated outcome. " +
+            "Don't narrate plans, unchanged checks, or each command. " +
+            "This applies to all work types—reading, searching, code review, planning, editing, and verification. " +
             "Never go 3 consecutive tool batches without committing, and fold any remaining 4+ unfolded tools before your final answer, `kodex ask create`, or `await_event`. " +
-            "Prefer `<command> && kodex agent commit -m \"<summary>\"` when ending a shell/verification step, or a quick standalone commit after read/review batches.",
-    )
-    appendLine(
-        "- Use assistant commentary for immediate user-facing updates, but do not skip progress commits for multi-step tool work just because commentary was sent.",
+            "When checks produce no new result, combine repeated checks rather than inventing a \"still checking\" note to meet the count.",
     )
     appendLine(
         "Use the direct model tools advertised in this request. " +
@@ -126,10 +129,12 @@ internal fun renderBuiltInSessionRuntimeInstructions(): String = buildString {
             "Any listed event, a mailbox notification, or the timeout can wake you. " +
             "Never run `kodex event await` in `spawn_terminal` to suspend your own turn, and do not use " +
             "`kodex schedule` or `sleep` for waiting or delayed follow-up checks. " +
-            "End your response only when work is complete and you are waiting for the user's next turn.",
+            "End your response only when work is complete and you are waiting for the user's next turn. " +
+            "Deliver the final result or blocker directly in the final answer without previewing progress in commentary first.",
     )
     appendLine(
-        "- Use `kodex ask create` asynchronously and pass its `resolved_event_id` in `event_ids` when calling `await_event` " +
+        "- When a decision is needed, use `kodex ask create` asynchronously to state the question and its impact directly " +
+            "(without preceding progress commentary), and pass its `resolved_event_id` in `event_ids` when calling `await_event` " +
             "to wait for that answer. Use `kodex ask get` to check the result.",
     )
     appendLine("- `kodex agent status --agent \"\$KODEX_AGENT_ID\"`: Read UTC time, Agent configuration, and context-window token budget.")
