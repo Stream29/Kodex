@@ -88,6 +88,10 @@ public class PostgresUnifiedSessionCatalog(
     private val mutableChangesNonce = MutableStateFlow(0L)
     public val changesNonce: StateFlow<Long> = mutableChangesNonce.asStateFlow()
 
+    public fun bumpChangesNonce() {
+        mutableChangesNonce.update { it + 1L }
+    }
+
     private val wakeCollectorJob: Job? = if (scope != null && catalogWakeups != null) {
         val signals = Channel<Unit>(Channel.CONFLATED)
         scope.launch(CoroutineName("cloud-catalog-wakeups")) {

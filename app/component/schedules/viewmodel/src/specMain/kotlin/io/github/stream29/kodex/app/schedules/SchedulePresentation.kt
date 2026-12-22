@@ -21,7 +21,6 @@ public data class ScheduleEditDraft(
 }
 
 public expect fun ScheduleEditDraft.Companion.from(record: ScheduleItem): ScheduleEditDraft
-public expect fun ScheduleEditDraft.validationError(): String?
 /** @throws IllegalArgumentException for blank text or an invalid trigger. */
 public expect fun ScheduleEditDraft.changesFrom(record: ScheduleItem): ScheduleEditChanges
 

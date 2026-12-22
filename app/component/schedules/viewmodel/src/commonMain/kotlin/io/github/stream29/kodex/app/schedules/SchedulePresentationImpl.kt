@@ -17,14 +17,6 @@ public actual fun ScheduleEditDraft.Companion.from(record: ScheduleItem): Schedu
     cron = record.cron.orEmpty(),
 )
 
-public actual fun ScheduleEditDraft.validationError(): String? =
-    try {
-        validateAndParseTrigger()
-        null
-    } catch (failure: IllegalArgumentException) {
-        failure.message ?: "Invalid schedule trigger."
-    }
-
 public actual fun ScheduleEditDraft.changesFrom(record: ScheduleItem): ScheduleEditChanges {
     val trigger = validateAndParseTrigger().takeUnless {
         when (it) {

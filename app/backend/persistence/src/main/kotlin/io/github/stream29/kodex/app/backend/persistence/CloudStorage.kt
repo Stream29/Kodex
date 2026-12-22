@@ -50,6 +50,7 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -84,7 +85,7 @@ public suspend fun openCloudStorage(
     val dispatcher = database.ioDispatcher
     val listenHub = PostgresListenHub(database = database, scope = persistenceScope)
     val refresh = SessionGroupNonces(redis)
-    lateinit var schedules: PostgresScheduleStore
+    lateinit var catalog: PostgresUnifiedSessionCatalog
     val sessions = try {
         persistenceScope.PostgresKodexSessionRepository(
             database = database,
@@ -94,9 +95,10 @@ public suspend fun openCloudStorage(
             acpBridgeRegistry = acpBridges,
             streamPublisher = streamPublisher,
             executionReconfigureHooks = executionReconfigureHooks,
+            publishCatalogOnDelete = false,
             onDeleteInTransaction = { tx, _ ->
-                schedules.notifyChangesInTransaction(tx)
-                suspend { schedules.bumpChangesNonce() }
+                tx.pgNotifyChannel(sessionCatalogChannel(database.config.schema))
+                suspend { catalog.bumpChangesNonce() }
             },
             onTreeDeleted = { agentIds ->
                 for (agentId in agentIds) {
@@ -119,8 +121,8 @@ public suspend fun openCloudStorage(
         closeBackendResources(failure, { listenHub.closeAndJoin() }, { persistenceScope.cancelAndJoin() })
         throw failure
     }
-    try {
-        schedules = PostgresScheduleStore(
+    val schedules = try {
+        PostgresScheduleStore(
             scope = persistenceScope,
             database = database,
             dispatcher = dispatcher,
@@ -128,26 +130,36 @@ public suspend fun openCloudStorage(
                 persistenceScope.ensureActive()
                 checkAdmission()
             },
-            scheduleWakeups = listenHub.scheduleWakeups,
+            scheduleWakeups = merge(listenHub.scheduleWakeups, listenHub.schedulerDeadLetters),
         )
     } catch (failure: Throwable) {
         closeBackendResources(failure, { sessions.closeAndJoin() }, { listenHub.closeAndJoin() }, { persistenceScope.cancelAndJoin() })
         throw failure
     }
-    val catalog = PostgresUnifiedSessionCatalog(
-        database = database,
-        dispatcher = dispatcher,
-        sessions = sessions,
-        environments = environments,
-        scope = persistenceScope,
-        catalogWakeups = listenHub.catalogWakeups,
-    )
+    try {
+        catalog = PostgresUnifiedSessionCatalog(
+            database = database,
+            dispatcher = dispatcher,
+            sessions = sessions,
+            environments = environments,
+            scope = persistenceScope,
+            catalogWakeups = listenHub.catalogWakeups,
+        )
+    } catch (failure: Throwable) {
+        closeBackendResources(
+            failure,
+            { schedules.closeAndJoin() },
+            { sessions.closeAndJoin() },
+            { listenHub.closeAndJoin() },
+            { persistenceScope.cancelAndJoin() },
+        )
+        throw failure
+    }
 
     val scheduleService = ScheduleService(
         store = schedules,
         targetGuard = PostgresScheduleTargetGuard(database, dispatcher, checkAdmission),
         wakeup = PostgresScheduleWakeupPort(database),
-        catalogRefresh = refresh,
         managedCatalog = object : ManagedScheduleCatalogPort {
             override suspend fun listAll(): List<ManagedScheduleEntry> = catalog.managedSchedules()
             override suspend fun listSummaries(): List<ScheduleSummary> = catalog.scheduleSummaries()

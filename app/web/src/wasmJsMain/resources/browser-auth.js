@@ -152,10 +152,22 @@ let wasmPreloaded = false;
 let swRegistrationPromise = null;
 let swWarmPromise = null;
 let mermaidLoad = null;
-let swClientRegistered = false;
+let swRegisteredController = null;
 let recoveredFromRecoveryUrl = false;
 const submittedFontBuffers = new Map(); // canonicalUrl -> ArrayBuffer
 const repairedAssetUrls = new Set(); // bounded 1 active repair per key per document
+
+function recoveryBootPending() {
+    return isRecoveringEntry && !recoveredFromRecoveryUrl;
+}
+
+function isRecoveryQueryPresent() {
+    try {
+        return new URL(location.href).searchParams.get("kodex-recover") === "1";
+    } catch {
+        return false;
+    }
+}
 
 // Session authorization & ownership state (d, e, r, v): invalidated on generation change, logout, or pagehide.
 let authGeneration = 0;
@@ -198,16 +210,28 @@ let recoverySaveState = "idle"; // "idle" | "saving" | "saved" | "unconfirmed" |
 
 let updateCheck = null;
 let developmentProtocol = null;
-let manualReloadInFlight = null;
+let workspaceUpgradeRequired = false;
+let deferredSaveFailureTargetKey = null;
+let navFallbackTimer = null;
+let navFrozeAppInert = false;
+let navDispatched = false;
 let pageHidden = false;
 let signingOut = false;
 const autoReloadKey = `kodex:web:auto-reload:${base.pathname}`;
 const autoReloadAttemptTtlMs = 600_000;
 const updateWindowMs = 120_000;
 const updateExpiredCooldownMs = 30_000;
+const swSchemaPingTimeoutMs = 500;
 const prepareUpdateTimeoutMs = 12_000;
 const revalidateReleaseTimeoutMs = 1_500;
 const manualRevalidateTimeoutMs = 1_000;
+const navFallbackTimeoutMs = 4_500;
+const defaultUpdateBannerMessage =
+    "A Kodex Web update is available. Save your work, then reload when ready.";
+const draftRiskUpdateBannerMessage =
+    "Drafts may not be saved. Check your work before reloading.";
+const reloadTimeoutUpdateBannerMessage =
+    "Reload did not complete. Click Reload to try again.";
 
 class DisplayError extends Error {
     constructor(message, {
@@ -355,6 +379,7 @@ async function readAuthJson(response, sampleProxy = false) {
 
 function postSwMessageWithReply(target, message, timeoutMs = 2_000, signal) {
     if (!target || typeof target.postMessage !== "function") return Promise.resolve(null);
+    if (signal?.aborted) return Promise.resolve(null);
     if (typeof globalThis.MessageChannel !== "function") {
         try {
             target.postMessage(message);
@@ -388,7 +413,7 @@ function postSwMessageWithReply(target, message, timeoutMs = 2_000, signal) {
 }
 
 function ensureSwRegistration() {
-    if (!canUseShellSw() || hasDeviceParam || deviceCode) return null;
+    if (!canUseShellSw() || hasDeviceParam || deviceCode || isRecoveryQueryPresent()) return null;
     swRegistrationPromise ??= navigator.serviceWorker
         .register(swScriptUrl, { scope: base.href, updateViaCache: "none" })
         .catch(() => {
@@ -399,17 +424,26 @@ function ensureSwRegistration() {
 }
 
 function registerClientReleaseWithSw() {
-    if (swClientRegistered || !isProductionManifest || !isControlledByOwnScope()) return;
-    swClientRegistered = true;
+    if (!isProductionManifest || !isControlledByOwnScope()) return;
+    const controller = navigator.serviceWorker.controller;
+    if (swRegisteredController === controller) return;
+    swRegisteredController = controller;
     try {
-        navigator.serviceWorker.controller.postMessage({
+        controller.postMessage({
             type: "register-client-release",
             release: docRelease,
         });
     } catch {
-        swClientRegistered = false;
+        if (swRegisteredController === controller) swRegisteredController = null;
     }
 }
+
+navigator?.serviceWorker?.addEventListener?.("controllerchange", () => {
+    swRegisteredController = null;
+    if (isProductionManifest && !hasDeviceParam && !deviceCode) {
+        registerClientReleaseWithSw();
+    }
+});
 
 navigator?.serviceWorker?.addEventListener?.("message", (event) => {
     if (event?.data?.type === "query-active-release" && isProductionManifest) {
@@ -431,7 +465,7 @@ function collectSubmittedFontBuffersObject() {
 }
 
 function schedulePostAuthWarmUp(forceUpdate = false) {
-    if (!canUseShellSw() || hasDeviceParam || deviceCode) return;
+    if (!canUseShellSw() || hasDeviceParam || deviceCode || isRecoveryQueryPresent()) return;
     if (swWarmPromise && !forceUpdate) return swWarmPromise;
     const regPromise = ensureSwRegistration();
     swWarmPromise = (async () => {
@@ -448,7 +482,7 @@ function schedulePostAuthWarmUp(forceUpdate = false) {
                 type: "warm-release",
                 release: docRelease,
                 protocol: docProtocol,
-                firstVisitUncontrolled: !initiallyControlled && !recoveredFromRecoveryUrl,
+                firstVisitUncontrolled: !initiallyControlled && !isRecoveringEntry,
                 fontBuffers: donatedBuffers,
             }, 15_000);
             if (reply?.ok && donatedBuffers) {
@@ -466,7 +500,7 @@ function schedulePostAuthWarmUp(forceUpdate = false) {
 
 function submitStartupFontBuffer(pathOrUrl, buffer) {
     if (!isProductionManifest || !(buffer instanceof ArrayBuffer)) return false;
-    if (initiallyControlled || recoveredFromRecoveryUrl || !canUseShellSw()) return false;
+    if (initiallyControlled || isRecoveringEntry || !canUseShellSw()) return false;
     const canonicalUrl = resolveCanonicalAssetUrl(pathOrUrl);
     if (!canonicalUrl) return false;
     const asset = [...shellManifest.assetsByPath.values()].find(
@@ -536,7 +570,7 @@ function onFontLoadFailed() {
 function startHotSpeculation(gen) {
     cancelSpeculativeFonts();
     // Strict synchronous gate: controlled by our exact SW scope + zero query string + production manifest.
-    if (!isProductionManifest || hasAnyQuery || hasDeviceParam || isRecoveringEntry) return false;
+    if (!isProductionManifest || hasAnyQuery || hasDeviceParam) return false;
     if (!isControlledByOwnScope() || typeof globalThis.caches?.has !== "function") return false;
 
     const entry = { generation: gen, canceled: false, ready: false, buffers: null, promise: null };
@@ -1170,6 +1204,9 @@ async function registerPasskey(label) {
             : "Could not register a passkey.", error, secrets);
     } finally {
         registering = false;
+        if (updateCheck?.paused || workspaceUpgradeRequired) {
+            reconcileUpdate({ wake: true });
+        }
     }
 }
 
@@ -1225,7 +1262,7 @@ function fetchStartupAsset(resource, options) {
 }
 
 function maybePreloadStartupWasms() {
-    if (wasmPreloaded || !isProductionManifest || hasAnyQuery || hasDeviceParam || isRecoveringEntry) return;
+    if (wasmPreloaded || !isProductionManifest || hasAnyQuery || hasDeviceParam) return;
     if (isConstrainedNetwork() || typeof document?.createElement !== "function" || !document.head?.appendChild) return;
     wasmPreloaded = true;
     for (const url of startupWasms.keys()) {
@@ -1239,9 +1276,15 @@ function maybePreloadStartupWasms() {
     }
 }
 
-function showUpdateBanner(message) {
+function showUpdateBanner(message, { preserveExisting = false } = {}) {
     if (!updateBanner) return;
-    if (updateBannerMessage && message) updateBannerMessage.textContent = message;
+    if (rendererFailure || signingOut || (veil && !veil.hidden)) return;
+    if (updateBannerMessage && message) {
+        const keepCurrent = preserveExisting && !updateBanner.hidden && Boolean(updateBannerMessage.textContent?.trim());
+        if (!keepCurrent) {
+            updateBannerMessage.textContent = message;
+        }
+    }
     updateBanner.hidden = false;
 }
 
@@ -1249,38 +1292,118 @@ function hideUpdateBanner() {
     if (updateBanner) updateBanner.hidden = true;
 }
 
+function revalidatedPointerSafe(reply) {
+    if (!reply || typeof reply !== "object" || reply.type !== "revalidate-release-result") {
+        return false;
+    }
+    if (Object.prototype.hasOwnProperty.call(reply, "pointerSafe")) {
+        return reply.pointerSafe === true;
+    }
+    if (reply.revoked === true) return true;
+    if (reply.revoked !== false) return false;
+    if (reply.reason === "no-cache" || reply.reason === "no-current") return true;
+    if (reply.reason === undefined &&
+        isProductionManifest &&
+        typeof docRelease === "string" &&
+        hex64Pattern.test(docRelease) &&
+        typeof reply.serverRelease === "string" &&
+        hex64Pattern.test(reply.serverRelease) &&
+        reply.serverRelease !== docRelease) {
+        return true;
+    }
+    return false;
+}
+
+function dispatchCommittedNavigation(lockId, navigateFn, { transferTask = null } = {}) {
+    if (activeReloadLock !== lockId) return false;
+    clearTimeout(navFallbackTimer);
+    navFallbackTimer = null;
+    if (transferTask) {
+        if (transferTask.frozeInput) {
+            navFrozeAppInert = true;
+            transferTask.frozeInput = false;
+        }
+        if (transferTask.lock === lockId) {
+            transferTask.lock = null;
+        }
+    }
+    navDispatched = true;
+    navFallbackTimer = setTimeout(() => {
+        navFallbackTimer = null;
+        if (activeReloadLock !== lockId) return;
+        activeReloadLock = null;
+        navDispatched = false;
+        updateRecoveryCardControls();
+        showUpdateBanner(reloadTimeoutUpdateBannerMessage);
+    }, navFallbackTimeoutMs);
+    try {
+        navigateFn();
+        return true;
+    } catch {
+        clearTimeout(navFallbackTimer);
+        navFallbackTimer = null;
+        if (activeReloadLock === lockId) {
+            activeReloadLock = null;
+            navDispatched = false;
+            updateRecoveryCardControls();
+            showUpdateBanner(reloadTimeoutUpdateBannerMessage);
+        }
+        return false;
+    }
+}
+
 function manualReloadBypassingStaleShell() {
-    if (manualReloadInFlight) return manualReloadInFlight;
+    const canManualReload = () =>
+        !isRecoveryCardAllowed() &&
+        !signingOut &&
+        !pageHidden &&
+        document.visibilityState === "visible" &&
+        (!veil || veil.hidden);
+    if (activeReloadLock !== null || !canManualReload()) return Promise.resolve();
     cancelUpdateCheck();
+    if (activeReloadLock !== null || !canManualReload()) return Promise.resolve();
+    const myLock = activeReloadLock = ++navLockEpoch;
+    updateRecoveryCardControls();
     view?.conditional?.abort();
+
     const url = new URL(location.href);
     if (!isControlledByOwnScope() || url.search !== "") {
-        location.reload();
+        dispatchCommittedNavigation(myLock, () => location.reload());
         return Promise.resolve();
     }
+
     const worker = navigator.serviceWorker.controller;
-    manualReloadInFlight = (async () => {
+    return (async () => {
+        let dispatched = false;
         try {
-            const reply = await postSwMessageWithReply(worker, {
-                type: "revalidate-release",
-                currentRelease: docRelease,
-            }, manualRevalidateTimeoutMs);
-            if (navigator.serviceWorker.controller === worker &&
-                reply?.type === "revalidate-release-result" &&
-                reply?.pointerSafe === true) {
-                location.reload();
-                return;
+            let safeToReload = false;
+            try {
+                const reply = await postSwMessageWithReply(worker, {
+                    type: "revalidate-release",
+                    currentRelease: docRelease,
+                }, manualRevalidateTimeoutMs);
+                if (activeReloadLock !== myLock || !canManualReload()) return;
+                if (navigator.serviceWorker.controller === worker && revalidatedPointerSafe(reply)) {
+                    safeToReload = true;
+                }
+            } catch {
+                if (activeReloadLock !== myLock || !canManualReload()) return;
             }
-        } catch {
-            // Fall back to cache-bypassing recovery URL below.
+            if (activeReloadLock !== myLock || !canManualReload()) return;
+            if (safeToReload) {
+                dispatched = dispatchCommittedNavigation(myLock, () => location.reload());
+            } else {
+                const recovery = new URL(location.href);
+                recovery.searchParams.set("kodex-recover", "1");
+                dispatched = dispatchCommittedNavigation(myLock, () => location.replace(recovery.href));
+            }
+        } finally {
+            if (!dispatched && activeReloadLock === myLock) {
+                activeReloadLock = null;
+                updateRecoveryCardControls();
+            }
         }
-        const recovery = new URL(location.href);
-        recovery.searchParams.set("kodex-recover", "1");
-        location.replace(recovery.href);
-    })().finally(() => {
-        manualReloadInFlight = null;
-    });
-    return manualReloadInFlight;
+    })();
 }
 
 if (updateBannerReload) {
@@ -1303,7 +1426,7 @@ function isAuthenticatedForPrewarm() {
 }
 
 function updateAllowed() {
-    return !hasDeviceParam && !isRecoveringEntry && !shellManifest.corrupted && !moduleFailure &&
+    return !hasDeviceParam && !recoveryBootPending() && !shellManifest.corrupted && !moduleFailure &&
         !rendererFailure && !pageHidden && !signingOut && !registering && !view?.busy &&
         !gateHasUnsavedInput() &&
         document.visibilityState === "visible" && (!veil || veil.hidden);
@@ -1316,32 +1439,108 @@ function cancelUpdateCheck(keepIntent = false) {
     clearTimeout(task.timer);
     clearTimeout(task.timeout);
     task.controller?.abort();
-    if (task.frozeInput) app.inert = false;
-    if (task.lock != null && activeReloadLock === task.lock) invalidateNavigationLock();
+    if (task.frozeInput) {
+        task.frozeInput = false;
+        if (app && !navFrozeAppInert) app.inert = false;
+    }
+    if (task.lock != null && activeReloadLock === task.lock) {
+        task.lock = null;
+        invalidateNavigationLock({ releaseCommittedInert: false });
+    }
+}
+
+function updateTargetKey(target) {
+    if (!target) return null;
+    if (isProductionManifest) {
+        return typeof target.release === "string" && hex64Pattern.test(target.release)
+            ? target.release
+            : (typeof target.protocol === "string" && target.protocol ? target.protocol : null);
+    }
+    return typeof target.protocol === "string" && target.protocol ? target.protocol : null;
+}
+
+function projectMandatoryUpdateBanner() {
+    if (!workspaceUpgradeRequired) return;
+    if (deferredSaveFailureTargetKey !== null) {
+        showUpdateBanner(draftRiskUpdateBannerMessage);
+        return;
+    }
+    showUpdateBanner(defaultUpdateBannerMessage, { preserveExisting: true });
+}
+
+function acceptWorkspaceUpgrade() {
+    if (!workspaceActive) return false;
+    const newlyRequired = !workspaceUpgradeRequired;
+    workspaceUpgradeRequired = true;
+    try {
+        reconcileUpdate({ conflict: true, wake: newlyRequired });
+    } catch {
+        projectMandatoryUpdateBanner();
+    }
+    return true;
 }
 
 // Foreground, online, and first-conflict signals can wake a sleeping check. Repeated
 // transport errors or repeated conflicts cannot reset backoff into permanent 1s polling.
-function requestUpdateCheck(conflict = false, wake = false) {
-    if (pageHidden || hasDeviceParam || isRecoveringEntry || rendererFailure || signingOut) return;
+function reconcileUpdate({ conflict = false, wake = false } = {}) {
+    const effectiveConflict = conflict || workspaceUpgradeRequired;
     const previous = updateCheck;
-    const stronger = conflict && !previous?.conflict;
-    if (previous) previous.conflict ||= conflict;
-    if (!updateAllowed() || !(docProtocol ?? developmentProtocol)) {
-        if (!previous) updateCheck = { conflict, paused: true };
+
+    // Bucket 1: High-priority terminal / overlay / sign-out states.
+    if (rendererFailure || signingOut || (veil && !veil.hidden)) {
+        hideUpdateBanner();
+        if (effectiveConflict) {
+            if (previous) previous.conflict ||= effectiveConflict;
+            else if (workspaceUpgradeRequired) updateCheck = { conflict: true, paused: true };
+        }
         return;
     }
-    if (activeReloadLock !== null) return;
+
+    // Bucket 2: Transient states with deterministic wake sources.
+    if (pageHidden || document.visibilityState !== "visible" || registering || recoveryBootPending() || activeReloadLock !== null) {
+        if (previous) {
+            previous.conflict ||= effectiveConflict;
+        } else if (workspaceUpgradeRequired || (!pageHidden && !hasDeviceParam)) {
+            updateCheck = { conflict: effectiveConflict, paused: true };
+        }
+        return;
+    }
+
+    // Bucket 3: Executable or no-auto-recovery-source states.
+    const stronger = effectiveConflict && !previous?.conflict;
+    if (previous) previous.conflict ||= effectiveConflict;
+
+    const protocolAvailable = Boolean(docProtocol ?? developmentProtocol);
+    if (!updateAllowed() || !protocolAvailable) {
+        if (!hasDeviceParam && !previous && (effectiveConflict || view?.busy || gateHasUnsavedInput())) {
+            updateCheck = { conflict: effectiveConflict, paused: true };
+        }
+        if (workspaceUpgradeRequired) {
+            projectMandatoryUpdateBanner();
+        }
+        return;
+    }
+
     const now = Date.now();
     const cooldownPassed = Boolean(
         previous?.expired &&
         typeof previous.expiredAt === "number" &&
         (now - previous.expiredAt) >= updateExpiredCooldownMs,
     );
-    if (previous?.expired && !wake && !stronger && !cooldownPassed) return;
+    if (previous?.expired && !wake && !stronger && !cooldownPassed) {
+        if (workspaceUpgradeRequired) {
+            projectMandatoryUpdateBanner();
+        }
+        return;
+    }
+
+    if (workspaceUpgradeRequired && deferredSaveFailureTargetKey !== null) {
+        showUpdateBanner(draftRiskUpdateBannerMessage);
+    }
+
     if (!previous || previous.paused || previous.expired) {
         updateCheck = {
-            conflict: previous?.conflict || conflict,
+            conflict: previous?.conflict || effectiveConflict,
             deadline: now + updateWindowMs,
             delay: 1_000,
             lock: null,
@@ -1365,6 +1564,10 @@ function requestUpdateCheck(conflict = false, wake = false) {
     void runUpdateCheck(updateCheck);
 }
 
+function requestUpdateCheck(conflict = false, wake = false) {
+    reconcileUpdate({ conflict, wake });
+}
+
 function currentUpdate(task) {
     return updateCheck === task && activeReloadLock === task.lock && updateAllowed() &&
         task.activation === pageActivationGeneration && task.owner === workspaceOwnerGeneration;
@@ -1378,6 +1581,7 @@ async function runUpdateCheck(task) {
         task.expiredAt = Date.now();
         task.controller = null;
         task.timer = null;
+        if (workspaceUpgradeRequired) projectMandatoryUpdateBanner();
         return;
     }
     task.phase = "probing";
@@ -1420,6 +1624,7 @@ async function runUpdateCheck(task) {
     if (remainingAfter <= 0) {
         task.expired = true;
         task.expiredAt = Date.now();
+        if (workspaceUpgradeRequired) projectMandatoryUpdateBanner();
         return;
     }
     task.timer = setTimeout(() => void runUpdateCheck(task), Math.min(task.delay, remainingAfter));
@@ -1485,8 +1690,8 @@ function untriedUpdates(target) {
 }
 
 function handleInterruptedUpdate(task, manual) {
-    if (task !== updateCheck || rendererFailure || signingOut || hasDeviceParam || isRecoveringEntry) return;
-    if (task.conflict) {
+    if (task !== updateCheck || rendererFailure || signingOut || (veil && !veil.hidden) || hasDeviceParam) return;
+    if (task.conflict || workspaceUpgradeRequired) {
         task.keepIntent = true;
         if (gateHasUnsavedInput() || view?.busy) {
             showUpdateBanner(manual);
@@ -1495,8 +1700,12 @@ function handleInterruptedUpdate(task, manual) {
 }
 
 async function reloadForUpdate(task, target) {
-    const manual = "A Kodex Web update is available. Save your work, then reload when ready.";
+    const manual = defaultUpdateBannerMessage;
     try {
+        const targetKey = updateTargetKey(target);
+        if (deferredSaveFailureTargetKey !== null && targetKey !== null && deferredSaveFailureTargetKey === targetKey) {
+            return showUpdateBanner(draftRiskUpdateBannerMessage);
+        }
         if (!untriedUpdates(target)) return showUpdateBanner(manual);
 
         // Phase 1 (Preparing): keep UI readable and interactive while SW prewarms or revokes pointer.
@@ -1505,12 +1714,9 @@ async function reloadForUpdate(task, target) {
             const worker = navigator.serviceWorker.controller;
             let pointerSafe = false;
             if (isProductionManifest && target.release && isAuthenticatedForPrewarm()) {
-                const prepReply = await postSwMessageWithReply(worker, {
-                    type: "prepare-update",
-                    release: target.release,
-                    protocol: target.protocol,
-                    currentRelease: docRelease,
-                }, prepareUpdateTimeoutMs, task.controller.signal);
+                const pingReply = await postSwMessageWithReply(worker, {
+                    type: "ping-shell-schema",
+                }, swSchemaPingTimeoutMs, task.controller.signal);
                 if (!currentUpdate(task)) {
                     handleInterruptedUpdate(task, manual);
                     return;
@@ -1518,8 +1724,27 @@ async function reloadForUpdate(task, target) {
                 if (navigator.serviceWorker.controller !== worker) {
                     return showUpdateBanner(manual);
                 }
-                if (prepReply?.type === "prepare-update-result" && prepReply?.pointerSafe === true) {
-                    pointerSafe = true;
+                const supportsPrepareUpdate =
+                    pingReply?.type === "shell-schema" &&
+                    pingReply.schema === SHELL_SCHEMA_VERSION &&
+                    pingReply.prepareUpdate === true;
+                if (supportsPrepareUpdate) {
+                    const prepReply = await postSwMessageWithReply(worker, {
+                        type: "prepare-update",
+                        release: target.release,
+                        protocol: target.protocol,
+                        currentRelease: docRelease,
+                    }, prepareUpdateTimeoutMs, task.controller.signal);
+                    if (!currentUpdate(task)) {
+                        handleInterruptedUpdate(task, manual);
+                        return;
+                    }
+                    if (navigator.serviceWorker.controller !== worker) {
+                        return showUpdateBanner(manual);
+                    }
+                    if (prepReply?.type === "prepare-update-result" && prepReply?.pointerSafe === true) {
+                        pointerSafe = true;
+                    }
                 }
             }
             if (!pointerSafe) {
@@ -1531,9 +1756,7 @@ async function reloadForUpdate(task, target) {
                     handleInterruptedUpdate(task, manual);
                     return;
                 }
-                if (navigator.serviceWorker.controller !== worker ||
-                    revalReply?.type !== "revalidate-release-result" ||
-                    revalReply?.pointerSafe !== true) {
+                if (navigator.serviceWorker.controller !== worker || !revalidatedPointerSafe(revalReply)) {
                     return showUpdateBanner(manual);
                 }
             }
@@ -1546,6 +1769,7 @@ async function reloadForUpdate(task, target) {
         }
         task.phase = "committing";
         task.lock = activeReloadLock = ++navLockEpoch;
+        updateRecoveryCardControls();
 
         if (workspaceActive) {
             task.frozeInput = !app.inert;
@@ -1558,7 +1782,8 @@ async function reloadForUpdate(task, target) {
                 return;
             }
             if (saved.confirmed !== true) {
-                return showUpdateBanner("Drafts may not be saved. Check your work before reloading.");
+                if (targetKey !== null) deferredSaveFailureTargetKey = targetKey;
+                return showUpdateBanner(draftRiskUpdateBannerMessage);
             }
         }
 
@@ -1575,13 +1800,20 @@ async function reloadForUpdate(task, target) {
         sessionStorage.setItem(autoReloadKey, encoded);
         if (sessionStorage.getItem(autoReloadKey) !== encoded) return showUpdateBanner(manual);
         view?.conditional?.abort();
-        location.reload();
+        dispatchCommittedNavigation(task.lock, () => location.reload(), { transferTask: task });
     } catch {
         if (currentUpdate(task)) showUpdateBanner(manual);
     }
 }
 
-function invalidateNavigationLock() {
+function invalidateNavigationLock({ releaseCommittedInert = true } = {}) {
+    clearTimeout(navFallbackTimer);
+    navFallbackTimer = null;
+    navDispatched = false;
+    if (releaseCommittedInert && navFrozeAppInert) {
+        navFrozeAppInert = false;
+        if (app) app.inert = false;
+    }
     navLockEpoch++;
     activeReloadLock = null;
     updateRecoveryCardControls();
@@ -1778,7 +2010,7 @@ function handleRecoveryAction(mode) {
 
     if (mode === "reload-anyway") {
         if (isStillValid()) {
-            location.reload();
+            dispatchCommittedNavigation(lockId, () => location.reload());
         }
         return;
     }
@@ -1796,7 +2028,7 @@ function handleRecoveryAction(mode) {
     // mode === "reload"
     if (!workspaceActive) {
         if (isStillValid()) {
-            location.reload();
+            dispatchCommittedNavigation(lockId, () => location.reload());
         }
         return;
     }
@@ -1804,7 +2036,7 @@ function handleRecoveryAction(mode) {
     void waitForWorkspaceSaveWithCap({ forceVerify: false }).then((outcome) => {
         if (!isStillValid()) return;
         if (outcome.confirmed) {
-            location.reload();
+            dispatchCommittedNavigation(lockId, () => location.reload());
             return;
         }
         recoverySaveState = "unconfirmed";
@@ -1821,7 +2053,8 @@ function recordRendererFailure(generation, rawReason) {
         : "renderer-failed";
     rendererFailure = Object.freeze({ generation: normalizedGen, reason });
     cancelUpdateCheck();
-    if (updateBanner) updateBanner.hidden = true;
+    hideUpdateBanner();
+    invalidateNavigationLock();
     // Revoke any unadmitted session handoff & speculative fonts so late async awaits never launch a zombie workspace.
     invalidateHandoff();
     cancelSpeculativeFonts();
@@ -1854,6 +2087,7 @@ recoveryReloadAnywayBtn?.addEventListener?.("click", () => handleRecoveryAction(
 
 function showBfCacheVeil(message, { isError = false, showRetry = false, onRetry = null } = {}) {
     if (!veil) return;
+    hideUpdateBanner();
     invalidateNavigationLock();
     if (veilMessage) {
         veilMessage.setAttribute("role", isError ? "alert" : "status");
@@ -1955,7 +2189,8 @@ function onAppMountedSuccessfully() {
     startupWasms.clear();
     bootGuard?.markAppMounted?.();
     signalAppAdmission();
-    if (isRecoveringEntry && !recoveredFromRecoveryUrl) {
+    const wasRecoveringBoot = recoveryBootPending();
+    if (wasRecoveringBoot) {
         recoveredFromRecoveryUrl = true;
         try {
             const clean = new URL(location.href);
@@ -1964,13 +2199,12 @@ function onAppMountedSuccessfully() {
         } catch {
             // Ignore history restrictions.
         }
-        if (!moduleFailure) {
-            schedulePostAuthWarmUp(true);
-        }
-        return;
     }
-    if (!moduleFailure) {
-        schedulePostAuthWarmUp(false);
+    if (!moduleFailure && !isRecoveryQueryPresent()) {
+        schedulePostAuthWarmUp(wasRecoveringBoot);
+    }
+    if (updateCheck?.paused || workspaceUpgradeRequired) {
+        reconcileUpdate({ wake: wasRecoveringBoot });
     }
 }
 
@@ -2009,6 +2243,8 @@ function tryCompleteAdmission() {
         signInWaiter = undefined;
         workspaceActive = false;
         workspaceHooks = null;
+        workspaceUpgradeRequired = false;
+        deferredSaveFailureTargetKey = null;
         authAdmitted = false;
         removeGate();
         app.hidden = true;
@@ -2089,6 +2325,8 @@ function issueHandoffAndAdmit(gen, status) {
         signInWaiter = undefined;
         workspaceActive = false;
         workspaceHooks = null;
+        workspaceUpgradeRequired = false;
+        deferredSaveFailureTargetKey = null;
         browserAuthenticated = true;
         authAdmitted = false;
         app.hidden = true;
@@ -2139,6 +2377,9 @@ function submitWith(gate, operation) {
         } finally {
             gate.busy = false;
             buttons.forEach((button) => { button.disabled = false; });
+            if (updateCheck?.paused || workspaceUpgradeRequired) {
+                reconcileUpdate({ wake: true });
+            }
         }
     })();
 }
@@ -2317,7 +2558,7 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
     view?.conditional?.abort();
     if (isProductionManifest && !hasDeviceParam && !deviceCode) {
         registerClientReleaseWithSw();
-        if (!isRecoveringEntry) {
+        if (!isRecoveryQueryPresent()) {
             void ensureSwRegistration();
         }
     }
@@ -2397,6 +2638,8 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
             if (status.authenticated && status.releaseState !== "proof-failed" && !status.releaseMismatch && !status.protocolMismatch) {
                 if (activeBackendInstanceId != null && status.backendInstanceId !== activeBackendInstanceId) {
                     hideBfCacheVeil();
+                    workspaceUpgradeRequired = false;
+                    deferredSaveFailureTargetKey = null;
                     cancelUpdateCheck();
                     revokeSessionUi();
                     workspaceHooks?.onBfCacheExpire?.("Cloud backend instance changed.");
@@ -2404,27 +2647,29 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
                 }
                 hideBfCacheVeil();
                 workspaceHooks?.onBfCacheResume?.("ok");
-                requestUpdateCheck(false, true);
+                reconcileUpdate({ wake: true });
                 return;
             }
             if (status.authenticated && (status.releaseMismatch || status.releaseState === "proof-failed") && !status.protocolMismatch) {
                 hideBfCacheVeil();
-                requestUpdateCheck(status.releaseMismatch);
                 showUpdateBanner(status.releaseDiagnostic ||
                     "A newer version of Kodex Web is available. Save or finish editing, then reload when ready.");
+                reconcileUpdate({ conflict: status.releaseMismatch, wake: true });
                 workspaceHooks?.onBfCacheResume?.("release-mismatch");
                 return;
             }
             if (status.authenticated && status.protocolMismatch) {
                 hideBfCacheVeil();
                 revokePasskeyAndSlot();
-                requestUpdateCheck(true);
                 showUpdateBanner(status.protocolDiagnostic ||
                     "Cloud backend protocol changed. Save or finish editing, then reload when ready.");
+                reconcileUpdate({ conflict: true, wake: true });
                 workspaceHooks?.onBfCacheResume?.("protocol-mismatch");
                 return;
             }
             hideBfCacheVeil();
+            workspaceUpgradeRequired = false;
+            deferredSaveFailureTargetKey = null;
             cancelUpdateCheck();
             revokeSessionUi();
             workspaceHooks?.onBfCacheExpire?.(status.diagnostic || "Session expired.");
@@ -2462,8 +2707,8 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
             if (error?.httpStatus === 426) {
                 hideBfCacheVeil();
                 revokePasskeyAndSlot();
-                requestUpdateCheck(true);
                 showUpdateBanner(text);
+                reconcileUpdate({ conflict: true, wake: true });
                 return;
             }
             showBfCacheVeil(text, {
@@ -2481,7 +2726,6 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
 
 function handlePageHide() {
     pageHidden = true;
-    manualReloadInFlight = null;
     cancelUpdateCheck();
     pageActivationGeneration++;
     invalidateNavigationLock();
@@ -2515,7 +2759,7 @@ function handlePageShow(event) {
             void probe(false);
         } else {
             kotlinResumeHook?.();
-            requestUpdateCheck(false, true);
+            reconcileUpdate({ wake: true });
         }
         return;
     }
@@ -2524,10 +2768,16 @@ function handlePageShow(event) {
 
 globalThis.addEventListener?.("pagehide", handlePageHide);
 globalThis.addEventListener?.("pageshow", handlePageShow);
-globalThis.addEventListener?.("online", () => requestUpdateCheck(false, true));
+globalThis.addEventListener?.("online", () => reconcileUpdate({ wake: true }));
 document.addEventListener?.("visibilitychange", () => {
-    if (document.visibilityState === "visible") requestUpdateCheck(false, true);
-    else cancelUpdateCheck(true);
+    if (document.visibilityState === "visible") {
+        reconcileUpdate({ wake: true });
+    } else {
+        cancelUpdateCheck(true);
+        if (!navDispatched && activeReloadLock !== null && !isRecoveryCardAllowed()) {
+            invalidateNavigationLock({ releaseCommittedInert: false });
+        }
+    }
 });
 
 // Sign-in resumes the loaded app after an intentional session check. Only a separately
@@ -2536,9 +2786,10 @@ globalThis.kodexBrowserAuth = {
     registerProtocol: (protocol) => {
         if (isProductionManifest || typeof protocol !== "string" || !protocol.trim()) return;
         developmentProtocol = protocol;
-        if (updateCheck?.paused) requestUpdateCheck();
+        if (updateCheck?.paused || workspaceUpgradeRequired) reconcileUpdate({ wake: true });
     },
     requestUpdateCheck: (conflict) => requestUpdateCheck(conflict === true),
+    acceptWorkspaceUpgrade,
     reloadForUpdateNow: manualReloadBypassingStaleShell,
     fetchStartupAsset,
     baseUrl: base.href.slice(0, -1),
@@ -2573,9 +2824,14 @@ globalThis.kodexBrowserAuth = {
     reportModuleFailure,
     onSignOutStarted: () => {
         signingOut = true;
-        cancelUpdateCheck();
+        cancelUpdateCheck(true);
+        invalidateNavigationLock();
         hideUpdateBanner();
         revokePasskeyAndSlot();
+    },
+    onSignOutAborted: () => {
+        signingOut = false;
+        reconcileUpdate({ wake: true });
     },
     onSessionRevoked: () => {
         revokeSessionUi();
@@ -2591,19 +2847,25 @@ globalThis.kodexBrowserAuth = {
                 (updateCheck.phase === "probing" || updateCheck.phase === "preparing")) {
                 updateCheck.owner = workspaceOwnerGeneration;
             } else {
-                cancelUpdateCheck(true);
+                cancelUpdateCheck(nextActive);
                 invalidateNavigationLock();
             }
         }
         workspaceActive = nextActive;
         workspaceHooks = nextActive ? hooks : null;
         if (!workspaceActive) {
+            workspaceUpgradeRequired = false;
+            deferredSaveFailureTargetKey = null;
+            signingOut = false;
             hideBfCacheVeil();
             if (rendererFailure) {
                 recoverySaveState = "no-workspace";
             }
         }
         projectRendererRecovery();
+        if (workspaceActive && (updateCheck?.paused || workspaceUpgradeRequired)) {
+            reconcileUpdate({ wake: true });
+        }
     },
     setKotlinResumeHook: (hook) => {
         kotlinResumeHook = typeof hook === "function" ? hook : null;
@@ -2614,12 +2876,15 @@ globalThis.kodexBrowserAuth = {
     signOut: async () => {
         if (!browserAuthenticated && !workspaceActive) throw new DisplayError("Browser sign-out is unavailable.");
         signingOut = true;
-        cancelUpdateCheck();
+        cancelUpdateCheck(true);
+        invalidateNavigationLock();
         hideUpdateBanner();
         try {
             await post("logout", {}, () => "Sign-out request failed.", { readJson: false });
         } finally {
-            signingOut = false;
+            if (!workspaceActive) {
+                signingOut = false;
+            }
         }
     },
     signOutDiagnostic: async () => {
@@ -2633,12 +2898,16 @@ globalThis.kodexBrowserAuth = {
     waitForSignIn: (reason) => {
         if (!signInWaiter) {
             cancelUpdateCheck();
+            invalidateNavigationLock();
             hideUpdateBanner();
             let resolve;
             const promise = new Promise((continueApp) => { resolve = continueApp; });
             signInWaiter = { resolve, promise };
             workspaceActive = false;
             workspaceHooks = null;
+            workspaceUpgradeRequired = false;
+            deferredSaveFailureTargetKey = null;
+            signingOut = false;
             hideBfCacheVeil();
             renderGate(null, "Checking Kodex session…", { retry: null });
             void probe(false, reason || "", Boolean(reason));

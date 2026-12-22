@@ -109,6 +109,7 @@ public class PostgresKodexSessionRepository internal constructor(
     private val catalogNotifier: CatalogRefreshBus,
     private val onDeleteInTransaction: (tx: JdbcTransaction, rootAgentId: AgentId) -> (suspend () -> Unit),
     private val onTreeDeleted: suspend (Set<AgentId>) -> Unit,
+    private val publishCatalogOnDelete: Boolean,
 ) : KodexSessionRepository, CoroutineCloseable, CoroutineScope by scope {
     private val historyInvalidations = Channel<Unit>(Channel.CONFLATED)
     private val enqueueHead = scope.postgresHeadPublisher(turnStore::publishHead)
@@ -551,11 +552,17 @@ public class PostgresKodexSessionRepository internal constructor(
                 check(AgentsTable.deleteWhere { AgentsTable.agentId eq rootAgentId.value } == 1)
                 plan.agentIds to notify
             }
-            publishCatalogChange()
+            if (publishCatalogOnDelete) publishCatalogChange()
             try {
                 onTreeDeleted(agentIds)
             } finally {
-                notify()
+                try {
+                    notify()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    RepositoryLogger.warn(failure) { "Could not run post-delete catalog notification callback." }
+                }
             }
         }
     }

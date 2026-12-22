@@ -146,8 +146,10 @@ internal interface CloudBrowserHost {
     fun currentSessionGeneration(): Int = 0
     fun isSessionGenerationCurrent(generation: Int): Boolean = true
     fun onSignOutStarted() {}
+    fun onSignOutAborted() {}
     fun onSessionRevoked() {}
     fun requestUpdateCheck(conflict: Boolean) {}
+    fun acceptWorkspaceUpgrade(): Boolean = false
     fun reloadForUpdateNow() { window.location.reload() }
     fun onWorkspaceActive(
         active: Boolean,
@@ -232,6 +234,10 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
         notifyBrowserSignOutStarted()
     }
 
+    override fun onSignOutAborted() {
+        notifyBrowserSignOutAborted()
+    }
+
     override fun onSessionRevoked() {
         revokeBrowserSessionUi()
     }
@@ -239,6 +245,8 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
     override fun requestUpdateCheck(conflict: Boolean) {
         requestBrowserUpdateCheck(conflict)
     }
+
+    override fun acceptWorkspaceUpgrade(): Boolean = acceptBrowserWorkspaceUpgrade()
 
     override fun reloadForUpdateNow() {
         reloadBrowserForUpdateNow()
@@ -450,17 +458,15 @@ internal fun CloudBrowserApplication(
                                 clearAllBrowserLocalStorage(localStore, sessionBackendScope)
                             }
                         }
+                        var currentSession: ActiveWorkspaceSession? = null
                         host.withWorkspace(
                             initialSidebarSeed = preloadedSidebarSeed,
                             initialWorkspaceSeed = preloadedWorkspaceSeed,
                             clearLocalBrowserData = clearLocalBrowserDataAction,
                             onUpgradeRequired = {
-                                val active = activeWorkspace
-                                if (active != null) {
-                                    if (!signingOut && !active.signOutConfirmed) {
-                                        host.requestUpdateCheck(conflict = true)
-                                    }
-                                    true
+                                val session = currentSession
+                                if (session != null && activeWorkspace === session) {
+                                    host.acceptWorkspaceUpgrade()
                                 } else {
                                     false
                                 }
@@ -498,7 +504,6 @@ internal fun CloudBrowserApplication(
                                 exitSignal = exitSignal,
                             )
                             retryDelay = 1_000L
-                            activeWorkspace = session
                             val flushBridge: (Boolean) -> Promise<JsString> = { forceVerify ->
                                 createFlushReceiptPromise { resolveJson ->
                                     val deferred = barrier.launchFlushForRecovery(forceVerify)
@@ -536,6 +541,8 @@ internal fun CloudBrowserApplication(
                                 },
                                 onFlushPersistence = flushBridge,
                             )
+                            currentSession = session
+                            activeWorkspace = session
                             try {
                                 exitReason = coroutineScope {
                                     val expiryWatcher = launch {
@@ -560,6 +567,7 @@ internal fun CloudBrowserApplication(
                                         }
                                     }
                                 } finally {
+                                    currentSession = null
                                     host.onWorkspaceActive(false, null, null)
                                     barrier.beginAsyncClose()
                                     activeWorkspace = null
@@ -710,6 +718,7 @@ internal fun CloudBrowserApplication(
                         target.signOutConfirmed = false
                         signOutFailure = failure.browserDiagnostic()
                         signingOut = false
+                        host.onSignOutAborted()
                     }
                 }
             }
@@ -868,6 +877,17 @@ private external fun registerBrowserProtocol(protocol: String)
 @JsFun("(conflict) => { globalThis.kodexBrowserAuth?.requestUpdateCheck?.(conflict); }")
 private external fun requestBrowserUpdateCheck(conflict: Boolean)
 
+@JsFun("""() => {
+    try {
+        const accept = globalThis.kodexBrowserAuth?.acceptWorkspaceUpgrade;
+        if (typeof accept !== "function") return false;
+        return accept() === true;
+    } catch {
+        return false;
+    }
+}""")
+private external fun acceptBrowserWorkspaceUpgrade(): Boolean
+
 @JsFun("() => { if (typeof globalThis.kodexBrowserAuth?.reloadForUpdateNow === 'function') { globalThis.kodexBrowserAuth.reloadForUpdateNow(); } else { location.reload(); } }")
 private external fun reloadBrowserForUpdateNow()
 
@@ -908,6 +928,9 @@ private external fun isBrowserSessionGenerationCurrent(generation: Int): Boolean
 
 @JsFun("() => { globalThis.kodexBrowserAuth?.onSignOutStarted?.(); }")
 private external fun notifyBrowserSignOutStarted()
+
+@JsFun("() => { globalThis.kodexBrowserAuth?.onSignOutAborted?.(); }")
+private external fun notifyBrowserSignOutAborted()
 
 @JsFun("() => { globalThis.kodexBrowserAuth?.onSessionRevoked?.(); }")
 private external fun revokeBrowserSessionUi()

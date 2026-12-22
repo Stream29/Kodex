@@ -40,6 +40,7 @@ public suspend fun CoroutineScope.PostgresKodexSessionRepository(
     acpBridgeRegistry: AcpBridgeRegistry? = null,
     streamPublisher: TurnStreamPublisher? = null,
     executionReconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
+    publishCatalogOnDelete: Boolean = true,
 ): PostgresKodexSessionRepository {
     val turnStore = requireNotNull(dependencies.turnStore) {
         "PostgresKodexSessionRepository requires an explicit TurnStore in KodexAgentDependencies."
@@ -60,6 +61,7 @@ public suspend fun CoroutineScope.PostgresKodexSessionRepository(
                 catalogNotifier = catalogNotifier,
                 onDeleteInTransaction = onDeleteInTransaction,
                 onTreeDeleted = onTreeDeleted,
+                publishCatalogOnDelete = publishCatalogOnDelete,
             )
         }
     }

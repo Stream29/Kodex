@@ -573,16 +573,21 @@ async function queryClientRelease(client) {
     });
 }
 
+function isGcEntryWindow(client) {
+    if (!clientIsInScope(client)) return false;
+    try {
+        const url = new URL(client.url);
+        if (url.pathname !== scopePath && url.pathname !== `${scopePath}index.html`) return false;
+        return !url.searchParams.has("device");
+    } catch {
+        return false;
+    }
+}
+
 async function collectGcClientSnapshot() {
     const knownIdsBeforeMatch = new Set(clientReleaseMap.keys());
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    const liveClients = windows.filter((client) => {
-        if (!clientIsInScope(client)) return false;
-        const url = new URL(client.url);
-        if (url.pathname !== scopePath && url.pathname !== `${scopePath}index.html`) return false;
-        if (url.searchParams.has("device")) return false;
-        return clientReleaseMap.has(client.id) || !url.search || url.search === "?kodex-recover=1";
-    });
+    const liveClients = windows.filter(isGcEntryWindow);
     const liveIds = new Set(liveClients.map((c) => c.id));
     const discoveredReleases = new Map();
 
@@ -594,14 +599,12 @@ async function collectGcClientSnapshot() {
     })));
     let controlledIds;
     for (const { id, reply } of replies) {
-        if (!reply.timedOut && reply.release) {
+        if (!reply.timedOut && typeof reply.release === "string" && HEX64_RE.test(reply.release)) {
             discoveredReleases.set(id, reply.release);
-        } else if (reply.timedOut) {
-            if (!clientReleaseMap.has(id)) {
-                controlledIds ??= new Set((await self.clients.matchAll({ type: "window" })).map((client) => client.id));
-                // Conservative retention: never evict objects a frozen/unresponsive client may still need.
-                if (controlledIds.has(id)) retainAllConservatively = true;
-            }
+        } else if (!clientReleaseMap.has(id)) {
+            controlledIds ??= new Set((await self.clients.matchAll({ type: "window" })).map((client) => client.id));
+            // Conservative retention: never evict objects a controlled client with an unknown release may still need.
+            if (controlledIds.has(id)) retainAllConservatively = true;
         }
     }
 
@@ -644,10 +647,7 @@ async function runGcSweepLocked(snapshot, extraPinnedReleases = []) {
         // any controlled in-scope window has an unknown release.
         const controlledWindows = await self.clients.matchAll({ type: "window" });
         for (const client of controlledWindows) {
-            if (!clientIsInScope(client)) continue;
-            const url = new URL(client.url);
-            if (url.pathname !== scopePath && url.pathname !== `${scopePath}index.html`) continue;
-            if (url.searchParams.has("device")) continue;
+            if (!isGcEntryWindow(client)) continue;
             if (!clientReleaseMap.has(client.id)) {
                 retainAllConservatively = true;
                 break;
@@ -1439,7 +1439,7 @@ self.addEventListener("message", (event) => {
 
     switch (data.type) {
         case "ping-shell-schema":
-            reply({ type: "shell-schema", schema: SHELL_SCHEMA_VERSION });
+            reply({ type: "shell-schema", schema: SHELL_SCHEMA_VERSION, prepareUpdate: true });
             return;
 
         case "register-client-release":

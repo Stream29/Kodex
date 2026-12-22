@@ -304,9 +304,7 @@ private fun CliHandlers.registerScheduleCommands(backend: CliCoreBackend) {
         val trigger = parseScheduleTrigger(args) ?: cliUsage("Specify --delay-seconds, --at or --cron.")
         val target = agentOrDefaultTarget(args)
         val message = args.scheduleMessage() ?: cliUsage("Specify --message or --file.")
-        val created = withRootScheduleTarget(target) {
-            backend.createSchedule(target, trigger, description, message)
-        }
+        val created = backend.createSchedule(target, trigger, description, message)
         cliJson(ScheduleRecord.serializer(), created)
     }
 
@@ -321,7 +319,7 @@ private fun CliHandlers.registerScheduleCommands(backend: CliCoreBackend) {
             cliJson(ListSerializer(CliManagedScheduleEntry.serializer()), entries)
         } else {
             val target = agentOrDefaultTarget(args)
-            val records = withRootScheduleTarget(target) { backend.listSchedules(target) }
+            val records = backend.listSchedules(target)
             cliJson(ListSerializer(ScheduleRecord.serializer()), records)
         }
     }
@@ -625,15 +623,6 @@ internal fun <T> decodeStrictJson(
     CliJson.decodeFromJsonElement(serializer, element)
 } catch (_: IllegalArgumentException) {
     cliUsage(message)
-}
-
-private suspend inline fun <T> withRootScheduleTarget(agentId: AgentId, call: () -> T): T = try {
-    call()
-} catch (failure: IllegalArgumentException) {
-    if (generateSequence<Throwable>(failure) { it.cause }.any { it is NonRootScheduleTargetException }) {
-        rejectBusiness(BusinessErrorCode.INVALID_SCHEDULE)
-    }
-    throw failure
 }
 
 internal class CliSubagentPartialException(val partial: SubagentSpawnResult.Partial) : Exception()

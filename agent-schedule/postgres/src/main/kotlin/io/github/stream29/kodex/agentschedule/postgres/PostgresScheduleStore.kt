@@ -192,11 +192,7 @@ public class PostgresScheduleWakeupPort(
 public fun PgHandlers.bindScheduleJob(service: ScheduleService, schema: String) {
     bind(FireScheduleJob) { firing ->
         PgEffect { now ->
-            service.fireInTransaction(
-                tx = PgScheduleWriteTransaction(this, schema, now),
-                scheduleId = firing.payload,
-                now = now,
-            )
+            fireScheduleInTx(service = service, schema = schema, scheduleId = firing.payload, now = now)
         }
     }
 }

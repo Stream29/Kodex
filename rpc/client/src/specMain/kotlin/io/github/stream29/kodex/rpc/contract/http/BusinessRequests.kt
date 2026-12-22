@@ -39,11 +39,6 @@ public object BusinessRequests {
     @Serializable public data class McpServer(public val serverName: String)
     @Serializable public data class RevokeEnvironment(public val environmentId: EnvironmentId)
     @Serializable public data class RenameEnvironment(public val environmentId: EnvironmentId, public val displayName: String)
-    @Serializable public data class CreateSchedule(
-        public val trigger: ScheduleTriggerSpec,
-        public val description: String,
-        public val message: String,
-    )
     @Serializable public data class DeleteSchedule(public val scheduleId: Long)
     @Serializable public data class UpdateSchedule(
         public val scheduleId: Long,
