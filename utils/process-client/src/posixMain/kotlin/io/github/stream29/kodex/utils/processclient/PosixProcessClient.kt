@@ -34,7 +34,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -70,22 +69,17 @@ import platform.posix.strerror
 
 internal val PosixProcessStart = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ProcessClientIO")
 
-internal actual class PlatformProcessClient actual constructor(
-    scope: CoroutineScope,
-) :
-    CoroutineScope by scope,
-    ProcessClient {
-
-    actual override suspend fun start(command: ProcessCommand): ProcessSession {
-        val observation = currentCoroutineContext()[ProcessStartObservation]
-        return this@PlatformProcessClient.acquireProcessSession(PosixProcessStart, observation) {
-            this@PlatformProcessClient.requireOpen()
-            command.startPosixProcess(this@PlatformProcessClient, observation)
-        }
-    }
-
-    actual override fun close() {
-        cancel()
+@NativeProcessAdapterApi
+public actual suspend fun startPlatformPipe(
+    owner: CoroutineScope,
+    prefix: ProcessCommand,
+    operand: String?,
+): ProcessSession {
+    if (operand != null) require('\u0000' !in operand) { "Process operand must not contain NUL." }
+    val observation = currentCoroutineContext()[ProcessStartObservation]
+    return owner.acquireProcessSession(PosixProcessStart, observation) {
+        owner.requireOpen()
+        prefix.startPosixProcess(owner, operand, observation)
     }
 }
 
@@ -97,6 +91,7 @@ private sealed interface HandshakeWaitOutcome {
 
 private suspend fun ProcessCommand.startPosixProcess(
     ownerScope: CoroutineScope,
+    operand: String?,
     observation: ProcessStartObservation?,
 ): ProcessSession {
     val unadopted = mutableListOf<Int>()
@@ -173,8 +168,10 @@ private suspend fun ProcessCommand.startPosixProcess(
         memScoped {
             val pid = alloc<IntVar>()
             // C adds argv[0] and the terminator to this counted argument list.
-            val args = if (arguments.isEmpty()) null else allocArray<CPointerVar<ByteVar>>(arguments.size).also { table ->
+            val argCount = arguments.size + if (operand != null) 1 else 0
+            val args = if (argCount == 0) null else allocArray<CPointerVar<ByteVar>>(argCount).also { table ->
                 arguments.forEachIndexed { index, value -> table[index] = value.cstr.getPointer(this) }
+                if (operand != null) table[arguments.size] = operand.cstr.getPointer(this)
             }
             val overrides = if (environment.isEmpty()) null else allocArray<CPointerVar<ByteVar>>(environment.size).also { table ->
                 environment.entries.forEachIndexed { index, (name, value) ->
@@ -193,7 +190,7 @@ private suspend fun ProcessCommand.startPosixProcess(
                 exec_error_write = execErrorWrite,
                 executable = executable,
                 arguments = args,
-                argument_count = arguments.size.toULong(),
+                argument_count = argCount.toULong(),
                 environment_overrides = overrides,
                 environment_override_count = environment.size.toULong(),
                 working_directory = workingDirectory.toString(),

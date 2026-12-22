@@ -18,7 +18,7 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":mcp-contract"))
-            api(project(":utils-process-client"))
+            api(project(":utils-shell-client-system"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.io.core)
             api(libs.ktor.client.core)
@@ -29,7 +29,7 @@ kotlin {
             implementation(project(":utils-ktor-client-ext"))
             implementation(project(":utils-logging-backend-scope"))
             implementation(project(":utils-os-environment"))
-            implementation(project(":utils-shell-client-system"))
+            implementation(project(":utils-process-client"))
             implementation(libs.mcp.kotlin.sdk.client)
             implementation(libs.ktor.sse)
             implementation(libs.ktor.utils)

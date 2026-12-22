@@ -24,7 +24,8 @@ import io.github.stream29.kodex.mcp.streamablehttp.openMcpStreamableHttpTranspor
 import io.github.stream29.kodex.mcp.streamablehttp.withMcpAuthorization
 import io.github.stream29.kodex.utils.coroutines.closeOnFailure
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import io.github.stream29.kodex.utils.processclient.ProcessClient
+import io.github.stream29.kodex.utils.shellclient.HostShellClient
+import io.github.stream29.kodex.utils.shellclient.ShellClient
 import io.ktor.client.HttpClient
 import io.modelcontextprotocol.kotlin.sdk.shared.Transport
 import kotlinx.coroutines.CancellationException
@@ -66,8 +67,8 @@ public actual class McpServiceImpl internal constructor(
     private val configurationStore: McpConfigurationStore?,
     private val tokenRefresher: McpOAuthTokenRefresher?,
     private val httpClientFactory: () -> HttpClient = { scope.McpStreamableHttpClient() },
-    private val processClientFactory: () -> ProcessClient = { scope.ProcessClient() },
-    private val ownsProcessClient: Boolean = true,
+    private val shellClientFactory: () -> HostShellClient = { scope.ShellClient() },
+    private val ownsShellClient: Boolean = true,
     private val stdioWorkingDirectoryOverride: Path? = null,
     private val coordinateRefresh: McpRefreshCoordinator? = null,
 ) : McpService, CoroutineScope by scope {
@@ -79,7 +80,7 @@ public actual class McpServiceImpl internal constructor(
     private var closing: Boolean = false
     private var nextIntentId: Long = 0L
     private var lazyHttpClient: HttpClient? = null
-    private var lazyProcessClient: ProcessClient? = null
+    private var lazyShellClient: HostShellClient? = null
     private val activeStdioRetirements = mutableMapOf<String, StdioRetirement>()
     private val unconfirmedStdioFailures = mutableMapOf<String, String>()
     private val pendingStdioStarts = mutableMapOf<String, PendingStdioStart>()
@@ -348,8 +349,8 @@ public actual class McpServiceImpl internal constructor(
     private fun requireHttpClient(): HttpClient =
         lazyHttpClient ?: httpClientFactory().also { lazyHttpClient = it }
 
-    private fun requireProcessClient(): ProcessClient =
-        lazyProcessClient ?: processClientFactory().also { lazyProcessClient = it }
+    private fun requireShellClient(): HostShellClient =
+        lazyShellClient ?: shellClientFactory().also { lazyShellClient = it }
 
     private fun createOwner(
         name: String,
@@ -366,8 +367,8 @@ public actual class McpServiceImpl internal constructor(
         } else {
             null
         }
-        val serverProcessClient = if (configuration is McpServerConfiguration.Stdio) {
-            requireProcessClient()
+        val serverShellClient = if (configuration is McpServerConfiguration.Stdio) {
+            requireShellClient()
         } else {
             null
         }
@@ -377,7 +378,7 @@ public actual class McpServiceImpl internal constructor(
             initialConfiguration = configuration,
             isStdio = isStdio,
             openTransport = { attemptState, configurationProvider ->
-                configurationProvider().openTransport(serverHttpClient, serverProcessClient, attemptState)
+                configurationProvider().openTransport(serverHttpClient, serverShellClient, attemptState)
             },
             publishCatalog = ::publishCatalog,
             release = { serverHttpClient?.close() },
@@ -386,7 +387,7 @@ public actual class McpServiceImpl internal constructor(
 
     private suspend fun McpServerConfiguration.openTransport(
         serverHttpClient: HttpClient?,
-        serverProcessClient: ProcessClient?,
+        serverShellClient: HostShellClient?,
         attemptState: StdioAttemptState,
     ): Transport =
         when (this) {
@@ -394,7 +395,7 @@ public actual class McpServiceImpl internal constructor(
                 requireNotNull(serverHttpClient).openMcpStreamableHttpTransport(this)
 
             is McpServerConfiguration.Stdio ->
-                requireNotNull(serverProcessClient).openMcpStdioTransport(
+                requireNotNull(serverShellClient).openMcpStdioTransport(
                     this,
                     stdioWorkingDirectoryOverride,
                     attemptState,
@@ -506,7 +507,7 @@ public actual class McpServiceImpl internal constructor(
         }
 
     private suspend fun releaseResources(): Result<Unit> = withContext(NonCancellable) {
-        val (pendingJobs, retirements, ownedProcessClient) = transitionMutex.withLock {
+        val (pendingJobs, retirements, ownedShellClient) = transitionMutex.withLock {
             closing = true
             val pending = pendingStdioStarts.values.map { it.job }
             pendingStdioStarts.clear()
@@ -514,12 +515,12 @@ public actual class McpServiceImpl internal constructor(
                 startRetirementLocked(name, owner)
             }
             val tracked = allRetirements.toList()
-            val processClientToClose = if (ownsProcessClient) lazyProcessClient else null
-            lazyProcessClient = null
+            val shellClientToClose = if (ownsShellClient) lazyShellClient else null
+            lazyShellClient = null
             serviceState = McpServiceState()
             clients.value = emptyMap()
             authentication.value = emptyMap()
-            Triple(pending, tracked, processClientToClose)
+            Triple(pending, tracked, shellClientToClose)
         }
         var combinedFailure: Throwable? = null
         pendingJobs.forEach { it.cancel() }
@@ -546,7 +547,7 @@ public actual class McpServiceImpl internal constructor(
             allRetirements.clear()
             activeStdioRetirements.clear()
         }
-        val closeClientErr = runCatching { ownedProcessClient?.close() }.exceptionOrNull()
+        val closeClientErr = runCatching { ownedShellClient?.close() }.exceptionOrNull()
         combinedFailure = mergeDistinctFailure(combinedFailure, closeClientErr)
         if (combinedFailure != null) Result.failure(combinedFailure) else Result.success(Unit)
     }
@@ -563,7 +564,7 @@ public actual fun CoroutineScope.McpServiceImpl(
     tokenRefresher: McpOAuthTokenRefresher?,
     stdioWorkingDirectoryOverride: Path?,
     httpClientFactory: (() -> HttpClient)?,
-    processClientFactory: (() -> ProcessClient)?,
+    shellClientFactory: (() -> HostShellClient)?,
     coordinateRefresh: McpRefreshCoordinator?,
 ): McpServiceImpl {
     val trimmedNames = settings.value.mcpServers.keys.map(String::trim)
@@ -577,8 +578,8 @@ public actual fun CoroutineScope.McpServiceImpl(
             configurationStore = configurationStore,
             tokenRefresher = tokenRefresher,
             httpClientFactory = httpClientFactory ?: { serviceScope.McpStreamableHttpClient() },
-            processClientFactory = processClientFactory ?: { serviceScope.ProcessClient() },
-            ownsProcessClient = processClientFactory == null,
+            shellClientFactory = shellClientFactory ?: { serviceScope.ShellClient() },
+            ownsShellClient = shellClientFactory == null,
             stdioWorkingDirectoryOverride = stdioWorkingDirectoryOverride,
             coordinateRefresh = coordinateRefresh,
         )

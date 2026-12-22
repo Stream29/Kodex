@@ -556,7 +556,15 @@ internal class McpClientOwner(
             }
             throw cancelled
         } catch (failure: Throwable) {
-            if (failure is Error) throw failure
+            if (failure is Error) {
+                if (isStdio) {
+                    val release = withContext(NonCancellable) { attemptState.awaitRelease() }
+                    if (release != null && !release.releaseConfirmed) {
+                        recordUnconfirmedAndFail(generation, release.diagnostic)
+                    }
+                }
+                throw failure
+            }
             val release = withContext(NonCancellable) { attemptState.awaitRelease() }
             val command = (configuration as? McpServerConfiguration.Stdio)
                 ?.let { "\nCommand: " + redactMcpDiagnostic(it.command, it.diagnosticSecrets()) }.orEmpty()

@@ -8,6 +8,12 @@ internal enum class ShellHostPlatform {
 
 internal expect val shellHostPlatform: ShellHostPlatform
 
+internal expect fun encodeShellOperand(
+    value: String,
+    isScript: Boolean,
+    isWindowsCmdTail: Boolean,
+): String
+
 /** Initial terminal width used by backends that explicitly set a terminal size. */
 internal const val DefaultPtyColumns: Int = 80
 

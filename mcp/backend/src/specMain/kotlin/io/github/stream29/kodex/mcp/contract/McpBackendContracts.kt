@@ -4,7 +4,7 @@ package io.github.stream29.kodex.mcp.contract
 
 import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
-import io.github.stream29.kodex.utils.processclient.ProcessClient
+import io.github.stream29.kodex.utils.shellclient.HostShellClient
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
@@ -81,7 +81,7 @@ public expect fun CoroutineScope.createMcpService(
     tokenRefresher: McpOAuthTokenRefresher? = null,
     stdioWorkingDirectoryOverride: Path? = null,
     httpClientFactory: (() -> HttpClient)? = null,
-    processClientFactory: (() -> ProcessClient)? = null,
+    shellClientFactory: (() -> HostShellClient)? = null,
     coordinateRefresh: McpRefreshCoordinator? = null,
 ): McpService
 

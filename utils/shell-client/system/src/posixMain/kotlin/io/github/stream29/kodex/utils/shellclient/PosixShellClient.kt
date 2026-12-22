@@ -14,7 +14,6 @@ import io.github.stream29.kodex.utils.processclient.NativeProcessTeardownDecisio
 import io.github.stream29.kodex.utils.processclient.NativeProcessTeardownKind
 import io.github.stream29.kodex.utils.processclient.NativeReadyProcessStream
 import io.github.stream29.kodex.utils.processclient.ProcessCleanup
-import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.ProcessRollbackUnconfirmed
 import io.github.stream29.kodex.utils.processclient.adoptNativeProcessStream
 import io.github.stream29.kodex.utils.processclient.currentDeliveryAckJob
@@ -87,10 +86,9 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
 internal actual class PlatformShellClient actual constructor(
     scope: CoroutineScope,
 ) : CoroutineScope by scope, AutoCloseable {
-    private val processClient = scope.ProcessClient()
-
     actual suspend fun start(
         command: RawProcessCommand,
+        operand: String?,
         sessionParent: CoroutineScope,
         scriptObservation: ShellScriptObservation?,
     ): ProcessSession =
@@ -101,9 +99,9 @@ internal actual class PlatformShellClient actual constructor(
         ) { sessionScope, sessionJob, awaitHandoff ->
             this@PlatformShellClient.requireOpen()
             if (command.tty) {
-                startPosixPtyProcess(command, sessionScope, sessionJob, awaitHandoff, scriptObservation)
+                startPosixPtyProcess(command, operand, sessionScope, sessionJob, awaitHandoff, scriptObservation)
             } else {
-                startPipeProcess(processClient, command, awaitHandoff, sessionScope, sessionJob, scriptObservation)
+                startPipeProcess(this@PlatformShellClient, command, operand, awaitHandoff, sessionScope, sessionJob, scriptObservation)
             }
         }
 
@@ -120,6 +118,7 @@ private sealed interface PtyHandshakeWaitOutcome {
 
 private suspend fun startPosixPtyProcess(
     command: RawProcessCommand,
+    operand: String?,
     sessionScope: CoroutineScope,
     sessionJob: CompletableJob,
     awaitHandoff: suspend () -> Unit,
@@ -214,10 +213,12 @@ private suspend fun startPosixPtyProcess(
 
         val root = memScoped {
             val pid = alloc<IntVar>()
-            val argv = allocArray<CPointerVar<ByteVar>>(command.argv.size + 2)
+            val argCount = command.argv.size + if (operand != null) 1 else 0
+            val argv = allocArray<CPointerVar<ByteVar>>(argCount + 2)
             argv[0] = command.executable.cstr.getPointer(this)
             command.argv.forEachIndexed { index, arg -> argv[index + 1] = arg.cstr.getPointer(this) }
-            argv[command.argv.size + 1] = null
+            if (operand != null) argv[command.argv.size + 1] = operand.cstr.getPointer(this)
+            argv[argCount + 1] = null
             val environment = command.environment
             val overrides = if (environment.isEmpty()) null else allocArray<CPointerVar<ByteVar>>(environment.size).also { table ->
                 environment.entries.forEachIndexed { index, (name, value) ->

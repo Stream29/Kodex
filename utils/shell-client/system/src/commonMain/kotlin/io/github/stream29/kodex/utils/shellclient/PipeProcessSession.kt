@@ -9,10 +9,10 @@ import io.github.stream29.kodex.utils.processclient.NativeProcessTeardownDecisio
 import io.github.stream29.kodex.utils.processclient.NativeProcessTeardownKind
 import io.github.stream29.kodex.utils.processclient.NativeReadyProcessStream
 import io.github.stream29.kodex.utils.processclient.ProcessCleanup
-import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.ProcessCommand
 import io.github.stream29.kodex.utils.processclient.ProcessSession as RawSession
 import io.github.stream29.kodex.utils.processclient.ProcessStartObservation
+import io.github.stream29.kodex.utils.processclient.startPlatformPipe
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CompletableJob
@@ -45,10 +45,25 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 
+internal suspend fun PlatformShellClient.startPipes(
+    prefix: RawProcessCommand,
+    operand: String?,
+): RawSession = startPlatformPipe(
+    owner = this,
+    prefix = ProcessCommand(
+        executable = prefix.executable,
+        arguments = prefix.argv,
+        workingDirectory = prefix.workingDirectory,
+        environment = prefix.environment,
+    ),
+    operand = operand,
+)
+
 @OptIn(ManagedShellSessionApi::class)
 internal suspend fun startPipeProcess(
-    client: ProcessClient,
+    client: PlatformShellClient,
     command: RawProcessCommand,
+    operand: String?,
     awaitHandoff: suspend () -> Unit,
     sessionScope: CoroutineScope,
     sessionJob: CompletableJob,
@@ -57,20 +72,14 @@ internal suspend fun startPipeProcess(
     val pipeObservation = scriptObservation?.let { observation ->
         ProcessStartObservation().also(observation::attachPipeObservation)
     }
-    val processCommand = ProcessCommand(
-        executable = command.executable,
-        arguments = command.argv,
-        workingDirectory = command.workingDirectory,
-        environment = command.environment,
-    )
     var unhandedProcess: RawSession? = null
     val process = try {
         if (pipeObservation != null) {
             withContext(pipeObservation) {
-                client.start(processCommand).also { unhandedProcess = it }
+                client.startPipes(command, operand).also { unhandedProcess = it }
             }
         } else {
-            client.start(processCommand)
+            client.startPipes(command, operand)
         }
     } catch (failure: Throwable) {
         val raw = unhandedProcess ?: throw failure

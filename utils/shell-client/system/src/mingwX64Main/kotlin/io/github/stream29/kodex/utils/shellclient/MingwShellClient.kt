@@ -13,7 +13,6 @@ import io.github.stream29.kodex.utils.osenvironment.windowsProcessPath
 import io.github.stream29.kodex.utils.processclient.NativeProcessExit
 import io.github.stream29.kodex.utils.processclient.NativeProcessStream
 import io.github.stream29.kodex.utils.processclient.ProcessCleanup
-import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.adoptNativeProcessStream
 import io.github.stream29.kodex.utils.processclient.watchNativeProcessExit
 import io.github.stream29.kodex.utils.shellclient.conpty.kodex_close_windows_pseudo_console
@@ -63,10 +62,9 @@ import kotlin.time.Duration.Companion.seconds
 internal actual class PlatformShellClient actual constructor(
     scope: CoroutineScope,
 ) : CoroutineScope by scope, AutoCloseable {
-    private val processClient = scope.ProcessClient()
-
     actual suspend fun start(
         command: RawProcessCommand,
+        operand: String?,
         sessionParent: CoroutineScope,
         scriptObservation: ShellScriptObservation?,
     ): ProcessSession =
@@ -77,9 +75,9 @@ internal actual class PlatformShellClient actual constructor(
         ) { sessionScope, sessionJob, awaitHandoff ->
             requireOpen()
             if (command.tty) {
-                command.startWindowsPtyProcess(sessionScope, sessionJob, scriptObservation)
+                command.startWindowsPtyProcess(operand, sessionScope, sessionJob, scriptObservation)
             } else {
-                startPipeProcess(processClient, command, awaitHandoff, sessionScope, sessionJob, scriptObservation)
+                startPipeProcess(this@PlatformShellClient, command, operand, awaitHandoff, sessionScope, sessionJob, scriptObservation)
             }
         }
 
@@ -91,6 +89,7 @@ internal actual class PlatformShellClient actual constructor(
 internal val WindowsPtyClose = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ShellPipeIO.Close")
 
 private suspend fun RawProcessCommand.startWindowsPtyProcess(
+    operand: String?,
     sessionScope: CoroutineScope,
     sessionJob: CompletableJob,
     scriptObservation: ShellScriptObservation?,
@@ -101,9 +100,11 @@ private suspend fun RawProcessCommand.startWindowsPtyProcess(
         val console = alloc<COpaquePointerVar>()
         val stdin = alloc<COpaquePointerVar>()
         val output = alloc<COpaquePointerVar>()
+        val encodedPrefix = windowsCommandLine(executable.windowsProcessPath(), argv)
+        val commandLine = if (operand == null) encodedPrefix else "$encodedPrefix $operand"
         val result = kodex_spawn_windows_pty(
             process.ptr, thread.ptr, console.ptr, stdin.ptr, output.ptr,
-            windowsCommandLine(executable.windowsProcessPath(), argv).wcstr.ptr, workingDirectory.windowsPath().wcstr.ptr,
+            commandLine.wcstr.ptr, workingDirectory.windowsPath().wcstr.ptr,
             ptyEnvironment(environment)?.wcstr?.ptr, DefaultPtyColumns.toShort(), DefaultPtyRows.toShort(),
         )
         if (result != 0) throw ProcessException("Failed to start Windows pseudoterminal: error $result.")

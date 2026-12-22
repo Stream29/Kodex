@@ -1,83 +1,131 @@
 package io.github.stream29.kodex.utils.shellclient
 
+import io.github.stream29.kodex.utils.osenvironment.WindowsProcessEncodingApi
+import io.github.stream29.kodex.utils.osenvironment.windowsProcessPath
 import kotlin.io.encoding.Base64
 
-public actual fun ResolvedShellSpec.inlineCommandArguments(
-    command: String,
-    login: Boolean,
-): List<String> =
-    args + ShellKindAdapter(kind).inlineArguments(
-        command = command,
-        login = login,
-        windows = shellHostPlatform == ShellHostPlatform.Windows,
-    )
+internal data class ShellCommandParts(
+    val flags: List<String>,
+    val operand: String,
+    val usesWindowsCmdTail: Boolean = false,
+)
 
-internal sealed interface DirectExecPlan {
-    data class Arguments(val argv: List<String>) : DirectExecPlan
+internal sealed interface ShellExecutionPlan {
+    data class Inline(val parts: ShellCommandParts) : ShellExecutionPlan
     data class Script(
         val extension: String,
         val contents: String,
-        val arguments: (path: String) -> List<String>,
-    ) : DirectExecPlan
+        val flags: List<String>,
+        val usesWindowsCmdTail: Boolean = false,
+    ) : ShellExecutionPlan
 }
 
+internal fun isPlainWindowsCmd(shell: ResolvedShellSpec, windows: Boolean): Boolean {
+    if (!windows || shell.kind != ShellKind.Cmd || shell.args.isNotEmpty()) return false
+    val baseName = shell.executable.substringAfterLast('/').substringAfterLast('\\').lowercase()
+    return baseName == "cmd" || baseName == "cmd.exe"
+}
+
+internal fun inlineShellParts(
+    shell: ResolvedShellSpec,
+    command: String,
+    login: Boolean,
+): ShellCommandParts {
+    val windows = shellHostPlatform == ShellHostPlatform.Windows
+    return ShellKindAdapter(shell.kind).inlineParts(
+        command = command,
+        login = login,
+        windows = windows,
+        usesWindowsCmdTail = isPlainWindowsCmd(shell, windows),
+    )
+}
+
+@OptIn(WindowsProcessEncodingApi::class)
+internal fun formatWindowsCmdTail(value: String, isScript: Boolean): String =
+    if (isScript) "\"\"${value.windowsProcessPath()}\"\"" else "\"$value\""
+
 internal class ShellKindAdapter(private val kind: ShellKind) {
-    fun inlineArguments(command: String, login: Boolean, windows: Boolean = false): List<String> {
+    fun inlineParts(
+        command: String,
+        login: Boolean,
+        windows: Boolean = false,
+        usesWindowsCmdTail: Boolean = false,
+    ): ShellCommandParts {
         require('\u0000' !in command) { "Shell command must not contain NUL." }
         return when (kind) {
             ShellKind.Sh, ShellKind.Bash, ShellKind.Zsh, ShellKind.Fish, ShellKind.Nushell -> {
                 val loginFlag = if (kind == ShellKind.Nushell) "--login" else "-l"
-                if (login) listOf(loginFlag, "-c", command) else listOf("-c", command)
+                ShellCommandParts(
+                    flags = if (login) listOf(loginFlag, "-c") else listOf("-c"),
+                    operand = command,
+                )
             }
             ShellKind.PowerShell -> {
                 val flags = if (login) emptyList() else listOf("-NoLogo", "-NoProfile")
-                flags + listOf("-Command", command)
+                ShellCommandParts(flags = flags + "-Command", operand = command)
             }
-            ShellKind.Cmd -> listOf("/d", "/s", "/c", command)
+            ShellKind.Cmd -> ShellCommandParts(
+                flags = listOf("/d", "/s", "/c"),
+                operand = command,
+                usesWindowsCmdTail = usesWindowsCmdTail,
+            )
             ShellKind.Python -> if (windows) {
-                listOf("-u", "-c", pythonRunner("'${Base64.encode(command.encodeToByteArray())}'"))
+                ShellCommandParts(
+                    flags = listOf("-u", "-c"),
+                    operand = pythonRunner("'${Base64.encode(command.encodeToByteArray())}'"),
+                )
             } else {
-                listOf(
-                    "-u",
-                    "-c",
-                    "import sys;sys.path[:1]=[''];exec(compile(sys.argv.pop(1),'<string>','exec'))",
-                    command,
+                ShellCommandParts(
+                    flags = listOf(
+                        "-u",
+                        "-c",
+                        "import sys;sys.path[:1]=[''];exec(compile(sys.argv.pop(1),'<string>','exec'))",
+                    ),
+                    operand = command,
                 )
             }
-            ShellKind.Node -> listOf("-e", command)
+            ShellKind.Node -> ShellCommandParts(flags = listOf("-e"), operand = command)
         }
     }
 
-    fun directExecPlan(command: String, login: Boolean, windows: Boolean): DirectExecPlan {
+    fun executionPlan(
+        command: String,
+        login: Boolean,
+        windows: Boolean,
+        usesWindowsCmdTail: Boolean = false,
+    ): ShellExecutionPlan {
         require('\u0000' !in command) { "Shell command must not contain NUL." }
         val bytes = command.encodeToByteArray()
         val windowsScript = windows && (command.hasLineBreak() || bytes.size > 8_192)
         return when (kind) {
             ShellKind.Sh, ShellKind.Bash, ShellKind.Zsh, ShellKind.Fish, ShellKind.Nushell ->
-                DirectExecPlan.Arguments(inlineArguments(command, login, windows))
+                ShellExecutionPlan.Inline(inlineParts(command, login, windows))
             ShellKind.PowerShell -> if (windowsScript) {
                 val flags = if (login) emptyList() else listOf("-NoLogo", "-NoProfile")
                 // Windows PowerShell 5.1 requires BOM for UTF-8 script files.
-                DirectExecPlan.Script(".ps1", "\uFEFF$command") { flags + listOf("-File", it) }
+                ShellExecutionPlan.Script(".ps1", "\uFEFF$command", flags + "-File")
             } else {
-                DirectExecPlan.Arguments(inlineArguments(command, login, windows))
+                ShellExecutionPlan.Inline(inlineParts(command, login, windows))
             }
             ShellKind.Cmd -> if (windowsScript) {
-                DirectExecPlan.Script(".cmd", command.normalizeCrlf()) {
-                    listOf("/d", "/s", "/c", it)
-                }
+                ShellExecutionPlan.Script(
+                    extension = ".cmd",
+                    contents = command.normalizeCrlf(),
+                    flags = listOf("/d", "/s", "/c"),
+                    usesWindowsCmdTail = usesWindowsCmdTail,
+                )
             } else {
-                DirectExecPlan.Arguments(inlineArguments(command, login, windows))
+                ShellExecutionPlan.Inline(inlineParts(command, login, windows, usesWindowsCmdTail))
             }
             ShellKind.Python -> if (bytes.size > (if (windows) 8_192 else 65_536)) {
-                DirectExecPlan.Script(".py", command) { listOf("-u", "-c", PythonFileRunner, it) }
+                ShellExecutionPlan.Script(".py", command, listOf("-u", "-c", PythonFileRunner))
             } else {
-                DirectExecPlan.Arguments(inlineArguments(command, login, windows))
+                ShellExecutionPlan.Inline(inlineParts(command, login, windows))
             }
             ShellKind.Node -> if (windowsScript || bytes.size > 65_536) {
-                DirectExecPlan.Script(".js", command) { listOf(it) }
+                ShellExecutionPlan.Script(".js", command, emptyList())
             } else {
-                DirectExecPlan.Arguments(inlineArguments(command, login, windows))
+                ShellExecutionPlan.Inline(inlineParts(command, login, windows))
             }
         }
     }

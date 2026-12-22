@@ -9,6 +9,11 @@ public actual fun windowsCommandLine(executable: String, arguments: List<String>
     }
 }
 
+@WindowsProcessEncodingApi
+public actual fun windowsCommandLineArgument(argument: String): String = buildString {
+    appendWindowsArgument(argument)
+}
+
 private fun StringBuilder.appendWindowsArgument(value: String) {
     if (value.isNotEmpty() && value.none { it.isWhitespace() || it == '"' }) {
         append(value)

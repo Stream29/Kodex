@@ -9,6 +9,7 @@ package io.github.stream29.kodex.utils.shellclient
 import io.github.stream29.kodex.utils.osenvironment.WindowsProcessEncodingApi
 import io.github.stream29.kodex.utils.osenvironment.windowsProcessPath
 import io.github.stream29.kodex.utils.processclient.NativeManagedProcessHandle
+import io.github.stream29.kodex.utils.processclient.ProcessSession as RawProcessSession
 import io.github.stream29.kodex.utils.processclient.ProcessStartObservation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -31,17 +32,31 @@ import kotlin.concurrent.atomics.AtomicReference
 
 internal class SystemShellClient(
     private val platform: PlatformShellClient,
-) : ShellClient, CoroutineScope by platform {
+) : HostShellClient, CoroutineScope by platform {
     override fun close() = platform.close()
 
     override suspend fun start(command: RawProcessCommand): ProcessSession = startOnPlatform(command)
 
+    override suspend fun launchShellPipes(
+        shell: ResolvedShellSpec,
+        command: String,
+        workingDirectory: Path,
+        login: Boolean,
+    ): RawProcessSession {
+        require(command.isNotBlank()) { "Shell command must not be blank." }
+        require('\u0000' !in command) { "Shell command must not contain NUL." }
+        val base = RawProcessCommand(shell.executable.hostExecutable(), shell.args, workingDirectory)
+        val (prefix, operand) = prepareInlineInvocation(base, inlineShellParts(shell, command, login))
+        return platform.startPipes(prefix, operand)
+    }
+
     private suspend fun startOnPlatform(
         command: RawProcessCommand,
+        operand: String? = null,
         sessionParent: CoroutineScope = platform,
         scriptObservation: ShellScriptObservation? = null,
     ): ProcessSession = try {
-        platform.start(command, sessionParent, scriptObservation)
+        platform.start(command, operand, sessionParent, scriptObservation)
     } catch (failure: CancellationException) {
         throw failure
     } catch (failure: ProcessException) {
@@ -49,6 +64,16 @@ internal class SystemShellClient(
     } catch (failure: Exception) {
         throw ProcessException("Failed to start ${command.executable} in ${command.workingDirectory}.", failure)
     }
+
+    private fun prepareInlineInvocation(
+        base: RawProcessCommand,
+        parts: ShellCommandParts,
+    ): Pair<RawProcessCommand, String> =
+        base.copy(argv = base.argv + parts.flags) to encodeShellOperand(
+            value = parts.operand,
+            isScript = false,
+            isWindowsCmdTail = parts.usesWindowsCmdTail,
+        )
 
     override suspend fun launchShellCommand(
         shell: ResolvedShellSpec,
@@ -70,10 +95,19 @@ internal class SystemShellClient(
             tty,
             requireOutputAck,
         )
-        val plan = ShellKindAdapter(shell.kind).directExecPlan(command, login, shellHostPlatform == ShellHostPlatform.Windows)
+        val windows = shellHostPlatform == ShellHostPlatform.Windows
+        val plan = ShellKindAdapter(shell.kind).executionPlan(
+            command = command,
+            login = login,
+            windows = windows,
+            usesWindowsCmdTail = isPlainWindowsCmd(shell, windows),
+        )
         return when (plan) {
-            is DirectExecPlan.Arguments -> start(raw.copy(argv = raw.argv + plan.argv))
-            is DirectExecPlan.Script -> {
+            is ShellExecutionPlan.Inline -> {
+                val (prefix, operand) = prepareInlineInvocation(raw, plan.parts)
+                startOnPlatform(prefix, operand)
+            }
+            is ShellExecutionPlan.Script -> {
                 val parentJob = platform.coroutineContext.job
                 val outerJob = SupervisorJob(parentJob)
                 val outerScope = CoroutineScope(platform.coroutineContext + outerJob)
@@ -135,7 +169,12 @@ internal class SystemShellClient(
                         createShellScript(plan.extension, plan.contents).also { scriptRef.store(it) }
                     }
                     val inner = startOnPlatform(
-                        command = raw.copy(argv = raw.argv + plan.arguments(created.script.toString())),
+                        command = raw.copy(argv = raw.argv + plan.flags),
+                        operand = encodeShellOperand(
+                            value = created.script.toString(),
+                            isScript = true,
+                            isWindowsCmdTail = plan.usesWindowsCmdTail,
+                        ),
                         sessionParent = outerScope,
                         scriptObservation = observation,
                     )

@@ -19,7 +19,8 @@ import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.mcp.contract.mcpCommandDiagnosticSecrets
 import io.github.stream29.kodex.mcp.impl.McpServiceImpl
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import io.github.stream29.kodex.utils.processclient.ProcessClient
+import io.github.stream29.kodex.utils.shellclient.HostShellClient
+import io.github.stream29.kodex.utils.shellclient.ShellClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -59,14 +60,14 @@ internal class ClientAgentStdioMcpHost(
     daemonScope: CoroutineScope,
     private val environmentId: EnvironmentId,
     private val userHome: Path?,
-    private val processClientFactory: (CoroutineScope) -> ProcessClient = { it.ProcessClient() },
+    private val shellClientFactory: (CoroutineScope) -> HostShellClient = { it.ShellClient() },
 ) {
     private val hostScope = daemonScope.supervisorChildScope()
-    private val sharedProcessClient = lazy {
+    private val sharedShellClient = lazy {
         if (hostState.value.sealed) {
             throw CancellationException("Stdio MCP host is shutting down.")
         }
-        processClientFactory(hostScope)
+        shellClientFactory(hostScope)
     }
     private val hostState = MutableStateFlow(HostState())
     private val changes = Channel<Unit>(Channel.CONFLATED)
@@ -199,7 +200,7 @@ internal class ClientAgentStdioMcpHost(
 
     /**
      * Seals the host non-blockingly and initiates parallel retirement of all active slots
-     * without closing the shared process client or cancelling `hostScope` before retirements finish.
+     * without closing the shared shell client or cancelling `hostScope` before retirements finish.
      */
     fun releaseConfigurationNow() {
         val toRetire = mutableListOf<HostedServer>()
@@ -222,7 +223,7 @@ internal class ClientAgentStdioMcpHost(
         toRetire.forEach { it.beginRetirement() }
     }
 
-    /** Stops and joins all hosted stdio slots and retirements before closing the shared process client. */
+    /** Stops and joins all hosted stdio slots and retirements before closing the shared shell client. */
     suspend fun releaseConfigurationAndJoin() {
         withContext(NonCancellable) {
             releaseConfigurationNow()
@@ -236,8 +237,8 @@ internal class ClientAgentStdioMcpHost(
                     state.copy(retirements = state.retirements.filterNot { it in pending })
                 }
             }
-            if (sharedProcessClient.isInitialized()) {
-                runCatching { sharedProcessClient.value.close() }
+            if (sharedShellClient.isInitialized()) {
+                runCatching { sharedShellClient.value.close() }
             }
             hostScope.cancel()
             hostScope.coroutineContext[Job]?.join()
@@ -534,7 +535,7 @@ internal class ClientAgentStdioMcpHost(
                         settings = settings,
                         stdioWorkingDirectoryOverride = userHome,
                         httpClientFactory = { error("Client-agent stdio MCP host must not instantiate HttpClient.") },
-                        processClientFactory = { sharedProcessClient.value },
+                        shellClientFactory = { sharedShellClient.value },
                     )
                     localService = mcp
                     service.value = mcp

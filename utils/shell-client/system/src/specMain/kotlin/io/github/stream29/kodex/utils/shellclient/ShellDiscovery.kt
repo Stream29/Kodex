@@ -22,14 +22,3 @@ public expect suspend fun discoverHostShells(): HostShellDiscovery
  * @throws kotlinx.coroutines.CancellationException when the calling coroutine is cancelled.
  */
 public expect suspend fun resolveDefaultHostCommandShell(): ResolvedShellSpec
-
-/**
- * Builds the inline argv sequence ([ResolvedShellSpec.args] followed by shell-specific inline
- * flags and [command]) without creating temporary script files.
- *
- * @throws IllegalArgumentException when [command] contains a NUL character.
- */
-public expect fun ResolvedShellSpec.inlineCommandArguments(
-    command: String,
-    login: Boolean = false,
-): List<String>

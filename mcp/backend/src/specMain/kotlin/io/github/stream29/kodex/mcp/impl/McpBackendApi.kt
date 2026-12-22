@@ -16,7 +16,7 @@ import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
 import io.github.stream29.kodex.mcp.contract.PreparedMcpOAuthLogin
-import io.github.stream29.kodex.utils.processclient.ProcessClient
+import io.github.stream29.kodex.utils.shellclient.HostShellClient
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
@@ -79,7 +79,7 @@ public expect class McpServiceImpl : McpService, CoroutineScope {
 
     /**
      * Seals this service, stops settings reconciliation, retires all active and pending
-     * owners in parallel, closes any service-owned process client after retirements settle,
+     * owners in parallel, closes any service-owned shell client after retirements settle,
      * and waits for completion.
      *
      * @throws Throwable the first saved release failure (with distinct later failures suppressed).
@@ -90,7 +90,7 @@ public expect class McpServiceImpl : McpService, CoroutineScope {
 /**
  * Creates an independently cancellable MCP service under this scope.
  * Stdio uses the host user's home unless [stdioWorkingDirectoryOverride] supplies a test home.
- * [httpClientFactory] and [processClientFactory] are invoked lazily only when a runnable server
+ * [httpClientFactory] and [shellClientFactory] are invoked lazily only when a runnable server
  * requires that transport; caller-supplied clients remain caller-owned.
  */
 public expect fun CoroutineScope.McpServiceImpl(
@@ -99,7 +99,7 @@ public expect fun CoroutineScope.McpServiceImpl(
     tokenRefresher: McpOAuthTokenRefresher? = null,
     stdioWorkingDirectoryOverride: Path? = null,
     httpClientFactory: (() -> HttpClient)? = null,
-    processClientFactory: (() -> ProcessClient)? = null,
+    shellClientFactory: (() -> HostShellClient)? = null,
     coordinateRefresh: McpRefreshCoordinator? = null,
 ): McpServiceImpl
 

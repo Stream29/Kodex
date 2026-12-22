@@ -33,6 +33,7 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":utils-shell-client"))
+            api(project(":utils-process-client"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.io.core)
         }
@@ -40,7 +41,6 @@ kotlin {
             api(libs.kotlinx.serialization.core)
             implementation(project(":utils-coroutines"))
             implementation(project(":utils-os-environment"))
-            implementation(project(":utils-process-client"))
         }
     }
 

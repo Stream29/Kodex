@@ -12,6 +12,7 @@ import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -28,15 +29,15 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration.Companion.seconds
 
-internal expect class PlatformProcessClient(
+private class PlatformProcessClient(
     scope: CoroutineScope,
-) : ProcessClient {
-    override val coroutineContext: CoroutineContext
+) : CoroutineScope by scope, ProcessClient {
+    override suspend fun start(command: ProcessCommand): ProcessSession =
+        startPlatformPipe(this, command, operand = null)
 
-    /** Starts [command] without inserting a shell between the caller and child process. */
-    override suspend fun start(command: ProcessCommand): ProcessSession
-
-    override fun close()
+    override fun close() {
+        cancel()
+    }
 }
 
 public actual fun CoroutineScope.ProcessClient(): ProcessClient {

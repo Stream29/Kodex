@@ -11,7 +11,6 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -36,32 +35,31 @@ import kotlin.coroutines.resumeWithException
 // Blocking pipes must not exhaust the default IO permits needed to terminate them.
 internal val processIo = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ProcessIO")
 
-internal actual class PlatformProcessClient actual constructor(
-    scope: CoroutineScope,
-) :
-    CoroutineScope by scope,
-    ProcessClient {
-
-    actual override suspend fun start(command: ProcessCommand): ProcessSession {
-        val observation = currentCoroutineContext()[ProcessStartObservation]
-        return this@PlatformProcessClient.acquireProcessSession(processIo, observation) {
-            this@PlatformProcessClient.requireOpen()
-            command.startJvmProcess(this@PlatformProcessClient, observation)
-        }
-    }
-
-    actual override fun close() {
-        cancel()
+@NativeProcessAdapterApi
+public actual suspend fun startPlatformPipe(
+    owner: CoroutineScope,
+    prefix: ProcessCommand,
+    operand: String?,
+): ProcessSession {
+    if (operand != null) require('\u0000' !in operand) { "Process operand must not contain NUL." }
+    val observation = currentCoroutineContext()[ProcessStartObservation]
+    return owner.acquireProcessSession(processIo, observation) {
+        owner.requireOpen()
+        prefix.startJvmProcess(owner, operand, observation)
     }
 }
 
-internal fun ProcessCommand.toProcessBuilder(): ProcessBuilder {
-    val builder = ProcessBuilder(
-        buildList(arguments.size + 1) {
-            add(executable)
-            addAll(arguments)
-        },
-    )
+internal fun ProcessCommand.toProcessBuilder(operand: String? = null): ProcessBuilder {
+    val builder = if (operand == null) {
+        ProcessBuilder(
+            buildList(arguments.size + 1) {
+                add(executable)
+                addAll(arguments)
+            },
+        )
+    } else {
+        ProcessBuilder(executable, *arguments.toTypedArray(), operand)
+    }
     val workdir = workingDirectory.toString()
     if (workdir != ".") {
         builder.directory(File(workdir))
@@ -74,9 +72,10 @@ internal fun ProcessCommand.toProcessBuilder(): ProcessBuilder {
 
 private suspend fun ProcessCommand.startJvmProcess(
     ownerScope: CoroutineScope,
+    operand: String?,
     observation: ProcessStartObservation?,
 ): ProcessSession {
-    val builder = toProcessBuilder()
+    val builder = toProcessBuilder(operand)
     val process = try {
         builder.start().also { observation?.markMayStillRun() }
     } catch (failure: Throwable) {
@@ -88,19 +87,19 @@ private suspend fun ProcessCommand.startJvmProcess(
         // The lifecycle is installed last. Until then the starter owns all pipes.
         throw withContext(NonCancellable) {
             val cleanup = ProcessCleanup()
-            val terminated = cleanup.attemptObserved(observation, "jvm.rollbackTerminate") { terminateProcessTree(process) }
+            cleanup.attemptObserved(observation, "jvm.rollbackTerminate") { terminateProcessTree(process) }
             cleanup.attemptObserved(observation, "jvm.rollbackCloseStdin") { process.outputStream.close() }
             cleanup.attemptObserved(observation, "jvm.rollbackCloseStdout") { process.inputStream.close() }
             cleanup.attemptObserved(observation, "jvm.rollbackCloseStderr") { process.errorStream.close() }
-            val exited = cleanup.attemptObserved(observation, "jvm.rollbackAwaitExit") {
+            cleanup.attemptObserved(observation, "jvm.rollbackAwaitExit") {
                 awaitProcessExit(process)
                 observation?.confirmExited()
             }
             finalizeRollbackFailure(
                 primary = failure,
                 cleanupFailure = cleanup.failure,
-                unconfirmed = !terminated || !exited,
-                unconfirmedMessage = "JVM process termination or exit wait could not be confirmed.",
+                unconfirmed = cleanup.failure != null,
+                unconfirmedMessage = "JVM process termination, pipe close, or exit wait could not be confirmed.",
             )
         }
     }

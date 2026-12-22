@@ -31,7 +31,6 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -46,19 +45,17 @@ import platform.windows.WAIT_TIMEOUT
 import platform.windows.WaitForSingleObject
 import kotlin.time.Duration.Companion.seconds
 
-internal actual class PlatformProcessClient actual constructor(
-    scope: CoroutineScope,
-) : CoroutineScope by scope, ProcessClient {
-    actual override suspend fun start(command: ProcessCommand): ProcessSession {
-        val observation = currentCoroutineContext()[ProcessStartObservation]
-        return acquireProcessSession(WindowsProcessStart, observation) {
-            requireOpen()
-            command.startWindowsProcess(this@PlatformProcessClient, observation)
-        }
-    }
-
-    actual override fun close() {
-        cancel()
+@NativeProcessAdapterApi
+public actual suspend fun startPlatformPipe(
+    owner: CoroutineScope,
+    prefix: ProcessCommand,
+    operand: String?,
+): ProcessSession {
+    if (operand != null) require('\u0000' !in operand) { "Process operand must not contain NUL." }
+    val observation = currentCoroutineContext()[ProcessStartObservation]
+    return owner.acquireProcessSession(WindowsProcessStart, observation) {
+        owner.requireOpen()
+        prefix.startWindowsProcess(owner, operand, observation)
     }
 }
 
@@ -66,6 +63,7 @@ internal val WindowsProcessStart = Dispatchers.IO.limitedParallelism(Int.MAX_VAL
 
 private suspend fun ProcessCommand.startWindowsProcess(
     owner: CoroutineScope,
+    operand: String?,
     observation: ProcessStartObservation?,
 ): ProcessSession {
     val pipes = mutableListOf<ProcessPipe>()
@@ -88,8 +86,10 @@ private suspend fun ProcessCommand.startWindowsProcess(
         val (processHandle, threadHandle) = memScoped {
             val processOut = alloc<COpaquePointerVar>()
             val threadOut = alloc<COpaquePointerVar>()
+            val encodedPrefix = windowsCommandLine(executable.windowsProcessPath(), arguments)
+            val commandLine = if (operand == null) encodedPrefix else "$encodedPrefix $operand"
             val result = kodex_spawn_windows_process(
-                processOut.ptr, threadOut.ptr, windowsCommandLine(executable.windowsProcessPath(), arguments).wcstr.ptr,
+                processOut.ptr, threadOut.ptr, commandLine.wcstr.ptr,
                 workingDirectory.toString().windowsProcessPath().wcstr.ptr, processEnvironment(environment)?.wcstr?.ptr,
                 input.child, output.child, error.child,
             )

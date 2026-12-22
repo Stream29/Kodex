@@ -18,6 +18,14 @@ public inline fun String.windowsProcessPath(): String = replace('/', '\\')
 public expect fun windowsCommandLine(executable: String, arguments: List<String>): String
 
 /**
+ * Encodes one literal [argument] as ordinary Windows argv using MSVCRT quoting rules.
+ * Pass a stable, NUL-free value, not a pre-quoted shell command tail. No path conversion
+ * or validation is performed.
+ */
+@WindowsProcessEncodingApi
+public expect fun windowsCommandLineArgument(argument: String): String
+
+/**
  * Overlays stable, validated [overrides] on an inherited Windows environment, matching
  * names case-insensitively. For no overrides, inherit directly instead of reading a block.
  * [readEntry] synchronously reads one string without its NUL at a UTF-16 code-unit offset

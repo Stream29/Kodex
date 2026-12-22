@@ -11,11 +11,9 @@ import io.github.stream29.kodex.utils.osenvironment.requireUserHomeDirectory
 import io.github.stream29.kodex.utils.processclient.NativeManagedProcessSession
 import io.github.stream29.kodex.utils.processclient.NativeProcessAdapterApi
 import io.github.stream29.kodex.utils.processclient.NativeProcessTeardownKind
-import io.github.stream29.kodex.utils.processclient.ProcessClient
-import io.github.stream29.kodex.utils.processclient.ProcessCommand
 import io.github.stream29.kodex.utils.processclient.ProcessRollbackUnconfirmed
 import io.github.stream29.kodex.utils.processclient.ProcessSession
-import io.github.stream29.kodex.utils.shellclient.inlineCommandArguments
+import io.github.stream29.kodex.utils.shellclient.HostShellClient
 import io.github.stream29.kodex.utils.shellclient.resolveDefaultHostCommandShell
 import io.modelcontextprotocol.kotlin.sdk.client.CoroutineStdioSink
 import io.modelcontextprotocol.kotlin.sdk.client.CoroutineStdioSource
@@ -171,12 +169,13 @@ private fun Throwable.suppressOnce(next: Throwable) {
  * recording root exit, raw release, and reader completion directly in [attemptState]
  * and preserving the constructor failure with any distinct cleanup failure suppressed.
  *
+ * @throws IllegalArgumentException when the command is blank or the command or working directory contains NUL.
  * @throws io.github.stream29.kodex.utils.processclient.ProcessException when
- * the process owner is closed or the platform rejects process creation.
+ * the shell owner is closed or the platform rejects process creation.
  * @throws kotlinx.coroutines.CancellationException when startup is cancelled.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
-internal suspend fun ProcessClient.openMcpStdioTransport(
+internal suspend fun HostShellClient.openMcpStdioTransport(
     configuration: McpServerConfiguration.Stdio,
     workingDirectory: Path? = null,
     attemptState: StdioAttemptState? = null,
@@ -184,12 +183,11 @@ internal suspend fun ProcessClient.openMcpStdioTransport(
     val knownSecrets = mcpCommandDiagnosticSecrets(configuration.command)
     val shell = resolveDefaultHostCommandShell()
     val process = try {
-        start(
-            ProcessCommand(
-                executable = shell.executable,
-                arguments = shell.inlineCommandArguments(configuration.command, login = false),
-                workingDirectory = workingDirectory ?: requireUserHomeDirectory(),
-            ),
+        launchShellPipes(
+            shell = shell,
+            command = configuration.command,
+            workingDirectory = workingDirectory ?: requireUserHomeDirectory(),
+            login = false,
         )
     } catch (failure: Throwable) {
         if (failure.hasProcessRollbackUnconfirmed()) {

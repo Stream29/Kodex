@@ -53,7 +53,7 @@ public class RemoteMcpService internal constructor(
         configurationStore = store,
         tokenRefresher = refresher,
         coordinateRefresh = coordinator,
-        processClientFactory = { error("Cloud MCP service must not instantiate ProcessClient.") },
+        shellClientFactory = { error("Cloud MCP service must not instantiate HostShellClient.") },
     )
     private val remoteStdioProxyClients = RemoteStdioProxyClients(scope, settings, bridge)
 

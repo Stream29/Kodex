@@ -33,6 +33,7 @@ internal expect class PlatformShellClient(
 
     suspend fun start(
         command: RawProcessCommand,
+        operand: String? = null,
         sessionParent: CoroutineScope = this,
         scriptObservation: ShellScriptObservation? = null,
     ): ProcessSession
@@ -40,7 +41,7 @@ internal expect class PlatformShellClient(
     override fun close()
 }
 
-public actual fun CoroutineScope.ShellClient(): ShellClient {
+public actual fun CoroutineScope.ShellClient(): HostShellClient {
     return SystemShellClient(PlatformShellClient(supervisorChildScope()))
 }
 
