@@ -28,29 +28,6 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
-import org.intellij.markdown.MarkdownElementTypes
-import org.intellij.markdown.MarkdownTokenTypes
-import org.intellij.markdown.ast.ASTNode
-import org.intellij.markdown.ast.findChildOfType
-import org.intellij.markdown.ast.getTextInNode
-
-internal fun mermaidFenceSource(content: String, node: ASTNode): String? {
-    if (node.type != MarkdownElementTypes.CODE_FENCE ||
-        node.findChildOfType(MarkdownTokenTypes.CODE_FENCE_END) == null
-    ) return null
-    val info = node.findChildOfType(MarkdownTokenTypes.FENCE_LANG)?.getTextInNode(content) ?: return null
-    if (!info.trimStart().takeWhile { !it.isWhitespace() }.toString().equals("mermaid", ignoreCase = true)) return null
-    // The marker has already separated list and blockquote prefixes. Only the two
-    // line breaks adjacent to the delimiters belong to the fence rather than the source.
-    val body = buildString {
-        for (token in node.children) {
-            if (token.type == MarkdownTokenTypes.CODE_FENCE_CONTENT || token.type == MarkdownTokenTypes.EOL) {
-                append(content, token.startOffset, token.endOffset)
-            }
-        }
-    }.removePrefix("\n").removeSuffix("\n").removeSuffix("\r")
-    return body.takeUnless(String::isBlank)
-}
 
 internal enum class MermaidVisibility { Outside, Nearby, Visible }
 

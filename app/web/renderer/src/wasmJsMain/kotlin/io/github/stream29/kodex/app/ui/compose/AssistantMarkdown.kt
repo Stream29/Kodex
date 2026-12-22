@@ -51,7 +51,6 @@ import com.mikepenz.markdown.compose.components.MarkdownComponents
 import com.mikepenz.markdown.compose.components.markdownComponents
 import com.mikepenz.markdown.compose.elements.MarkdownCodeBackground
 import com.mikepenz.markdown.compose.elements.MarkdownCodeBlock
-import com.mikepenz.markdown.compose.elements.MarkdownCodeFence
 import com.mikepenz.markdown.compose.elements.MarkdownTableBasicText
 import com.mikepenz.markdown.m3.markdownColor
 import com.mikepenz.markdown.m3.markdownTypography
@@ -68,6 +67,8 @@ import org.intellij.markdown.ast.findChildOfType
 import org.intellij.markdown.ast.getTextInNode
 import org.intellij.markdown.MarkdownElementTypes
 import org.intellij.markdown.MarkdownTokenTypes
+import org.intellij.markdown.html.HtmlGenerator
+import org.intellij.markdown.parser.markerblocks.MarkerBlockProvider
 import org.intellij.markdown.flavours.gfm.GFMElementTypes.BLOCK_MATH
 import org.intellij.markdown.flavours.gfm.GFMElementTypes.INLINE_MATH
 import org.intellij.markdown.flavours.gfm.GFMElementTypes.HEADER
@@ -588,14 +589,18 @@ private fun rememberAssistantMarkdownComponents(
             setextHeading2 = math.textComponent(CurrentComponentsBridge.setextHeading2),
             codeFence = { model ->
                 val cache = LocalMermaidCache.current
-                val diagram = remember(model.node) { mermaidFenceSource(model.content, model.node) }
-                if (diagram != null && cache != null) {
-                    key(model.node.startOffset, diagram) {
-                        AssistantMermaidBlock(diagram, model.typography.code, cache)
-                    }
-                } else {
-                    MarkdownCodeFence(content = model.content, node = model.node, style = model.typography.code) { code, language, style ->
-                        AssistantCodeBlockBox(code = code, language = language, style = style)
+                val fence = remember(model.node) { extractCodeFenceContent(model.content, model.node) }
+                if (fence != null) {
+                    if (fence.isMermaid && cache != null) {
+                        key(model.node.startOffset, fence.body) {
+                            AssistantMermaidBlock(fence.body, model.typography.code, cache)
+                        }
+                    } else {
+                        AssistantCodeBlockBox(
+                            code = fence.body,
+                            language = fence.language,
+                            style = model.typography.code,
+                        )
                     }
                 }
             },
@@ -646,6 +651,59 @@ private fun AssistantMarkdownImageNode(source: String, node: ASTNode) {
         node.assistantMarkdownImage(source, links, imageEnvironment, recorded)
     }
     AssistantMarkdownImage(image, inline = false)
+}
+
+private data class CodeFenceContent(
+    val body: String,
+    val language: String?,
+    val closed: Boolean,
+) {
+    val isMermaid: Boolean
+        get() = closed &&
+            language != null &&
+            language.trimStart().takeWhile { !it.isWhitespace() }.equals("mermaid", ignoreCase = true) &&
+            body.isNotBlank()
+}
+
+private fun extractCodeFenceContent(content: String, node: ASTNode): CodeFenceContent? {
+    if (node.type != MarkdownElementTypes.CODE_FENCE || node.children.size < 3) return null
+    var startNode: ASTNode? = null
+    var langNode: ASTNode? = null
+    var closed = false
+    var skippedOpeningEol = false
+    val rawBody = buildString {
+        for (child in node.children) {
+            when (child.type) {
+                MarkdownTokenTypes.CODE_FENCE_START -> if (startNode == null) startNode = child
+                MarkdownTokenTypes.FENCE_LANG -> if (langNode == null) langNode = child
+                MarkdownTokenTypes.CODE_FENCE_END -> closed = true
+                MarkdownTokenTypes.EOL -> {
+                    if (!skippedOpeningEol) {
+                        skippedOpeningEol = true
+                    } else {
+                        append(content, child.startOffset, child.endOffset)
+                    }
+                }
+                MarkdownTokenTypes.CODE_FENCE_CONTENT -> append(content, child.startOffset, child.endOffset)
+            }
+        }
+    }
+    val trimmedTail = if (closed && rawBody.endsWith('\n')) {
+        val tailLength = if (rawBody.length >= 2 && rawBody[rawBody.length - 2] == '\r') 2 else 1
+        rawBody.substring(0, rawBody.length - tailLength)
+    } else {
+        rawBody
+    }
+    val openingIndent = startNode?.let { MarkerBlockProvider.passSmallIndent(it.getTextInNode(content)) } ?: 0
+    val body = HtmlGenerator.trimIndents(trimmedTail, openingIndent).toString()
+    val language = langNode?.let { lang ->
+        val end = if (lang.endOffset > lang.startOffset &&
+            content[lang.endOffset - 1] == '\r' &&
+            content.getOrNull(lang.endOffset) == '\n'
+        ) lang.endOffset - 1 else lang.endOffset
+        content.substring(lang.startOffset, end)
+    }
+    return CodeFenceContent(body = body, language = language, closed = closed)
 }
 
 @Composable

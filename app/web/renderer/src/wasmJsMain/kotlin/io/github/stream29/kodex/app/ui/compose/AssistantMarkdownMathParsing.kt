@@ -80,13 +80,17 @@ private class AssistantMarkdownMarkerProcessor(productionHolder: ProductionHolde
     private val providers = buildList<MarkerBlockProvider<MarkerProcessor.StateInfo>> {
         val alert = GitHubAlertMarkerProvider()
         val table = GitHubTableMarkerProvider()
+        val fence = AssistantCodeFenceProvider()
         add(alert)
-        val common = super.getMarkerBlockProviders()
-        val afterFence = common.indexOfFirst { it is CodeFenceProvider } + 1
-        check(afterFence > 0) { "Review display math precedence after upgrading CommonMark" }
-        addAll(common.take(afterFence))
+        val base = super.getMarkerBlockProviders()
+        val fenceIndex = base.indexOfFirst { it is CodeFenceProvider }
+        check(fenceIndex >= 0 && base.indexOfLast { it is CodeFenceProvider } == fenceIndex) {
+            "Review code fence and display math precedence after upgrading CommonMark"
+        }
+        val common = base.map { if (it is CodeFenceProvider) fence else it }
+        addAll(common.take(fenceIndex + 1))
         add(DisplayMathBlockProvider(common + table))
-        addAll(common.drop(afterFence))
+        addAll(common.drop(fenceIndex + 1))
         add(table)
     }
 
@@ -98,6 +102,7 @@ private class AssistantMarkdownMarkerProcessor(productionHolder: ProductionHolde
         constraints: MarkdownConstraints,
         productionHolder: ProductionHolder,
     ) {
+        if (stateInfo.lastBlock is AssistantCodeFenceMarkerBlock) return
         val line = pos.currentLine
         val checkbox = if (constraints is GFMConstraints && constraints.hasCheckbox()) {
             line.indexOf('[', pos.offsetInCurrentLine)
@@ -120,6 +125,79 @@ private class AssistantMarkdownMarkerProcessor(productionHolder: ProductionHolde
                 SequentialParser.Node(middle..end, GFMTokenTypes.CHECK_BOX),
             ),
         )
+    }
+}
+
+private class AssistantCodeFenceProvider : CodeFenceProvider() {
+    override fun createMarkerBlocks(
+        pos: LookaheadText.Position,
+        productionHolder: ProductionHolder,
+        stateInfo: MarkerProcessor.StateInfo,
+    ): List<MarkerBlock> {
+        val opening = obtainFenceOpeningInfo(pos, stateInfo.currentConstraints) ?: return emptyList()
+        val end = pos.nextLineOrEofOffset
+        val infoStart = end - opening.info.length
+        productionHolder.addProduction(
+            listOf(SequentialParser.Node(pos.offset..infoStart, MarkdownTokenTypes.CODE_FENCE_START)),
+        )
+        if (opening.info.isNotEmpty()) {
+            productionHolder.addProduction(
+                listOf(SequentialParser.Node(infoStart..end, MarkdownTokenTypes.FENCE_LANG)),
+            )
+        }
+        return listOf(
+            AssistantCodeFenceMarkerBlock(stateInfo.currentConstraints, productionHolder, opening.delimiter),
+        )
+    }
+}
+
+private class AssistantCodeFenceMarkerBlock(
+    constraints: MarkdownConstraints,
+    private val productionHolder: ProductionHolder,
+    private val delimiter: String,
+) : MarkerBlockImpl(constraints, productionHolder.mark()) {
+    override fun allowsSubBlocks(): Boolean = false
+    override fun isInterestingOffset(pos: LookaheadText.Position): Boolean = true
+    override fun calcNextInterestingOffset(pos: LookaheadText.Position): Int = pos.nextLineOrEofOffset
+    override fun getDefaultAction(): ClosingAction = ClosingAction.DONE
+    override fun getDefaultNodeType(): IElementType = MarkdownElementTypes.CODE_FENCE
+
+    override fun doProcessToken(
+        pos: LookaheadText.Position,
+        currentConstraints: MarkdownConstraints,
+    ): ProcessingResult {
+        if (pos.offsetInCurrentLine != -1) return ProcessingResult.CANCEL
+        val next = constraints.applyToNextLine(pos)
+        if (!next.extendsPrev(constraints)) return ProcessingResult.DEFAULT
+        val line = pos.currentLine
+        val prefix = next.getCharsEaten(line)
+        val start = pos.offset + 1
+        val end = pos.nextLineOrEofOffset
+        if (isClosingLine(line, prefix, pos.nextLineOffset != null)) {
+            productionHolder.addProduction(
+                listOf(SequentialParser.Node(start..end, MarkdownTokenTypes.CODE_FENCE_END)),
+            )
+            scheduleProcessingResult(end, ProcessingResult.DEFAULT)
+        } else {
+            val contentStart = start + prefix
+            if (contentStart < end) {
+                productionHolder.addProduction(
+                    listOf(SequentialParser.Node(contentStart..end, MarkdownTokenTypes.CODE_FENCE_CONTENT)),
+                )
+            }
+        }
+        return ProcessingResult.CANCEL
+    }
+
+    private fun isClosingLine(line: CharSequence, prefix: Int, hasNextLine: Boolean): Boolean {
+        val matchEnd = if (hasNextLine && line.lastOrNull() == '\r') line.length - 1 else line.length
+        val start = MarkerBlockProvider.passSmallIndent(line, prefix)
+        val fenceChar = delimiter[0]
+        var index = start
+        while (index < matchEnd && line[index] == fenceChar) index++
+        if (index - start < delimiter.length) return false
+        while (index < matchEnd && line[index].isHorizontalSpace()) index++
+        return index == matchEnd
     }
 }
 
