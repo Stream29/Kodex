@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.providerssettings
 
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageUnavailableReason
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpUsageEligibility
 import io.github.stream29.kodex.acp.contract.canRefresh
@@ -11,8 +12,10 @@ import io.github.stream29.kodex.acp.contract.snapshotOrNull
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
+import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderImageModelPatch
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.llmProviderFor
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
@@ -25,11 +28,20 @@ import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
 import io.github.stream29.kodex.app.usagereset.createUsageResetViewModel
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.app.settings.contract.settingsDiagnostic
+import io.github.stream29.kodex.openai.MaxEffectiveContextWindowPercent
+import io.github.stream29.kodex.openai.MinEffectiveContextWindowPercent
+import io.github.stream29.kodex.openai.ModelCatalogAttemptDiagnostic
+import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
+import io.github.stream29.kodex.openai.ModelCatalogSource
+import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
+import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
+import io.github.stream29.kodex.openai.parseEffectiveContextWindowPercent
 import io.github.stream29.kodex.openai.parseHumanTokenCount
 import io.github.stream29.kodex.openai.validateExtraModelIds
 import io.github.stream29.kodex.openai.validateModelOverrideRules
@@ -39,11 +51,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Instant
 
 public actual fun createProvidersSettingsViewModel(
     dataSource: ProvidersSettingsDataSource,
@@ -57,14 +73,18 @@ private class DefaultProvidersSettingsViewModel(
     private val owner = SupervisorJob(ownerScope.coroutineContext[Job])
     private val scope = CoroutineScope(ownerScope.coroutineContext + owner)
     private var nextToken: Long = 1L
+    private var nextCatalogRefreshEpoch = 0L
+    private val catalogRefreshTrackers = mutableMapOf<String, CatalogRefreshTracker>()
     private var usageObservationJob: Job? = null
-    private var usageObservationProviderId: String? = null
+    private var observedOAuthUsage: OAuthUsageObservation? = null
+    private var usageObservationToken: Long? = null
     private val observedProviderUsage = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Unavailable)
     private var acpRefreshJob: Job? = null
     private var acpCatalogEpoch: Long = 0L
     private var acpUsageObservationJob: Job? = null
     private var acpUsageObservationToken: Long? = null
-    private var acpUsageObservedKey: Pair<String, AcpLaunchIdentity>? = null
+    private var acpUsageObservedTarget: AcpUsageObservedTarget? = null
+    private var acpUsageRequestToken: Long? = null
 
     private val mutableState = MutableStateFlow(
         ProvidersSettingsState(
@@ -96,6 +116,7 @@ private class DefaultProvidersSettingsViewModel(
                     environments = envs,
                     acpClients = syncClientOnlineFlags(mutableState.value.acpClients, envs),
                 )
+                reconcileAcpDetail()
             }
         }
         scope.launch {
@@ -114,19 +135,19 @@ private class DefaultProvidersSettingsViewModel(
         val nextRemembered = extractRememberedSummaryModels(catalogs, current.rememberedSummaryModels)
             .filterKeys { it in validIds }
         val nextTestStates = current.testStates.filterKeys { it in validIds }
-        val nextRefreshStates = current.catalogRefreshStates.filterKeys { it in validIds }
+        val nextRefreshStates = reconcileCatalogRefreshes(current, catalogs)
         val route = current.route
-        val detailDeleted = route is ProvidersRoute.ProviderDetail && route.providerId !in validIds
-        if (detailDeleted) {
-            stopUsageObservation()
-            closeUsageResetChild()
+        val detailProvider = (route as? ProvidersRoute.ProviderDetail)?.let { detail ->
+            catalogs.firstOrNull { it.provider.id == detail.providerId }?.provider
         }
+        val detailDeleted = route is ProvidersRoute.ProviderDetail && detailProvider == null
+        if (detailDeleted) stopUsageObservation()
         val nextRoute = if (detailDeleted) ProvidersRoute.Overview else route
         val dialogProviderId = current.dialog.targetProviderId()
         val dialogDeleted = dialogProviderId != null && dialogProviderId !in validIds
         val nextDialog = if (dialogDeleted) ProvidersDialog.Hidden else current.dialog
         val nextReturnFocus = current.returnFocusProviderId?.takeIf { it in validIds }
-        mutableState.value = current.copy(
+        val nextState = current.copy(
             providerCatalogs = catalogs,
             testStates = nextTestStates,
             catalogRefreshStates = nextRefreshStates,
@@ -139,12 +160,28 @@ private class DefaultProvidersSettingsViewModel(
             rememberedSummaryModels = nextRemembered,
             dialog = nextDialog,
         )
+        val previous = observedOAuthUsage
+        if (previous != null && detailProvider != null) {
+            val next = detailProvider.toOAuthUsageObservation()
+            // A renewal is not a change of account. Only recover a missing refresh action
+            // when a conflated catalog update may have skipped RefreshFailed.
+            val recoverUnavailable = next?.connection?.health == ProviderHealth.Active &&
+                observedProviderUsage.value == SettingsAccountUsageState.Unavailable &&
+                usageObservationJob?.isActive != true && previous.lastRefreshAt != next.lastRefreshAt
+            if (previous.connection != next?.connection || recoverUnavailable) {
+                startUsageObservation(nextState, next)
+                return
+            }
+            observedOAuthUsage = next
+        }
+        mutableState.value = nextState
     }
 
     // --- Lifecycle & Navigation ---
 
     override fun showPage() {
         if (!active) return
+        clearExpiredCatalogCooldowns()
         refreshAcpClients()
         val acpDetail = mutableState.value.route as? ProvidersRoute.AcpClientDetail
         if (acpDetail != null) {
@@ -159,8 +196,8 @@ private class DefaultProvidersSettingsViewModel(
             navigateToOverview()
             return
         }
-        if (provider.protocol == ProviderProtocol.ChatGptOAuth && usageObservationProviderId != provider.id) {
-            startUsageObservation(provider.id)
+        if (observedOAuthUsage == null && provider.protocol == ProviderProtocol.ChatGptOAuth) {
+            startUsageObservation(mutableState.value, provider.toOAuthUsageObservation())
         }
     }
 
@@ -168,13 +205,13 @@ private class DefaultProvidersSettingsViewModel(
         if (!active) return
         stopUsageObservation()
         stopAcpUsageObservation()
-        closeUsageResetChild()
         acpRefreshJob?.cancel()
         acpRefreshJob = null
         acpCatalogEpoch++
         mutableState.value = mutableState.value.copy(
             dialog = ProvidersDialog.Hidden,
             acpClientsLoading = false,
+            detailUsage = SettingsAccountUsageState.Unavailable,
             returnFocusProviderId = null,
             returnFocusAcpClientId = null,
             acpClientUsage = null,
@@ -186,29 +223,21 @@ private class DefaultProvidersSettingsViewModel(
     override fun openProviderDetail(providerId: String) {
         if (!active) return
         val provider = findProvider(providerId) ?: return
-        stopUsageObservation()
+        clearExpiredCatalogCooldowns()
         stopAcpUsageObservation()
-        closeUsageResetChild()
-        mutableState.value = mutableState.value.copy(
+        val detail = mutableState.value.copy(
             route = ProvidersRoute.ProviderDetail(provider.id),
             returnFocusProviderId = null,
             returnFocusAcpClientId = null,
             acpClientUsage = null,
             acpClientProbing = false,
             acpClientProbeError = null,
-            detailUsage = if (provider.protocol == ProviderProtocol.ChatGptOAuth) {
-                SettingsAccountUsageState.Loading()
-            } else {
-                SettingsAccountUsageState.Unavailable
-            },
             detailUpdating = false,
             detailError = null,
             showAllEffectiveModels = false,
             dialog = ProvidersDialog.Hidden,
         )
-        if (provider.protocol == ProviderProtocol.ChatGptOAuth) {
-            startUsageObservation(provider.id)
-        }
+        startUsageObservation(detail, provider.toOAuthUsageObservation())
     }
 
     override fun openAcpClientDetail(clientId: String) {
@@ -216,7 +245,6 @@ private class DefaultProvidersSettingsViewModel(
         val client = mutableState.value.acpClients.firstOrNull { it.id == clientId } ?: return
         stopUsageObservation()
         stopAcpUsageObservation()
-        closeUsageResetChild()
         mutableState.value = mutableState.value.copy(
             route = ProvidersRoute.AcpClientDetail(clientId),
             dialog = ProvidersDialog.Hidden,
@@ -234,17 +262,15 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     private fun startAcpUsageObservation(client: AcpClientConfig) {
-        val clientId = client.id
-        val launchKey = client.acpLaunchIdentity()
         val token = nextToken++
         acpUsageObservationToken = token
-        acpUsageObservedKey = clientId to launchKey
+        acpUsageObservedTarget = observedAcpUsageTarget(client, mutableState.value.environments)
         val eligibility = classifyAcpUsageEligibility(client.command, client.args)
         mutableState.value = mutableState.value.copy(acpClientUsage = when (eligibility) {
             is AcpUsageEligibility.Unsupported -> AcpAccountUsageState.Unavailable(eligibility.reason)
             AcpUsageEligibility.SupportedAgyCli -> AcpAccountUsageState.Loading()
         })
-        loadAcpUsage(clientId, token, refresh = false)
+        if (eligibility == AcpUsageEligibility.SupportedAgyCli) loadAcpUsage(client.id, token, refresh = false)
     }
 
     override fun refreshAcpClientUsage(clientId: String) {
@@ -255,32 +281,35 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     private fun loadAcpUsage(clientId: String, token: Long, refresh: Boolean) {
+        val requestToken = nextToken++
+        acpUsageRequestToken = requestToken
         acpUsageObservationJob?.cancel()
         if (refresh) mutableState.value = mutableState.value.copy(
             acpClientUsage = AcpAccountUsageState.Loading(mutableState.value.acpClientUsage?.snapshotOrNull()),
         )
         acpUsageObservationJob = scope.launch {
             try {
-                val cached = if (refresh) null else dataSource.getAcpClientAccountUsage(clientId)
-                if (!isCurrentAcpDetail(clientId, token)) return@launch
-                // Join a probe already in progress; a cached Loading frame has no stream to finish it.
-                val usage = when (cached) {
-                    null -> dataSource.refreshAcpClientAccountUsage(clientId)
-                    is AcpAccountUsageState.Loading -> dataSource.refreshAcpClientAccountUsage(clientId, 60L)
-                    else -> cached
+                val usage = if (refresh) {
+                    dataSource.refreshAcpClientAccountUsage(clientId)
+                } else {
+                    dataSource.getAcpClientAccountUsage(clientId)
                 }
                 ensureActive()
-                if (isCurrentAcpDetail(clientId, token)) mutableState.value = mutableState.value.copy(acpClientUsage = usage)
+                if (isCurrentAcpDetail(clientId, token) && acpUsageRequestToken == requestToken) {
+                    mutableState.value = mutableState.value.copy(acpClientUsage = usage)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
-                setAcpUsageError(clientId, token, failure)
+                ensureActive()
+                if (isCurrentAcpDetail(clientId, token) && acpUsageRequestToken == requestToken) {
+                    setAcpUsageError(failure)
+                }
             }
         }
     }
 
-    private fun setAcpUsageError(clientId: String, token: Long, failure: Throwable) {
-        if (!isCurrentAcpDetail(clientId, token)) return
+    private fun setAcpUsageError(failure: Throwable) {
         val state = mutableState.value
         mutableState.value = state.copy(
             acpClientUsage = AcpAccountUsageState.Failed(
@@ -298,7 +327,8 @@ private class DefaultProvidersSettingsViewModel(
 
     private fun stopAcpUsageObservation() {
         acpUsageObservationToken = null
-        acpUsageObservedKey = null
+        acpUsageObservedTarget = null
+        acpUsageRequestToken = null
         acpUsageObservationJob?.cancel()
         acpUsageObservationJob = null
     }
@@ -311,9 +341,12 @@ private class DefaultProvidersSettingsViewModel(
             ?.takeIf { id -> mutableState.value.acpClients.any { it.id == id } }
         stopUsageObservation()
         stopAcpUsageObservation()
-        closeUsageResetChild()
+        val refreshStates = mutableState.value.catalogRefreshStates
         mutableState.value = mutableState.value.copy(
             route = ProvidersRoute.Overview,
+            catalogRefreshStates = if (originId != null && refreshStates[originId] !is ProviderModelRefreshState.Refreshing) {
+                removeCatalogRefresh(originId)
+            } else refreshStates,
             returnFocusProviderId = originId,
             returnFocusAcpClientId = acpOriginId,
             acpClientUsage = null,
@@ -654,7 +687,7 @@ private class DefaultProvidersSettingsViewModel(
                 mutableState.value = mutableState.value.copy(
                     dialog = nextDialog,
                     testStates = mutableState.value.testStates - current.providerId,
-                    catalogRefreshStates = mutableState.value.catalogRefreshStates - current.providerId,
+                    catalogRefreshStates = removeCatalogRefresh(current.providerId),
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -974,8 +1007,10 @@ private class DefaultProvidersSettingsViewModel(
             navigateToOverview()
             return
         }
-        val parsedRule = parseRuleDraft(current.draft).getOrElse { invalid ->
-            setEditRuleError(token, invalid.message ?: "Invalid override rule.", generationConflict = false)
+        val parsed = parseRuleDraft(current.draft)
+        val parsedRule = parsed.rule
+        if (parsedRule == null) {
+            setEditRuleError(token, checkNotNull(parsed.error), generationConflict = false)
             return
         }
         val nextRules = current.baseRules.toMutableList()
@@ -1040,8 +1075,10 @@ private class DefaultProvidersSettingsViewModel(
         val existing = current.baseRules
         val targetIndex = index + delta
         if (targetIndex !in existing.indices) return
-        val parsedRule = parseRuleDraft(current.draft).getOrElse { invalid ->
-            setEditRuleError(token, invalid.message ?: "Invalid override rule.", generationConflict = false)
+        val parsed = parseRuleDraft(current.draft)
+        val parsedRule = parsed.rule
+        if (parsedRule == null) {
+            setEditRuleError(token, checkNotNull(parsed.error), generationConflict = false)
             return
         }
         val nextRules = existing.toMutableList()
@@ -1185,55 +1222,116 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun refreshProviderModels(providerId: String) {
-        if (!active || providerId.isBlank()) return
-        val existing = mutableState.value.catalogRefreshStates[providerId]
-        if (existing?.refreshing == true) return
-        mutableState.value = mutableState.value.copy(
-            catalogRefreshStates = mutableState.value.catalogRefreshStates + (
-                providerId to ProviderModelRefreshState(refreshing = true)
-            ),
-        )
+        if (!active || mutableState.value.providerCatalogs.llmProviderFor(providerId) == null) return
+        if (mutableState.value.catalogRefreshStates[providerId] is ProviderModelRefreshState.Refreshing) return
+        val tracker = CatalogRefreshTracker(++nextCatalogRefreshEpoch)
+        catalogRefreshTrackers.put(providerId, tracker)?.cooldownJob?.cancel()
+        setCatalogRefresh(providerId, ProviderModelRefreshState.Refreshing)
         scope.launch {
-            try {
-                val result = dataSource.refreshProviderModelCatalog(providerId)
-                if (!active || findProvider(providerId) == null) return@launch
-                mutableState.value = mutableState.value.copy(
-                    catalogRefreshStates = mutableState.value.catalogRefreshStates + (
-                        providerId to ProviderModelRefreshState(
-                            refreshing = false,
-                            lastOutcome = result.outcome,
-                            retryAfterAt = result.retryAfterAt,
-                            error = null,
-                        )
-                    ),
-                )
+            if (!isCurrentCatalogRefresh(providerId, tracker.epoch)) return@launch
+            val result = try {
+                dataSource.refreshProviderModelCatalog(providerId)
             } catch (cancelled: CancellationException) {
+                if (isCurrentCatalogRefresh(providerId, tracker.epoch)) setCatalogRefresh(providerId, null)
                 throw cancelled
             } catch (failure: Throwable) {
-                if (active && findProvider(providerId) != null) {
-                    mutableState.value = mutableState.value.copy(
-                        catalogRefreshStates = mutableState.value.catalogRefreshStates + (
-                            providerId to ProviderModelRefreshState(
-                                refreshing = false,
-                                error = failure.settingsDiagnostic("Could not refresh model catalog"),
-                            )
-                        ),
-                    )
-                }
+                if (!isCurrentCatalogRefresh(providerId, tracker.epoch)) return@launch
+                val entry = mutableState.value.providerCatalogs.llmProviderFor(providerId) ?: return@launch
+                tracker.anchor = entry.catalogStatus.refreshAnchor(entry.provider)
+                val message = failure.settingsDiagnostic("Could not refresh model catalog")
+                setCatalogRefresh(providerId, ProviderModelRefreshState.Failed(message))
                 dataSource.reportFailure(failure)
+                return@launch
             }
+            if (!isCurrentCatalogRefresh(providerId, tracker.epoch)) return@launch
+            val entry = mutableState.value.providerCatalogs.llmProviderFor(providerId) ?: return@launch
+            val feedback = when (result.outcome) {
+                ModelCatalogRefreshOutcome.Succeeded, ModelCatalogRefreshOutcome.Failed -> {
+                    setCatalogRefresh(providerId, null)
+                    return@launch
+                }
+                ModelCatalogRefreshOutcome.Cooldown -> ProviderModelRefreshState.Cooldown(result.retryAfterAt)
+                ModelCatalogRefreshOutcome.Unavailable -> ProviderModelRefreshState.Unavailable
+                ModelCatalogRefreshOutcome.Superseded -> ProviderModelRefreshState.Superseded
+            }
+            val anchor = result.status.refreshAnchor(entry.provider)
+            val now = Clock.System.now()
+            if (entry.catalogStatus.hasAdvancedPast(anchor) || feedback.isExpiredAt(now)) {
+                setCatalogRefresh(providerId, null)
+                return@launch
+            }
+            tracker.anchor = anchor
+            val deadline = (feedback as? ProviderModelRefreshState.Cooldown)?.retryAfterAt
+            if (deadline != null) {
+                val remaining = (deadline - now).coerceAtLeast(Duration.ZERO)
+                tracker.cooldownJob = scope.launch {
+                    delay(remaining)
+                    if (isCurrentCatalogRefresh(providerId, tracker.epoch)) setCatalogRefresh(providerId, null)
+                }
+            }
+            setCatalogRefresh(providerId, feedback)
         }
     }
 
+    private fun isCurrentCatalogRefresh(providerId: String, epoch: Long): Boolean =
+        active && catalogRefreshTrackers[providerId]?.epoch == epoch
+
+    private fun setCatalogRefresh(providerId: String, state: ProviderModelRefreshState?) {
+        val current = mutableState.value
+        val next = if (state == null) removeCatalogRefresh(providerId) else current.catalogRefreshStates + (providerId to state)
+        mutableState.value = current.copy(catalogRefreshStates = next)
+    }
+
+    private fun removeCatalogRefresh(
+        providerId: String,
+        states: Map<String, ProviderModelRefreshState> = mutableState.value.catalogRefreshStates,
+    ): Map<String, ProviderModelRefreshState> {
+        val tracker = catalogRefreshTrackers.remove(providerId) ?: return states
+        tracker.cooldownJob?.cancel()
+        return states - providerId
+    }
+
+    private fun clearExpiredCatalogCooldowns() {
+        val now = Clock.System.now()
+        for ((id, state) in mutableState.value.catalogRefreshStates) {
+            if (state.isExpiredAt(now)) setCatalogRefresh(id, null)
+        }
+    }
+
+    private fun reconcileCatalogRefreshes(
+        current: ProvidersSettingsState,
+        catalogs: List<ProviderCatalogEntry>,
+    ): Map<String, ProviderModelRefreshState> {
+        var retained = current.catalogRefreshStates
+        if (retained.isEmpty()) return retained
+        val now = Clock.System.now()
+        for ((id, state) in current.catalogRefreshStates) {
+            val previous = current.providerCatalogs.llmProviderFor(id)
+            val next = catalogs.llmProviderFor(id)
+            val anchor = catalogRefreshTrackers[id]?.anchor
+            val stale = when {
+                previous == null || next == null -> true
+                next.provider.catalogConnection() != (anchor?.connection ?: previous.provider.catalogConnection()) -> true
+                anchor == null -> false // Still in flight: only a connection change can invalidate this request.
+                else -> state.isExpiredAt(now) || next.catalogStatus.hasAdvancedPast(anchor) ||
+                    next.catalogStatus.wasResetFrom(previous.catalogStatus)
+            }
+            if (stale) retained = removeCatalogRefresh(id, retained)
+        }
+        return retained
+    }
+
     override fun refreshProviderUsage(providerId: String) {
-        if (!active || providerId != usageObservationProviderId || usageObservationJob?.isActive == true) return
-        usageObservationJob = scope.launch { loadProviderUsage(providerId, refresh = true) }
+        val token = usageObservationToken ?: return
+        if (!isCurrentProviderUsage(providerId, token) || usageObservationJob?.isActive == true) return
+        usageObservationJob = scope.launch { loadProviderUsage(providerId, token, refresh = true) }
     }
 
     override fun requestProviderUsageReset(providerId: String) {
-        if (!active || providerId != usageObservationProviderId) return
+        val token = usageObservationToken ?: return
+        if (!isCurrentProviderUsage(providerId, token)) return
         val provider = findProvider(providerId) ?: return
-        if (provider.protocol != ProviderProtocol.ChatGptOAuth) return
+        if (provider.protocol != ProviderProtocol.ChatGptOAuth || provider.health != ProviderHealth.Active) return
         val existing = mutableUsageReset.value
         if (existing != null) {
             existing.show()
@@ -1242,10 +1340,16 @@ private class DefaultProvidersSettingsViewModel(
         val child = createUsageResetViewModel(
             dependencies = object : UsageResetDependencies {
                 override val usage: StateFlow<SettingsAccountUsageState> = observedProviderUsage
-                override suspend fun consume(creditId: String) = dataSource.consumeProviderUsageReset(providerId, creditId)
-                    .also { loadProviderUsage(providerId, refresh = false) }
+                override suspend fun consume(creditId: String): CodexRateLimitResetOutcome {
+                    currentCoroutineContext().ensureActive()
+                    if (!isCurrentProviderUsage(providerId, token)) throw CancellationException("Provider usage changed.")
+                    val outcome = dataSource.consumeProviderUsageReset(providerId, creditId)
+                    if (isCurrentProviderUsage(providerId, token)) loadProviderUsage(providerId, token, refresh = false)
+                    return outcome
+                }
+
                 override suspend fun refreshUsage() {
-                    loadProviderUsage(providerId, refresh = true, propagate = true)
+                    loadProviderUsage(providerId, token, refresh = true, propagate = true)
                 }
             },
             ownerScope = scope,
@@ -1285,10 +1389,7 @@ private class DefaultProvidersSettingsViewModel(
                 dataSource.deleteProvider(deletedId)
                 if (!active) return@launch
                 val wasOnDeletedDetail = (mutableState.value.route as? ProvidersRoute.ProviderDetail)?.providerId == deletedId
-                if (wasOnDeletedDetail) {
-                    stopUsageObservation()
-                    closeUsageResetChild()
-                }
+                if (wasOnDeletedDetail) stopUsageObservation()
                 val nextDialog = if (currentDialogToken() == token) ProvidersDialog.Hidden else mutableState.value.dialog
                 mutableState.value = mutableState.value.copy(
                     dialog = nextDialog,
@@ -1299,7 +1400,7 @@ private class DefaultProvidersSettingsViewModel(
                     detailError = if (wasOnDeletedDetail) null else mutableState.value.detailError,
                     showAllEffectiveModels = if (wasOnDeletedDetail) false else mutableState.value.showAllEffectiveModels,
                     testStates = mutableState.value.testStates - deletedId,
-                    catalogRefreshStates = mutableState.value.catalogRefreshStates - deletedId,
+                    catalogRefreshStates = removeCatalogRefresh(deletedId),
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1651,10 +1752,13 @@ private class DefaultProvidersSettingsViewModel(
         if (mutableState.value.closed) return
         stopUsageObservation()
         stopAcpUsageObservation()
-        closeUsageResetChild()
         acpRefreshJob?.cancel()
+        catalogRefreshTrackers.values.forEach { it.cooldownJob?.cancel() }
+        catalogRefreshTrackers.clear()
         mutableState.value = mutableState.value.copy(
             dialog = ProvidersDialog.Hidden,
+            catalogRefreshStates = emptyMap(),
+            detailUsage = SettingsAccountUsageState.Unavailable,
             acpClientUsage = null,
             closed = true,
         )
@@ -1671,8 +1775,11 @@ private class DefaultProvidersSettingsViewModel(
             navigateToOverview()
             return
         }
-        val nextKey = client.id to client.acpLaunchIdentity()
-        if (acpUsageObservedKey != nextKey) {
+        val token = acpUsageObservationToken ?: return
+        val previous = acpUsageObservedTarget
+        val next = observedAcpUsageTarget(client, current.environments)
+        if (previous == next) return
+        if (previous == null || previous.clientId != next.clientId || previous.launchKey != next.launchKey) {
             stopAcpUsageObservation()
             mutableState.value = mutableState.value.copy(
                 acpClientUsage = null,
@@ -1680,7 +1787,19 @@ private class DefaultProvidersSettingsViewModel(
                 acpClientProbeError = null,
             )
             startAcpUsageObservation(client)
+            return
         }
+
+        // Only the connection changed. Keep the detail token used by an in-flight options probe.
+        acpUsageObservedTarget = next
+        if (classifyAcpUsageEligibility(client.command, client.args) != AcpUsageEligibility.SupportedAgyCli) return
+        val usage = current.acpClientUsage
+        if (next.online && usage is AcpAccountUsageState.Unavailable &&
+            usage.reason == AcpAccountUsageUnavailableReason.EnvironmentOffline
+        ) {
+            mutableState.value = current.copy(acpClientUsage = AcpAccountUsageState.Loading(usage.previous))
+        }
+        loadAcpUsage(client.id, token, refresh = false)
     }
 
     private fun submitInlineProviderUpdate(
@@ -1720,17 +1839,37 @@ private class DefaultProvidersSettingsViewModel(
         }
     }
 
-    private fun startUsageObservation(providerId: String) {
-        usageObservationJob?.cancel()
-        usageObservationProviderId = providerId
-        usageObservationJob = scope.launch { loadProviderUsage(providerId, refresh = false) }
+    private fun startUsageObservation(state: ProvidersSettingsState, next: OAuthUsageObservation?) {
+        stopUsageObservation()
+        observedOAuthUsage = next
+        val connection = next?.connection
+        if (connection == null || connection.health != ProviderHealth.Active) {
+            mutableState.value = state.copy(detailUsage = SettingsAccountUsageState.Unavailable)
+            return
+        }
+        val token = nextToken++
+        usageObservationToken = token
+        val loading = SettingsAccountUsageState.Loading()
+        observedProviderUsage.value = loading
+        mutableState.value = state.copy(detailUsage = loading)
+        usageObservationJob = scope.launch { loadProviderUsage(connection.providerId, token, refresh = false) }
     }
 
-    private suspend fun loadProviderUsage(providerId: String, refresh: Boolean, propagate: Boolean = false) {
+    private fun isCurrentProviderUsage(providerId: String, token: Long): Boolean {
+        val connection = observedOAuthUsage?.connection ?: return false
+        return active && usageObservationToken == token && connection.providerId == providerId &&
+            connection.health == ProviderHealth.Active && mutableState.value.route == ProvidersRoute.ProviderDetail(providerId)
+    }
+
+    private suspend fun loadProviderUsage(providerId: String, token: Long, refresh: Boolean, propagate: Boolean = false) {
         val context = currentCoroutineContext()
-        fun publish(usage: SettingsAccountUsageState) {
+        fun current(): Boolean {
             context.ensureActive()
-            if (!active || usageObservationProviderId != providerId) return
+            return isCurrentProviderUsage(providerId, token)
+        }
+        if (!current()) return
+        fun publish(usage: SettingsAccountUsageState) {
+            if (!current()) return
             observedProviderUsage.value = usage
             mutableState.value = mutableState.value.copy(detailUsage = usage)
         }
@@ -1739,13 +1878,16 @@ private class DefaultProvidersSettingsViewModel(
         try {
             val cached = if (refresh) null else dataSource.getProviderAccountUsage(providerId)
             when (cached) {
-                null, is SettingsAccountUsageState.Loading, is SettingsAccountUsageState.Redeeming ->
+                null, is SettingsAccountUsageState.Loading, is SettingsAccountUsageState.Redeeming -> {
+                    if (!current()) return
                     publish(dataSource.refreshProviderAccountUsage(providerId))
+                }
                 else -> publish(cached)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
+            if (!current()) return
             publish(SettingsAccountUsageState.Failed(failure.diagnosticMessage("Could not load account usage."), previous))
             if (propagate) throw failure
             if (refresh) dataSource.reportFailure(failure)
@@ -1753,9 +1895,11 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     private fun stopUsageObservation() {
+        usageObservationToken = null
+        observedOAuthUsage = null
         usageObservationJob?.cancel()
         usageObservationJob = null
-        usageObservationProviderId = null
+        closeUsageResetChild()
         observedProviderUsage.value = SettingsAccountUsageState.Unavailable
     }
 
@@ -1875,40 +2019,31 @@ private fun ProviderModelOverrideRule.toRuleDraft(): RuleDraft = RuleDraft(
     autoCompactionLimitText = autoCompactionTokenLimit?.toString().orEmpty(),
 )
 
-private fun parseRuleDraft(draft: RuleDraft): Result<ProviderModelOverrideRule> {
+public actual fun parseRuleDraft(draft: RuleDraft): ParsedRuleDraft {
     val pattern = draft.pattern.trim()
-    if (pattern.isEmpty()) {
-        return Result.failure(IllegalArgumentException("Pattern is required."))
+    val contextWindow = parseHumanTokenCount(draft.contextWindowText)
+    val contextWindowError = if (contextWindow == null && draft.contextWindowText.isNotBlank()) {
+        "Context window must be a positive integer or decimal k/m value (e.g. 256k, 1m)."
+    } else null
+    val usablePercent = parseEffectiveContextWindowPercent(draft.usablePercentText)
+    val usablePercentError = if (usablePercent == null && draft.usablePercentText.isNotBlank()) {
+        "Usable % must be an integer between $MinEffectiveContextWindowPercent and $MaxEffectiveContextWindowPercent."
+    } else null
+    val autoCompactionLimit = parseHumanTokenCount(draft.autoCompactionLimitText)
+    val autoCompactionLimitError = if (autoCompactionLimit == null && draft.autoCompactionLimitText.isNotBlank()) {
+        "Auto-compaction limit must be a positive integer or decimal k/m value (e.g. 200k)."
+    } else null
+
+    val error = when {
+        pattern.isEmpty() -> "Pattern is required."
+        contextWindowError != null -> contextWindowError
+        usablePercentError != null -> usablePercentError
+        autoCompactionLimitError != null -> autoCompactionLimitError
+        contextWindow == null && usablePercent == null && autoCompactionLimit == null ->
+            "Specify at least one override field."
+        else -> null
     }
-    val contextWindow = if (draft.contextWindowText.isBlank()) {
-        null
-    } else {
-        parseHumanTokenCount(draft.contextWindowText)
-            ?: return Result.failure(
-                IllegalArgumentException("Context window must be a positive integer or decimal k/m value (e.g. 256k, 1m)."),
-            )
-    }
-    val usablePercent = if (draft.usablePercentText.isBlank()) {
-        null
-    } else {
-        val parsed = draft.usablePercentText.trim().toLongOrNull()
-        if (parsed == null || parsed !in 1L..100L) {
-            return Result.failure(IllegalArgumentException("Usable % must be an integer between 1 and 100."))
-        }
-        parsed
-    }
-    val autoCompactionLimit = if (draft.autoCompactionLimitText.isBlank()) {
-        null
-    } else {
-        parseHumanTokenCount(draft.autoCompactionLimitText)
-            ?: return Result.failure(
-                IllegalArgumentException("Auto-compaction limit must be a positive integer or decimal k/m value (e.g. 200k)."),
-            )
-    }
-    if (contextWindow == null && usablePercent == null && autoCompactionLimit == null) {
-        return Result.failure(IllegalArgumentException("Specify at least one override field."))
-    }
-    return runCatching {
+    val result = if (error != null) null else runCatching {
         ProviderModelOverrideRule(
             pattern = pattern,
             contextWindow = contextWindow,
@@ -1916,6 +2051,17 @@ private fun parseRuleDraft(draft: RuleDraft): Result<ProviderModelOverrideRule> 
             autoCompactionTokenLimit = autoCompactionLimit,
         )
     }
+    return ParsedRuleDraft(
+        trimmedPattern = pattern,
+        contextWindow = contextWindow,
+        contextWindowError = contextWindowError,
+        usablePercent = usablePercent,
+        usablePercentError = usablePercentError,
+        autoCompactionLimit = autoCompactionLimit,
+        autoCompactionLimitError = autoCompactionLimitError,
+        rule = result?.getOrNull(),
+        error = error ?: result?.exceptionOrNull()?.let { it.message ?: "Invalid override rule." },
+    )
 }
 
 private fun buildCompactionStrategy(
@@ -1942,6 +2088,64 @@ private fun Throwable.isProviderGenerationConflict(): Boolean {
 }
 
 private fun Throwable.diagnosticMessage(fallback: String): String = settingsDiagnostic(fallback)
+
+private data class ProviderAccountConnection(
+    val providerId: String,
+    val accountId: String?,
+    val email: String?,
+    val health: ProviderHealth,
+)
+
+private fun ProviderSummary.accountConnection(): ProviderAccountConnection =
+    ProviderAccountConnection(id, accountId, email, health)
+
+private class CatalogRefreshTracker(val epoch: Long) {
+    var anchor: CatalogRefreshAnchor? = null
+    var cooldownJob: Job? = null
+}
+
+private data class CatalogConnectionSignature(
+    val llmEnabled: Boolean,
+    val baseUrl: String?,
+    val apiKeyMasked: String?,
+    val account: ProviderAccountConnection,
+)
+
+// A same-account renewal can itself cause Superseded. lastRefreshAt must not dismiss that feedback.
+private fun ProviderSummary.catalogConnection(): CatalogConnectionSignature =
+    CatalogConnectionSignature(ProviderCapability.Llm in capabilities, baseUrl, apiKeyMasked, accountConnection())
+
+private data class CatalogRefreshAnchor(
+    val attempt: ModelCatalogAttemptDiagnostic?,
+    val lastSucceededAt: Instant?,
+    val connection: CatalogConnectionSignature,
+)
+
+private fun ModelCatalogStatus.refreshAnchor(provider: ProviderSummary): CatalogRefreshAnchor =
+    CatalogRefreshAnchor(lastAttempt, lastSucceededAt, provider.catalogConnection())
+
+private fun ModelCatalogStatus.hasAdvancedPast(anchor: CatalogRefreshAnchor): Boolean {
+    val attempt = lastAttempt
+    if (attempt != null && attempt != anchor.attempt &&
+        (anchor.attempt == null || attempt.attemptedAt >= anchor.attempt.attemptedAt)
+    ) return true
+    val success = lastSucceededAt ?: return false
+    return anchor.lastSucceededAt == null || success > anchor.lastSucceededAt
+}
+
+// Only adjacent stream snapshots establish a reset: the RPC snapshot may be ahead of both.
+private fun ModelCatalogStatus.wasResetFrom(previous: ModelCatalogStatus): Boolean =
+    (previous.lastAttempt != null && lastAttempt == null) ||
+        (previous.lastSucceededAt != null && lastSucceededAt == null) ||
+        (previous.source == ModelCatalogSource.Remote && source == ModelCatalogSource.BuiltIn)
+
+private fun ProviderModelRefreshState.isExpiredAt(now: Instant): Boolean =
+    this is ProviderModelRefreshState.Cooldown && retryAfterAt != null && retryAfterAt <= now
+
+private data class OAuthUsageObservation(val connection: ProviderAccountConnection, val lastRefreshAt: Instant?)
+
+private fun ProviderSummary.toOAuthUsageObservation(): OAuthUsageObservation? =
+    if (protocol == ProviderProtocol.ChatGptOAuth) OAuthUsageObservation(accountConnection(), lastRefreshAt) else null
 
 private fun syncClientOnlineFlags(
     clients: List<AcpClientConfig>,
@@ -1979,3 +2183,20 @@ private data class AcpLaunchIdentity(
 
 private fun AcpClientConfig.acpLaunchIdentity(): AcpLaunchIdentity =
     AcpLaunchIdentity(environmentId, command, args)
+
+private data class AcpUsageObservedTarget(
+    val clientId: String,
+    val launchKey: AcpLaunchIdentity,
+    val online: Boolean,
+    val connectionGeneration: ConnectionGeneration?,
+)
+
+private fun observedAcpUsageTarget(
+    client: AcpClientConfig,
+    environments: List<EnvironmentDescriptor>,
+): AcpUsageObservedTarget = AcpUsageObservedTarget(
+    clientId = client.id,
+    launchKey = client.acpLaunchIdentity(),
+    online = client.online,
+    connectionGeneration = environments.firstOrNull { it.environmentId.value == client.environmentId }?.connectionGeneration,
+)

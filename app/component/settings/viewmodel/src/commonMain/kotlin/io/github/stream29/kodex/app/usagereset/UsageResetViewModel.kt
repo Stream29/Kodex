@@ -8,6 +8,10 @@ import io.github.stream29.kodex.app.settings.contract.settingsDiagnostic
 import io.github.stream29.kodex.app.settings.contract.snapshotOrNull
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetDependencies
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -88,7 +92,11 @@ private class DefaultUsageResetViewModel(
             } catch (failure: Throwable) {
                 currentCoroutineContext().ensureActive()
                 if (!owner.isActive) return@launch
-                UsageResetState.ConsumeFailed(expected.option, diagnostic = failure.settingsDiagnostic("Use reset"))
+                UsageResetState.ConsumeFailed(
+                    expected.option,
+                    diagnostic = failure.settingsDiagnostic("Use reset"),
+                    notApplied = failure.resetNotApplied(),
+                )
             } finally {
                 operationActive = false
             }
@@ -158,3 +166,12 @@ private class DefaultUsageResetViewModel(
         mutable.value = UsageResetState.Hidden
     }
 }
+
+private fun Throwable.resetNotApplied(): Boolean =
+    when (val failure = (this as? BusinessCallException)?.failure) {
+        BusinessCallFailure.NotSent -> true
+        is BusinessCallFailure.Reported -> failure.error.effect == BusinessEffect.NotApplied &&
+            (failure.error.code == BusinessErrorCode.USAGE_RESET_NOT_AVAILABLE ||
+                failure.error.code == BusinessErrorCode.CREDENTIAL_NOT_FOUND)
+        else -> false
+    }

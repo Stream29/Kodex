@@ -11,14 +11,14 @@ import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageUnavailableReason
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.app.accountusage.AccountUsageState
-import io.github.stream29.kodex.app.modelcatalog.ModelCatalogSettingsState
 import io.github.stream29.kodex.app.providerssettings.CompactionStrategyKind
 import io.github.stream29.kodex.app.providerssettings.ProviderConnectionTestState
 import io.github.stream29.kodex.app.providerssettings.ProvidersDialog
 import io.github.stream29.kodex.app.providerssettings.ProvidersRoute
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsState
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
-import io.github.stream29.kodex.app.providerssettings.RuleDraft
+import io.github.stream29.kodex.app.providerssettings.ParsedRuleDraft
+import io.github.stream29.kodex.app.providerssettings.parseRuleDraft
 import io.github.stream29.kodex.app.providerssettings.compactionKinds
 import io.github.stream29.kodex.app.providerssettings.displayLabel
 import io.github.stream29.kodex.app.providerssettings.formatAcpClientArgs
@@ -47,17 +47,19 @@ import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.accountusage.AccountUsageContent
 import io.github.stream29.kodex.cli.accountusage.AcpAccountUsageContent
+import io.github.stream29.kodex.cli.accountusage.groupedDecimal
 import io.github.stream29.kodex.cli.modelcatalog.ModelCatalogStatusContent
 import io.github.stream29.kodex.cli.usagereset.UsageResetContent
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.EffectiveModelProjection
+import io.github.stream29.kodex.openai.MaxEffectiveContextWindowPercent
+import io.github.stream29.kodex.openai.MinEffectiveContextWindowPercent
 import io.github.stream29.kodex.openai.ModelFieldSource
 import io.github.stream29.kodex.openai.ModelOverrideWarning
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.matchesModelPattern
-import io.github.stream29.kodex.openai.parseHumanTokenCount
 import io.github.stream29.kodex.openai.projectEffectiveModel
 
 @Composable
@@ -537,13 +539,8 @@ private fun ProviderDetailContent(
                     UiText("Built-in Gemini Interactions catalog", UiTextRole.Supporting)
                 } else {
                     ModelCatalogStatusContent(
-                        state = ModelCatalogSettingsState(
-                            status = entry.catalogStatus,
-                            refreshing = refreshState?.refreshing == true,
-                            lastRefreshOutcome = refreshState?.lastOutcome,
-                            retryAfterAt = refreshState?.retryAfterAt,
-                            statusLoadDiagnostic = refreshState?.error,
-                        ),
+                        status = entry.catalogStatus,
+                        refreshState = refreshState,
                         onRefresh = { viewModel.refreshProviderModels(provider.id) },
                     )
 
@@ -1127,6 +1124,7 @@ private fun EditRuleModal(
     frame: ProvidersFooterDialogFrameSlot,
 ) {
     val draft = dialog.draft
+    val parsedDraft = parseRuleDraft(draft)
     val editable = !dialog.saving
     val dismiss = { if (!dialog.saving) viewModel.dismissDialog(dialog.token) }
     val ruleIndex = dialog.ruleIndex
@@ -1197,29 +1195,20 @@ private fun EditRuleModal(
                     viewModel.updateRuleDraft(dialog.token) { it.copy(contextWindowText = value) }
                 },
             )
-            if (draft.contextWindowText.isNotBlank()) {
-                val parsed = parseHumanTokenCount(draft.contextWindowText)
-                if (parsed != null) {
-                    UiText("Parsed context window: ${parsed.groupedDecimal()} tokens", UiTextRole.Supporting)
-                } else {
-                    UiText("Invalid token count. Use a positive integer or decimal k/m suffix.", UiTextRole.Error)
-                }
+            parsedDraft.contextWindow?.let {
+                UiText("Parsed context window: ${it.groupedDecimal()} tokens", UiTextRole.Supporting)
             }
+            parsedDraft.contextWindowError?.let { UiText(it, UiTextRole.Error) }
             renderer.TextField(
                 token = "rule-pct-${dialog.token}-${dialog.expectedGeneration}",
-                label = "Usable % (1-100)",
+                label = "Usable % ($MinEffectiveContextWindowPercent-$MaxEffectiveContextWindowPercent)",
                 value = draft.usablePercentText,
                 autoFocus = false,
                 onChange = { value ->
                     viewModel.updateRuleDraft(dialog.token) { it.copy(usablePercentText = value) }
                 },
             )
-            if (draft.usablePercentText.isNotBlank()) {
-                val parsed = draft.usablePercentText.trim().toLongOrNull()
-                if (parsed == null || parsed !in 1L..100L) {
-                    UiText("Usable % must be an integer between 1 and 100.", UiTextRole.Error)
-                }
-            }
+            parsedDraft.usablePercentError?.let { UiText(it, UiTextRole.Error) }
             renderer.TextField(
                 token = "rule-auto-${dialog.token}-${dialog.expectedGeneration}",
                 label = "Auto-compaction limit (e.g. 200k)",
@@ -1229,14 +1218,10 @@ private fun EditRuleModal(
                     viewModel.updateRuleDraft(dialog.token) { it.copy(autoCompactionLimitText = value) }
                 },
             )
-            if (draft.autoCompactionLimitText.isNotBlank()) {
-                val parsed = parseHumanTokenCount(draft.autoCompactionLimitText)
-                if (parsed != null) {
-                    UiText("Parsed auto-compaction limit: ${parsed.groupedDecimal()} tokens", UiTextRole.Supporting)
-                } else {
-                    UiText("Invalid token count. Use a positive integer or decimal k/m suffix.", UiTextRole.Error)
-                }
+            parsedDraft.autoCompactionLimit?.let {
+                UiText("Parsed auto-compaction limit: ${it.groupedDecimal()} tokens", UiTextRole.Supporting)
             }
+            parsedDraft.autoCompactionLimitError?.let { UiText(it, UiTextRole.Error) }
 
             // Live match & before -> after preview against baseModels
             if (entry != null) {
@@ -1244,7 +1229,7 @@ private fun EditRuleModal(
                     entry = entry,
                     baseRules = dialog.baseRules,
                     ruleIndex = ruleIndex,
-                    draft = draft,
+                    parsedDraft = parsedDraft,
                 )
             }
 
@@ -1258,9 +1243,9 @@ private fun RuleLivePreviewSection(
     entry: ProviderCatalogEntry,
     baseRules: List<ProviderModelOverrideRule>,
     ruleIndex: Int?,
-    draft: RuleDraft,
+    parsedDraft: ParsedRuleDraft,
 ) {
-    val trimmedPattern = draft.pattern.trim()
+    val trimmedPattern = parsedDraft.trimmedPattern
     val baseModels = entry.baseModels
     val matchedBase = if (trimmedPattern.isEmpty()) {
         emptyList()
@@ -1282,7 +1267,7 @@ private fun RuleLivePreviewSection(
     } else {
         baseRules
     }
-    val draftRule = tryBuildPreviewRule(draft)
+    val draftRule = parsedDraft.rule
     val previewRules = if (draftRule == null) {
         null
     } else if (ruleIndex != null && ruleIndex in baseRules.indices) {
@@ -1636,22 +1621,6 @@ private fun formatProjectionDiff(
     }
 }
 
-private fun tryBuildPreviewRule(draft: RuleDraft): ProviderModelOverrideRule? {
-    val pattern = draft.pattern.trim().takeIf(String::isNotEmpty) ?: return null
-    val ctx = if (draft.contextWindowText.isBlank()) null else parseHumanTokenCount(draft.contextWindowText) ?: return null
-    val pct = if (draft.usablePercentText.isBlank()) null else {
-        draft.usablePercentText.trim().toLongOrNull()?.takeIf { it in 1L..100L } ?: return null
-    }
-    val auto = if (draft.autoCompactionLimitText.isBlank()) null else parseHumanTokenCount(draft.autoCompactionLimitText) ?: return null
-    if (ctx == null && pct == null && auto == null) return null
-    return ProviderModelOverrideRule(
-        pattern = pattern,
-        contextWindow = ctx,
-        effectiveContextWindowPercent = pct,
-        autoCompactionTokenLimit = auto,
-    )
-}
-
 private fun ModelFieldSource.displayLabel(): String = when (this) {
     is ModelFieldSource.Rule -> "rule #${index + 1}"
     ModelFieldSource.Base -> "base"
@@ -1664,13 +1633,6 @@ private fun ModelOverrideWarning.displayText(): String = when (this) {
 }
 
 private fun Long?.formatTokens(): String = this?.groupedDecimal() ?: "none"
-
-private fun Long.groupedDecimal(): String {
-    val raw = toString()
-    val sign = raw.takeWhile { it == '-' }
-    val digits = raw.removePrefix(sign)
-    return sign + digits.reversed().chunked(3).joinToString(",").reversed()
-}
 
 private fun AcpClientConfig.environmentConnectivityLabel(): String =
     if (online) "Environment online" else "Environment offline"

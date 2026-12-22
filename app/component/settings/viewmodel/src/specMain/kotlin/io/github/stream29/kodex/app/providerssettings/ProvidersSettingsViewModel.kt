@@ -18,7 +18,6 @@ import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
@@ -118,13 +117,14 @@ public sealed interface ProviderConnectionTestState {
     public data class Failed(public val message: String) : ProviderConnectionTestState
 }
 
-/** Per-provider manual model catalog refresh state. */
-public data class ProviderModelRefreshState(
-    public val refreshing: Boolean = false,
-    public val lastOutcome: ModelCatalogRefreshOutcome? = null,
-    public val retryAfterAt: Instant? = null,
-    public val error: String? = null,
-)
+/** Transient manual refresh feedback. Completed catalog attempts belong to [ProviderCatalogEntry.catalogStatus]. */
+public sealed interface ProviderModelRefreshState {
+    public data object Refreshing : ProviderModelRefreshState
+    public data class Cooldown(public val retryAfterAt: Instant?) : ProviderModelRefreshState
+    public data object Unavailable : ProviderModelRefreshState
+    public data object Superseded : ProviderModelRefreshState
+    public data class Failed(public val message: String) : ProviderModelRefreshState
+}
 
 /** Selectable compaction strategy variant for provider editors and details views. */
 public enum class CompactionStrategyKind {
@@ -182,6 +182,37 @@ public data class RuleDraft(
     public val usablePercentText: String = "",
     public val autoCompactionLimitText: String = "",
 )
+
+/**
+ * Field feedback is independent of the pattern and other fields. Blank fields have neither a value nor an error.
+ *
+ * @property contextWindow Parsed window in tokens, or null if blank or invalid.
+ * @property contextWindowError Window error, or null if blank or valid.
+ * @property usablePercent Parsed integer percentage, or null if blank or invalid.
+ * @property usablePercentError Percentage error, or null if blank or valid.
+ * @property autoCompactionLimit Parsed limit in tokens, or null if blank or invalid.
+ * @property autoCompactionLimitError Limit error, or null if blank or valid.
+ * @property rule Rule for preview and submission, or null if the draft is invalid.
+ * @property error First submission error, or null if the rule is valid.
+ */
+public data class ParsedRuleDraft(
+    public val trimmedPattern: String,
+    public val contextWindow: Long?,
+    public val contextWindowError: String?,
+    public val usablePercent: Long?,
+    public val usablePercentError: String?,
+    public val autoCompactionLimit: Long?,
+    public val autoCompactionLimitError: String?,
+    public val rule: ProviderModelOverrideRule?,
+    public val error: String?,
+) {
+    init {
+        require((rule != null) xor (error != null))
+    }
+}
+
+/** Parses one draft. Duplicate patterns are checked separately against the complete rule list. */
+public expect fun parseRuleDraft(draft: RuleDraft): ParsedRuleDraft
 
 /** Result of parsing an ACP client argument string in plain or JSON string-array mode. */
 public sealed interface AcpClientArgsParseResult {

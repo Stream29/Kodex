@@ -5,10 +5,9 @@ import kotlinx.coroutines.flow.StateFlow
 /**
  * Observable, non-persistent usage for the currently authenticated Codex account.
  *
- * Published snapshots and reset attempts are account-bound: switching accounts
- * must not expose the previous account's data or permit its attempt to be used
- * under the new account. This store owns its observation and refresh work, not
- * the injected OpenAI client.
+ * Switching accounts must not expose the previous account's snapshot or use
+ * it to authorize a reset. This store owns its observation and refresh work,
+ * not the injected OpenAI client.
  */
 public interface CodexAccountUsageStore : AutoCloseable {
     /**
@@ -18,57 +17,42 @@ public interface CodexAccountUsageStore : AutoCloseable {
     public val state: StateFlow<CodexAccountUsageState>
 
     /**
-     * Reloads usage for the current account. While that account remains
-     * current, publishes Loading and then Available or Failed; a
-     * non-cancellation mandatory usage failure retains only a same-account
-     * previous snapshot. A non-cancellation failure of an optional section
-     * does not discard mandatory usage and is recorded in
+     * Joins the current account's in-flight load (including prefetch), or
+     * starts one. Returns that load's Available or Failed, not a later [state].
+     * An account switch redirects waiters to the new account; closing the
+     * store returns [CodexAccountUsageRefreshResult.Closed]. Cancelling a
+     * caller stops only its wait, not the shared load.
+     *
+     * A mandatory usage failure retains only a same-account previous snapshot.
+     * An optional section failure preserves mandatory usage and is recorded in
      * [CodexAccountUsageSnapshot.unavailableSections].
      */
-    public suspend fun refresh()
+    public suspend fun refresh(): CodexAccountUsageRefreshResult
 
     /**
-     * Creates a reset attempt for the current Available snapshot with a new
-     * idempotency key. A blank [creditId] is treated as no selected credit.
-     * When [creditId] is non-blank, it must match a credit present in the
-     * current Available snapshot's loaded [CodexRateLimitResetCredits.credits]
-     * list with [CodexAccountUsageSection.ResetCreditDetails] available.
-     * Creating another attempt replaces the previous claimable attempt.
+     * Consumes only [creditId] from the current account's Available snapshot.
+     * Validation and submission form one operation with a fresh upstream
+     * idempotency key. A failed submission is never replayed.
      *
-     * @throws IllegalStateException if this store is closed, the current
-     * account has no available usage snapshot, or a non-blank [creditId] is
-     * not available in the current snapshot.
+     * A definitive result survives a failed follow-up refresh, account switch
+     * or store closure. Only the same account may retain the prior snapshot
+     * while redeeming or on failure.
+     *
+     * @throws IllegalArgumentException if [creditId] is blank.
+     * @throws CodexUsageResetNotAvailableException before submission if the
+     * store is closed, usage is not Available, or the current account's loaded
+     * reset credit details do not include [creditId].
      */
-    public suspend fun createResetAttempt(creditId: String? = null): CodexRateLimitResetAttempt
-
-    /**
-     * Consumes [attempt] and refreshes usage after a definitive backend result.
-     *
-     * The store must still be open before the upstream request is sent, and
-     * [attempt] must belong to the current account. Submitting it publishes
-     * Redeeming with the prior same-account snapshot.
-     * A transport or provider failure before a definitive result leaves the
-     * attempt reusable with the same idempotency key while the store remains
-     * open on the same account. A definitive result consumes the attempt; if
-     * the follow-up usage refresh fails while that account remains current,
-     * the business outcome remains definitive while state reports a refresh
-     * failure.
-     * If the store is closed or the account switches after the upstream
-     * request is sent, old account state is discarded without retrying on a
-     * new account or refreshing the closed store, while still returning the
-     * definitive outcome.
-     *
-     * @throws IllegalArgumentException if the attempt has a blank idempotency key.
-     * @throws IllegalStateException if this store is closed before the upstream
-     * request is sent, the attempt does not belong to the current account, or
-     * no current usage snapshot exists.
-     */
-    public suspend fun consumeResetAttempt(
-        attempt: CodexRateLimitResetAttempt,
-    ): CodexRateLimitResetOutcome
+    public suspend fun consumeReset(creditId: String): CodexRateLimitResetOutcome
 
     /** Stops owned observation/refresh work without closing injected dependencies. */
     override fun close()
+}
+
+/** Terminal receipt of one [CodexAccountUsageStore.refresh] call. */
+public sealed interface CodexAccountUsageRefreshResult {
+    /** The store was retired before it could provide a result. */
+    public data object Closed : CodexAccountUsageRefreshResult
 }
 
 /** Loading and operation state for the current Codex account usage snapshot. */
@@ -81,18 +65,20 @@ public sealed interface CodexAccountUsageState {
     /** All mandatory usage data was loaded. */
     public data class Available(
         public val snapshot: CodexAccountUsageSnapshot,
-    ) : CodexAccountUsageState
+    ) : CodexAccountUsageState, CodexAccountUsageRefreshResult
 
-    /** The latest request failed; [previous] remains usable when it belongs to the same account. */
+    /**
+     * The latest request failed.
+     * @property previous `null` when there is no same-account snapshot to retain.
+     */
     public data class Failed(
         public val message: String,
         public val previous: CodexAccountUsageSnapshot? = null,
-    ) : CodexAccountUsageState
+    ) : CodexAccountUsageState, CodexAccountUsageRefreshResult
 
-    /** A claimed reset attempt is being submitted with a same-account snapshot. */
+    /** A reset is being submitted with a same-account snapshot. */
     public data class Redeeming(
         public val snapshot: CodexAccountUsageSnapshot,
-        public val attempt: CodexRateLimitResetAttempt,
     ) : CodexAccountUsageState
 }
 
@@ -105,17 +91,5 @@ public fun CodexAccountUsageState.snapshotOrNull(): CodexAccountUsageSnapshot? =
         is CodexAccountUsageState.Redeeming -> snapshot
     }
 
-/**
- * Stable idempotency data for one logical reset attempt.
- *
- * Reuse the same [idempotencyKey] after a non-definitive request failure;
- * creating a different attempt does not retry the same logical reset.
- * [creditId] is `null` when no particular credit was selected.
- *
- * @property idempotencyKey Key identifying the logical reset across retries.
- * @property creditId Optional backend identifier of the selected reset credit.
- */
-public data class CodexRateLimitResetAttempt(
-    public val idempotencyKey: String,
-    public val creditId: String? = null,
-)
+/** The store rejected the reset before sending any consumption request upstream. */
+public class CodexUsageResetNotAvailableException(message: String) : Exception(message)

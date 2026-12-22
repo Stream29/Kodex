@@ -1,11 +1,13 @@
 package io.github.stream29.kodex.cli.modelcatalog
 
 import androidx.compose.runtime.Composable
-import io.github.stream29.kodex.app.modelcatalog.ModelCatalogSettingsState
+import io.github.stream29.kodex.app.providerssettings.ProviderModelRefreshState
+import io.github.stream29.kodex.openai.ModelCatalogStatus
 
-/** Pure projection renderer for [ModelCatalogSettingsState]. */
+/** The provider's published catalog status and independent manual refresh feedback. */
 @Composable
 public expect fun ModelCatalogStatusContent(
-    state: ModelCatalogSettingsState,
+    status: ModelCatalogStatus,
+    refreshState: ProviderModelRefreshState?,
     onRefresh: () -> Unit,
 ): Unit

@@ -76,8 +76,11 @@ public class AcpAccountUsageStore(
         }
     }
 
-    public suspend fun getUsage(clientId: String): AcpAccountUsageState = withSlot(clientId) { slot ->
-        slot.reconcileAvailability()
+    public suspend fun getUsage(clientId: String): AcpAccountUsageState {
+        val (state, probe) = withSlot(clientId) { slot ->
+            slot.reconcileAvailability() to slot.inFlight
+        }
+        return if (probe == null) state else awaitProbe(clientId, probe)
     }
 
     public suspend fun refreshUsage(clientId: String, maxAge: Duration?): AcpAccountUsageState {
@@ -87,7 +90,10 @@ public class AcpAccountUsageStore(
             val inFlight = slot.inFlight ?: if (shouldStart(current, maxAge)) slot.startProbe() else null
             current to inFlight
         }
-        if (probe == null) return state
+        return if (probe == null) state else awaitProbe(clientId, probe)
+    }
+
+    private suspend fun awaitProbe(clientId: String, probe: Probe): AcpAccountUsageState {
         probe.job.start()
         return try {
             probe.result.await()

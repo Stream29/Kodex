@@ -6,7 +6,6 @@ import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
-import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.resolveModelInfo
@@ -17,7 +16,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlin.random.Random
 import kotlin.time.Clock
@@ -33,10 +31,6 @@ public data class ProviderCatalogConfig(
     public val providerId: String,
     public val target: ProviderTarget,
     public val extraModelIds: List<OpenAiModelId> = emptyList(),
-    public val enrichWithBuiltIn: Boolean = target.protocol != OpenAiResponsesProtocol.DeepSeekResponses,
-    public val fallbackModels: List<ModelInfo> = if (target.protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
-        target.protocol.builtInCatalog
-    } else BuiltInModelCatalog,
 ) {
     init {
         require(providerId.isNotBlank()) { "ProviderCatalogConfig providerId must not be blank." }
@@ -153,11 +147,12 @@ public class MultiProviderModelCatalogManager(
             val existing = entries[config.providerId]
             if (existing != null && existing.configFlow.value.sameConnection(config)) {
                 existing.configFlow.value = config
-                rebuildSnapshotsLocked()
+                publishEntrySnapshotLocked(config.providerId, existing)
                 return
             }
-            entries[config.providerId] = createManagedEntryLocked(config)
-            rebuildSnapshotsLocked()
+            val created = createManagedEntryLocked(config)
+            entries[config.providerId] = created
+            publishEntrySnapshotLocked(config.providerId, created)
             existing
         }
         replaced?.let(::closeEntry)
@@ -167,7 +162,10 @@ public class MultiProviderModelCatalogManager(
     public fun removeProvider(providerId: String) {
         val removed = synchronized(entriesLock) {
             val entry = entries.remove(providerId) ?: return
-            rebuildSnapshotsLocked()
+            val current = snapshotsFlow.value
+            if (providerId in current) {
+                snapshotsFlow.value = LinkedHashMap(current).apply { remove(providerId) }
+            }
             entry
         }
         closeEntry(removed)
@@ -179,27 +177,18 @@ public class MultiProviderModelCatalogManager(
 
     /** Returns the latest published models for [providerId], or empty if unknown. */
     public fun modelsFor(providerId: String): List<ModelInfo> =
-        synchronized(entriesLock) {
-            entries[providerId]?.let { it.store.snapshotFor(it.configFlow.value).models }
-        } ?: emptyList()
+        snapshotsFlow.value[providerId]?.models.orEmpty()
 
     /** Returns the latest diagnostic status for [providerId], or `null` if unknown. */
     public fun statusFor(providerId: String): ModelCatalogStatus? =
-        synchronized(entriesLock) {
-            entries[providerId]?.let { it.store.snapshotFor(it.configFlow.value).status }
-        }
+        snapshotsFlow.value[providerId]?.status
 
     /**
      * Resolves [model] against [providerId]'s current catalog, falling back to
      * [BuiltInModelCatalog] when [providerId] is not registered.
      */
-    public fun resolve(providerId: String, model: OpenAiModelId): ModelInfo {
-        val snapshot = synchronized(entriesLock) {
-            entries[providerId]?.let { it.store.snapshotFor(it.configFlow.value) }
-        }
-        return snapshot?.let { resolveModelInfo(it.models, model) }
-            ?: resolveModelInfo(BuiltInModelCatalog, model)
-    }
+    public fun resolve(providerId: String, model: OpenAiModelId): ModelInfo =
+        resolveModelInfo(snapshotsFlow.value[providerId]?.models ?: BuiltInModelCatalog, model)
 
     /**
      * Triggers or joins an explicit refresh for [providerId], returning `null` if
@@ -209,11 +198,11 @@ public class MultiProviderModelCatalogManager(
         val store = storeOrNull(providerId) ?: return null
         val result = store.refresh()
         val latestStatus = synchronized(entriesLock) {
-            if (closed || entries[providerId]?.store !== store) return null
-            rebuildSnapshotsLocked()
-            snapshotsFlow.value[providerId]?.status
+            val entry = entries[providerId]
+            if (closed || entry?.store !== store) return null
+            publishEntrySnapshotLocked(providerId, entry).status
         }
-        return if (latestStatus != null && latestStatus != result.status) {
+        return if (latestStatus != result.status) {
             result.copy(status = latestStatus)
         } else {
             result
@@ -248,15 +237,10 @@ public class MultiProviderModelCatalogManager(
         )
         val entry = ManagedEntry(configFlow = configFlow, store = store)
         entry.observerJob = scope.launch {
-            combine(store.models, store.status) { _, _ -> Unit }.collect {
+            store.updates.collect {
                 synchronized(entriesLock) {
                     if (!closed && entries[config.providerId] === entry) {
-                        val updated = entry.store.snapshotFor(entry.configFlow.value)
-                        if (snapshotsFlow.value[config.providerId] != updated) {
-                            val next = LinkedHashMap(snapshotsFlow.value)
-                            next[config.providerId] = updated
-                            snapshotsFlow.value = next
-                        }
+                        publishEntrySnapshotLocked(config.providerId, entry)
                     }
                 }
             }
@@ -264,10 +248,21 @@ public class MultiProviderModelCatalogManager(
         return entry
     }
 
+    private fun publishEntrySnapshotLocked(providerId: String, entry: ManagedEntry): ProviderCatalogSnapshot {
+        val current = snapshotsFlow.value
+        val updated = entry.store.snapshotFor(entry.configFlow.value)
+        if (current[providerId] != updated) {
+            snapshotsFlow.value = LinkedHashMap(current).apply { put(providerId, updated) }
+        }
+        return updated
+    }
+
     private fun rebuildSnapshotsLocked() {
+        val previous = snapshotsFlow.value
         val next = LinkedHashMap<String, ProviderCatalogSnapshot>(entries.size)
         for ((providerId, entry) in entries) {
-            next[providerId] = entry.store.snapshotFor(entry.configFlow.value)
+            val updated = entry.store.snapshotFor(entry.configFlow.value)
+            next[providerId] = previous[providerId]?.takeIf { it == updated } ?: updated
         }
         snapshotsFlow.value = next
     }

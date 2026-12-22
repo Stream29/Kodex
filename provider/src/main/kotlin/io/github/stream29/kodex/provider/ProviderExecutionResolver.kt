@@ -13,6 +13,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.builtInModels
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.llmProviderFor
 import io.github.stream29.kodex.app.settings.contract.resolveModel
 import io.github.stream29.kodex.openai.BuiltInModelCatalog
 import io.github.stream29.kodex.openai.ModelInfo
@@ -23,10 +24,19 @@ import io.github.stream29.kodex.openai.availableReasoningEfforts
 import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.openai.exactModelOrNull
 import io.github.stream29.kodex.openai.resolveModelInfo
+import io.github.stream29.kodex.rpc.models.BackendSettings
 import kotlinx.coroutines.sync.withLock
 
 // Alpha Search support is verified independently of membership in the Responses catalog.
 private val DeepSeekSearchModels = listOf(OpenAiModelId("deepseek-flash"), OpenAiModelId("deepseek-v4-pro"))
+
+/** No preferred LLM for ACP or automatic Responses selection. */
+private val BackendSettings.preferredLlmProviderId: String?
+    get() = when (val config = newSession.providerConfig) {
+        is AgentProviderSelection.Responses -> config.providerId
+        is AgentProviderConfig.Gemini -> config.providerId
+        is AgentProviderConfig.Acp -> null
+    }
 
 public class ProviderExecutionResolver internal constructor(private val manager: ProviderManager) {
     /** Resolves only the bound ID, even if another provider is available. */
@@ -135,19 +145,15 @@ public class ProviderExecutionResolver internal constructor(private val manager:
         SessionTitleTarget(target, selection)
     }
 
+    /** @param providerId Exact provider ID, or null to select the preferred or first LLM provider. */
     public fun resolveModel(providerId: String?, model: OpenAiModelId): ModelInfo {
-        val targetId = providerId ?: defaultCatalogProviderId()
-        if (targetId != null) {
-            return manager.providerCatalogs.value.firstOrNull { it.provider.id == targetId }?.resolveModel(model)
+        val catalogs = manager.providerCatalogs.value
+        if (providerId != null) {
+            return catalogs.firstOrNull { it.provider.id == providerId }?.resolveModel(model)
                 ?: resolveModelInfo(emptyList(), model)
         }
-        return resolveModelInfo(BuiltInModelCatalog, model)
-    }
-
-    private fun defaultCatalogProviderId(): String? {
         val preferred = manager.settingsStore.settings.value.preferredLlmProviderId
-        val entries = manager.providersFlow.value
-        return entries.firstOrNull { it.id == preferred && ProviderCapability.Llm in it.capabilities }?.id
-            ?: entries.firstOrNull { ProviderCapability.Llm in it.capabilities }?.id
+        val entry = preferred?.let(catalogs::llmProviderFor) ?: catalogs.llmProviderFor(null)
+        return entry?.resolveModel(model) ?: resolveModelInfo(BuiltInModelCatalog, model)
     }
 }

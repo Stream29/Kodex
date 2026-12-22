@@ -12,6 +12,7 @@ import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.TextFormat
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.collectResponseEvents
+import io.github.stream29.kodex.openai.client.toFailureDiagnostic
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
@@ -77,7 +78,17 @@ public class OpenAiSessionTitleGenerator(
             target = target,
         ).collectResponseEvents(target.protocol) { observed ->
             when (val event = observed.event) {
-                is ResponsesStreamEvent.Completed -> terminal = TitleStreamTerminal.Completed(event.response)
+                is ResponsesStreamEvent.Completed -> {
+                    val failure = event.toFailureDiagnostic()
+                    terminal = if (failure == null) TitleStreamTerminal.Completed(event.response)
+                    else TitleStreamTerminal.Rejected(
+                        failure.errorMessage?.takeIf(String::isNotBlank)
+                            ?: failure.incompleteReason?.takeIf(String::isNotBlank)
+                            ?: failure.errorCode?.takeIf(String::isNotBlank)
+                            ?: failure.errorType?.takeIf(String::isNotBlank)
+                            ?: "The title response did not complete successfully.",
+                    )
+                }
                 is ResponsesStreamEvent.Error -> terminal = TitleStreamTerminal.Rejected(
                     event.error.message ?: "The title stream failed.",
                 )

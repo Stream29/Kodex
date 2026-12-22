@@ -84,15 +84,18 @@ public sealed interface UsageResetState {
     public data class Consuming(public val option: UsageResetOption) : UsageResetState
 
     /**
-     * Render an unknown-result warning: the reset may have been used. Close starts
+     * Warn that the reset may have been used unless [notApplied] is true. Close starts
      * focused; Try again returns to fresh selection, never resends consumption.
      * The follow-up refresh can still be active; Close and Try again remain available.
      * @property option The submitted row, not an attempt/replay token.
+     * @property notApplied True only if the request was not sent or the backend
+     * explicitly rejected the reset before consumption.
      */
     public data class ConsumeFailed(
         public val option: UsageResetOption,
         public val diagnostic: String? = null,
         public val refreshDiagnostic: String? = null,
+        public val notApplied: Boolean = false,
     ) : UsageResetState
 
     /**

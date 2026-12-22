@@ -113,13 +113,7 @@ val codexAccountUsageSnapshotTest by testSuite {
         assertSame(snapshot, CodexAccountUsageState.Available(snapshot).snapshotOrNull())
         assertSame(snapshot, CodexAccountUsageState.Loading(snapshot).snapshotOrNull())
         assertSame(snapshot, CodexAccountUsageState.Failed("failure", snapshot).snapshotOrNull())
-        assertSame(
-            snapshot,
-            CodexAccountUsageState.Redeeming(
-                snapshot,
-                CodexRateLimitResetAttempt("attempt"),
-            ).snapshotOrNull(),
-        )
+        assertSame(snapshot, CodexAccountUsageState.Redeeming(snapshot).snapshotOrNull())
         assertNull(CodexAccountUsageState.Loading().snapshotOrNull())
     }
 
@@ -200,7 +194,7 @@ val codexAccountUsageSnapshotTest by testSuite {
             CodexAccountUsageState.Loading(snapshot),
             CodexAccountUsageState.Available(snapshot),
             CodexAccountUsageState.Failed("failure", snapshot),
-            CodexAccountUsageState.Redeeming(snapshot, CodexRateLimitResetAttempt("attempt-1", "credit-a")),
+            CodexAccountUsageState.Redeeming(snapshot),
         )
 
         for (state in states) {

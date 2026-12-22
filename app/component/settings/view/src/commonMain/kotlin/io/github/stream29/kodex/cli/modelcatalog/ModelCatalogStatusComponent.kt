@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.cli.modelcatalog
 
 import androidx.compose.runtime.Composable
-import io.github.stream29.kodex.app.modelcatalog.ModelCatalogSettingsState
+import io.github.stream29.kodex.app.providerssettings.ProviderModelRefreshState
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActions
 import io.github.stream29.kodex.app.ui.UiColumn
@@ -11,67 +11,57 @@ import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.openai.ModelCatalogAttemptDiagnostic
 import io.github.stream29.kodex.openai.ModelCatalogFailureReason
-import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import kotlinx.datetime.TimeZone
 
 @Composable
 public actual fun ModelCatalogStatusContent(
-    state: ModelCatalogSettingsState,
+    status: ModelCatalogStatus,
+    refreshState: ProviderModelRefreshState?,
     onRefresh: () -> Unit,
 ) {
-    if (state.closed) return
-    val status = state.status
-    val isRefreshing = state.refreshing || status?.refreshing == true
-    val zone = TimeZone.currentSystemDefault()
+    val isRefreshing = refreshState is ProviderModelRefreshState.Refreshing || status.refreshing
 
     UiColumn {
         UiText("Model catalog", UiTextRole.Title)
-        when {
-            status != null -> {
-                UiText(status.sourceLine())
-                val failedAttempt = status.lastAttempt?.takeUnless { it.succeeded }
-                when {
-                    isRefreshing -> Unit
-                    state.lastRefreshOutcome == ModelCatalogRefreshOutcome.Cooldown -> {
-                        val until = state.retryAfterAt ?: status.nextAutoRefreshAt
-                        val detail = if (until != null) {
-                            "Refresh cooling down; retry after ${formatPopupTimestamp(until, zone)}."
-                        } else {
-                            "Refresh cooling down; try again shortly."
-                        }
-                        UiText(detail, UiTextRole.Supporting)
-                    }
-                    state.lastRefreshOutcome == ModelCatalogRefreshOutcome.Unavailable ->
-                        UiText("Account authentication is unavailable; using built-in fallback.", UiTextRole.Supporting)
-                    state.lastRefreshOutcome == ModelCatalogRefreshOutcome.Superseded ->
-                        UiText("Refresh superseded by an account change.", UiTextRole.Supporting)
-                    failedAttempt != null -> {
-                        val activeCatalog = when (status.source) {
-                            ModelCatalogSource.Remote -> "using last successful catalog"
-                            ModelCatalogSource.BuiltIn -> "using built-in fallback"
-                        }
-                        UiText(
-                            "Last check failed (${failedAttempt.reasonLabel()}) at " +
-                                "${formatPopupTimestamp(failedAttempt.attemptedAt, zone)}; $activeCatalog.",
-                            UiTextRole.Error,
-                        )
-                    }
+        UiText(status.sourceLine())
+        if (!isRefreshing) {
+            val zone = TimeZone.currentSystemDefault()
+            val failedAttempt = status.lastAttempt?.takeUnless { it.succeeded }
+            if (failedAttempt != null) {
+                val activeCatalog = when (status.source) {
+                    ModelCatalogSource.Remote -> "using last successful catalog"
+                    ModelCatalogSource.BuiltIn -> "using built-in fallback"
                 }
+                UiText(
+                    "Last check failed (${failedAttempt.reasonLabel()}) at " +
+                        "${formatPopupTimestamp(failedAttempt.attemptedAt, zone)}; $activeCatalog.",
+                    UiTextRole.Error,
+                )
             }
-            state.loadingStatus -> UiText("Loading model catalog status…", UiTextRole.Supporting)
-            state.statusLoadDiagnostic != null -> Unit
-            state.statusLoadFailed -> UiText("Could not load model catalog status.", UiTextRole.Error)
-            else -> UiText("Model catalog status not loaded yet.", UiTextRole.Supporting)
-        }
-        state.statusLoadDiagnostic?.let {
-            UiProse("Could not load model catalog status: $it", UiTextRole.Error)
+            when (refreshState) {
+                is ProviderModelRefreshState.Cooldown -> {
+                    val until = refreshState.retryAfterAt
+                    val detail = if (until != null) {
+                        "Refresh cooling down; retry after ${formatPopupTimestamp(until, zone)}."
+                    } else {
+                        "Refresh cooling down; try again shortly."
+                    }
+                    UiText(detail, UiTextRole.Supporting)
+                }
+                ProviderModelRefreshState.Unavailable ->
+                    UiText("Catalog refresh is currently unavailable for this provider.", UiTextRole.Supporting)
+                ProviderModelRefreshState.Superseded ->
+                    UiText("Refresh superseded by a provider credentials or connection update.", UiTextRole.Supporting)
+                is ProviderModelRefreshState.Failed -> UiProse(refreshState.message, UiTextRole.Error)
+                ProviderModelRefreshState.Refreshing, null -> Unit
+            }
         }
         UiActions {
             UiAction(
                 label = if (isRefreshing) "Refreshing…" else "Refresh model list",
-                enabled = state.refreshEnabled,
+                enabled = !isRefreshing,
                 onClick = onRefresh,
             )
         }
@@ -81,7 +71,7 @@ public actual fun ModelCatalogStatusContent(
 private fun ModelCatalogStatus.sourceLine(): String {
     val countLabel = if (modelCount == 1) "1 model" else "$modelCount models"
     return when (source) {
-        ModelCatalogSource.Remote -> "Source: Current account remote ($countLabel)"
+        ModelCatalogSource.Remote -> "Source: Remote ($countLabel)"
         ModelCatalogSource.BuiltIn -> "Source: Built-in fallback ($countLabel)"
     }
 }

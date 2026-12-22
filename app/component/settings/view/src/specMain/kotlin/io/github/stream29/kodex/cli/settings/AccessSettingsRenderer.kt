@@ -9,12 +9,14 @@ public interface AccessSettingsRenderer {
     /** True only for a Web renderer with a native registration bridge. */
     public val hasPasskeyRegistration: Boolean
 
+    /** Native input must check [isReadOnly] before publishing, even before [readOnly] recomposes. */
     @Composable
-    public fun PasswordField(
+    public fun RenderPasswordField(
         label: String,
         value: String,
-        autoFocus: Boolean = false,
-        readOnly: Boolean = false,
+        autoFocus: Boolean,
+        readOnly: Boolean,
+        isReadOnly: () -> Boolean,
         onChange: (String) -> Unit,
     )
 
@@ -25,6 +27,17 @@ public interface AccessSettingsRenderer {
     /** Complete native registration; throws if it cannot be confirmed. */
     public suspend fun registerPasskey(label: String): Unit
 }
+
+/** Keep defaults off the virtual Compose call: Wasm cannot link its generated default implementation. */
+@Composable
+public expect fun AccessSettingsRenderer.PasswordField(
+    label: String,
+    value: String,
+    autoFocus: Boolean = false,
+    readOnly: Boolean = false,
+    isReadOnly: () -> Boolean = { readOnly },
+    onChange: (String) -> Unit,
+): Unit
 
 /** Settings fields that can handle credentials without exposing their contents. */
 public interface PasswordSettingsRenderer : SettingsRenderer {

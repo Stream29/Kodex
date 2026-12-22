@@ -16,7 +16,6 @@ import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderReques
 import io.github.stream29.kodex.app.settings.contract.builtInModels
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
-import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.credentialFailure
@@ -37,9 +36,11 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.enrichModelCatalog
+import io.github.stream29.kodex.openai.enrichesCatalogWithBuiltIn
 import io.github.stream29.kodex.openai.modelcatalog.MultiProviderModelCatalogManager
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
+import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogSnapshot
 import io.github.stream29.kodex.openai.modelcatalog.ownedMultiProviderModelCatalogManager
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
@@ -59,7 +60,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -72,13 +72,6 @@ public interface ToolRoutingConfigPort {
         transform: (current: BackendSettings, persisted: Boolean) -> BackendSettings,
     ): BackendSettings
 }
-
-internal val BackendSettings.preferredLlmProviderId: String?
-    get() = when (val config = newSession.providerConfig) {
-        is AgentProviderSelection.Responses -> config.providerId
-        is AgentProviderConfig.Gemini -> config.providerId
-        is AgentProviderConfig.Acp -> null
-    }
 
 private val ProviderStoreLogger = KotlinLogging.logger {}
 public const val DefaultChatGptBaseUrl: String = "https://chatgpt.com/backend-api/codex"
@@ -104,26 +97,19 @@ public class ProviderManager(
     private val providerMutations = Mutex()
     internal val usageResetMutex = Mutex()
     internal val loadedRecords = linkedMapOf<String, StoredProvider>()
+    private var loadedRecordsRevision = 0L
+    private var lastPublishedRecordsRevision = -1L
+    private var lastPublishedSnapshots: Map<String, ProviderCatalogSnapshot> = emptyMap()
+
     private data class ReconciledRemoteCatalog(
         val store: OpenAiModelCatalogStore,
         val baseModels: List<ModelInfo>,
     )
 
-    private enum class PendingRemoteReconcile {
-        None,
-        TitleOnly,
-        Full,
-    }
-
     private val reconciledRemoteCatalogByProvider = mutableMapOf<String, ReconciledRemoteCatalog>()
 
     private val mutableProviders = MutableStateFlow<List<ProviderSummary>>(emptyList())
     public val providersFlow: StateFlow<List<ProviderSummary>> = mutableProviders.asStateFlow()
-
-    internal val mutableDefaultModels = MutableStateFlow<List<ModelInfo>>(emptyList())
-    internal val mutableDefaultCatalogStatus = MutableStateFlow(
-        ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = 0),
-    )
 
     internal val catalogManager: MultiProviderModelCatalogManager =
         childScope.ownedMultiProviderModelCatalogManager(openAiClient)
@@ -148,24 +134,20 @@ public class ProviderManager(
             reconcileSettingsReferences()
         }
         childScope.launch {
-            combine(catalogManager.snapshots, settingsStore.settings) { _, _ -> Unit }.collect {
-                // Re-read both sources under the same lock: a queued emission may predate a key rotation.
+            catalogManager.snapshots.collect {
+                // Re-read snapshots under the lock: a queued emission may predate a key rotation.
                 val pending = writes.withLock {
                     publishCatalogsLocked()
-                    pendingRemoteCatalogReconcileLocked()
+                    hasPendingRemoteCatalogReconcileLocked()
                 }
-                if (pending != PendingRemoteReconcile.None) {
+                if (pending) {
                     try {
                         providerMutations.withLock {
                             val stillPending = writes.withLock {
                                 publishCatalogsLocked()
-                                pendingRemoteCatalogReconcileLocked()
+                                hasPendingRemoteCatalogReconcileLocked()
                             }
-                            when (stillPending) {
-                                PendingRemoteReconcile.Full -> reconcileSettingsReferences()
-                                PendingRemoteReconcile.TitleOnly -> reconcileSettingsReferences(titleOnly = true)
-                                PendingRemoteReconcile.None -> Unit
-                            }
+                            if (stillPending) reconcileSettingsReferences()
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
@@ -197,76 +179,44 @@ public class ProviderManager(
 
     internal fun publishCatalogsLocked() {
         val snapshots = catalogManager.snapshots.value
-        val entries = loadedRecords.values.map { record ->
-            val snapshot = snapshots[record.id]
-            val base = snapshot?.models ?: if (ProviderCapability.Llm in record.capabilities) {
-                enrichModelCatalog(
-                    record.protocol.builtInModels(), record.extraModelIds,
-                    enrichWithBuiltIn = record.protocol != ProviderProtocol.DeepSeekResponses &&
-                        record.protocol != ProviderProtocol.GeminiInteractions,
+        val previousSnapshots = lastPublishedSnapshots
+        val recordsChanged = loadedRecordsRevision != lastPublishedRecordsRevision
+        if (recordsChanged || snapshots !== previousSnapshots) {
+            val previousEntries = mutableProviderCatalogs.value
+            val nextEntries = loadedRecords.values.mapIndexed { index, record ->
+                val snapshot = snapshots[record.id]
+                // Equal record revisions guarantee identical row order, including providers without a store.
+                if (!recordsChanged && snapshot === previousSnapshots[record.id]) {
+                    return@mapIndexed previousEntries[index]
+                }
+                val base = snapshot?.models ?: if (ProviderCapability.Llm in record.capabilities) {
+                    val builtIn = record.protocol.builtInModels()
+                    if (record.extraModelIds.isEmpty()) builtIn else enrichModelCatalog(
+                        builtIn, record.extraModelIds,
+                        enrichWithBuiltIn = record.protocol.responsesProtocol?.enrichesCatalogWithBuiltIn == true,
+                    )
+                } else emptyList()
+                ProviderCatalogEntry(
+                    record.toSummary(), base,
+                    snapshot?.status ?: ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = base.size),
                 )
-            } else emptyList()
-            ProviderCatalogEntry(
-                record.toSummary(), base,
-                snapshot?.status ?: ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = base.size),
-            )
+            }
+            mutableProviderCatalogs.value = nextEntries
+            lastPublishedRecordsRevision = loadedRecordsRevision
+            lastPublishedSnapshots = snapshots
         }
-        mutableProviderCatalogs.value = entries
-        val preferred = settingsStore.settings.value.preferredLlmProviderId
-        val llms = entries.filter { ProviderCapability.Llm in it.provider.capabilities }
-        val chosen = llms.firstOrNull { it.provider.id == preferred } ?: llms.firstOrNull()
-        mutableDefaultModels.value = chosen?.models.orEmpty()
-        mutableDefaultCatalogStatus.value = chosen?.catalogStatus
-            ?: ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = 0)
     }
 
-    private fun pendingRemoteCatalogReconcileLocked(): PendingRemoteReconcile {
-        val entries = mutableProviderCatalogs.value
-        val needsFull = entries.any { entry ->
+    private fun hasPendingRemoteCatalogReconcileLocked(): Boolean =
+        mutableProviderCatalogs.value.any { entry ->
             if (entry.catalogStatus.source != ModelCatalogSource.Remote) return@any false
             val store = catalogManager.storeOrNull(entry.provider.id) ?: return@any false
-            reconciledRemoteCatalogByProvider[entry.provider.id]?.store !== store
+            val recorded = reconciledRemoteCatalogByProvider[entry.provider.id]
+            recorded == null || recorded.store !== store || recorded.baseModels != entry.baseModels
         }
-        if (needsFull) return PendingRemoteReconcile.Full
-
-        val title = settingsStore.settings.value.sessionTitle
-        val titleProviderId = title.providerId
-        if (titleProviderId != null) {
-            val titleEntry = entries.firstOrNull { it.provider.id == titleProviderId }
-            if (titleEntry != null && titleEntry.catalogStatus.source == ModelCatalogSource.Remote) {
-                val store = catalogManager.storeOrNull(titleProviderId)
-                val recorded = reconciledRemoteCatalogByProvider[titleProviderId]
-                if (
-                    store != null &&
-                    (recorded == null || recorded.store !== store || recorded.baseModels != titleEntry.baseModels) &&
-                    reconcileSessionTitle(entries, title, bindFirstTitle = false) != title
-                ) {
-                    return PendingRemoteReconcile.TitleOnly
-                }
-            }
-        }
-
-        for (entry in entries) {
-            if (entry.catalogStatus.source != ModelCatalogSource.Remote) continue
-            val store = catalogManager.storeOrNull(entry.provider.id) ?: continue
-            val recorded = reconciledRemoteCatalogByProvider[entry.provider.id] ?: continue
-            if (recorded.store === store && recorded.baseModels != entry.baseModels) {
-                reconciledRemoteCatalogByProvider[entry.provider.id] = ReconciledRemoteCatalog(store, entry.baseModels)
-            }
-        }
-        return PendingRemoteReconcile.None
-    }
 
     public suspend fun getProviderRecord(providerId: String): StoredProvider? = writes.withLock {
         loadedRecords[providerId]
-    }
-
-    public suspend fun defaultLlmProviderId(): String? = writes.withLock {
-        val configured = settingsStore.settings.value.preferredLlmProviderId
-        if (configured != null && loadedRecords[configured]?.let { ProviderCapability.Llm in it.capabilities } == true) {
-            return@withLock configured
-        }
-        loadedRecords.values.firstOrNull { ProviderCapability.Llm in it.capabilities }?.id
     }
 
     public suspend fun validateSettingsChange(
@@ -482,6 +432,7 @@ public class ProviderManager(
             }
             loadedRecords.clear()
             rows.forEach { loadedRecords[it.id] = it }
+            loadedRecordsRevision++
 
             val targets = rows.associate { record ->
                 record.id to record.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
@@ -499,8 +450,6 @@ public class ProviderManager(
                         providerId = record.id,
                         target = target,
                         extraModelIds = record.extraModelIds,
-                        enrichWithBuiltIn = record.protocol != ProviderProtocol.DeepSeekResponses,
-                        fallbackModels = record.protocol.builtInModels(),
                     )
                 }
                 if (record.protocol == ProviderProtocol.ChatGptOAuth) {
@@ -535,10 +484,7 @@ public class ProviderManager(
      * - Responses new-session provider ID -> preserves persisted Automatic (`null`), initializes only when unpersisted (`revision == 0`), and falls back on broken explicit bindings
      * - Deleted Gemini defaults -> another Gemini if available, otherwise normal Responses defaults
      */
-    private suspend fun reconcileSettingsReferences(
-        bindFirstTitle: Boolean = false,
-        titleOnly: Boolean = false,
-    ) {
+    private suspend fun reconcileSettingsReferences(bindFirstTitle: Boolean = false) {
         val (entries, readyRemoteCatalogs) = writes.withLock {
             val currentEntries = mutableProviderCatalogs.value
             val remoteCatalogs = buildMap<String, ReconciledRemoteCatalog> {
@@ -550,14 +496,11 @@ public class ProviderManager(
             }
             currentEntries to remoteCatalogs
         }
-        val snapshot = if (titleOnly) emptyMap() else entries.associate { it.provider.id to it.provider }
-        val llms = if (titleOnly) emptyList() else entries.filter { ProviderCapability.Llm in it.provider.capabilities }
+        val snapshot = entries.associate { it.provider.id to it.provider }
+        val llms = entries.filter { ProviderCapability.Llm in it.provider.capabilities }
 
         settingsStore.update { current, persisted ->
             val validSessionTitle = reconcileSessionTitle(entries, current.sessionTitle, bindFirstTitle)
-            if (titleOnly) {
-                return@update current.copy(sessionTitle = validSessionTitle)
-            }
             val validWebSearch = current.toolRouting.webSearchProviderId?.takeIf { id ->
                 snapshot[id]?.let { ProviderCapability.WebSearch in it.capabilities } == true
             }
@@ -591,10 +534,7 @@ public class ProviderManager(
         if (readyRemoteCatalogs.isNotEmpty()) {
             writes.withLock {
                 for ((id, catalog) in readyRemoteCatalogs) {
-                    if (
-                        catalogManager.storeOrNull(id) === catalog.store &&
-                        (!titleOnly || reconciledRemoteCatalogByProvider[id]?.store === catalog.store)
-                    ) {
+                    if (catalogManager.storeOrNull(id) === catalog.store) {
                         reconciledRemoteCatalogByProvider[id] = catalog
                     }
                 }

@@ -10,12 +10,15 @@ import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ProviderTarget
-import io.github.stream29.kodex.openai.enrichModelCatalog
-import io.github.stream29.kodex.openai.resolveModelInfo
+import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
+import io.github.stream29.kodex.openai.enrichModelCatalog
+import io.github.stream29.kodex.openai.enrichesCatalogWithBuiltIn
+import io.github.stream29.kodex.openai.resolveModelInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -40,6 +43,13 @@ import kotlin.time.TimeSource
 
 private val logger = KotlinLogging.logger {}
 
+private data class CatalogProjectionKey(
+    val protocol: OpenAiResponsesProtocol,
+    val extraModelIds: List<OpenAiModelId>,
+)
+
+private fun ProviderCatalogConfig.projectionKey() = CatalogProjectionKey(target.protocol, extraModelIds)
+
 /**
  * In-memory single-account model metadata catalog backed by Codex `/models`
  * responses, with unified diagnostic status, request coalescing, periodic
@@ -58,17 +68,24 @@ internal class OpenAiModelCatalogStoreImpl(
 ) : OpenAiModelCatalogStore {
 
     private data class CatalogState(
-        val models: List<ModelInfo> = BuiltInModelCatalog,
-        val source: ModelCatalogSource = ModelCatalogSource.BuiltIn,
-        val rawRemoteModels: List<ModelInfo>? = null,
-        val lastSucceededAt: Instant? = null,
         val refreshing: Boolean = false,
+        val source: ModelCatalogSource = ModelCatalogSource.BuiltIn,
+        val lastSucceededAt: Instant? = null,
         val lastAttempt: ModelCatalogAttemptDiagnostic? = null,
         val nextAutoRefreshAt: Instant? = null,
+        val projection: CatalogProjectionKey,
+        val models: List<ModelInfo>,
+        val rawRemoteModels: List<ModelInfo>? = null,
     ) {
-        fun toStatus(modelCount: Int = models.size): ModelCatalogStatus = ModelCatalogStatus(
+        fun withProjection(config: ProviderCatalogConfig): CatalogState {
+            val key = config.projectionKey()
+            if (key == projection) return this
+            return copy(projection = key, models = projectProviderModels(source, rawRemoteModels, config))
+        }
+
+        fun toStatus(): ModelCatalogStatus = ModelCatalogStatus(
             source = source,
-            modelCount = modelCount,
+            modelCount = models.size,
             lastSucceededAt = lastSucceededAt,
             refreshing = refreshing,
             lastAttempt = lastAttempt,
@@ -155,15 +172,19 @@ internal class OpenAiModelCatalogStoreImpl(
         val suppressedWarnings: Long,
     )
 
+    private fun builtInState(config: ProviderCatalogConfig) = CatalogState(
+        projection = config.projectionKey(),
+        models = projectProviderModels(ModelCatalogSource.BuiltIn, null, config),
+    )
+
     private val stateLock = Any()
     private var currentProviderConfig = providerConfigFlow.value
-    @Volatile
-    private var state = CatalogState(
-        models = projectProviderModels(ModelCatalogSource.BuiltIn, null, currentProviderConfig),
-    )
+    private val stateFlow = MutableStateFlow(builtInState(currentProviderConfig))
+    private val state: CatalogState get() = stateFlow.value
     private val modelsFlow = MutableStateFlow(state.models)
     private val statusFlow = MutableStateFlow(state.toStatus())
 
+    internal val updates: StateFlow<Any> = stateFlow.asStateFlow()
     override val models: StateFlow<List<ModelInfo>> = modelsFlow.asStateFlow()
     override val status: StateFlow<ModelCatalogStatus> = statusFlow.asStateFlow()
 
@@ -278,12 +299,12 @@ internal class OpenAiModelCatalogStoreImpl(
         resolveModelInfo(modelsFlow.value, model)
 
     internal fun snapshotFor(config: ProviderCatalogConfig): ProviderCatalogSnapshot {
-        val current = state
-        val projected = projectProviderModels(current.source, current.rawRemoteModels, config)
+        // A synchronous config write can precede the store's config collector.
+        val current = stateFlow.value.withProjection(config)
         return ProviderCatalogSnapshot(
             providerId = config.providerId,
-            models = projected,
-            status = current.toStatus(modelCount = projected.size),
+            models = current.models,
+            status = current.toStatus(),
         )
     }
 
@@ -297,9 +318,6 @@ internal class OpenAiModelCatalogStoreImpl(
         val nextTarget = nextConfig.target
         val accountChanged = generation == 0L || !previousConfig.sameConnection(nextConfig)
         val tokenChanged = !accountChanged && nextTarget != previousConfig.target
-        val projectionChanged = nextConfig.extraModelIds != previousConfig.extraModelIds ||
-            nextConfig.enrichWithBuiltIn != previousConfig.enrichWithBuiltIn ||
-            nextConfig.fallbackModels != previousConfig.fallbackModels
 
         currentProviderConfig = nextConfig
 
@@ -311,36 +329,13 @@ internal class OpenAiModelCatalogStoreImpl(
             lastRequestStartedMark = null
             retryAfterDeadline = null
             retryAfterWall = null
-            updateStateLocked(
-                CatalogState(
-                    models = projectProviderModels(
-                        source = ModelCatalogSource.BuiltIn,
-                        rawRemote = null,
-                        config = nextConfig,
-                    ),
-                    source = ModelCatalogSource.BuiltIn,
-                    rawRemoteModels = null,
-                    lastSucceededAt = null,
-                    refreshing = false,
-                    lastAttempt = null,
-                    nextAutoRefreshAt = null,
-                ),
-            )
+            updateStateLocked(builtInState(nextConfig))
             startFetchLocked(generation, effects)
             return
         }
 
-        if (projectionChanged) {
-            updateStateLocked(
-                state.copy(
-                    models = projectProviderModels(
-                        source = state.source,
-                        rawRemote = state.rawRemoteModels,
-                        config = nextConfig,
-                    ),
-                ),
-            )
-        }
+        val projected = state.withProjection(nextConfig)
+        if (projected !== state) updateStateLocked(projected)
 
         if (tokenChanged) {
             generation++
@@ -458,22 +453,16 @@ internal class OpenAiModelCatalogStoreImpl(
 
             activeFetch = null
             val latestConfig = providerConfigFlow.value
-            val baseState = if (
+            if (
                 latestConfig != currentProviderConfig &&
                 latestConfig.sameConnection(currentProviderConfig) &&
                 latestConfig.target == currentProviderConfig.target
             ) {
                 currentProviderConfig = latestConfig
-                state.copy(
-                    models = projectProviderModels(
-                        source = state.source,
-                        rawRemote = state.rawRemoteModels,
-                        config = latestConfig,
-                    ),
-                )
-            } else {
-                state
             }
+            // Only failures retain the previous raw models. Project a successful response just once.
+            val baseState = if (result is OpenAiModelCatalogFetchResult.Success) state
+            else state.withProjection(currentProviderConfig)
             val providerId = currentProviderConfig.providerId
             val finishedMark = timeSource.markNow()
             val finishedWall = wallClock()
@@ -510,6 +499,7 @@ internal class OpenAiModelCatalogStoreImpl(
                     val nextWall = finishedWall + nextDelay
                     updateStateLocked(
                         CatalogState(
+                            projection = currentProviderConfig.projectionKey(),
                             models = published,
                             source = ModelCatalogSource.Remote,
                             rawRemoteModels = normalized,
@@ -747,9 +737,9 @@ internal class OpenAiModelCatalogStoreImpl(
     }
 
     private fun updateStateLocked(next: CatalogState) {
-        state = next
         modelsFlow.value = next.models
         statusFlow.value = next.toStatus()
+        stateFlow.value = next
     }
 }
 
@@ -768,30 +758,19 @@ private fun projectProviderModels(
     source: ModelCatalogSource,
     rawRemote: List<ModelInfo>?,
     config: ProviderCatalogConfig,
-): List<ModelInfo> = when {
-    source == ModelCatalogSource.Remote && rawRemote != null -> {
-        if (config.enrichWithBuiltIn || config.extraModelIds.isNotEmpty()) {
-            enrichModelCatalog(
-                models = rawRemote,
-                extraModelIds = config.extraModelIds,
-                enrichWithBuiltIn = config.enrichWithBuiltIn,
-            )
-        } else {
-            rawRemote
-        }
+): List<ModelInfo> {
+    val protocol = config.target.protocol
+    // Preserve OpenAI fallback and enrichment for legacy ProviderTarget(url, token) callers only.
+    val enrichWithBuiltIn = protocol == OpenAiResponsesProtocol.Unknown || protocol.enrichesCatalogWithBuiltIn
+    val models = if (source == ModelCatalogSource.Remote && rawRemote != null) {
+        if (!enrichWithBuiltIn && config.extraModelIds.isEmpty()) return rawRemote
+        rawRemote
+    } else {
+        val fallbackModels = if (protocol == OpenAiResponsesProtocol.Unknown) BuiltInModelCatalog else protocol.builtInCatalog
+        if (config.extraModelIds.isEmpty()) return fallbackModels
+        fallbackModels
     }
-
-    else -> {
-        if (config.extraModelIds.isNotEmpty()) {
-            enrichModelCatalog(
-                models = config.fallbackModels,
-                extraModelIds = config.extraModelIds,
-                enrichWithBuiltIn = config.enrichWithBuiltIn,
-            )
-        } else {
-            config.fallbackModels
-        }
-    }
+    return enrichModelCatalog(models, config.extraModelIds, enrichWithBuiltIn)
 }
 
 private fun List<ModelInfo>.normalizeReasoningPresets(): List<ModelInfo> =

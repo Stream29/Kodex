@@ -24,9 +24,10 @@ public interface UsageResetDependencies {
      * Consume ONLY this non-blank credit ID, once per admitted confirmation.
      * The adapter must retain backend command-start current-account admission and
      * supplier validation, not silently substitute a credit or bind an account at
-     * confirmation time. The four outcomes are definitive; an ordinary exception
-     * leaves the remote outcome unknown. Waiting cancellation cannot promise
-     * rollback of a backend-accepted request. No automatic retry is permitted.
+     * confirmation time. The four outcomes are definitive. Only NotSent or a
+     * reported NotApplied USAGE_RESET_NOT_AVAILABLE / CREDENTIAL_NOT_FOUND proves
+     * non-consumption. Other failures leave the outcome unknown. Waiting cancellation
+     * cannot promise rollback of an accepted request. Never retry automatically.
      *
      * @throws CancellationException if waiting/the dependency is cancelled.
      * @throws Exception if dispatch or receipt fails, even after remote acceptance.
@@ -38,7 +39,7 @@ public interface UsageResetDependencies {
      * Unit does not guarantee Available or synchronous flow convergence. Called
      * once after an ordinary consume failure, and separately on explicit
      * refreshChoices. Normal outcomes do NOT trigger an extra refresh. Failure
-     * preserves the unknown failure; it cannot erase a known consume result.
+     * preserves the consume failure classification; it cannot erase a known result.
      *
      * @throws CancellationException if waiting/the dependency is cancelled.
      * @throws Exception if refresh fails.

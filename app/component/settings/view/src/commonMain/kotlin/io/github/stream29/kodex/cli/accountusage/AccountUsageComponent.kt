@@ -135,7 +135,7 @@ private fun Long.limitDurationLabel(): String {
     }
 }
 
-private fun Long.groupedDecimal(): String {
+internal fun Long.groupedDecimal(): String {
     val raw = toString()
     val sign = raw.takeWhile { it == '-' }
     val digits = raw.removePrefix(sign)

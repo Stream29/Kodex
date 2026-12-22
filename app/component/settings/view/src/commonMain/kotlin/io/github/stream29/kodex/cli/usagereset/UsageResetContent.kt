@@ -94,12 +94,16 @@ public actual fun UsageResetContent(
             is UsageResetState.ConsumeFailed -> frame("Usage limit resets", onDismiss) {
                 UiColumn {
                     UiText(
-                        "Couldn't confirm the reset result. The reset may have been used.",
+                        if (state.notApplied) "Couldn't use this reset. The reset was not used."
+                        else "Couldn't confirm the reset result. The reset may have been used.",
                         role = UiTextRole.Error,
                     )
                     state.diagnostic?.let { UiProse(it, UiTextRole.Error) }
                     if (state.refreshDiagnostic == null) {
-                        UiText("Usage may not be up to date yet. Try again to choose a reset without resubmitting this request.")
+                        UiText(
+                            if (state.notApplied) "Usage may still be updating. Try again to choose a reset."
+                            else "Usage may not be up to date yet. Try again to choose a reset without resubmitting this request.",
+                        )
                     } else {
                         UiProse(state.refreshDiagnostic.orEmpty(), UiTextRole.Error)
                     }

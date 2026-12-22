@@ -245,6 +245,16 @@ internal fun LocalClientSignOutContent(fields: SettingsRenderer, presentation: A
 }
 
 @Composable
+public actual fun AccessSettingsRenderer.PasswordField(
+    label: String,
+    value: String,
+    autoFocus: Boolean,
+    readOnly: Boolean,
+    isReadOnly: () -> Boolean,
+    onChange: (String) -> Unit,
+): Unit = RenderPasswordField(label, value, autoFocus, readOnly, isReadOnly, onChange)
+
+@Composable
 internal fun AccessDialogHost(
     viewModel: AccessSettingsViewModel?,
     root: SettingsRootRenderer,
@@ -286,9 +296,16 @@ internal fun AccessDialogHost(
             var replacement by remember { mutableStateOf("") }
             var confirmation by remember { mutableStateOf("") }
             var error by remember { mutableStateOf<String?>(null) }
-            renderer.PasswordField("Current password", current, autoFocus = true, readOnly = state.busy) { current = it }
-            renderer.PasswordField("New password", replacement, readOnly = state.busy) { replacement = it }
-            renderer.PasswordField("Confirm new password", confirmation, readOnly = state.busy) { confirmation = it }
+            val isReadOnly = { viewModel.state.value.busy }
+            renderer.PasswordField(
+                "Current password", current, autoFocus = true, readOnly = state.busy, isReadOnly = isReadOnly,
+            ) { current = it }
+            renderer.PasswordField(
+                "New password", replacement, readOnly = state.busy, isReadOnly = isReadOnly,
+            ) { replacement = it }
+            renderer.PasswordField(
+                "Confirm new password", confirmation, readOnly = state.busy, isReadOnly = isReadOnly,
+            ) { confirmation = it }
             if (confirmation.isNotEmpty() && replacement != confirmation) {
                 UiText("The new passwords do not match.", UiTextRole.Error)
             }
