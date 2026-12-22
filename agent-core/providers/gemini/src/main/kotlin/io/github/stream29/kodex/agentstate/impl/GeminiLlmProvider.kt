@@ -5,6 +5,8 @@ import io.github.stream29.kodex.agentcontext.prefix.render.render
 import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstate.tool.toPendingToolDraft
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.*
 import io.github.stream29.kodex.openai.*
@@ -366,7 +368,24 @@ public class GeminiLlmProvider(
                         is ResponseItem.CustomToolCall -> call.name == ApplyPatchTools.Name && call.name in toolNames
                         is ResponseItem.ClientToolSearchCall -> false
                     }) { "Gemini returned an unadvertised local tool." }
-                    call.toPendingToolDraft()
+                    val draft = call.toPendingToolDraft()
+                    if (call is ResponseItem.FunctionCall &&
+                        call.namespace == null &&
+                        call.name == ApplyPatchTools.Name
+                    ) {
+                        val invalid = (draft as? PendingToolDraft.Ready)?.record as? PendingInvalidToolCall
+                        if (invalid != null) {
+                            PendingToolDraft.Ready(
+                                invalid.copy(
+                                    message = "Gemini apply_patch: expected exactly {\"patch\":\"<multiline patch text>\"}. This call was not executed. For another environment, use the grammar's environment_id line and absolute paths.",
+                                ),
+                            )
+                        } else {
+                            draft
+                        }
+                    } else {
+                        draft
+                    }
                 }
                 val cursor = completedResponse.id?.takeIf { binding.target.store }?.let {
                     Continuation.Gemini(it, scope, geminiHistoryDigest(rows.map { row -> row.commit } +
@@ -647,7 +666,7 @@ private fun geminiTool(tool: ToolSpec): JsonObject? {
     }
     val (name, description) = when (tool) {
         is ResponsesApiTool -> tool.name to tool.description
-        is FreeformTool -> tool.name to tool.description
+        is FreeformTool -> tool.name to "Edit files. Only argument: patch (string). ${tool.format.syntax} ${tool.format.type}:\n${tool.format.definition}"
         is ResponsesApiNamespace -> error("Namespaces are not declared in Gemini.")
     }
     return buildJsonObject {
